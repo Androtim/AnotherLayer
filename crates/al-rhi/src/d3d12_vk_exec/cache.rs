@@ -29,6 +29,10 @@ const ALPC_MAGIC: [u8; 4] = *b"ALPC";
 const ALPC_VERSION: u32 = 1;
 const ALPC_HEADER_BYTES: usize = 4 + 4 + 4 + 4 + 4 + 16 + 8; // 44 bytes
 const MAX_ALPC_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum byte length of a Vulkan `VkPipelineCacheHeaderVersionOne` header.
+pub const VK_PIPELINE_CACHE_HEADER_MIN_BYTES: usize = 32;
+/// `VK_PIPELINE_CACHE_HEADER_VERSION_ONE` enum value from the Vulkan specification.
+pub const VK_PIPELINE_CACHE_HEADER_VERSION_ONE: u32 = 1;
 const ALSP_MAGIC: [u8; 4] = *b"ALSP";
 const ALSP_VERSION: u32 = 2;
 const MAX_ALSP_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -390,6 +394,32 @@ pub(super) fn compile_shader_with_exec_cache(
     Ok((kind, compiled, hit))
 }
 
+/// Validates a raw Vulkan `VkPipelineCache` binary header against `expected`.
+///
+/// Checks `headerSize >= 32` and `headerSize <= bytes.len()`,
+/// `headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE`, `vendorID`, `deviceID`,
+/// and `pipelineCacheUUID` so stale or cross-driver blobs are rejected safely before
+/// invoking `vkCreatePipelineCache`.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineCacheHeaderVersionOne.html
+#[must_use]
+pub fn validate_vk_pipeline_cache_header(bytes: &[u8], expected: &PipelineCacheDeviceKey) -> bool {
+    if bytes.len() < VK_PIPELINE_CACHE_HEADER_MIN_BYTES {
+        return false;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let header_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let vendor_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let device_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let uuid = &bytes[16..32];
+
+    header_size >= VK_PIPELINE_CACHE_HEADER_MIN_BYTES
+        && header_size <= bytes.len()
+        && header_version == VK_PIPELINE_CACHE_HEADER_VERSION_ONE
+        && vendor_id == expected.vendor_id
+        && device_id == expected.device_id
+        && uuid == expected.pipeline_cache_uuid
+}
+
 pub(super) fn create_vk_pipeline_cache(
     vk_dev: &VulkanDevice,
     fns: &D3d12VkFns,
@@ -401,23 +431,30 @@ pub(super) fn create_vk_pipeline_cache(
     let dev = vk_dev.vk_device();
     if let Some(ref blob) = initial {
         if !blob.is_empty() {
-            let ci = VkPipelineCacheCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                initial_data_size: blob.len(),
-                p_initial_data: blob.as_ptr().cast::<c_void>(),
-            };
-            let mut cache: VkPipelineCache = VK_NULL_HANDLE;
-            let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut cache) };
-            if res == VK_SUCCESS && cache != VK_NULL_HANDLE {
-                return cache;
+            if !validate_vk_pipeline_cache_header(blob, key) {
+                stats.corrupt_evictions += 1;
+                stats.pipeline_cache_loaded_from_disk = false;
+                stats.pipeline_cache_loaded_bytes = 0;
+                let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
+            } else {
+                let ci = VkPipelineCacheCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    initial_data_size: blob.len(),
+                    p_initial_data: blob.as_ptr().cast::<c_void>(),
+                };
+                let mut cache: VkPipelineCache = VK_NULL_HANDLE;
+                let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut cache) };
+                if res == VK_SUCCESS && cache != VK_NULL_HANDLE {
+                    return cache;
+                }
+                // Driver rejected stale/corrupt initial data; evict and fall back cleanly.
+                stats.corrupt_evictions += 1;
+                stats.pipeline_cache_loaded_from_disk = false;
+                stats.pipeline_cache_loaded_bytes = 0;
+                let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
             }
-            // Driver rejected stale/corrupt initial data; evict and fall back cleanly.
-            stats.corrupt_evictions += 1;
-            stats.pipeline_cache_loaded_from_disk = false;
-            stats.pipeline_cache_loaded_bytes = 0;
-            let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
         }
     }
     let empty_ci = VkPipelineCacheCreateInfo {
@@ -434,6 +471,68 @@ pub(super) fn create_vk_pipeline_cache(
     } else {
         VK_NULL_HANDLE
     }
+}
+
+pub(super) fn import_vk_pipeline_cache_blobs(
+    vk_dev: &VulkanDevice,
+    fns: &D3d12VkFns,
+    dst_cache: VkPipelineCache,
+    key: &PipelineCacheDeviceKey,
+    blobs: &[&[u8]],
+    stats: &mut ExecCacheStats,
+) -> Result<usize, AlError> {
+    if dst_cache == VK_NULL_HANDLE || blobs.is_empty() {
+        return Ok(0);
+    }
+    let dev = vk_dev.vk_device();
+    let mut src_caches: Vec<VkPipelineCache> = Vec::with_capacity(blobs.len());
+    for blob in blobs {
+        if !validate_vk_pipeline_cache_header(blob, key) {
+            stats.corrupt_evictions += 1;
+            continue;
+        }
+        let ci = VkPipelineCacheCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            initial_data_size: blob.len(),
+            p_initial_data: blob.as_ptr().cast::<c_void>(),
+        };
+        let mut src: VkPipelineCache = VK_NULL_HANDLE;
+        let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut src) };
+        if res == VK_SUCCESS && src != VK_NULL_HANDLE {
+            src_caches.push(src);
+        } else {
+            stats.corrupt_evictions += 1;
+        }
+    }
+    if src_caches.is_empty() {
+        return Ok(0);
+    }
+    let merge_res = unsafe {
+        (fns.merge_pipeline_caches)(dev, dst_cache, src_caches.len() as u32, src_caches.as_ptr())
+    };
+    let merged_bytes: u64 = blobs
+        .iter()
+        .filter(|b| validate_vk_pipeline_cache_header(b, key))
+        .map(|b| b.len() as u64)
+        .sum();
+    for src in &src_caches {
+        unsafe {
+            (fns.destroy_pipeline_cache)(dev, *src, ptr::null());
+        }
+    }
+    if merge_res != VK_SUCCESS {
+        return Err(AlError::new(
+            ErrorKind::BackendFailure,
+            "rhi::d3d12_vk_exec::cache",
+            format!("vkMergePipelineCaches failed: {merge_res}"),
+        ));
+    }
+    stats.pipeline_cache_loaded_bytes = stats
+        .pipeline_cache_loaded_bytes
+        .saturating_add(merged_bytes);
+    Ok(src_caches.len())
 }
 
 pub(super) fn extract_vk_pipeline_cache_data(
@@ -1353,5 +1452,238 @@ mod tests {
         assert_eq!(exec3.cache_stats().corrupt_evictions, 1);
         drop(exec3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_synthetic_vk_cache_header(
+        header_size: u32,
+        header_version: u32,
+        key: &PipelineCacheDeviceKey,
+        extra: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(VK_PIPELINE_CACHE_HEADER_MIN_BYTES + extra.len());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&header_version.to_le_bytes());
+        out.extend_from_slice(&key.vendor_id.to_le_bytes());
+        out.extend_from_slice(&key.device_id.to_le_bytes());
+        out.extend_from_slice(&key.pipeline_cache_uuid);
+        out.extend_from_slice(extra);
+        out
+    }
+
+    #[test]
+    fn vk_pipeline_cache_header_validation_rejects_corrupt_and_mismatched_blobs() {
+        let key = PipelineCacheDeviceKey {
+            vendor_id: 0x10DE,
+            device_id: 0x2803,
+            driver_version: 560,
+            pipeline_cache_uuid: [0x3C; 16],
+        };
+        let valid = make_synthetic_vk_cache_header(
+            32,
+            VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+            &key,
+            &[1, 2, 3, 4],
+        );
+        assert!(validate_vk_pipeline_cache_header(&valid, &key));
+
+        // Truncated below 32 bytes.
+        assert!(!validate_vk_pipeline_cache_header(&valid[..31], &key));
+        assert!(!validate_vk_pipeline_cache_header(&[], &key));
+
+        // headerSize < 32.
+        let small_hdr =
+            make_synthetic_vk_cache_header(16, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, &key, &[]);
+        assert!(!validate_vk_pipeline_cache_header(&small_hdr, &key));
+
+        // headerSize > blob.len().
+        let huge_hdr = make_synthetic_vk_cache_header(
+            128,
+            VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+            &key,
+            &[0; 8],
+        );
+        assert!(!validate_vk_pipeline_cache_header(&huge_hdr, &key));
+
+        // Wrong headerVersion.
+        let bad_ver = make_synthetic_vk_cache_header(32, 2, &key, &[]);
+        assert!(!validate_vk_pipeline_cache_header(&bad_ver, &key));
+
+        // Vendor ID mismatch.
+        let diff_vendor = PipelineCacheDeviceKey {
+            vendor_id: 0x1002,
+            ..key
+        };
+        assert!(!validate_vk_pipeline_cache_header(&valid, &diff_vendor));
+
+        // Device ID mismatch.
+        let diff_device = PipelineCacheDeviceKey {
+            device_id: 0x9999,
+            ..key
+        };
+        assert!(!validate_vk_pipeline_cache_header(&valid, &diff_device));
+
+        // UUID mismatch.
+        let diff_uuid = PipelineCacheDeviceKey {
+            pipeline_cache_uuid: [0x7E; 16],
+            ..key
+        };
+        assert!(!validate_vk_pipeline_cache_header(&valid, &diff_uuid));
+    }
+
+    #[test]
+    fn live_vk_pipeline_cache_export_import_merge_and_pixel_parity() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let dir1 = fresh_temp_dir("vkcache_exp_imp_1");
+        let dir2 = fresh_temp_dir("vkcache_exp_imp_2");
+        let vs_bytes = build_m8_dxil_vertex_dxbc();
+        let ps_bytes = build_m8_dxil_pixel_dxbc();
+
+        let Ok(vk_dev1) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec1 = D3d12VkExecutor::new_with_cache_dir(vk_dev1, &dir1).expect("exec1");
+        let (pso_spec, _, _) = D3d12ExecGraphicsPsoSpec::from_shader_containers(
+            42,
+            &vs_bytes,
+            Some(&ps_bytes),
+            WaveTarget::Wave32,
+            Vec::new(),
+            3,
+            1,
+            false,
+            0,
+            0.0,
+            false,
+            false,
+            2,
+            [false; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [2; 8],
+            [1; 8],
+            [1; 8],
+            [0xF; 8],
+            1,
+            [28; 8],
+            0,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("pso spec");
+        let resources = [
+            super::super::types::D3d12ExecResourceSpec {
+                id: 1,
+                kind: super::super::types::D3d12ExecResourceKind::Texture2D {
+                    width: 8,
+                    height: 8,
+                    mip_levels: 1,
+                    dxgi_format: 28,
+                    is_depth: false,
+                    is_rtv: true,
+                },
+                placed_heap: None,
+            },
+            super::super::types::D3d12ExecResourceSpec {
+                id: 2,
+                kind: super::super::types::D3d12ExecResourceKind::Buffer {
+                    size_bytes: 256 * 8,
+                    is_upload: false,
+                    is_readback: true,
+                },
+                placed_heap: None,
+            },
+        ];
+        let cmds = [
+            super::super::types::D3d12ExecCommand::ClearRtv {
+                resource_id: 1,
+                mip_slice: 0,
+                first_array_slice: 0,
+                array_size: 1,
+                color: [0.0, 0.0, 0.0, 1.0],
+                rects: Vec::new(),
+            },
+            super::super::types::D3d12ExecCommand::SetRenderTargets {
+                rtvs: vec![super::super::types::D3d12ExecRenderTarget::mip(1, 0)],
+                dsv: None,
+            },
+            super::super::types::D3d12ExecCommand::DrawInstanced {
+                pso_id: 42,
+                bindings: Vec::new(),
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            super::super::types::D3d12ExecCommand::CopyTextureToBuffer {
+                dst_buf_id: 2,
+                dst_offset: 0,
+                row_pitch: 256,
+                width: 8,
+                height: 8,
+                src_tex_id: 1,
+                src_mip: 0,
+                src_array_slice: 0,
+            },
+        ];
+        let out1 = exec1
+            .execute_batch(
+                &resources,
+                &[],
+                &[(2, 256 * 8)],
+                std::slice::from_ref(&pso_spec),
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("exec1 render");
+        let pixels1 = out1.readback_buffers[0].1.clone();
+        let exported = exec1
+            .export_vk_pipeline_cache_bytes()
+            .expect("export vk pipeline cache");
+        assert!(exported.len() >= VK_PIPELINE_CACHE_HEADER_MIN_BYTES);
+        assert!(validate_vk_pipeline_cache_header(
+            &exported,
+            &exec1.pipeline_cache_key
+        ));
+        drop(exec1);
+
+        // Fresh executor: verify corrupt & UUID-mismatched blobs are rejected cleanly,
+        // then import & merge the valid exported blob and assert identical pixels.
+        let vk_dev2 = VulkanDevice::new_best_hardware_wsi(None).expect("vk2");
+        let mut exec2 = D3d12VkExecutor::new_with_cache_dir(vk_dev2, &dir2).expect("exec2");
+
+        assert!(!exec2
+            .import_vk_pipeline_cache_bytes(&exported[..16])
+            .expect("truncated import returns false"));
+        let mut bad_uuid = exported.clone();
+        bad_uuid[16] ^= 0xFF;
+        assert!(!exec2
+            .import_vk_pipeline_cache_bytes(&bad_uuid)
+            .expect("mismatched UUID import returns false"));
+        assert!(exec2
+            .import_vk_pipeline_cache_bytes(&exported)
+            .expect("valid import succeeds"));
+        let merged = exec2
+            .merge_vk_pipeline_cache_blobs(&[&bad_uuid, &exported])
+            .expect("merge filters invalid and merges valid");
+        assert_eq!(merged, 1);
+
+        let out2 = exec2
+            .execute_batch(
+                &resources,
+                &[],
+                &[(2, 256 * 8)],
+                std::slice::from_ref(&pso_spec),
+                &[],
+                &cmds,
+                None,
+            )
+            .expect("exec2 render");
+        assert_eq!(out2.readback_buffers[0].1, pixels1);
+        drop(exec2);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

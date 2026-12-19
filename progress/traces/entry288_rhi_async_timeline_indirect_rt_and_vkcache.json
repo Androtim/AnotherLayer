@@ -1,0 +1,56 @@
+{
+  "entry": 288,
+  "title": "RHI Multi-Queue Timeline Sync, Indirect vkCmdTraceRaysIndirectKHR, and Vulkan VkPipelineCache Persistence",
+  "branch": "entry288-rhi-async-timeline-indirect-rt-and-vkcache",
+  "base_commit": "43803d6",
+  "milestones": ["M11", "M14"],
+  "device": "llvmpipe (LLVM 21.1.8, 256 bits)",
+  "environment": "WSL2 Mesa Lavapipe Vulkan 1.4.341 (CPU-only) + Windows GNU toolchain 1.98.1",
+  "external_crates_added": 0,
+  "changes": {
+    "indirect_trace_rays": {
+      "vulkan_feature_exposed": "VulkanAdapterInfo::ray_tracing_pipeline_trace_rays_indirect + VulkanDevice::supports_trace_rays_indirect()",
+      "dynamic_proc": "vkCmdTraceRaysIndirectKHR (feature-gated on ray_tracing_pipeline_trace_rays_indirect && buffer_device_address)",
+      "command_variant": "D3d12ExecCommand::DispatchRaysIndirect",
+      "barriers": "Pre-barrier includes VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT and VK_ACCESS_INDIRECT_COMMAND_READ_BIT alongside VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR; validates 4-byte offset/BDA alignment, 12-byte bounds, and SBT region alignment",
+      "e2e_verification": {
+        "test": "rt_pipeline_lavapipe_e2e::lavapipe_dispatch_rays_indirect_from_compute_matches_hit_miss_pixels",
+        "result": "PASS",
+        "gpu_compute_args": [2, 2, 1],
+        "pixels": ["0xff20e040", "0xff20e040", "0xff20e040", "0xffcc4411"],
+        "invalid_alignment_rejected": true,
+        "oob_offset_rejected": true
+      }
+    },
+    "vk_pipeline_cache_persistence": {
+      "header_validation": "validate_vk_pipeline_cache_header enforces headerSize >= 32, headerSize <= len, headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE (1), vendorID, deviceID, and pipelineCacheUUID match before vkCreatePipelineCache",
+      "apis_added": [
+        "D3d12VkExecutor::export_vk_pipeline_cache_bytes",
+        "D3d12VkExecutor::import_vk_pipeline_cache_bytes",
+        "D3d12VkExecutor::merge_vk_pipeline_cache_blobs"
+      ],
+      "vk_proc_added": "vkMergePipelineCaches",
+      "unit_test": "d3d12_vk_exec::cache::tests::vk_pipeline_cache_header_validation_rejects_corrupt_and_mismatched_blobs (PASS)",
+      "e2e_test": "d3d12_vk_exec::cache::tests::live_vk_pipeline_cache_export_import_merge_and_pixel_parity (PASS)"
+    },
+    "multi_queue_timeline_sync": {
+      "fixes": [
+        "Compute queue timeline wait dst stage mask includes ACCELERATION_STRUCTURE_BUILD_BIT_KHR and RAY_TRACING_SHADER_BIT_KHR when enabled",
+        "Deduplicated wait_fences and signal_fences by max value per fence ID to prevent VUID-vkQueueSubmit-pSignalSemaphores-03262",
+        "QFOT release waits use resolve_queue(cur_queue).2 instead of hardcoded ALL_COMMANDS_BIT"
+      ],
+      "e2e_test": {
+        "test": "multi_queue_timeline_lavapipe_e2e::lavapipe_copy_compute_direct_timeline_semaphore_chain",
+        "result": "PASS",
+        "flow": "Copy (signal F=1) -> Compute transform (wait F=1, signal F=2) -> Direct draw + readback (wait F=2, signal F=3) -> Dedup Copy (wait F=3,F=2 signal F=4,F=5)",
+        "pixel_0_0": [40, 100, 170, 255],
+        "pixel_3_3": [40, 100, 170, 255],
+        "expected": [40, 100, 170, 255]
+      }
+    }
+  },
+  "verification": {
+    "wsl_clippy": "cargo clippy -p al-rhi --all-targets -- -D warnings -> PASS",
+    "wsl_tests": "cargo test -p al-rhi -- --test-threads=1 -> 338 passed, 0 failed (291 lib + 18 bin + 29 integration)"
+  }
+}

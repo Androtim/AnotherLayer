@@ -67,8 +67,8 @@ const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
 const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: VkFlags = 0x0000_0004;
 const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
 const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
-const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
-const VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR: VkFlags = 0x0020_0000;
+pub(super) const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
+pub(super) const VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR: VkFlags = 0x0020_0000;
 const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_MEMORY_READ_BIT: VkFlags = 0x0000_8000;
@@ -266,6 +266,16 @@ pub struct VkStridedDeviceAddressRegionKHR {
     pub size: VkDeviceSize,
 }
 
+/// GPU-resident dispatch dimensions read by `vkCmdTraceRaysIndirectKHR`.
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkTraceRaysIndirectCommandKHR.html
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VkTraceRaysIndirectCommandKHR {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+
 type FnGetBufferDeviceAddress =
     unsafe extern "system" fn(VkDevice, *const VkBufferDeviceAddressInfo) -> VkDeviceAddress;
 type FnGetAccelerationStructureBuildSizesKHR = unsafe extern "system" fn(
@@ -314,6 +324,14 @@ type FnCmdTraceRaysKHR = unsafe extern "system" fn(
     u32,
     u32,
 );
+type FnCmdTraceRaysIndirectKHR = unsafe extern "system" fn(
+    VkCommandBuffer,
+    *const VkStridedDeviceAddressRegionKHR,
+    *const VkStridedDeviceAddressRegionKHR,
+    *const VkStridedDeviceAddressRegionKHR,
+    *const VkStridedDeviceAddressRegionKHR,
+    VkDeviceAddress,
+);
 
 pub(super) struct D3d12RtFns {
     get_buffer_device_address: Option<FnGetBufferDeviceAddress>,
@@ -325,6 +343,7 @@ pub(super) struct D3d12RtFns {
     create_rt_pipelines: Option<FnCreateRayTracingPipelinesKHR>,
     get_rt_shader_group_handles: Option<FnGetRayTracingShaderGroupHandlesKHR>,
     cmd_trace_rays: Option<FnCmdTraceRaysKHR>,
+    cmd_trace_rays_indirect: Option<FnCmdTraceRaysIndirectKHR>,
 }
 
 impl D3d12RtFns {
@@ -352,6 +371,7 @@ impl D3d12RtFns {
                 create_rt_pipelines: None,
                 get_rt_shader_group_handles: None,
                 cmd_trace_rays: None,
+                cmd_trace_rays_indirect: None,
             };
         }
         Self {
@@ -383,6 +403,13 @@ impl D3d12RtFns {
             },
             cmd_trace_rays: if info.capabilities.ray_tracing_pipeline {
                 unsafe { device_proc(gdpa, dev, b"vkCmdTraceRaysKHR\0").ok() }
+            } else {
+                None
+            },
+            cmd_trace_rays_indirect: if info.ray_tracing_pipeline_trace_rays_indirect
+                && info.capabilities.buffer_device_address
+            {
+                unsafe { device_proc(gdpa, dev, b"vkCmdTraceRaysIndirectKHR\0").ok() }
             } else {
                 None
             },
@@ -1834,10 +1861,121 @@ impl D3d12VkExecutor {
                 "vkCmdTraceRaysKHR unavailable on adapter",
             )
         })?;
-
         if width == 0 || height == 0 || depth == 0 {
             return Ok(());
         }
+        self.record_trace_rays_inner(
+            vk_cmd,
+            queue_kind,
+            batch_pool,
+            pso_id,
+            bindings,
+            raygen,
+            miss,
+            hit_group,
+            callable,
+            None,
+            Some((cmd_trace, width, height, depth)),
+            vk_barriers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_trace_rays_indirect(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: super::ffi::VkDescriptorPool,
+        pso_id: u64,
+        bindings: &[D3d12ExecBoundSlot],
+        raygen: &D3d12ExecRtDispatchTableRegion,
+        miss: &D3d12ExecRtDispatchTableRegion,
+        hit_group: &D3d12ExecRtDispatchTableRegion,
+        callable: &D3d12ExecRtDispatchTableRegion,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        let cmd_trace_indirect = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
+            AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12_vk_exec",
+                "vkCmdTraceRaysIndirectKHR unavailable on adapter",
+            )
+        })?;
+        // Vulkan spec VUID-vkCmdTraceRaysIndirectKHR-indirectDeviceAddress-03634: 4-byte aligned.
+        if (arg_offset & 3) != 0 {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!("DispatchRaysIndirect arg_offset ({arg_offset}) must be 4-byte aligned"),
+            ));
+        }
+        let (arg_buf, arg_size) = self
+            .buffers
+            .get(&arg_buf_id)
+            .map(|b| (b.buffer, b.size_bytes))
+            .ok_or_else(|| {
+                AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!("missing DispatchRaysIndirect argument buffer {arg_buf_id}"),
+                )
+            })?;
+        let needed = std::mem::size_of::<VkTraceRaysIndirectCommandKHR>() as u64;
+        if !arg_offset
+            .checked_add(needed)
+            .is_some_and(|end| end <= arg_size)
+        {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "DispatchRaysIndirect region [{arg_offset}..{}) exceeds buffer {arg_buf_id} size ({arg_size} B)",
+                    arg_offset.saturating_add(needed)
+                ),
+            ));
+        }
+        let indirect_bda = self
+            .buffer_device_address(arg_buf)?
+            .wrapping_add(arg_offset);
+        if (indirect_bda & 3) != 0 {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "DispatchRaysIndirect device address {indirect_bda:#x} must be 4-byte aligned"
+                ),
+            ));
+        }
+        self.record_trace_rays_inner(
+            vk_cmd,
+            queue_kind,
+            batch_pool,
+            pso_id,
+            bindings,
+            raygen,
+            miss,
+            hit_group,
+            callable,
+            Some((cmd_trace_indirect, indirect_bda)),
+            None,
+            vk_barriers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_trace_rays_inner(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: super::ffi::VkDescriptorPool,
+        pso_id: u64,
+        bindings: &[D3d12ExecBoundSlot],
+        raygen: &D3d12ExecRtDispatchTableRegion,
+        miss: &D3d12ExecRtDispatchTableRegion,
+        hit_group: &D3d12ExecRtDispatchTableRegion,
+        callable: &D3d12ExecRtDispatchTableRegion,
+        indirect: Option<(FnCmdTraceRaysIndirectKHR, VkDeviceAddress)>,
+        direct: Option<(FnCmdTraceRaysKHR, u32, u32, u32)>,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
         if raygen.res_id == 0 || raygen.size == 0 {
             return Err(AlError::invalid_input(
                 "rhi::d3d12_vk_exec",
@@ -1860,7 +1998,8 @@ impl D3d12VkExecutor {
             }
         }
         // Order prior AS builds, transfers, compute dispatches, and graphics writes before
-        // VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR reads/writes (TLAS, SBT, storage views).
+        // VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR reads/writes (TLAS, SBT, storage views),
+        // and include DRAW_INDIRECT_BIT / INDIRECT_COMMAND_READ_BIT for indirect dispatch args.
         let (prior_stage, prior_access, follow_stage) = match queue_kind {
             D3d12ExecQueueKind::Compute => (
                 crate::vulkan::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
@@ -1890,20 +2029,36 @@ impl D3d12VkExecutor {
                 direct_global_rw_stage_mask() | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
             ),
         };
+        let (pre_dst_stage, pre_dst_access) = if indirect.is_some() {
+            (
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+                    | crate::vulkan::VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | VK_ACCESS_UNIFORM_READ_BIT
+                    | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                    | crate::vulkan::VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            )
+        } else {
+            (
+                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_SHADER_WRITE_BIT
+                    | VK_ACCESS_UNIFORM_READ_BIT
+                    | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+            )
+        };
         let pre_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
             src_access_mask: prior_access,
-            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
-                | VK_ACCESS_SHADER_WRITE_BIT
-                | VK_ACCESS_UNIFORM_READ_BIT
-                | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+            dst_access_mask: pre_dst_access,
         };
         unsafe {
             (self.vk_dev.device_fns().cmd_pipeline_barrier)(
                 vk_cmd,
                 prior_stage,
-                VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                pre_dst_stage,
                 0,
                 1,
                 (&raw const pre_mb).cast(),
@@ -2006,9 +2161,13 @@ impl D3d12VkExecutor {
                     ptr::null(),
                 );
             }
-            cmd_trace(
-                vk_cmd, &rg_tbl, &ms_tbl, &hg_tbl, &cb_tbl, width, height, depth,
-            );
+            if let Some((cmd_indirect, bda)) = indirect {
+                cmd_indirect(vk_cmd, &rg_tbl, &ms_tbl, &hg_tbl, &cb_tbl, bda);
+            } else if let Some((cmd_trace, width, height, depth)) = direct {
+                cmd_trace(
+                    vk_cmd, &rg_tbl, &ms_tbl, &hg_tbl, &cb_tbl, width, height, depth,
+                );
+            }
         }
         // Make RT shader writes to storage images and output buffers visible to downstream
         // transfers, compute shaders, graphics stages, and subsequent TraceRays calls.

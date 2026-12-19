@@ -138,13 +138,22 @@ impl D3d12VkExecutor {
                 self.vk_dev.command_pool(),
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             ),
-            D3d12ExecQueueKind::Compute => (
-                self.vk_dev.async_compute_queue(),
-                self.vk_dev.compute_command_pool(),
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            D3d12ExecQueueKind::Compute => {
+                let mut wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                     | VK_PIPELINE_STAGE_TRANSFER_BIT
-                    | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-            ),
+                    | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+                if self.vk_dev.adapter_info().ray_tracing_supported {
+                    wait_stage |= super::rt::VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                }
+                if self.vk_dev.adapter_info().capabilities.ray_tracing_pipeline {
+                    wait_stage |= super::rt::VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+                }
+                (
+                    self.vk_dev.async_compute_queue(),
+                    self.vk_dev.compute_command_pool(),
+                    wait_stage,
+                )
+            }
             D3d12ExecQueueKind::Copy => {
                 let tq = self.vk_dev.async_transfer_queue();
                 let tqf = self.vk_dev.transfer_queue_family();
@@ -439,8 +448,16 @@ impl D3d12VkExecutor {
     fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<(), AlError> {
         let queue_slot = queue_kind_slot(op.queue);
         let (vk_queue, pool, wait_stage) = self.resolve_queue(op.queue);
-        let mut wait_pairs = Vec::with_capacity(op.wait_fences.len() + op.extra_wait_sems.len());
+        // Deduplicate wait fences by keeping the highest requested value per fence ID.
+        let mut dedup_waits: BTreeMap<u64, u64> = BTreeMap::new();
         for &(fid, val) in &op.wait_fences {
+            dedup_waits
+                .entry(fid)
+                .and_modify(|v| *v = (*v).max(val))
+                .or_insert(val);
+        }
+        let mut wait_pairs = Vec::with_capacity(dedup_waits.len() + op.extra_wait_sems.len());
+        for (fid, val) in dedup_waits {
             let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
             })?;
@@ -477,9 +494,18 @@ impl D3d12VkExecutor {
             }
         };
 
+        // Deduplicate signal fences by keeping the highest requested value per fence ID so
+        // pSignalSemaphores never repeats the same semaphore (VUID-vkQueueSubmit-pSignalSemaphores-03262).
+        let mut dedup_signals: BTreeMap<u64, u64> = BTreeMap::new();
+        for &(fid, val) in &op.signal_fences {
+            dedup_signals
+                .entry(fid)
+                .and_modify(|v| *v = (*v).max(val))
+                .or_insert(val);
+        }
         let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
         let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
-        for &(fid, val) in &op.signal_fences {
+        for (fid, val) in dedup_signals {
             let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
                 cleanup_op(self, op);
                 return Err(AlError::invalid_input(
@@ -636,6 +662,7 @@ impl D3d12VkExecutor {
         }
         self.flush_ready_deferred_submits()?;
         let cur_qf = self.resolve_queue_family(cur_queue);
+        let cur_wait_stage = self.resolve_queue(cur_queue).2;
         let mut by_prev_qf: BTreeMap<u32, Vec<&PendingImageQfot>> = BTreeMap::new();
         for q in pending_qfots {
             by_prev_qf.entry(q.prev_qf).or_default().push(q);
@@ -703,11 +730,7 @@ impl D3d12VkExecutor {
                 completion_val: rel_val,
                 prof_query: None,
             });
-            waits.push((
-                self.exec_tracker_sems[prev_slot],
-                rel_val,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            ));
+            waits.push((self.exec_tracker_sems[prev_slot], rel_val, cur_wait_stage));
         }
         Ok(waits)
     }
@@ -2983,6 +3006,66 @@ impl D3d12VkExecutor {
                         *width,
                         *height,
                         *depth,
+                        &mut vk_barriers,
+                    )?;
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                    }
+                    compute_dispatches += 1;
+                    wrote_gpu_work = true;
+                }
+                D3d12ExecCommand::DispatchRaysIndirect {
+                    pso_id,
+                    bindings,
+                    raygen,
+                    miss,
+                    hit_group,
+                    callable,
+                    arg_buf_id,
+                    arg_offset,
+                } => {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.dispatches += 1;
+                    }
+                    if in_render_pass {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_dispatch += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.begin_span(
+                            self.fns.cmd_write_timestamp,
+                            vk_cmd,
+                            ProfSpanKind::Compute { pso_id: *pso_id },
+                        );
+                    }
+                    self.flush_all_pending_clears(
+                        vk_cmd,
+                        queue_kind,
+                        &mut pending_qfots,
+                        &mut pending_rtv_clears,
+                        &mut pending_dsv_clears,
+                        &mut vk_barriers,
+                        &mut wrote_gpu_work,
+                    );
+                    self.record_trace_rays_indirect(
+                        vk_cmd,
+                        queue_kind,
+                        batch_pool,
+                        *pso_id,
+                        bindings,
+                        raygen,
+                        miss,
+                        hit_group,
+                        callable,
+                        *arg_buf_id,
+                        *arg_offset,
                         &mut vk_barriers,
                     )?;
                     if let Some(pr) = prof_rec.as_mut() {

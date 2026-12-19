@@ -21,8 +21,9 @@ pub mod timestamps;
 mod types;
 
 pub use cache::{
-    resolve_cache_root, ExecCacheStats, ExecDiskCache, PipelineCacheDeviceKey,
-    DEFAULT_EXEC_SHADER_COMPILER_TAG,
+    resolve_cache_root, validate_vk_pipeline_cache_header, ExecCacheStats, ExecDiskCache,
+    PipelineCacheDeviceKey, DEFAULT_EXEC_SHADER_COMPILER_TAG, VK_PIPELINE_CACHE_HEADER_MIN_BYTES,
+    VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
 };
 #[doc(hidden)]
 pub use descriptors::{
@@ -32,6 +33,7 @@ pub use memory::enumerate_region_tile_indices;
 pub use rt::{
     align_up_u64, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned, pack_sbt_buffer,
     SbtAlignment, SbtBufferLayout, SbtRecord, SbtRegionLayout, VkStridedDeviceAddressRegionKHR,
+    VkTraceRaysIndirectCommandKHR,
 };
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{
@@ -60,7 +62,7 @@ pub use types::{
 
 use cache::{
     compile_shader_with_exec_cache, create_vk_pipeline_cache, extract_vk_pipeline_cache_data,
-    ExecShaderTarget,
+    import_vk_pipeline_cache_blobs, ExecShaderTarget,
 };
 use descriptors::{BatchDescriptorPoolBudget, SamplerKey};
 use ffi::{
@@ -347,6 +349,53 @@ impl D3d12VkExecutor {
             st.pipeline_cache_flushed_bytes = data.len() as u64;
         }
         Ok(data.len())
+    }
+
+    /// Exports the live Vulkan `VkPipelineCache` bytes, validating the Vulkan header
+    /// against this executor's device identity before returning.
+    pub fn export_vk_pipeline_cache_bytes(&self) -> Result<Vec<u8>, AlError> {
+        if self.pipeline_cache == VK_NULL_HANDLE {
+            return Ok(Vec::new());
+        }
+        let data = extract_vk_pipeline_cache_data(&self.vk_dev, &self.fns, self.pipeline_cache)?;
+        if !data.is_empty() && !validate_vk_pipeline_cache_header(&data, &self.pipeline_cache_key) {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec::cache",
+                "exported VkPipelineCache header did not match active device",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Validates and merges a raw Vulkan `VkPipelineCache` blob into this executor's live
+    /// cache handle via `vkMergePipelineCaches`.
+    ///
+    /// Returns `Ok(false)` safely (without panicking or corrupting the live cache) when the
+    /// blob is truncated, corrupt, has an unexpected header version, or targets a different
+    /// vendor/device/`pipelineCacheUUID`.
+    pub fn import_vk_pipeline_cache_bytes(&mut self, bytes: &[u8]) -> Result<bool, AlError> {
+        let merged = self.merge_vk_pipeline_cache_blobs(&[bytes])?;
+        Ok(merged == 1)
+    }
+
+    /// Validates and merges multiple raw Vulkan `VkPipelineCache` blobs into this executor's
+    /// live cache handle in a single `vkMergePipelineCaches` call, skipping invalid blobs.
+    ///
+    /// Returns the number of blobs accepted and merged.
+    pub fn merge_vk_pipeline_cache_blobs(&mut self, blobs: &[&[u8]]) -> Result<usize, AlError> {
+        let mut stats = self
+            .cache_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        import_vk_pipeline_cache_blobs(
+            &self.vk_dev,
+            &self.fns,
+            self.pipeline_cache,
+            &self.pipeline_cache_key,
+            blobs,
+            &mut stats,
+        )
     }
 
     /// Compiles raw DXBC (`SM5`) or `DXIL` (`SM6`) bytecode using this adapter's wave target,
@@ -637,7 +686,8 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
                 | D3d12ExecCommand::DispatchMesh { bindings, .. }
                 | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. }
-                | D3d12ExecCommand::TraceRays { bindings, .. } => {
+                | D3d12ExecCommand::TraceRays { bindings, .. }
+                | D3d12ExecCommand::DispatchRaysIndirect { bindings, .. } => {
                     descriptors::for_each_storage_image_id(bindings, |id| {
                         let newly_seen = self.uav_image_ids.insert(id);
                         if newly_seen || self.images.get(&id).is_some_and(|i| !i.has_storage_usage)
@@ -777,6 +827,9 @@ impl D3d12VkExecutor {
                     }
                 }
                 D3d12ExecCommand::TraceRays {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchRaysIndirect {
                     pso_id, bindings, ..
                 } => {
                     if let Some(rp) = self.rt_pipelines.get(pso_id) {

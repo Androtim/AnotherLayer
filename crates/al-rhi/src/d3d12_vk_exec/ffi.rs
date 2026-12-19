@@ -533,6 +533,8 @@ pub(super) type FnDestroyPipelineCache =
     unsafe extern "system" fn(VkDevice, VkPipelineCache, *const c_void);
 pub(super) type FnGetPipelineCacheData =
     unsafe extern "system" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult;
+pub(super) type FnMergePipelineCaches =
+    unsafe extern "system" fn(VkDevice, VkPipelineCache, u32, *const VkPipelineCache) -> VkResult;
 pub(super) type FnCreateQueryPool = unsafe extern "system" fn(
     VkDevice,
     *const VkQueryPoolCreateInfo,
@@ -643,6 +645,7 @@ pub(super) struct D3d12VkFns {
     pub create_pipeline_cache: FnCreatePipelineCache,
     pub destroy_pipeline_cache: FnDestroyPipelineCache,
     pub get_pipeline_cache_data: FnGetPipelineCacheData,
+    pub merge_pipeline_caches: FnMergePipelineCaches,
     pub create_query_pool: FnCreateQueryPool,
     pub destroy_query_pool: FnDestroyQueryPool,
     pub cmd_reset_query_pool: FnCmdResetQueryPool,
@@ -708,6 +711,7 @@ impl D3d12VkFns {
             create_pipeline_cache: device_proc(gdpa, dev, b"vkCreatePipelineCache\0")?,
             destroy_pipeline_cache: device_proc(gdpa, dev, b"vkDestroyPipelineCache\0")?,
             get_pipeline_cache_data: device_proc(gdpa, dev, b"vkGetPipelineCacheData\0")?,
+            merge_pipeline_caches: device_proc(gdpa, dev, b"vkMergePipelineCaches\0")?,
             create_query_pool: device_proc(gdpa, dev, b"vkCreateQueryPool\0")?,
             destroy_query_pool: device_proc(gdpa, dev, b"vkDestroyQueryPool\0")?,
             cmd_reset_query_pool: device_proc(gdpa, dev, b"vkCmdResetQueryPool\0")?,

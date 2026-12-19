@@ -1619,6 +1619,7 @@ pub struct VulkanAdapterInfo {
     pub compute_timestamp_valid_bits: u32,
     pub transfer_timestamp_valid_bits: u32,
     pub ray_tracing_supported: bool,
+    pub ray_tracing_pipeline_trace_rays_indirect: bool,
     pub rt_shader_group_handle_size: u32,
     pub rt_shader_group_base_alignment: u32,
     pub rt_shader_group_handle_alignment: u32,
@@ -1997,6 +1998,8 @@ pub(crate) fn inspect_physical_device(
         && has_ext("VK_KHR_ray_tracing_pipeline")
         && has_ext("VK_KHR_pipeline_library")
         && rt_pipe_feats.ray_tracing_pipeline == VK_TRUE;
+    let ray_tracing_pipeline_trace_rays_indirect =
+        ray_tracing_pipeline && rt_pipe_feats.ray_tracing_pipeline_trace_rays_indirect == VK_TRUE;
     let subgroup_size_control =
         vk13.subgroup_size_control == VK_TRUE || has_ext("VK_EXT_subgroup_size_control");
     let conditional_rendering =
@@ -2190,6 +2193,7 @@ pub(crate) fn inspect_physical_device(
         compute_timestamp_valid_bits,
         transfer_timestamp_valid_bits,
         ray_tracing_supported,
+        ray_tracing_pipeline_trace_rays_indirect,
         rt_shader_group_handle_size: if ray_tracing_pipeline {
             rt_pipe_props.shader_group_handle_size
         } else {
@@ -2907,6 +2911,8 @@ impl VulkanDevice {
         let mut rt_pipe_enable: VkPhysicalDeviceRayTracingPipelineFeaturesKHR = unsafe { zeroed() };
         rt_pipe_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
         rt_pipe_enable.ray_tracing_pipeline = VkBool32::from(rt_pipeline_enabled);
+        rt_pipe_enable.ray_tracing_pipeline_trace_rays_indirect =
+            VkBool32::from(adapter_info.ray_tracing_pipeline_trace_rays_indirect);
 
         let mut rq_enable: VkPhysicalDeviceRayQueryFeaturesKHR = unsafe { zeroed() };
         rq_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
@@ -3209,6 +3215,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_hardware_ray_query(&self) -> bool {
         self.adapter_info.ray_tracing_supported
+    }
+
+    #[must_use]
+    pub const fn supports_trace_rays_indirect(&self) -> bool {
+        self.adapter_info.ray_tracing_pipeline_trace_rays_indirect
     }
 
     #[must_use]

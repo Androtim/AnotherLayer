@@ -9,10 +9,11 @@
 //! Skips cleanly on headless CI runners without Vulkan or `VK_KHR_ray_tracing_pipeline`.
 
 use al_rhi::d3d12_vk_exec::{
-    pack_sbt_buffer, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecResolvedBinding,
-    D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs, D3d12ExecRtHitGroupSpec,
-    D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12VkExecutor, SbtAlignment, SbtRecord,
+    pack_sbt_buffer, D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec,
+    D3d12ExecResolvedBinding, D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
+    D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
+    D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12VkExecutor, SbtAlignment,
+    SbtRecord, VkTraceRaysIndirectCommandKHR,
 };
 use al_rhi::vulkan::VulkanDevice;
 
@@ -1599,4 +1600,441 @@ fn e2e_dxil_lib66_all_stages_to_vk_rt_pipeline_live() {
     assert_eq!(px[1], 9.0, "pixel (1,0) hit + AnyHit accept + Callable");
     assert_eq!(px[2], 12.0, "pixel (0,1) AnyHit ignore -> Miss + Callable");
     assert_eq!(px[3], 12.0, "pixel (1,1) Miss + Callable");
+}
+
+/// Builds a minimal SPIR-V 1.4 compute shader that writes
+/// `VkTraceRaysIndirectCommandKHR { width, height, depth }` into `binding = 0` (`uint[]`).
+fn build_write_indirect_rt_args_cs_spirv(width: u32, height: u32, depth: u32) -> Vec<u32> {
+    const OP_EXECUTION_MODE: u16 = 16;
+    const EXEC_GL_COMPUTE: u32 = 5;
+    const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+
+    let mut b = SpvBuilder::new();
+    let t_void = b.alloc_id();
+    let t_fn = b.alloc_id();
+    let t_u32 = b.alloc_id();
+    let t_i32 = b.alloc_id();
+    let t_rtarr = b.alloc_id();
+    let t_ssbo = b.alloc_id();
+    let t_ptr_ssbo = b.alloc_id();
+    let t_ptr_elem = b.alloc_id();
+    let v_ssbo = b.alloc_id();
+    let c_i0 = b.alloc_id();
+    let c_u0 = b.alloc_id();
+    let c_u1 = b.alloc_id();
+    let c_u2 = b.alloc_id();
+    let c_w = b.alloc_id();
+    let c_h = b.alloc_id();
+    let c_d = b.alloc_id();
+    let fn_main = b.alloc_id();
+    let entry_lbl = b.alloc_id();
+    let p0 = b.alloc_id();
+    let p1 = b.alloc_id();
+    let p2 = b.alloc_id();
+
+    b.emit(OP_CAPABILITY, &[CAP_SHADER]);
+    b.emit(OP_MEMORY_MODEL, &[ADDR_LOGICAL, MEM_GLSL450]);
+    b.emit_entry_point(EXEC_GL_COMPUTE, fn_main, "main", &[v_ssbo]);
+    b.emit(OP_EXECUTION_MODE, &[fn_main, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+
+    b.emit(OP_DECORATE, &[t_rtarr, DEC_ARRAY_STRIDE, 4]);
+    b.emit(OP_MEMBER_DECORATE, &[t_ssbo, 0, DEC_OFFSET, 0]);
+    b.emit(OP_DECORATE, &[t_ssbo, DEC_BLOCK]);
+    b.emit(OP_DECORATE, &[v_ssbo, DEC_DESCRIPTOR_SET, 0]);
+    b.emit(OP_DECORATE, &[v_ssbo, DEC_BINDING, 0]);
+
+    b.emit(OP_TYPE_VOID, &[t_void]);
+    b.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+    b.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+    b.emit(OP_TYPE_INT, &[t_i32, 32, 1]);
+    b.emit(OP_TYPE_RUNTIME_ARRAY, &[t_rtarr, t_u32]);
+    b.emit(OP_TYPE_STRUCT, &[t_ssbo, t_rtarr]);
+    b.emit(OP_TYPE_POINTER, &[t_ptr_ssbo, SC_STORAGE_BUFFER, t_ssbo]);
+    b.emit(OP_TYPE_POINTER, &[t_ptr_elem, SC_STORAGE_BUFFER, t_u32]);
+
+    b.emit(OP_CONSTANT, &[t_i32, c_i0, 0]);
+    b.emit(OP_CONSTANT, &[t_u32, c_u0, 0]);
+    b.emit(OP_CONSTANT, &[t_u32, c_u1, 1]);
+    b.emit(OP_CONSTANT, &[t_u32, c_u2, 2]);
+    b.emit(OP_CONSTANT, &[t_u32, c_w, width]);
+    b.emit(OP_CONSTANT, &[t_u32, c_h, height]);
+    b.emit(OP_CONSTANT, &[t_u32, c_d, depth]);
+
+    b.emit(OP_VARIABLE, &[t_ptr_ssbo, v_ssbo, SC_STORAGE_BUFFER]);
+
+    b.emit(OP_FUNCTION, &[t_void, fn_main, 0, t_fn]);
+    b.emit(OP_LABEL, &[entry_lbl]);
+    b.emit(OP_ACCESS_CHAIN, &[t_ptr_elem, p0, v_ssbo, c_i0, c_u0]);
+    b.emit(OP_STORE, &[p0, c_w]);
+    b.emit(OP_ACCESS_CHAIN, &[t_ptr_elem, p1, v_ssbo, c_i0, c_u1]);
+    b.emit(OP_STORE, &[p1, c_h]);
+    b.emit(OP_ACCESS_CHAIN, &[t_ptr_elem, p2, v_ssbo, c_i0, c_u2]);
+    b.emit(OP_STORE, &[p2, c_d]);
+    b.emit(OP_RETURN, &[]);
+    b.emit(OP_FUNCTION_END, &[]);
+    b.finish()
+}
+
+#[test]
+fn lavapipe_dispatch_rays_indirect_from_compute_matches_hit_miss_pixels() {
+    let Ok(dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+        eprintln!("[e2e_rt_indirect] SKIP: no Vulkan ICD available");
+        return;
+    };
+    let info = dev.adapter_info().clone();
+    if !dev.supports_trace_rays_indirect() {
+        eprintln!(
+            "[e2e_rt_indirect] SKIP: adapter `{}` lacks rayTracingPipelineTraceRaysIndirect",
+            info.device_name
+        );
+        return;
+    }
+
+    let mut exec = D3d12VkExecutor::new(dev).expect("executor init");
+
+    let rg_bindings = vec![
+        D3d12ExecShaderBindingSpec {
+            kind: 11, // AccelerationStructure
+            register: 0,
+            space: 0,
+            spirv_binding: 0,
+        },
+        D3d12ExecShaderBindingSpec {
+            kind: 4, // StructuredUav (StorageBuffer)
+            register: 0,
+            space: 0,
+            spirv_binding: 1,
+        },
+    ];
+    let pso_spec = D3d12ExecRtPsoSpec {
+        id: 28801,
+        shaders: vec![
+            D3d12ExecRtShaderSpec {
+                export_name: "RayGen".to_owned(),
+                stage: D3d12ExecRtShaderStage::RayGeneration,
+                spirv: build_raygen_spirv(),
+                bindings: rg_bindings.clone(),
+            },
+            D3d12ExecRtShaderSpec {
+                export_name: "Miss".to_owned(),
+                stage: D3d12ExecRtShaderStage::Miss,
+                spirv: build_payload_writer_spirv(EXEC_MISS_KHR, MISS_COLOR_RGBA),
+                bindings: Vec::new(),
+            },
+            D3d12ExecRtShaderSpec {
+                export_name: "ClosestHit".to_owned(),
+                stage: D3d12ExecRtShaderStage::ClosestHit,
+                spirv: build_payload_writer_spirv(EXEC_CLOSEST_HIT_KHR, HIT_COLOR_RGBA),
+                bindings: Vec::new(),
+            },
+        ],
+        hit_groups: vec![D3d12ExecRtHitGroupSpec {
+            name: "TriHitGroup".to_owned(),
+            group_type: 0,
+            closest_hit_export: Some("ClosestHit".to_owned()),
+            any_hit_export: None,
+            intersection_export: None,
+        }],
+        max_recursion_depth: 1,
+    };
+
+    let cs_pso = D3d12ExecComputePsoSpec {
+        id: 28802,
+        cs_spirv: build_write_indirect_rt_args_cs_spirv(2, 2, 1),
+        bindings: vec![D3d12ExecShaderBindingSpec {
+            kind: 4, // StructuredUav (StorageBuffer)
+            register: 0,
+            space: 0,
+            spirv_binding: 0,
+        }],
+    };
+
+    let handles = exec
+        .ensure_rt_pso(&pso_spec)
+        .expect("create VK_KHR_ray_tracing_pipeline PSO");
+    let align = SbtAlignment::from_adapter_props(
+        info.rt_shader_group_handle_size,
+        info.rt_shader_group_handle_alignment,
+        info.rt_shader_group_base_alignment,
+    );
+    let (sbt_bytes, sbt_layout) = pack_sbt_buffer(
+        align,
+        SbtRecord::handle_only(&handles["RayGen"]),
+        &[SbtRecord::handle_only(&handles["Miss"])],
+        &[SbtRecord::handle_only(&handles["TriHitGroup"])],
+        &[],
+    )
+    .expect("pack SBT buffer");
+
+    let verts: [f32; 9] = [0.0, 0.0, 1.0, 2.0, 0.0, 1.0, 0.0, 2.0, 1.0];
+    let vb_bytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tri_spec = [D3d12ExecRtTriangleGeomSpec {
+        vertex_res_id: 1,
+        vertex_offset: 0,
+        vertex_count: 3,
+        vertex_stride: 12,
+        vertex_format: 6,
+        index_res_id: None,
+        index_offset: 0,
+        index_count: 0,
+        index_format: 0,
+        opaque: true,
+    }];
+    let blas_info = exec
+        .query_rt_as_prebuild_info(false, &tri_spec, 0)
+        .expect("BLAS prebuild info");
+    let tlas_info = exec
+        .query_rt_as_prebuild_info(true, &[], 1)
+        .expect("TLAS prebuild info");
+
+    let mut inst_bytes = [0u8; 64];
+    for (i, val) in [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        inst_bytes[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    inst_bytes[48..52].copy_from_slice(&(0xFFu32 << 24).to_le_bytes());
+
+    let init_out: Vec<u8> = [SENTINEL_INIT; 4]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let zero_args = [0u8; std::mem::size_of::<VkTraceRaysIndirectCommandKHR>()];
+
+    let resources = vec![
+        D3d12ExecResourceSpec {
+            id: 1,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: true,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 2,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: blas_info.result_data_max_size_bytes.max(4096),
+                is_upload: false,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 3,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: tlas_info.result_data_max_size_bytes.max(4096),
+                is_upload: false,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 4,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: blas_info
+                    .scratch_data_size_bytes
+                    .max(tlas_info.scratch_data_size_bytes)
+                    .max(65536),
+                is_upload: false,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 5,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: true,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 6,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: sbt_layout.total_bytes.max(256),
+                is_upload: true,
+                is_readback: false,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 7,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: true,
+                is_readback: true,
+            },
+            placed_heap: None,
+        },
+        D3d12ExecResourceSpec {
+            id: 8,
+            kind: D3d12ExecResourceKind::Buffer {
+                size_bytes: 256,
+                is_upload: true,
+                is_readback: true,
+            },
+            placed_heap: None,
+        },
+    ];
+
+    let rt_bindings = vec![
+        D3d12ExecBoundSlot {
+            spirv_binding: 0,
+            kind: 11,
+            stages: 0x0000_3F00,
+            payload: D3d12ExecResolvedBinding::AccelerationStructure {
+                resource_id: 3,
+                offset: 0,
+            },
+        },
+        D3d12ExecBoundSlot {
+            spirv_binding: 1,
+            kind: 4,
+            stages: 0x0000_3F00,
+            payload: D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: 7,
+                offset: 0,
+                size: 16,
+            },
+        },
+    ];
+
+    let cmds = vec![
+        // GPU compute shader writes VkTraceRaysIndirectCommandKHR { 2, 2, 1 } into buffer 8.
+        D3d12ExecCommand::Dispatch {
+            pso_id: 28802,
+            bindings: vec![D3d12ExecBoundSlot {
+                spirv_binding: 0,
+                kind: 4,
+                stages: 0x0000_0020, // VK_SHADER_STAGE_COMPUTE_BIT
+                payload: D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: 8,
+                    offset: 0,
+                    size: 16,
+                },
+            }],
+            x: 1,
+            y: 1,
+            z: 1,
+        },
+        D3d12ExecCommand::BuildRaytracingAs {
+            dst_res_id: 2,
+            dst_offset: 0,
+            scratch_res_id: 4,
+            scratch_offset: 0,
+            inputs: D3d12ExecRtAsInputs::BottomLevelTriangles(tri_spec.to_vec()),
+        },
+        D3d12ExecCommand::BuildRaytracingAs {
+            dst_res_id: 3,
+            dst_offset: 0,
+            scratch_res_id: 4,
+            scratch_offset: 0,
+            inputs: D3d12ExecRtAsInputs::TopLevelInstances {
+                instance_buf_id: 5,
+                instance_buf_offset: 0,
+                instance_count: 1,
+                instance_blas_targets: vec![(2, 0)],
+            },
+        },
+        D3d12ExecCommand::DispatchRaysIndirect {
+            pso_id: 28801,
+            bindings: rt_bindings.clone(),
+            raygen: sbt_layout.raygen.to_dispatch_region(6),
+            miss: sbt_layout.miss.to_dispatch_region(6),
+            hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+            callable: sbt_layout.callable.to_dispatch_region(6),
+            arg_buf_id: 8,
+            arg_offset: 0,
+        },
+    ];
+
+    let out = exec
+        .execute_batch(
+            &resources,
+            &[
+                (1, &vb_bytes),
+                (5, &inst_bytes),
+                (6, &sbt_bytes),
+                (7, &init_out),
+                (8, &zero_args),
+            ],
+            &[(7, 16), (8, 12)],
+            &[],
+            &[cs_pso],
+            &cmds,
+            None,
+        )
+        .expect("execute live DispatchRaysIndirect batch");
+
+    let args_rb = &out.readback_buffers[1].1;
+    assert_eq!(u32::from_le_bytes(args_rb[0..4].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(args_rb[4..8].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(args_rb[8..12].try_into().unwrap()), 1);
+
+    let raw = &out.readback_buffers[0].1;
+    let px = [
+        u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+        u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+    ];
+    eprintln!(
+        "[e2e_rt_indirect] device=`{}` pixels=[{:#x}, {:#x}, {:#x}, {:#x}]",
+        info.device_name, px[0], px[1], px[2], px[3]
+    );
+    assert_eq!(px[0], HIT_COLOR_RGBA, "pixel (0,0) must hit");
+    assert_eq!(px[1], HIT_COLOR_RGBA, "pixel (1,0) must hit");
+    assert_eq!(px[2], HIT_COLOR_RGBA, "pixel (0,1) must hit");
+    assert_eq!(px[3], MISS_COLOR_RGBA, "pixel (1,1) must miss");
+
+    // Verify unaligned arg_offset is rejected safely without crashing.
+    let bad_align_err = exec
+        .execute_batch(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::DispatchRaysIndirect {
+                pso_id: 28801,
+                bindings: rt_bindings.clone(),
+                raygen: sbt_layout.raygen.to_dispatch_region(6),
+                miss: sbt_layout.miss.to_dispatch_region(6),
+                hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+                callable: sbt_layout.callable.to_dispatch_region(6),
+                arg_buf_id: 8,
+                arg_offset: 2,
+            }],
+            None,
+        )
+        .expect_err("unaligned DispatchRaysIndirect arg_offset must fail");
+    assert_eq!(bad_align_err.kind(), al_core::ErrorKind::InvalidInput);
+
+    // Verify out-of-bounds arg_offset is rejected safely.
+    let oob_err = exec
+        .execute_batch(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[D3d12ExecCommand::DispatchRaysIndirect {
+                pso_id: 28801,
+                bindings: rt_bindings,
+                raygen: sbt_layout.raygen.to_dispatch_region(6),
+                miss: sbt_layout.miss.to_dispatch_region(6),
+                hit_group: sbt_layout.hit_group.to_dispatch_region(6),
+                callable: sbt_layout.callable.to_dispatch_region(6),
+                arg_buf_id: 8,
+                arg_offset: 252,
+            }],
+            None,
+        )
+        .expect_err("out-of-bounds DispatchRaysIndirect arg_offset must fail");
+    assert_eq!(oob_err.kind(), al_core::ErrorKind::InvalidInput);
 }

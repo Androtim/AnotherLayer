@@ -1266,6 +1266,16 @@ pub enum D3d12ExecCommand {
         height: u32,
         depth: u32,
     },
+    DispatchRaysIndirect {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        raygen: D3d12ExecRtDispatchTableRegion,
+        miss: D3d12ExecRtDispatchTableRegion,
+        hit_group: D3d12ExecRtDispatchTableRegion,
+        callable: D3d12ExecRtDispatchTableRegion,
+        arg_buf_id: u64,
+        arg_offset: u64,
+    },
 }
 
 /// Resolved query payload written back to a D3D12 destination readback buffer.
