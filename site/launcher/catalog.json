@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-19T01:10:00Z",
+  "updated_at": "2026-12-19T18:30:00Z",
   "latest": {
     "core": {
       "version": "Build 3",
       "tag": "build-3",
       "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
-      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity."
+      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep is underway on main (HEAD 4779555)."
     },
     "launcher": {
-      "version": "0.1.3-alpha.1",
-      "tag": "v0.1.3-alpha.1",
-      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.3-alpha.1",
-      "notes": "Adds Run App working-directory fix, live stdout/stderr launch logs with Stop/Copy buttons, dynamic Build 3 headers, 1-click SHA-256 installs, and fixed Windows TLS banners."
+      "version": "0.1.4-alpha.1",
+      "tag": "v0.1.4-alpha.1",
+      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.4-alpha.1",
+      "notes": "Adds latest Build 3 & Launcher v0.1.4 polish, live stdout/stderr launch logs, Run App working-directory support, 1-click SHA-256 installs, and dynamic catalog sync across 15 verified GPUs."
     },
     "layerbench": {
       "version": "0.4.1",
@@ -22,13 +22,13 @@
   },
   "banners": [
     {
-      "id": "build3-launch-2026-12",
+      "id": "build3-launcher-v014-15gpus-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Build 3 & Launcher v0.1.3 Out Now",
-      "message": "AnotherLayer Build 3 adds H.264 High, Opus, lossy WebP, Linux keyboard + 3D parity, and 397 live Linux tools. Launcher v0.1.3 adds Run App live logs and working-directory fixes!",
-      "cta_label": "Build 3 Release Notes",
-      "cta_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
+      "title": "Build 3 & Launcher v0.1.4 Out Now · 15 Verified GPUs",
+      "message": "Tested across 15 verified GPUs from NVIDIA, AMD, and Intel Arc! Build 3 is the current public alpha while Build 4 prep advances with 1,090 live Linux Win64 CLI tools, 21 desktop GUI apps, 10-bit P010 codecs + HDR10 tone-mapping, and 68 merged community PRs.",
+      "cta_label": "Launcher v0.1.4 Release",
+      "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.4-alpha.1",
       "dismissible": true,
       "min_launcher_version": null,
       "max_launcher_version": null,

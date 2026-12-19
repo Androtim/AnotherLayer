@@ -2880,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Build 3 & Launcher v0.1.3 are out now! Phase 1 (M0-M9) plus Phase 2 stages M10, M11, and M14 (Heavy Apps & Smoothness) are complete. 397 unmodified Windows tools now run live on Linux (Batches 1-21), native Linux 3D passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, @Duty188 landed full Wayland/X11/XWayland keyboard and Unicode text input (PRs #75-#77, 64 merged community PRs total), built-from-scratch H.264 Baseline/Main/High video, Opus (RFC 6716 / Ogg + WebM), AAC-LC, XAudio2, lossy + lossless WebP/TIFF/ICO, DirectWrite/Direct2D, and oleaut32 are landed, and 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified.";
+      "Build 3 & Launcher v0.1.4 are live while Build 4 prep advances on HEAD 4779555! 1,090 unmodified Windows CLI tools and 21 desktop GUI apps now run live on Linux (incl. Alacritty, Lite-XL, Neovide, WezTerm -- /bin/sh, Lapce, objdiff, JereIDE, Rio with pure-Rust MSVCP140.dll, FlashTester, Oculante, Ferrite, SpotiFast, and GridCraft). All four major video codecs decode 8-bit & 10-bit P010 with HDR10/HLG BT.2020-to-BT.709 tone-mapping and MP4/WebM HDR metadata, Opus RFC 6716 hits +0.98 Hybrid/SILK and +0.91 CELT, 37,724 deterministic fuzz cases pass across all 6 crates (0 external crates), 68 community PRs are merged (incl. PR #78 live Linux IXAudio2 and PRs #79-#81), and 15 GPUs across NVIDIA, AMD (incl. vl4d RX 6800 at 279.67 FPS + 30-min soak PASS), and Intel Arc are verified.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -3016,28 +3016,28 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "397 unique unmodified Windows command-line tools (Batches 1-21, including Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, wizer, xurls, minijinja-cli, resvg, gocloc, gzip, and crlfuzz) run live on Linux without Wine or Proton. Native Linux 3D now passes 26/26 bgfx demos, LayerBench 102/102, D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender (VK_EXT_mesh_shader), and Godot 4.8 D3D12 on llvmpipe, alongside Wayland/X11 resizing, relative mouse input (PR #74), full Wayland/X11/XWayland XKB keyboard and Unicode text input (PRs #75-#77 by @Duty188, 64 merged PRs), controller keystrokes, and rumble.",
+      desc: "1,090 unique unmodified Windows CLI tools and 21 pixel-verified desktop GUI apps run live on Linux without Wine or Proton (incl. Alacritty, Lite-XL, Neovide, WezTerm -- /bin/sh, Lapce, objdiff, JereIDE, Rio with pure-Rust MSVCP140.dll, FlashTester, Oculante, Ferrite, SpotiFast, and GridCraft). Backed by ConPTY/WGL/GDI32/X11+Wayland presentation, live Linux IXAudio2 playback (PR #78), full XKB keyboard & mouse input (PRs #74-#77), and SEH/keyboard lock (PR #81): 68 merged community PRs total.",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-from-scratch media, 2D, and COM stack (zero external crates): bit-exact H.264 Baseline, Main & High Profile video (CABAC, B-slices, 8x8 DCT, custom scaling lists; 0 differing bytes), Opus (RFC 6716 / Ogg + WebM, SILK/Hybrid/CELT + exact Ogg end-trimming), real AAC-LC, Vorbis, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio mixer, WIC ICO/CUR, TIFF, lossy + lossless WebP (VP8 + VP8L + ALPH), PNG, JPEG, GIF, DirectWrite + TrueType glyph rasterizer, Direct2D DrawText, and oleaut32.dll. Next up: HEVC and AV1 video decoding.",
+      desc: "Built-from-scratch pure-Rust stack (zero external crates): bit-exact 8-bit & 10-bit P010 decoding across all four major video codecs (H.264 High10, HEVC Main10, VP9 Profile 2, AV1 10-bit), HDR10 (PQ ST.2084) / HLG BT.2020-to-BT.709 tone-mapping and MP4/WebM HDR metadata, IMFDXGIDeviceManager/IMFDXGIBuffer, multi-track A/V seek/sync, Opus RFC 6716 precision (+0.98 Hybrid/SILK, +0.91 CELT), bcrypt.dll asymmetric crypto, Direct2D radial gradients/AA/clips, and DirectWrite OS font discovery.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
       status: "pass",
       badgeText: "Done",
-      desc: "Complete: LayerBench v0.4.1 Heavy beats native DirectX 12 at every resolution from 720p to 4K (74.7 vs 67.5 FPS at 4K) and at 80% VRAM load (66.1 vs 65.7 FPS median), Godot 4.8 matches Windows across shadows, MSAA 4x, FSR2, VoxelGI, SubViewports, and compute shaders, 4 MiB fence-gated slabs cut leftover memory by 29%, and hardware GPU timestamps keep timing accurate.",
+      desc: "Complete with Lavapipe subrect clear fix (#241). On the latest Pre-Build 4 RTX 4060 Ti check (Entry #242), LayerBench v0.4.1 passes 102/102 (SSIM 0.9996): Standard 4K hits 682.1 vs 396.8 FPS (+72% vs native D3D12), Heavy 1440p hits 98.3 vs 94.1 FPS, and Heavy 4K sits at 56.4 vs 68.8 FPS (82% of native). Historical #160 warm medians stay documented separately.",
     },
     {
       id: "M15",
-      title: "First Public Beta",
-      status: "pending",
-      badgeText: "Upcoming",
-      desc: "Our first broadly usable beta release, now backed by AnotherLayer Launcher v0.1.3 (Run App live logs & working-directory support, 1-click SHA-256 installs, maximized launch, fixed Windows TLS banners), an opt-in plugin system, live catalog (/launcher/catalog.json), inline Engineering Handbook (/handbook/), beginner hardware testing guide, and 14 verified GPUs (including Intel Arc B580 and B390 handheld).",
+      title: "Security & First Public Beta",
+      status: "in_progress",
+      badgeText: "In Progress",
+      desc: "37,724 deterministic mutation fuzz cases across all 6 workspace crates with zero panics and zero external crates. Backed by AnotherLayer Launcher v0.1.4-alpha.1 (plus Launcher PR #2), live remote catalog (/launcher/catalog.json), Engineering Handbook Rev 3.8 (/handbook/), beginner hardware testing guide, and 15 verified GPUs across NVIDIA, AMD (incl. vl4d RX 6800 at 279.67 FPS + 30-min soak PASS), and Intel Arc.",
     },
   ];
 

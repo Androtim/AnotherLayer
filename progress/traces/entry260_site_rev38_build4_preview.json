@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "entry": 260,
+  "milestone": "M15",
+  "title": "Fresh Local Preview: anotherlayer.dev + Engineering Notebook Rev 3.8 + ROADMAP_STATUS + Build 4 Prep",
+  "date_utc": "2026-12-19",
+  "branch": "entry260-site-rev38-build4-preview",
+  "head_synced_from": "4779555",
+  "local_preview_only": true,
+  "note": "Repo website directory is site/ (served as anotherlayer.dev). No push, no deploy, no release published, and zero Rust crate edits.",
+  "files_updated": [
+    "site/index.html",
+    "site/app.js",
+    "site/sitemap.xml",
+    "site/launcher/catalog.json",
+    "site/progress/index.html",
+    "site/progress/tracker.js",
+    "progress/ROADMAP_STATUS.md",
+    "README.md",
+    "docs/ENGINEERING_NOTEBOOK.md",
+    "docs/notebook/handbook.html",
+    "docs/notebook/milestone_summary.html",
+    "docs/ENGINEERING_NOTEBOOK.pdf",
+    "docs/MILESTONE_SUMMARY.pdf",
+    "progress/traces/entry260_site_rev38_build4_preview.json"
+  ],
+  "verified_headline_stats": {
+    "head_commit": "4779555",
+    "public_alpha_core_release": "Build 3 (kept until Build 4 ships)",
+    "launcher_release": "v0.1.4-alpha.1",
+    "external_crates_in_cargo_lock": 0,
+    "merged_community_prs": 68,
+    "verified_real_gpus": 15,
+    "m12_live_linux_cli_tools": 1090,
+    "m12_live_linux_gui_apps": 21,
+    "m13_10bit_p010_codecs": [
+      "H.264 High10",
+      "HEVC Main10",
+      "VP9 Profile 2",
+      "AV1 10-bit"
+    ],
+    "m13_hdr_tonemapping": "HDR10 (PQ ST.2084) / HLG BT.2020-to-BT.709 + MP4/WebM metadata",
+    "m13_opus_exact_sample_counts": "36/36",
+    "m15_deterministic_fuzz_cases": {
+      "al_hle_entry250": 5872,
+      "al_loader_al_shader_entry253": 5621,
+      "al_rhi_al_runtime_al_bench_entry255": 26231,
+      "total_across_6_crates": 37724
+    },
+    "entry242_rtx4060ti_layerbench_v041": {
+      "checks": "102/102",
+      "ssim": 0.9996,
+      "standard_4k_rt_off_fps": { "anotherlayer": 682.1, "native_d3d12": 396.8, "pct_of_native": 172 },
+      "heavy_1440p_rt_on_fps": { "anotherlayer": 98.3, "native_d3d12": 94.1, "pct_of_native": 104 },
+      "heavy_4k_rt_on_fps": { "anotherlayer": 56.4, "native_d3d12": 68.8, "pct_of_native": 82 }
+    }
+  },
+  "pdf_outputs": {
+    "engineering_notebook_pdf_bytes": 485967,
+    "engineering_notebook_pages": 12,
+    "milestone_summary_pdf_bytes": 230666,
+    "milestone_summary_pages": 3,
+    "revision": "3.8"
+  },
+  "preview_screenshots_dir": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\preview_260"
+}

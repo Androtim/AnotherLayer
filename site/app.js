@@ -52,13 +52,25 @@
     });
   }
 
-  // Showcase View Switchers (v0.4.1 Heavy, v0.4.1 80% VRAM, v0.3.0 HUD, v0.3.0 4K)
+  // Showcase View Switchers (Entry #242 Standard & Heavy, Entry #160 Heavy Median & 80% VRAM, v0.3.0 4K)
   var views = {
+    'v04-std-242': {
+      src: './assets/layerbench-4k.png',
+      alt: 'LayerBench v0.4.1 Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti (SSIM 0.9996)',
+      heroCaption: 'Standard 4K RT OFF scene inside AnotherLayer on RTX 4060 Ti (Entry #242, 682.1 vs 396.8 FPS native D3D12, +72%).',
+      benchCaption: 'Pre-Build 4 RTX 4060 Ti Standard RT OFF run (Entry #242, 102/102 checks, SSIM 0.9996). 4K reaches 682.1 FPS vs 396.8 FPS native D3D12 (+72%).'
+    },
+    'v04-heavy-242': {
+      src: './assets/layerbench-v04-heavy.jpg',
+      alt: 'LayerBench v0.4.1 Heavy Citadel scene with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA',
+      heroCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer (2.28M triangles, 32 point lights, ray-traced shadows, reflections, and fog).',
+      benchCaption: 'Pre-Build 4 RTX 4060 Ti Heavy RT ON single-run capture (Entry #242, 102/102 checks, SSIM 0.9996). 1440p hits 98.3 vs 94.1 FPS; 4K sits at 56.4 vs 68.8 FPS (82% of native D3D12).'
+    },
     'v04-heavy': {
       src: './assets/layerbench-v04-heavy.jpg',
       alt: 'LayerBench v0.4.1 Heavy Citadel scene with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA',
       heroCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer (2.28M triangles, 32 point lights, ray-traced shadows, reflections, and fog).',
-      benchCaption: 'Heavy Citadel 3D stress scene inside AnotherLayer on RTX 4060 Ti. Median speed beats native Windows DirectX 12 at every resolution from 720p to 4K.'
+      benchCaption: 'Historical Entry #160 3-run warm median on RTX 4060 Ti (VRAM target off). Kept alongside the newer single-run Entry #242 capture for transparency.'
     },
     'v04-vram80': {
       src: './assets/layerbench-v04-hud.jpg',
@@ -140,16 +152,130 @@
   });
 
   var benchCharts = {
-    'v04-heavy': {
-      title: 'RTX 4060 Ti Scaling (v0.4.1 Heavy)',
-      badge: 'Beats Native DX12 \u00B7 Entry #160/#169',
+    'v04-std-242': {
+      title: 'RTX 4060 Ti Standard RT OFF (Entry #242)',
+      badge: '+72% at 4K \u00B7 102/102 PASS',
       badgeClass: 'bench-badge bench-badge-emerald',
-      sub: 'Median of 3 warm runs with VRAM target off. AnotherLayer beats native Windows DirectX 12 at every tested resolution.',
+      sub: 'Latest Pre-Build 4 hardware verification (Entry #242) with LayerBench v0.4.1 Standard preset (RT OFF). Switch to Heavy (#242) for honest ray-traced numbers.',
       legend: [
         { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
         { cls: 'swatch-slate', label: 'Native Windows DX12' }
       ],
-      note: '4K 1% low: 67.7 FPS (vs 64.7 native) | 4K GPU time: 12.38 ms (vs 13.91 ms native). Source: Entry #160 trace (re-verified in Entry #169).',
+      note: '4K 1% low: 666.4 FPS (vs 390.7 native) | 4K GPU time: 1.12 ms (vs 2.33 ms native). Source: Entry #242 Pre-Build 4 trace (SSIM 0.9996).',
+      rows: [
+        {
+          res: '720p',
+          dims: '1280 x 720',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 100.0, val: '2,595.0 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 98.0, val: '2,543.6 FPS' }
+          ],
+          delta: '102%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1080p',
+          dims: '1920 x 1080',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 71.4, val: '1,853.1 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 56.4, val: '1,464.0 FPS' }
+          ],
+          delta: '127%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1440p',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 48.0, val: '1,246.6 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 32.7, val: '849.5 FPS' }
+          ],
+          delta: '147%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '4K',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 26.3, val: '682.1 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 15.3, val: '396.8 FPS' }
+          ],
+          delta: '172%',
+          deltaNeutral: false,
+          meta: '1% low 666.4 FPS \u00B7 1.12 ms GPU'
+        }
+      ]
+    },
+    'v04-heavy-242': {
+      title: 'RTX 4060 Ti Heavy RT ON (Entry #242)',
+      badge: 'Honest Single-Run \u00B7 82% at 4K',
+      badgeClass: 'bench-badge bench-badge-neutral',
+      sub: 'Latest Pre-Build 4 single-run capture (Entry #242) with full ray tracing ON. 1440p is ahead of native DX12; 720p, 1080p, and 4K trail native on this capture.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K 1% low: 49.6 FPS (vs 67.3 native) | 4K GPU time: 16.81 ms (vs 13.75 ms native). Source: Entry #242 Pre-Build 4 trace (102/102 PASS, SSIM 0.9996).',
+      rows: [
+        {
+          res: '720p',
+          dims: '1280 x 720',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 55.3, val: '143.5 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 100.0, val: '259.3 FPS' }
+          ],
+          delta: '55%',
+          deltaNeutral: true,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1080p',
+          dims: '1920 x 1080',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 30.6, val: '79.3 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 55.5, val: '144.0 FPS' }
+          ],
+          delta: '55%',
+          deltaNeutral: true,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '1440p',
+          dims: '2560 x 1440',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 37.9, val: '98.3 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 36.3, val: '94.1 FPS' }
+          ],
+          delta: '104%',
+          deltaNeutral: false,
+          meta: 'vs Native DX12'
+        },
+        {
+          res: '4K',
+          dims: '3840 x 2160',
+          tracks: [
+            { tag: 'AL', cls: 'bar-cobalt', pct: 21.8, val: '56.4 FPS' },
+            { tag: 'DX12', cls: 'bar-slate', pct: 26.5, val: '68.8 FPS' }
+          ],
+          delta: '82%',
+          deltaNeutral: true,
+          meta: '1% low 49.6 FPS \u00B7 16.81 ms GPU'
+        }
+      ]
+    },
+    'v04-heavy': {
+      title: 'RTX 4060 Ti Heavy Warm Median (Entry #160)',
+      badge: 'Historical 3-Run Median \u00B7 #160/#169',
+      badgeClass: 'bench-badge bench-badge-neutral',
+      sub: 'Historical median of 3 warm runs with VRAM target off (Entry #160). See Heavy (#242) for the latest single-run capture where 4K is 56.4 vs 68.8 FPS.',
+      legend: [
+        { cls: 'swatch-cobalt', label: 'AnotherLayer (Vulkan 1.4)' },
+        { cls: 'swatch-slate', label: 'Native Windows DX12' }
+      ],
+      note: '4K 1% low: 67.7 FPS (vs 64.7 native) | 4K GPU time: 12.38 ms (vs 13.91 ms native). Source: Historical Entry #160 trace (re-verified in Entry #169).',
       rows: [
         {
           res: '720p',
@@ -393,10 +519,10 @@
     if (requestedBench && benchCharts[requestedBench]) {
       setShowcaseView('bench', requestedBench);
     } else {
-      renderBenchChart('v04-heavy');
+      renderBenchChart('v04-std-242');
     }
   } catch (e) {
-    renderBenchChart('v04-heavy');
+    renderBenchChart('v04-std-242');
   }
 
   // Copy CLI Commands
