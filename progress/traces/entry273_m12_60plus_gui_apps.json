@@ -1,0 +1,362 @@
+{
+  "schema_version": 1,
+  "entry": 273,
+  "date": "2026-12-19",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry273-m12-60plus-gui-apps-and-gpui",
+  "title": "M12: Zed GPUI Retest and 61 Live Unmodified Win64 Desktop GUI Apps on Linux (52 -> 61)",
+  "summary": "Retested Zed GPUI (GitHalo.exe v0.10.8, Apache-2.0) after Entry #270 landed IDWriteFactory1..5, IDWriteFontFallback, IDWriteFontSet, and IDWriteFontFace3: DirectWriteTextSystem now passes cleanly, static imports reached 408/408 (100.0%, 0 unresolved), and wiring CLSID_DragDropHelper/IDropTargetHelper pushed GPUI from 246 to 884 HLE calls up to DXGI adapter lookup (0x887A0002). Added crates/al-hle/src/win64_os_ext/gui_apps_batch7.rs (39 sandboxed pure-Rust exports across dcomp, mscms, winmm, kernel32, vcruntime140, ucrtbase, gdi32, and combase), wired al_hle::audio_wasapi::try_co_create_mmdevice_enumerator and try_co_create_drop_target_helper into hle_ole_co_create_instance in linux64_exec.rs, and hardened read_current_framebuffer_rgba in wgl_linux_bridge.rs to bind read FBO 0 and temporarily reset GL_PACK_* / GL_PIXEL_PACK_BUFFER state during PNG readback. Grew live pixel-verified unmodified strictly permissive Win64 desktop GUI apps on Linux (no Wine, no Proton) from 52 to 61 (+9 apps across CAD, photo editing, non-destructive RAW developer, DAW/audio workstation, motion graphics, acoustic spectrum analyser, VIM file manager, SVG plotter viewer, and raylib block programming IDE).",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch7.rs"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/ole32.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "strict_license_policy": {
+    "allowed_spdx": [
+      "MIT",
+      "Apache-2.0",
+      "Zlib",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense"
+    ],
+    "verified_direct_license_headers": [
+      "chobitsX/githalo@v0.10.8/LICENSE (Apache-2.0)",
+      "patryk-ku/spek-rs@v0.3.3/LICENSE (MIT)",
+      "houqp/kiorg@v1.7.1/LICENSE (MIT)",
+      "storytold/cadcraft@v0.22.1/LICENSE-APACHE (Apache-2.0)",
+      "abey79/vsvg@v0.5.0/LICENSE (MIT)",
+      "storytold/lightcraft@v0.23.0/LICENSE-APACHE (Apache-2.0)",
+      "Grisshink/scrap@v0.6.1-beta/LICENSE (Zlib)",
+      "storytold/soundcraft@v0.21.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/effectcraft@v0.26.0/LICENSE-APACHE (Apache-2.0)",
+      "storytold/photocraft@v0.24.6/LICENSE-APACHE (Apache-2.0)",
+      "IWES-LUH/sdof_dynamics@1.0.1/LICENSE (MIT)",
+      "storytold/filmcraft@v0.21.1/LICENSE-APACHE (Apache-2.0)",
+      "RustWTM/RustWTM@v0.42.3/LICENSE (MIT)",
+      "aiekick/ImGuiFileDialog@v0.6.8/LICENSE (MIT)"
+    ],
+    "temp_dir_cleaned": "/tmp/al_entry273"
+  },
+  "gpui_retest": {
+    "app": "GitHalo.exe",
+    "repo": "https://github.com/chobitsX/githalo",
+    "version": "v0.10.8",
+    "spdx_license": "Apache-2.0",
+    "pe_file_bytes": 39281664,
+    "size_of_image_bytes": 39297024,
+    "static_imports_before": "407/408 (unresolved=1: dcomp.dll!DCompositionCreateDevice)",
+    "static_imports_after": "408/408 (native=134, hle=263, stub=11, unresolved=0, covered=100.0%)",
+    "progression": [
+      {
+        "stage": "Entry #268 baseline",
+        "hle_calls": 246,
+        "result": "Failed in DirectWriteTextSystem with HRESULT 0x80004002 (E_NOINTERFACE)."
+      },
+      {
+        "stage": "After Entry #270 DirectWriteFactory1..5 + FontFallback + FontSet + FontFace3",
+        "hle_calls": 246,
+        "result": "Passed DirectWriteTextSystem with zero DirectWrite errors. Next failure: gpui_platform.rs:82:18 'Error creating drop target helper: Win32 error 0x80040154 (REGDB_E_CLASSNOTREG)'."
+      },
+      {
+        "stage": "After Entry #273 gui_apps_batch7 (dcomp!DCompositionCreateDevice + CLSID_DragDropHelper/IDropTargetHelper wired into ole32.rs and linux64_exec.rs)",
+        "hle_calls": 884,
+        "result": "Static imports 408/408 (100.0%, 0 unresolved). Passed drop target helper and ran 3.6x more platform init (advapi32, user32=88, shcore, oleaut32, dwrite, d3d11, dxgi). Next boundary: crates/gpui_windows/src/platform.rs:406:37 'failed to initialize DirectX: Creating DirectX devices: Getting DXGI adapter: Win32 error 0x887A0002 (DXGI_ERROR_NOT_FOUND)'."
+      }
+    ],
+    "next_boundary_note": "Outside Entry #273 allowed edit scope (dxgi.dll adapter enumeration lives in crates/al-hle/src/d3d12_com.rs and crates/al-rhi/**)."
+  },
+  "exports_added_gui_apps_batch7": [
+    "dcomp.dll!DCompositionCreateDevice (win64_os_ext route; already listed in PRE_EMIT_HLE_CATALOG)",
+    "ole32.dll/combase.dll!CoCreateInstance -> CLSID_DragDropHelper / IDropTargetHelper",
+    "ole32.dll/combase.dll!CoCreateInstance -> MMDeviceEnumerator (linux64_exec.rs wired to existing al_hle::audio_wasapi::try_co_create_mmdevice_enumerator)",
+    "mscms.dll!WcsGetUsePerUserProfiles",
+    "mscms.dll!WcsGetDefaultColorProfileSize",
+    "mscms.dll!WcsGetDefaultColorProfile",
+    "mscms.dll!GetColorDirectoryW",
+    "winmm.dll!midiInGetDevCapsW",
+    "winmm.dll!midiInMessage",
+    "winmm.dll!midiInReset",
+    "winmm.dll!midiInPrepareHeader",
+    "winmm.dll!midiInUnprepareHeader",
+    "winmm.dll!midiInAddBuffer",
+    "kernel32.dll!Beep",
+    "kernel32.dll!EnumResourceLanguagesA",
+    "kernel32.dll!EnumSystemLocalesA",
+    "kernel32.dll!GetThreadLocale",
+    "vcruntime140.dll!__uncaught_exceptions",
+    "vcruntime140.dll!__RTtypeid",
+    "vcruntime140.dll!__RTDynamicCast",
+    "vcruntime140.dll!__std_type_info_name",
+    "ucrtbase.dll!_putenv",
+    "ucrtbase.dll!_access",
+    "ucrtbase.dll!_fstat64i32",
+    "ucrtbase.dll!nextafterf",
+    "ucrtbase.dll!modff",
+    "ucrtbase.dll!_isctype_l",
+    "ucrtbase.dll!_controlfp_s",
+    "ucrtbase.dll!_strtoi64_l",
+    "ucrtbase.dll!_strtoui64_l",
+    "ucrtbase.dll!_strtof_l",
+    "ucrtbase.dll!_strtold_l",
+    "ucrtbase.dll!___mb_cur_max_l_func",
+    "ucrtbase.dll!div",
+    "gdi32.dll!LineTo",
+    "gdi32.dll!MoveToEx",
+    "gdi32.dll!SetBrushOrgEx",
+    "gdi32.dll!SetStretchBltMode",
+    "gdi32.dll!SetICMMode",
+    "gdi32.dll!Ellipse",
+    "combase.dll!RoGetAgileReference"
+  ],
+  "wgl_capture_fix": {
+    "file": "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "function": "read_framebuffer_rgba_tight",
+    "description": "Saves and restores GL_READ_FRAMEBUFFER_BINDING, GL_PIXEL_PACK_BUFFER_BINDING, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_ROWS, and GL_PACK_SKIP_PIXELS while setting tight packing for glReadPixels capture. SwapBuffers capture passes force_default_fbo=true to read FBO 0, while read_current_framebuffer_rgba passes false so offscreen FBO readbacks remain intact. Fixed CADCraft frame capture from a squished 40px bottom strip to a crisp full 1280x720 CAD workbench."
+  },
+  "live_rendered_gui_apps_count": 61,
+  "live_rendered_gui_apps_prior_count": 52,
+  "new_live_rendered_gui_apps_entry273": [
+    {
+      "name": "spek-rs-portable.exe",
+      "repo": "https://github.com/patryk-ku/spek-rs",
+      "version": "v0.3.3",
+      "spdx_license": "MIT",
+      "category": "Acoustic spectrum analyser",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=1",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "368/368 (native=120, hle=225, stub=23, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 19394560,
+      "pe_file_bytes": 19384320,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 119040,
+        "total_pixels": 921600,
+        "unique_colors": 237,
+        "visual_check": "Crisp dark-theme FFmpeg Installation dialog showing explanatory text, target path C:\\Users\\AnotherLayer\\AppData\\Roaming\\spek-rs\\ffmpeg, blue Install button, and Cancel button."
+      }
+    },
+    {
+      "name": "kiorg.exe",
+      "repo": "https://github.com/houqp/kiorg",
+      "version": "v1.7.1",
+      "spdx_license": "MIT",
+      "category": "Keyboard-driven file manager",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "448/448 (native=142, hle=281, stub=25, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 46915584,
+      "pe_file_bytes": 46879744,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 707,
+        "visual_check": "Crisp dark-slate multi-pane file manager showing directory column with SavedData entry and timestamp alongside the right preview pane displaying 'Loading preview contents for AppData'."
+      }
+    },
+    {
+      "name": "cadcraft.exe",
+      "repo": "https://github.com/storytold/cadcraft",
+      "version": "v0.22.1",
+      "spdx_license": "Apache-2.0",
+      "category": "2D/3D CAD and drafting workbench",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "403/403 (native=71, hle=296, stub=36, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 140091392,
+      "pe_file_bytes": 140086128,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 2113,
+        "visual_check": "Razor-sharp full-screen dark-slate CAD workbench after the glReadPixels read-FBO/pack-state fix: left tool rail (Block, Modify, Text, Dimension, Leader, Table, Parametric), grid canvas with X/Y origin axes, command bar ('Type a command'), Model/Layout1/Layout2 tabs, and 1:1 scale indicator."
+      }
+    },
+    {
+      "name": "msvg.exe",
+      "repo": "https://github.com/abey79/vsvg",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "category": "Vector plotter and SVG viewer",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=1 --guest-args sample.svg",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #1)",
+      "linux_import_coverage": "286/286 (native=68, hle=201, stub=17, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 16437248,
+      "pe_file_bytes": 16406528,
+      "status": "ALIVE_AT_TIMEOUT(25s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 520546,
+        "total_pixels": 921600,
+        "unique_colors": 869,
+        "visual_check": "Crisp light-theme SVG viewer showing menu bar (File, View, Layer, Debug, Frames #, Mean CPU, Vertices), white canvas rendering three colored interlocking rings (blue, purple, green), red line, and amber arc, plus right layer list with sample.svg."
+      }
+    },
+    {
+      "name": "lightcraft.exe",
+      "repo": "https://github.com/storytold/lightcraft",
+      "version": "v0.23.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Non-destructive photo editor and RAW developer",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "387/387 (native=72, hle=289, stub=26, unresolved=0, covered=100.0%; closed 4 mscms.dll exports)",
+      "size_of_image_bytes": 188633088,
+      "pe_file_bytes": 188627320,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 332,
+        "visual_check": "Crisp dark-theme photo library showing Welcome to LightCraft onboarding modal (Back, Skip, blue Next button), 24-photo filmstrip with star ratings and flags along the bottom (LC01347..LC01228 JPEG), and sRGB fallback confirmed from mscms.dll."
+      }
+    },
+    {
+      "name": "scrap.exe",
+      "repo": "https://github.com/Grisshink/scrap",
+      "version": "v0.6.1-beta",
+      "spdx_license": "Zlib",
+      "category": "Block-based visual programming IDE (raylib)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "388/388 (native=147, hle=226, stub=15, unresolved=0, covered=100.0%; closed 7 kernel32/ucrtbase exports)",
+      "size_of_image_bytes": 3350528,
+      "pe_file_bytes": 3486834,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 800,
+        "height": 600,
+        "bytes": 1440773,
+        "nonzero_pixels": 479973,
+        "total_pixels": 480000,
+        "unique_colors": 3432,
+        "visual_check": "Vibrant raylib block-coding IDE running at 250 FPS (0.1 ms frame time) showing Code/Output tabs, category palette (Control, Terminal, Math, Logic, Data, Misc), orange event/conditional blocks (When clicked, If cond., then, Else if cond., then, Else, Loops), dot-grid workspace, and top-right play/stop controls."
+      }
+    },
+    {
+      "name": "soundcraft.exe",
+      "repo": "https://github.com/storytold/soundcraft",
+      "version": "v0.21.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Digital audio workstation (DAW)",
+      "env": "WGPU_BACKEND=gl AL_WGL_CAPTURE_SWAP=3",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "386/386 (native=74, hle=284, stub=28, unresolved=0, covered=100.0%; closed 6 winmm.dll MIDI input exports + wired WASAPI MMDeviceEnumerator)",
+      "size_of_image_bytes": 56500224,
+      "pe_file_bytes": 56495480,
+      "status": "ALIVE_AT_TIMEOUT(30s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 357,
+        "visual_check": "Crisp dark-theme DAW workspace showing GROUPS <ALL> sidebar, bottom tab bar (MIDI EDITOR, MEMORY LOCATIONS, UNDO HISTORY), and status line 'Untitled - 48000 Hz - 24-bit - 0 tracks' with clean silent-clock audio fallback."
+      }
+    },
+    {
+      "name": "effectcraft.exe",
+      "repo": "https://github.com/storytold/effectcraft",
+      "version": "v0.26.0",
+      "spdx_license": "Apache-2.0",
+      "category": "Motion graphics and compositing studio",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "402/402 (native=77, hle=301, stub=24, unresolved=0, covered=100.0%)",
+      "size_of_image_bytes": 138866688,
+      "pe_file_bytes": 138861432,
+      "status": "ALIVE_AT_TIMEOUT(35s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 394,
+        "visual_check": "Crisp dark-theme compositing studio home view showing Recent table (NAME, OPENED, SIZE), 'Your recent files will show here' empty state, Community panel, Discord CTA button, and related app shortcuts."
+      }
+    },
+    {
+      "name": "photocraft.exe",
+      "repo": "https://github.com/storytold/photocraft",
+      "version": "v0.24.6",
+      "spdx_license": "Apache-2.0",
+      "category": "Raster photo editor (330 MiB PE64)",
+      "env": "WGPU_BACKEND=gl",
+      "backend": "WGL/OpenGL (Mesa llvmpipe, AL_WGL_CAPTURE_PATH, swap #3)",
+      "linux_import_coverage": "496/496 (native=79, hle=392, stub=25, unresolved=0, covered=100.0%; closed 4 mscms.dll + 6 gdi32.dll + combase.dll!RoGetAgileReference)",
+      "size_of_image_bytes": 346423296,
+      "pe_file_bytes": 346388344,
+      "status": "ALIVE_AT_TIMEOUT(40s)",
+      "captured_frame": {
+        "width": 1280,
+        "height": 720,
+        "bytes": 2765798,
+        "nonzero_pixels": 921600,
+        "total_pixels": 921600,
+        "unique_colors": 417,
+        "visual_check": "Crisp dark-theme photo editor showing Home/Learn/Website/Discord/GitHub sidebar, 'Switched to CPU rendering' modal with 'Keep Using CPU' and 'Retry GPU' buttons, and 'Display profile not used' toast driven by the mscms.dll sRGB fallback."
+      }
+    }
+  ],
+  "other_probed_candidates_entry273": [
+    {
+      "name": "sdof_dynamics-windows-x86_64.exe",
+      "repo": "https://github.com/IWES-LUH/sdof_dynamics",
+      "version": "1.0.1",
+      "spdx_license": "MIT",
+      "category": "SDOF vibration physics plotting tool",
+      "linux_import_coverage": "491/491 (unresolved=0 after 14 vcruntime140/ucrtbase exports in gui_apps_batch7.rs)",
+      "note": "Ran 22,733 HLE calls and initialized llvmpipe EGL before SignalFault (likely C++ RTTI __RTtypeid returning null)."
+    },
+    {
+      "name": "filmcraft.exe",
+      "repo": "https://github.com/storytold/filmcraft",
+      "version": "v0.21.1",
+      "spdx_license": "Apache-2.0",
+      "category": "Nonlinear video editor",
+      "linux_import_coverage": "371/371 (unresolved=0)",
+      "note": "Initializes llvmpipe GL and hits cpal-0.16.0/wasapi/device.rs:148 expecting IMMEndpoint QI on IMMDevice (audio_wasapi.rs outside Entry #273 edit scope)."
+    },
+    {
+      "name": "ImGuiFileDialog_DemoApp_Windows_STD_FS.exe",
+      "repo": "https://github.com/aiekick/ImGuiFileDialog",
+      "version": "v0.6.8",
+      "spdx_license": "MIT",
+      "note": "51 unresolved C++ iostream/locale/facet exports in MSVCP140.dll (deferred)."
+    },
+    {
+      "name": "rustwtm.exe",
+      "repo": "https://github.com/RustWTM/RustWTM",
+      "version": "v0.42.3",
+      "spdx_license": "MIT",
+      "note": "52 unresolved Windows telemetry/ETW/WLAN/WTS/power exports across advapi32, wlanapi, wtsapi32, powrprof, psapi (deferred)."
+    }
+  ]
+}

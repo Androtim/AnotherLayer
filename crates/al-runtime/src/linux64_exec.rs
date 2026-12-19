@@ -17092,6 +17092,19 @@ unsafe extern "win64" fn hle_ole_co_create_instance(
         {
             return hr;
         }
+        if let Some(hr) = al_hle::win64_os_ext::gui_apps_batch7::try_co_create_drop_target_helper(
+            &clsid,
+            p_unk_outer,
+            &iid,
+            ppv,
+        ) {
+            return hr;
+        }
+        if let Some(hr) =
+            al_hle::audio_wasapi::try_co_create_mmdevice_enumerator(&clsid, p_unk_outer, &iid, ppv)
+        {
+            return hr;
+        }
     }
     if !p_unk_outer.is_null() {
         return 0x8004_0110u32 as i32; // CLASS_E_NOAGGREGATION

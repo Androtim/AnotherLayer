@@ -1396,6 +1396,14 @@ pub fn drain_window_events() -> Vec<WglWindowEvent> {
 /// Reads back an RGBA8 rectangle from the currently bound OpenGL framebuffer.
 #[must_use]
 pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>> {
+    read_framebuffer_rgba_tight(width, height, false)
+}
+
+fn read_framebuffer_rgba_tight(
+    width: i32,
+    height: i32,
+    force_default_fbo: bool,
+) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         if width <= 0 || height <= 0 || width > MAX_WGL_FB_DIM || height > MAX_WGL_FB_DIM {
@@ -1417,7 +1425,52 @@ pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>>
             return None;
         }
         let mut buf = vec![0u8; len];
+        let get_i_addr = resolve_host_gl_symbol("glGetIntegerv");
+        let bind_fb_addr = resolve_host_gl_symbol("glBindFramebuffer");
+        let bind_buf_addr = resolve_host_gl_symbol("glBindBuffer");
+        let pixel_store_addr = resolve_host_gl_symbol("glPixelStorei");
+        const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+        const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
+        const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB;
+        const GL_PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
+        const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+        const GL_PACK_ROW_LENGTH: u32 = 0x0D02;
+        const GL_PACK_SKIP_ROWS: u32 = 0x0D03;
+        const GL_PACK_SKIP_PIXELS: u32 = 0x0D04;
+
+        let mut prev_read_fb = 0i32;
+        let mut prev_pack_buf = 0i32;
+        let mut prev_align = 4i32;
+        let mut prev_row_len = 0i32;
+        let mut prev_skip_rows = 0i32;
+        let mut prev_skip_pixels = 0i32;
         unsafe {
+            if is_valid_host_fn(get_i_addr) {
+                let get_i: extern "C" fn(u32, *mut i32) = std::mem::transmute(get_i_addr);
+                if force_default_fbo {
+                    get_i(GL_READ_FRAMEBUFFER_BINDING, &mut prev_read_fb);
+                }
+                get_i(GL_PIXEL_PACK_BUFFER_BINDING, &mut prev_pack_buf);
+                get_i(GL_PACK_ALIGNMENT, &mut prev_align);
+                get_i(GL_PACK_ROW_LENGTH, &mut prev_row_len);
+                get_i(GL_PACK_SKIP_ROWS, &mut prev_skip_rows);
+                get_i(GL_PACK_SKIP_PIXELS, &mut prev_skip_pixels);
+            }
+            if force_default_fbo && is_valid_host_fn(bind_fb_addr) && prev_read_fb != 0 {
+                let bind_fb: extern "C" fn(u32, u32) = std::mem::transmute(bind_fb_addr);
+                bind_fb(GL_READ_FRAMEBUFFER, 0);
+            }
+            if is_valid_host_fn(bind_buf_addr) && prev_pack_buf != 0 {
+                let bind_buf: extern "C" fn(u32, u32) = std::mem::transmute(bind_buf_addr);
+                bind_buf(GL_PIXEL_PACK_BUFFER, 0);
+            }
+            if is_valid_host_fn(pixel_store_addr) {
+                let ps: extern "C" fn(u32, i32) = std::mem::transmute(pixel_store_addr);
+                ps(GL_PACK_ALIGNMENT, 1);
+                ps(GL_PACK_ROW_LENGTH, 0);
+                ps(GL_PACK_SKIP_ROWS, 0);
+                ps(GL_PACK_SKIP_PIXELS, 0);
+            }
             read_pixels(
                 0,
                 0,
@@ -1427,12 +1480,27 @@ pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>>
                 GL_UNSIGNED_BYTE,
                 buf.as_mut_ptr().cast(),
             );
+            if is_valid_host_fn(pixel_store_addr) {
+                let ps: extern "C" fn(u32, i32) = std::mem::transmute(pixel_store_addr);
+                ps(GL_PACK_ALIGNMENT, prev_align.max(1));
+                ps(GL_PACK_ROW_LENGTH, prev_row_len.max(0));
+                ps(GL_PACK_SKIP_ROWS, prev_skip_rows.max(0));
+                ps(GL_PACK_SKIP_PIXELS, prev_skip_pixels.max(0));
+            }
+            if is_valid_host_fn(bind_buf_addr) && prev_pack_buf != 0 {
+                let bind_buf: extern "C" fn(u32, u32) = std::mem::transmute(bind_buf_addr);
+                bind_buf(GL_PIXEL_PACK_BUFFER, prev_pack_buf as u32);
+            }
+            if force_default_fbo && is_valid_host_fn(bind_fb_addr) && prev_read_fb != 0 {
+                let bind_fb: extern "C" fn(u32, u32) = std::mem::transmute(bind_fb_addr);
+                bind_fb(GL_READ_FRAMEBUFFER, prev_read_fb as u32);
+            }
         }
         Some(buf)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (width, height);
+        let _ = (width, height, force_default_fbo);
         None
     }
 }
@@ -2273,7 +2341,7 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                     .get(&hglrc)
                     .map(|r| (r.surface_w, r.surface_h));
                 if let Some((w, h)) = dims {
-                    if let Some(rgba) = read_current_framebuffer_rgba(w, h) {
+                    if let Some(rgba) = read_framebuffer_rgba_tight(w, h, true) {
                         let non_zero = rgba.iter().any(|&b| b != 0);
                         let mut non_uniform = false;
                         if rgba.len() >= 4 {
