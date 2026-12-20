@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "entry": 332,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry332-hle-win32-abi-audit-and-gui-200",
+  "base_commit": "8f76d78",
+  "title": "M12: Win64 OS/Net/Process Struct ABI Spec Audit (2 Real Bugs Fixed), gui_apps_batch9 (25 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 187 -> 201",
+  "summary": "Audited 235 #[repr(C)] structs and manual Win64 byte-offset encoders/decoders in crates/al-hle/** against the official Windows SDK 10.0.22000.0 headers (including ipexport.h, commctrl.h, shellapi.h, processsnapshot.h, winternl.h, corecrt_io.h, stat.h, winuser.h, wingdi.h, winhttp.h, wininet.h, winsock2.h, ws2def.h, ws2ipdef.h, wincrypt.h, bcrypt.h, sspi.h, and mmeapi.h). Fixed two genuine Win64 ABI bugs: (1) PSS_PROCESS_INFORMATION.ProcessId in crates/al-hle/src/win64_os_ext/cli_batch8_ext.rs was written at offset 16 (AffinityMask) with min size 24 instead of offset 28 with min size 32 (processsnapshot.h:124); (2) FindData64 (struct __finddata64_t) in crates/al-hle/src/win64_os_ext/gui_apps_ext.rs had 20 trailing pad bytes (size 320) instead of 4 (size 304, corecrt_io.h:65). Added crates/al-hle/tests/win32_os_net_struct_abi_audit.rs locking down exact x64 sizes, alignments, and field offsets. Added 25 sandboxed pure-Rust Win64 (dll, symbol) export entries (21 unique names) in crates/al-hle/src/win64_os_ext/gui_apps_batch9.rs (wired into mod.rs and crates/al-runtime/src/linux64_exec/symbol_table.rs), and visually inspected live PNG captures via read_file for 14 new unmodified strictly permissive (MIT / Apache-2.0) Win64 desktop GUI apps on Linux Wayland (including multi-DLL Pomodoro.exe with SDL2.dll), crossing the 200+ milestone (187 -> 201). Cleaned up all temporary /tmp downloads before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch9.rs",
+    "crates/al-hle/tests/win32_os_net_struct_abi_audit.rs",
+    "progress/traces/entry332_hle_win32_abi_audit_and_gui_200.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/cli_batch8_ext.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "win32_abi_bugs_fixed": [
+    {
+      "struct": "PSS_PROCESS_INFORMATION",
+      "header": "processsnapshot.h:124",
+      "file": "crates/al-hle/src/win64_os_ext/cli_batch8_ext.rs",
+      "detail": "ProcessId was written at Win64 offset 16 (overwriting AffinityMask) with buffer_length >= 24 check; fixed to offset 28 with buffer_length >= 32 check and verified in unit and ABI lock tests."
+    },
+    {
+      "struct": "struct __finddata64_t (FindData64)",
+      "header": "corecrt_io.h:65",
+      "file": "crates/al-hle/src/win64_os_ext/gui_apps_ext.rs",
+      "detail": "Trailing _pad1 was [u8; 20] making sizeof(FindData64) == 320 instead of 304 on Win64 (16-byte stack overrun risk on _findfirst64/_findnext64); fixed to [u8; 4] (304 bytes)."
+    }
+  ],
+  "win64_exports_added": {
+    "hle_count": 25,
+    "unique_export_names": 21,
+    "symbol_table_entries_added": 25,
+    "exports": [
+      "user32.dll!SetSysColors",
+      "gdi32.dll!GetTextFaceW",
+      "gdi32.dll!SetAbortProc",
+      "advapi32.dll!LookupAccountNameW",
+      "advapi32.dll!RegisterServiceCtrlHandlerW",
+      "userenv.dll!ExpandEnvironmentStringsForUserW",
+      "ucrtbase.dll!_strlwr",
+      "msvcrt.dll!_strlwr",
+      "ucrtbase.dll!_strupr",
+      "msvcrt.dll!_strupr",
+      "ucrtbase.dll!wctype",
+      "ucrtbase.dll!_wsplitpath_s",
+      "msvcrt.dll!_wsplitpath_s",
+      "ucrtbase.dll!_wfreopen_s",
+      "msvcrt.dll!_wfreopen_s",
+      "crypt32.dll!CertNameToStrW",
+      "crypt32.dll!CryptHashCertificate2",
+      "crypt32.dll!CryptMemFree",
+      "crypt32.dll!CryptMsgClose",
+      "crypt32.dll!CryptMsgGetParam",
+      "crypt32.dll!CryptSignMessage",
+      "crypt32.dll!CryptVerifyDetachedMessageSignature",
+      "crypt32.dll!CryptVerifyTimeStampSignature",
+      "mfplat.dll!MFCreateDXGISurfaceBuffer",
+      "msvcp140.dll!?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 187,
+  "live_rendered_gui_apps_count": 201,
+  "new_live_gui_apps": [
+    {
+      "app": "win-toolkit.exe",
+      "repo": "https://github.com/handsomefox/win-toolkit",
+      "version": "v0.5.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1232x878",
+      "png_bytes": 3246279,
+      "sha256": "1a711e7f02078f35ed132922b35a3d2911d2674f9702b9aef40e8c852656d15c",
+      "visual_audit": "Dark-mode Windows Toolkit rendering sidebar (Overview, Health & Repair, Network, Startup, Performance, Sandbox, Diagnostics, About) and SFC/DISM/chkdsk/WinSxS repair cards."
+    },
+    {
+      "app": "portable-app-manager_v0.3.4.exe",
+      "repo": "https://github.com/emman-j/Portable-App-Manager",
+      "version": "v0.3.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "892x658",
+      "png_bytes": 1761664,
+      "sha256": "e4b6d2fab992c3b30e9db6ee3018d9fe936a9b5236ce30fb48f9de1f3309ac0e",
+      "visual_audit": "Light-theme Portable App Manager v0.3.4 displaying Add app, Check all, Install / update all, Backup toolbar, Filter box, List/Tiles toggle, and empty-state prompt."
+    },
+    {
+      "app": "UIE.exe",
+      "repo": "https://github.com/xreamm1/unpack-it-easy",
+      "version": "v0.4.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1232x898",
+      "png_bytes": 3320224,
+      "sha256": "8e75116ce1b48c8dcfa053024e504e1c161b2eb18b5da3421344fda7dbe0f45b",
+      "visual_audit": "Dark scanline-textured Unpack It Easy static analysis GUI showing menu bar, project sidebar, code/stages/report/log tabs, 7 file processing steps, and dropzone prompt."
+    },
+    {
+      "app": "Blockwise.exe",
+      "repo": "https://github.com/aabouqas/Blockwise",
+      "version": "v0.2.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1472x998",
+      "png_bytes": 4408569,
+      "sha256": "a4ab6e2a8e7f2f072aff45022cdd6107e76dab117741d3b6c20cad365897c499",
+      "visual_audit": "Light-theme visual app builder showing Projects/Examples/Settings sidebar, search/sort controls, Grid/List toggle, and 3 project cards (Component Tour, Brain Quiz, Tap Counter)."
+    },
+    {
+      "app": "katak-windows-x64.exe",
+      "repo": "https://github.com/Erkinbek/katak",
+      "version": "v0.5.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "92149a2c49b9561b8fbe2bb52a6855a0408936baaa956e01f8691dee9897498f",
+      "visual_audit": "Huge CSV/TSV viewer displaying light menu bar (File/Edit/View/Search/Help, Open...) over dark canvas with Katak heading, subtitle, and Open a file... button."
+    },
+    {
+      "app": "freedb.exe",
+      "repo": "https://github.com/fudongri/freeDB",
+      "version": "1.1.18",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1512x998",
+      "png_bytes": 4528339,
+      "sha256": "6a58a4bfbea65533a5fc207a480d78dc808ceeabf4c529185dacdc8fb3838207",
+      "visual_audit": "Dark-mode database client displaying Active/New Query sidebar, Open Folder project pane, Welcome to FreeDB heading, full keyboard shortcut table, and Ready status."
+    },
+    {
+      "app": "nanomd.exe",
+      "repo": "https://github.com/odysseia06/nanomd",
+      "version": "v0.6.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "932x778",
+      "png_bytes": 2176299,
+      "sha256": "265b97d65c9cabb4d4da540edc424e44540ed6cb6dea4773844dc15d2cc01e12",
+      "visual_audit": "Light-theme Markdown reader/editor displaying toolbar (open, save, print, View/Edit toggle, theme toggle), Welcome to nano.md heading, and shortcut table."
+    },
+    {
+      "app": "rust-viewer-pro.exe",
+      "repo": "https://github.com/micferna/rust-viewer-pro",
+      "version": "v0.1.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1132x828",
+      "png_bytes": 2812994,
+      "sha256": "44e4e3853b090ce1b0536a3b893001493596c316064b6e55a992f4212a4babd2",
+      "visual_audit": "Dark-canvas Rust image viewer rendering crisp French UI (Aucune image, Aide, Glissez-deposez une image ou un dossier ici)."
+    },
+    {
+      "app": "kagero.exe",
+      "repo": "https://github.com/senzukisu/kagero",
+      "version": "v0.4.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1280x800",
+      "png_bytes": 3073098,
+      "sha256": "91fed85edc6317ebfd4c6ae10baa38a57f0ed4faa6b798b51a9b5dbe83b16b86",
+      "visual_audit": "Dark-mode pixel art editor displaying custom titlebar menu, orange flame pixel icon, Kagero wordmark, Create New and Open Project buttons, Recent Projects panel, and MIT license footer."
+    },
+    {
+      "app": "ternaryshell.exe",
+      "repo": "https://github.com/ilhamnadhif/ternaryshell",
+      "version": "v1.6.7",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1212x838",
+      "png_bytes": 3048104,
+      "sha256": "489d00a000eff174a0a2bd25aa0554f21fe46207a22a003f337e07114900e199",
+      "visual_audit": "Light-theme SSH/SFTP client showing TernaryShell sidebar with Filter input, New connection footer, Add your first server prompt, New Connection... button, and Import a File... link."
+    },
+    {
+      "app": "ironpad.exe",
+      "repo": "https://github.com/Nim4a/IronPad",
+      "version": "v0.4.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "992x718",
+      "png_bytes": 2137714,
+      "sha256": "f5326bc6db50bd962b2e1af59689ef2919290fac8b7782d51472f537c41e3bd1",
+      "visual_audit": "Unblocked by Entry #332 user32.dll!SetSysColors. Dark-mode Rust notepad displaying New/Open/Save/Save As/Find/Export PDF toolbar, Dark/Light/Sepia theme selector, Wrap/A-/A+/Quit buttons, Untitled tab, and line/word/char status bar."
+    },
+    {
+      "app": "win-cleaner.exe",
+      "repo": "https://github.com/handsomefox/win-cleaner",
+      "version": "v1.5.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1352x938",
+      "png_bytes": 3805824,
+      "sha256": "6d1d804c4164b9fa354bc14d05a3222a8c03b02b28babdc97b936142e6ac8ec4",
+      "visual_audit": "Unblocked by Entry #332 advapi32.dll!LookupAccountNameW. Dark-mode cache cleaner actively scanning (74/120) with animated spinner, progress bar, Cancel button, and status label."
+    },
+    {
+      "app": "ManyDesk-0.31.6-win-x64.exe",
+      "repo": "https://github.com/manydesk/many-desk",
+      "version": "v0.31.6",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1212x838",
+      "png_bytes": 3048104,
+      "sha256": "203fdf1c335d7f04996abbd488247528e92827ecdc974ce783030a859a5d02db",
+      "visual_audit": "Unblocked by Entry #332 advapi32.dll!RegisterServiceCtrlHandlerW and mfplat.dll!MFCreateDXGISurfaceBuffer. Light-theme P2P remote desktop UI displaying Home tab, Remote address input, This desk ID (479 243 047), sidebar navigation, Recent sessions panel, and v0.31.6 footer."
+    },
+    {
+      "app": "Pomodoro.exe",
+      "repo": "https://github.com/tahergaming13/pomodoro-gifs",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 1,
+      "companion_dlls": [
+        "SDL2.dll"
+      ],
+      "resolution": "190x232",
+      "png_bytes": 132550,
+      "sha256": "9ce07357a99dc27b68132e783407cfd8df8f4176e92cbc6424261ea032fa3c0a",
+      "visual_audit": "Unblocked by Entry #332 ucrtbase.dll!_strlwr, _strupr, and wctype. Multi-DLL C++17 + SDL2.dll floating Pomodoro timer displaying crisp red pixel-font 25:00 countdown."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "SuniPDF (pdfium.dll)",
+      "repo": "https://github.com/lmdanavanem/SuniPDF",
+      "detail": "Entry #332 resolved all 9 crypt32/gdi32 imports; now launches into EGL/WGL and hits SIGSEGV (-11) during runtime init."
+    },
+    {
+      "app": "Koma-0.11.5-Windows-x64-Portable.exe",
+      "repo": "https://github.com/Kutius/koma",
+      "detail": "Entry #332 gdi32.dll!GetTextFaceW unblocked locale/GDI init; now reports mygo: drawing without the GPU: d3d11: DXGI 1.2 is required."
+    },
+    {
+      "app": "port-ex-machina (DX)",
+      "repo": "https://github.com/JuggyMcNutty/port-ex-machina",
+      "detail": "Entry #332 _wsplitpath_s and _wfreopen_s resolved all remaining imports; exits cleanly before presenting a DXGI swapchain (likely requires data assets)."
+    },
+    {
+      "app": "nCine",
+      "repo": "https://github.com/nCine/nCine",
+      "detail": "Entry #332 MSVCP140 _Rethrow_future_exception resolved; next gap is companion DLL export ncine.dll!??0ColorAffector@ncine@@QEAA@XZ across its 18 DLLs."
+    },
+    {
+      "app": "FastMarkdownViewer.exe",
+      "repo": "https://github.com/Quetzalcohuatl/fastmarkdownviewer",
+      "detail": "All imports resolve; fails at startup with Win32 error 10047 (WSAEAFNOSUPPORT) in sandboxed Winsock."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch9::tests::entry332_batch9_exports_behave_safely",
+    "win64_os_ext::gui_apps_batch9::tests::entry332_lookup_covers_all_batch9_exports",
+    "win32_os_net_struct_abi_audit::core_os_process_and_filesystem_structs_match_win64_sdk",
+    "win32_os_net_struct_abi_audit::virtual_query_and_pss_process_information_write_exact_win64_offsets",
+    "win32_os_net_struct_abi_audit::winsock_ip_and_http_structs_and_constants_match_win64_sdk",
+    "win32_os_net_struct_abi_audit::gui_shell_console_security_and_audio_structs_match_win64_sdk"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 781,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 833,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

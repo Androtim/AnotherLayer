@@ -78,6 +78,7 @@ pub mod gui_apps_batch5;
 pub mod gui_apps_batch6;
 pub mod gui_apps_batch7;
 pub mod gui_apps_batch8;
+pub mod gui_apps_batch9;
 pub mod gui_apps_ext;
 pub mod kernel32_rsrc;
 pub(crate) mod keyboard;
@@ -1584,6 +1585,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| gui_apps_batch6::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch7::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch8::classify_export(&canonical, name))
+            .or_else(|| gui_apps_batch9::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1615,7 +1617,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch23_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
             .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "bcryptprimitives.dll" => bcrypt::lookup_bcryptprimitives_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
@@ -1683,6 +1686,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1714,7 +1718,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
-        "mfplat.dll" => mfplat::lookup_export(sym_name),
+        "mfplat.dll" => mfplat::lookup_export(sym_name)
+            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name)),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name)
             .or_else(|| gui_apps_batch5::lookup_export(&canonical, sym_name)),
         "mf.dll" => gui_apps_batch5::lookup_export(&canonical, sym_name),
@@ -1791,6 +1796,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1842,7 +1848,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch7_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name)),
         "opengl32.dll" => wgl_linux_bridge::lookup_export(&canonical, sym_name)
             .or_else(|| api_set_ext::lookup_export(&canonical, sym_name))
             .or_else(|| alacritty_ext::lookup_export(&canonical, sym_name)),
@@ -1870,6 +1877,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             userenv_net_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
         }
         "wintrust.dll" | "imagehlp.dll" => wintrust_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
@@ -1888,7 +1896,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "msvcp140.dll" => cli_batch7_ext::lookup_export(&canonical, sym_name)
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
             .or_else(|| msvcp140_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name)),
         "wtsapi32.dll" => cli_batch17_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "msimg32.dll"

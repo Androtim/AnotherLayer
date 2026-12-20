@@ -147,7 +147,7 @@ pub struct CrtStat32 {
 
 const _: () = assert!(std::mem::size_of::<CrtStat32>() == 36);
 
-/// MSVC `_finddata64_t` layout (320 bytes on x64).
+/// MSVC `struct __finddata64_t` layout (`corecrt_io.h`, 304 bytes on x64).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FindData64 {
@@ -158,10 +158,10 @@ pub struct FindData64 {
     pub time_write: i64,
     pub size: i64,
     pub name: [u8; 260],
-    pub _pad1: [u8; 20],
+    pub _pad1: [u8; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<FindData64>() == 320);
+const _: () = assert!(std::mem::size_of::<FindData64>() == 304);
 
 impl Default for FindData64 {
     fn default() -> Self {
@@ -173,7 +173,7 @@ impl Default for FindData64 {
             time_write: 0,
             size: 0,
             name: [0; 260],
-            _pad1: [0; 20],
+            _pad1: [0; 4],
         }
     }
 }

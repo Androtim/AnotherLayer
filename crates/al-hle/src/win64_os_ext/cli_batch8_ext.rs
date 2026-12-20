@@ -975,9 +975,11 @@ cli8_abi_fn!(pub hle_pss_query_snapshot(
     }
     // SAFETY: Validated writable guest buffer of `buffer_length` bytes.
     unsafe { ptr::write_bytes(buffer.cast::<u8>(), 0, buffer_length as usize) };
-    if information_class == 0 && buffer_length >= 24 {
-        // PSS_PROCESS_INFORMATION: ProcessId at offset 16 (Win64).
-        unsafe { ptr::write_unaligned(buffer.cast::<u8>().add(16).cast::<u32>(), entry.pid) };
+    if information_class == 0 && buffer_length >= 32 {
+        // PSS_PROCESS_INFORMATION (`processsnapshot.h`, Win64):
+        // ExitStatus(0..4) + pad(4..8) + PebBaseAddress(8..16) + AffinityMask(16..24)
+        // + BasePriority(24..28) + ProcessId(28..32).
+        unsafe { ptr::write_unaligned(buffer.cast::<u8>().add(28).cast::<u32>(), entry.pid) };
         return ERROR_SUCCESS;
     }
     ERROR_NOT_SUPPORTED
@@ -3493,6 +3495,16 @@ mod tests {
             assert_eq!(
                 hle_pss_query_snapshot(snap, 0, pss_info.as_mut_ptr().cast(), 32),
                 0
+            );
+            assert_eq!(
+                u64::from_le_bytes(pss_info[16..24].try_into().unwrap()),
+                0,
+                "AffinityMask at offset 16 must remain zero"
+            );
+            assert_eq!(
+                u32::from_le_bytes(pss_info[28..32].try_into().unwrap()),
+                1000,
+                "ProcessId must be written at Win64 offset 28"
             );
             assert_eq!(
                 hle_pss_free_snapshot(SELF_PROCESS_HANDLE as *mut c_void, snap),
