@@ -189,10 +189,20 @@ pub(crate) struct FieldDecl {
     pub _span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NormKind {
+    #[default]
+    None,
+    Unorm,
+    Snorm,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StructDecl {
     pub name: String,
+    pub parent: Option<String>,
     pub fields: Vec<FieldDecl>,
+    pub methods: Vec<FunctionDecl>,
     #[allow(dead_code)]
     pub span: Span,
 }
@@ -211,6 +221,8 @@ pub(crate) struct ResourceDecl {
     pub name: String,
     pub array_len: Option<usize>,
     pub register: Option<RegisterBind>,
+    pub globally_coherent: bool,
+    pub elem_norm: NormKind,
     pub span: Span,
 }
 
@@ -257,6 +269,8 @@ pub(crate) struct FunctionDecl {
     pub params: Vec<ParamDecl>,
     pub ret_semantic: Option<Semantic>,
     pub body: Vec<Stmt>,
+    pub is_const_method: bool,
+    pub is_static_method: bool,
     pub span: Span,
 }
 

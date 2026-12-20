@@ -3817,6 +3817,9 @@ pub(crate) fn eval_builtin_call(
         }
         "clip" => {
             expect_arg_count(l, name, args, 1, span)?;
+            if l.target.stage != super::ShaderStageKind::Pixel {
+                return Err(l.err(span, "X3020", "clip() is only valid in pixel shaders"));
+            }
             let v = l.eval_expr(&args[0])?;
             let (ft, lanes) = float_or_vec_ty(&v)
                 .ok_or_else(|| l.err(span, "X3017", "clip expects float/vector"))?;
@@ -4689,10 +4692,42 @@ fn emit_texture_sample(
             let ddy_v = l.eval_expr(&args[3])?;
             let ddy_f = l.cast_val(&ddy_v, &grad_ty, span)?;
             l.free_val(&ddy_v);
-            l.sm5.emit_body(
+            let aoffimmi = if let Some(off_expr) = args.get(4) {
+                let off_comps = match res_label {
+                    "Texture2D" | "Texture2DArray" => 2usize,
+                    "Texture3D" => 3usize,
+                    _ => 0usize,
+                };
+                if off_comps == 0 {
+                    if let Some(sv) = &s_tmp_val {
+                        l.free_val(sv);
+                    }
+                    l.free_val(&uv);
+                    l.free_val(&ddx_f);
+                    l.free_val(&ddy_f);
+                    l.free_regs(&[dst]);
+                    return Err(l.err(
+                        off_expr.span,
+                        "X3017",
+                        format!("`{res_label}.SampleGrad` does not support texel offsets"),
+                    ));
+                }
+                Some(try_const_ivec_offset(off_expr, off_comps).ok_or_else(|| {
+                    l.err(
+                        off_expr.span,
+                        "X3017",
+                        format!("{res_label}.SampleGrad offset must be a constant int{off_comps}"),
+                    )
+                })?)
+            } else {
+                None
+            };
+            l.sm5.emit_body_ext(
                 OP_SAMPLE_D,
+                0,
                 false,
                 false,
+                aoffimmi,
                 &[
                     Op::dst_r(dst, 0xF),
                     Op::src_r(uv.regs[0], coord_swz),
@@ -5155,6 +5190,9 @@ pub(crate) fn eval_method_call(
                 )),
             };
         }
+    }
+    if let Some(sname) = l.try_infer_struct_ty(obj) {
+        return l.eval_struct_method_call(obj, &sname, method, args, span);
     }
     let res = resolve_resource_by_expr(l, obj, span)?;
     let res_ty = res.ty;

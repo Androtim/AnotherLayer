@@ -803,22 +803,22 @@ mod tests {
             "Texture2D.SampleGrad must emit SM5 sample_d"
         );
         let compiled = compile_and_validate_spirv(hlsl, "PS_Main", "ps_5_0", &[]);
-        // SPIR-V OpDPdx (207) and OpDPdy (208) must be emitted rather than constant zero gradients.
+        // SPIR-V OpDPdxCoarse (213) and OpDPdyCoarse (214) must be emitted rather than constant zero gradients.
         assert!(
             compiled
                 .spirv
                 .words
                 .windows(4)
-                .any(|w| (w[0] & 0xFFFF) == 207),
-            "SPIR-V must contain OpDPdx for ddx()"
+                .any(|w| (w[0] & 0xFFFF) == 213),
+            "SPIR-V must contain OpDPdxCoarse for ddx()"
         );
         assert!(
             compiled
                 .spirv
                 .words
                 .windows(4)
-                .any(|w| (w[0] & 0xFFFF) == 208),
-            "SPIR-V must contain OpDPdy for ddy()"
+                .any(|w| (w[0] & 0xFFFF) == 214),
+            "SPIR-V must contain OpDPdyCoarse for ddy()"
         );
     }
 

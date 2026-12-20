@@ -304,6 +304,7 @@ const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
 const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
 const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_DEPTH_GREATER: u32 = 14;
@@ -3104,6 +3105,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut execution_model = EXEC_MODEL_GL_COMPUTE;
     let mut has_entry_point = false;
     let mut has_origin_upper_left = false;
+    let mut has_early_fragment_tests = false;
     let mut has_local_size = false;
     let mut has_output_vertices = false;
     let mut output_vertices_count: Option<u32> = None;
@@ -3537,6 +3539,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EXECUTION_MODE => {
                 if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
                     has_origin_upper_left = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_EARLY_FRAGMENT_TESTS) {
+                    has_early_fragment_tests = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_REPLACING) {
                     has_depth_replacing = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_GREATER) {
@@ -5014,6 +5018,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Fragment OpEntryPoint requires OpExecutionMode OriginUpperLeft",
+        ));
+    }
+    if has_entry_point && has_early_fragment_tests && execution_model != EXEC_MODEL_FRAGMENT {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpExecutionMode EarlyFragmentTests is only valid in Fragment execution model",
         ));
     }
     if (uses_geometry_ops || (has_entry_point && execution_model == EXEC_MODEL_GEOMETRY))

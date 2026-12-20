@@ -126,6 +126,10 @@ const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_DPDX: u16 = 207;
 const OP_DPDY: u16 = 208;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
+const OP_DPDX_COARSE: u16 = 213;
+const OP_DPDY_COARSE: u16 = 214;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
@@ -220,6 +224,7 @@ const CAP_SAMPLED_BUFFER: u32 = 46;
 const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_DERIVATIVE_CONTROL: u32 = 51;
 const CAP_INTERPOLATION_FUNCTION: u32 = 52;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
@@ -251,6 +256,7 @@ const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
 const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
 const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_DEPTH_GREATER: u32 = 14;
@@ -284,6 +290,7 @@ const DEC_NO_PERSPECTIVE: u32 = 13;
 const DEC_FLAT: u32 = 14;
 const DEC_CENTROID: u32 = 16;
 const DEC_SAMPLE: u32 = 17;
+const DEC_COHERENT: u32 = 23;
 const DEC_LOCATION: u32 = 30;
 const DEC_INDEX: u32 = 32;
 const DEC_PATCH: u32 = 15;
@@ -498,6 +505,9 @@ struct ProgramDecls {
     uav_img_arrays: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)>, // sym_id -> (space, lo, hi, decl)
     atomic_uav_imgs: BTreeSet<(u32, u32)>,
     atomic_uav_img_arrays: BTreeSet<u32>,
+    coherent_uavs: BTreeSet<(u32, u32)>,
+    coherent_uav_arrays: BTreeSet<u32>,
+    force_early_depth_stencil: bool,
     cb_id_space: BTreeMap<u32, u32>,
     srv_id_space: BTreeMap<u32, u32>,
     sampler_id_space: BTreeMap<u32, u32>,
@@ -616,6 +626,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uav_img_arrays_all: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)> = BTreeMap::new();
     let mut atomic_uav_imgs = BTreeSet::new();
     let mut atomic_uav_img_arrays = BTreeSet::new();
+    let mut coherent_uavs = BTreeSet::new();
+    let mut coherent_uav_arrays = BTreeSet::new();
+    let mut force_early_depth_stencil = false;
     let mut dyn_srv_syms: BTreeSet<u32> = BTreeSet::new();
     let mut dyn_uav_syms: BTreeSet<u32> = BTreeSet::new();
     let mut cb_id_space = BTreeMap::new();
@@ -845,6 +858,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     }
                 }
             }
+            Sm5Opcode::DclGlobalFlags => {
+                // D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL = (1 << 13)
+                let raw_tok = insn.raw_words.first().copied().unwrap_or(0);
+                if (raw_tok & (1 << 13)) != 0 {
+                    force_early_depth_stencil = true;
+                }
+            }
             Sm5Opcode::DclConstantBuffer => {
                 if let Some(op) = insn.operands.first() {
                     if is_sm51 && op.indices.len() >= 3 {
@@ -941,8 +961,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             }
             Sm5Opcode::DclUavTyped => {
                 if let Some(op) = insn.operands.first() {
-                    let dim =
-                        Sm5ResDim::from_dcl_token(insn.raw_words.first().copied().unwrap_or(0));
+                    let raw_tok = insn.raw_words.first().copied().unwrap_or(0);
+                    let dim = Sm5ResDim::from_dcl_token(raw_tok);
+                    let is_coherent = (raw_tok & (1 << 16)) != 0;
                     let ret = Sm5RetKind::from_ret_word(
                         insn.scalar_args.first().copied().unwrap_or(0x5555),
                     );
@@ -956,18 +977,29 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         if hi_raw > lo {
                             uav_img_arrays_all
                                 .insert(sym_id, (space, lo, hi_raw, Sm5TexDecl { dim, ret }));
+                            if is_coherent {
+                                coherent_uav_arrays.insert(sym_id);
+                            }
                         }
                         for reg in lo..=hi {
                             uav_typed.insert((space, reg), Sm5TexDecl { dim, ret });
+                            if is_coherent {
+                                coherent_uavs.insert((space, reg));
+                            }
                         }
                     } else {
                         let slot = op.indices.first().copied().unwrap_or(0);
                         uav_typed.insert((0, slot), Sm5TexDecl { dim, ret });
+                        if is_coherent {
+                            coherent_uavs.insert((0, slot));
+                        }
                     }
                 }
             }
             Sm5Opcode::DclUavRaw => {
                 if let Some(op) = insn.operands.first() {
+                    let is_coherent =
+                        (insn.raw_words.first().copied().unwrap_or(0) & (1 << 16)) != 0;
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
                         let lo = op.indices[1];
@@ -977,20 +1009,31 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         uav_id_space.insert(sym_id, space);
                         if hi_raw > lo {
                             uav_buf_arrays_all.insert(sym_id, (space, lo, hi_raw, 4, true));
+                            if is_coherent {
+                                coherent_uav_arrays.insert(sym_id);
+                            }
                         }
                         for reg in lo..=hi {
                             uav_strides.insert((space, reg), 4);
                             raw_uavs.insert((space, reg));
+                            if is_coherent {
+                                coherent_uavs.insert((space, reg));
+                            }
                         }
                     } else {
                         let slot = op.indices.first().copied().unwrap_or(0);
                         uav_strides.insert((0, slot), 4);
                         raw_uavs.insert((0, slot));
+                        if is_coherent {
+                            coherent_uavs.insert((0, slot));
+                        }
                     }
                 }
             }
             Sm5Opcode::DclUavStructured => {
                 if let Some(op) = insn.operands.first() {
+                    let is_coherent =
+                        (insn.raw_words.first().copied().unwrap_or(0) & (1 << 16)) != 0;
                     let stride = insn.scalar_args.first().copied().unwrap_or(4).max(4);
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
@@ -1001,13 +1044,22 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         uav_id_space.insert(sym_id, space);
                         if hi_raw > lo {
                             uav_buf_arrays_all.insert(sym_id, (space, lo, hi_raw, stride, false));
+                            if is_coherent {
+                                coherent_uav_arrays.insert(sym_id);
+                            }
                         }
                         for reg in lo..=hi {
                             uav_strides.insert((space, reg), stride);
+                            if is_coherent {
+                                coherent_uavs.insert((space, reg));
+                            }
                         }
                     } else {
                         let slot = op.indices.first().copied().unwrap_or(0);
                         uav_strides.insert((0, slot), stride);
+                        if is_coherent {
+                            coherent_uavs.insert((0, slot));
+                        }
                     }
                 }
             }
@@ -1664,6 +1716,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uav_img_arrays,
         atomic_uav_imgs,
         atomic_uav_img_arrays,
+        coherent_uavs,
+        coherent_uav_arrays,
+        force_early_depth_stencil,
         cb_id_space,
         srv_id_space,
         sampler_id_space,
@@ -2943,6 +2998,9 @@ impl<'a> LowerCtx<'a> {
             );
             self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
             self.b.dec(var_id, DEC_BINDING, &[plan.uav_img[&key]]);
+            if self.decls.coherent_uavs.contains(&key) {
+                self.b.dec(var_id, DEC_COHERENT, &[]);
+            }
             self.uav_img_vars.insert(key, (var_id, t_img, decl));
             iface_vars.push(var_id);
         }
@@ -2987,6 +3045,9 @@ impl<'a> LowerCtx<'a> {
                 self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 self.b
                     .dec(var_id, DEC_BINDING, &[plan.uav_img_arr[&sym_id]]);
+                if self.decls.coherent_uav_arrays.contains(&sym_id) {
+                    self.b.dec(var_id, DEC_COHERENT, &[]);
+                }
                 self.uav_img_arr_vars
                     .insert(sym_id, (var_id, t_img, decl, lo));
                 iface_vars.push(var_id);
@@ -3142,6 +3203,9 @@ impl<'a> LowerCtx<'a> {
                 );
                 self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 self.b.dec(var_id, DEC_BINDING, &[plan.uav[&key]]);
+                if self.decls.coherent_uavs.contains(&key) {
+                    self.b.dec(var_id, DEC_COHERENT, &[]);
+                }
                 self.uav_vars.insert(key, (var_id, (stride / 4).max(1)));
                 iface_vars.push(var_id);
             }
@@ -3218,6 +3282,9 @@ impl<'a> LowerCtx<'a> {
                     self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                     self.b
                         .dec(var_id, DEC_BINDING, &[plan.uav_buf_arr[&sym_id]]);
+                    if self.decls.coherent_uav_arrays.contains(&sym_id) {
+                        self.b.dec(var_id, DEC_COHERENT, &[]);
+                    }
                     self.uav_buf_arr_vars
                         .insert(sym_id, (var_id, ptr_block, (stride / 4).max(1), lo, is_raw));
                     iface_vars.push(var_id);
@@ -4075,6 +4142,13 @@ impl<'a> LowerCtx<'a> {
                     OP_EXECUTION_MODE,
                     &[main_id, EXEC_MODE_ORIGIN_UPPER_LEFT],
                 );
+                if self.decls.force_early_depth_stencil && !self.decls.uses_depth_out {
+                    SpvBuilder::push_inst(
+                        &mut self.b.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_EARLY_FRAGMENT_TESTS],
+                    );
+                }
                 if self.decls.uses_depth_out {
                     SpvBuilder::push_inst(
                         &mut self.b.exec_modes,
@@ -6818,12 +6892,24 @@ impl<'a> LowerCtx<'a> {
                             Sm5Opcode::RoundNi => self.glsl(GLSL_FLOOR, self.t_f32, &[a[i]]),
                             Sm5Opcode::RoundPi => self.glsl(GLSL_CEIL, self.t_f32, &[a[i]]),
                             Sm5Opcode::RoundZ => self.glsl(GLSL_TRUNC, self.t_f32, &[a[i]]),
-                            Sm5Opcode::DerivRtx
-                            | Sm5Opcode::DerivRtxCoarse
-                            | Sm5Opcode::DerivRtxFine => self.emit(OP_DPDX, self.t_f32, &[a[i]]),
-                            Sm5Opcode::DerivRty
-                            | Sm5Opcode::DerivRtyCoarse
-                            | Sm5Opcode::DerivRtyFine => self.emit(OP_DPDY, self.t_f32, &[a[i]]),
+                            Sm5Opcode::DerivRtx => self.emit(OP_DPDX, self.t_f32, &[a[i]]),
+                            Sm5Opcode::DerivRtxCoarse => {
+                                self.b.cap(CAP_DERIVATIVE_CONTROL);
+                                self.emit(OP_DPDX_COARSE, self.t_f32, &[a[i]])
+                            }
+                            Sm5Opcode::DerivRtxFine => {
+                                self.b.cap(CAP_DERIVATIVE_CONTROL);
+                                self.emit(OP_DPDX_FINE, self.t_f32, &[a[i]])
+                            }
+                            Sm5Opcode::DerivRty => self.emit(OP_DPDY, self.t_f32, &[a[i]]),
+                            Sm5Opcode::DerivRtyCoarse => {
+                                self.b.cap(CAP_DERIVATIVE_CONTROL);
+                                self.emit(OP_DPDY_COARSE, self.t_f32, &[a[i]])
+                            }
+                            Sm5Opcode::DerivRtyFine => {
+                                self.b.cap(CAP_DERIVATIVE_CONTROL);
+                                self.emit(OP_DPDY_FINE, self.t_f32, &[a[i]])
+                            }
                             _ => unreachable!(),
                         };
                     }
@@ -10959,7 +11045,7 @@ mod tests {
         crate::spirv::validate_spirv(&spv.spirv.words).expect("valid SM5 math SPIR-V");
 
         let insts = spv_instructions(&spv.spirv.words);
-        for req_op in [OP_DPDX, OP_DPDY, OP_F_ORD_EQUAL, OP_SELECT] {
+        for req_op in [OP_DPDX_COARSE, OP_DPDY_FINE, OP_F_ORD_EQUAL, OP_SELECT] {
             assert!(
                 insts.iter().any(|(op, _)| *op == req_op),
                 "missing SPIR-V opcode {req_op}"
@@ -13028,6 +13114,16 @@ mod spv16_spec_audit_tests {
         assert_eq!(OP_BIT_COUNT, 205, "Opcode::OpBitCount");
         assert_eq!(OP_DPDX, 207, "Opcode::OpDPdx");
         assert_eq!(OP_DPDY, 208, "Opcode::OpDPdy");
+        assert_eq!(OP_DPDX_FINE, 210, "Opcode::OpDPdxFine");
+        assert_eq!(OP_DPDY_FINE, 211, "Opcode::OpDPdyFine");
+        assert_eq!(OP_DPDX_COARSE, 213, "Opcode::OpDPdxCoarse");
+        assert_eq!(OP_DPDY_COARSE, 214, "Opcode::OpDPdyCoarse");
+        assert_eq!(CAP_DERIVATIVE_CONTROL, 51, "Capability::DerivativeControl");
+        assert_eq!(DEC_COHERENT, 23, "Decoration::Coherent");
+        assert_eq!(
+            EXEC_MODE_EARLY_FRAGMENT_TESTS, 9,
+            "ExecutionMode::EarlyFragmentTests"
+        );
         assert_eq!(OP_CONTROL_BARRIER, 224, "Opcode::OpControlBarrier");
         assert_eq!(OP_MEMORY_BARRIER, 225, "Opcode::OpMemoryBarrier");
         assert_eq!(OP_ATOMIC_EXCHANGE, 229, "Opcode::OpAtomicExchange");

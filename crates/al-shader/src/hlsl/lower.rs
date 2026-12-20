@@ -63,6 +63,8 @@ pub(crate) struct ResourceInfo {
     pub slot: u32,
     pub space: u32,
     pub sym_id: u32,
+    pub globally_coherent: bool,
+    pub elem_norm: NormKind,
 }
 
 #[derive(Debug, Clone)]
@@ -132,10 +134,12 @@ pub(crate) enum LValue {
     },
 }
 
-pub(crate) fn sm5_res_ret_info(elem_ty: &Ty) -> (u32, u32) {
-    let code = match elem_ty.scalar_kind().unwrap_or(ScalarTy::Float) {
-        ScalarTy::Int => 3u32,
-        ScalarTy::Uint => 4u32,
+pub(crate) fn sm5_res_ret_info(elem_ty: &Ty, norm: NormKind) -> (u32, u32) {
+    let code = match (norm, elem_ty.scalar_kind().unwrap_or(ScalarTy::Float)) {
+        (NormKind::Unorm, ScalarTy::Float) => 1u32, // D3D10_RETURN_TYPE_UNORM
+        (NormKind::Snorm, ScalarTy::Float) => 2u32, // D3D10_RETURN_TYPE_SNORM
+        (_, ScalarTy::Int) => 3u32,
+        (_, ScalarTy::Uint) => 4u32,
         _ => 5u32,
     };
     let word = code | (code << 4) | (code << 8) | (code << 12);
@@ -158,6 +162,9 @@ struct InlineFnCtx {
     ret_val: Option<Val>,
     did_ret_reg: Option<u32>,
     in_loop_depth: usize,
+    this_scope_idx: Option<usize>,
+    this_struct: Option<String>,
+    this_is_const: bool,
 }
 
 #[derive(Clone)]
@@ -171,6 +178,8 @@ pub(crate) struct Lowerer<'a> {
     #[allow(dead_code)]
     pub target: ShaderTarget,
     pub structs: BTreeMap<String, StructDecl>,
+    pub struct_parents: BTreeMap<String, String>,
+    pub struct_methods: BTreeMap<String, BTreeMap<String, Vec<FunctionDecl>>>,
     pub struct_layouts: BTreeMap<String, StructLayout>,
     pub cbuffers: Vec<CBufferInfo>,
     pub cb_field_map: BTreeMap<String, (usize, CBufferField)>,
@@ -433,6 +442,9 @@ impl<'a> Lowerer<'a> {
         target: ShaderTarget,
     ) -> Result<Self, HlslCompileError> {
         let mut structs = BTreeMap::new();
+        let mut struct_parents = BTreeMap::new();
+        let mut struct_methods: BTreeMap<String, BTreeMap<String, Vec<FunctionDecl>>> =
+            BTreeMap::new();
         let mut struct_order = Vec::new();
         let mut cb_decls = Vec::new();
         let mut res_decls = Vec::new();
@@ -441,7 +453,27 @@ impl<'a> Lowerer<'a> {
 
         for d in tu.decls {
             match d {
-                TopDecl::Struct(s) => {
+                TopDecl::Struct(mut s) => {
+                    if let Some(ref p) = s.parent {
+                        struct_parents.insert(s.name.clone(), p.clone());
+                    }
+                    let methods = std::mem::take(&mut s.methods);
+                    if !methods.is_empty() {
+                        let m_map = struct_methods.entry(s.name.clone()).or_default();
+                        for m in methods {
+                            let overloads = m_map.entry(m.name.clone()).or_default();
+                            if let Some(pos) = overloads.iter().position(|existing| {
+                                existing.params.len() == m.params.len()
+                                    && existing.params.iter().zip(m.params.iter()).all(|(a, b)| {
+                                        a.dir == b.dir && tys_match_overload(&a.ty, &b.ty)
+                                    })
+                            }) {
+                                overloads[pos] = m;
+                            } else {
+                                overloads.push(m);
+                            }
+                        }
+                    }
                     struct_order.push(s.name.clone());
                     structs.insert(s.name.clone(), s);
                 }
@@ -467,8 +499,9 @@ impl<'a> Lowerer<'a> {
         }
 
         // Resolve struct layouts iteratively so forward-referenced nested structs
-        // (and structs with packoffset/padding) get exact byte offsets and stride.
+        // and inherited base structs (struct Child : Base) get exact byte offsets and stride.
         let mut struct_layouts = BTreeMap::new();
+        let mut flattened_fields: BTreeMap<String, Vec<FieldDecl>> = BTreeMap::new();
         let mut remaining: Vec<String> = struct_order.clone();
         while !remaining.is_empty() {
             let mut next_remaining = Vec::new();
@@ -478,6 +511,21 @@ impl<'a> Lowerer<'a> {
                     progressed = true;
                     continue;
                 };
+                if let Some(ref parent_name) = sd.parent {
+                    if !structs.contains_key(parent_name) {
+                        return Err(HlslCompileError::new(
+                            source_name,
+                            sd.span.line,
+                            sd.span.col,
+                            "X3000",
+                            format!("unknown base struct `{parent_name}` for `{name}`"),
+                        ));
+                    }
+                    if !struct_layouts.contains_key(parent_name) {
+                        next_remaining.push(name);
+                        continue;
+                    }
+                }
                 let all_deps_ready = sd.fields.iter().all(|f| {
                     fn deps_ready(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> bool {
                         match ty {
@@ -492,11 +540,18 @@ impl<'a> Lowerer<'a> {
                     next_remaining.push(name);
                     continue;
                 }
+                let mut combined_fields = Vec::new();
+                if let Some(ref parent_name) = sd.parent {
+                    if let Some(pfields) = flattened_fields.get(parent_name) {
+                        combined_fields.extend(pfields.iter().cloned());
+                    }
+                }
+                combined_fields.extend(sd.fields.iter().cloned());
                 let mut fields = BTreeMap::new();
                 let mut field_order = Vec::new();
                 let mut off = 0u32;
                 let mut max_end = 0u32;
-                for f in &sd.fields {
+                for f in &combined_fields {
                     let field_off = if let Some((reg, comp)) = f.packoffset {
                         reg * 16 + u32::from(comp) * 4
                     } else {
@@ -520,6 +575,7 @@ impl<'a> Lowerer<'a> {
                     off = field_off + sz;
                     max_end = max_end.max(off);
                 }
+                flattened_fields.insert(name.clone(), combined_fields);
                 struct_layouts.insert(
                     name,
                     StructLayout {
@@ -542,6 +598,11 @@ impl<'a> Lowerer<'a> {
                 ));
             }
             remaining = next_remaining;
+        }
+        for (sname, flat) in flattened_fields {
+            if let Some(sd) = structs.get_mut(&sname) {
+                sd.fields = flat;
+            }
         }
 
         // Partition ConstantBuffer<T> declarations from other resources
@@ -769,6 +830,8 @@ impl<'a> Lowerer<'a> {
                     slot,
                     space,
                     sym_id: 0,
+                    globally_coherent: r.globally_coherent,
+                    elem_norm: r.elem_norm,
                 },
             );
         }
@@ -801,6 +864,8 @@ impl<'a> Lowerer<'a> {
             source_name,
             target,
             structs,
+            struct_parents,
+            struct_methods,
             struct_layouts,
             cbuffers,
             cb_field_map,
@@ -830,13 +895,26 @@ impl<'a> Lowerer<'a> {
     }
 
     fn collect_reachability(&mut self, entry: &FunctionDecl) {
-        let mut visited_fns: BTreeSet<(String, usize)> = BTreeSet::new();
-        let mut queue: Vec<FunctionDecl> = vec![entry.clone()];
+        let mut visited_fns: BTreeSet<(Option<String>, String, usize)> = BTreeSet::new();
+        let mut queue: Vec<(Option<String>, FunctionDecl)> = vec![(None, entry.clone())];
         let mut referenced_idents = BTreeSet::new();
         let mut called_sites: Vec<(String, usize)> = Vec::new();
 
-        while let Some(f) = queue.pop() {
-            let sig_idx =
+        while let Some((owner_struct, f)) = queue.pop() {
+            let sig_idx = if let Some(ref sname) = owner_struct {
+                self.struct_methods
+                    .get(sname)
+                    .and_then(|m| m.get(&f.name))
+                    .and_then(|ov| {
+                        ov.iter().position(|existing| {
+                            existing.params.len() == f.params.len()
+                                && existing.params.iter().zip(f.params.iter()).all(|(a, b)| {
+                                    a.dir == b.dir && tys_match_overload(&a.ty, &b.ty)
+                                })
+                        })
+                    })
+                    .unwrap_or(0)
+            } else {
                 self.functions
                     .get(&f.name)
                     .and_then(|ov| {
@@ -847,8 +925,9 @@ impl<'a> Lowerer<'a> {
                                 })
                         })
                     })
-                    .unwrap_or(0);
-            if !visited_fns.insert((f.name.clone(), sig_idx)) {
+                    .unwrap_or(0)
+            };
+            if !visited_fns.insert((owner_struct, f.name.clone(), sig_idx)) {
                 continue;
             }
             let site_start = called_sites.len();
@@ -858,9 +937,21 @@ impl<'a> Lowerer<'a> {
             for (cname, arity) in called_sites[site_start..].iter().cloned() {
                 if let Some(ov) = self.functions.get(&cname) {
                     for (oi, cand) in ov.iter().enumerate() {
-                        if cand.params.len() == arity && !visited_fns.contains(&(cname.clone(), oi))
+                        if cand.params.len() == arity
+                            && !visited_fns.contains(&(None, cname.clone(), oi))
                         {
-                            queue.push(cand.clone());
+                            queue.push((None, cand.clone()));
+                        }
+                    }
+                }
+                for (sname, mmap) in &self.struct_methods {
+                    if let Some(ov) = mmap.get(&cname) {
+                        for (oi, cand) in ov.iter().enumerate() {
+                            if cand.params.len() == arity
+                                && !visited_fns.contains(&(Some(sname.clone()), cname.clone(), oi))
+                            {
+                                queue.push((Some(sname.clone()), cand.clone()));
+                            }
                         }
                     }
                 }
@@ -1249,7 +1340,7 @@ impl<'a> Lowerer<'a> {
                         Ty::TextureCubeArray(_) => 10,
                         _ => 3,
                     };
-                    let (_, ret_word) = sm5_res_ret_info(elem);
+                    let (_, ret_word) = sm5_res_ret_info(elem, res.elem_norm);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
@@ -1270,16 +1361,18 @@ impl<'a> Lowerer<'a> {
                     } else {
                         3u32
                     };
-                    let (_, ret_word) = sm5_res_ret_info(elem);
+                    let (_, ret_word) = sm5_res_ret_info(elem, res.elem_norm);
+                    // D3D11_SB_GLOBALLY_COHERENT_ACCESS = (1 << 16)
+                    let coh_flag = if res.globally_coherent { 1u32 << 16 } else { 0 };
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11),
+                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11) | coh_flag,
                             &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[ret_word, res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11),
+                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11) | coh_flag,
                             &[Op::res_u_dst(res.slot, 0)],
                             &[ret_word],
                         );
@@ -1321,15 +1414,16 @@ impl<'a> Lowerer<'a> {
                 | Ty::AppendStructuredBuffer(elem_ty)
                 | Ty::ConsumeStructuredBuffer(elem_ty) => {
                     let stride = self.byte_size_for(elem_ty).max(4);
+                    let coh_flag = if res.globally_coherent { 1u32 << 16 } else { 0 };
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_STRUCTURED),
+                            u32::from(OP_DCL_UAV_STRUCTURED) | coh_flag,
                             &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[stride, res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_STRUCTURED),
+                            u32::from(OP_DCL_UAV_STRUCTURED) | coh_flag,
                             &[Op::res_u_dst(res.slot, 0)],
                             &[stride],
                         );
@@ -1351,15 +1445,16 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 Ty::ByteAddressBuffer { rw: true } => {
+                    let coh_flag = if res.globally_coherent { 1u32 << 16 } else { 0 };
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_RAW),
+                            u32::from(OP_DCL_UAV_RAW) | coh_flag,
                             &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[res.space],
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_RAW),
+                            u32::from(OP_DCL_UAV_RAW) | coh_flag,
                             &[Op::res_u_dst(res.slot, 0)],
                             &[],
                         );
@@ -1386,6 +1481,389 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    fn active_this_ctx(&self) -> Option<(usize, &str, bool)> {
+        let ctx = self.inline_stack.last()?;
+        Some((
+            ctx.this_scope_idx?,
+            ctx.this_struct.as_deref()?,
+            ctx.this_is_const,
+        ))
+    }
+
+    fn lookup_var_in_current_scope(&self, name: &str) -> Option<&Val> {
+        if let Some((scope_idx, _, _)) = self.active_this_ctx() {
+            for sc in self.scopes[scope_idx..].iter().rev() {
+                if let Some(v) = sc.get(name) {
+                    return Some(v);
+                }
+            }
+            return None;
+        }
+        self.lookup_var(name)
+    }
+
+    fn lookup_this_field(&self, name: &str) -> Option<(Val, bool)> {
+        let ctx = self.inline_stack.last()?;
+        let this_struct = ctx.this_struct.as_deref()?;
+        let scope_idx = ctx.this_scope_idx?;
+        for sc in self.scopes[scope_idx..].iter().rev() {
+            if sc.contains_key(name) {
+                return None;
+            }
+        }
+        let this_val = self.scopes.get(scope_idx)?.get("this")?;
+        let ranges = self.struct_field_reg_ranges(this_struct);
+        let (fty, sr, er) = ranges.get(name)?.clone();
+        Some((
+            Val {
+                ty: fty,
+                regs: this_val.regs[sr..er].to_vec(),
+            },
+            ctx.this_is_const,
+        ))
+    }
+
+    fn resolve_struct_method_exact(
+        &self,
+        struct_name: &str,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<(String, FunctionDecl)>, HlslCompileError> {
+        let mut cur = Some(struct_name);
+        let mut saw_name = false;
+        let mut depth = 0usize;
+        while let Some(sname) = cur {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if let Some(overloads) = self.struct_methods.get(sname).and_then(|m| m.get(method)) {
+                saw_name = true;
+                let arity_matches: Vec<&FunctionDecl> = overloads
+                    .iter()
+                    .filter(|f| f.params.len() == args.len())
+                    .collect();
+                if !arity_matches.is_empty() {
+                    if arity_matches.len() == 1 {
+                        return Ok(Some((sname.to_owned(), arity_matches[0].clone())));
+                    }
+                    let arg_tys: Vec<Option<Ty>> =
+                        args.iter().map(|a| self.infer_expr_ty(a)).collect();
+                    let mut best: Option<(u32, usize)> = None;
+                    for (idx, cand) in arity_matches.iter().enumerate() {
+                        let mut total = 0u32;
+                        let mut compatible = true;
+                        for (p, aty) in cand.params.iter().zip(arg_tys.iter()) {
+                            match aty {
+                                Some(t) => match score_overload_arg(t, &p.ty, p.dir) {
+                                    Some(s) => total = total.saturating_add(s),
+                                    None => {
+                                        compatible = false;
+                                        break;
+                                    }
+                                },
+                                None => total = total.saturating_add(6),
+                            }
+                        }
+                        if compatible && best.map_or(true, |(best_s, _)| total < best_s) {
+                            best = Some((total, idx));
+                        }
+                    }
+                    if let Some((_, idx)) = best {
+                        return Ok(Some((sname.to_owned(), arity_matches[idx].clone())));
+                    }
+                    return Err(self.err(
+                        span,
+                        "X3017",
+                        format!("no matching overload found for method `{struct_name}.{method}`"),
+                    ));
+                }
+            }
+            cur = self.struct_parents.get(sname).map(String::as_str);
+        }
+        if saw_name {
+            return Err(self.err(
+                span,
+                "X3013",
+                format!(
+                    "no overload of `{struct_name}.{method}` takes {} argument(s)",
+                    args.len()
+                ),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn find_struct_method_any(
+        &self,
+        struct_name: &str,
+        method: &str,
+        arity: usize,
+    ) -> Option<(String, FunctionDecl)> {
+        let mut cur = Some(struct_name);
+        let mut depth = 0usize;
+        while let Some(sname) = cur {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if let Some(overloads) = self.struct_methods.get(sname).and_then(|m| m.get(method)) {
+                if let Some(f) = overloads.iter().find(|f| f.params.len() == arity) {
+                    return Some((sname.to_owned(), f.clone()));
+                }
+            }
+            cur = self.struct_parents.get(sname).map(String::as_str);
+        }
+        None
+    }
+
+    pub(crate) fn try_infer_struct_ty(&self, expr: &Expr) -> Option<String> {
+        match self.infer_expr_ty(expr)? {
+            Ty::Struct(sname) => Some(sname),
+            _ => None,
+        }
+    }
+
+    fn struct_has_field(&self, struct_name: &str, field: &str) -> bool {
+        self.structs
+            .get(struct_name)
+            .is_some_and(|sd| sd.fields.iter().any(|f| f.name == field))
+    }
+
+    fn method_mutates_this(
+        &self,
+        struct_name: &str,
+        func: &FunctionDecl,
+        visited: &mut BTreeSet<(String, String, usize)>,
+    ) -> bool {
+        if func.is_const_method || func.is_static_method {
+            return false;
+        }
+        if !visited.insert((struct_name.to_owned(), func.name.clone(), func.params.len())) {
+            return false;
+        }
+        let mut shadowed: BTreeSet<String> = func.params.iter().map(|p| p.name.clone()).collect();
+        self.stmts_mutate_this(struct_name, &func.body, &mut shadowed, visited)
+    }
+
+    fn stmts_mutate_this(
+        &self,
+        struct_name: &str,
+        stmts: &[Stmt],
+        shadowed: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<(String, String, usize)>,
+    ) -> bool {
+        for s in stmts {
+            if self.stmt_mutates_this(struct_name, s, shadowed, visited) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stmt_mutates_this(
+        &self,
+        struct_name: &str,
+        stmt: &Stmt,
+        shadowed: &mut BTreeSet<String>,
+        visited: &mut BTreeSet<(String, String, usize)>,
+    ) -> bool {
+        match stmt {
+            Stmt::Block(body) => {
+                let mut inner = shadowed.clone();
+                self.stmts_mutate_this(struct_name, body, &mut inner, visited)
+            }
+            Stmt::VarDecl { items, .. } => {
+                for it in items {
+                    if let Some(init) = &it.init {
+                        if self.expr_mutates_this(struct_name, init, shadowed, visited) {
+                            return true;
+                        }
+                    }
+                    shadowed.insert(it.name.clone());
+                }
+                false
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
+                self.expr_mutates_this(struct_name, e, shadowed, visited)
+            }
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                self.expr_mutates_this(struct_name, cond, shadowed, visited)
+                    || self.stmt_mutates_this(struct_name, then_br, shadowed, visited)
+                    || else_br.as_ref().is_some_and(|eb| {
+                        self.stmt_mutates_this(struct_name, eb, shadowed, visited)
+                    })
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                let mut inner = shadowed.clone();
+                let init_m = match init {
+                    ForInit::Empty => false,
+                    ForInit::Expr(e) => self.expr_mutates_this(struct_name, e, &inner, visited),
+                    ForInit::VarDecl { items, .. } => {
+                        let mut m = false;
+                        for it in items {
+                            if let Some(ie) = &it.init {
+                                if self.expr_mutates_this(struct_name, ie, &inner, visited) {
+                                    m = true;
+                                }
+                            }
+                            inner.insert(it.name.clone());
+                        }
+                        m
+                    }
+                };
+                init_m
+                    || cond
+                        .as_ref()
+                        .is_some_and(|c| self.expr_mutates_this(struct_name, c, &inner, visited))
+                    || step
+                        .as_ref()
+                        .is_some_and(|st| self.expr_mutates_this(struct_name, st, &inner, visited))
+                    || self.stmt_mutates_this(struct_name, body, &mut inner, visited)
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                self.expr_mutates_this(struct_name, cond, shadowed, visited)
+                    || self.stmt_mutates_this(struct_name, body, shadowed, visited)
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                self.expr_mutates_this(struct_name, expr, shadowed, visited)
+                    || cases.iter().any(|(_, stmts)| {
+                        let mut inner = shadowed.clone();
+                        self.stmts_mutate_this(struct_name, stmts, &mut inner, visited)
+                    })
+            }
+            Stmt::Return(None, _)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Discard(_)
+            | Stmt::Empty => false,
+        }
+    }
+
+    fn lvalue_targets_this(
+        &self,
+        struct_name: &str,
+        expr: &Expr,
+        shadowed: &BTreeSet<String>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(n) => {
+                n == "this" || (!shadowed.contains(n) && self.struct_has_field(struct_name, n))
+            }
+            ExprKind::Member(base, _) | ExprKind::Index(base, _) => {
+                self.lvalue_targets_this(struct_name, base, shadowed)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_mutates_this(
+        &self,
+        struct_name: &str,
+        expr: &Expr,
+        shadowed: &BTreeSet<String>,
+        visited: &mut BTreeSet<(String, String, usize)>,
+    ) -> bool {
+        match &expr.kind {
+            ExprKind::Assign(_, lhs, rhs) => {
+                self.lvalue_targets_this(struct_name, lhs, shadowed)
+                    || self.expr_mutates_this(struct_name, rhs, shadowed, visited)
+            }
+            ExprKind::Unary(
+                UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec,
+                inner,
+            ) => {
+                self.lvalue_targets_this(struct_name, inner, shadowed)
+                    || self.expr_mutates_this(struct_name, inner, shadowed, visited)
+            }
+            ExprKind::Unary(_, inner) | ExprKind::Cast(_, inner) | ExprKind::Member(inner, _) => {
+                self.expr_mutates_this(struct_name, inner, shadowed, visited)
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.expr_mutates_this(struct_name, a, shadowed, visited)
+                    || self.expr_mutates_this(struct_name, b, shadowed, visited)
+            }
+            ExprKind::Ternary(a, b, c) => {
+                self.expr_mutates_this(struct_name, a, shadowed, visited)
+                    || self.expr_mutates_this(struct_name, b, shadowed, visited)
+                    || self.expr_mutates_this(struct_name, c, shadowed, visited)
+            }
+            ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Comma(args) => args
+                .iter()
+                .any(|a| self.expr_mutates_this(struct_name, a, shadowed, visited)),
+            ExprKind::Call(name, args) => {
+                if let Some((owner, m)) = self.find_struct_method_any(struct_name, name, args.len())
+                {
+                    if self.method_mutates_this(&owner, &m, visited) {
+                        return true;
+                    }
+                    if m.params.iter().zip(args.iter()).any(|(p, a)| {
+                        matches!(p.dir, ParamDir::Out | ParamDir::InOut)
+                            && self.lvalue_targets_this(struct_name, a, shadowed)
+                    }) {
+                        return true;
+                    }
+                } else if let Some(ov) = self.functions.get(name) {
+                    if ov.iter().any(|f| {
+                        f.params.len() == args.len()
+                            && f.params.iter().zip(args.iter()).any(|(p, a)| {
+                                matches!(p.dir, ParamDir::Out | ParamDir::InOut)
+                                    && self.lvalue_targets_this(struct_name, a, shadowed)
+                            })
+                    }) {
+                        return true;
+                    }
+                }
+                args.iter()
+                    .any(|a| self.expr_mutates_this(struct_name, a, shadowed, visited))
+            }
+            ExprKind::MethodCall(obj, method, args) => {
+                if self.lvalue_targets_this(struct_name, obj, shadowed) {
+                    if matches!(&obj.kind, ExprKind::Ident(n) if n == "this") {
+                        if let Some((owner, m)) =
+                            self.find_struct_method_any(struct_name, method, args.len())
+                        {
+                            if self.method_mutates_this(&owner, &m, visited) {
+                                return true;
+                            }
+                        }
+                    } else if let Some(Ty::Struct(fsn)) = self.infer_expr_ty(obj) {
+                        if let Some((owner, m)) =
+                            self.find_struct_method_any(&fsn, method, args.len())
+                        {
+                            if self.method_mutates_this(&owner, &m, visited) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                self.expr_mutates_this(struct_name, obj, shadowed, visited)
+                    || args
+                        .iter()
+                        .any(|a| self.expr_mutates_this(struct_name, a, shadowed, visited))
+            }
+            ExprKind::TemplatedMethodCall(obj, _, _, args) => {
+                self.expr_mutates_this(struct_name, obj, shadowed, visited)
+                    || args
+                        .iter()
+                        .any(|a| self.expr_mutates_this(struct_name, a, shadowed, visited))
+            }
+            _ => false,
+        }
     }
 
     pub fn insert_var(&mut self, name: String, val: Val) {
@@ -2579,8 +3057,16 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name).cloned() {
+                if let Some(v) = self.lookup_var_in_current_scope(name).cloned() {
                     return Ok(self.copy_val(&v));
+                }
+                if let Some((fv, _)) = self.lookup_this_field(name) {
+                    return Ok(self.copy_val(&fv));
+                }
+                if self.active_this_ctx().is_some() {
+                    if let Some(gv) = self.scopes.first().and_then(|s| s.get(name)).cloned() {
+                        return Ok(self.copy_val(&gv));
+                    }
                 }
                 if let Some((sys_reg, sys_ty)) = self.compute_sys_regs.get(name).cloned() {
                     let r = self.alloc_temp();
@@ -2692,6 +3178,34 @@ impl<'a> Lowerer<'a> {
             ExprKind::Member(base, field) => self.eval_member(base, field, expr.span),
             ExprKind::Index(base, idx_expr) => self.eval_index(base, idx_expr, expr.span),
             ExprKind::Call(name, args) => {
+                if let Some((scope_idx, cur_struct, this_is_const)) = self.active_this_ctx() {
+                    let cur_struct = cur_struct.to_owned();
+                    if let Some((_, method_fn)) =
+                        self.resolve_struct_method_exact(&cur_struct, name, args, expr.span)?
+                    {
+                        let this_expr = Expr::new(ExprKind::Ident("this".to_owned()), expr.span);
+                        let mut visited = BTreeSet::new();
+                        let mutates =
+                            self.method_mutates_this(&cur_struct, &method_fn, &mut visited);
+                        if mutates && this_is_const {
+                            return Err(self.err(
+                                expr.span,
+                                "X3020",
+                                format!(
+                                    "cannot call mutating method `{cur_struct}.{name}` inside const method"
+                                ),
+                            ));
+                        }
+                        let _ = scope_idx;
+                        return self.eval_struct_method_impl(
+                            &this_expr,
+                            &cur_struct,
+                            &method_fn,
+                            args,
+                            expr.span,
+                        );
+                    }
+                }
                 if let Some(func) = self.resolve_user_overload(name, args, expr.span)? {
                     self.eval_user_call(&func, args, expr.span)
                 } else {
@@ -4458,7 +4972,43 @@ impl<'a> Lowerer<'a> {
     pub fn resolve_lvalue(&mut self, expr: &Expr) -> Result<LValue, HlslCompileError> {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name).cloned() {
+                if let Some((_scope_idx, _cur_struct, this_is_const)) = self.active_this_ctx() {
+                    if let Some(v) = self.lookup_var_in_current_scope(name).cloned() {
+                        if this_is_const && name == "this" {
+                            return Err(self.err(
+                                expr.span,
+                                "X3020",
+                                "cannot modify `this` inside const method",
+                            ));
+                        }
+                        return Ok(LValue::Regs {
+                            ty: v.ty,
+                            regs: v.regs,
+                            mask: None,
+                        });
+                    }
+                    if let Some((fv, is_const)) = self.lookup_this_field(name) {
+                        if is_const {
+                            return Err(self.err(
+                                expr.span,
+                                "X3020",
+                                format!("cannot modify member `{name}` inside const method"),
+                            ));
+                        }
+                        return Ok(LValue::Regs {
+                            ty: fv.ty,
+                            regs: fv.regs,
+                            mask: None,
+                        });
+                    }
+                    if let Some(gv) = self.scopes.first().and_then(|s| s.get(name)).cloned() {
+                        return Ok(LValue::Regs {
+                            ty: gv.ty,
+                            regs: gv.regs,
+                            mask: None,
+                        });
+                    }
+                } else if let Some(v) = self.lookup_var(name).cloned() {
                     return Ok(LValue::Regs {
                         ty: v.ty,
                         regs: v.regs,
@@ -5354,8 +5904,16 @@ impl<'a> Lowerer<'a> {
             ExprKind::UintLit(_) => Some(Ty::Scalar(ScalarTy::Uint)),
             ExprKind::FloatLit(_) => Some(Ty::Scalar(ScalarTy::Float)),
             ExprKind::Ident(name) => {
-                if let Some(v) = self.lookup_var(name) {
+                if let Some(v) = self.lookup_var_in_current_scope(name) {
                     return Some(v.ty.clone());
+                }
+                if let Some((fv, _)) = self.lookup_this_field(name) {
+                    return Some(fv.ty);
+                }
+                if self.active_this_ctx().is_some() {
+                    if let Some(gv) = self.scopes.first().and_then(|s| s.get(name)) {
+                        return Some(gv.ty.clone());
+                    }
                 }
                 if let Some((_, sys_ty)) = self.compute_sys_regs.get(name) {
                     return Some(sys_ty.clone());
@@ -5496,6 +6054,12 @@ impl<'a> Lowerer<'a> {
             ExprKind::Assign(_, lhs, _) => self.infer_expr_ty(lhs),
             ExprKind::Comma(es) => es.last().and_then(|e| self.infer_expr_ty(e)),
             ExprKind::Call(name, args) => {
+                if let Some((_, cur_struct, _)) = self.active_this_ctx() {
+                    if let Some((_, m)) = self.find_struct_method_any(cur_struct, name, args.len())
+                    {
+                        return Some(m.ret_ty);
+                    }
+                }
                 if let Some(ov) = self.functions.get(name) {
                     let arity_matches: Vec<&FunctionDecl> =
                         ov.iter().filter(|f| f.params.len() == args.len()).collect();
@@ -5623,8 +6187,13 @@ impl<'a> Lowerer<'a> {
                 "Store" => Some(Ty::Scalar(ScalarTy::Void)),
                 _ => None,
             },
-            ExprKind::MethodCall(obj, method, _) => {
+            ExprKind::MethodCall(obj, method, args) => {
                 let obj_ty = self.infer_expr_ty(obj)?;
+                if let Ty::Struct(sname) = &obj_ty {
+                    if let Some((_, m)) = self.find_struct_method_any(sname, method, args.len()) {
+                        return Some(m.ret_ty);
+                    }
+                }
                 match (obj_ty, method.as_str()) {
                     (Ty::Texture2DMS(e) | Ty::Texture2DMSArray(e), "Load") => Some(*e),
                     (Ty::Texture2DMS(_) | Ty::Texture2DMSArray(_), "GetSamplePosition") => {
@@ -5782,6 +6351,9 @@ impl<'a> Lowerer<'a> {
             ret_val,
             did_ret_reg,
             in_loop_depth: 0,
+            this_scope_idx: None,
+            this_struct: None,
+            this_is_const: false,
         });
         self.lower_stmt_list(&func.body)?;
         let ctx = self.inline_stack.pop().unwrap();
@@ -5793,6 +6365,208 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.pop_scope();
+        if let Some(dr) = ctx.did_ret_reg {
+            self.free_regs(&[dr]);
+        }
+        Ok(ctx.ret_val.unwrap_or(Val {
+            ty: Ty::Scalar(ScalarTy::Void),
+            regs: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn eval_struct_method_call(
+        &mut self,
+        obj: &Expr,
+        struct_name: &str,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let Some((_, func)) = self.resolve_struct_method_exact(struct_name, method, args, span)?
+        else {
+            return Err(self.err(
+                span,
+                "X3020",
+                format!("struct `{struct_name}` has no method `{method}`"),
+            ));
+        };
+        self.eval_struct_method_impl(obj, struct_name, &func, args, span)
+    }
+
+    fn eval_struct_method_impl(
+        &mut self,
+        obj: &Expr,
+        struct_name: &str,
+        func: &FunctionDecl,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if self.inline_stack.len() >= 32 {
+            return Err(self.err(
+                span,
+                "X3020",
+                format!(
+                    "inline call depth exceeded while calling `{struct_name}.{}`",
+                    func.name
+                ),
+            ));
+        }
+        if args.len() != func.params.len() {
+            return Err(self.err(
+                span,
+                "X3013",
+                format!(
+                    "`{struct_name}.{}` expects {} argument(s), got {}",
+                    func.name,
+                    func.params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        let mut visited = BTreeSet::new();
+        let mutates_this = self.method_mutates_this(struct_name, func, &mut visited);
+
+        let (recv_lv, this_val_opt) = if func.is_static_method {
+            (None, None)
+        } else if mutates_this {
+            let lv = self.resolve_lvalue(obj)?;
+            let rv = self.read_lvalue(&lv, obj.span)?;
+            let copied = self.copy_val(&rv);
+            self.free_val(&rv);
+            (Some(lv), Some(copied))
+        } else {
+            let rv = self.eval_expr(obj)?;
+            (None, Some(rv))
+        };
+
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut res_bindings: Vec<(String, String)> = Vec::new();
+        let mut out_bindings: Vec<(LValue, String)> = Vec::new();
+        for (p, a) in func.params.iter().zip(args.iter()) {
+            if p.ty.is_handle_resource() {
+                if !matches!(p.dir, ParamDir::In) {
+                    if let Some(ref tv) = this_val_opt {
+                        self.free_val(tv);
+                    }
+                    return Err(self.err(
+                        a.span,
+                        "X3000",
+                        format!("resource parameter `{}` must be passed by `in`", p.name),
+                    ));
+                }
+                if let ExprKind::Ident(arg_name) = &a.kind {
+                    let is_dyn_samp = matches!(p.ty, Ty::SamplerState { .. })
+                        && self.lookup_var(arg_name).is_some();
+                    if !is_dyn_samp {
+                        if let Some(res) = self.lookup_resource(arg_name) {
+                            self.used_resources.insert(res.name.clone());
+                            res_bindings.push((p.name.clone(), res.name));
+                            continue;
+                        }
+                    }
+                }
+                if matches!(p.ty, Ty::SamplerState { .. }) {
+                    let av = self.eval_expr(a)?;
+                    let cv = self.cast_val(&av, &p.ty, a.span)?;
+                    self.free_val(&av);
+                    arg_vals.push((p.name.clone(), cv));
+                    continue;
+                }
+                if let Some(ref tv) = this_val_opt {
+                    self.free_val(tv);
+                }
+                return Err(self.err(
+                    a.span,
+                    "X3000",
+                    format!(
+                        "resource argument for `{}` must be a declared resource",
+                        p.name
+                    ),
+                ));
+            }
+            match p.dir {
+                ParamDir::In => {
+                    let cv = self.eval_init(&p.ty, a)?;
+                    arg_vals.push((p.name.clone(), cv));
+                }
+                ParamDir::InOut => {
+                    let lv = self.resolve_lvalue(a)?;
+                    let av = self.read_lvalue(&lv, a.span)?;
+                    let cv = self.cast_val(&av, &p.ty, a.span)?;
+                    self.free_val(&av);
+                    arg_vals.push((p.name.clone(), cv));
+                    out_bindings.push((lv, p.name.clone()));
+                }
+                ParamDir::Out => {
+                    let lv = self.resolve_lvalue(a)?;
+                    let zv = self.make_zero_val(&p.ty);
+                    arg_vals.push((p.name.clone(), zv));
+                    out_bindings.push((lv, p.name.clone()));
+                }
+            }
+        }
+
+        let has_early = has_early_return_in_fn(&func.body);
+        let did_ret_reg = if has_early {
+            let r = self.alloc_temp();
+            self.sm5
+                .emit_body(OP_MOV, false, false, &[Op::dst_r(r, 0x1), Op::imm1(0)]);
+            Some(r)
+        } else {
+            None
+        };
+        let ret_val = if func.ret_ty.is_void() {
+            None
+        } else {
+            Some(self.make_zero_val(&func.ret_ty))
+        };
+
+        let this_scope_idx = self.scopes.len();
+        self.push_scope();
+        for (pname, canon_res) in res_bindings {
+            self.insert_resource_alias(pname, canon_res);
+        }
+        if let Some(ref tv) = this_val_opt {
+            self.insert_var("this".to_owned(), tv.clone());
+        }
+        for (name, val) in arg_vals {
+            self.insert_var(name, val);
+        }
+        self.inline_stack.push(InlineFnCtx {
+            ret_val,
+            did_ret_reg,
+            in_loop_depth: 0,
+            this_scope_idx: if func.is_static_method {
+                None
+            } else {
+                Some(this_scope_idx)
+            },
+            this_struct: if func.is_static_method {
+                None
+            } else {
+                Some(struct_name.to_owned())
+            },
+            this_is_const: func.is_const_method,
+        });
+        self.lower_stmt_list(&func.body)?;
+        let ctx = self.inline_stack.pop().unwrap();
+
+        for (lv, pname) in out_bindings {
+            if let Some(pval) = self.scopes[this_scope_idx].get(&pname).cloned() {
+                self.write_lvalue(lv, &pval, span)?;
+            }
+        }
+        let updated_this = self.scopes[this_scope_idx].get("this").cloned();
+        self.pop_scope();
+        if let Some(lv) = recv_lv {
+            if let Some(ref ut) = updated_this {
+                self.write_lvalue(lv, ut, span)?;
+            }
+        }
+        if let Some(ref tv) = updated_this {
+            self.free_val(tv);
+        }
         if let Some(dr) = ctx.did_ret_reg {
             self.free_regs(&[dr]);
         }
@@ -7728,6 +8502,23 @@ impl<'a> Lowerer<'a> {
                 )?;
                 l.entry_outputs = osgn_elems.clone();
 
+                // Pixel shader [earlydepthstencil] attribute (D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL = 1 << 13).
+                if !is_vs
+                    && entry
+                        .attrs
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case("earlydepthstencil"))
+                {
+                    if osgn_elems.iter().any(|f| matches!(f.sysval, 65 | 67 | 68)) {
+                        return Err(l.err(
+                            entry.span,
+                            "X3692",
+                            "[earlydepthstencil] cannot be combined with SV_Depth output",
+                        ));
+                    }
+                    l.sm5.global_flags |= 1 << 13;
+                }
+
                 // Emit input declarations and copy into local parameter registers
                 for f in &isgn_elems {
                     if is_vs {
@@ -7935,16 +8726,16 @@ impl<'a> Lowerer<'a> {
         for rname in &self.used_resources {
             let res = &self.resources[rname];
             let (sit, ret, dim) = match &res.ty {
-                Ty::Buffer(elem) => (2, sm5_res_ret_info(elem).0, 1),
-                Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem).0, 4),
-                Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem).0, 6),
-                Ty::Texture2DMSArray(elem) => (2, sm5_res_ret_info(elem).0, 7),
-                Ty::Texture2DArray(elem) => (2, sm5_res_ret_info(elem).0, 5),
-                Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem).0, 8),
-                Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
-                Ty::TextureCubeArray(elem) => (2, sm5_res_ret_info(elem).0, 10),
-                Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem).0, 4),
-                Ty::RwBuffer(elem) => (4, sm5_res_ret_info(elem).0, 1),
+                Ty::Buffer(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 1),
+                Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 4),
+                Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 6),
+                Ty::Texture2DMSArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 7),
+                Ty::Texture2DArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 5),
+                Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 8),
+                Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 9),
+                Ty::TextureCubeArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 10),
+                Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 4),
+                Ty::RwBuffer(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 1),
                 Ty::SamplerState { .. } => (3, 0, 0),
                 // Spec: d3dcommon.h D3D_SRV_DIMENSION_BUFFER = 1 (9 is TEXTURECUBE).
                 Ty::StructuredBuffer(_) => (5, 0, 1),
@@ -8348,7 +9139,14 @@ fn collect_expr_idents_and_calls(
                 collect_expr_idents_and_calls(a, out, calls);
             }
         }
-        ExprKind::MethodCall(obj, _, args) | ExprKind::TemplatedMethodCall(obj, _, _, args) => {
+        ExprKind::MethodCall(obj, method, args) => {
+            calls.push((method.clone(), args.len()));
+            collect_expr_idents_and_calls(obj, out, calls);
+            for a in args {
+                collect_expr_idents_and_calls(a, out, calls);
+            }
+        }
+        ExprKind::TemplatedMethodCall(obj, _, _, args) => {
             collect_expr_idents_and_calls(obj, out, calls);
             for a in args {
                 collect_expr_idents_and_calls(a, out, calls);

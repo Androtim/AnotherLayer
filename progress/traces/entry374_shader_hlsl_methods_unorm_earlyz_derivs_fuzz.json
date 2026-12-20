@@ -1,0 +1,81 @@
+{
+  "entry": 374,
+  "milestone": "M12",
+  "title": "Audit and harden pure-Rust HLSL -> DXBC -> SPIR-V compiler for struct inheritance and member methods, resource qualifiers (unorm/snorm return types and globallycoherent Coherent decorations), pixel shader [earlydepthstencil] (EarlyFragmentTests), scalar and vector clip(x), derivative coarse/fine precision, SampleGrad with constant texel offsets, and 2,600 deterministic fuzz cases",
+  "branch": "entry374-shader-hlsl-methods-unorm-earlyz-derivs-fuzz",
+  "base_commit": "f0864e7",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry374_shader_hlsl_methods_unorm_earlyz_derivs_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "HLSL struct inheritance and struct member methods",
+      "issue": "StructDecl had no parent field or member method list, and parse_struct_decl only parsed fields. Lowerer had no inheritance flattening, method overload resolution, implicit `this` field lookup, mutating vs non-mutating receiver writeback, `const` method mutation checks, or method reachability scanning.",
+      "fix": "Added parent and methods fields to StructDecl plus is_const_method and is_static_method to FunctionDecl. Added `: Base` inheritance parsing and parse_struct_body/parse_method_tail supporting fields, methods, static/inline qualifiers, trailing `const`, and forward declarations. Flattened inherited fields in build_from_tu (with cycle and unknown-base X3000 errors) and stored struct_parents/struct_methods. Implemented scoped `this` field lookup (preventing outer caller locals from shadowing struct fields while allowing params/locals to shadow implicit fields with explicit `this.`), overload resolution across inheritance chains, mutating receiver analysis and writeback (supporting locals, nested fields, arrays, and RWStructuredBuffer elements while rejecting rvalue mutations with X3025 and const-method mutations with X3020), unqualified sibling/inherited calls, recursion depth guard, return-type inference, and method reachability traversal."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "Resource qualifiers: unorm/snorm element modifiers and globallycoherent UAVs",
+      "issue": "The parser consumed and discarded `unorm`, `snorm`, and `globallycoherent` modifiers. DXBC dcl_resource/dcl_uav_typed and RDEF always reported float (5) instead of UNORM (1) or SNORM (2). DXBC dcl_uav_* declarations omitted D3D11_SB_GLOBALLY_COHERENT_ACCESS (bit 16), and sm5_spirv.rs never emitted OpDecorate Coherent (23) on coherent UAV variables.",
+      "fix": "Added NormKind (None/Unorm/Snorm) and globally_coherent on ResourceDecl and ResourceInfo, captured via parse_type_with_norm and top-level modifier parsing. Updated sm5_res_ret_info to emit UNORM (1 / 0x1111) and SNORM (2 / 0x2222) in both DXBC declarations and RDEF bindings while keeping SPIR-V image component types as f32 with Unknown format so any UNORM/SNORM view format stays valid. Emitted bit 16 on coherent dcl_uav_typed, dcl_uav_raw, and dcl_uav_structured declarations, tracked coherent_uavs/coherent_uav_arrays in sm5_spirv.rs, and emitted OpDecorate Coherent (23) on matching UAV variables and arrays (SM 5.0 and SM 5.1)."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/sm5_emit.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spirv.rs",
+      "area": "Pixel shader [earlydepthstencil] attribute",
+      "issue": "Sm5Builder hardcoded dcl_globalFlags to refactoringAllowed (0x0800), ignoring [earlydepthstencil]. sm5_spirv.rs skipped DclGlobalFlags during pre-scan and never emitted OpExecutionMode EarlyFragmentTests (9). spirv.rs did not check that EarlyFragmentTests is restricted to the Fragment execution model.",
+      "fix": "Added Sm5Builder::global_flags (default 0x0800). On pixel shaders with [earlydepthstencil], rejected combinations with SV_Depth/SV_DepthGreaterEqual/SV_DepthLessEqual with X3692 and otherwise set bit 13 (D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL). Parsed bit 13 in sm5_spirv.rs and emitted OpExecutionMode EarlyFragmentTests (9) on Fragment shaders when depth output is not replaced. Added Fragment-only EarlyFragmentTests validation in spirv.rs."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/hlsl/mod.rs",
+      "area": "Scalar/vector clip(x), derivative coarse/fine precision, and SampleGrad offsets",
+      "issue": "sm5_spirv.rs collapsed DerivRtxCoarse/DerivRtxFine into OpDPdx (207) and DerivRtyCoarse/DerivRtyFine into OpDPdy (208), losing coarse/fine semantics. SampleGrad ignored optional constant texel offset arguments (aoffimmi). clip() did not reject non-pixel stages in the HLSL frontend.",
+      "fix": "Added OP_DPDX_FINE (210), OP_DPDY_FINE (211), OP_DPDX_COARSE (213), OP_DPDY_COARSE (214), and CAP_DERIVATIVE_CONTROL (51) in sm5_spirv.rs, lowering DerivRtx/DerivRty to OpDPdx/OpDPdy and Coarse/Fine variants to their exact SPIR-V opcodes with OpCapability DerivativeControl. Added optional constant int2/int3 texel offset support (aoffimmi) to SampleGrad on Texture2D, Texture2DArray, and Texture3D. Rejected clip() outside pixel shaders with X3020 and verified scalar and float2/float3/float4 clip() all-lane OR reduction into OpKill. Updated two older derivative tests to match the exact OpDPdxCoarse/OpDPdyCoarse/OpDPdyFine opcodes."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spv_opt.rs",
+      "area": "Pre- and post-spv_opt validation audit",
+      "issue": "Verified Coherent decorations, EarlyFragmentTests execution mode, DerivativeControl capability, OpDPdx/OpDPdy coarse/fine opcodes, SampleGrad explicit-LOD Grad and Grad|ConstOffset instructions, and vector clip() OpFOrdLessThan/OpLogicalOr/OpKill lowering before and after spv_opt::optimize_spirv_with_stats. spirv-val is not installed on Windows or WSL PATH in this environment (WSL search timed out), so validation used internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V structural assertions.",
+      "fix": "No spv_opt regressions found; all decorations, execution modes, capabilities, derivative opcodes, and kill guards survived optimization cleanly."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry374_struct_inheritance_and_methods_semantics",
+      "entry374_resource_unorm_snorm_and_globallycoherent",
+      "entry374_earlydepthstencil_attribute_dxbc_spirv_and_validation",
+      "entry374_clip_scalar_and_vector_all_lanes_and_derivatives_parity",
+      "entry374_deterministic_fuzz_2600_methods_unorm_earlyz_derivs"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "al_shader_entry366_integration": 6,
+      "al_shader_entry371_integration": 6,
+      "al_shader_entry374_integration": 5,
+      "total_passed": 377,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry374_shader_hlsl_methods_unorm_earlyz_derivs_fuzz.json modified."
+  }
+}

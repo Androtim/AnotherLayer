@@ -776,6 +776,7 @@ impl Op {
 
 pub(crate) struct Sm5Builder {
     pub is_sm51: bool,
+    pub global_flags: u32,
     pub decls: Vec<u32>,
     pub body: Vec<u32>,
 }
@@ -784,6 +785,7 @@ impl Sm5Builder {
     pub fn new() -> Self {
         Self {
             is_sm51: false,
+            global_flags: 0x0800, // D3D10_SB_GLOBAL_FLAG_REFACTORING_ALLOWED
             decls: Vec::new(),
             body: Vec::new(),
         }
@@ -851,7 +853,7 @@ impl Sm5Builder {
         let ver = if self.is_sm51 { 0x0051 } else { 0x0050 };
         words.push((u32::from(program_type) << 16) | ver);
         words.push(0); // length placeholder
-        words.push(0x0100_086A); // dcl_globalFlags refactoringAllowed
+        words.push(0x0100_006A | (self.global_flags & 0x00FF_F800)); // dcl_globalFlags
         words.extend_from_slice(&self.decls);
         if num_temps > 0 {
             words.push(0x0200_0068);
