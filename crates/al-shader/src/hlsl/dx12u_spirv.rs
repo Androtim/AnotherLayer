@@ -11712,21 +11712,48 @@ impl<'a> Compiler<'a> {
                                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
                                 let out = self.spv.alloc();
                                 if ms == 1 {
+                                    if args.len() < 2 || args.len() > 3 {
+                                        return Err(err(
+                                            self.source_name,
+                                            span,
+                                            "X3013",
+                                            format!(
+                                                "`Texture2DMS{}.Load` expects 2 or 3 argument(s), got {}",
+                                                if arrayed != 0 { "Array" } else { "" },
+                                                args.len()
+                                            ),
+                                        ));
+                                    }
                                     let c_comps = tex_size_comps(dim, arrayed);
                                     let coord_ty = make_vec_ty(ScalarTy::Int, c_comps);
                                     let cv = self.emit_expr(&args[0])?;
                                     let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
-                                    let si = if let Some(sa) = args.get(1) {
-                                        let sv = self.emit_expr(sa)?;
-                                        self.coerce_val(sv, &Ty::Scalar(ScalarTy::Int), sa.span)?.id
+                                    let sv = self.emit_expr(&args[1])?;
+                                    let si = self
+                                        .coerce_val(sv, &Ty::Scalar(ScalarTy::Int), args[1].span)?
+                                        .id;
+                                    if let Some(off_expr) = args.get(2) {
+                                        let off_id = self.const_ivec_offset_id(off_expr, 2)?;
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_FETCH,
+                                            &[
+                                                v4_spv,
+                                                out,
+                                                img_v,
+                                                ci.id,
+                                                IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_SAMPLE,
+                                                off_id,
+                                                si,
+                                            ],
+                                        );
                                     } else {
-                                        self.spv.const_i32(0)
-                                    };
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_IMAGE_FETCH,
-                                        &[v4_spv, out, img_v, ci.id, IMAGE_OPERAND_SAMPLE, si],
-                                    );
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_FETCH,
+                                            &[v4_spv, out, img_v, ci.id, IMAGE_OPERAND_SAMPLE, si],
+                                        );
+                                    }
                                 } else {
                                     let c_comps = tex_size_comps(dim, arrayed);
                                     let full_ty = make_vec_ty(ScalarTy::Int, c_comps + 1);
@@ -11777,6 +11804,19 @@ impl<'a> Compiler<'a> {
                                 };
                                 let sz = self.spv.alloc();
                                 if ms == 1 {
+                                    if args.len() != sc + 1 {
+                                        return Err(err(
+                                            self.source_name,
+                                            span,
+                                            "X3013",
+                                            format!(
+                                                "`Texture2DMS{}.GetDimensions` expects {} argument(s), got {}",
+                                                if arrayed != 0 { "Array" } else { "" },
+                                                sc + 1,
+                                                args.len()
+                                            ),
+                                        ));
+                                    }
                                     push_inst(
                                         &mut self.fn_body,
                                         OP_IMAGE_QUERY_SIZE,

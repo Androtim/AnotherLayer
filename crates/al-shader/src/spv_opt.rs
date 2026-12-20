@@ -5492,6 +5492,11 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
             | OP_TRACE_RAY_KHR
             | OP_EXECUTE_CALLABLE_KHR
             | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_INITIALIZE_KHR
+            | OP_RAY_QUERY_TERMINATE_KHR
+            | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
+            | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
+            | OP_RAY_QUERY_PROCEED_KHR
     )
 }
 
