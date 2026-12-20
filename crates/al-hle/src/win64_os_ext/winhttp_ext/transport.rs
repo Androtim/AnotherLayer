@@ -1078,9 +1078,19 @@ fn upgrade_headers(fields: &mut Vec<(String, String)>) -> Result<UpgradeHeaders,
             | "content-length"
             | "transfer-encoding" => return Err(invalid_upgrade_request()),
             "sec-websocket-protocol" => {
+                // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
                 for protocol in value.split(',').map(trim_ows) {
-                    if !is_token(protocol) || offered.iter().any(|p| p == protocol) {
-                        return Err(invalid_upgrade_request());
+                    if !is_token(protocol) {
+                        return Err((
+                            ERROR_INVALID_PARAMETER,
+                            "invalid WebSocket subprotocol token".into(),
+                        ));
+                    }
+                    if offered.iter().any(|p| p == protocol) {
+                        return Err((
+                            ERROR_INVALID_PARAMETER,
+                            "duplicate WebSocket subprotocol token".into(),
+                        ));
                     }
                     offered.push(protocol.to_owned());
                 }

@@ -1775,14 +1775,17 @@ impl WinHttpState {
         lpdw_index: *mut u32,
     ) -> i32 {
         let query_id = dw_info_level & 0xFFFF;
-        let fail = |code| {
-            self.fail_with(
-                "WinHttpQueryHeaders",
-                code,
-                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> {code}"),
-                0,
-            )
+        let fail_with_reason = |code, reason: Option<&str>| {
+            let mut detail =
+                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> {code}");
+            if let Some(reason) = reason {
+                detail.push_str(" (");
+                detail.push_str(reason);
+                detail.push(')');
+            }
+            self.fail_with("WinHttpQueryHeaders", code, detail, 0)
         };
+        let fail = |code| fail_with_reason(code, None);
         let succeed = || {
             self.succeed_with(
                 "WinHttpQueryHeaders",
@@ -1823,14 +1826,22 @@ impl WinHttpState {
                             response.body.len(),
                         ))
                     }
-                    _ => Err(ERROR_WINHTTP_HEADER_NOT_FOUND),
+                    RequestState::Exchanging(_) => Err((
+                        ERROR_WINHTTP_HEADER_NOT_FOUND,
+                        Some("request exchange in progress"),
+                    )),
+                    RequestState::Sent(_) => Err((
+                        ERROR_WINHTTP_HEADER_NOT_FOUND,
+                        Some("call ReceiveResponse before querying headers"),
+                    )),
+                    _ => Err((ERROR_WINHTTP_HEADER_NOT_FOUND, None)),
                 },
-                _ => Err(ERROR_INVALID_HANDLE),
+                _ => Err((ERROR_INVALID_HANDLE, None)),
             }
         };
         let (version, status_code, status_text, headers, body_len) = match response {
             Ok(head) => head,
-            Err(error) => return fail(error),
+            Err((error, reason)) => return fail_with_reason(error, reason),
         };
 
         let as_number = (dw_info_level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
@@ -1897,7 +1908,13 @@ impl WinHttpState {
                 if pwsz_name.is_null() {
                     return fail(ERROR_INVALID_PARAMETER);
                 }
-                let name = unsafe { read_len_or_nul_wstr(pwsz_name, u32::MAX) };
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpqueryheaders
+                // SAFETY: The caller supplies a readable, NUL-terminated field name.
+                let (name, complete) =
+                    unsafe { read_len_or_nul_wstr_with_limit(pwsz_name, u32::MAX, true) };
+                if !complete {
+                    return fail(ERROR_INVALID_PARAMETER);
+                }
                 match find_header(&name) {
                     Some(pair) => pair,
                     None => {
