@@ -1,0 +1,134 @@
+{
+  "entry": 379,
+  "milestone": "M12",
+  "title": "Enable shaderClipDistance/shaderCullDistance, fix missing graphics UAV write barriers, and add live GPU E2E verification for Entries #374 and #376/#376b pure-Rust HLSL features (RayQuery, SV_ClipDistance0/SV_CullDistance0, earlydepthstencil, struct inheritance/methods, vector clip, ddx_fine/ddy_fine/fwidth, CalculateLevelOfDetail/Unclamped)",
+  "branch": "entry379-rhi-hlsl-rayquery-clipdist-earlyz-lod-gpu-e2e",
+  "base_commit": "774ec65",
+  "mode": "live_gpu_rtx4060ti_and_wsl_lavapipe",
+  "ownership": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/tests/entry379_hlsl_rayquery_clipdist_earlyz_lod_gpu_e2e.rs",
+    "progress/traces/entry379_rhi_hlsl_rayquery_clipdist_earlyz_lod_gpu_e2e.json"
+  ],
+  "gpu_availability_check": {
+    "adapter": "NVIDIA GeForce RTX 4060 Ti",
+    "utilization_gpu_percent": 47,
+    "memory_used_mib": 1291,
+    "memory_total_mib": 8188,
+    "temperature_c": 40,
+    "power_watts": 8,
+    "pstate": "P8",
+    "active_benchmarks": false
+  },
+  "rhi_bugs_discovered_and_fixed": [
+    {
+      "file": "crates/al-rhi/src/vulkan.rs",
+      "issue": "VkPhysicalDeviceFeatures indices 37 (shaderClipDistance) and 38 (shaderCullDistance) were missing from CORE_D3D12_FEATURE_INDICES, so Vulkan devices never enabled those features for SPIR-V modules declaring OpCapability ClipDistance or OpCapability CullDistance.",
+      "fix": "Added indices 37 and 38 to CORE_D3D12_FEATURE_INDICES, stored shader_clip_distance_enabled and shader_cull_distance_enabled on VulkanDevice, and exposed supports_shader_clip_distance() and supports_shader_cull_distance()."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "Graphics draws (DrawInstanced, DrawIndexedInstanced, DrawIndirect, DrawIndexedIndirect, DispatchMesh, DispatchMeshIndirect) only updated pending_write_stage2/access2 on RTV color attachments and never marked shader UAV buffer/image writes. On Mesa Lavapipe (llvmpipe LLVM 21.1.8), CopyBufferRegion reading a fragment-shader InterlockedAdd counter immediately after DrawInstanced emitted no FRAGMENT_SHADER_BIT SHADER_WRITE_BIT -> TRANSFER_BIT TRANSFER_READ_BIT barrier and read back 0 instead of 512.",
+      "fix": "Extracted mark_shader_uav_writes(bindings, stage_mask), kept mark_compute_uav_writes delegating to it with COMPUTE_SHADER_BIT, and invoked mark_shader_uav_writes after graphics draws using VERTEX_SHADER_BIT | FRAGMENT_SHADER_BIT (or MESH_SHADER_BIT_EXT | TASK_SHADER_BIT_EXT | FRAGMENT_SHADER_BIT for mesh draws). Mesa Lavapipe immediately flipped from 0 to exact 512."
+    }
+  ],
+  "upstream_findings_not_modified_out_of_ownership": [
+    "crates/al-shader/src/hlsl/lower.rs:6689-6698 (eval_struct_method_impl) clones `this` out of self.scopes[this_scope_idx], calls self.pop_scope() (which already calls self.free_val(&v) on `this` at lower.rs:1974-1976), and then calls self.free_val(tv) on updated_this a SECOND time. Because free_val (lower.rs:401-403) pushes register IDs onto self.free_temps without deduplication, subsequent alloc_temp() calls alias multiple live variables onto the same SM5 temp register. On live GPU readback, ColorChild::pack returning float4(this.getR(), g, b, a) produced [127, 127, 127, 127] on RTX 4060 Ti and [128, 128, 128, 128] on Mesa Lavapipe instead of (128, 255, 51, 255). Static struct methods do not insert `this` and read back exact [127, 255, 51, 255] / [128, 255, 51, 255].",
+    "Pure-Rust HLSL frontend rejects C++ scope-resolution syntax `Base::doubleIt(...)` for static struct methods (error X3000: expected `)`, found `Colon`); instance member syntax `c.pack(...)` compiles and runs cleanly."
+  ],
+  "new_e2e_tests": [
+    "entry379_hlsl_rayquery_inline_blas_tlas_gpu",
+    "entry379_hlsl_clip_and_cull_distance_gpu",
+    "entry379_hlsl_earlydepthstencil_uav_gpu",
+    "entry379_hlsl_vec_clip_4lanes_and_struct_inheritance_gpu",
+    "entry379_hlsl_struct_method_known_double_free_and_static_method_gpu",
+    "entry379_hlsl_derivs_fwidth_and_query_lod_gpu"
+  ],
+  "adapters_and_results": {
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+      "cargo_target_dir": "D:\\AnotherLayer-cache\\target-rhi",
+      "entry379_passed": 6,
+      "entry379_failed": 0,
+      "entry379_ignored": 0,
+      "entry379_runtime_seconds": 0.88,
+      "full_al_rhi_passed": 456,
+      "full_al_rhi_failed": 0,
+      "full_al_rhi_ignored": 0,
+      "key_readbacks": {
+        "rayquery": "4 HLSL RayQuery<RAY_FLAG_FORCE_OPAQUE> rays PASS (ray 0 hit prim 0 t=2.0 bary=(0.25,0.125) inst=77; ray 1 miss; ray 2 hit prim 1 t=2.0 bary=(0.25,0.25) inst=77; ray 3 tmax miss)",
+        "clip_cull": "green_right=0, red_top=0, red_bot=300",
+        "earlydepthstencil": "counter=512, left=512, right=0",
+        "vec_clip_struct": "4 clip(float4) lanes + inherited struct fields exact",
+        "struct_methods": "static=[127, 255, 51, 255] PASS; instance=[127, 127, 127, 127] (known upstream al-shader lower.rs:6690,6697 double-free)",
+        "derivs_lod": "mag=[0.0, -2.0, 2.0, 1.0], mini=[2.0, 2.0, 2.0, 1.0]"
+      },
+      "per_target_passed": {
+        "al_rhi_lib": 298,
+        "al_gpu_probe": 18,
+        "adaptive_vram_budget_lavapipe_e2e": 2,
+        "compute_derivs_dp4a_ring_swapchain_lavapipe_e2e": 4,
+        "d3d12_vk_bindless_sync_stress": 3,
+        "dualsrc_queries_depth_bounds_lavapipe_e2e": 3,
+        "entry337_sm66_mesh_rayquery_gpu_e2e": 3,
+        "entry339_hdr10_scrgb_and_subbox_copy_e2e": 2,
+        "entry343_counters_demote_sparse_gpu_e2e": 3,
+        "entry347_depthclip_vrs_multiqueue_e2e": 4,
+        "entry349_wireframe_alpha2cov_depth_resolve_e2e": 3,
+        "entry352_barycentrics_coverage_interp_e2e": 3,
+        "entry353_hlsl_gs_tess_logicop_e2e": 3,
+        "entry357_dxil_bitops_f16_quadvote_gpu_e2e": 3,
+        "entry360_hlsl_f16_lit_sampler_cmp_gpu_e2e": 5,
+        "entry361_indexed_resource_arrays_gpu_e2e": 5,
+        "entry364_cbuffer_spaces_switch_luts_gpu_e2e": 6,
+        "entry367_dualsrc_blend_primrestart_topology_gpu_e2e": 7,
+        "entry373_wave_interlocked_msaa_append_bab_gpu_e2e": 6,
+        "entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e": 5,
+        "entry379_hlsl_rayquery_clipdist_earlyz_lod_gpu_e2e": 6,
+        "fp16_quad_wave_timestamps_lavapipe_e2e": 5,
+        "frame_arena_zero_alloc": 1,
+        "indirect_count_subresource_ds_lavapipe_e2e": 4,
+        "int64_atomics_minlod_depth_bias_lavapipe_e2e": 5,
+        "msaa_resolve_clear_uav_predication_lavapipe_e2e": 3,
+        "mt_concurrency_and_queue_stress_lavapipe_e2e": 2,
+        "multi_queue_timeline_lavapipe_e2e": 1,
+        "multi_viewport_mrt_minlod_lavapipe_e2e": 3,
+        "rhi_cpu_fuzz_hardening": 8,
+        "rhi_fuzz_hardening": 4,
+        "rt_pipeline_lavapipe_e2e": 3,
+        "sm5_dxil_lavapipe_e2e": 10,
+        "sm66_dxil_bindless_wave_gpu": 4,
+        "sparse_and_secondary_bundles_lavapipe_e2e": 4,
+        "tessellation_vrs_lavapipe_e2e": 4,
+        "wave_rawbuf_barrier_coalescing_lavapipe_e2e": 3
+      }
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "cargo_target_dir": "$HOME/.cache/al-wsl-rhi",
+      "entry379_passed": 6,
+      "entry379_failed": 0,
+      "entry379_ignored": 0,
+      "runtime_seconds": 0.26,
+      "key_readbacks": {
+        "rayquery": "4 HLSL RayQuery<RAY_FLAG_FORCE_OPAQUE> rays PASS live on Lavapipe VK_KHR_ray_query",
+        "clip_cull": "green_right=0, red_top=0, red_bot=300",
+        "earlydepthstencil": "counter=512, left=512, right=0 (was 0 before mark_shader_uav_writes fix)",
+        "vec_clip_struct": "4 clip(float4) lanes + inherited struct fields exact",
+        "struct_methods": "static=[128, 255, 51, 255] PASS; instance=[128, 128, 128, 128] (known upstream al-shader lower.rs:6690,6697 double-free)",
+        "derivs_lod": "mag=[0.0, -2.0, 2.0, 1.0], mini=[2.0, 2.0, 2.0, 1.0]"
+      }
+    }
+  },
+  "verification_commands": [
+    "cargo fmt --check",
+    "cargo clippy -p al-rhi --all-targets -- -D warnings",
+    "cargo test -p al-rhi -- --test-threads=1",
+    "wsl bash -lc 'cd /mnt/d/AnotherLayer-wt-379 && CARGO_TARGET_DIR=\"$HOME/.cache/al-wsl-rhi\" cargo test -p al-rhi --test entry379_hlsl_rayquery_clipdist_earlyz_lod_gpu_e2e -- --nocapture --test-threads=1'"
+  ],
+  "notes": "Zero external crates added. Strictly scoped to crates/al-rhi/ and progress/traces/entry379_rhi_hlsl_rayquery_clipdist_earlyz_lod_gpu_e2e.json. No push performed."
+}

@@ -5188,6 +5188,21 @@ impl D3d12VkExecutor {
                                 VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0;
                         }
                     }
+                    let mut gfx_uav_stage = VkPipelineStageFlags2::VERTEX_SHADER_BIT
+                        | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
+                    if matches!(
+                        command,
+                        D3d12ExecCommand::DispatchMesh { .. }
+                            | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                    ) && self.vk_dev.supports_mesh_shader()
+                    {
+                        gfx_uav_stage = VkPipelineStageFlags2::MESH_SHADER_BIT_EXT
+                            | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT;
+                        if self.vk_dev.supports_task_shader() {
+                            gfx_uav_stage |= VkPipelineStageFlags2::TASK_SHADER_BIT_EXT;
+                        }
+                    }
+                    self.mark_shader_uav_writes(bindings, gfx_uav_stage.0);
                     if let Some(prof) = self.profiler.as_mut() {
                         prof.counters.draws += 1;
                     }
@@ -6505,11 +6520,15 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    pub(super) fn mark_compute_uav_writes(&mut self, bindings: &[D3d12ExecBoundSlot]) {
+    pub(super) fn mark_shader_uav_writes(
+        &mut self,
+        bindings: &[D3d12ExecBoundSlot],
+        stage_mask: u64,
+    ) {
         let images = &mut self.images;
         for_each_storage_image_id(bindings, |id| {
             if let Some(img) = images.get_mut(&id) {
-                img.pending_write_stage2 |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
+                img.pending_write_stage2 |= stage_mask;
                 img.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
             }
         });
@@ -6517,11 +6536,15 @@ impl D3d12VkExecutor {
         for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
             if is_uav {
                 if let Some(buf) = buffers.get_mut(&id) {
-                    buf.pending_write_stage2 |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
+                    buf.pending_write_stage2 |= stage_mask;
                     buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
                 }
             }
         });
+    }
+
+    pub(super) fn mark_compute_uav_writes(&mut self, bindings: &[D3d12ExecBoundSlot]) {
+        self.mark_shader_uav_writes(bindings, VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0);
     }
 
     #[allow(clippy::too_many_arguments)]

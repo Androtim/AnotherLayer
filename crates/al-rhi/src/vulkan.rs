@@ -2803,6 +2803,8 @@ pub struct VulkanDevice {
     sample_rate_shading_enabled: bool,
     logic_op_enabled: bool,
     shader_storage_image_multisample_enabled: bool,
+    shader_clip_distance_enabled: bool,
+    shader_cull_distance_enabled: bool,
     fragment_shader_barycentric_enabled: bool,
     shader_stencil_export_enabled: bool,
     depth_bias_clamp_enabled: bool,
@@ -2923,6 +2925,8 @@ struct InitializedDevice {
     sample_rate_shading_enabled: bool,
     logic_op_enabled: bool,
     shader_storage_image_multisample_enabled: bool,
+    shader_clip_distance_enabled: bool,
+    shader_cull_distance_enabled: bool,
     fragment_shader_barycentric_enabled: bool,
     shader_stencil_export_enabled: bool,
     depth_bias_clamp_enabled: bool,
@@ -3109,6 +3113,8 @@ impl VulkanDevice {
             sample_rate_shading_enabled,
             logic_op_enabled,
             shader_storage_image_multisample_enabled,
+            shader_clip_distance_enabled,
+            shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
@@ -3216,6 +3222,8 @@ impl VulkanDevice {
             sample_rate_shading_enabled,
             logic_op_enabled,
             shader_storage_image_multisample_enabled,
+            shader_clip_distance_enabled,
+            shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
@@ -3657,6 +3665,8 @@ impl VulkanDevice {
             34, // shaderSampledImageArrayDynamicIndexing
             35, // shaderStorageBufferArrayDynamicIndexing
             36, // shaderStorageImageArrayDynamicIndexing
+            37, // shaderClipDistance
+            38, // shaderCullDistance
             40, // shaderInt64 (required for OpCapability Int64 / Int64Atomics)
             41, // shaderInt16
             42, // shaderResourceResidency
@@ -3682,6 +3692,8 @@ impl VulkanDevice {
         let sample_rate_shading_enabled = feats2_enable.features.features[6] != 0;
         let logic_op_enabled = feats2_enable.features.features[8] != 0;
         let shader_storage_image_multisample_enabled = feats2_enable.features.features[30] != 0;
+        let shader_clip_distance_enabled = feats2_enable.features.features[37] != 0;
+        let shader_cull_distance_enabled = feats2_enable.features.features[38] != 0;
         let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
         let shader_int16_enabled = feats2_enable.features.features[41] != 0;
@@ -3836,6 +3848,8 @@ impl VulkanDevice {
             sample_rate_shading_enabled,
             logic_op_enabled,
             shader_storage_image_multisample_enabled,
+            shader_clip_distance_enabled,
+            shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
@@ -4198,6 +4212,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_shader_float16(&self) -> bool {
         self.shader_float16_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_clip_distance(&self) -> bool {
+        self.shader_clip_distance_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_cull_distance(&self) -> bool {
+        self.shader_cull_distance_enabled
     }
 
     #[must_use]
