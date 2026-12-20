@@ -332,27 +332,42 @@ fn winhttp_tls_control_during_write_drains_fifo() {
 
 #[test]
 fn winhttp_tls_control_during_write_overflow_closes_transport() {
-    // Reach each queue limit independently. TLS overhead puts four 4 KiB
-    // payloads over the wire-byte limit while three still fit.
-    for (size, count) in [(1, MAX_PENDING_CONTROL_WRITES), (4096, 3)] {
-        let (client, _) = connected_tls_pair();
-        let (transport, mut peer) = staged_tls_transport(client, b"", None);
-        let ((accepted, overflow), result) = with_paused_tls_write(&transport, || {
-            let accepted =
-                (0..count).try_for_each(|_| transport.write_control(vec![b'p'; size], None));
-            let overflow = transport.write_control(vec![b'p'; size], None);
-            (accepted, overflow)
-        });
-        let shutdown_after_overflow = transport.is_shutdown();
-        let _ = transport.shutdown();
-        let mut wire = Vec::new();
-        peer.read_to_end(&mut wire).unwrap();
-        assert!(wire.is_empty(), "queued replies were sent after overflow");
-        accepted.unwrap();
-        assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::Other);
-        assert!(shutdown_after_overflow);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    }
+    assert_control_overflow(16, 1, |transport, size| {
+        transport.write_control(vec![b'p'; size], None)
+    });
+}
+
+#[test]
+fn winhttp_tls_control_during_write_wire_byte_overflow_closes_transport() {
+    // Use the encoded-wire enqueue path to exercise the exact byte boundary.
+    // These synthetic bytes are discarded on overflow before reaching the peer.
+    assert_control_overflow(1, 16_384, |transport, size| {
+        let tls_state = lock_until(&transport.tls, None)?;
+        transport.write_control_ordered(tls_state, vec![b'p'; size], None)
+    });
+}
+
+fn assert_control_overflow(
+    count: usize,
+    size: usize,
+    enqueue: impl Fn(&Transport, usize) -> io::Result<()>,
+) {
+    let (client, _) = connected_tls_pair();
+    let (transport, mut peer) = staged_tls_transport(client, b"", None);
+    let ((accepted, overflow), result) = with_paused_tls_write(&transport, || {
+        let accepted = (0..count).try_for_each(|_| enqueue(&transport, size));
+        let overflow = enqueue(&transport, 1);
+        (accepted, overflow)
+    });
+    let shutdown_after_overflow = transport.is_shutdown();
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert!(wire.is_empty(), "queued replies were sent after overflow");
+    accepted.expect("documented control queue capacity");
+    assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(shutdown_after_overflow);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 }
 
 #[test]
