@@ -95,7 +95,36 @@ pub struct DialogRuntimeHooks {
     ) -> isize,
 }
 
+/// Optional runtime hook applying deferred `SetWindowPos` geometry updates from
+/// `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`.
+pub type ApplyWindowPosFn =
+    fn(h_wnd: usize, h_wnd_insert_after: usize, x: i32, y: i32, cx: i32, cy: i32, u_flags: u32);
+
 static ACTIVE_DIALOG_HOOKS: RwLock<Option<DialogRuntimeHooks>> = RwLock::new(None);
+static ACTIVE_DEFER_POS_HOOK: RwLock<Option<ApplyWindowPosFn>> = RwLock::new(None);
+#[derive(Debug, Clone, Copy)]
+struct DeferredWindowPosOp {
+    hwnd: usize,
+    insert_after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+static DEFERRED_WIN_POS: OnceLock<Mutex<BTreeMap<usize, Vec<DeferredWindowPosOp>>>> =
+    OnceLock::new();
+
+fn deferred_win_pos() -> &'static Mutex<BTreeMap<usize, Vec<DeferredWindowPosOp>>> {
+    DEFERRED_WIN_POS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Installs or clears the runtime callback used by `EndDeferWindowPos`.
+pub fn set_defer_window_pos_hook(hook: Option<ApplyWindowPosFn>) {
+    *ACTIVE_DEFER_POS_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
 
 /// Installs or clears active `DialogRuntimeHooks` for `al-runtime`.
 pub fn set_dialog_runtime_hooks(hooks: Option<DialogRuntimeHooks>) {
@@ -275,6 +304,20 @@ pub fn lookup_loaded_icon_size(h_icon: usize) -> Option<(u32, u32)> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&h_icon)
         .copied()
+}
+
+/// Loads and decodes an `RT_MENU` resource from `kernel32_rsrc`, allocating an `HMENU`.
+#[must_use]
+pub fn load_menu_from_rsrc(h_instance: usize, res_name: &ResourceId) -> Option<usize> {
+    let tpl = default_os_ext()
+        .kernel32_rsrc
+        .load_menu_template(h_instance, res_name)?;
+    let handle = NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed);
+    loaded_menus()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, tpl);
+    Some(handle)
 }
 
 /// Returns the decoded `MenuTemplate` for an `HMENU` loaded via `LoadMenuA/W`.
@@ -2144,34 +2187,105 @@ hcb1_abi_fn!(pub hle_to_ascii_ex(
     }
 });
 
-hcb1_abi_fn!(pub hle_begin_defer_window_pos(_n_num_windows: i32) -> *mut c_void {
-    NEXT_DWP_HANDLE.fetch_add(1, Ordering::Relaxed) as *mut c_void
+hcb1_abi_fn!(pub hle_begin_defer_window_pos(n_num_windows: i32) -> *mut c_void {
+    let hdwp = NEXT_DWP_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let cap = n_num_windows.clamp(0, 256) as usize;
+    deferred_win_pos()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hdwp, Vec::with_capacity(cap));
+    hdwp as *mut c_void
 });
 
 hcb1_abi_fn!(pub hle_defer_window_pos(
     h_win_pos_info: *mut c_void,
-    _h_wnd: *mut c_void,
-    _h_wnd_insert_after: *mut c_void,
-    _x: i32,
-    _y: i32,
-    _cx: i32,
-    _cy: i32,
-    _u_flags: u32,
+    h_wnd: *mut c_void,
+    h_wnd_insert_after: *mut c_void,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    u_flags: u32,
 ) -> *mut c_void {
+    let hdwp = h_win_pos_info as usize;
+    if hdwp != 0 && !h_wnd.is_null() {
+        let mut map = deferred_win_pos()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ops = map.entry(hdwp).or_default();
+        if ops.len() < 512 {
+            ops.push(DeferredWindowPosOp {
+                hwnd: h_wnd as usize,
+                insert_after: h_wnd_insert_after as usize,
+                x,
+                y,
+                cx,
+                cy,
+                flags: u_flags,
+            });
+        }
+    }
     h_win_pos_info
 });
 
 hcb1_abi_fn!(pub hle_end_defer_window_pos(h_win_pos_info: *mut c_void) -> i32 {
-    if h_win_pos_info.is_null() { 0 } else { 1 }
+    let hdwp = h_win_pos_info as usize;
+    let Some(ops) = deferred_win_pos()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hdwp)
+    else {
+        return i32::from(hdwp != 0);
+    };
+    let hook = *ACTIVE_DEFER_POS_HOOK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(apply) = hook {
+        for op in ops {
+            apply(op.hwnd, op.insert_after, op.x, op.y, op.cx, op.cy, op.flags);
+        }
+    }
+    1
 });
 
 hcb1_abi_fn!(pub hle_get_class_info_w(
-    _h_instance: *mut c_void,
-    _lp_class_name: *const u16,
+    h_instance: *mut c_void,
+    lp_class_name: *const u16,
     lp_wnd_class: *mut u8,
 ) -> i32 {
-    if !is_valid_mut_ptr(lp_wnd_class) {
+    if lp_class_name.is_null() || !is_valid_mut_ptr(lp_wnd_class) {
+        set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    // Delegate to `GetClassInfoExW` so built-in/Common Controls and runtime-registered
+    // classes resolve uniformly, then translate `WNDCLASSEXW` -> Win64 `WNDCLASSW`.
+    if let Some(addr) = super::lookup_win64_os_export("user32.dll", "GetClassInfoExW") {
+        let mut wcx = [0u8; 80]; // sizeof(WNDCLASSEXW) on Win64
+        // cbSize = 80
+        wcx[0..4].copy_from_slice(&80u32.to_le_bytes());
+        #[cfg(target_arch = "x86_64")]
+        let atom = {
+            let f: unsafe extern "win64" fn(*mut c_void, *const u16, *mut u8) -> i32 =
+                unsafe { std::mem::transmute(addr as usize) };
+            unsafe { f(h_instance, lp_class_name, wcx.as_mut_ptr()) }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let atom = {
+            let f: unsafe extern "C" fn(*mut c_void, *const u16, *mut u8) -> i32 =
+                unsafe { std::mem::transmute(addr as usize) };
+            unsafe { f(h_instance, lp_class_name, wcx.as_mut_ptr()) }
+        };
+        if atom != 0 {
+            let style = u32::from_le_bytes([wcx[4], wcx[5], wcx[6], wcx[7]]);
+            unsafe {
+                ptr::write_bytes(lp_wnd_class, 0, 72);
+                ptr::write_unaligned(lp_wnd_class.cast::<u32>(), style);
+                // Offsets 0x08..0x48 match identically between WNDCLASSEXW and WNDCLASSW on Win64.
+                ptr::copy_nonoverlapping(wcx.as_ptr().add(8), lp_wnd_class.add(8), 64);
+            }
+            set_last_error(ERROR_SUCCESS);
+            return atom;
+        }
     }
     set_last_error(ERROR_FILE_NOT_FOUND);
     0

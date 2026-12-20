@@ -1020,9 +1020,13 @@ impl WindowRuntime {
         let now_ms = self.elapsed_ms();
         let destroyed = {
             let mut windows = self.queues();
+            let other_live_visible_toplevel = windows.entries.iter().any(|(&id, w)| {
+                id != hwnd && !w.destroyed && w.visible && (w.style & 0x4000_0000) == 0
+            });
             let Some(win) = windows.entries.get_mut(&hwnd).filter(|w| !w.destroyed) else {
                 return false;
             };
+            let is_child = (win.style & 0x4000_0000) != 0;
             win.messages.retain(|m| {
                 !system_input(m.message, m.lparam) && !(0x100..=0x109).contains(&m.message)
             });
@@ -1042,13 +1046,15 @@ impl WindowRuntime {
                 lparam: 0,
                 time_ms: now_ms,
             });
-            win.messages.push_back(WindowMessage {
-                hwnd,
-                message: WM_QUIT,
-                wparam: 0,
-                lparam: 0,
-                time_ms: now_ms,
-            });
+            if !is_child && !other_live_visible_toplevel {
+                win.messages.push_back(WindowMessage {
+                    hwnd,
+                    message: WM_QUIT,
+                    wparam: 0,
+                    lparam: 0,
+                    time_ms: now_ms,
+                });
+            }
             windows.clear_keys(hwnd);
             windows.raw.destroy(hwnd);
             true

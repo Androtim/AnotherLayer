@@ -1762,6 +1762,8 @@ pub mod guest_wasapi {
 
     // `PKEY_Device_FriendlyName` / `PKEY_Device_DeviceDesc`: `{A45C254E-DF1C-4EFD-8020-67D146A850E0}` (pid 14 / 2)
     // `PKEY_DeviceInterface_FriendlyName`: `{026E516E-B814-414B-83CD-856D6FEF4822}` (pid 2)
+    // `PKEY_AudioEngine_DeviceFormat`: `{F19F064D-082C-4E27-BC73-6882A1BB8E4C}` (pid 0)
+    // `PKEY_AudioEngine_OEMFormat`: `{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04}` (pid 3)
     const PKEY_DEVICE_FMTID: Guid = Guid::new(
         0xA45C_254E,
         0xDF1C,
@@ -1774,7 +1776,47 @@ pub mod guest_wasapi {
         0x414B,
         [0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22],
     );
+    const PKEY_AUDIOENGINE_DEVICE_FMTID: Guid = Guid::new(
+        0xF19F_064D,
+        0x082C,
+        0x4E27,
+        [0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C],
+    );
+    const PKEY_AUDIOENGINE_OEM_FMTID: Guid = Guid::new(
+        0xE487_0E26,
+        0x3CC5,
+        0x4CD2,
+        [0xBA, 0x46, 0xCA, 0x0A, 0x9A, 0x70, 0xED, 0x04],
+    );
     const VT_LPWSTR: u16 = 31;
+    const VT_BLOB: u16 = 65;
+
+    fn alloc_default_mix_format() -> *mut c_void {
+        let ptr = crate::win64_os_ext::default_os_ext()
+            .com
+            .task_mem_alloc(40, None);
+        if ptr.is_null() {
+            return ptr::null_mut();
+        }
+        let b = ptr.cast::<u8>();
+        unsafe {
+            ptr::write_bytes(b, 0, 40);
+            ptr::write_unaligned(b.cast::<u16>(), WAVE_FORMAT_EXTENSIBLE);
+            ptr::write_unaligned(b.add(2).cast::<u16>(), WASAPI_CHANNELS as u16);
+            ptr::write_unaligned(b.add(4).cast::<u32>(), WASAPI_SAMPLE_RATE_HZ);
+            ptr::write_unaligned(
+                b.add(8).cast::<u32>(),
+                WASAPI_SAMPLE_RATE_HZ * (WASAPI_CHANNELS as u32) * 4,
+            );
+            ptr::write_unaligned(b.add(12).cast::<u16>(), (WASAPI_CHANNELS as u16) * 4);
+            ptr::write_unaligned(b.add(14).cast::<u16>(), 32);
+            ptr::write_unaligned(b.add(16).cast::<u16>(), 22);
+            ptr::write_unaligned(b.add(18).cast::<u16>(), 32);
+            ptr::write_unaligned(b.add(20).cast::<u32>(), SPEAKER_FRONT_LEFT_RIGHT);
+            ptr::write_unaligned(b.add(24).cast::<Guid>(), KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        }
+        ptr
+    }
 
     extern "win64" fn ps_get_value(_this: *mut c_void, key: *const c_void, pv: *mut c_void) -> i32 {
         if !valid_mut_ptr(pv) {
@@ -1786,6 +1828,8 @@ pub mod guest_wasapi {
             let pid = unsafe { ptr::read_unaligned(key.cast::<u8>().add(16).cast::<u32>()) };
             let wants_name = (fmtid == PKEY_DEVICE_FMTID && (pid == 14 || pid == 2))
                 || (fmtid == PKEY_DEV_IFACE_FMTID && pid == 2);
+            let wants_format = (fmtid == PKEY_AUDIOENGINE_DEVICE_FMTID && pid == 0)
+                || (fmtid == PKEY_AUDIOENGINE_OEM_FMTID && pid == 3);
             if wants_name {
                 let wstr = crate::win64_os_ext::default_os_ext()
                     .com
@@ -1797,6 +1841,18 @@ pub mod guest_wasapi {
                         let ptr_bytes = (wstr as usize as u64).to_le_bytes();
                         ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), out.add(8), 8);
                     }
+                }
+            } else if wants_format {
+                let blob = alloc_default_mix_format();
+                if blob.is_null() {
+                    return E_FAIL;
+                }
+                unsafe {
+                    let out = pv.cast::<u8>();
+                    ptr::copy_nonoverlapping(VT_BLOB.to_le_bytes().as_ptr(), out, 2);
+                    ptr::copy_nonoverlapping(40u32.to_le_bytes().as_ptr(), out.add(8), 4);
+                    let ptr_bytes = (blob as usize as u64).to_le_bytes();
+                    ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), out.add(16), 8);
                 }
             }
         }
@@ -1969,28 +2025,11 @@ pub mod guest_wasapi {
         if unsafe { WasapiComObj::from_ptr(this) }.is_none() {
             return E_INVALIDARG;
         }
-        let ptr = crate::win64_os_ext::default_os_ext()
-            .com
-            .task_mem_alloc(40, None);
+        let ptr = alloc_default_mix_format();
         if ptr.is_null() {
             return E_FAIL;
         }
-        let b = ptr.cast::<u8>();
         unsafe {
-            ptr::write_bytes(b, 0, 40);
-            ptr::write_unaligned(b.cast::<u16>(), WAVE_FORMAT_EXTENSIBLE);
-            ptr::write_unaligned(b.add(2).cast::<u16>(), WASAPI_CHANNELS as u16);
-            ptr::write_unaligned(b.add(4).cast::<u32>(), WASAPI_SAMPLE_RATE_HZ);
-            ptr::write_unaligned(
-                b.add(8).cast::<u32>(),
-                WASAPI_SAMPLE_RATE_HZ * (WASAPI_CHANNELS as u32) * 4,
-            );
-            ptr::write_unaligned(b.add(12).cast::<u16>(), (WASAPI_CHANNELS as u16) * 4);
-            ptr::write_unaligned(b.add(14).cast::<u16>(), 32);
-            ptr::write_unaligned(b.add(16).cast::<u16>(), 22);
-            ptr::write_unaligned(b.add(18).cast::<u16>(), 32);
-            ptr::write_unaligned(b.add(20).cast::<u32>(), SPEAKER_FRONT_LEFT_RIGHT);
-            ptr::write_unaligned(b.add(24).cast::<Guid>(), KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
             *pp_device_format = ptr;
         }
         S_OK

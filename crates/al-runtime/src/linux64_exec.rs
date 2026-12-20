@@ -12740,16 +12740,35 @@ unsafe fn register_class_w(lpwcx: *const u8, symbol: &str) -> u16 {
         return 0;
     };
     // SAFETY: The caller supplies a readable Win64 WNDCLASSW or
-    // WNDCLASSEXW with a procedure at 0x08 and a pointer to a
-    // terminated UTF-16 class name at 0x40. Neither read requires alignment.
-    let (wndproc, name) = unsafe {
+    // WNDCLASSEXW with a procedure at 0x08, hInstance at 0x18, menu name at 0x38,
+    // and a pointer to a terminated UTF-16 class name at 0x40.
+    let (wndproc, h_inst, menu_res, name) = unsafe {
         let wndproc = ptr::read_unaligned(lpwcx.add(0x08).cast::<usize>());
+        let h_inst = ptr::read_unaligned(lpwcx.add(0x18).cast::<usize>());
+        let menu_ptr = ptr::read_unaligned(lpwcx.add(0x38).cast::<*const u16>());
+        let menu_res = if (menu_ptr as usize) == 0 {
+            None
+        } else if (menu_ptr as usize) <= 0xFFFF {
+            Some(al_loader::resources::ResourceId::Id(
+                menu_ptr as usize as u32,
+            ))
+        } else {
+            read_wstr(menu_ptr)
+                .filter(|s| !s.is_empty())
+                .map(al_loader::resources::ResourceId::Name)
+        };
         let cls = ptr::read_unaligned(lpwcx.add(0x40).cast::<*const u16>());
-        (wndproc, read_wstr(cls))
+        (wndproc, h_inst, menu_res, read_wstr(cls))
     };
     let Some(name) = name else {
         return 0;
     };
+    if let Some(res_id) = menu_res {
+        linux_class_menus()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_ascii_lowercase(), (h_inst, res_id));
+    }
     env.recorder
         .record_hle_call("user32.dll", symbol, HleCallDisposition::Handled);
     register_class_common(&env, name, wndproc)
@@ -12908,24 +12927,76 @@ unsafe fn create_window_common(
             eff_visible,
             h_parent as usize as u64,
         );
+    let cls_lower = state
+        .as_ref()
+        .map(|s| s.class_name.to_ascii_lowercase())
+        .unwrap_or_default();
+    if (style & 0x4000_0000) == 0 && !is_linux_dialog(hwnd) {
+        // Attach explicit hMenu or inherit the window class RT_MENU resource so
+        // GetMenu() and top-level GDI32 menu bar painting see the real menu.
+        let mut eff_menu = h_menu as usize;
+        if eff_menu == 0 {
+            let class_menu = linux_class_menus()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cls_lower)
+                .cloned();
+            if let Some((reg_hinst, res_id)) = class_menu {
+                let try_hinst = if reg_hinst != 0 {
+                    reg_hinst
+                } else {
+                    env.guest_base as usize
+                };
+                if let Some(loaded) =
+                    al_hle::win64_os_ext::human_cpp_batch1::load_menu_from_rsrc(try_hinst, &res_id)
+                        .or_else(|| {
+                            al_hle::win64_os_ext::human_cpp_batch1::load_menu_from_rsrc(0, &res_id)
+                        })
+                {
+                    eff_menu = loaded;
+                }
+            }
+        }
+        if eff_menu != 0 {
+            al_hle::win64_os_ext::default_os_ext()
+                .sdl3_raylib_wgpu
+                .set_window_menu(hwnd, eff_menu);
+        }
+    }
     if !h_parent.is_null() {
         let p = h_parent as usize as u64;
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
             .note_window_parent(hwnd, p);
+        let ctrl_id = h_menu as usize as u32;
+        let cls_name = state
+            .as_ref()
+            .map(|s| s.class_name.clone())
+            .unwrap_or_default();
+        let cx = if width > 0 { width } else { eff_w as i32 };
+        let cy = if height > 0 { height } else { eff_h as i32 };
+        linux_child_windows()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(p)
+            .or_default()
+            .push(LinuxDialogControl {
+                id: ctrl_id,
+                hwnd,
+                class_name: cls_name.clone(),
+                default_text: title.clone(),
+                style,
+                x,
+                y,
+                w: cx,
+                h: cy,
+            });
         // If created as a child of a tracked Win32 dialog, record it so GDI32 paints it!
         if let Some(rec) = linux_dialogs()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(&p)
         {
-            let ctrl_id = h_menu as usize as u32;
-            let cls_name = match &state {
-                Some(s) => s.class_name.clone(),
-                None => String::new(),
-            };
-            let cx = if width > 0 { width } else { eff_w as i32 };
-            let cy = if height > 0 { height } else { eff_h as i32 };
             rec.controls.push(LinuxDialogControl {
                 id: ctrl_id,
                 hwnd,
@@ -12978,13 +13049,26 @@ unsafe fn create_window_common(
         };
         let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
             std::mem::transmute(wndproc);
-        let _ = proc_fn(hwnd, WM_NCCREATE, 0, (&raw mut cs) as usize as i64);
-        let _ = proc_fn(hwnd, WM_CREATE, 0, (&raw mut cs) as usize as i64);
+        let nc_ret = proc_fn(hwnd, WM_NCCREATE, 0, (&raw mut cs) as usize as i64);
+        let c_ret = proc_fn(hwnd, WM_CREATE, 0, (&raw mut cs) as usize as i64);
+        if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+            eprintln!(
+                "[win-create] hwnd=0x{hwnd:x} cls={:?} parent=0x{:x} title={title:?} ({eff_w}x{eff_h}) style=0x{style:08x} wndproc=0x{wndproc:x} nc_ret={nc_ret} c_ret={c_ret}",
+                state.as_ref().map(|s| s.class_name.as_str()).unwrap_or(""),
+                h_parent as usize
+            );
+        }
         // Drain synthetic `WM_CREATE` (`lParam == 0`) so guest loops never see a duplicate
         // `WM_CREATE` with a null `CREATESTRUCT*` after synchronous delivery above.
         let _ = env
             .windows
             .poll_message(false, hwnd, WM_CREATE, WM_CREATE, PM_REMOVE);
+    } else if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+        eprintln!(
+            "[win-create] hwnd=0x{hwnd:x} cls={:?} parent=0x{:x} title={title:?} ({eff_w}x{eff_h}) style=0x{style:08x} wndproc=0",
+            state.as_ref().map(|s| s.class_name.as_str()).unwrap_or(""),
+            h_parent as usize
+        );
     }
     if (style & 0x1000_0000) != 0 {
         // WS_VISIBLE
@@ -13019,7 +13103,13 @@ unsafe extern "win64" fn hle_create_window_ex_w(
     } else {
         Ok(read_wstr(class_name).unwrap_or_default())
     };
-    let title = read_wstr(window_name).unwrap_or_else(|| "AnotherLayer".to_owned());
+    let title = read_wstr(window_name).unwrap_or_else(|| {
+        if (style & 0x4000_0000) != 0 {
+            String::new()
+        } else {
+            "AnotherLayer".to_owned()
+        }
+    });
     create_window_common(
         &env,
         true,
@@ -13062,7 +13152,13 @@ unsafe extern "win64" fn hle_create_window_ex_a(
     } else {
         Ok(read_cstr(class_name).unwrap_or_default())
     };
-    let title = read_cstr(window_name).unwrap_or_else(|| "AnotherLayer".to_owned());
+    let title = read_cstr(window_name).unwrap_or_else(|| {
+        if (style & 0x4000_0000) != 0 {
+            String::new()
+        } else {
+            "AnotherLayer".to_owned()
+        }
+    });
     create_window_common(
         &env,
         false,
@@ -13190,8 +13286,12 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
 
 unsafe extern "win64" fn hle_update_window(hwnd: *mut c_void) -> i32 {
     let h = hwnd as usize as u64;
-    if h != 0 && is_linux_dialog(h) {
-        paint_linux_dialog(h);
+    if h != 0 {
+        if is_linux_dialog(h) {
+            paint_linux_dialog(h);
+        } else {
+            paint_linux_toplevel_window(h);
+        }
     }
     1
 }
@@ -13495,6 +13595,9 @@ unsafe extern "win64" fn hle_def_window_proc_w(
         let _ = hle_destroy_window(hwnd);
         return 0;
     }
+    if msg == WM_NCCREATE {
+        return 1;
+    }
     if msg == WM_PAINT {
         if let Some(env) = LinuxExecEnv::get_env() {
             env.dirty_paint_hwnds
@@ -13561,6 +13664,17 @@ unsafe fn dispatch_message(lp_msg: *const Win64Msg, wide: bool) -> isize {
             }
             // SAFETY: The registered guest procedure has the Win64 WNDPROC signature.
             result = unsafe { proc_fn(msg.hwnd, msg.message, unit, msg.l_param) };
+        }
+        if msg.message == WM_PAINT && msg.hwnd != 0 {
+            env.dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&msg.hwnd);
+            if is_linux_dialog(msg.hwnd) {
+                paint_linux_dialog(msg.hwnd);
+            } else {
+                paint_linux_toplevel_window(msg.hwnd);
+            }
         }
         result
     } else {
@@ -13844,6 +13958,12 @@ unsafe extern "win64" fn hle_set_window_long_ptr_w(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = map.insert((h, index), new_val).unwrap_or(0);
+    if index == -4 && new_val != 0 {
+        env.hwnd_procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(h, new_val as usize);
+    }
     set_last_error(0);
     prev
 }
@@ -14507,11 +14627,223 @@ const LINUX_DIALOG_RUNTIME_HOOKS: al_hle::win64_os_ext::human_cpp_batch1::Dialog
         dialog_box_param: linux_dialog_box_param,
     };
 
+type ClassMenuEntry = (usize, al_loader::resources::ResourceId);
+
+fn linux_class_menus() -> &'static Mutex<std::collections::HashMap<String, ClassMenuEntry>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<String, ClassMenuEntry>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_child_windows() -> &'static Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>
+{
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_apply_defer_window_pos(
+    h_wnd: usize,
+    h_wnd_insert_after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    u_flags: u32,
+) {
+    unsafe {
+        let _ = hle_set_window_pos(
+            h_wnd as *mut c_void,
+            h_wnd_insert_after as *mut c_void,
+            x,
+            y,
+            cx,
+            cy,
+            u_flags,
+        );
+    }
+}
+
+fn collect_toplevel_controls_recursive(
+    root: u64,
+    parent: u64,
+    ox: i32,
+    oy: i32,
+    depth: u32,
+    out: &mut Vec<al_hle::win64_os_ext::gdi_raster::DialogPaintControl>,
+) {
+    if depth > 6 || out.len() > 256 {
+        return;
+    }
+    let children = linux_child_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&parent)
+        .cloned()
+        .unwrap_or_default();
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    for c in children {
+        let cls_lower = c.class_name.to_ascii_lowercase();
+        if cls_lower.contains("tooltips_class") || cls_lower == "directorextension" {
+            continue;
+        }
+        let st = env.windows.window_state(c.hwnd);
+        if st.as_ref().is_some_and(|s| s.destroyed) {
+            continue;
+        }
+        let visible = st
+            .as_ref()
+            .map_or((c.style & 0x1000_0000) != 0, |s| s.visible);
+        if !visible {
+            continue;
+        }
+        let rect = os_ext.godot_batch3.window_rect_for(c.hwnd);
+        let (rx, ry, rw, rh) = if let Some([l, t, r, b]) = rect {
+            (ox + l, oy + t, (r - l).max(4), (b - t).max(4))
+        } else {
+            (
+                ox + c.x,
+                oy + c.y,
+                st.as_ref().map_or(c.w, |s| s.width as i32).max(4),
+                st.as_ref().map_or(c.h, |s| s.height as i32).max(4),
+            )
+        };
+        let has_children = linux_child_windows()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&c.hwnd)
+            .is_some_and(|v| !v.is_empty());
+        if has_children && cls_lower.contains("content") {
+            collect_toplevel_controls_recursive(root, c.hwnd, rx, ry, depth + 1, out);
+            continue;
+        }
+        let kind =
+            al_hle::win64_os_ext::gdi_raster::DialogControlKind::classify(&c.class_name, c.style);
+        let live_text = os_ext
+            .godot_user32_batch6
+            .window_title(c.hwnd)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| c.default_text.clone());
+        let checked = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_check_state(
+            root as usize,
+            c.id as i32,
+        ) != 0;
+        out.push(al_hle::win64_os_ext::gdi_raster::DialogPaintControl {
+            id: c.id,
+            kind,
+            text: live_text,
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+            checked,
+            visible: true,
+            multiline: (c.style & 0x0000_0004) != 0,
+        });
+    }
+}
+
+fn paint_linux_toplevel_window(hwnd: u64) {
+    if hwnd == 0 || is_linux_dialog(hwnd) {
+        return;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    let Some(win_st) = env.windows.window_state(hwnd) else {
+        return;
+    };
+    if win_st.destroyed || !win_st.visible || (win_st.style & 0x4000_0000) != 0 {
+        return;
+    }
+    if win_st.width < 120 || win_st.height < 80 {
+        return;
+    }
+    let cls_lower = win_st.class_name.to_ascii_lowercase();
+    if cls_lower == "directorextension" || cls_lower.contains("tooltips_class") {
+        return;
+    }
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    let hdc = os_ext.godot_user32_final_n_z.acquire_window_dc(hwnd) as usize;
+    if hdc == 0 {
+        return;
+    }
+    let store = al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
+    // Never overwrite a window whose pixels the guest already painted via GDI BitBlt/StretchDIBits
+    // (for example `lite-xl.exe` or SDL2 software rendering).
+    if store.present_count(hdc) > 0 {
+        return;
+    }
+    let menu_items: Vec<String> = os_ext
+        .sdl3_raylib_wgpu
+        .get_window_menu(hwnd)
+        .and_then(al_hle::win64_os_ext::human_cpp_batch1::lookup_loaded_menu)
+        .map(|tpl| {
+            tpl.items
+                .into_iter()
+                .map(|it| it.text)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut controls = Vec::new();
+    collect_toplevel_controls_recursive(hwnd, hwnd, 0, 0, 0, &mut controls);
+    // Only synthesize classic Win32 top-level chrome for windows that actually carry
+    // a real decoded RT_MENU or visible child controls (so blank/GL/DX windows stay untouched).
+    if menu_items.is_empty() && controls.is_empty() {
+        return;
+    }
+    let live_title = os_ext
+        .godot_user32_batch6
+        .window_title(hwnd)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| {
+            if win_st.title.is_empty() {
+                win_st.class_name.clone()
+            } else {
+                win_st.title.clone()
+            }
+        });
+    if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+        eprintln!(
+            "[win-paint] hwnd=0x{hwnd:x} hdc=0x{hdc:x} presents={} menus={} ctrls={} size={}x{} title={live_title:?}",
+            store.present_count(hdc),
+            menu_items.len(),
+            controls.len(),
+            win_st.width,
+            win_st.height,
+        );
+    }
+    al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(hdc, hwnd);
+    al_hle::win64_os_ext::gdi_raster::render_win32_toplevel_surface(
+        store,
+        hdc,
+        &live_title,
+        &menu_items,
+        win_st.width,
+        win_st.height,
+        &controls,
+    );
+    al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc);
+}
+
 struct LinuxDialogHooksGuard;
 impl Drop for LinuxDialogHooksGuard {
     fn drop(&mut self) {
         al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(None);
+        al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(None);
         linux_dialogs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_class_menus()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_child_windows()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -22011,6 +22343,9 @@ pub(super) fn run_native_linux64(
     let _cli_batch8_hooks_guard = LinuxCliBatch8HooksGuard;
     al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(Some(
         LINUX_DIALOG_RUNTIME_HOOKS,
+    ));
+    al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(Some(
+        linux_apply_defer_window_pos,
     ));
     let _dialog_hooks_guard = LinuxDialogHooksGuard;
     let _kuser_shared_guard = map_kuser_shared_data();

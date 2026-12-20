@@ -537,6 +537,33 @@ impl Sdl3RaylibWgpuState {
             .clone()
     }
 
+    /// Associates a loaded `HMENU` handle with `hwnd` so `GetMenu` and top-level
+    /// GDI32 menu bar painting see the live menu.
+    pub fn set_window_menu(&self, hwnd: u64, h_menu: usize) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut map = self
+            .window_menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if h_menu == 0 {
+            map.remove(&hwnd);
+        } else {
+            map.insert(hwnd, h_menu);
+        }
+    }
+
+    /// Returns the `HMENU` currently associated with `hwnd`, if any.
+    #[must_use]
+    pub fn get_window_menu(&self, hwnd: u64) -> Option<usize> {
+        self.window_menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hwnd)
+            .copied()
+    }
+
     fn is_known_window(&self, hwnd: u64) -> bool {
         if hwnd == 0 {
             return false;
@@ -2882,10 +2909,42 @@ fn builtin_class_atom(name_lower: &str) -> Option<u16> {
         "scrollbar" => Some(0xC006),
         "mdiclient" => Some(0xC007),
         "message" => Some(0xC008),
+        "systabcontrol32" => Some(0xC010),
+        "systreeview32" => Some(0xC011),
+        "syslistview32" => Some(0xC012),
+        "toolbarwindow32" => Some(0xC013),
+        "msctls_statusbar32" => Some(0xC014),
+        "msctls_progress32" => Some(0xC015),
+        "msctls_trackbar32" => Some(0xC016),
+        "msctls_updown32" => Some(0xC017),
+        "rebarwindow32" => Some(0xC018),
+        "comboboxex32" => Some(0xC019),
+        "tooltips_class32" => Some(0xC01A),
+        "sysheader32" => Some(0xC01B),
+        "syslink" => Some(0xC01C),
+        "sysdatetimepick32" => Some(0xC01D),
+        "sysmonthcal32" => Some(0xC01E),
+        "sysanimate32" => Some(0xC01F),
+        "hotkey_class32" => Some(0xC020),
+        "richedit20w" | "richedit20a" | "richedit50w" => Some(0xC021),
         "#32770" => Some(0x8002),
         _ => None,
     }
 }
+
+win64_abi_fn!(builtin_default_control_wndproc(
+    _hwnd: *mut c_void,
+    msg: u32,
+    _wparam: u64,
+    _lparam: i64,
+) -> isize {
+    if msg == 0x0081 {
+        // WM_NCCREATE must return TRUE so control creation succeeds.
+        1
+    } else {
+        0
+    }
+});
 
 win64_abi_fn!(hle_get_class_info_ex_w(
     h_instance: *mut c_void,
@@ -2927,7 +2986,9 @@ win64_abi_fn!(hle_get_class_info_ex_w(
                     .get(&lower)
                     .copied()
             })
-            .or_else(|| builtin_class_atom(&lower).map(|a| (a, 0)))
+            .or_else(|| {
+                builtin_class_atom(&lower).map(|a| (a, builtin_default_control_wndproc as *const () as usize))
+            })
     };
 
     let Some((atom, wndproc)) = found else {
@@ -2977,7 +3038,9 @@ win64_abi_fn!(hle_get_class_long_ptr_w(hwnd: *mut c_void, n_index: i32) -> usize
                     .get(&lower)
                     .copied()
             })
-            .or_else(|| builtin_class_atom(&lower).map(|a| (a, 0)))
+            .or_else(|| {
+                builtin_class_atom(&lower).map(|a| (a, builtin_default_control_wndproc as *const () as usize))
+            })
     });
     st.set_last_error(ERROR_SUCCESS);
     match n_index {
