@@ -892,6 +892,13 @@ fn upgrade_refusal_preserves_opaque_and_utf8_fields() {
         ),
         (b"Refus\xe9", b"Andr\xe9", "Refusé", "André"),
         (b"Refus\xc3\xa9", b"Andr\xc3\xa9", "Refusé", "André"),
+        // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.3
+        (
+            b"Refus\xc3\xa9",
+            b"Andr\xc3\xa9\xc2\xa0",
+            "Refusé",
+            "André\u{a0}",
+        ),
     ] {
         let peer = Peer::start(None, move |mut io| {
             request_accept(&io.read_request());
@@ -1320,13 +1327,27 @@ fn assert_retry_rejected(state: &WinHttpState, request: usize, expected: u32, st
     assert_eq!((result, state.last_error()), (0, expected), "{stage}");
 }
 
-fn retry_upgrade_after_response(read: RetryRead) {
+fn retry_upgrade_after_response(read: RetryRead, secure: bool) {
     let empty = matches!(read, RetryRead::Empty204);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let state = WinHttpState::new();
-    let (session, connection, request) = client_request(&state, port, false);
+    let (first_tls, second_tls) = if secure {
+        let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x67);
+        let first = LoopbackTlsServer::new(
+            chain.leaf_priv,
+            chain.leaf_cert.clone(),
+            vec![chain.root_cert.clone()],
+        );
+        let second =
+            LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, vec![chain.root_cert]);
+        state.enable_loopback_tls(chain.trust_store);
+        (Some(first), Some(second))
+    } else {
+        (None, None)
+    };
+    let (session, connection, request) = client_request(&state, port, secure);
     set_upgrade(&state, request);
     assert_eq!(
         add_fields(
@@ -1341,6 +1362,7 @@ fn retry_upgrade_after_response(read: RetryRead) {
         let server = scope.spawn(|| {
             let mut first =
                 accept_retry_connection(&listener).expect("first request did not connect");
+            first.tls = first_tls;
             let head = first.read_request();
             assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
             assert_eq!(header_values(&head, "X-Attempt"), ["first"]);
@@ -1365,6 +1387,7 @@ fn retry_upgrade_after_response(read: RetryRead) {
             let Some(mut second) = accept_retry_connection(&listener) else {
                 return false;
             };
+            second.tls = second_tls;
             let head = second.read_request();
             assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
             assert_eq!(header_values(&head, "X-Attempt"), ["second"]);
@@ -1463,29 +1486,36 @@ fn retry_upgrade_after_response(read: RetryRead) {
 
 #[test]
 fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
-    retry_upgrade_after_response(RetryRead::UntilZero);
+    retry_upgrade_after_response(RetryRead::UntilZero, false);
 }
 
 #[test]
 fn winhttp_round3_f2_retries_after_chunked_refusal_with_trailing_comma() {
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2
-    retry_upgrade_after_response(RetryRead::TransferEncoding(
-        "Transfer-Encoding: chunked,\r\n",
-    ));
+    retry_upgrade_after_response(
+        RetryRead::TransferEncoding("Transfer-Encoding: chunked,\r\n"),
+        false,
+    );
 }
 
 #[test]
 fn winhttp_round3_f2_retries_after_chunked_refusal_with_trailing_empty_field() {
-    retry_upgrade_after_response(RetryRead::TransferEncoding(
-        "Transfer-Encoding: chunked\r\nTransfer-Encoding: \t\r\n",
-    ));
+    retry_upgrade_after_response(
+        RetryRead::TransferEncoding("Transfer-Encoding: chunked\r\nTransfer-Encoding: \t\r\n"),
+        false,
+    );
 }
 
 #[test]
 fn winhttp_aeg_f2_retries_after_exact_read_or_bodyless_204() {
     for read in [RetryRead::Exact, RetryRead::Empty204] {
-        retry_upgrade_after_response(read);
+        retry_upgrade_after_response(read, false);
     }
+}
+
+#[test]
+fn winhttp_round4_f2_retries_same_wss_request_after_exact_403_read() {
+    retry_upgrade_after_response(RetryRead::Exact, true);
 }
 
 #[test]
