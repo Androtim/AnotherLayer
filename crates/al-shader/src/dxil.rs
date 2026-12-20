@@ -10467,9 +10467,15 @@ impl<'a> DxilSpirvCtx<'a> {
         func_values: &[LlvmValue],
     ) -> u32 {
         let dims = match shape {
-            1 => 1usize,
+            1 | 10 => 1usize,
             6 | 2 | 3 => 2usize,
             _ => 3usize,
+        };
+        let offset_dims = match shape {
+            1 | 6 | 10 => 1usize,
+            2 | 3 | 7 | 8 => 2usize,
+            4 => 3usize,
+            _ => 0usize,
         };
         let mut ids = [0u32; 3];
         for (i, slot) in ids.iter_mut().enumerate().take(dims) {
@@ -10480,20 +10486,22 @@ impl<'a> DxilSpirvCtx<'a> {
                     Some(self.t_i32),
                 )
                 .0;
-            if let Some(oa) = off_args {
-                if let Some(&o_id) = oa.get(i) {
-                    if !self.is_undef_val(o_id, func_values)
-                        && self.resolve_const_u32(o_id, func_values) != Some(0)
-                    {
-                        let (off_v, _) =
-                            self.resolve_val_scalar(o_id, func_values, Some(self.t_i32));
-                        let added = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_I_ADD,
-                            &[self.t_i32, added, c, off_v],
-                        );
-                        c = added;
+            if i < offset_dims {
+                if let Some(oa) = off_args {
+                    if let Some(&o_id) = oa.get(i) {
+                        if !self.is_undef_val(o_id, func_values)
+                            && self.resolve_const_u32(o_id, func_values) != Some(0)
+                        {
+                            let (off_v, _) =
+                                self.resolve_val_scalar(o_id, func_values, Some(self.t_i32));
+                            let added = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_I_ADD,
+                                &[self.t_i32, added, c, off_v],
+                            );
+                            c = added;
+                        }
                     }
                 }
             }
@@ -12287,6 +12295,13 @@ impl<'a> DxilSpirvCtx<'a> {
                                 OP_IMAGE_FETCH,
                                 &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_SAMPLE, samp],
                             );
+                        } else if shape == 10 {
+                            // Spec: Dim=Buffer OpImageFetch must not include an Lod image operand.
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IMAGE_FETCH,
+                                &[res_vec4_ty, res_vec, img, coord],
+                            );
                         } else {
                             let lod = if self.is_undef_val(mip_arg, func_values) {
                                 self.const_i32_global(0)
@@ -12325,13 +12340,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     {
                         self.spv.cap(CAP_IMAGE_QUERY);
                         let q_dims = match shape {
-                            1 => 1u32,
+                            1 | 10 => 1u32,
                             6 | 2 | 3 | 5 => 2u32,
                             _ => 3u32,
                         };
                         let q_ty = self.vector_type(self.t_u32, q_dims);
                         let sz_id = self.spv.alloc();
-                        if is_uav || matches!(shape, 3 | 8) {
+                        if is_uav || matches!(shape, 3 | 8 | 10) {
                             SpvEmitter::inst(
                                 &mut self.spv.body,
                                 OP_IMAGE_QUERY_SIZE,
@@ -12346,6 +12361,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                     &[self.t_u32, samples_u, img],
                                 );
                                 dims_out[3] = self.bitcast_to(self.t_i32, samples_u, self.t_u32);
+                            } else if shape == 10 {
+                                dims_out[3] = self.const_i32_global(0);
                             } else {
                                 dims_out[3] = self.const_i32_global(1);
                             }

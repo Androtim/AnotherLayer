@@ -10877,6 +10877,124 @@ fn entry306_dxil_sm66_compute_mesh_amp_shader_derivatives() {
         .all(|(op, a)| !(*op == OP_EXECUTION_MODE && a.get(1) == Some(&5289))));
 }
 
+#[test]
+fn entry338_dxil_typed_buffer_and_tex2d_array_offset_hardening() {
+    let mut module = parse_dxil_module(
+        &structured_array_bitcode(false),
+        Some((ShaderStage::Compute, 6, 6)),
+        &[],
+        &[],
+    )
+    .unwrap();
+    module.workgroup_size = [1, 1, 1];
+    let tmpl = module.resources[0].clone();
+    module.resources.clear();
+    // reg 0: TypedBuffer (shape = 10), reg 1: Texture2DArray (shape = 7)
+    module.resources.push(DxilResDesc {
+        class: DxilResClass::Srv,
+        range_id: 0,
+        reg: 0,
+        space: 0,
+        range_size: 1,
+        shape: 10,
+        elem_type: 9, // f32
+        stride_bytes: 4,
+        ..tmpl.clone()
+    });
+    module.resources.push(DxilResDesc {
+        class: DxilResClass::Srv,
+        range_id: 1,
+        reg: 1,
+        space: 0,
+        range_size: 1,
+        shape: 7,
+        elem_type: 9, // f32
+        stride_bytes: 4,
+        ..tmpl
+    });
+
+    let f = module.entry_function.as_mut().unwrap();
+    let mut values = Vec::new();
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c2 = push_c_u32(&mut values, 2);
+    let c5 = push_c_u32(&mut values, 5);
+    let cb_false = push_c_i1(&mut values, false);
+    let undef_i = push_undef(&mut values, 1);
+    let op_ch = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+    let op_ld = push_c_u32(&mut values, DXOP_TEXTURE_LOAD);
+    let op_dim = push_c_u32(&mut values, DXOP_GET_DIMENSIONS);
+
+    let h_tbuf = push_inst_val(&mut values, 4);
+    let h_tarr = push_inst_val(&mut values, 4);
+    let ld_tbuf = push_inst_val(&mut values, 5);
+    let dim_tbuf = push_inst_val(&mut values, 6);
+    let ld_tarr = push_inst_val(&mut values, 5);
+
+    f.values = values;
+    f.blocks = vec![vec![
+        mk_call(
+            Some(h_tbuf),
+            4,
+            "dx.op.createHandle",
+            vec![op_ch, c0, c0, c0, cb_false],
+        ),
+        mk_call(
+            Some(h_tarr),
+            4,
+            "dx.op.createHandle",
+            vec![op_ch, c0, c1, c0, cb_false],
+        ),
+        // TypedBuffer load must emit OpImageFetch without Lod operand.
+        mk_call(
+            Some(ld_tbuf),
+            5,
+            "dx.op.textureLoad.f32",
+            vec![
+                op_ld, h_tbuf, undef_i, c5, undef_i, undef_i, undef_i, undef_i, undef_i,
+            ],
+        ),
+        // TypedBuffer getDimensions uses OpArrayLength via srv_buf_vars (never OpImageQuerySizeLod/Levels).
+        mk_call(
+            Some(dim_tbuf),
+            6,
+            "dx.op.getDimensions",
+            vec![op_dim, h_tbuf, undef_i],
+        ),
+        // Texture2DArray load with non-zero offset2 must ignore offset2 on the array slice.
+        mk_call(
+            Some(ld_tarr),
+            5,
+            "dx.op.textureLoad.f32",
+            vec![op_ld, h_tarr, c0, c1, c2, c5, c1, c1, c5],
+        ),
+        IrInstruction::Ret { val: None },
+    ]];
+
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(module.entry_function.as_ref().unwrap())
+        .expect("lower TypedBuffer + Texture2DArray DXIL shader");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("validate TypedBuffer + Texture2DArray SPIR-V");
+    let insts = decode_spv_insts(&words);
+    // TypedBuffer getDimensions must emit OpArrayLength (68), and must NOT emit
+    // OpImageQuerySizeLod (103) or OpImageQueryLevels (106).
+    assert!(
+        insts.iter().any(|(op, _)| *op == 68),
+        "expected OpArrayLength for TypedBuffer"
+    );
+    assert!(!insts.iter().any(|(op, _)| *op == 103));
+    assert!(!insts.iter().any(|(op, _)| *op == 106));
+    // Texture2DArray offset must only apply to x and y (2 OpIAdd ops), NEVER to array slice z.
+    let iadd_count = insts.iter().filter(|(op, _)| *op == 128).count();
+    assert_eq!(
+        iadd_count, 2,
+        "offset2 must not be added to Texture2DArray slice index"
+    );
+    // Must have OpImageFetch (95) emitted cleanly for the Texture2DArray load.
+    assert!(insts.iter().any(|(op, _)| *op == 95));
+}
+
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");
 include!("dxil_wave_rawbuf_tests.rs");

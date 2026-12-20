@@ -940,6 +940,20 @@ fn emit_mul_intrinsic(
             } else {
                 ScalarTy::Int
             };
+            let mty1 = Ty::Mat {
+                elem,
+                rows: *r1,
+                cols: *c1,
+                row_major: true,
+            };
+            let mty2 = Ty::Mat {
+                elem,
+                rows: *r2,
+                cols: *c2,
+                row_major: true,
+            };
+            let ca = l.cast_val(a, &mty1, span)?;
+            let cb = l.cast_val(b, &mty2, span)?;
             let out_ty = Ty::Mat {
                 elem,
                 rows: *r1,
@@ -948,14 +962,16 @@ fn emit_mul_intrinsic(
             };
             let mut out_regs = Vec::with_capacity(usize::from(*r1));
             let row_ty = Ty::Vec(elem, *c1);
-            for &a_reg in a.regs.iter().take(usize::from(*r1)) {
+            for &a_reg in ca.regs.iter().take(usize::from(*r1)) {
                 let row_val = Val {
                     ty: row_ty.clone(),
                     regs: vec![a_reg],
                 };
-                let res_row = emit_mul_intrinsic(l, &row_val, b, span)?;
+                let res_row = emit_mul_intrinsic(l, &row_val, &cb, span)?;
                 out_regs.push(res_row.regs[0]);
             }
+            l.free_val(&ca);
+            l.free_val(&cb);
             Ok(Val {
                 ty: out_ty,
                 regs: out_regs,
@@ -3561,6 +3577,8 @@ fn emit_texture_sample(
             }
             let grad_comps = if res_label == "Texture2DArray" {
                 2
+            } else if res_label == "TextureCubeArray" {
+                3
             } else {
                 coord_comps
             };
@@ -4260,6 +4278,29 @@ pub(crate) fn eval_method_call(
                     span,
                     "X3020",
                     format!("unsupported TextureCube method `{method}`"),
+                )),
+            }
+        }
+        Ty::TextureCubeArray(elem) => {
+            let tgt = ResTarget {
+                label: "TextureCubeArray",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                coord_comps: 4,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
+                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "GetDimensions" => {
+                    emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported TextureCubeArray method `{method}`"),
                 )),
             }
         }

@@ -37,6 +37,7 @@ pub(crate) enum Ty {
     Texture2DArray(Box<Ty>),
     Texture3D(Box<Ty>),
     TextureCube(Box<Ty>),
+    TextureCubeArray(Box<Ty>),
     Texture2DMS(Box<Ty>),
     RwTexture2D(Box<Ty>),
     Buffer(Box<Ty>),
@@ -84,6 +85,7 @@ impl Ty {
                 | Self::Texture2DArray(_)
                 | Self::Texture3D(_)
                 | Self::TextureCube(_)
+                | Self::TextureCubeArray(_)
                 | Self::Texture2DMS(_)
                 | Self::RwTexture2D(_)
                 | Self::Buffer(_)

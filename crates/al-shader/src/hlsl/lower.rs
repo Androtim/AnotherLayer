@@ -525,6 +525,7 @@ impl<'a> Lowerer<'a> {
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
                     | Ty::TextureCube(_)
+                    | Ty::TextureCubeArray(_)
                     | Ty::Texture2DMS(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
@@ -813,6 +814,7 @@ impl<'a> Lowerer<'a> {
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
                     | Ty::TextureCube(_)
+                    | Ty::TextureCubeArray(_)
                     | Ty::Texture2DMS(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
@@ -868,6 +870,7 @@ impl<'a> Lowerer<'a> {
                 | Ty::Texture2DArray(elem)
                 | Ty::Texture3D(elem)
                 | Ty::TextureCube(elem)
+                | Ty::TextureCubeArray(elem)
                 | Ty::Texture2DMS(elem)
                 | Ty::Buffer(elem) => {
                     let dim_code = match &res.ty {
@@ -877,6 +880,7 @@ impl<'a> Lowerer<'a> {
                         Ty::Texture3D(_) => 5,
                         Ty::TextureCube(_) => 6,
                         Ty::Texture2DArray(_) => 8,
+                        Ty::TextureCubeArray(_) => 10,
                         _ => 3,
                     };
                     let (_, ret_word) = sm5_res_ret_info(elem);
@@ -2177,6 +2181,7 @@ impl<'a> Lowerer<'a> {
                     }
                 } else {
                     let mut tmp_cols = Vec::with_capacity(usize::from(*cols));
+                    let col_mask = ((1u32 << u32::from(*rows)) - 1) as u8;
                     for c_i in 0..u32::from(*cols) {
                         let tc = self.alloc_temp();
                         self.sm5.emit_body(
@@ -2184,7 +2189,7 @@ impl<'a> Lowerer<'a> {
                             false,
                             false,
                             &[
-                                Op::dst_r(tc, 0xF),
+                                Op::dst_r(tc, col_mask),
                                 Op::src_r(idx_reg, [0, 0, 0, 0]),
                                 Op::imm1(byte_off + c_i * u32::from(*rows) * 4),
                                 src_op,
@@ -4596,6 +4601,7 @@ impl<'a> Lowerer<'a> {
                 Ty::Texture2DArray(elem) => (2, sm5_res_ret_info(elem).0, 5),
                 Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem).0, 8),
                 Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
+                Ty::TextureCubeArray(elem) => (2, sm5_res_ret_info(elem).0, 10),
                 Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem).0, 4),
                 Ty::SamplerState { .. } => (3, 0, 0),
                 // Spec: d3dcommon.h D3D_SRV_DIMENSION_BUFFER = 1 (9 is TEXTURECUBE).

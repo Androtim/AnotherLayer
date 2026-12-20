@@ -3294,9 +3294,9 @@ fn eval_const_int_binop(op: u16, a: u32, b: u32, signed: bool) -> Option<u32> {
         OP_I_ADD => Some(a.wrapping_add(b)),
         OP_I_SUB => Some(a.wrapping_sub(b)),
         OP_I_MUL => Some(a.wrapping_mul(b)),
-        OP_SHIFT_RIGHT_LOGICAL => Some(a.wrapping_shr(b & 31)),
-        OP_SHIFT_RIGHT_ARITHMETIC => Some(((a as i32).wrapping_shr(b & 31)) as u32),
-        OP_SHIFT_LEFT_LOGICAL => Some(a.wrapping_shl(b & 31)),
+        OP_SHIFT_RIGHT_LOGICAL if b < 32 => Some(a >> b),
+        OP_SHIFT_RIGHT_ARITHMETIC if b < 32 => Some(((a as i32) >> b) as u32),
+        OP_SHIFT_LEFT_LOGICAL if b < 32 => Some(a << b),
         OP_BITWISE_AND => Some(a & b),
         OP_BITWISE_OR => Some(a | b),
         OP_BITWISE_XOR => Some(a ^ b),
@@ -3325,7 +3325,11 @@ fn eval_const_cmp(op: u16, a: u32, b: u32) -> Option<bool> {
         OP_S_LESS_THAN => Some((a as i32) < (b as i32)),
         OP_S_LESS_THAN_EQUAL => Some((a as i32) <= (b as i32)),
         OP_F_ORD_EQUAL => Some(f32::from_bits(a) == f32::from_bits(b)),
-        OP_F_ORD_NOT_EQUAL => Some(f32::from_bits(a) != f32::from_bits(b)),
+        OP_F_ORD_NOT_EQUAL => {
+            let fa = f32::from_bits(a);
+            let fb = f32::from_bits(b);
+            Some(!fa.is_nan() && !fb.is_nan() && fa != fb)
+        }
         OP_F_UNORD_NOT_EQUAL => Some(!(f32::from_bits(a) == f32::from_bits(b))),
         OP_F_ORD_LESS_THAN => Some(f32::from_bits(a) < f32::from_bits(b)),
         OP_F_ORD_GREATER_THAN => Some(f32::from_bits(a) > f32::from_bits(b)),
@@ -4510,69 +4514,126 @@ fn peephole_and_gvn_pass(
                 OP_I_NOT_EQUAL | OP_I_EQUAL if inst.ops.len() == 4 => {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
-                    if a == b {
+                    let is_bool_scalar =
+                        tbl.types.get(&res_ty).is_some_and(|t| t.op == OP_TYPE_BOOL);
+                    if a == b && is_bool_scalar {
                         if let Some(nc) = tbl.get_or_create_bool_const(m, inst.op == OP_I_EQUAL) {
                             replaced_with = Some(nc);
                         }
-                    } else if let (
-                        Some(ConstVal::Scalar32 { bits: ba, .. }),
-                        Some(ConstVal::Scalar32 { bits: bb, .. }),
-                    ) = (tbl.consts.get(&a), tbl.consts.get(&b))
-                    {
-                        if let Some(res) = eval_const_cmp(inst.op, *ba, *bb) {
-                            if let Some(nc) = tbl.get_or_create_bool_const(m, res) {
-                                replaced_with = Some(nc);
+                    } else if is_bool_scalar {
+                        if let (
+                            Some(ConstVal::Scalar32 { bits: ba, .. }),
+                            Some(ConstVal::Scalar32 { bits: bb, .. }),
+                        ) = (tbl.consts.get(&a), tbl.consts.get(&b))
+                        {
+                            if let Some(res) = eval_const_cmp(inst.op, *ba, *bb) {
+                                if let Some(nc) = tbl.get_or_create_bool_const(m, res) {
+                                    replaced_with = Some(nc);
+                                }
                             }
-                        }
-                    } else {
-                        let (sel_id, cmp_zero) = if matches!(
-                            tbl.consts.get(&b),
-                            Some(ConstVal::Scalar32 { bits: 0, .. })
-                        ) {
-                            (a, true)
-                        } else if matches!(
-                            tbl.consts.get(&a),
-                            Some(ConstVal::Scalar32 { bits: 0, .. })
-                        ) {
-                            (b, true)
                         } else {
-                            (0, false)
-                        };
-                        if cmp_zero {
-                            if let Some(DefPattern::Select(_, cond, ct, cf)) = defs.get(&sel_id) {
-                                if let (
-                                    Some(ConstVal::Scalar32 { bits: bt, .. }),
-                                    Some(ConstVal::Scalar32 { bits: bf, .. }),
-                                ) = (
-                                    tbl.consts.get(&resolve(*ct, remap)),
-                                    tbl.consts.get(&resolve(*cf, remap)),
-                                ) {
-                                    let nc = resolve(*cond, remap);
-                                    if *bt != 0 && *bf == 0 {
-                                        if inst.op == OP_I_NOT_EQUAL {
-                                            replaced_with = Some(nc);
-                                        } else {
-                                            inst = SpvInst::new(
-                                                OP_LOGICAL_NOT,
-                                                vec![res_ty, res_id, nc],
-                                            );
-                                            defs.insert(res_id, DefPattern::LogicalNot(nc));
-                                            *changed = true;
-                                        }
-                                    } else if *bt == 0 && *bf != 0 {
-                                        if inst.op == OP_I_EQUAL {
-                                            replaced_with = Some(nc);
-                                        } else {
-                                            inst = SpvInst::new(
-                                                OP_LOGICAL_NOT,
-                                                vec![res_ty, res_id, nc],
-                                            );
-                                            defs.insert(res_id, DefPattern::LogicalNot(nc));
-                                            *changed = true;
+                            let (sel_id, cmp_zero) = if matches!(
+                                tbl.consts.get(&b),
+                                Some(ConstVal::Scalar32 { bits: 0, .. })
+                            ) {
+                                (a, true)
+                            } else if matches!(
+                                tbl.consts.get(&a),
+                                Some(ConstVal::Scalar32 { bits: 0, .. })
+                            ) {
+                                (b, true)
+                            } else {
+                                (0, false)
+                            };
+                            if cmp_zero {
+                                if let Some(DefPattern::Select(_, cond, ct, cf)) = defs.get(&sel_id)
+                                {
+                                    if let (
+                                        Some(ConstVal::Scalar32 { bits: bt, .. }),
+                                        Some(ConstVal::Scalar32 { bits: bf, .. }),
+                                    ) = (
+                                        tbl.consts.get(&resolve(*ct, remap)),
+                                        tbl.consts.get(&resolve(*cf, remap)),
+                                    ) {
+                                        let nc = resolve(*cond, remap);
+                                        if *bt != 0 && *bf == 0 {
+                                            if inst.op == OP_I_NOT_EQUAL {
+                                                replaced_with = Some(nc);
+                                            } else {
+                                                inst = SpvInst::new(
+                                                    OP_LOGICAL_NOT,
+                                                    vec![res_ty, res_id, nc],
+                                                );
+                                                defs.insert(res_id, DefPattern::LogicalNot(nc));
+                                                *changed = true;
+                                            }
+                                        } else if *bt == 0 && *bf != 0 {
+                                            if inst.op == OP_I_EQUAL {
+                                                replaced_with = Some(nc);
+                                            } else {
+                                                inst = SpvInst::new(
+                                                    OP_LOGICAL_NOT,
+                                                    vec![res_ty, res_id, nc],
+                                                );
+                                                defs.insert(res_id, DefPattern::LogicalNot(nc));
+                                                *changed = true;
+                                            }
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    let is_bool_scalar =
+                        tbl.types.get(&res_ty).is_some_and(|t| t.op == OP_TYPE_BOOL);
+                    if is_bool_scalar {
+                        let ca = match tbl.consts.get(&a) {
+                            Some(ConstVal::Bool(v)) => Some(*v),
+                            _ => None,
+                        };
+                        let cb = match tbl.consts.get(&b) {
+                            Some(ConstVal::Bool(v)) => Some(*v),
+                            _ => None,
+                        };
+                        if a == b {
+                            if let Some(nc) =
+                                tbl.get_or_create_bool_const(m, inst.op == OP_LOGICAL_EQUAL)
+                            {
+                                replaced_with = Some(nc);
+                            }
+                        } else if let (Some(va), Some(vb)) = (ca, cb) {
+                            let res = if inst.op == OP_LOGICAL_EQUAL {
+                                va == vb
+                            } else {
+                                va != vb
+                            };
+                            if let Some(nc) = tbl.get_or_create_bool_const(m, res) {
+                                replaced_with = Some(nc);
+                            }
+                        } else if (inst.op == OP_LOGICAL_EQUAL && cb == Some(true))
+                            || (inst.op == OP_LOGICAL_NOT_EQUAL && cb == Some(false))
+                        {
+                            replaced_with = Some(a);
+                        } else if (inst.op == OP_LOGICAL_EQUAL && ca == Some(true))
+                            || (inst.op == OP_LOGICAL_NOT_EQUAL && ca == Some(false))
+                        {
+                            replaced_with = Some(b);
+                        } else if (inst.op == OP_LOGICAL_EQUAL && cb == Some(false))
+                            || (inst.op == OP_LOGICAL_NOT_EQUAL && cb == Some(true))
+                        {
+                            inst = SpvInst::new(OP_LOGICAL_NOT, vec![res_ty, res_id, a]);
+                            defs.insert(res_id, DefPattern::LogicalNot(a));
+                            *changed = true;
+                        } else if (inst.op == OP_LOGICAL_EQUAL && ca == Some(false))
+                            || (inst.op == OP_LOGICAL_NOT_EQUAL && ca == Some(true))
+                        {
+                            inst = SpvInst::new(OP_LOGICAL_NOT, vec![res_ty, res_id, b]);
+                            defs.insert(res_id, DefPattern::LogicalNot(b));
+                            *changed = true;
                         }
                     }
                 }
@@ -4798,7 +4859,7 @@ fn peephole_and_gvn_pass(
                 | OP_U_MOD
                 | OP_S_DIV
                 | OP_S_REM
-                    if inst.ops.len() == 4 =>
+                    if inst.ops.len() == 4 && tbl.is_32bit_int_scalar(res_ty) =>
                 {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
@@ -4962,6 +5023,26 @@ fn peephole_and_gvn_pass(
                                             stats.strength_reductions += 1;
                                         }
                                     }
+                                }
+                            }
+                            OP_S_DIV => {
+                                // Safe for all i32 values including i32::MIN. Never fold / 0 or / -1.
+                                if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 1, .. })
+                                ) {
+                                    replaced_with = Some(a);
+                                    stats.strength_reductions += 1;
+                                }
+                            }
+                            OP_S_REM => {
+                                // Safe for all i32 values including i32::MIN. Never fold % 0 or % -1.
+                                if matches!(
+                                    tbl.consts.get(&b),
+                                    Some(ConstVal::Scalar32 { bits: 1, .. })
+                                ) {
+                                    replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                                    stats.strength_reductions += 1;
                                 }
                             }
                             OP_BITWISE_AND => {

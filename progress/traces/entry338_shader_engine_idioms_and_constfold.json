@@ -1,0 +1,94 @@
+{
+  "entry": 338,
+  "milestone": "Phase 2",
+  "title": "Audit real-world engine HLSL/SM5/DXIL idioms, harden IEEE-754-safe spv_opt constant folding, and add 2,800 deterministic fuzz cases",
+  "branch": "entry338-shader-engine-idioms-and-constfold",
+  "base_commit": "019bc57",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry338_shader_engine_idioms_and_constfold.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, parser.rs, lower.rs, intrinsics.rs",
+      "area": "HLSL TextureCubeArray Support",
+      "issue": "TextureCubeArray<T> was missing from the pure-Rust HLSL compiler AST, parser, resource declarations, RDEF emission, and method lowering.",
+      "fix": "Added full TextureCubeArray<T> support (Sample, SampleLevel, SampleBias, SampleGrad with 3-component gradients, SampleCmp, SampleCmpLevelZero, Gather*, and GetDimensions 3-arg and 5-arg mip overloads) emitting SM5/RDEF dimension code 10."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs",
+      "area": "HLSL Matrix Layout Qualifiers",
+      "issue": "Applying row_major or column_major to a typedef matrix alias (for example `row_major Mat4 m;`) ignored the layout qualifier in parse_type().",
+      "fix": "Propagated `.with_row_major(row_major)` when resolving typedef aliases in parse_type()."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "HLSL Matrix-Matrix mul()",
+      "issue": "Mixed-type matrix-matrix mul() (for example `int3x3 * float3x3`) sliced raw rows of `a` tagged with the unified element type without casting `a`, reinterpreting integer bits as floats.",
+      "fix": "Cast both matrix operands to the unified element type (`mty1` and `mty2`) before row slicing and dot-product lowering."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "StructuredBuffer column_major Matrix Load",
+      "issue": "load_from_structured() read column_major matrix columns with write mask 0xF (16 bytes) regardless of `rows`, reading past the end of each column for matrices with rows < 4 (for example `column_major float3x4`).",
+      "fix": "Computed `col_mask = ((1u32 << u32::from(*rows)) - 1) as u8` so each column load reads only `rows * 4` bytes."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "DXIL TypedBuffer and Texture Array Offset Handling",
+      "issue": "build_tex_coord_int() fell through to ivec3 for TypedBuffer (shape 10) and added offset2 into the array slice index on Texture1DArray/Texture2DArray/Texture2DMSArray; DXOP_TEXTURE_LOAD emitted an illegal Lod operand on Dim=Buffer; DXOP_GET_DIMENSIONS routed TypedBuffer through OpImageQuerySizeLod/Levels.",
+      "fix": "Handled shape 10 as 1D scalar, clamped offset application strictly to spatial axes (`offset_dims`), omitted Lod on Dim=Buffer OpImageFetch, and emitted 1D OpImageQuerySize for Dim=Buffer."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "area": "IEEE-754 Comparison Folding",
+      "issue": "eval_const_cmp() evaluated OpFOrdNotEqual as Rust `fa != fb`, wrongly returning true when either operand is NaN instead of false per SPIR-V ordered comparison semantics.",
+      "fix": "Changed OpFOrdNotEqual to `!fa.is_nan() && !fb.is_nan() && fa != fb`."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "area": "Undefined Shift Folding",
+      "issue": "eval_const_int_binop() masked shift counts with `b & 31`, folding undefined SPIR-V shifts with `b >= 32` to wrapped shifts.",
+      "fix": "Guarded OpShiftRightLogical, OpShiftRightArithmetic, and OpShiftLeftLogical with `b < 32` so shifts >= 32 are left unfolded."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "area": "Vector Type Safety in Constant Folding",
+      "issue": "OpBitwiseXor (a == b) and OpISub (a == b) could emit illegal scalar `OpConstant %v4i32 0` on vector operands, and OpIEqual/OpINotEqual (a == b) could replace vector `bvec4` results with scalar bool constants.",
+      "fix": "Guarded integer/bitwise constant folding and scalar zero creation with `is_32bit_int_scalar(res_ty)`, and guarded OpIEqual/OpINotEqual/OpLogicalEqual/OpLogicalNotEqual scalar bool creation with scalar `OpTypeBool` checks. Added safe `OpSDiv`/`OpSRem` folding for divisor 1 and `OpLogicalEqual`/`OpLogicalNotEqual` folding and algebraic identities."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2800,
+    "breakdown": {
+      "hlsl_engine_idiom_shader_variants": 700,
+      "spv_opt_ieee754_and_integer_constfold_dags": 700,
+      "mutated_dxbc_sm5_containers": 700,
+      "mutated_dxil_containers": 700
+    },
+    "targeted_new_tests": [
+      "dxil::tests::entry338_dxil_typed_buffer_and_tex2d_array_offset_hardening",
+      "hlsl_byte_address_buffer_loads_stores_and_all_atomics",
+      "hlsl_texture_arrays_cubearray_msaa_derivatives_clip_and_sampling",
+      "hlsl_matrix_mul_layouts_typedef_mixed_and_structured_col_major",
+      "dxil_fixtures_compile_optimize_and_validate_cleanly",
+      "spv_opt_constant_folding_and_ieee754_edge_cases",
+      "entry338_deterministic_2800_engine_idioms_and_constfold_fuzz"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 285,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "total_passed": 303,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

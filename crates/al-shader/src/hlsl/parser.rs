@@ -455,6 +455,7 @@ impl<'a> Parser<'a> {
                     | "Texture2DArray"
                     | "Texture3D"
                     | "TextureCube"
+                    | "TextureCubeArray"
                     | "Texture2DMS"
                     | "RWTexture2D"
                     | "Buffer"
@@ -539,8 +540,8 @@ impl<'a> Parser<'a> {
             return Ok(ty.with_row_major(row_major));
         }
         match name.as_str() {
-            "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "Texture2DMS"
-            | "RWTexture2D" | "Buffer" => {
+            "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray"
+            | "Texture2DMS" | "RWTexture2D" | "Buffer" => {
                 let elem = if self.eat(&TokKind::Lt) {
                     let t = self.parse_type()?;
                     if self.eat(&TokKind::Comma) {
@@ -563,6 +564,7 @@ impl<'a> Parser<'a> {
                     "Texture2DArray" => Ty::Texture2DArray(Box::new(elem)),
                     "Texture3D" => Ty::Texture3D(Box::new(elem)),
                     "TextureCube" => Ty::TextureCube(Box::new(elem)),
+                    "TextureCubeArray" => Ty::TextureCubeArray(Box::new(elem)),
                     "Texture2DMS" => Ty::Texture2DMS(Box::new(elem)),
                     "RWTexture2D" => Ty::RwTexture2D(Box::new(elem)),
                     _ => Ty::Buffer(Box::new(elem)),
@@ -621,7 +623,9 @@ impl<'a> Parser<'a> {
                 })
             }
             other if self.struct_names.contains(other) => Ok(Ty::Struct(other.to_owned())),
-            other if self.typedefs.contains_key(other) => Ok(self.typedefs[other].clone()),
+            other if self.typedefs.contains_key(other) => {
+                Ok(self.typedefs[other].clone().with_row_major(row_major))
+            }
             other => Err(self.err(span, "X3000", format!("unknown type `{other}`"))),
         }
     }
@@ -769,6 +773,7 @@ impl<'a> Parser<'a> {
                                 | Ty::Texture2DArray(_)
                                 | Ty::Texture3D(_)
                                 | Ty::TextureCube(_)
+                                | Ty::TextureCubeArray(_)
                                 | Ty::Texture2DMS(_)
                                 | Ty::RwTexture2D(_)
                                 | Ty::Buffer(_)
