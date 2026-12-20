@@ -1,0 +1,69 @@
+{
+  "entry": 377,
+  "milestone": "M12",
+  "title": "Pure-Rust PE64 resource decoders for RT_DIALOG, RT_STRING, RT_VERSION, RT_ICON/RT_GROUP_ICON, and RT_MENU plus .rsrc traversal helpers and 4,000 deterministic adversarial fuzz cases",
+  "branch": "entry377-loader-pe64-dialog-string-version-resources-fuzz",
+  "base_commit": "6039efa",
+  "ownership": [
+    "crates/al-loader/**",
+    "progress/traces/entry377_loader_pe64_resources_fuzz.json"
+  ],
+  "changes": [
+    {
+      "file": "crates/al-loader/src/resources.rs",
+      "area": "General PE64 .rsrc traversal helpers",
+      "summary": "Added list_resources_of_type, list_resources_of_type_in_pe, find_resource_data, and find_resource_data_in_pe on top of the existing cycle-guarded, depth-bounded, budget-capped .rsrc directory walker."
+    },
+    {
+      "file": "crates/al-loader/src/resource_decoders.rs",
+      "area": "Pure-Rust Win32 classic resource payload decoders (#![forbid(unsafe_code)])",
+      "summary": "Added zero-crate decoders for RT_DIALOG (standard DLGTEMPLATE/DLGITEMTEMPLATE and extended DLGTEMPLATEEX/DLGITEMTEMPLATEEX with DWORD alignment, font metadata, ordinals, and creation data), RT_STRING (16-entry block mapping id/16+1 and id%16 with exact UTF-16LE decoding), RT_VERSION (full VS_VERSIONINFO tree with VS_FIXEDFILEINFO, StringFileInfo key/value tables handling wType==1 word counts vs wType==0 byte counts, and VarFileInfo translations), RT_GROUP_ICON/RT_ICON (GRPICONDIR header parsing plus PNG IHDR vs DIB BITMAPINFOHEADER detection with halved XOR+AND display height), and RT_MENU (standard MENUITEMTEMPLATE and extended MENUEX_TEMPLATE_ITEM trees via iterative explicit stacks)."
+    },
+    {
+      "file": "crates/al-loader/src/lib.rs",
+      "area": "Public exports",
+      "summary": "Registered pub mod resource_decoders and re-exported general .rsrc traversal APIs and all classic resource decoder types, functions, and Win32 constants."
+    },
+    {
+      "file": "crates/al-loader/tests/entry377_pe64_resources_fuzz.rs",
+      "area": "End-to-end PE64 tests and deterministic adversarial fuzzing",
+      "summary": "Added end-to-end raw and mapped PE64 verification across all six resource types (RT_ICON, RT_MENU, RT_DIALOG, RT_STRING, RT_GROUP_ICON, RT_VERSION), targeted malformed/overflow edge-case tests, and 4,000 deterministic SplitMix64 fuzz cases."
+    }
+  ],
+  "bugs_caught_and_fixed": [
+    {
+      "file": "crates/al-loader/src/resource_decoders.rs",
+      "area": "RT_MENU popup submenu termination",
+      "issue": "Standard and MENUEX parsers checked stack.is_empty() after closing a finished popup submenu instead of checking whether the outermost popped frame itself had MF_END set, stopping early when a non-final top-level popup closed.",
+      "fix": "Updated close_finished_menu_frames to return bool indicating whether the root menu level ended, so sibling top-level popups and items continue parsing accurately."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 4000,
+    "breakdown": {
+      "rsrc_directory_cycles_depth_overflow_rva": 800,
+      "rt_dialog_std_and_extended": 900,
+      "rt_string_blocks_and_utf16": 600,
+      "rt_version_fixed_string_var_trees": 700,
+      "rt_icon_and_rt_group_icon": 500,
+      "rt_menu_std_and_menuex": 500
+    },
+    "tests_passed": {
+      "al_loader_unit": 62,
+      "entry335_pdata_unwind_fuzz": 4,
+      "entry344_rsrc_manifest_security_fuzz": 5,
+      "entry377_pe64_resources_fuzz": 3,
+      "loader_fuzz_hardening": 2,
+      "pe64_fuzz_hardening": 5,
+      "pe64_spec_abi_and_fuzz": 5,
+      "total_passed": 86,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt -p al-loader -- --check",
+      "cargo clippy -p al-loader --all-targets -- -D warnings",
+      "cargo test -p al-loader"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. MSRV 1.80 compatible."
+  }
+}

@@ -11,6 +11,7 @@ pub mod delay_imports;
 pub mod load_config;
 pub mod pdata_isa;
 pub mod reloc;
+pub mod resource_decoders;
 pub mod resources;
 pub mod security;
 pub mod tls;
@@ -45,9 +46,32 @@ pub use reloc::{
     apply_base_relocations, choose_aslr_base, parse_base_relocations, BaseRelocationBlock,
     BaseRelocationEntry, BaseRelocationTable, RelocationApplyReport, RelocationType,
 };
+pub use resource_decoders::{
+    extract_string_resource, extract_string_resource_in_pe, extract_version_info_full,
+    extract_version_info_full_in_pe, parse_dialog_template, parse_group_icon,
+    parse_icon_image_info, parse_menu_template, parse_string_table_block, parse_string_table_entry,
+    parse_version_info, string_table_location, DialogFont, DialogItemTemplate, DialogOrOrd,
+    DialogTemplate, GroupIconDirectory, GroupIconEntry, IconImageFormat, IconImageInfo, MenuItem,
+    MenuTemplate, StringTableBlock, VersionInfo, VersionStringEntry, VersionStringTable,
+    BITMAPINFOHEADER_SIZE, DLGTEMPLATEEX_SIGNATURE, DLGTEMPLATEEX_VERSION, DLG_CTRL_BUTTON,
+    DLG_CTRL_COMBOBOX, DLG_CTRL_EDIT, DLG_CTRL_LISTBOX, DLG_CTRL_SCROLLBAR, DLG_CTRL_STATIC,
+    DS_FIXEDSYS, DS_SETFONT, DS_SHELLFONT, ICON_TYPE_CURSOR, ICON_TYPE_ICON, MAX_DIALOG_ITEMS,
+    MAX_DIALOG_STRING_UNITS, MAX_GROUP_ICON_ENTRIES, MAX_MENU_DEPTH, MAX_MENU_ITEMS,
+    MAX_MENU_STRING_UNITS, MAX_VERSION_NODES, MAX_VERSION_STRING_UNITS, MENUEX_RESINFO_END,
+    MENUEX_RESINFO_POPUP, MFT_SEPARATOR, MF_END, MF_POPUP, MF_SEPARATOR, PNG_SIGNATURE,
+    STRING_TABLE_BLOCK_SIZE,
+};
 pub use resources::{
-    extract_manifest_info, extract_manifest_info_in_pe, parse_manifest_info,
-    ApplicationManifestInfo, DpiAwareness,
+    extract_manifest_info, extract_manifest_info_in_pe, extract_manifest_utf8,
+    extract_manifest_utf8_in_pe, extract_version_info, extract_version_info_in_pe, find_resource,
+    find_resource_data, find_resource_data_in_pe, find_resource_in_pe, list_resource_types,
+    list_resource_types_in_pe, list_resources, list_resources_in_pe, list_resources_of_type,
+    list_resources_of_type_in_pe, parse_manifest_info, parse_vs_fixed_file_info,
+    read_resource_data, read_resource_data_in_pe, resource_directory, ApplicationManifestInfo,
+    DpiAwareness, ResourceDataEntry, ResourceEntry, ResourceId, VsFixedFileInfo, LANG_EN_US,
+    LANG_NEUTRAL, RT_ACCELERATOR, RT_ANICURSOR, RT_ANIICON, RT_BITMAP, RT_CURSOR, RT_DIALOG,
+    RT_DLGINCLUDE, RT_FONT, RT_FONTDIR, RT_GROUP_CURSOR, RT_GROUP_ICON, RT_HTML, RT_ICON,
+    RT_MANIFEST, RT_MENU, RT_MESSAGETABLE, RT_PLUGPLAY, RT_RCDATA, RT_STRING, RT_VERSION, RT_VXD,
 };
 pub use security::{
     parse_security_directory, validate_security_directory_bounds, WinCertificate,

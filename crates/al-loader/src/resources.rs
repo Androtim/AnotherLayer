@@ -462,6 +462,79 @@ pub fn list_resources_in_pe(bytes: &[u8], pe: &Pe64Image) -> Result<Vec<Resource
     )
 }
 
+/// Lists all leaf resource entries matching `res_type` in a flat mapped PE64 buffer.
+pub fn list_resources_of_type(
+    image_bytes: &[u8],
+    rsrc_rva: u32,
+    rsrc_size: u32,
+    res_type: impl Into<ResourceId>,
+) -> Result<Vec<ResourceEntry>, AlError> {
+    let res_type = res_type.into();
+    list_resources_of_type_with_backing(
+        ImageBacking::Mapped(image_bytes),
+        rsrc_rva,
+        rsrc_size,
+        &res_type,
+    )
+}
+
+/// Lists all leaf resource entries matching `res_type` from raw on-disk PE64 bytes.
+pub fn list_resources_of_type_in_pe(
+    bytes: &[u8],
+    pe: &Pe64Image,
+    res_type: impl Into<ResourceId>,
+) -> Result<Vec<ResourceEntry>, AlError> {
+    let Some(dir) = resource_directory(pe) else {
+        return Ok(Vec::new());
+    };
+    let res_type = res_type.into();
+    list_resources_of_type_with_backing(
+        ImageBacking::RawPe { bytes, pe },
+        dir.virtual_address,
+        dir.size,
+        &res_type,
+    )
+}
+
+/// Finds a resource and returns its resolved metadata and raw payload slice from a mapped PE64 buffer.
+pub fn find_resource_data(
+    image_bytes: &[u8],
+    rsrc_rva: u32,
+    rsrc_size: u32,
+    res_type: impl Into<ResourceId>,
+    res_name: impl Into<ResourceId>,
+    lang_id: u16,
+) -> Result<Option<(ResourceDataEntry, &[u8])>, AlError> {
+    let Some(entry) = find_resource(
+        image_bytes,
+        rsrc_rva,
+        rsrc_size,
+        res_type,
+        res_name,
+        lang_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let data = read_resource_data(image_bytes, &entry)?;
+    Ok(Some((entry, data)))
+}
+
+/// Finds a resource and returns its resolved metadata and raw payload slice from raw on-disk PE64 bytes.
+pub fn find_resource_data_in_pe<'a>(
+    bytes: &'a [u8],
+    pe: &Pe64Image,
+    res_type: impl Into<ResourceId>,
+    res_name: impl Into<ResourceId>,
+    lang_id: u16,
+) -> Result<Option<(ResourceDataEntry, &'a [u8])>, AlError> {
+    let Some(entry) = find_resource_in_pe(bytes, pe, res_type, res_name, lang_id)? else {
+        return Ok(None);
+    };
+    let data = read_resource_data_in_pe(bytes, pe, &entry)?;
+    Ok(Some((entry, data)))
+}
+
 /// Returns the raw resource payload slice from a mapped PE64 buffer for `entry`.
 pub fn read_resource_data<'a>(
     image_bytes: &'a [u8],
@@ -1171,6 +1244,73 @@ fn list_resources_with_backing(
             }
 
             ancestors.pop();
+        }
+
+        ancestors.pop();
+    }
+
+    Ok(out)
+}
+
+fn list_resources_of_type_with_backing(
+    backing: ImageBacking<'_>,
+    rsrc_rva: u32,
+    rsrc_size: u32,
+    res_type: &ResourceId,
+) -> Result<Vec<ResourceEntry>, AlError> {
+    let Some(rsrc) = backing.rsrc_slice(rsrc_rva, rsrc_size)? else {
+        return Ok(Vec::new());
+    };
+    let mut budget = 0usize;
+    let mut ancestors = Vec::with_capacity(MAX_RESOURCE_TREE_DEPTH);
+    let mut out = Vec::new();
+
+    let type_entries = parse_directory_entries(rsrc, 0, 0, &ancestors, &mut budget)?;
+    let Some(type_entry) = type_entries.into_iter().find(|e| e.id.matches(res_type)) else {
+        return Ok(Vec::new());
+    };
+    if !type_entry.is_dir {
+        return Err(AlError::parse(
+            "pe64::resources",
+            format!(
+                "resource type entry {} points directly to data instead of name directory",
+                type_entry.id
+            ),
+        ));
+    }
+    ancestors.push(0);
+
+    let name_entries =
+        parse_directory_entries(rsrc, type_entry.offset, 1, &ancestors, &mut budget)?;
+    ancestors.push(type_entry.offset);
+
+    for name_entry in name_entries {
+        if !name_entry.is_dir {
+            return Err(AlError::parse(
+                "pe64::resources",
+                format!(
+                    "resource name entry {} points directly to data instead of language directory",
+                    name_entry.id
+                ),
+            ));
+        }
+        let lang_entries =
+            parse_directory_entries(rsrc, name_entry.offset, 2, &ancestors, &mut budget)?;
+        ancestors.push(name_entry.offset);
+
+        for lang_entry in &lang_entries {
+            let data = parse_language_leaf(rsrc, backing, lang_entry, &ancestors, &mut budget)?;
+            if out.len() >= MAX_RESOURCE_ENTRIES {
+                return Err(AlError::parse(
+                    "pe64::resources",
+                    format!("resource entry count exceeds cap of {MAX_RESOURCE_ENTRIES}"),
+                ));
+            }
+            out.push(ResourceEntry {
+                res_type: type_entry.id.clone(),
+                res_name: name_entry.id.clone(),
+                data,
+            });
         }
 
         ancestors.pop();
