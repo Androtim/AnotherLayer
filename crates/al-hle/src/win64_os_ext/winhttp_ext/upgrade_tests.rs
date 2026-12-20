@@ -1277,6 +1277,10 @@ fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
 }
 
 fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
+    accept_test_connection(listener, || false)
+}
+
+fn accept_test_connection(listener: &TcpListener, finished: impl Fn() -> bool) -> Option<PeerIo> {
     let deadline = Instant::now() + SERVER_TIMEOUT;
     loop {
         match listener.accept() {
@@ -1287,7 +1291,7 @@ fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
                 return Some(PeerIo { socket, tls: None });
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                if finished() || Instant::now() >= deadline {
                     return None;
                 }
                 thread::park_timeout(Duration::from_millis(5));
@@ -1295,6 +1299,130 @@ fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
             Err(error) => panic!("retry peer could not accept: {error}"),
         }
     }
+}
+
+#[test]
+fn winhttp_round5_f1_rejects_overlong_add_and_replace_without_poisoning_get() {
+    let padding = "a".repeat(MAX_WSTRING_UNITS - "X-Original: edited\r\nX-Pad: \r\n".len());
+    let exact = format!("X-Original: edited\r\nX-Pad: {padding}\r\n");
+    let oversized = wide(&format!("{exact}X-Tail: dropped\r\n"));
+    let exact = wide(&exact);
+    let mut failures = Vec::new();
+    for modifier in [WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE] {
+        for (upgrade_first, complete) in [
+            (None, false),
+            (Some(false), false),
+            (Some(true), false),
+            (Some(true), true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = WinHttpState::new();
+            let (session, connection, request) =
+                client_request(&state, listener.local_addr().unwrap().port(), false);
+            if upgrade_first == Some(true) {
+                set_upgrade(&state, request);
+            }
+            assert_eq!(
+                add_fields(
+                    &state,
+                    request,
+                    "X-Original: fresh\r\n",
+                    WINHTTP_ADDREQ_FLAG_ADD
+                ),
+                1
+            );
+            let original = state.request_headers(request);
+            let input = if complete { &exact } else { &oversized };
+            // SAFETY: The buffer is readable for the supplied explicit length.
+            let add = unsafe {
+                state.add_request_headers(
+                    request,
+                    input.as_ptr(),
+                    (input.len() - 1) as u32,
+                    modifier,
+                )
+            };
+            let add_error = state.last_error();
+            let changed = state.request_headers(request) != original;
+            if upgrade_first == Some(false) {
+                set_upgrade(&state, request);
+            }
+            let send_finished = std::sync::atomic::AtomicBool::new(false);
+            let (send, send_error, wire) = thread::scope(|scope| {
+                use std::sync::atomic::Ordering;
+
+                let peer = scope.spawn(|| {
+                    let mut io = accept_test_connection(&listener, || {
+                        send_finished.load(Ordering::Acquire)
+                    })?;
+                    let head = io.read_request();
+                    assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+                    let originals = header_values(&head, "X-Original");
+                    let original_only = originals == ["fresh"];
+                    let edited = originals.contains(&"edited");
+                    let pad_len = header_values(&head, "X-Pad")
+                        .first()
+                        .map(|value| value.len());
+                    assert!(header_values(&head, "X-Tail").is_empty());
+                    if upgrade_first.is_some() {
+                        let accept = request_accept(&head);
+                        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+                    } else {
+                        assert!(header_values(&head, "Upgrade").is_empty());
+                        io.send(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    io.expect_eof();
+                    Some((original_only, edited, pad_len))
+                });
+                let send = send_request(&state, request, "");
+                let send_error = state.last_error();
+                send_finished.store(true, Ordering::Release);
+                if send == 1 {
+                    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+                    assert_eq!(
+                        query_status(&state, request),
+                        if upgrade_first.is_some() { 101 } else { 200 }
+                    );
+                    if upgrade_first.is_some() {
+                        drop(state.take_upgrade(request).unwrap());
+                    }
+                }
+                for handle in [request, connection, session] {
+                    assert_eq!(state.close_handle(handle), 1);
+                }
+                (send, send_error, peer.join().unwrap())
+            });
+            let observed = (add, add_error, changed, send, send_error, wire);
+            let expected = if complete {
+                let pad_len = (modifier == WINHTTP_ADDREQ_FLAG_ADD).then_some(padding.len());
+                (
+                    1,
+                    ERROR_SUCCESS,
+                    true,
+                    1,
+                    ERROR_SUCCESS,
+                    Some((false, true, pad_len)),
+                )
+            } else {
+                (
+                    0,
+                    ERROR_INVALID_PARAMETER,
+                    false,
+                    1,
+                    ERROR_SUCCESS,
+                    Some((true, false, None)),
+                )
+            };
+            if observed != expected {
+                failures.push((modifier, upgrade_first, complete, observed, expected));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "modifier, option order, exact bound, observed and expected (add result/error, changed fields, send result/error, original only/edited/padding length): {failures:?}"
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1561,11 +1689,12 @@ fn winhttp_aeg_f2_rejects_retry_while_exchange_is_active() {
 }
 
 #[test]
-fn winhttp_aeg_f2_rejects_retry_after_any_101_or_close() {
+fn winhttp_aeg_f2_rejects_retry_after_any_101_or_close_round5() {
+    let mut traces = Vec::new();
     for valid in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let state = WinHttpState::new();
+        let (state, recorder) = recording_state();
         let (session, connection, request) =
             client_request(&state, listener.local_addr().unwrap().port(), false);
         set_upgrade(&state, request);
@@ -1615,7 +1744,34 @@ fn winhttp_aeg_f2_rejects_retry_after_any_101_or_close() {
         for handle in [connection, session] {
             assert_eq!(state.close_handle(handle), 1);
         }
+        let expected_count = if valid { 2 } else { 1 };
+        let reason = if valid {
+            "request already switched protocols"
+        } else {
+            "upgrade rejected after 101, open a new request"
+        };
+        let expected = vec![
+            format!("WinHttpSendRequest(0x{request:x}) -> {ERROR_WINHTTP_INCORRECT_HANDLE_STATE} ({reason})");
+            expected_count
+        ];
+        let observed: Vec<_> = recorder
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.kind == "hle.winhttp"
+                    && matches!(event.fields.get("symbol"), Some(TelemetryValue::Str(symbol)) if symbol == "WinHttpSendRequest")
+                    && event.fields.get("error_code") == Some(&TelemetryValue::U64(u64::from(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)))
+            })
+            .map(|event| event.message)
+            .collect();
+        if observed != expected {
+            traces.push((valid, observed, expected));
+        }
     }
+    assert!(
+        traces.is_empty(),
+        "valid 101, observed and expected traces: {traces:?}"
+    );
 }
 
 #[test]
@@ -2253,6 +2409,83 @@ fn recording_state() -> (WinHttpState, Arc<FlightRecorder>) {
     )));
     state.attach_recorder(Arc::clone(&recorder));
     (state, recorder)
+}
+
+#[test]
+fn winhttp_round5_f3_header_failure_traces_identify_request_and_modifier() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (state, recorder) = recording_state();
+    let (first_session, first_connection, first) = client_request(&state, port, false);
+    let (second_session, second_connection, second) = client_request(&state, port, false);
+    assert_ne!(first, second);
+    let name = "X-Round5-Private";
+    let value = "synthetic-r5-private-value";
+    let oversized_name = "X-Round5-Private-Oversize";
+    assert_eq!(
+        add_fields(
+            &state,
+            first,
+            &format!("{name}: original\r\n"),
+            WINHTTP_ADDREQ_FLAG_ADD
+        ),
+        1
+    );
+    let duplicate = WINHTTP_ADDREQ_FLAG_ADD_IF_NEW;
+    let oversized = WINHTTP_ADDREQ_FLAG_ADD_IF_NEW | WINHTTP_ADDREQ_FLAG_ADD;
+    assert_eq!(
+        add_fields(&state, first, &format!("{name}: {value}\r\n"), duplicate),
+        0
+    );
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+    let padding = "q".repeat(MAX_WSTRING_UNITS);
+    assert_eq!(
+        add_fields(
+            &state,
+            second,
+            &format!("{oversized_name}: {value}{padding}\r\n"),
+            oversized
+        ),
+        0
+    );
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+    for handle in [
+        first,
+        second,
+        first_connection,
+        second_connection,
+        first_session,
+        second_session,
+    ] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+
+    let events = recorder.events();
+    for event in &events {
+        let line = event.to_json_line();
+        for marker in [name, value, oversized_name] {
+            assert!(!line.contains(marker), "recorder exposed a private input");
+        }
+    }
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "hle.winhttp"
+                && matches!(event.fields.get("symbol"), Some(TelemetryValue::Str(symbol)) if symbol == "WinHttpAddRequestHeaders")
+                && event.fields.get("error_code") == Some(&TelemetryValue::U64(u64::from(ERROR_INVALID_PARAMETER)))
+        })
+        .map(|event| event.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (first, duplicate, "request header already exists"),
+            (second, oversized, "incomplete request headers"),
+        ]
+        .map(|(request, modifier, reason)| format!(
+            "WinHttpAddRequestHeaders(0x{request:x}, mod=0x{modifier:x}) -> {ERROR_INVALID_PARAMETER} ({reason})"
+        )),
+    );
 }
 
 #[test]
