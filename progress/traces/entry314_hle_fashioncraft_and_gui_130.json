@@ -1,0 +1,286 @@
+{
+  "schema_version": 1,
+  "entry": 314,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry314-hle-fashioncraft-and-gui-130",
+  "base_commit": "91ece1d",
+  "title": "M12: Re-verify fashioncraft.exe After Entry #309, Add 12 Sandboxed Win64 GUI Exports (WinMM MCI, Shlwapi IStream, Shell Icon, DPI/SPI, GDI RoundRect, OLE Ex, CRT Wide Find), and Push Live Pixel-Verified Linux Wayland Win64 Desktop GUI Apps 117 -> 132",
+  "summary": "Re-tested fashioncraft.exe (opopina/fashioncraft v0.2.8, MIT, wgpu 30.0.1) and iced-cube-demo.exe (sam-ruff/iced-cube v0.0.28, Apache-2.0, wgpu 27.0.1) on HEAD including Entry #309 and Entry #311: both advanced past the prior error X3000 parser failure and now hit distinct al-shader HLSL compilation errors (VBD + OGC compute line 979 Array(Scalar(Float), 32) conversion on fashioncraft; missing f16tof32 intrinsic on iced-cube-demo). Added 12 sandboxed pure-Rust Win64 OS HLE exports in crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs and cli_batch9_ext.rs (registered in crates/al-runtime/src/linux64_exec/symbol_table.rs), eliminating all unresolved imports on open-recovr.exe, ps-package-pusher.exe, imgui_mcp_app.exe, Orbien-Desktop.exe, transit.exe, and plaivo.exe. Visually audited 15 brand-new real public open-source Win64 desktop GUI apps in this trace (strictly MIT / Apache-2.0, staged strictly in /tmp and never committed), pushing the live pixel-verified Linux Wayland Win64 desktop GUI app count from 117 to 132.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/cli_batch9_ext.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry314_hle_fashioncraft_and_gui_130.json"
+  ],
+  "win64_gui_exports_added": {
+    "count": 12,
+    "exports": [
+      "winmm.dll!mciSendStringW",
+      "shlwapi.dll!IStream_Reset",
+      "shlwapi.dll!IStream_Read",
+      "shlwapi.dll!IStream_Size",
+      "shell32.dll!ExtractIconW",
+      "user32.dll!GetWindowDpiAwarenessContext",
+      "user32.dll!SystemParametersInfoForDpi",
+      "gdi32.dll!RoundRect",
+      "ole32.dll!CoCreateInstanceEx",
+      "msvcrt.dll!_telli64",
+      "msvcrt.dll!_wfindfirst64",
+      "msvcrt.dll!_wfindnext64"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 117,
+  "live_rendered_gui_apps_count": 132,
+  "new_live_gui_apps": [
+    {
+      "app": "ak820-gui.exe",
+      "repo": "https://github.com/deddroid/ak820-rs",
+      "version": "v0.5.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1212x858",
+      "png_bytes": 3120849,
+      "sha256": "75b96f6a6e973ac83b60ce482714e76330c7dfe8d1ac4e56929922b61ca63087",
+      "visual_audit": "Re-verified byte-for-byte on Entry #314 build. Warm light-theme keyboard configurator UI with sidebar navigation, 20 lighting effect pills (Rolling selected), Rainbow toggle, brightness/speed sliders, Direction switch, Apply button, and Keyboard not found status bar."
+    },
+    {
+      "app": "rigtop-gui.exe",
+      "repo": "https://github.com/akivajp/rigtop",
+      "version": "v0.37.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11 (DXGI)",
+      "resolution": "1432x978",
+      "png_bytes": 57551,
+      "sha256": "922825d0b82e041ddfda571eed65726c7f80d1583c592a419ec4af124da127c2",
+      "visual_audit": "Dark-theme system monitor initial frame presenting a crisp collecting... status bar across the center divider."
+    },
+    {
+      "app": "lv-studio.exe",
+      "repo": "https://github.com/georgewoodall82/lv-studio",
+      "version": "v0.4.6",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1592x1018",
+      "png_bytes": 4863424,
+      "sha256": "507912d494bb7fc9a22327d14dfc42c521217ad7574208571aca87f02c973107",
+      "visual_audit": "Full LVGL visual UI designer with menu bar, hierarchy tree, widget palette, inspector sidebar, toolbar, and centered welcome dialog with New project, Open project..., and example templates."
+    },
+    {
+      "app": "artcraft-toolbox.exe",
+      "repo": "https://github.com/smyrgeorge/artcraft-toolbox",
+      "version": "v0.2.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11 (DXGI)",
+      "resolution": "440x700",
+      "png_bytes": 77019,
+      "sha256": "867d269a197e05793a7d027b232db7eba421beaf835d8c89a94ccb529cf5e36a",
+      "visual_audit": "Crisp light-theme toolbox launcher with Apps/Settings tabs, colored square app tiles (PhotoCraft, VectorCraft, FilmCraft, LightCraft, PdfCraft, EffectCraft), and expected sandboxed offline error banner."
+    },
+    {
+      "app": "tubefast.exe",
+      "repo": "https://github.com/yigitbozyaka/tubefast",
+      "version": "v0.12.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1392x938",
+      "png_bytes": 3918389,
+      "sha256": "53c7e32fcf75ab02909ce725ea296716008b5888d35714a0c11b240fd0ef9ed2",
+      "visual_audit": "Full dark-mode music client with sidebar, search bar, transport controls, queue panel, No audio output device toast, and expected offline page notice."
+    },
+    {
+      "app": "BatteryDock.exe",
+      "repo": "https://github.com/jorjanion/BatteryDock",
+      "version": "v1.5.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "105x32",
+      "png_bytes": 10180,
+      "sha256": "c016c3bc453e49cd8740345ee2f1c964c067956186aeee332d60df53d7196126",
+      "visual_audit": "Clean dark rounded floating battery status widget showing headset icon, charging battery icon, lightning bolt, and crisp 100% readout."
+    },
+    {
+      "app": "Silicate.exe",
+      "repo": "https://github.com/axaril/silicate",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "stack": "D3D11 (DXGI)",
+      "resolution": "1232x778",
+      "png_bytes": 50177,
+      "sha256": "f991e1a92b2aa4b831714034bab800c0ddb3d6e85a21ad944802ebedd9ace097",
+      "visual_audit": "Clean light-theme Procreate document viewer displaying Silicate v0.5.0 heading, drop prompt, and Open File button."
+    },
+    {
+      "app": "photocraft-companion.exe",
+      "repo": "https://github.com/kobaltgit/photocraft-companion",
+      "version": "v2.2.8",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "300x280",
+      "png_bytes": 252363,
+      "sha256": "e852e1c400b8684b18d83951f67554142da6e891b27f9582f05df38fb57cc9a8",
+      "visual_audit": "Crisp dark-mode companion popup showing blue target icon, PhotoCraft Not Detected heading, connection status text, Launch PhotoCraft button, and Open Plugins Manager button."
+    },
+    {
+      "app": "ROrganizer-1.7.1-x86_64-windows.exe",
+      "repo": "https://github.com/Loulouw/ROrganizer",
+      "version": "v1.7.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "340x364",
+      "png_bytes": 371737,
+      "sha256": "1aadc1f53df24471aa5a30a7395015e70918b12e9fde5b2e117f30c3d5e7598f",
+      "visual_audit": "Dark-mode window organizer UI with crisp title bar, UK flag language picker, theme toggle, Activate button, and centered Check for updates? modal."
+    },
+    {
+      "app": "keestart.exe",
+      "repo": "https://github.com/zinphi/KeeStart",
+      "version": "v0.8.9",
+      "spdx_license": "MIT",
+      "stack": "D3D11 (DXGI)",
+      "resolution": "592x498",
+      "png_bytes": 32122,
+      "sha256": "8d7c8d5396ae5dfbda725c5986e3eb027a6aeb1afaaa81d0956701af5e1a80ab",
+      "visual_audit": "Crisp light-theme KeePassXC startup manager displaying heading and clear hardware-backed authentication missing notice."
+    },
+    {
+      "app": "GrokDesktop-0.1.8-windows-x64.exe",
+      "repo": "https://github.com/qingchencloud/grok-app",
+      "version": "v0.1.8",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1472x998",
+      "png_bytes": 4408569,
+      "sha256": "e385a800eb768b2cfb11f330554b8e07dd60a3a1704f1ccfdb1abb80abe39895",
+      "visual_audit": "Full dark-mode desktop client with session sidebar, main prompt cards, bottom input bar, and centered Set up Grok Desktop modal with blue Install Grok CLI button."
+    },
+    {
+      "app": "open-recovr.exe",
+      "repo": "https://github.com/jlerouge/open-recovr",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x938",
+      "png_bytes": 3580684,
+      "sha256": "4eccdefbbc79a91c16afbde1ec5f1c58d3eb77f037b295576cb36bc0ec8261a8",
+      "visual_audit": "Newly unblocked by Entry #314 winmm.dll!mciSendStringW (1 -> 0 unresolved imports). Full light-theme file recovery UI displaying virtual drives AnotherLayer (C:/D:/T:), file-type filter chips, Search for lost files button, and centered How far to search? modal."
+    },
+    {
+      "app": "ps-package-pusher.exe",
+      "repo": "https://github.com/pinkyBOZZ/PS-Package-Pusher",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "480x300",
+      "png_bytes": 432398,
+      "sha256": "0565190ddac28360d968a66fb4636767db6bb50f5f284af593d022632e6384cc",
+      "visual_audit": "Newly unblocked by Entry #314 shell32.dll!ExtractIconW (1 -> 0 unresolved imports). Clean dark splash screen showing PS Package Pusher v1.1.1, Ready label, and cyan progress bar."
+    },
+    {
+      "app": "veloce.exe",
+      "repo": "https://github.com/dankakshat/Veloce-Browser",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1360x860",
+      "png_bytes": 3509993,
+      "sha256": "bece8762a740087bd23b2e804e0cbb1698478c0d5ddf43cc6ebfbbded5bbb95b",
+      "visual_audit": "Full dark-mode desktop browser showing Personal/Work/Dev Lab workspaces, vertical tab sidebar, address bar, speed-dial chips, and Veloce Notes scratchpad panel."
+    },
+    {
+      "app": "Zusic.exe",
+      "repo": "https://github.com/ziui1008/Zusic",
+      "version": "v0.8.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x838",
+      "png_bytes": 3098389,
+      "sha256": "3415941c8b718e063d77a1a3db64392f78f96d7aaf6e740b2061575ad8c4709a",
+      "visual_audit": "Full light-theme music app layout with icons, accent color swatches, transport bar, modal dialog, and virtual path C:\\Users\\AnotherLayer\\Music\\zusic_outputs; CJK labels render as tofu boxes because the sandboxed Linux host lacks a matching CJK font fallback."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "fashioncraft.exe",
+      "repo": "https://github.com/opopina/fashioncraft",
+      "version": "v0.2.8",
+      "spdx_license": "MIT",
+      "detail": "Re-tested after Entry #309: cleared the earlier error X3000 parser failure and now reaches line 979 of VBD + OGC compute, hitting a separate al-shader HLSL type check error: 'VBD + OGC compute(979,9): error X3017: cannot convert Array(Scalar(Float), 32) to Scalar(Float)'."
+    },
+    {
+      "app": "iced-cube-demo.exe",
+      "repo": "https://github.com/sam-ruff/iced-cube",
+      "version": "v0.0.28",
+      "spdx_license": "Apache-2.0",
+      "detail": "Re-tested after Entry #309: cleared the earlier error X3000 parser failure and now hits missing al-shader HLSL intrinsic: 'iced_wgpu.quad.gradient.shader(134,24): error X3004: undeclared identifier or unsupported intrinsic f16tof32'."
+    },
+    {
+      "app": "imgui_mcp_app.exe",
+      "repo": "https://github.com/SaloQT/imgui-mcp",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "detail": "Unblocked past all 3 unresolved imports (msvcrt.dll!_telli64, _wfindfirst64, _wfindnext64); excluded from verified count because WGL swaps 5 and 30 both captured a uniform dark background (sha256 3a75e623718a...)."
+    },
+    {
+      "app": "Orbien-Desktop.exe",
+      "repo": "https://github.com/orbien-org/orbien",
+      "version": "v3.10.0",
+      "spdx_license": "Apache-2.0",
+      "detail": "Unblocked past user32.dll!SystemParametersInfoForDpi (0 unresolved imports); did not present a DXGI/WGL frame within 20s."
+    },
+    {
+      "app": "transit.exe",
+      "repo": "https://github.com/transit-audio/transit",
+      "version": "v0.7.6",
+      "spdx_license": "Apache-2.0",
+      "detail": "Unblocked past all 4 unresolved imports (GetWindowDpiAwarenessContext, SystemParametersInfoForDpi, RoundRect, CoCreateInstanceEx); did not present a DXGI/WGL frame within 20s."
+    },
+    {
+      "app": "plaivo.exe",
+      "repo": "https://github.com/ispikers/plaivo",
+      "version": "v0.3.10",
+      "spdx_license": "MIT",
+      "detail": "Unblocked past shlwapi.dll!IStream_Reset, IStream_Read, and IStream_Size (0 unresolved imports); current/plaivo.exe did not present a WGL frame within 15s."
+    },
+    {
+      "app": "searchwiz.exe",
+      "repo": "https://github.com/BatchRouter/SearchWiz",
+      "version": "v0.4.4",
+      "spdx_license": "Apache-2.0",
+      "detail": "Single remaining unresolved import: user32.dll!EndMenu."
+    },
+    {
+      "app": "stewardget-gui.exe",
+      "repo": "https://github.com/anand34577/stewardget",
+      "version": "v0.15.1",
+      "spdx_license": "Apache-2.0",
+      "detail": "Single remaining unresolved import: powrprof.dll!SetSuspendState."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch2::tests::entry314_gui_apps_exports",
+    "win64_os_ext::cli_batch9_ext::tests (expanded with VFS-backed _wfindfirst64 / _wfindnext64 / _findclose and 560-byte FindData64W layout assertions)"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 774,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_d3d11_lavapipe_e2e_passed": 4,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 811,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

@@ -4020,4 +4020,17 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("mpr.dll", "WNetAddConnection2W"),
     ("mpr.dll", "WNetCancelConnection2W"),
     ("ole32.dll", "OleGetClipboard"),
+    // Entry #314: WinMM MCI, Shlwapi IStream, Shell Icon, DPI/SPI, GDI RoundRect, OLE Ex, CRT
+    ("winmm.dll", "mciSendStringW"),
+    ("shlwapi.dll", "IStream_Reset"),
+    ("shlwapi.dll", "IStream_Read"),
+    ("shlwapi.dll", "IStream_Size"),
+    ("shell32.dll", "ExtractIconW"),
+    ("user32.dll", "GetWindowDpiAwarenessContext"),
+    ("user32.dll", "SystemParametersInfoForDpi"),
+    ("gdi32.dll", "RoundRect"),
+    ("ole32.dll", "CoCreateInstanceEx"),
+    ("msvcrt.dll", "_telli64"),
+    ("msvcrt.dll", "_wfindfirst64"),
+    ("msvcrt.dll", "_wfindnext64"),
 ];

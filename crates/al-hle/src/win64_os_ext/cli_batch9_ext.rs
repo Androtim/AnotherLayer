@@ -107,8 +107,21 @@ struct FindEntry {
     time_create: i64,
     time_access: i64,
     time_write: i64,
-    size: u32,
+    size: u64,
     name: String,
+}
+
+/// Win64 `struct _wfinddata64_t` layout (560 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FindData64W {
+    pub attrib: u32,
+    pub _pad: u32,
+    pub time_create: i64,
+    pub time_access: i64,
+    pub time_write: i64,
+    pub size: i64,
+    pub name: [u16; 260],
 }
 
 #[derive(Debug)]
@@ -1275,7 +1288,7 @@ fn write_find_entry(dst: *mut FindData64i32, entry: &FindEntry) {
         time_create: entry.time_create,
         time_access: entry.time_access,
         time_write: entry.time_write,
-        size: entry.size,
+        size: entry.size.min(u64::from(u32::MAX)) as u32,
         name: [0; 260],
     };
     let bytes = entry.name.as_bytes();
@@ -1283,6 +1296,79 @@ fn write_find_entry(dst: *mut FindData64i32, entry: &FindEntry) {
     data.name[..copy_len].copy_from_slice(&bytes[..copy_len]);
     // SAFETY: Caller verified `dst` is writable.
     unsafe { ptr::write_unaligned(dst, data) };
+}
+
+fn write_wfind_entry(dst: *mut FindData64W, entry: &FindEntry) {
+    let mut data = FindData64W {
+        attrib: entry.attrib,
+        _pad: 0,
+        time_create: entry.time_create,
+        time_access: entry.time_access,
+        time_write: entry.time_write,
+        size: entry.size.min(i64::MAX as u64) as i64,
+        name: [0; 260],
+    };
+    let units: Vec<u16> = entry.name.encode_utf16().collect();
+    let copy_len = units.len().min(259);
+    data.name[..copy_len].copy_from_slice(&units[..copy_len]);
+    // SAFETY: Caller verified `dst` is writable.
+    unsafe { ptr::write_unaligned(dst, data) };
+}
+
+fn read_wstr_bounded(ptr_w: *const u16, max_units: usize) -> Option<String> {
+    if !is_valid_guest_ptr(ptr_w) {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        // SAFETY: Caller guarantees null-terminated UTF-16 string within `max_units`.
+        let u = unsafe { ptr::read_unaligned(ptr_w.add(i)) };
+        if u == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(u);
+    }
+    None
+}
+
+fn collect_find_entries(st: &CliBatch9State, spec: &str) -> Option<Vec<FindEntry>> {
+    let vfs = st.vfs()?;
+    let norm = spec.replace('\\', "/");
+    let (dir_guest, pat) = match norm.rsplit_once('/') {
+        Some((d, f)) => (if d.is_empty() { "/" } else { d }, f),
+        None => (".", norm.as_str()),
+    };
+    let (_, host_dir) = vfs.resolve_guest_path(dir_guest).ok()?;
+    let rd = std::fs::read_dir(&host_dir).ok()?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !glob_match(pat, &name) {
+            continue;
+        }
+        let Ok(meta) = item.metadata() else {
+            continue;
+        };
+        let attrib = if meta.is_dir() {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        entries.push(FindEntry {
+            attrib,
+            time_create: system_time_to_unix_i64(meta.created()),
+            time_access: system_time_to_unix_i64(meta.accessed()),
+            time_write: system_time_to_unix_i64(meta.modified()),
+            size: meta.len(),
+            name,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
 }
 
 fn system_time_to_unix_i64(t: std::io::Result<std::time::SystemTime>) -> i64 {
@@ -1303,47 +1389,9 @@ cli9_abi_fn!(pub hle_crt_findfirst64i32(
     let Some(spec) = (unsafe { read_cstr_bounded(filespec, 4096) }) else {
         return -1;
     };
-    let Some(vfs) = st.vfs() else {
+    let Some(entries) = collect_find_entries(st, &spec) else {
         return -1;
     };
-    let norm = spec.replace('\\', "/");
-    let (dir_guest, pat) = match norm.rsplit_once('/') {
-        Some((d, f)) => (if d.is_empty() { "/" } else { d }, f),
-        None => (".", norm.as_str()),
-    };
-    let Ok((_, host_dir)) = vfs.resolve_guest_path(dir_guest) else {
-        return -1;
-    };
-    let Ok(rd) = std::fs::read_dir(&host_dir) else {
-        return -1;
-    };
-    let mut entries = Vec::new();
-    for item in rd.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        if !glob_match(pat, &name) {
-            continue;
-        }
-        let Ok(meta) = item.metadata() else {
-            continue;
-        };
-        let attrib = if meta.is_dir() {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        };
-        entries.push(FindEntry {
-            attrib,
-            time_create: system_time_to_unix_i64(meta.created()),
-            time_access: system_time_to_unix_i64(meta.accessed()),
-            time_write: system_time_to_unix_i64(meta.modified()),
-            size: meta.len().min(u64::from(u32::MAX)) as u32,
-            name,
-        });
-    }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    if entries.is_empty() {
-        return -1;
-    }
     write_find_entry(fileinfo, &entries[0]);
     let handle = st.next_find_handle.fetch_add(1, Ordering::Relaxed);
     st.find_handles
@@ -1357,6 +1405,60 @@ cli9_abi_fn!(pub hle_crt_findfirst64i32(
             },
         );
     handle
+});
+
+cli9_abi_fn!(pub hle_crt_wfindfirst64(
+    filespec: *const u16,
+    fileinfo: *mut FindData64W,
+) -> isize {
+    let st = &default_os_ext().cli_batch9_ext;
+    st.record_call(UCRTBASE_DLL, "_wfindfirst64", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(fileinfo) {
+        return -1;
+    }
+    let Some(spec) = read_wstr_bounded(filespec, 4096) else {
+        return -1;
+    };
+    let Some(entries) = collect_find_entries(st, &spec) else {
+        return -1;
+    };
+    write_wfind_entry(fileinfo, &entries[0]);
+    let handle = st.next_find_handle.fetch_add(1, Ordering::Relaxed);
+    st.find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            handle,
+            FindSearchState {
+                entries,
+                cursor: 1,
+            },
+        );
+    handle
+});
+
+cli9_abi_fn!(pub hle_crt_wfindnext64(
+    handle: isize,
+    fileinfo: *mut FindData64W,
+) -> i32 {
+    let st = &default_os_ext().cli_batch9_ext;
+    st.record_call(UCRTBASE_DLL, "_wfindnext64", HleCallDisposition::Handled);
+    if !is_valid_guest_mut_ptr(fileinfo) || handle <= 0 {
+        return -1;
+    }
+    let mut guard = st
+        .find_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(search) = guard.get_mut(&handle) else {
+        return -1;
+    };
+    if search.cursor >= search.entries.len() {
+        return -1;
+    }
+    write_wfind_entry(fileinfo, &search.entries[search.cursor]);
+    search.cursor += 1;
+    0
 });
 
 cli9_abi_fn!(pub hle_crt_findnext64i32(
@@ -1421,8 +1523,8 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
         | (
             UCRTBASE_DLL | MSVCRT_DLL,
             "_fsopen" | "_sopen_s" | "strncpy_s" | "_findfirst64i32" | "_findnext64i32"
-            | "_findclose" | "_unlink" | "_byteswap_ulong" | "_byteswap_ushort" | "mbstowcs_s"
-            | "wcstombs_s",
+            | "_wfindfirst64" | "_wfindnext64" | "_findclose" | "_unlink" | "_byteswap_ulong"
+            | "_byteswap_ushort" | "mbstowcs_s" | "wcstombs_s",
         ) => Some(ImportResolution::HleImplemented),
         (
             WLDAP32_DLL,
@@ -1514,6 +1616,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (UCRTBASE_DLL | MSVCRT_DLL, "_findnext64i32") => {
             hle_crt_findnext64i32 as *const () as usize
         }
+        (UCRTBASE_DLL | MSVCRT_DLL, "_wfindfirst64") => hle_crt_wfindfirst64 as *const () as usize,
+        (UCRTBASE_DLL | MSVCRT_DLL, "_wfindnext64") => hle_crt_wfindnext64 as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_findclose") => hle_crt_findclose as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_unlink") => hle_crt_unlink as *const () as usize,
         (UCRTBASE_DLL | MSVCRT_DLL, "_byteswap_ulong") => {
@@ -1751,6 +1855,28 @@ mod tests {
             assert_eq!(fdata.size, 4);
             assert_eq!(hle_crt_findnext64i32(h, &raw mut fdata), -1);
             assert_eq!(hle_crt_findclose(h), 0);
+
+            // 8. VFS-backed _wfindfirst64 / _wfindnext64 / _findclose
+            assert_eq!(std::mem::size_of::<FindData64W>(), 560);
+            let spec_w: Vec<u16> = "T:\\*.txt\0".encode_utf16().collect();
+            let mut wdata = FindData64W {
+                attrib: 0,
+                _pad: 0,
+                time_create: 0,
+                time_access: 0,
+                time_write: 0,
+                size: 0,
+                name: [0; 260],
+            };
+            let wh = hle_crt_wfindfirst64(spec_w.as_ptr(), &raw mut wdata);
+            assert!(wh > 0);
+            assert_eq!(wdata.size, 3);
+            let wname_len = wdata.name.iter().position(|&c| c == 0).unwrap_or(0);
+            assert_eq!(String::from_utf16_lossy(&wdata.name[..wname_len]), "a.txt");
+            assert_eq!(hle_crt_wfindnext64(wh, &raw mut wdata), 0);
+            assert_eq!(wdata.size, 4);
+            assert_eq!(hle_crt_wfindnext64(wh, &raw mut wdata), -1);
+            assert_eq!(hle_crt_findclose(wh), 0);
 
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }

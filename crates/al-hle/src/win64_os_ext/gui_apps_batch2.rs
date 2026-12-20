@@ -2093,6 +2093,246 @@ b2_abi_fn!(pub hle_midi_out_message(_hmo: *mut c_void, _u_msg: u32, _dw1: usize,
     MMSYSERR_NODRIVER
 });
 
+// ---- Entry #314: WinMM MCI, Shlwapi IStream, Shell Icon, DPI/SPI, GDI RoundRect, OLE Ex, CRT ----
+
+const MCIERR_UNSUPPORTED_FUNCTION: u32 = 274;
+const REGDB_E_CLASSNOTREG_HR: i32 = 0x8004_0154u32 as i32;
+const CLASS_E_NOAGGREGATION_HR: i32 = 0x8004_0110u32 as i32;
+
+b2_abi_fn!(pub hle_mci_send_string_w(
+    _lpsz_command: *const u16,
+    lpsz_return_string: *mut u16,
+    cch_return: u32,
+    _hwnd_callback: *mut c_void,
+) -> u32 {
+    if is_valid_mut_ptr(lpsz_return_string) && cch_return > 0 {
+        ptr::write_unaligned(lpsz_return_string, 0u16);
+    }
+    MCIERR_UNSUPPORTED_FUNCTION
+});
+
+#[cfg(target_arch = "x86_64")]
+type IStreamReadFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type IStreamReadFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+type IStreamSeekFn = unsafe extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type IStreamSeekFn = unsafe extern "system" fn(*mut c_void, i64, u32, *mut u64) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+type IStreamStatFn = unsafe extern "win64" fn(*mut c_void, *mut u8, u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type IStreamStatFn = unsafe extern "system" fn(*mut c_void, *mut u8, u32) -> i32;
+
+unsafe fn read_com_vtbl_slot(obj: *mut c_void, slot: usize) -> Option<usize> {
+    if !is_valid_mut_ptr(obj) {
+        return None;
+    }
+    let vtbl = ptr::read_unaligned(obj.cast::<*const usize>());
+    if !is_valid_ptr(vtbl) {
+        return None;
+    }
+    let entry = ptr::read_unaligned(vtbl.add(slot));
+    if entry < MIN_VALID_GUEST_PTR {
+        None
+    } else {
+        Some(entry)
+    }
+}
+
+b2_abi_fn!(pub hle_istream_reset(pstm: *mut c_void) -> i32 {
+    let Some(fn_addr) = read_com_vtbl_slot(pstm, 5) else {
+        return E_INVALIDARG_HR;
+    };
+    let seek: IStreamSeekFn = std::mem::transmute(fn_addr);
+    // STREAM_SEEK_SET = 0
+    seek(pstm, 0, 0, ptr::null_mut())
+});
+
+b2_abi_fn!(pub hle_istream_read(pstm: *mut c_void, pv: *mut c_void, cb: u32) -> i32 {
+    if cb == 0 {
+        return S_OK;
+    }
+    if !is_valid_mut_ptr(pv) {
+        return E_INVALIDARG_HR;
+    }
+    let Some(fn_addr) = read_com_vtbl_slot(pstm, 3) else {
+        return E_INVALIDARG_HR;
+    };
+    let read_fn: IStreamReadFn = std::mem::transmute(fn_addr);
+    let mut got: u32 = 0;
+    let hr = read_fn(pstm, pv, cb, &mut got);
+    if hr == S_OK && got != cb {
+        E_FAIL
+    } else {
+        hr
+    }
+});
+
+b2_abi_fn!(pub hle_istream_size(pstm: *mut c_void, pui: *mut u64) -> i32 {
+    if !is_valid_mut_ptr(pui) {
+        return E_INVALIDARG_HR;
+    }
+    ptr::write_unaligned(pui, 0);
+    let Some(fn_addr) = read_com_vtbl_slot(pstm, 12) else {
+        return E_INVALIDARG_HR;
+    };
+    let stat_fn: IStreamStatFn = std::mem::transmute(fn_addr);
+    // STATSTG is 80 bytes on Win64; cbSize is at byte offset 16.
+    let mut statstg = [0u8; 80];
+    // STATFLAG_NONAME = 1
+    let hr = stat_fn(pstm, statstg.as_mut_ptr(), 1);
+    if hr >= 0 {
+        let sz = ptr::read_unaligned(statstg.as_ptr().add(16).cast::<u64>());
+        ptr::write_unaligned(pui, sz);
+    }
+    hr
+});
+
+b2_abi_fn!(pub hle_extract_icon_w(
+    _h_inst: *mut c_void,
+    _psz_exe_file_name: *const u16,
+    _n_icon_index: u32,
+) -> *mut c_void {
+    // Sandboxed: never probe or extract icons from arbitrary host binaries.
+    ptr::null_mut()
+});
+
+b2_abi_fn!(pub hle_get_window_dpi_awareness_context(_hwnd: *mut c_void) -> isize {
+    -4 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+});
+
+b2_abi_fn!(pub hle_system_parameters_info_for_dpi(
+    ui_action: u32,
+    ui_param: u32,
+    pv_param: *mut c_void,
+    _f_win_ini: u32,
+    _dpi: u32,
+) -> i32 {
+    if !is_valid_mut_ptr(pv_param) {
+        return 0;
+    }
+    match ui_action {
+        0x0001 => {
+            // SPI_GETBEEP
+            ptr::write_unaligned(pv_param.cast::<i32>(), 0);
+            1
+        }
+        0x000A => {
+            // SPI_GETKEYBOARDSPEED
+            ptr::write_unaligned(pv_param.cast::<u32>(), 31);
+            1
+        }
+        0x0016 => {
+            // SPI_GETKEYBOARDDELAY
+            ptr::write_unaligned(pv_param.cast::<i32>(), 1);
+            1
+        }
+        0x001F => {
+            // SPI_GETICONTITLELOGFONT (LOGFONTW is 92 bytes)
+            let len = if ui_param == 0 {
+                92
+            } else {
+                (ui_param as usize).min(92)
+            };
+            ptr::write_bytes(pv_param.cast::<u8>(), 0, len);
+            1
+        }
+        0x0029 => {
+            // SPI_GETNONCLIENTMETRICS (preserve cbSize header)
+            let cb = ptr::read_unaligned(pv_param.cast::<u32>());
+            if !(8..=2048).contains(&cb) {
+                return 0;
+            }
+            ptr::write_bytes(pv_param.cast::<u8>(), 0, cb as usize);
+            ptr::write_unaligned(pv_param.cast::<u32>(), cb);
+            1
+        }
+        0x0030 => {
+            // SPI_GETWORKAREA: RECT { 0, 0, 1920, 1080 }
+            let rect = [0i32, 0i32, 1920i32, 1080i32];
+            ptr::copy_nonoverlapping(rect.as_ptr().cast::<u8>(), pv_param.cast::<u8>(), 16);
+            1
+        }
+        0x0042 => {
+            // SPI_GETHIGHCONTRAST (preserve cbSize header)
+            let cb = ptr::read_unaligned(pv_param.cast::<u32>());
+            if !(8..=64).contains(&cb) {
+                return 0;
+            }
+            ptr::write_bytes(pv_param.cast::<u8>(), 0, cb as usize);
+            ptr::write_unaligned(pv_param.cast::<u32>(), cb);
+            1
+        }
+        0x004A | 0x1042 => {
+            // SPI_GETFONTSMOOTHING | SPI_GETCLIENTAREAANIMATION
+            ptr::write_unaligned(pv_param.cast::<i32>(), 1);
+            1
+        }
+        0x0066 => {
+            // SPI_GETMOUSEHOVERTIME
+            ptr::write_unaligned(pv_param.cast::<u32>(), 400);
+            1
+        }
+        0x0068 | 0x006C => {
+            // SPI_GETWHEELSCROLLLINES | SPI_GETWHEELSCROLLCHARS
+            ptr::write_unaligned(pv_param.cast::<u32>(), 3);
+            1
+        }
+        0x2006 => {
+            // SPI_GETCARETWIDTH
+            ptr::write_unaligned(pv_param.cast::<u32>(), 1);
+            1
+        }
+        _ => 0,
+    }
+});
+
+b2_abi_fn!(pub hle_round_rect(
+    hdc: *mut c_void,
+    _left: i32,
+    _top: i32,
+    _right: i32,
+    _bottom: i32,
+    _width: i32,
+    _height: i32,
+) -> i32 {
+    i32::from(is_valid_mut_ptr(hdc))
+});
+
+b2_abi_fn!(pub hle_co_create_instance_ex(
+    rclsid: *const crate::d3d12_com::Guid,
+    punk_outer: *mut c_void,
+    _dw_cls_ctx: u32,
+    _p_server_info: *const c_void,
+    dw_count: u32,
+    p_results: *mut c_void,
+) -> i32 {
+    if !is_valid_ptr(rclsid) || !is_valid_mut_ptr(p_results) || dw_count == 0 {
+        return E_INVALIDARG_HR;
+    }
+    let hr = if !punk_outer.is_null() {
+        CLASS_E_NOAGGREGATION_HR
+    } else {
+        REGDB_E_CLASSNOTREG_HR
+    };
+    // Win64 MULTI_QI layout: pIID (0), pItf (8), hr (16), pad (20) => 24 bytes.
+    let base = p_results.cast::<u8>();
+    for i in 0..(dw_count as usize) {
+        let entry = base.add(i * 24);
+        ptr::write_unaligned(entry.add(8).cast::<*mut c_void>(), ptr::null_mut());
+        ptr::write_unaligned(entry.add(16).cast::<i32>(), hr);
+    }
+    hr
+});
+
+b2_abi_fn!(pub hle_crt_telli64(fd: i32) -> i64 {
+    // Delegate to cli_batch8_ext::_lseek(fd, 0, SEEK_CUR).
+    i64::from(super::cli_batch8_ext::hle_crt_lseek(fd, 0, 1))
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -2432,6 +2672,22 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("ole32.dll" | "combase.dll", "OleGetClipboard") => {
             hle_ole_get_clipboard as *const () as usize
         }
+        ("winmm.dll", "mciSendStringW") => hle_mci_send_string_w as *const () as usize,
+        ("shlwapi.dll", "IStream_Reset") => hle_istream_reset as *const () as usize,
+        ("shlwapi.dll", "IStream_Read") => hle_istream_read as *const () as usize,
+        ("shlwapi.dll", "IStream_Size") => hle_istream_size as *const () as usize,
+        ("shell32.dll", "ExtractIconW") => hle_extract_icon_w as *const () as usize,
+        ("user32.dll", "GetWindowDpiAwarenessContext") => {
+            hle_get_window_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "SystemParametersInfoForDpi") => {
+            hle_system_parameters_info_for_dpi as *const () as usize
+        }
+        ("gdi32.dll", "RoundRect") => hle_round_rect as *const () as usize,
+        ("ole32.dll" | "combase.dll", "CoCreateInstanceEx") => {
+            hle_co_create_instance_ex as *const () as usize
+        }
+        ("msvcrt.dll" | "ucrtbase.dll", "_telli64") => hle_crt_telli64 as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -2870,6 +3126,192 @@ mod tests {
             let mut dobj: *mut c_void = 0x10000 as *mut c_void;
             assert_eq!(hle_ole_get_clipboard(&mut dobj), E_NOTIMPL);
             assert!(dobj.is_null());
+        }
+    }
+
+    #[test]
+    fn entry314_gui_apps_exports() {
+        let pairs = [
+            ("winmm.dll", "mciSendStringW"),
+            ("shlwapi.dll", "IStream_Reset"),
+            ("shlwapi.dll", "IStream_Read"),
+            ("shlwapi.dll", "IStream_Size"),
+            ("shell32.dll", "ExtractIconW"),
+            ("user32.dll", "GetWindowDpiAwarenessContext"),
+            ("user32.dll", "SystemParametersInfoForDpi"),
+            ("gdi32.dll", "RoundRect"),
+            ("ole32.dll", "CoCreateInstanceEx"),
+            ("msvcrt.dll", "_telli64"),
+        ];
+        for (dll, sym) in pairs {
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "{dll}!{sym}"
+            );
+            assert!(lookup_export(dll, sym).is_some(), "{dll}!{sym}");
+        }
+
+        unsafe {
+            let mut ret_buf = [0x41u16; 8];
+            assert_eq!(
+                hle_mci_send_string_w(ptr::null(), ret_buf.as_mut_ptr(), 8, ptr::null_mut()),
+                MCIERR_UNSUPPORTED_FUNCTION
+            );
+            assert_eq!(ret_buf[0], 0);
+            assert!(hle_extract_icon_w(ptr::null_mut(), ptr::null(), 0).is_null());
+            assert_eq!(hle_get_window_dpi_awareness_context(ptr::null_mut()), -4);
+
+            let mut rect = [0i32; 4];
+            assert_eq!(
+                hle_system_parameters_info_for_dpi(0x0030, 0, rect.as_mut_ptr().cast(), 0, 96),
+                1
+            );
+            assert_eq!(rect, [0, 0, 1920, 1080]);
+            let mut lines = 0u32;
+            assert_eq!(
+                hle_system_parameters_info_for_dpi(
+                    0x0068,
+                    0,
+                    (&mut lines as *mut u32).cast(),
+                    0,
+                    120
+                ),
+                1
+            );
+            assert_eq!(lines, 3);
+            assert_eq!(hle_round_rect(ptr::null_mut(), 0, 0, 10, 10, 2, 2), 0);
+            assert_eq!(
+                hle_round_rect(0x10000 as *mut c_void, 0, 0, 10, 10, 2, 2),
+                1
+            );
+
+            // Synthetic IStream exercising Reset / Read / Size
+            #[repr(C)]
+            struct FakeStream {
+                vtbl: *const [usize; 14],
+                data: [u8; 4],
+                pos: usize,
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_read(
+                this: *mut c_void,
+                pv: *mut c_void,
+                cb: u32,
+                pcb_read: *mut u32,
+            ) -> i32 {
+                let s = &mut *this.cast::<FakeStream>();
+                let n = (cb as usize).min(s.data.len().saturating_sub(s.pos));
+                ptr::copy_nonoverlapping(s.data.as_ptr().add(s.pos), pv.cast::<u8>(), n);
+                s.pos += n;
+                if !pcb_read.is_null() {
+                    *pcb_read = n as u32;
+                }
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_read(
+                this: *mut c_void,
+                pv: *mut c_void,
+                cb: u32,
+                pcb_read: *mut u32,
+            ) -> i32 {
+                let s = &mut *this.cast::<FakeStream>();
+                let n = (cb as usize).min(s.data.len().saturating_sub(s.pos));
+                ptr::copy_nonoverlapping(s.data.as_ptr().add(s.pos), pv.cast::<u8>(), n);
+                s.pos += n;
+                if !pcb_read.is_null() {
+                    *pcb_read = n as u32;
+                }
+                S_OK
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_seek(
+                this: *mut c_void,
+                mov: i64,
+                origin: u32,
+                _out: *mut u64,
+            ) -> i32 {
+                let s = &mut *this.cast::<FakeStream>();
+                if origin == 0 && mov >= 0 {
+                    s.pos = (mov as usize).min(s.data.len());
+                }
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_seek(
+                this: *mut c_void,
+                mov: i64,
+                origin: u32,
+                _out: *mut u64,
+            ) -> i32 {
+                let s = &mut *this.cast::<FakeStream>();
+                if origin == 0 && mov >= 0 {
+                    s.pos = (mov as usize).min(s.data.len());
+                }
+                S_OK
+            }
+            #[cfg(target_arch = "x86_64")]
+            unsafe extern "win64" fn fake_stat(
+                this: *mut c_void,
+                statstg: *mut u8,
+                _flag: u32,
+            ) -> i32 {
+                let s = &*this.cast::<FakeStream>();
+                ptr::write_bytes(statstg, 0, 80);
+                ptr::write_unaligned(statstg.add(16).cast::<u64>(), s.data.len() as u64);
+                S_OK
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe extern "system" fn fake_stat(
+                this: *mut c_void,
+                statstg: *mut u8,
+                _flag: u32,
+            ) -> i32 {
+                let s = &*this.cast::<FakeStream>();
+                ptr::write_bytes(statstg, 0, 80);
+                ptr::write_unaligned(statstg.add(16).cast::<u64>(), s.data.len() as u64);
+                S_OK
+            }
+            let mut vtbl = [0usize; 14];
+            vtbl[3] = fake_read as *const () as usize;
+            vtbl[5] = fake_seek as *const () as usize;
+            vtbl[12] = fake_stat as *const () as usize;
+            let mut stream = FakeStream {
+                vtbl: &vtbl,
+                data: [1, 2, 3, 4],
+                pos: 2,
+            };
+            let pstm = (&mut stream as *mut FakeStream).cast::<c_void>();
+            let mut sz = 0u64;
+            assert_eq!(hle_istream_size(pstm, &mut sz), S_OK);
+            assert_eq!(sz, 4);
+            assert_eq!(hle_istream_reset(pstm), S_OK);
+            let mut out = [0u8; 4];
+            assert_eq!(hle_istream_read(pstm, out.as_mut_ptr().cast(), 4), S_OK);
+            assert_eq!(out, [1, 2, 3, 4]);
+            assert_eq!(hle_istream_read(pstm, out.as_mut_ptr().cast(), 1), E_FAIL);
+
+            let clsid = crate::d3d12_com::Guid::new(0, 0, 0, [0; 8]);
+            let mut mqi = [0u8; 24];
+            ptr::write_unaligned(mqi.as_mut_ptr().add(8).cast::<usize>(), 0xDEAD);
+            assert_eq!(
+                hle_co_create_instance_ex(
+                    &clsid,
+                    ptr::null_mut(),
+                    1,
+                    ptr::null(),
+                    1,
+                    mqi.as_mut_ptr().cast()
+                ),
+                REGDB_E_CLASSNOTREG_HR
+            );
+            assert_eq!(ptr::read_unaligned(mqi.as_ptr().add(8).cast::<usize>()), 0);
+            assert_eq!(
+                ptr::read_unaligned(mqi.as_ptr().add(16).cast::<i32>()),
+                REGDB_E_CLASSNOTREG_HR
+            );
+            assert_eq!(hle_crt_telli64(-1), -1);
         }
     }
 }
