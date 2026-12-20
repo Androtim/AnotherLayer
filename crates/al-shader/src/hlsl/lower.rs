@@ -3841,7 +3841,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[Op::dst_r(dst, mask), Op::imm4([0, 0, 0, 0])],
                 );
-                for r_i in 0..usize::from(*rows) {
+                for (r_i, &row_reg) in bv.regs.iter().enumerate().take(usize::from(*rows)) {
                     let cond = self.alloc_temp();
                     self.sm5.emit_body(
                         OP_IEQ,
@@ -3860,7 +3860,7 @@ impl<'a> Lowerer<'a> {
                         &[
                             Op::dst_r(dst, mask),
                             Op::src_r(cond, [0, 0, 0, 0]),
-                            Op::src_r(bv.regs[r_i], [0, 1, 2, 3]),
+                            Op::src_r(row_reg, [0, 1, 2, 3]),
                             Op::src_r(dst, [0, 1, 2, 3]),
                         ],
                     );
