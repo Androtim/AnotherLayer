@@ -1,0 +1,105 @@
+{
+  "entry": 373,
+  "milestone": "M12",
+  "title": "Live GPU E2E hardware verification on NVIDIA GeForce RTX 4060 Ti and Mesa Lavapipe (WSL) for Entry #366 and Entry #371 HLSL features through the pure-Rust HLSL -> DXBC -> SPIR-V -> spv_opt -> D3d12VkExecutor pipeline",
+  "branch": "entry373-rhi-wave-interlocked-msaa-append-bab-gpu-e2e",
+  "base_commit": "f0864e7",
+  "mode": "live_gpu_rtx4060ti_and_wsl_lavapipe",
+  "ownership": [
+    "crates/al-rhi/tests/entry373_wave_interlocked_msaa_append_bab_gpu_e2e.rs",
+    "progress/traces/entry373_rhi_wave_interlocked_msaa_append_bab_gpu_e2e.json"
+  ],
+  "gpu_availability_check": {
+    "adapter": "NVIDIA GeForce RTX 4060 Ti",
+    "utilization_gpu_percent": 33,
+    "utilization_memory_percent": 33,
+    "memory_used_mib": 1519,
+    "memory_total_mib": 8188,
+    "temperature_c": 39.96,
+    "active_benchmarks": false
+  },
+  "rhi_bugs_discovered_and_fixed": [],
+  "audit_notes": [
+    "No D3D12-to-Vulkan hardware, descriptor, or view bugs were triggered by the Entry #366 and Entry #371 live GPU E2E scenarios on either RTX 4060 Ti or Mesa Lavapipe.",
+    "Observation (not modified, out of failing scope): in crates/al-rhi/src/d3d12_vk_exec/descriptors.rs, scalar descriptor writes handle VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER and VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER (lines 2352-2374), while the descriptor-array write path (lines 2065-2177) currently covers buffers, sampled images, samplers, storage images, and acceleration structures.",
+    "Initial test authoring caught two test-side issues before passing cleanly: (1) templated ByteAddressBuffer Load<float2x4> uses default HLSL column_major packing while struct field row_major float2x4 uses row_major packing, so the test now verifies both explicitly via MatWrap and m_col[0]; (2) typed buffer InterlockedAdd previous-value check now verifies exact interval partitioning over [0, 528) with zero gaps or overlaps rather than assuming thread 0 executes last."
+  ],
+  "new_e2e_tests": [
+    "entry373_groupshared_and_all_9_interlocked_ops_gpu",
+    "entry373_wave_and_quad_intrinsics_live_gpu",
+    "entry373_texture2dms_4x_custom_resolve_ps_and_cs_gpu",
+    "entry373_typed_buffer_and_rwbuffer_atomics_gpu",
+    "entry373_append_consume_structured_buffer_roundtrip_gpu",
+    "entry373_sm62_templated_bab_load_store_gpu"
+  ],
+  "adapters_and_results": {
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+      "cargo_target_dir": "D:\\AnotherLayer-cache\\target-rhi",
+      "wave_groups_observed": 2,
+      "subgroup_lane_count": 32,
+      "entry373_passed": 6,
+      "entry373_failed": 0,
+      "full_al_rhi_passed": 444,
+      "full_al_rhi_failed": 0,
+      "full_al_rhi_ignored": 0,
+      "per_target_passed": {
+        "al_rhi_lib": 297,
+        "al_gpu_probe": 18,
+        "adaptive_vram_budget_lavapipe_e2e": 2,
+        "compute_derivs_dp4a_ring_swapchain_lavapipe_e2e": 4,
+        "d3d12_vk_bindless_sync_stress": 3,
+        "dualsrc_queries_depth_bounds_lavapipe_e2e": 3,
+        "entry337_sm66_mesh_rayquery_gpu_e2e": 3,
+        "entry339_hdr10_scrgb_and_subbox_copy_e2e": 2,
+        "entry343_counters_demote_sparse_gpu_e2e": 3,
+        "entry347_depthclip_vrs_multiqueue_e2e": 4,
+        "entry349_wireframe_alpha2cov_depth_resolve_e2e": 3,
+        "entry352_barycentrics_coverage_interp_e2e": 3,
+        "entry353_hlsl_gs_tess_logicop_e2e": 3,
+        "entry357_dxil_bitops_f16_quadvote_gpu_e2e": 3,
+        "entry360_hlsl_f16_lit_sampler_cmp_gpu_e2e": 5,
+        "entry361_indexed_resource_arrays_gpu_e2e": 5,
+        "entry364_cbuffer_spaces_switch_luts_gpu_e2e": 6,
+        "entry367_dualsrc_blend_primrestart_topology_gpu_e2e": 7,
+        "entry373_wave_interlocked_msaa_append_bab_gpu_e2e": 6,
+        "fp16_quad_wave_timestamps_lavapipe_e2e": 5,
+        "frame_arena_zero_alloc": 1,
+        "indirect_count_subresource_ds_lavapipe_e2e": 4,
+        "int64_atomics_minlod_depth_bias_lavapipe_e2e": 5,
+        "msaa_resolve_clear_uav_predication_lavapipe_e2e": 3,
+        "mt_concurrency_and_queue_stress_lavapipe_e2e": 2,
+        "multi_queue_timeline_lavapipe_e2e": 1,
+        "multi_viewport_mrt_minlod_lavapipe_e2e": 3,
+        "rhi_cpu_fuzz_hardening": 8,
+        "rhi_fuzz_hardening": 4,
+        "rt_pipeline_lavapipe_e2e": 3,
+        "sm5_dxil_lavapipe_e2e": 10,
+        "sm66_dxil_bindless_wave_gpu": 4,
+        "sparse_and_secondary_bundles_lavapipe_e2e": 4,
+        "tessellation_vrs_lavapipe_e2e": 4,
+        "wave_rawbuf_barrier_coalescing_lavapipe_e2e": 3
+      }
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "cargo_target_dir": "$HOME/.cache/al-wsl-rhi",
+      "wave_groups_observed": 8,
+      "subgroup_lane_count": 8,
+      "entry373_passed": 6,
+      "entry373_failed": 0,
+      "entry373_ignored": 0,
+      "runtime_seconds": 4.62
+    }
+  },
+  "verification_commands": [
+    "cargo fmt --check",
+    "cargo clippy -p al-rhi --all-targets -- -D warnings",
+    "cargo test -p al-rhi -- --test-threads=1",
+    "wsl CARGO_TARGET_DIR=$HOME/.cache/al-wsl-rhi cargo test -p al-rhi --test entry373_wave_interlocked_msaa_append_bab_gpu_e2e -- --nocapture --test-threads=1"
+  ],
+  "notes": "Zero external crates added. Zero changes outside crates/al-rhi/tests/entry373_wave_interlocked_msaa_append_bab_gpu_e2e.rs and progress/traces/entry373_rhi_wave_interlocked_msaa_append_bab_gpu_e2e.json. No push performed."
+}
