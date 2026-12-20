@@ -1,0 +1,66 @@
+{
+  "entry": 298,
+  "milestone": "M11",
+  "branch": "entry298-rhi-indirect-count-and-subresources",
+  "base_commit": "08f296d",
+  "scope": [
+    "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/indirect.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mesh.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+    "crates/al-rhi/tests/indirect_count_subresource_ds_lavapipe_e2e.rs",
+    "crates/al-rhi/tests/sm5_dxil_lavapipe_e2e.rs",
+    "progress/traces/entry298_rhi_indirect_count_and_subresources.json"
+  ],
+  "changes": {
+    "indirect_count_buffers": {
+      "ffi_loads": [
+        "vkCmdDrawIndirectCount",
+        "vkCmdDrawIndexedIndirectCount",
+        "vkCmdDrawMeshTasksIndirectCountEXT"
+      ],
+      "details": "Hardened record_draw_indirect and record_draw_indexed_indirect so missing count buffers or unavailable count function pointers never fall through to uncounted max_count draws, and enforced strict 4-byte aligned minimum stride validation (0 maps to min stride 16/20; smaller non-zero strides are rejected). Loaded vkCmdDrawMeshTasksIndirectCountEXT in ffi.rs when mesh shaders are enabled, added validated record_draw_mesh_tasks_indirect_count in mesh.rs, extended DispatchMeshIndirect with count_buf_id/count_offset, and wired automatic DRAW_INDIRECT_BIT / INDIRECT_COMMAND_READ_BIT hazard barriers and pre-pass hoisting for argument and count buffers."
+    },
+    "subresource_copies": {
+      "details": "Added copy_aspect_texel_bytes in ffi.rs so D32_SFLOAT_S8_UINT depth-plane buffer copies use 4-byte texel sizing instead of 8 bytes, added the missing dst_offset + min_copy_bytes bounds check in CopyTextureToBuffer, and enabled non-overlapping same-image subresource copies (mip-to-mip or slice-to-slice) in record_copy_image_region using VK_IMAGE_LAYOUT_GENERAL with an explicit overlap guard."
+    },
+    "dsv_plane_isolation": {
+      "details": "Added merge_pending_dsv_clear in submit.rs so sequential pending depth-only and stencil-only ClearDsv calls on the same subresource merge instead of overwriting the prior plane's clear value. Also flushed mismatched pending DSV clears for a bound DSV before dynamic rendering transitions, keeping aspect-isolated load/store and sub-rect vkCmdClearAttachments semantics intact."
+    }
+  },
+  "lavapipe_e2e": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "headless_ci_safe": true,
+    "tests": [
+      {
+        "suite": "indirect_count_subresource_ds_lavapipe_e2e",
+        "name": "gpu_driven_draw_indirect_count_executes_exact_count_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "indirect_count_subresource_ds_lavapipe_e2e",
+        "name": "subresource_mip_and_array_copy_texture_region_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "indirect_count_subresource_ds_lavapipe_e2e",
+        "name": "clear_dsv_plane_isolation_d24s8_and_d32s8_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "indirect_count_subresource_ds_lavapipe_e2e",
+        "name": "copy_d32s8_depth_aspect_and_bounds_check_on_lavapipe",
+        "result": "pass"
+      }
+    ]
+  },
+  "verification": {
+    "rustfmt_check": "pass",
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 363,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_entry298_e2e_passed": 4
+  }
+}

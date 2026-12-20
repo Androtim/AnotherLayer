@@ -5,6 +5,14 @@ use super::D3d12VkExecutor;
 use crate::vulkan::VkCommandBuffer;
 
 impl D3d12VkExecutor {
+    fn resolve_indirect_stride(stride: u32, min_stride: u32) -> Option<u32> {
+        let eff = if stride == 0 { min_stride } else { stride };
+        if eff < min_stride || (eff & 3) != 0 {
+            return None;
+        }
+        Some(eff)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn record_draw_indirect(
         &self,
@@ -22,10 +30,9 @@ impl D3d12VkExecutor {
         let Some(arg_b) = self.buffers.get(&arg_buf_id) else {
             return;
         };
-        let eff_stride = stride.max(16);
-        if (eff_stride & 3) != 0 {
+        let Some(eff_stride) = Self::resolve_indirect_stride(stride, 16) else {
             return;
-        }
+        };
         let Some(needed_bytes) = u64::from(max_count - 1)
             .checked_mul(u64::from(eff_stride))
             .and_then(|n| n.checked_add(16))
@@ -38,27 +45,30 @@ impl D3d12VkExecutor {
         {
             return;
         }
-        if let (Some(cnt_id), Some(count_fn)) = (count_buf_id, self.fns.cmd_draw_indirect_count) {
-            if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                if (count_offset & 3) == 0
-                    && count_offset
-                        .checked_add(4)
-                        .is_some_and(|end| end <= cnt_b.size_bytes)
-                {
-                    unsafe {
-                        count_fn(
-                            vk_cmd,
-                            arg_b.buffer,
-                            arg_offset,
-                            cnt_b.buffer,
-                            count_offset,
-                            max_count,
-                            eff_stride,
-                        );
-                    }
-                }
+        if let Some(cnt_id) = count_buf_id {
+            let (Some(count_fn), Some(cnt_b)) =
+                (self.fns.cmd_draw_indirect_count, self.buffers.get(&cnt_id))
+            else {
                 return;
+            };
+            if (count_offset & 3) == 0
+                && count_offset
+                    .checked_add(4)
+                    .is_some_and(|end| end <= cnt_b.size_bytes)
+            {
+                unsafe {
+                    count_fn(
+                        vk_cmd,
+                        arg_b.buffer,
+                        arg_offset,
+                        cnt_b.buffer,
+                        count_offset,
+                        max_count,
+                        eff_stride,
+                    );
+                }
             }
+            return;
         }
         unsafe {
             (self.fns.cmd_draw_indirect)(vk_cmd, arg_b.buffer, arg_offset, max_count, eff_stride);
@@ -88,10 +98,9 @@ impl D3d12VkExecutor {
         let Some(ib) = self.buffers.get(&ib_id) else {
             return;
         };
-        let eff_stride = stride.max(20);
-        if (eff_stride & 3) != 0 {
+        let Some(eff_stride) = Self::resolve_indirect_stride(stride, 20) else {
             return;
-        }
+        };
         let Some(needed_bytes) = u64::from(max_count - 1)
             .checked_mul(u64::from(eff_stride))
             .and_then(|n| n.checked_add(20))
@@ -102,6 +111,47 @@ impl D3d12VkExecutor {
             .checked_add(needed_bytes)
             .is_some_and(|end| end <= arg_b.size_bytes)
         {
+            return;
+        }
+        if let Some(cnt_id) = count_buf_id {
+            let (Some(count_fn), Some(cnt_b)) = (
+                self.fns.cmd_draw_indexed_indirect_count,
+                self.buffers.get(&cnt_id),
+            ) else {
+                return;
+            };
+            if (count_offset & 3) != 0
+                || !count_offset
+                    .checked_add(4)
+                    .is_some_and(|end| end <= cnt_b.size_bytes)
+            {
+                return;
+            }
+            let idx_ty = if ib_fmt == 42 {
+                VK_INDEX_TYPE_UINT32
+            } else {
+                VK_INDEX_TYPE_UINT16
+            };
+            let ib_key = (ib.buffer, ib_off, idx_ty);
+            if *last_bound_ib != Some(ib_key) {
+                unsafe {
+                    (self.vk_dev.device_fns().cmd_bind_index_buffer)(
+                        vk_cmd, ib.buffer, ib_off, idx_ty,
+                    );
+                }
+                *last_bound_ib = Some(ib_key);
+            }
+            unsafe {
+                count_fn(
+                    vk_cmd,
+                    arg_b.buffer,
+                    arg_offset,
+                    cnt_b.buffer,
+                    count_offset,
+                    max_count,
+                    eff_stride,
+                );
+            }
             return;
         }
         let idx_ty = if ib_fmt == 42 {
@@ -115,30 +165,6 @@ impl D3d12VkExecutor {
                 (self.vk_dev.device_fns().cmd_bind_index_buffer)(vk_cmd, ib.buffer, ib_off, idx_ty);
             }
             *last_bound_ib = Some(ib_key);
-        }
-        if let (Some(cnt_id), Some(count_fn)) =
-            (count_buf_id, self.fns.cmd_draw_indexed_indirect_count)
-        {
-            if let Some(cnt_b) = self.buffers.get(&cnt_id) {
-                if (count_offset & 3) == 0
-                    && count_offset
-                        .checked_add(4)
-                        .is_some_and(|end| end <= cnt_b.size_bytes)
-                {
-                    unsafe {
-                        count_fn(
-                            vk_cmd,
-                            arg_b.buffer,
-                            arg_offset,
-                            cnt_b.buffer,
-                            count_offset,
-                            max_count,
-                            eff_stride,
-                        );
-                    }
-                }
-                return;
-            }
         }
         unsafe {
             (self.fns.cmd_draw_indexed_indirect)(

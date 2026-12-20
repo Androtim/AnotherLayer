@@ -162,6 +162,109 @@ pub(super) fn record_draw_mesh_tasks_indirect(
     Ok(())
 }
 
+/// Records `vkCmdDrawMeshTasksIndirectCountEXT` with alignment and bounds checks on both
+/// the indirect argument buffer and the GPU-driven count buffer, or returns
+/// `ErrorKind::Unsupported` if the Vulkan device lacks `VK_EXT_mesh_shader`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_draw_mesh_tasks_indirect_count(
+    exec: &D3d12VkExecutor,
+    vk_cmd: VkCommandBuffer,
+    arg_buf_id: u64,
+    arg_offset: u64,
+    count_buf_id: u64,
+    count_offset: u64,
+    max_count: u32,
+    stride: u32,
+) -> Result<(), AlError> {
+    let Some(count_fn) = exec.fns.cmd_draw_mesh_tasks_indirect_count_ext else {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "rhi::d3d12_vk_exec::mesh",
+            "vkCmdDrawMeshTasksIndirectCountEXT unavailable on this Vulkan device",
+        ));
+    };
+    if max_count == 0 {
+        return Ok(());
+    }
+    if (arg_offset & 3) != 0 {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!("indirect mesh draw arg_offset {arg_offset} is not 4-byte aligned"),
+        ));
+    }
+    if (count_offset & 3) != 0 {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!("indirect mesh draw count_offset {count_offset} is not 4-byte aligned"),
+        ));
+    }
+    // VkDrawMeshTasksIndirectCommandEXT is 3 x u32 = 12 bytes.
+    let eff_stride = if stride == 0 { 12 } else { stride };
+    if eff_stride < 12 || (eff_stride & 3) != 0 {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!("indirect mesh draw stride {eff_stride} must be 4-byte aligned and >= 12"),
+        ));
+    }
+    let Some(arg_b) = exec.buffers.get(&arg_buf_id) else {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!("indirect mesh draw buffer {arg_buf_id} does not exist"),
+        ));
+    };
+    let Some(cnt_b) = exec.buffers.get(&count_buf_id) else {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!("indirect mesh draw count buffer {count_buf_id} does not exist"),
+        ));
+    };
+    let Some(needed_bytes) = u64::from(max_count - 1)
+        .checked_mul(u64::from(eff_stride))
+        .and_then(|n| n.checked_add(12))
+    else {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            "indirect mesh draw byte range overflow",
+        ));
+    };
+    if !arg_offset
+        .checked_add(needed_bytes)
+        .is_some_and(|end| end <= arg_b.size_bytes)
+    {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!(
+                "indirect mesh draw range [{arg_offset}..+{needed_bytes}] exceeds buffer size {}",
+                arg_b.size_bytes
+            ),
+        ));
+    }
+    if !count_offset
+        .checked_add(4)
+        .is_some_and(|end| end <= cnt_b.size_bytes)
+    {
+        return Err(AlError::invalid_input(
+            "rhi::d3d12_vk_exec::mesh",
+            format!(
+                "indirect mesh draw count range [{count_offset}..+4] exceeds buffer size {}",
+                cnt_b.size_bytes
+            ),
+        ));
+    }
+    unsafe {
+        count_fn(
+            vk_cmd,
+            arg_b.buffer,
+            arg_offset,
+            cnt_b.buffer,
+            count_offset,
+            max_count,
+            eff_stride,
+        );
+    }
+    Ok(())
+}
+
 /// Records `vkCmdDrawMeshTasksEXT(vk_cmd, x, y, z)` or fails cleanly if unsupported.
 pub(super) fn record_draw_mesh_tasks(
     exec: &D3d12VkExecutor,
@@ -1371,6 +1474,55 @@ mod tests {
         } else {
             assert_eq!(
                 indirect_res.expect_err("unsupported").kind(),
+                ErrorKind::Unsupported
+            );
+        }
+
+        // Exercise vkCmdDrawMeshTasksIndirectCountEXT validation helper cleanly.
+        let count_res = record_draw_mesh_tasks_indirect_count(
+            &exec,
+            ptr::null_mut(),
+            999_999,
+            0,
+            999_998,
+            2,
+            1,
+            12,
+        );
+        if exec.fns.cmd_draw_mesh_tasks_indirect_count_ext.is_some() {
+            assert_eq!(
+                count_res.expect_err("unaligned count offset").kind(),
+                ErrorKind::InvalidInput
+            );
+            assert!(record_draw_mesh_tasks_indirect_count(
+                &exec,
+                ptr::null_mut(),
+                999_999,
+                0,
+                999_998,
+                0,
+                0,
+                12
+            )
+            .is_ok());
+            assert_eq!(
+                record_draw_mesh_tasks_indirect_count(
+                    &exec,
+                    ptr::null_mut(),
+                    999_999,
+                    0,
+                    999_998,
+                    0,
+                    1,
+                    8
+                )
+                .expect_err("too-small stride")
+                .kind(),
+                ErrorKind::InvalidInput
+            );
+        } else {
+            assert_eq!(
+                count_res.expect_err("unsupported").kind(),
                 ErrorKind::Unsupported
             );
         }

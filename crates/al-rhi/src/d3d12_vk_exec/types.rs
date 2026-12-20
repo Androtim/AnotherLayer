@@ -1274,6 +1274,8 @@ pub enum D3d12ExecCommand {
         bindings: Vec<D3d12ExecBoundSlot>,
         arg_buf_id: u64,
         arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
         draw_count: u32,
         stride: u32,
     },

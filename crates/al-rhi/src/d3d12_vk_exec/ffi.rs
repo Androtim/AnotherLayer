@@ -687,6 +687,7 @@ pub(super) struct D3d12VkFns {
     pub cmd_draw_mesh_tasks_ext: Option<FnCmdDrawMeshTasksEXT>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub cmd_draw_mesh_tasks_indirect_ext: Option<FnCmdDrawMeshTasksIndirectEXT>,
+    pub cmd_draw_mesh_tasks_indirect_count_ext: Option<FnCmdDrawIndirectCount>,
     pub cmd_clear_attachments: FnCmdClearAttachments,
     pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
     pub cmd_set_blend_constants: FnCmdSetBlendConstants,
@@ -777,6 +778,11 @@ impl D3d12VkFns {
             },
             cmd_draw_mesh_tasks_indirect_ext: if allow_mesh {
                 device_proc(gdpa, dev, b"vkCmdDrawMeshTasksIndirectEXT\0").ok()
+            } else {
+                None
+            },
+            cmd_draw_mesh_tasks_indirect_count_ext: if allow_mesh {
+                device_proc(gdpa, dev, b"vkCmdDrawMeshTasksIndirectCountEXT\0").ok()
             } else {
                 None
             },
@@ -1103,6 +1109,22 @@ pub(super) fn dxgi_format_byte_size(dxgi_format: u32) -> u32 {
         60..=65 => 1,
         _ => 4,
     }
+}
+
+/// Returns the per-texel byte size in a staging buffer for buffer<->image copies.
+/// For combined depth/stencil formats, Vulkan copies the depth aspect plane alone
+/// (`D32_SFLOAT_S8_UINT` depth plane is 4-byte `f32`, not 8 bytes).
+pub(super) fn copy_aspect_texel_bytes(dxgi_format: u32, is_depth: bool, vk_format: u32) -> u32 {
+    if is_depth {
+        match vk_format {
+            124 => 2,             // VK_FORMAT_D16_UNORM
+            126 | 129 | 130 => 4, // D32_SFLOAT, D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT (depth plane)
+            _ => dxgi_format_byte_size(dxgi_format),
+        }
+    } else {
+        dxgi_format_byte_size(dxgi_format)
+    }
+    .max(1)
 }
 
 pub(super) fn d3d12_address_to_vk(addr: u32) -> u32 {

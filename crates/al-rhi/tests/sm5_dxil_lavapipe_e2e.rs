@@ -4083,6 +4083,8 @@ fn e2e_dxil_sm65_indirect_mesh_draw_live() {
             bindings: Vec::new(),
             arg_buf_id: 9751,
             arg_offset: 16,
+            count_buf_id: None,
+            count_offset: 0,
             draw_count: 1,
             stride: 16,
         },

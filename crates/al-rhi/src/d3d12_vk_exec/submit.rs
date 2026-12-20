@@ -919,6 +919,24 @@ impl D3d12VkExecutor {
         *wrote_gpu_work = true;
     }
 
+    fn merge_pending_dsv_clear(
+        existing: Option<PendingDsvClear>,
+        new_flags: u8,
+        new_depth: f32,
+        new_stencil: u8,
+    ) -> PendingDsvClear {
+        let norm_flags = |f: u8| if f == 0 { 3u8 } else { f & 3u8 };
+        let nf = norm_flags(new_flags);
+        let Some((ef, ed, es)) = existing else {
+            return (nf, new_depth, new_stencil);
+        };
+        let ef = norm_flags(ef);
+        let merged_flags = ef | nf;
+        let merged_depth = if (nf & 1) != 0 { new_depth } else { ed };
+        let merged_stencil = if (nf & 2) != 0 { new_stencil } else { es };
+        (merged_flags, merged_depth, merged_stencil)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_raw_clear_dsv(
         &mut self,
@@ -1928,10 +1946,15 @@ impl D3d12VkExecutor {
                     });
                     if let Some((vk_format, base, mw, mh, is_3d, bl, lc)) = dsv_dims {
                         if rects.is_empty() && !is_3d {
-                            pending_dsv_clears.insert(
-                                (*resource_id, base, bl, lc),
-                                (*clear_flags, *depth, *stencil),
+                            let key = (*resource_id, base, bl, lc);
+                            let existing = pending_dsv_clears.get(&key).copied();
+                            let merged = Self::merge_pending_dsv_clear(
+                                existing,
+                                *clear_flags,
+                                *depth,
+                                *stencil,
                             );
+                            pending_dsv_clears.insert(key, merged);
                         } else {
                             self.flush_pending_clears_for_id(
                                 vk_cmd,
@@ -2236,6 +2259,7 @@ impl D3d12VkExecutor {
                         (
                             i.image,
                             i.dxgi_format,
+                            i.vk_format,
                             i.width,
                             i.height,
                             i.depth,
@@ -2247,7 +2271,7 @@ impl D3d12VkExecutor {
                     });
                     if let (
                         Some((sb, s_sz)),
-                        Some((di, dxgi, iw, ih, idepth, ilayers, imips, is_d, img_type)),
+                        Some((di, dxgi, vk_fmt, iw, ih, idepth, ilayers, imips, is_d, img_type)),
                     ) = (src_buf, dst_meta)
                     {
                         let mut batch = TranslatedBarrierBatch::default();
@@ -2315,7 +2339,7 @@ impl D3d12VkExecutor {
                                 .saturating_add(single_min_b);
                             (row_blocks * 4, blocks_y * 4, min_b)
                         } else {
-                            let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(1);
+                            let bpp = super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt);
                             let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
                                 *row_pitch / bpp
                             } else {
@@ -2424,6 +2448,7 @@ impl D3d12VkExecutor {
                         (
                             i.image,
                             i.dxgi_format,
+                            i.vk_format,
                             i.width,
                             i.height,
                             i.depth,
@@ -2435,7 +2460,7 @@ impl D3d12VkExecutor {
                     });
                     if let (
                         Some((db, d_sz)),
-                        Some((si, dxgi, iw, ih, idepth, ilayers, imips, is_d, img_type)),
+                        Some((si, dxgi, vk_fmt, iw, ih, idepth, ilayers, imips, is_d, img_type)),
                     ) = (dst_buf, src_meta)
                     {
                         let mut batch = TranslatedBarrierBatch::default();
@@ -2467,28 +2492,49 @@ impl D3d12VkExecutor {
                         } else {
                             ((*src_array_slice).min(ilayers.saturating_sub(1)), 0)
                         };
-                        let (row_len_texels, buf_img_h) =
-                            if let Some(block_bytes) = super::ffi::bc_block_bytes(dxgi) {
-                                let blocks_x = cw.div_ceil(4);
-                                let blocks_y = ch.div_ceil(4);
-                                let row_blocks = if *row_pitch >= blocks_x * block_bytes
-                                    && (*row_pitch % block_bytes) == 0
-                                {
-                                    *row_pitch / block_bytes
-                                } else {
-                                    blocks_x
-                                };
-                                (row_blocks * 4, blocks_y * 4)
+                        let (row_len_texels, buf_img_h, min_copy_bytes) = if let Some(block_bytes) =
+                            super::ffi::bc_block_bytes(dxgi)
+                        {
+                            let blocks_x = cw.div_ceil(4);
+                            let blocks_y = ch.div_ceil(4);
+                            let row_blocks = if *row_pitch >= blocks_x * block_bytes
+                                && (*row_pitch % block_bytes) == 0
+                            {
+                                *row_pitch / block_bytes
                             } else {
-                                let bpp = super::ffi::dxgi_format_byte_size(dxgi).max(1);
-                                let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
-                                    *row_pitch / bpp
-                                } else {
-                                    cw
-                                };
-                                (row_len, ch)
+                                blocks_x
                             };
-                        if *dst_offset < d_sz {
+                            let row_stride_bytes = u64::from(row_blocks) * u64::from(block_bytes);
+                            let min_b = if blocks_y == 0 {
+                                0
+                            } else {
+                                u64::from(blocks_y - 1)
+                                    .saturating_mul(row_stride_bytes)
+                                    .saturating_add(u64::from(blocks_x) * u64::from(block_bytes))
+                            };
+                            (row_blocks * 4, blocks_y * 4, min_b)
+                        } else {
+                            let bpp = super::ffi::copy_aspect_texel_bytes(dxgi, is_d, vk_fmt);
+                            let row_len = if *row_pitch >= cw * bpp && (*row_pitch % bpp) == 0 {
+                                *row_pitch / bpp
+                            } else {
+                                cw
+                            };
+                            let row_stride_bytes = u64::from(row_len) * u64::from(bpp);
+                            let min_b = if ch == 0 {
+                                0
+                            } else {
+                                u64::from(ch - 1)
+                                    .saturating_mul(row_stride_bytes)
+                                    .saturating_add(u64::from(cw) * u64::from(bpp))
+                            };
+                            (row_len, ch, min_b)
+                        };
+                        if cw > 0
+                            && ch > 0
+                            && *dst_offset < d_sz
+                            && dst_offset.saturating_add(min_copy_bytes) <= d_sz
+                        {
                             let bic = crate::vulkan::VkBufferImageCopy {
                                 buffer_offset: *dst_offset,
                                 buffer_row_length: row_len_texels,
@@ -3192,6 +3238,69 @@ impl D3d12VkExecutor {
 
                     let dsv_is_sampled_srv =
                         cur_dsv.is_some_and(|dsv| srv_only_scratch.contains(&dsv.resource_id));
+                    if !pending_dsv_clears.is_empty() && !dsv_is_sampled_srv {
+                        if let Some(dsv) = cur_dsv {
+                            let mismatch_keys: Vec<ClearSubresourceKey> = if let Some(img) =
+                                self.images.get(&dsv.resource_id)
+                            {
+                                let base = dsv.mip_slice.min(img.mip_levels.saturating_sub(1));
+                                let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+                                    (img.depth >> base).max(1)
+                                } else {
+                                    img.array_layers.max(1)
+                                };
+                                let bl = dsv.first_array_slice.min(max_layers.saturating_sub(1));
+                                let avail = max_layers.saturating_sub(bl).max(1);
+                                let lc = if dsv.array_size == 0 || dsv.array_size == u32::MAX {
+                                    avail
+                                } else {
+                                    dsv.array_size.min(avail).max(1)
+                                };
+                                let active_key = (dsv.resource_id, base, bl, lc);
+                                pending_dsv_clears
+                                    .keys()
+                                    .copied()
+                                    .filter(|k| k.0 == dsv.resource_id && *k != active_key)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if !mismatch_keys.is_empty() {
+                                if in_render_pass {
+                                    if let Some(prof) = self.profiler.as_mut() {
+                                        prof.counters.render_pass_breaks_by_clear += 1;
+                                    }
+                                    rp_broken_continuation = true;
+                                    self.end_render_pass_and_prof(
+                                        vk_cmd,
+                                        &mut in_render_pass,
+                                        &mut active_occlusion_queries,
+                                        prof_rec,
+                                    );
+                                }
+                                for k in mismatch_keys {
+                                    if let Some((flags, depth, stencil)) =
+                                        pending_dsv_clears.remove(&k)
+                                    {
+                                        self.emit_raw_clear_dsv(
+                                            vk_cmd,
+                                            queue_kind,
+                                            &mut pending_qfots,
+                                            &mut vk_barriers,
+                                            k.0,
+                                            k.1,
+                                            k.2,
+                                            k.3,
+                                            flags,
+                                            depth,
+                                            stencil,
+                                            &mut wrote_gpu_work,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let need_srv_bar = srv_only_scratch.iter().any(|id| {
                         self.images.get(id).is_some_and(|i| {
                             i.current_layout != srv_image_layout_for_res(i)
@@ -3271,15 +3380,12 @@ impl D3d12VkExecutor {
                     }
                     if !need_buf_bar {
                         match command {
-                            D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. }
-                                if self
-                                    .buffers
-                                    .get(arg_buf_id)
-                                    .is_some_and(|b| b.pending_write_stage2 != 0) =>
-                            {
-                                need_buf_bar = true;
+                            D3d12ExecCommand::DispatchMeshIndirect {
+                                arg_buf_id,
+                                count_buf_id,
+                                ..
                             }
-                            D3d12ExecCommand::DrawIndirect {
+                            | D3d12ExecCommand::DrawIndirect {
                                 arg_buf_id,
                                 count_buf_id,
                                 ..
@@ -3540,15 +3646,12 @@ impl D3d12VkExecutor {
                                 }
                             }
                             match command {
-                                D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } => {
-                                    self.queue_buffer_hazard_into_batch(
-                                        pass_batch,
-                                        *arg_buf_id,
-                                        VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
-                                        VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
-                                    );
+                                D3d12ExecCommand::DispatchMeshIndirect {
+                                    arg_buf_id,
+                                    count_buf_id,
+                                    ..
                                 }
-                                D3d12ExecCommand::DrawIndirect {
+                                | D3d12ExecCommand::DrawIndirect {
                                     arg_buf_id,
                                     count_buf_id,
                                     ..
@@ -4245,18 +4348,33 @@ impl D3d12VkExecutor {
                         D3d12ExecCommand::DispatchMeshIndirect {
                             arg_buf_id,
                             arg_offset,
+                            count_buf_id,
+                            count_offset,
                             draw_count,
                             stride,
                             ..
                         } => {
-                            super::mesh::record_draw_mesh_tasks_indirect(
-                                self,
-                                vk_cmd,
-                                *arg_buf_id,
-                                *arg_offset,
-                                *draw_count,
-                                *stride,
-                            )?;
+                            if let Some(cid) = count_buf_id {
+                                super::mesh::record_draw_mesh_tasks_indirect_count(
+                                    self,
+                                    vk_cmd,
+                                    *arg_buf_id,
+                                    *arg_offset,
+                                    *cid,
+                                    *count_offset,
+                                    *draw_count,
+                                    *stride,
+                                )?;
+                            } else {
+                                super::mesh::record_draw_mesh_tasks_indirect(
+                                    self,
+                                    vk_cmd,
+                                    *arg_buf_id,
+                                    *arg_offset,
+                                    *draw_count,
+                                    *stride,
+                                )?;
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -4508,33 +4626,10 @@ impl D3d12VkExecutor {
         extent: Option<[u32; 3]>,
         wrote_gpu_work: &mut bool,
     ) {
-        if dst_id == src_id
-            || !self.images.contains_key(&dst_id)
-            || !self.images.contains_key(&src_id)
-        {
+        if !self.images.contains_key(&dst_id) || !self.images.contains_key(&src_id) {
             return;
         }
-        let mut batch = TranslatedBarrierBatch::default();
-        self.queue_image_transition_into_batch(
-            &mut batch,
-            pending_qfots,
-            src_id,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            Some(VkPipelineStageFlags2::TRANSFER_BIT),
-            Some(VkAccessFlags2::TRANSFER_READ_BIT),
-            queue_kind,
-        );
-        self.queue_image_transition_into_batch(
-            &mut batch,
-            pending_qfots,
-            dst_id,
-            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            Some(VkPipelineStageFlags2::TRANSFER_BIT),
-            Some(VkAccessFlags2::TRANSFER_WRITE_BIT),
-            queue_kind,
-        );
-        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
-
+        let same_image = dst_id == src_id;
         let src_meta = {
             let s = self.images.get(&src_id).unwrap();
             (
@@ -4613,6 +4708,56 @@ impl D3d12VkExecutor {
         if rw == 0 || rh == 0 || rd == 0 {
             return;
         }
+        if same_image && sm == dm && src_base_layer == dst_base_layer {
+            let x_overlap = src_offset[0] < dst_offset[0].saturating_add(rw)
+                && dst_offset[0] < src_offset[0].saturating_add(rw);
+            let y_overlap = src_offset[1] < dst_offset[1].saturating_add(rh)
+                && dst_offset[1] < src_offset[1].saturating_add(rh);
+            let z_overlap = src_z < dst_z.saturating_add(rd) && dst_z < src_z.saturating_add(rd);
+            if x_overlap && y_overlap && z_overlap {
+                return;
+            }
+        }
+        let mut batch = TranslatedBarrierBatch::default();
+        let (src_layout, dst_layout) = if same_image {
+            self.queue_image_transition_into_batch(
+                &mut batch,
+                pending_qfots,
+                src_id,
+                super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                Some(VkPipelineStageFlags2::TRANSFER_BIT),
+                Some(VkAccessFlags2::TRANSFER_READ_BIT | VkAccessFlags2::TRANSFER_WRITE_BIT),
+                queue_kind,
+            );
+            (
+                super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+                super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+            )
+        } else {
+            self.queue_image_transition_into_batch(
+                &mut batch,
+                pending_qfots,
+                src_id,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                Some(VkPipelineStageFlags2::TRANSFER_BIT),
+                Some(VkAccessFlags2::TRANSFER_READ_BIT),
+                queue_kind,
+            );
+            self.queue_image_transition_into_batch(
+                &mut batch,
+                pending_qfots,
+                dst_id,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                Some(VkPipelineStageFlags2::TRANSFER_BIT),
+                Some(VkAccessFlags2::TRANSFER_WRITE_BIT),
+                queue_kind,
+            );
+            (
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            )
+        };
+        self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
         let ic = VkImageCopy {
             src_subresource: VkImageSubresourceLayers {
                 aspect_mask: image_barrier_aspect_mask(src_meta.6, src_meta.8),
@@ -4632,13 +4777,7 @@ impl D3d12VkExecutor {
         };
         unsafe {
             (self.fns.cmd_copy_image)(
-                vk_cmd,
-                src_meta.0,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                dst_meta.0,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                1,
-                &ic,
+                vk_cmd, src_meta.0, src_layout, dst_meta.0, dst_layout, 1, &ic,
             );
         }
         if let Some(d) = self.images.get_mut(&dst_id) {
@@ -5127,6 +5266,11 @@ impl D3d12VkExecutor {
             arg_buf_id,
             count_buf_id,
             ..
+        }
+        | D3d12ExecCommand::DispatchMeshIndirect {
+            arg_buf_id,
+            count_buf_id,
+            ..
         } = &commands[cmd_idx]
         {
             touched_ids.insert(*arg_buf_id);
@@ -5280,25 +5424,17 @@ impl D3d12VkExecutor {
                     if srv_conflict {
                         break;
                     }
-                    if let D3d12ExecCommand::DispatchMeshIndirect { arg_buf_id, .. } = cmd {
-                        if rt_ids.contains(arg_buf_id) {
-                            break;
-                        }
-                        if touched_ids.insert(*arg_buf_id)
-                            && self
-                                .buffers
-                                .get(arg_buf_id)
-                                .is_some_and(|b| b.pending_write_stage2 != 0)
-                        {
-                            out.ind_bufs.push(*arg_buf_id);
-                        }
-                    }
                     if let D3d12ExecCommand::DrawIndirect {
                         arg_buf_id,
                         count_buf_id,
                         ..
                     }
                     | D3d12ExecCommand::DrawIndexedIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    }
+                    | D3d12ExecCommand::DispatchMeshIndirect {
                         arg_buf_id,
                         count_buf_id,
                         ..
