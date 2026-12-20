@@ -457,11 +457,11 @@ fn entry384_indirect_dispatch_mesh_and_count_buffer_gpu_driven() {
         }
     "#;
 
-    // COLOR0 precedes SV_Position so both Entry #380 MeshEXT and SM5 PS agree on Location 0.
+    // Entry #385 aligned MeshEXT vertex output Locations with SM5 PS ISGN slot order.
     let ps_hlsl = r#"
         struct PSIn {
-            float4 color : COLOR0;
             float4 pos : SV_Position;
+            float4 color : COLOR0;
         };
         float4 PS_Pass(PSIn i) : SV_Target0 { return i.color; }
     "#;
@@ -1589,7 +1589,7 @@ fn entry384_predicated_dispatch_mesh_gpu_driven() {
         }
     "#;
     let ps_hlsl = r#"
-        struct PSIn { float4 color : COLOR0; float4 pos : SV_Position; };
+        struct PSIn { float4 pos : SV_Position; float4 color : COLOR0; };
         float4 PS_Pass(PSIn i) : SV_Target0 { return i.color; }
     "#;
     let (ms_spv, ms_b) = compile_hlsl_stage(

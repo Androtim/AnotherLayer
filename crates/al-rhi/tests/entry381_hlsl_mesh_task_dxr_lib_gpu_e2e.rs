@@ -369,12 +369,12 @@ fn entry381_hlsl_mesh_shader_standalone_rgba8() {
 
     // Note: Entry #380 dx12u_spirv.rs assigns Location 0 to the first non-builtin mesh vertex
     // output (COLOR0), while SM5 ps_5_0 assigns Location = ISGN register index. Putting COLOR0
-    // before SV_Position (or omitting SV_Position) binds COLOR0 to Location 0 in both stages.
-    // The Location mismatch when SV_Position precedes COLOR0 is documented in Entry #381 devlog.
+    // Entry #385 aligned MeshEXT vertex output Locations with SM5 PS ISGN slot
+    // order, so SV_Position before COLOR0 binds COLOR0 to Location 1 in both stages.
     let ps_hlsl = r#"
         struct PSIn {
-            float4 color : COLOR0;
             float4 pos : SV_Position;
+            float4 color : COLOR0;
         };
 
         float4 PS_Main(PSIn i) : SV_Target0 {
@@ -605,8 +605,8 @@ fn entry381_hlsl_amplification_to_mesh_payload_rgba8() {
 
     let ps_hlsl = r#"
         struct PSIn {
-            float4 color : COLOR0;
             float4 pos : SV_Position;
+            float4 color : COLOR0;
         };
 
         float4 PS_Pass(PSIn i) : SV_Target0 {
@@ -1645,7 +1645,7 @@ fn entry381_hlsl_dxr_lib_anyhit_ignore_and_accept() {
 // ============================================================================
 
 #[test]
-fn entry381_hlsl_dxr_intersection_stage_reports_unsupported_cleanly() {
+fn entry381_hlsl_dxr_intersection_stage_compiles_cleanly() {
     let lib_hlsl = r#"
         struct SphereAttr { float3 normal; };
         [shader("intersection")]
@@ -1655,7 +1655,7 @@ fn entry381_hlsl_dxr_intersection_stage_reports_unsupported_cleanly() {
             ReportHit(1.0f, 0u, a);
         }
     "#;
-    let err = compile_hlsl_to_spirv(
+    let compiled = compile_hlsl_to_spirv(
         lib_hlsl,
         &HlslCompileOptions {
             source_name: "entry381_isect.hlsl",
@@ -1665,10 +1665,6 @@ fn entry381_hlsl_dxr_intersection_stage_reports_unsupported_cleanly() {
             flags: 0,
         },
     )
-    .expect_err("Entry #380 does not yet lower [shader(\"intersection\")]");
-    assert!(
-        err.message.contains("intersection"),
-        "expected diagnostic mentioning intersection stage, got: {}",
-        err.message
-    );
+    .expect("Entry #385 lowers [shader(\"intersection\")] to SPIR-V 1.5");
+    validate_spirv(&compiled.spirv.words).expect("intersection SPIR-V must validate");
 }
