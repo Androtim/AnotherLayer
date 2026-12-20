@@ -500,6 +500,45 @@ impl CompiledPsoSetLayout {
     }
 }
 
+/// Maximum overflow descriptor pool chunks grown inside a single submitted batch.
+const MAX_OVERFLOW_DESC_POOLS_PER_BATCH: usize = 16;
+
+/// Tracks the active descriptor pool and any overflow chunks grown on
+/// `VK_ERROR_OUT_OF_POOL_MEMORY` or `VK_ERROR_FRAGMENTED_POOL` during one batch.
+pub(super) struct BatchDescPoolState {
+    pub active_pool: VkDescriptorPool,
+    pub overflow_pools: Vec<VkDescriptorPool>,
+    pub budget: BatchDescriptorPoolBudget,
+}
+
+impl BatchDescPoolState {
+    pub(super) fn new(active_pool: VkDescriptorPool, budget: BatchDescriptorPoolBudget) -> Self {
+        Self {
+            active_pool,
+            overflow_pools: Vec::new(),
+            budget,
+        }
+    }
+
+    pub(super) fn destroy_all(
+        &mut self,
+        dev: crate::vulkan::VkDevice,
+        destroy_fn: super::ffi::FnDestroyDescriptorPool,
+    ) {
+        if self.active_pool != VK_NULL_HANDLE {
+            unsafe {
+                destroy_fn(dev, self.active_pool, ptr::null());
+            }
+            self.active_pool = VK_NULL_HANDLE;
+        }
+        for ov in self.overflow_pools.drain(..) {
+            unsafe {
+                destroy_fn(dev, ov, ptr::null());
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct BatchDescriptorPoolBudget {
     pub set_count: u32,
@@ -1498,7 +1537,7 @@ impl D3d12VkExecutor {
         &mut self,
         vk_cmd: VkCommandBuffer,
         bind_point: u32,
-        pool: VkDescriptorPool,
+        pool_state: &mut BatchDescPoolState,
         pipe_layout: VkPipelineLayout,
         set_layout: VkDescriptorSetLayout,
         binding_defs: &[(u32, u32, u32)],
@@ -1550,7 +1589,7 @@ impl D3d12VkExecutor {
             }
         }
         let dset = self.allocate_and_write_descriptor_set_cached(
-            pool,
+            pool_state,
             set_layout,
             binding_defs,
             provided,
@@ -1583,7 +1622,7 @@ impl D3d12VkExecutor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn allocate_and_write_descriptor_set_cached(
         &mut self,
-        pool: VkDescriptorPool,
+        pool_state: &mut BatchDescPoolState,
         set_layout: VkDescriptorSetLayout,
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
@@ -1608,17 +1647,62 @@ impl D3d12VkExecutor {
                 return Ok(cached);
             }
         }
-        let alloc_ci = VkDescriptorSetAllocateInfo {
+        if pool_state.active_pool == VK_NULL_HANDLE {
+            let growth = BatchDescriptorPoolBudget {
+                set_count: pool_state.budget.set_count.max(16),
+                ubo_cnt: pool_state.budget.ubo_cnt.max(16),
+                ssbo_cnt: pool_state.budget.ssbo_cnt.max(16),
+                img_cnt: pool_state.budget.img_cnt.max(16),
+                samp_cnt: pool_state.budget.samp_cnt.max(16),
+                storage_img_cnt: pool_state.budget.storage_img_cnt.max(16),
+                as_cnt: pool_state.budget.as_cnt.max(4),
+                utb_cnt: pool_state.budget.utb_cnt.max(8),
+                stb_cnt: pool_state.budget.stb_cnt.max(8),
+                needs_update_after_bind: pool_state.budget.needs_update_after_bind,
+            };
+            pool_state.active_pool = self.create_descriptor_pool_for_budget(&growth)?;
+            pool_state.budget = growth;
+        }
+        let mut dset: VkDescriptorSet = VK_NULL_HANDLE;
+        let mut alloc_ci = VkDescriptorSetAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             p_next: ptr::null(),
-            descriptor_pool: pool,
+            descriptor_pool: pool_state.active_pool,
             descriptor_set_count: 1,
             p_set_layouts: &set_layout,
         };
-        let mut dset: VkDescriptorSet = VK_NULL_HANDLE;
-        let alloc_res = unsafe {
+        let mut alloc_res = unsafe {
             (self.fns.allocate_descriptor_sets)(self.vk_dev.vk_device(), &alloc_ci, &mut dset)
         };
+        if crate::pso_cache::is_pool_exhaustion_vk_result(alloc_res)
+            && pool_state.overflow_pools.len() < MAX_OVERFLOW_DESC_POOLS_PER_BATCH
+        {
+            // Grow a bounded overflow descriptor pool chunk on VK_ERROR_OUT_OF_POOL_MEMORY
+            // or VK_ERROR_FRAGMENTED_POOL (-12), keeping the prior pool alive until fence retire.
+            let next_sets = pool_state.budget.set_count.max(16).saturating_mul(2);
+            let growth = BatchDescriptorPoolBudget {
+                set_count: next_sets,
+                ubo_cnt: pool_state.budget.ubo_cnt.max(16).saturating_mul(2),
+                ssbo_cnt: pool_state.budget.ssbo_cnt.max(16).saturating_mul(2),
+                img_cnt: pool_state.budget.img_cnt.max(16).saturating_mul(2),
+                samp_cnt: pool_state.budget.samp_cnt.max(16).saturating_mul(2),
+                storage_img_cnt: pool_state.budget.storage_img_cnt.max(16).saturating_mul(2),
+                as_cnt: pool_state.budget.as_cnt.max(4).saturating_mul(2),
+                utb_cnt: pool_state.budget.utb_cnt.max(8).saturating_mul(2),
+                stb_cnt: pool_state.budget.stb_cnt.max(8).saturating_mul(2),
+                needs_update_after_bind: pool_state.budget.needs_update_after_bind,
+            };
+            let new_pool = self.create_descriptor_pool_for_budget(&growth)?;
+            let old_pool = std::mem::replace(&mut pool_state.active_pool, new_pool);
+            if old_pool != VK_NULL_HANDLE {
+                pool_state.overflow_pools.push(old_pool);
+            }
+            pool_state.budget = growth;
+            alloc_ci.descriptor_pool = new_pool;
+            alloc_res = unsafe {
+                (self.fns.allocate_descriptor_sets)(self.vk_dev.vk_device(), &alloc_ci, &mut dset)
+            };
+        }
         if alloc_res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,

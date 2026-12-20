@@ -449,7 +449,7 @@ impl<T> PsoCache<T> {
         T: Clone,
     {
         if self.entries.contains_key(key) {
-            self.access_seq += 1;
+            self.access_seq = self.access_seq.saturating_add(1);
             let seq = self.access_seq;
             self.hits += 1;
             if let Some(slot) = self.entries.get_mut(key) {
@@ -469,7 +469,7 @@ impl<T> PsoCache<T> {
         value: T,
         mut on_evict: impl FnMut(PsoKey, T),
     ) -> bool {
-        self.access_seq += 1;
+        self.access_seq = self.access_seq.saturating_add(1);
         let seq = self.access_seq;
         if self.entries.contains_key(&key) {
             if let Some(slot) = self.entries.get_mut(&key) {
@@ -478,7 +478,11 @@ impl<T> PsoCache<T> {
             return false;
         }
         if self.entries.len() >= self.max_entries {
-            if let Some((&lru_key, _)) = self.entries.iter().min_by_key(|(_, s)| s.last_used_seq) {
+            if let Some((&lru_key, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(k, s)| (s.last_used_seq, *k))
+            {
                 if let Some(evicted) = self.entries.remove(&lru_key) {
                     self.evictions += 1;
                     on_evict(lru_key, evicted.value);
@@ -2980,5 +2984,151 @@ mod tests {
         mgr.drain_and_destroy_with(|h| destroyed.push(h));
         assert_eq!(destroyed.len(), 4);
         assert_eq!(mgr.stats().total_chunks_destroyed, 4);
+    }
+
+    #[test]
+    fn mt_pso_cache_and_adaptive_pool_fragmented_recovery_stress() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        let pso_cache = Arc::new(Mutex::new(PsoCache::<u64>::new(12).unwrap()));
+        let next_handle = Arc::new(AtomicU64::new(1000));
+        let created_handles = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cfg = DescriptorPoolManagerConfig {
+            frames_in_flight: 3,
+            initial_sets_per_chunk: 8,
+            growth_factor: 2,
+            max_chunks_per_frame: 8,
+            max_total_sets_per_frame: 512,
+        };
+        let pool_mgr = Arc::new(Mutex::new({
+            let next_h = Arc::clone(&next_handle);
+            let created = Arc::clone(&created_handles);
+            AdaptiveDescriptorPoolManager::new(cfg, move |_| {
+                let h = next_h.fetch_add(1, Ordering::Relaxed);
+                created
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(h);
+                Ok(h)
+            })
+            .unwrap()
+        }));
+
+        let threads = 8usize;
+        let ops_per_thread = 24usize;
+        let mut joins = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let cache = Arc::clone(&pso_cache);
+            let mgr = Arc::clone(&pool_mgr);
+            let next_h = Arc::clone(&next_handle);
+            let created = Arc::clone(&created_handles);
+            joins.push(std::thread::spawn(move || {
+                for step in 0..ops_per_thread {
+                    let key = PsoKey {
+                        vs_hash: ((tid * 7 + step) % 20) as u64,
+                        fs_hash: (step % 6) as u64,
+                        cull_mode: match step % 3 {
+                            0 => CullMode::None,
+                            1 => CullMode::Back,
+                            _ => CullMode::Front,
+                        },
+                        depth_test: (tid + step) % 2 == 0,
+                        depth_write: step % 3 == 0,
+                        blend_mode: if step % 2 == 0 {
+                            BlendMode::Opaque
+                        } else {
+                            BlendMode::AlphaBlend
+                        },
+                        color_format: 37,
+                        depth_format: 126,
+                    };
+                    let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (&val, _) = c
+                        .get_or_compile_with(key, |k| Ok(k.digest_fnv1a()), |_, _| {})
+                        .unwrap();
+                    assert_eq!(val, key.digest_fnv1a());
+                    drop(c);
+
+                    let mut m = mgr.lock().unwrap_or_else(PoisonError::into_inner);
+                    if step > 0 && step % 6 == 0 {
+                        let _ = m.reclaim_completed_fences(u64::MAX, |_| {});
+                        let _ = m.begin_frame((tid * ops_per_thread + step) as u64, u64::MAX);
+                    }
+                    let inject_frag = (tid + step) % 11 == 0;
+                    let inject_oom = (tid + step) % 13 == 0;
+                    let mut first_try = true;
+                    let alloc_once = |mgr_ref: &mut AdaptiveDescriptorPoolManager,
+                                      first_flag: &mut bool| {
+                        mgr_ref.allocate_with_recovery(
+                            2,
+                            |h, _| {
+                                if *first_flag && inject_frag {
+                                    *first_flag = false;
+                                    return Err(DescriptorPoolError::from_vk_result(
+                                        VK_ERROR_FRAGMENTED_POOL,
+                                        "mt_stress",
+                                    ));
+                                }
+                                if *first_flag && inject_oom {
+                                    *first_flag = false;
+                                    return Err(DescriptorPoolError::from_vk_result(
+                                        VK_ERROR_OUT_OF_POOL_MEMORY,
+                                        "mt_stress",
+                                    ));
+                                }
+                                Ok(h)
+                            },
+                            |_| {
+                                let h = next_h.fetch_add(1, Ordering::Relaxed);
+                                created
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .push(h);
+                                Ok(h)
+                            },
+                        )
+                    };
+                    let (handle, _) = match alloc_once(&mut m, &mut first_try) {
+                        Ok(ok) => ok,
+                        Err(err) if err.kind() == ErrorKind::BudgetExhausted => {
+                            let _ = m.reclaim_completed_fences(u64::MAX, |_| {});
+                            let _ = m.begin_frame((tid * ops_per_thread + step) as u64, u64::MAX);
+                            alloc_once(&mut m, &mut first_try).expect("post-reclaim alloc")
+                        }
+                        Err(err) => panic!("unexpected descriptor pool error: {err:?}"),
+                    };
+                    assert!(handle >= 1000);
+                }
+            }));
+        }
+        for j in joins {
+            j.join().expect("worker thread panicked");
+        }
+
+        let cache_stats = pso_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stats();
+        assert!(cache_stats.live_entries <= 12);
+        assert!(cache_stats.hits > 0);
+        assert!(cache_stats.misses > 0);
+        assert!(cache_stats.evictions > 0);
+
+        let mut mgr = pool_mgr.lock().unwrap_or_else(PoisonError::into_inner);
+        let mgr_stats = mgr.stats();
+        assert!(mgr_stats.fragmented_pool_recoveries > 0);
+        assert!(mgr_stats.out_of_pool_memory_recoveries > 0);
+        assert!(mgr_stats.growth_events > 0);
+
+        let mut destroyed = Vec::new();
+        mgr.drain_and_destroy_with(|h| destroyed.push(h));
+        destroyed.sort_unstable();
+        let mut created = created_handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        created.sort_unstable();
+        assert_eq!(destroyed, created);
     }
 }

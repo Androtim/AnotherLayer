@@ -1,0 +1,87 @@
+{
+  "entry": 318,
+  "milestone": "M14",
+  "title": "Harden multi-threaded PSO/descriptor/queue concurrency, overflow pool growth, multi-rect clears, and aliasing barrier ordering",
+  "branch": "entry318-rhi-mt-queue-stress-and-batching",
+  "base_commit": "8e84f7d",
+  "findings_and_fixes": [
+    {
+      "area": "batch_descriptor_pool_budget_bundles",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "issue": "BatchDescriptorPoolBudget did not recurse into ExecuteBundle(Vec<D3d12ExecCommand>), leaving secondary bundles carrying descriptor-bound draws unbudgeted.",
+      "fix": "Extracted recursive accumulate_descriptor_pool_budget covering ExecuteBundle commands and shared create_descriptor_pool_for_budget helper."
+    },
+    {
+      "area": "descriptor_pool_overflow_recovery",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "issue": "allocate_and_write_descriptor_set_cached failed immediately on VK_ERROR_OUT_OF_POOL_MEMORY or VK_ERROR_FRAGMENTED_POOL instead of growing an overflow pool chunk (building on Entry #316's VK_ERROR_FRAGMENTED_POOL = -12 fix).",
+      "fix": "Introduced BatchDescPoolState holding active_pool, bounded overflow_pools (up to 16 chunks per batch), and budget; retries vkAllocateDescriptorSets after growing a doubled chunk and destroys all overflow pools on retire, error cleanup, and Drop."
+    },
+    {
+      "area": "lock_poisoning_consistency",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "issue": "Six cache_stats.lock() call sites across mod.rs and pipelines.rs silently dropped telemetry updates via if let Ok(...) on mutex poison, inconsistent with cache_stats() and pso_prewarm.rs.",
+      "fix": "Added D3d12VkExecutor::lock_cache_stats() recovering via PoisonError::into_inner and updated all call sites in mod.rs and pipelines.rs."
+    },
+    {
+      "area": "pso_cache_lru_consistency",
+      "file": "crates/al-rhi/src/pso_cache.rs",
+      "issue": "get_cloned and insert_prewarmed used wrapping/checked += 1 instead of saturating_add(1), and insert_prewarmed omitted the key tie-breaker used by get_or_compile_with.",
+      "fix": "Switched to saturating_add(1) and deterministic (last_used_seq, key) LRU tie-breaking."
+    },
+    {
+      "area": "secondary_cmd_cleanup_on_error",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "If record_commands returned an error after an earlier ExecuteBundle succeeded, allocated secondary command buffers were dropped without free_cmd_in_pool.",
+      "fix": "Passed secondary_cmds out by &mut reference from record_and_submit so every allocated secondary command buffer is freed on any recording error."
+    },
+    {
+      "area": "overlapping_pending_clear_ordering",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "pending_rtv_clears and pending_dsv_clears used BTreeMap lexicographical iteration keyed by (resource_id, mip, first_layer, layer_count); clearing slice 1 then slices 0..2 replayed slice 0..2 before slice 1 and left stale data on slice 1.",
+      "fix": "Added queue_pending_rtv_clear and queue_pending_dsv_clear to drop redundant covered earlier clears and flush partially overlapping clears in chronological order while preserving same-key depth/stencil merging."
+    },
+    {
+      "area": "full_mip_rect_clear_folding",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "ClearRtv and ClearDsv with a rect covering the full mip [0, 0, mw, mh] broke the active render pass and ran begin_rendering(LOAD) + cmd_clear_attachments + end_rendering instead of deferring as a load-op clear.",
+      "fix": "Added clear_rects_cover_full_mip check to fold full-mip rect clears into pending clears; also extracted emit_rect_clear_dsv to eliminate duplicated multi-rect DSV recording code."
+    },
+    {
+      "area": "legacy_barrier_spurious_rp_break",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "Legacy ResourceBarrier checked self.images.contains_key(resource_id) instead of whether pending clears existed, breaking active render passes on unrelated image barriers.",
+      "fix": "Matched EnhancedBarriers by checking pending_rtv_clears / pending_dsv_clears membership for resource_id before breaking the render pass."
+    },
+    {
+      "area": "aliasing_barrier_discard_stale_clears",
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "issue": "AliasingBarrier flushed obsolete pending clears targeting after_id immediately before marking after_id layout UNDEFINED.",
+      "fix": "When after_id != 0, retain only pending clears targeting other resources before flushing remaining clears and emitting the global RW barrier."
+    }
+  ],
+  "new_tests": [
+    "pso_cache::tests::mt_pso_cache_and_adaptive_pool_fragmented_recovery_stress",
+    "mt_concurrency_and_queue_stress_lavapipe_e2e::mt_pso_cache_descriptor_growth_and_timeline_stress_lavapipe",
+    "mt_concurrency_and_queue_stress_lavapipe_e2e::clear_rtv_dsv_multirect_full_mip_overlap_and_aliasing_lavapipe"
+  ],
+  "lavapipe_e2e_evidence": {
+    "mt_stress": "workers=8 iters=3 last_fence=72 frag_recov=5 oom_recov=3 pools=8 pending_submits=0 deferred_shared_submits=0 pending_res_destroys=0",
+    "clears_and_aliasing": "multi-rect RTV (3 disjoint + clipped + zero-area), full-mip rect fold, overlapping 2-slice Texture2DArray clear order, multi-rect DSV depth+stencil masked draws, AliasingBarrier discard/re-init all exact pixel matches",
+    "headless_ci_skip_check": "PASS (VK_ICD_FILENAMES=/nonexistent/icd.json skipped 2/2 tests cleanly)"
+  },
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_rhi_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_rhi": {
+      "passed": 405,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 317,
+      "al_gpu_probe_tests": 18,
+      "integration_and_lavapipe_e2e_tests": 70
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

@@ -340,13 +340,18 @@ impl D3d12VkExecutor {
         &self.vk_dev
     }
 
+    /// Locks `cache_stats`, recovering cleanly if a prior holder panicked.
+    #[inline]
+    pub(super) fn lock_cache_stats(&self) -> std::sync::MutexGuard<'_, ExecCacheStats> {
+        self.cache_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Returns a snapshot of persistent `VkPipelineCache` and SPIR-V cache counters.
     #[must_use]
     pub fn cache_stats(&self) -> ExecCacheStats {
-        *self
-            .cache_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.lock_cache_stats()
     }
 
     /// Returns a read-only snapshot of multi-frame-in-flight command, descriptor,
@@ -380,9 +385,7 @@ impl D3d12VkExecutor {
         self.disk_cache
             .save_pipeline_cache_atomic(&self.pipeline_cache_key, &data)?;
         self.pipelines_compiled_since_flush = 0;
-        if let Ok(mut st) = self.cache_stats.lock() {
-            st.pipeline_cache_flushed_bytes = data.len() as u64;
-        }
+        self.lock_cache_stats().pipeline_cache_flushed_bytes = data.len() as u64;
         Ok(data.len())
     }
 
@@ -419,10 +422,7 @@ impl D3d12VkExecutor {
     ///
     /// Returns the number of blobs accepted and merged.
     pub fn merge_vk_pipeline_cache_blobs(&mut self, blobs: &[&[u8]]) -> Result<usize, AlError> {
-        let mut stats = self
-            .cache_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = self.lock_cache_stats();
         import_vk_pipeline_cache_blobs(
             &self.vk_dev,
             &self.fns,
@@ -448,10 +448,7 @@ impl D3d12VkExecutor {
         } else {
             al_shader::WaveTarget::Wave32
         };
-        let mut stats = self
-            .cache_stats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = self.lock_cache_stats();
         let (kind, compiled, _) = compile_shader_with_exec_cache(
             &self.disk_cache,
             &mut stats,
@@ -601,6 +598,7 @@ impl D3d12VkExecutor {
                         cmd: acq_cmd,
                         secondary_cmds: Vec::new(),
                         desc_pool: VK_NULL_HANDLE,
+                        overflow_desc_pools: Vec::new(),
                         inline_ubos: Vec::new(),
                         inline_ubo_chunks: Vec::new(),
                         wait_fences: Vec::new(),
@@ -898,153 +896,23 @@ impl D3d12VkExecutor {
         }
 
         let mut budget = BatchDescriptorPoolBudget::default();
-        for cmd in commands {
-            match cmd {
-                D3d12ExecCommand::DrawInstanced {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DrawIndexedInstanced {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DrawIndirect {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DrawIndexedIndirect {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DispatchMesh {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DispatchMeshIndirect {
-                    pso_id, bindings, ..
-                } => {
-                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
-                        if !pso.layout.uses_push_descriptor {
-                            budget.add_layout(
-                                pso.layout.descriptor_counts,
-                                pso.layout.uses_update_after_bind,
-                            );
-                        }
-                    } else {
-                        budget.add_fallback_slots(bindings);
-                    }
-                }
-                D3d12ExecCommand::Dispatch {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DispatchIndirect {
-                    pso_id, bindings, ..
-                } => {
-                    if let Some(cp) = self.cmp_pipelines.get(pso_id) {
-                        if !cp.layout.uses_push_descriptor {
-                            budget.add_layout(
-                                cp.layout.descriptor_counts,
-                                cp.layout.uses_update_after_bind,
-                            );
-                        }
-                    } else {
-                        budget.add_fallback_slots(bindings);
-                    }
-                }
-                D3d12ExecCommand::TraceRays {
-                    pso_id, bindings, ..
-                }
-                | D3d12ExecCommand::DispatchRaysIndirect {
-                    pso_id, bindings, ..
-                } => {
-                    if let Some(rp) = self.rt_pipelines.get(pso_id) {
-                        if !rp.layout.uses_push_descriptor {
-                            budget.add_layout(
-                                rp.layout.descriptor_counts,
-                                rp.layout.uses_update_after_bind,
-                            );
-                        }
-                    } else {
-                        budget.add_fallback_slots(bindings);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.accumulate_descriptor_pool_budget(commands, &mut budget);
         let t_dp0 = if prof_on { Some(Instant::now()) } else { None };
-        let mut batch_pool: VkDescriptorPool = VK_NULL_HANDLE;
-        if budget.set_count > 0 {
-            let mut pool_sizes = vec![
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                    descriptor_count: budget.ubo_cnt.max(16),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    descriptor_count: budget.ssbo_cnt.max(16),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                    descriptor_count: budget.img_cnt.max(16),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_SAMPLER,
-                    descriptor_count: budget.samp_cnt.max(16),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    descriptor_count: budget.storage_img_cnt.max(16),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
-                    descriptor_count: budget.utb_cnt.max(8),
-                },
-                VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-                    descriptor_count: budget.stb_cnt.max(8),
-                },
-            ];
-            if self.vk_dev.adapter_info().ray_tracing_supported {
-                pool_sizes.push(VkDescriptorPoolSize {
-                    ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
-                    descriptor_count: budget.as_cnt.max(4),
-                });
-            }
-            let dp_ci = VkDescriptorPoolCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: if budget.needs_update_after_bind
-                    && self.vk_dev.adapter_info().capabilities.descriptor_indexing
-                    && (self.vk_dev.adapter_info().capabilities.update_after_bind
-                        || self.vk_dev.supports_storage_buffer_update_after_bind()
-                        || self.vk_dev.supports_storage_image_update_after_bind())
-                {
-                    VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
-                } else {
-                    0
-                },
-                max_sets: budget.set_count.max(1).saturating_add(4),
-                pool_size_count: pool_sizes.len() as u32,
-                p_pool_sizes: pool_sizes.as_ptr(),
-            };
-            if unsafe {
-                (self.fns.create_descriptor_pool)(
-                    self.vk_dev.vk_device(),
-                    &dp_ci,
-                    ptr::null(),
-                    &mut batch_pool,
-                )
-            } != VK_SUCCESS
-            {
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::d3d12_vk_exec",
-                    "vkCreateDescriptorPool failed",
-                ));
-            }
-        }
+        let mut batch_pool_state = descriptors::BatchDescPoolState::new(
+            if budget.set_count > 0 {
+                self.create_descriptor_pool_for_budget(&budget)?
+            } else {
+                VK_NULL_HANDLE
+            },
+            budget,
+        );
         if let (Some(t), Some(prof)) = (t_dp0, self.profiler.as_mut()) {
             prof.counters.cpu_desc_pool_create_ns += t.elapsed().as_nanos() as u64;
         }
 
         let exec_result = self.record_and_submit(
             queue_kind,
-            &mut batch_pool,
+            &mut batch_pool_state,
             commands,
             wait_fences,
             signal_fences,
@@ -1052,15 +920,8 @@ impl D3d12VkExecutor {
         let (draw_calls, compute_dispatches, vk_barriers, pending_queries) = match exec_result {
             Ok(v) => v,
             Err(e) => {
-                if batch_pool != VK_NULL_HANDLE {
-                    unsafe {
-                        (self.fns.destroy_descriptor_pool)(
-                            self.vk_dev.vk_device(),
-                            batch_pool,
-                            ptr::null(),
-                        );
-                    }
-                }
+                batch_pool_state
+                    .destroy_all(self.vk_dev.vk_device(), self.fns.destroy_descriptor_pool);
                 self.clear_inline_ubos();
                 return Err(e);
             }
@@ -1130,6 +991,160 @@ impl D3d12VkExecutor {
             exec_time_us,
         })
     }
+
+    fn accumulate_descriptor_pool_budget(
+        &self,
+        commands: &[D3d12ExecCommand],
+        budget: &mut BatchDescriptorPoolBudget,
+    ) {
+        for cmd in commands {
+            match cmd {
+                D3d12ExecCommand::DrawInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedInstanced {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndirect {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DrawIndexedIndirect {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMesh {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchMeshIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(pso) = self.gfx_pso_data.get(pso_id) {
+                        if !pso.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                pso.layout.descriptor_counts,
+                                pso.layout.uses_update_after_bind,
+                            );
+                        }
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                D3d12ExecCommand::Dispatch {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(cp) = self.cmp_pipelines.get(pso_id) {
+                        if !cp.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                cp.layout.descriptor_counts,
+                                cp.layout.uses_update_after_bind,
+                            );
+                        }
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                D3d12ExecCommand::TraceRays {
+                    pso_id, bindings, ..
+                }
+                | D3d12ExecCommand::DispatchRaysIndirect {
+                    pso_id, bindings, ..
+                } => {
+                    if let Some(rp) = self.rt_pipelines.get(pso_id) {
+                        if !rp.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                rp.layout.descriptor_counts,
+                                rp.layout.uses_update_after_bind,
+                            );
+                        }
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                }
+                D3d12ExecCommand::ExecuteBundle(bundle_cmds) => {
+                    self.accumulate_descriptor_pool_budget(bundle_cmds, budget);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(in crate::d3d12_vk_exec) fn create_descriptor_pool_for_budget(
+        &self,
+        budget: &BatchDescriptorPoolBudget,
+    ) -> Result<VkDescriptorPool, AlError> {
+        let mut pool_sizes = vec![
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: budget.ubo_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: budget.ssbo_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptor_count: budget.img_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_SAMPLER,
+                descriptor_count: budget.samp_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptor_count: budget.storage_img_cnt.max(16),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                descriptor_count: budget.utb_cnt.max(8),
+            },
+            VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                descriptor_count: budget.stb_cnt.max(8),
+            },
+        ];
+        if self.vk_dev.adapter_info().ray_tracing_supported {
+            pool_sizes.push(VkDescriptorPoolSize {
+                ty: VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                descriptor_count: budget.as_cnt.max(4),
+            });
+        }
+        let dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: if budget.needs_update_after_bind
+                && self.vk_dev.adapter_info().capabilities.descriptor_indexing
+                && (self.vk_dev.adapter_info().capabilities.update_after_bind
+                    || self.vk_dev.supports_storage_buffer_update_after_bind()
+                    || self.vk_dev.supports_storage_image_update_after_bind())
+            {
+                VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+            } else {
+                0
+            },
+            max_sets: budget.set_count.max(1).saturating_add(4),
+            pool_size_count: pool_sizes.len() as u32,
+            p_pool_sizes: pool_sizes.as_ptr(),
+        };
+        let mut pool: VkDescriptorPool = VK_NULL_HANDLE;
+        if unsafe {
+            (self.fns.create_descriptor_pool)(
+                self.vk_dev.vk_device(),
+                &dp_ci,
+                ptr::null(),
+                &mut pool,
+            )
+        } != VK_SUCCESS
+        {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                "vkCreateDescriptorPool failed",
+            ));
+        }
+        Ok(pool)
+    }
 }
 
 impl Drop for D3d12VkExecutor {
@@ -1169,6 +1184,9 @@ impl Drop for D3d12VkExecutor {
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
                 }
+                for ov in sub.overflow_desc_pools {
+                    (self.fns.destroy_descriptor_pool)(dev, ov, ptr::null());
+                }
                 for b in sub.inline_ubos {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
                     if b.owns_memory {
@@ -1200,6 +1218,9 @@ impl Drop for D3d12VkExecutor {
                 self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
+                }
+                for ov in sub.overflow_desc_pools {
+                    (self.fns.destroy_descriptor_pool)(dev, ov, ptr::null());
                 }
                 for b in sub.inline_ubos {
                     (dfns.destroy_buffer)(dev, b.buffer, ptr::null());

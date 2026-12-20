@@ -912,9 +912,7 @@ impl D3d12VkExecutor {
             ));
         }
         self.pipelines_compiled_since_flush += 1;
-        if let Ok(mut st) = self.cache_stats.lock() {
-            st.pipelines_compiled += 1;
-        }
+        self.lock_cache_stats().pipelines_compiled += 1;
         self.cmp_pipelines.insert(
             spec.id,
             CachedComputePipe {
@@ -1224,9 +1222,7 @@ impl D3d12VkExecutor {
                     PrewarmPriority::Background
                 };
                 let _ = self.prewarmer.submit(pkey, desc, priority);
-                if let Ok(mut st) = self.cache_stats.lock() {
-                    st.pso_prewarm_submitted += 1;
-                }
+                self.lock_cache_stats().pso_prewarm_submitted += 1;
             }
         }
         self.gfx_pso_data.insert(spec.id, pso_data);
@@ -1299,9 +1295,7 @@ impl D3d12VkExecutor {
         let _ = self
             .prewarmer
             .submit(pkey, desc, PrewarmPriority::Background);
-        if let Ok(mut st) = self.cache_stats.lock() {
-            st.pso_prewarm_submitted += 1;
-        }
+        self.lock_cache_stats().pso_prewarm_submitted += 1;
         Ok(true)
     }
 
@@ -1363,9 +1357,7 @@ impl D3d12VkExecutor {
                 Ok(pipe) => {
                     self.prewarm_consumed.insert(pkey);
                     if was_ready {
-                        if let Ok(mut st) = self.cache_stats.lock() {
-                            st.pso_prewarm_hits += 1;
-                        }
+                        self.lock_cache_stats().pso_prewarm_hits += 1;
                     }
                     pipe
                 }
@@ -1429,9 +1421,7 @@ impl D3d12VkExecutor {
             )?
         };
         self.pipelines_compiled_since_flush += 1;
-        if let Ok(mut st) = self.cache_stats.lock() {
-            st.pipelines_compiled += 1;
-        }
+        self.lock_cache_stats().pipelines_compiled += 1;
         self.gfx_pipelines.insert(key, pipeline);
         Ok((
             pipeline,
