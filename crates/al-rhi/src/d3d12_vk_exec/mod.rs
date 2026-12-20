@@ -876,6 +876,14 @@ impl D3d12VkExecutor {
         self.set_graphics_pso_ext(pso_id, ext);
     }
 
+    /// Configures Vulkan 1.1 multiview dynamic rendering `viewMask` (`0` disables multiview)
+    /// for `pso_id`.
+    pub fn set_graphics_pso_view_mask(&mut self, pso_id: u64, view_mask: u32) {
+        let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
+        ext.view_mask = view_mask;
+        self.set_graphics_pso_ext(pso_id, ext);
+    }
+
     /// Executes an entire batch of lowered D3D12 COM commands synchronously on the DIRECT queue.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_batch(

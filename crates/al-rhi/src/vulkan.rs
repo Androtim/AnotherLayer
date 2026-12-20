@@ -2798,6 +2798,10 @@ pub struct VulkanDevice {
     multi_viewport_enabled: bool,
     shader_output_viewport_index_enabled: bool,
     shader_output_layer_enabled: bool,
+    multiview_enabled: bool,
+    multiview_geometry_shader_enabled: bool,
+    multiview_tessellation_shader_enabled: bool,
+    multiview_mesh_shader_enabled: bool,
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
@@ -2924,6 +2928,10 @@ struct InitializedDevice {
     multi_viewport_enabled: bool,
     shader_output_viewport_index_enabled: bool,
     shader_output_layer_enabled: bool,
+    multiview_enabled: bool,
+    multiview_geometry_shader_enabled: bool,
+    multiview_tessellation_shader_enabled: bool,
+    multiview_mesh_shader_enabled: bool,
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
@@ -3116,6 +3124,10 @@ impl VulkanDevice {
             multi_viewport_enabled,
             shader_output_viewport_index_enabled,
             shader_output_layer_enabled,
+            multiview_enabled,
+            multiview_geometry_shader_enabled,
+            multiview_tessellation_shader_enabled,
+            multiview_mesh_shader_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -3229,6 +3241,10 @@ impl VulkanDevice {
             multi_viewport_enabled,
             shader_output_viewport_index_enabled,
             shader_output_layer_enabled,
+            multiview_enabled,
+            multiview_geometry_shader_enabled,
+            multiview_tessellation_shader_enabled,
+            multiview_mesh_shader_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -3527,13 +3543,21 @@ impl VulkanDevice {
         vk13_enable.dynamic_rendering = if dynamic_rendering { VK_TRUE } else { VK_FALSE };
         vk13_enable.synchronization2 = VK_TRUE;
 
+        let mut mesh_avail: VkPhysicalDeviceMeshShaderFeaturesEXT = unsafe { zeroed() };
+        mesh_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+
         let mut mem_prio_avail: VkPhysicalDeviceMemoryPriorityFeaturesEXT = unsafe { zeroed() };
         mem_prio_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        if mesh_shader_enabled {
+            mem_prio_avail.p_next = (&raw mut mesh_avail).cast();
+        }
 
         let mut vk13_avail: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         if adapter_info.capabilities.memory_priority {
             vk13_avail.p_next = (&raw mut mem_prio_avail).cast();
+        } else if mesh_shader_enabled {
+            vk13_avail.p_next = (&raw mut mesh_avail).cast();
         }
         let mut vk12_avail: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
         vk12_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -3647,6 +3671,14 @@ impl VulkanDevice {
         vk11_enable.storage_buffer_16bit_access = vk11_avail.storage_buffer_16bit_access;
         vk11_enable.uniform_and_storage_buffer_16bit_access =
             vk11_avail.uniform_and_storage_buffer_16bit_access;
+        vk11_enable.multiview = vk11_avail.multiview;
+        if vk11_enable.multiview != 0 {
+            vk11_enable.multiview_geometry_shader = vk11_avail.multiview_geometry_shader;
+            vk11_enable.multiview_tessellation_shader = vk11_avail.multiview_tessellation_shader;
+            if mesh_shader_enabled {
+                mesh_enable.multiview_mesh_shader = mesh_avail.multiview_mesh_shader;
+            }
+        }
 
         // Enable core D3D12-baseline physical device features (notably robustBufferAccess so
         // speculative out-of-bounds buffer reads hoisted by HLSL/DXBC compilers return zero rather
@@ -3708,6 +3740,10 @@ impl VulkanDevice {
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
         let shader_output_viewport_index_enabled = vk12_enable.shader_output_viewport_index != 0;
         let shader_output_layer_enabled = vk12_enable.shader_output_layer != 0;
+        let multiview_enabled = vk11_enable.multiview != 0;
+        let multiview_geometry_shader_enabled = vk11_enable.multiview_geometry_shader != 0;
+        let multiview_tessellation_shader_enabled = vk11_enable.multiview_tessellation_shader != 0;
+        let multiview_mesh_shader_enabled = mesh_enable.multiview_mesh_shader != 0;
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
         let depth_clamp_enabled = feats2_enable.features.features[11] != 0;
         let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
@@ -3869,6 +3905,10 @@ impl VulkanDevice {
             multi_viewport_enabled,
             shader_output_viewport_index_enabled,
             shader_output_layer_enabled,
+            multiview_enabled,
+            multiview_geometry_shader_enabled,
+            multiview_tessellation_shader_enabled,
+            multiview_mesh_shader_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -4232,6 +4272,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_shader_output_layer(&self) -> bool {
         self.shader_output_layer_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_multiview(&self) -> bool {
+        self.multiview_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_multiview_geometry_shader(&self) -> bool {
+        self.multiview_geometry_shader_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_multiview_tessellation_shader(&self) -> bool {
+        self.multiview_tessellation_shader_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_multiview_mesh_shader(&self) -> bool {
+        self.multiview_mesh_shader_enabled
     }
 
     #[must_use]

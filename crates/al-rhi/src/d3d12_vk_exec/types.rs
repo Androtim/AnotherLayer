@@ -600,6 +600,9 @@ pub struct D3d12ExecGraphicsPsoExt {
     pub logic_op: D3d12ExecLogicOp,
     /// Strip-cut primitive restart index value mapped from `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`.
     pub ib_strip_cut_value: D3d12ExecStripCutValue,
+    /// Optional Vulkan 1.1 multiview dynamic rendering `viewMask`. `0` disables multiview
+    /// broadcasting (single-view default, fully backward-compatible).
+    pub view_mask: u32,
 }
 
 /// Depth/stencil and color MSAA resolve mode mapped from `D3D12_RESOLVE_MODE`.
@@ -651,6 +654,13 @@ impl D3d12ExecGraphicsPsoExt {
     #[must_use]
     pub const fn with_strip_cut_value(mut self, value: D3d12ExecStripCutValue) -> Self {
         self.ib_strip_cut_value = value;
+        self
+    }
+
+    /// Sets Vulkan 1.1 multiview dynamic rendering `viewMask` (`0` disables multiview).
+    #[must_use]
+    pub const fn with_view_mask(mut self, view_mask: u32) -> Self {
+        self.view_mask = view_mask;
         self
     }
 }

@@ -577,6 +577,7 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(&(ext.logic_op as u32).to_le_bytes());
     data.extend_from_slice(&(ext.ib_strip_cut_value as u32).to_le_bytes());
     data.push(u8::from(key.primitive_restart_enable));
+    data.extend_from_slice(&ext.view_mask.to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -933,7 +934,7 @@ fn compile_graphics_pipeline_raw(
     let rendering_ci = VkPipelineRenderingCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
         p_next: ptr::null(),
-        view_mask: 0,
+        view_mask: ext.view_mask,
         color_attachment_count: rt_formats.len() as u32,
         p_color_attachment_formats: if rt_formats.is_empty() {
             ptr::null()
@@ -1247,6 +1248,48 @@ impl D3d12VkExecutor {
                     spec.id
                 ),
             ));
+        }
+        if ext.view_mask != 0 {
+            if !self.vk_dev.supports_multiview() {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PSO {} requests multiview (view_mask=0x{:x}), which is unavailable on this Vulkan device",
+                        spec.id, ext.view_mask
+                    ),
+                ));
+            }
+            if spec.gs_spirv.is_some() && !self.vk_dev.supports_multiview_geometry_shader() {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PSO {} combines multiview with geometryShader, which is unavailable on this Vulkan device",
+                        spec.id
+                    ),
+                ));
+            }
+            if (has_hs || has_ds) && !self.vk_dev.supports_multiview_tessellation_shader() {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PSO {} combines multiview with tessellationShader, which is unavailable on this Vulkan device",
+                        spec.id
+                    ),
+                ));
+            }
+            if spec.ms_spirv.is_some() && !self.vk_dev.supports_multiview_mesh_shader() {
+                return Err(AlError::new(
+                    ErrorKind::Unsupported,
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PSO {} combines multiview with meshShader, which is unavailable on this Vulkan device",
+                        spec.id
+                    ),
+                ));
+            }
         }
         if let Some(ms_words) = &spec.ms_spirv {
             validate_spirv_declared_bindings("ms", spec.id, ms_words, &spec.bindings)?;

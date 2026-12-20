@@ -1575,6 +1575,7 @@ impl D3d12VkExecutor {
         let mut cur_rtvs: Vec<D3d12ExecRenderTarget> = Vec::new();
         let mut cur_dsv: Option<D3d12ExecRenderTarget> = None;
         let mut in_render_pass = false;
+        let mut cur_pass_view_mask: u32 = 0;
         let mut deferred_occlusion_begins: Vec<(u64, u32, u32)> = Vec::new();
         let mut active_occlusion_queries: Vec<(u64, u32, u32)> = Vec::new();
         let mut cur_predication: Option<(u64, u64, u32)> = None;
@@ -3839,6 +3840,18 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::DispatchMeshIndirect {
                     pso_id, bindings, ..
                 } => {
+                    let draw_view_mask = self.gfx_pso_ext.get(pso_id).map_or(0, |e| e.view_mask);
+                    if in_render_pass && cur_pass_view_mask != draw_view_mask {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_rt += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
                     srv_ids_scratch.clear();
                     for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
                     uav_ids_scratch.clear();
@@ -3899,9 +3912,14 @@ impl D3d12VkExecutor {
                                     rtv.array_size.min(avail).max(1)
                                 };
                                 let active_key = (rtv.resource_id, base, bl, lc);
+                                let sparse_mv = draw_view_mask != 0 && {
+                                    let full_mask =
+                                        if lc >= 32 { u32::MAX } else { (1u32 << lc) - 1 };
+                                    (draw_view_mask & full_mask) != full_mask
+                                };
                                 for &k in pending_rtv_clears.keys() {
                                     if k.0 == rtv.resource_id
-                                        && k != active_key
+                                        && (k != active_key || sparse_mv)
                                         && !rtv_mismatch_keys.contains(&k)
                                     {
                                         rtv_mismatch_keys.push(k);
@@ -3962,10 +3980,17 @@ impl D3d12VkExecutor {
                                     dsv.array_size.min(avail).max(1)
                                 };
                                 let active_key = (dsv.resource_id, base, bl, lc);
+                                let sparse_mv = draw_view_mask != 0 && {
+                                    let full_mask =
+                                        if lc >= 32 { u32::MAX } else { (1u32 << lc) - 1 };
+                                    (draw_view_mask & full_mask) != full_mask
+                                };
                                 pending_dsv_clears
                                     .keys()
                                     .copied()
-                                    .filter(|k| k.0 == dsv.resource_id && *k != active_key)
+                                    .filter(|k| {
+                                        k.0 == dsv.resource_id && (*k != active_key || sparse_mv)
+                                    })
                                     .collect()
                             } else {
                                 Vec::new()
@@ -4660,6 +4685,17 @@ impl D3d12VkExecutor {
                     } else {
                         min_att_layers.max(1)
                     };
+                    if draw_view_mask != 0 && min_att_layers != u32::MAX {
+                        let required_layers = u32::BITS - draw_view_mask.leading_zeros();
+                        if min_att_layers < required_layers {
+                            return Err(AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!(
+                                    "PSO {pso_id} multiview mask 0x{draw_view_mask:x} requires {required_layers} array layers, but bound attachment has only {min_att_layers}"
+                                ),
+                            ));
+                        }
+                    }
 
                     if !in_render_pass {
                         let t_rp0 = if prof_on {
@@ -4693,8 +4729,8 @@ impl D3d12VkExecutor {
                                 offset: [0, 0],
                                 extent: [area_w, area_h],
                             },
-                            layer_count: pass_layers,
-                            view_mask: 0,
+                            layer_count: if draw_view_mask != 0 { 1 } else { pass_layers },
+                            view_mask: draw_view_mask,
                             color_attachment_count: rt_infos_scratch.len() as u32,
                             p_color_attachments: if rt_infos_scratch.is_empty() {
                                 ptr::null()
@@ -4715,6 +4751,7 @@ impl D3d12VkExecutor {
                         );
                         unsafe { (self.vk_dev.device_fns().cmd_begin_rendering)(vk_cmd, &ri) };
                         in_render_pass = true;
+                        cur_pass_view_mask = draw_view_mask;
                         self.flush_deferred_occlusion_queries_in_pass(
                             vk_cmd,
                             &mut pre_reset_unused,
@@ -5766,6 +5803,45 @@ impl D3d12VkExecutor {
         } else {
             min_att_layers.max(1)
         };
+        let mut bundle_view_mask: Option<u32> = None;
+        for &b_cmd in flat_cmds {
+            let draw_pso = match b_cmd {
+                D3d12ExecCommand::DrawInstanced { pso_id, .. }
+                | D3d12ExecCommand::DrawIndexedInstanced { pso_id, .. }
+                | D3d12ExecCommand::DrawIndirect { pso_id, .. }
+                | D3d12ExecCommand::DrawIndexedIndirect { pso_id, .. }
+                | D3d12ExecCommand::DispatchMesh { pso_id, .. }
+                | D3d12ExecCommand::DispatchMeshIndirect { pso_id, .. } => Some(*pso_id),
+                _ => None,
+            };
+            if let Some(pid) = draw_pso {
+                let vm = self.gfx_pso_ext.get(&pid).map_or(0, |e| e.view_mask);
+                if let Some(prev) = bundle_view_mask {
+                    if prev != vm {
+                        return Err(AlError::invalid_input(
+                            "rhi::d3d12_vk_exec",
+                            format!(
+                                "bundle mixes incompatible multiview masks (0x{prev:x} vs 0x{vm:x})"
+                            ),
+                        ));
+                    }
+                } else {
+                    bundle_view_mask = Some(vm);
+                }
+            }
+        }
+        let bundle_view_mask = bundle_view_mask.unwrap_or(0);
+        if bundle_view_mask != 0 && min_att_layers != u32::MAX {
+            let required_layers = u32::BITS - bundle_view_mask.leading_zeros();
+            if min_att_layers < required_layers {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "bundle multiview mask 0x{bundle_view_mask:x} requires {required_layers} array layers, but bound attachment has only {min_att_layers}"
+                    ),
+                ));
+            }
+        }
         let samples = att_sample_count.max(1);
 
         // Allocate and begin a real VK_COMMAND_BUFFER_LEVEL_SECONDARY command buffer with
@@ -5776,7 +5852,7 @@ impl D3d12VkExecutor {
             depth_format,
             stencil_format,
             samples,
-            0,
+            bundle_view_mask,
             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         )?;
 
@@ -6306,8 +6382,12 @@ impl D3d12VkExecutor {
                 offset: [0, 0],
                 extent: [area_w, area_h],
             },
-            layer_count: pass_layers,
-            view_mask: 0,
+            layer_count: if bundle_view_mask != 0 {
+                1
+            } else {
+                pass_layers
+            },
+            view_mask: bundle_view_mask,
             color_attachment_count: rt_infos.len() as u32,
             p_color_attachments: if rt_infos.is_empty() {
                 ptr::null()
