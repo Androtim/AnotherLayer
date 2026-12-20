@@ -1,0 +1,76 @@
+{
+  "entry": 357,
+  "milestone": "Phase 2",
+  "title": "Add live Vulkan GPU E2E tests verifying Entry #354 DXIL SM 6.0-6.7 bitops, special-float f32/f16 predicates, FMA vs fmad, legacy f16 conversions, wave bit counts, and SM 6.7 quadVote across RTX 4060 Ti and Mesa Lavapipe",
+  "branch": "entry357-rhi-dxil-bitops-f16-quadvote-gpu-e2e",
+  "base_commit": "f745c29",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry357_rhi_dxil_bitops_f16_quadvote_gpu_e2e.json"
+  ],
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry357_dxil_bitops_f16_quadvote_gpu_e2e.rs",
+    "shader_pipeline": "Synthetic SM 6.7 DXIL bitcode -> DXBC container -> compile_shader_container_to_spirv -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv -> D3d12VkExecutor live compute dispatch + UAV readback",
+    "rhi_bugs_found": [],
+    "driver_and_hardware_observations": [
+      "RTX 4060 Ti (NVIDIA, vendor 0x10de, subgroup_size=32): all 32x8=256 bitops checks, all 16 f32 and 16 f16 special-float flags, single-rounding fma (0xB2800000 on fma_sep_1, 0x28800000 on fma_sep_2), legacyF32ToF16, legacyF16ToF32, same-shader legacy f16 roundtrip, and all 32 quadVote + waveAllBitCount + wavePrefixBitCount lane results passed bit-exact.",
+      "RTX 4060 Ti default execution mode flushes f32 subnormal arithmetic (tid=6,7,8) to +0.0 while Entry #354 raw-bit isNormal stayed accurately false for both f32 and f16 subnormals. NVIDIA compiler also contracted fmad (OpFMul+OpFAdd without NoContraction) into FFMA on fma_sep_1 and fma_sep_2.",
+      "Mesa Lavapipe (llvmpipe LLVM 21.1.8, vendor 0x10005, subgroup_size=8): all 32x8=256 bitops checks, all 16 f32 and 16 f16 special-float flags, all 16 standalone legacyF32ToF16 outputs, all 16 standalone legacyF16ToF32 outputs, and all 32 quadVote + waveAllBitCount + wavePrefixBitCount lane results (across four 8-lane subgroups) passed bit-exact.",
+      "Mesa Lavapipe (llvmpipe LLVM 21.1.8) exhibited two software-driver quirks (not al-rhi or al-shader bugs, confirmed because the exact same spv_opt SPIR-V passed strictly on RTX 4060 Ti): (1) GLSL.std.450::Fma executed unfused (+0.0) on fma_sep_1 and fma_sep_2; (2) NIR folded same-shader UnpackHalf2x16(PackHalf2x16(vec2(a, 0)) & 0xFFFF).x directly back to raw f32 input bits `a` (even when separate pack/unpack returned exact half-rounded outputs such as 0x0000, 0x7c00, and 0x3c00)."
+    ],
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "subgroup_size": 32,
+      "capabilities": {
+        "shader_float16": true,
+        "shader_int16": true,
+        "subgroup_quad": true
+      },
+      "results": {
+        "entry357_dxil_bitops_edge_cases_gpu_e2e": "PASS",
+        "entry357_dxil_special_float_f16_fma_legacy_gpu_e2e": "PASS",
+        "entry357_dxil_quadvote_and_wave_bitcount_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.67
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "subgroup_size": 8,
+      "capabilities": {
+        "shader_float16": true,
+        "shader_int16": true,
+        "subgroup_quad": true
+      },
+      "results": {
+        "entry357_dxil_bitops_edge_cases_gpu_e2e": "PASS",
+        "entry357_dxil_special_float_f16_fma_legacy_gpu_e2e": "PASS",
+        "entry357_dxil_quadvote_and_wave_bitcount_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.12
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 31,
+      "passed": 413,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry357_test": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-rhi --no-fail-fast",
+      "wsl cargo test -p al-rhi --test entry357_dxil_bitops_f16_quadvote_gpu_e2e -- --nocapture",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry357_rhi_dxil_bitops_f16_quadvote_gpu_e2e.json only)."
+  }
+}
