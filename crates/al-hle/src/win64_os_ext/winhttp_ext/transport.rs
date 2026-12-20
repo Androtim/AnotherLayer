@@ -18,14 +18,27 @@ const MAX_PENDING_CONTROL_WRITES: usize = 16;
 const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
+type BeforeSocketRead = Box<dyn FnOnce() -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     static BEFORE_WIRE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_SOCKET_READ: std::cell::RefCell<Option<BeforeSocketRead>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub(super) fn before_next_wire_write_for_test(hook: impl FnOnce() + 'static) {
     BEFORE_WIRE_WRITE.with_borrow_mut(|previous| {
+        assert!(previous.is_none());
+        *previous = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(super) fn before_next_socket_read_for_test(hook: impl FnOnce() -> io::Result<()> + 'static) {
+    BEFORE_SOCKET_READ.with_borrow_mut(|previous| {
         assert!(previous.is_none());
         *previous = Some(Box::new(hook));
     });
@@ -179,6 +192,10 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(time)
+}
+
+pub(super) fn is_deadline_expiry(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut && error.raw_os_error().is_none()
 }
 
 pub(super) fn lock_until<T>(
@@ -442,6 +459,10 @@ impl Transport {
         }
 
         let deadline = deadline.or_else(|| self.receive_timeout.map(|wait| Instant::now() + wait));
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_SOCKET_READ.with_borrow_mut(Option::take) {
+            hook()?;
+        }
         read_cancellable(&self.socket, dst, deadline, &self.shutdown)
     }
 
@@ -627,13 +648,7 @@ impl Transport {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted && !self.is_shutdown() => {
                     continue;
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::TimedOut
-                        && error.raw_os_error().is_none()
-                        && !self.is_shutdown() =>
-                {
-                    break;
-                }
+                Err(error) if is_deadline_expiry(&error) && !self.is_shutdown() => break,
                 Err(error) => return Err(error),
             }
         }
@@ -655,6 +670,12 @@ impl Transport {
     pub(super) fn tls_close_notify_received_for_test(&self) -> bool {
         let reader = lock_until(&self.reader, None).expect("no reader deadline");
         matches!(reader.tls_end, Some(TlsReadEnd::CloseNotify))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tls_socket_eof_received_for_test(&self) -> bool {
+        let reader = lock_until(&self.reader, None).expect("no reader deadline");
+        matches!(reader.tls_end, Some(TlsReadEnd::SocketEof))
     }
 
     #[cfg(test)]

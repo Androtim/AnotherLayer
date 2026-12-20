@@ -1,7 +1,7 @@
 //! Synchronous WinHTTP WebSocket entry points.
 
 use super::{
-    transport::{lock_until, ControlQueueFull},
+    transport::{is_deadline_expiry, lock_until, ControlQueueFull},
     *,
 };
 use crate::websocket::{DataKind, Decoder, Encoder, Error as ProtocolError, Frame, MAX_FRAME_LEN};
@@ -204,6 +204,11 @@ impl WebSocket {
     #[cfg(test)]
     pub(super) fn tls_close_notify_received_for_test(&self) -> bool {
         self.transport.tls_close_notify_received_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tls_socket_eof_received_for_test(&self) -> bool {
+        self.transport.tls_socket_eof_received_for_test()
     }
 
     #[cfg(test)]
@@ -424,9 +429,9 @@ impl WebSocket {
                             rx.offset = 0;
                         }
                         Err(error)
-                            if error.kind() == io::ErrorKind::Interrupted
-                                || (io_code(&error) == ERROR_WINHTTP_TIMEOUT
-                                    && !self.transport.is_shutdown()) => {}
+                            if !self.transport.is_shutdown()
+                                && (error.kind() == io::ErrorKind::Interrupted
+                                    || is_deadline_expiry(&error)) => {}
                         Err(error) => return Err(self.classify_read_error(phase, &error, failure)),
                     }
                 }

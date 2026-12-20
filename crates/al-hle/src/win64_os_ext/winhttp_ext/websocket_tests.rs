@@ -1087,6 +1087,84 @@ fn wss_shutdown_drains_without_peer_tls_alert() {
 }
 
 #[test]
+fn wss_close_drains_peer_tcp_half_close() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let (half_closed, wait_for_half_close) = mpsc::channel();
+    let server = peer(true, b"", move |mut wire| {
+        wire.expect_frame(0x88, b"\x03\xE8");
+        wire.send(b"\x88\x02\x03\xE8");
+        wire.io.shutdown_write();
+        half_closed.send(()).unwrap();
+        assert!(
+            wire.pending.is_empty(),
+            "unexpected bytes after masked Close"
+        );
+        wire.io.expect_eof();
+        // The loopback TLS decoder rejects duplicate client alerts.
+        assert!(wire.io.tls_close_notify_received());
+    });
+    let socket = upgrade(http, ws, server.address.port(), true);
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
+    ws.expect(socket, 2, CLOSE, b"");
+    wait_for_half_close.recv_timeout(SERVER_TIMEOUT).unwrap();
+
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+    assert!(state()
+        .websocket(socket)
+        .unwrap()
+        .tls_socket_eof_received_for_test());
+    assert_eq!(ws.query_reason(socket, &mut []), (0, NORMAL_CLOSURE, 0));
+    server.finish();
+    http.release(socket);
+    assert_eq!(state().open_handle_count(), 0);
+}
+
+#[test]
+fn wss_release_cancels_active_close_tls_drain() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let server = peer(true, b"", |mut wire| {
+        wire.expect_frame(0x88, b"\x03\xE8");
+        wire.send(b"\x88\x02\x03\xE8");
+        assert!(
+            wire.pending.is_empty(),
+            "unexpected bytes after masked Close"
+        );
+        wire.io.expect_eof();
+        assert!(!wire.io.tls_close_notify_received());
+    });
+    let socket = upgrade(http, ws, server.address.port(), true);
+    let client = Arc::downgrade(&state().websocket(socket).unwrap());
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
+    ws.expect(socket, 2, CLOSE, b"");
+
+    let (entered, wait_for_drain) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    thread::scope(|scope| {
+        let close = scope.spawn(move || {
+            transport::before_next_socket_read_for_test(move || {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(SERVER_TIMEOUT).unwrap();
+                Ok(())
+            });
+            ws.end(socket, NORMAL_CLOSURE, b"", false)
+        });
+        // Receive already consumed the peer Close. The next socket read is the TLS drain.
+        let draining = wait_for_drain.recv_timeout(SERVER_TIMEOUT);
+        http.release(socket);
+        let released = release.send(());
+        assert_eq!(draining, Ok(()));
+        released.unwrap();
+        assert_eq!(close.join().unwrap(), CANCELLED);
+    });
+    ws.expect_receive_error(socket, ERROR_INVALID_HANDLE);
+    assert!(client.upgrade().is_none());
+    server.finish();
+    assert_eq!(state().open_handle_count(), 0);
+}
+
+#[test]
 fn ws_peer_close_with_maximum_reason_and_wss_empty_close() {
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
@@ -1798,6 +1876,51 @@ fn ws_and_wss_receive_pending_allows_send_and_other_handle() {
     let _global = Global::acquire();
     pending_receive(false, Pending::Duplex);
     pending_receive(true, Pending::Duplex);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn ws_and_wss_receive_retries_poll_expiry_and_returns_socket_timeout() {
+    use std::io;
+
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        let (poll_retried, wait_for_retry) = mpsc::channel();
+        let (socket_timed_out, wait_for_timeout) = mpsc::channel();
+        let server = peer(secure, b"", move |mut wire| {
+            wait_for_retry.recv_timeout(SERVER_TIMEOUT).unwrap();
+            wire.send(HI);
+            wait_for_timeout.recv_timeout(SERVER_TIMEOUT).unwrap();
+            wire.send(HI);
+            wire.eof();
+        });
+        let socket = upgrade(http, ws, server.address.port(), secure);
+
+        transport::before_next_socket_read_for_test(move || {
+            // The peer stays quiet for the first poll and sends after a retry.
+            transport::before_next_socket_read_for_test(move || {
+                poll_retried.send(()).unwrap();
+                Ok(())
+            });
+            Ok(())
+        });
+        ws.expect(socket, 3, TEXT, b"Hi");
+
+        transport::before_next_socket_read_for_test(move || {
+            // WSAETIMEDOUT on Windows and ETIMEDOUT on Linux.
+            let raw_timeout = if cfg!(windows) { 10060 } else { 110 };
+            let timeout = io::Error::from_raw_os_error(raw_timeout);
+            assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+            socket_timed_out.send(()).unwrap();
+            Err(timeout)
+        });
+        ws.expect_receive_error(socket, TIMEOUT);
+        ws.expect(socket, 3, TEXT, b"Hi");
+        http.release(socket);
+        server.finish();
+        assert_eq!(state().open_handle_count(), 0);
+    }
 }
 
 #[test]

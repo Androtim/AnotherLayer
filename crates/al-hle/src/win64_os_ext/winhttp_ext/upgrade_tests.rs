@@ -124,6 +124,10 @@ impl PeerIo {
         self.socket.write_all(records).unwrap();
     }
 
+    pub(super) fn shutdown_write(&self) {
+        self.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+
     pub(super) fn tls_close_notify_received(&self) -> bool {
         self.tls
             .as_ref()
