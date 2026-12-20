@@ -520,7 +520,9 @@ fn invalid_upgrade_reply(case: &str, accept: &str) -> String {
         "connection" => {
             response = response.replace("keep-alive, UpGrAdE", "keep-alive, NopeUpgrade")
         }
-        "upgrade" => response = response.replace("WebSocket", "h2c"),
+        "upgrade" => {
+            response = response.replace("\r\nUpgrade: WebSocket\r\n", "\r\nUpgrade: h2c\r\n")
+        }
         "protocol" => response.push_str("Sec-WebSocket-Protocol: unsupported\r\n"),
         // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
         "content length" => response.push_str("Content-Length: 0\r\n"),
