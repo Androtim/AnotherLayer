@@ -988,6 +988,81 @@ fn ws_early_eof_and_invalid_server_reply_preserve_receive_outputs() {
 }
 
 #[test]
+fn aeg_f3_shutdown_ignores_zero_close_timeout() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let mut observations = Vec::new();
+    for secure in [false, true] {
+        for close_ms in [None, Some(0u32)] {
+            let (wire_seen, observation) = mpsc::channel();
+            let server = peer(secure, b"", move |mut wire| {
+                let first = wire.io.read_app(Instant::now() + SERVER_TIMEOUT);
+                if first.is_empty() {
+                    wire_seen.send(false).unwrap();
+                    return;
+                }
+                wire.pending.extend(first);
+                wire.expect_frame(0x88, b"\x03\xE8");
+                wire_seen.send(true).unwrap();
+                wire.send(b"\x88\x02\x03\xE8");
+                wire.eof();
+            });
+            let socket = upgrade(http, ws, server.address.port(), secure);
+            let set = close_ms.map(|value| {
+                // SAFETY: The option receives one readable DWORD.
+                unsafe {
+                    (http.set_option)(socket, CLOSE_TIMEOUT_OPTION, (&raw const value).cast(), 4)
+                }
+            });
+            let mut configured = SENTINEL;
+            let mut size = 4;
+            // SAFETY: Both query outputs refer to writable DWORDs.
+            let query = unsafe {
+                (http.query_option)(
+                    socket,
+                    CLOSE_TIMEOUT_OPTION,
+                    (&raw mut configured).cast(),
+                    &mut size,
+                )
+            };
+            let shutdown = ws.end(socket, NORMAL_CLOSURE, b"", true);
+            // Observe the connection before handle release can produce EOF itself.
+            let saw_close = observation.recv_timeout(SERVER_TIMEOUT);
+            eprintln!(
+                "AEG-F3 secure={secure} close_ms={close_ms:?} set={set:?} \
+                 query=({query}, {configured}, {size}) shutdown={shutdown} \
+                 masked_close={saw_close:?} (false means EOF before any frame)"
+            );
+            if shutdown == 0 && saw_close == Ok(true) {
+                ws.expect(socket, 8, CLOSE, b"");
+                assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+            }
+            http.release(socket);
+            server.finish();
+            assert_eq!(state().open_handle_count(), 0);
+            observations.push((
+                secure,
+                close_ms,
+                set,
+                (query, configured, size),
+                shutdown,
+                saw_close,
+            ));
+        }
+    }
+
+    for (secure, close_ms, set, option, shutdown, saw_close) in observations {
+        assert_eq!(set, close_ms.map(|_| 1), "secure={secure}");
+        assert_eq!(option, (1, close_ms.unwrap_or(10_000), 4));
+        assert_eq!(
+            (shutdown, saw_close),
+            (0, Ok(true)),
+            "secure={secure}, close timeout={close_ms:?}"
+        );
+    }
+}
+
+#[test]
 fn ws_close_timeout_honors_option_and_frees_transport() {
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
