@@ -7320,3 +7320,152 @@ fn dxgi_factory_and_adapter4_enum_and_descs() {
         assert_eq!(f_rel(factory), 0);
     }
 }
+
+#[test]
+fn entry336_dxgi12_get_parent_and_swapchain1_roundtrip() {
+    type FnQi =
+        unsafe extern "win64" fn(*mut GuestComObject, *const Guid, *mut *mut GuestComObject) -> i32;
+    type FnRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+    type FnGetParent =
+        unsafe extern "win64" fn(*mut GuestComObject, *const Guid, *mut *mut GuestComObject) -> i32;
+    type FnEnumAdapters1 =
+        unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+    type FnEnumOutputs =
+        unsafe extern "win64" fn(*mut GuestComObject, u32, *mut *mut GuestComObject) -> i32;
+    type FnCreateScHwnd = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        *mut GuestComObject,
+        u64,
+        *const DxgiSwapChainDesc1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    type FnGetDesc1 = unsafe extern "win64" fn(*mut GuestComObject, *mut DxgiSwapChainDesc1) -> i32;
+    type FnPresent1 = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, *const c_void) -> i32;
+
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry336-dxgi12-test",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let sim = SimulatedRhiDevice::vulkan_baseline("Entry336 Adapter", 8 * 1024 * 1024 * 1024);
+    let bridge = D3D12ComBridge::new(
+        sim.capabilities().clone(),
+        sim.query_memory_budget().unwrap(),
+        None,
+        None,
+        rec,
+    )
+    .unwrap();
+
+    unsafe {
+        let factory = bridge.create_dxgi_factory4();
+        let fv = (*factory).lp_vtbl;
+        let f_qi: FnQi = std::mem::transmute(*fv.add(0));
+        let f_rel: FnRel = std::mem::transmute(*fv.add(2));
+        let f_fparent: FnGetParent = std::mem::transmute(*fv.add(6));
+        let f_enum1: FnEnumAdapters1 = std::mem::transmute(*fv.add(12));
+        let f_sc_hwnd: FnCreateScHwnd = std::mem::transmute(*fv.add(15));
+
+        // Factory has no parent -> E_NOINTERFACE (and nulls out pointer).
+        let mut parent: *mut GuestComObject = 1usize as *mut GuestComObject;
+        assert_eq!(
+            f_fparent(factory, &IID_IDXGI_FACTORY2, &mut parent),
+            E_NOINTERFACE
+        );
+        assert!(parent.is_null());
+
+        // QI to IDXGIFactory2 (50c83a1c-e072-4c48-87b0-3630fa36a6d0).
+        let mut factory2: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(f_qi(factory, &IID_IDXGI_FACTORY2, &mut factory2), S_OK);
+        assert!(!factory2.is_null());
+
+        // Adapter -> GetParent(IID_IDXGI_FACTORY2) succeeds.
+        let mut adapter: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(f_enum1(factory2, 0, &mut adapter), S_OK);
+        let av = (*adapter).lp_vtbl;
+        let a_qi: FnQi = std::mem::transmute(*av.add(0));
+        let a_parent: FnGetParent = std::mem::transmute(*av.add(6));
+        let a_enum_out: FnEnumOutputs = std::mem::transmute(*av.add(7));
+        let mut ad2: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(a_qi(adapter, &IID_IDXGI_ADAPTER2, &mut ad2), S_OK);
+        let mut f_from_ad: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(a_parent(ad2, &IID_IDXGI_FACTORY2, &mut f_from_ad), S_OK);
+        assert!(!f_from_ad.is_null());
+        assert_eq!(f_rel(f_from_ad), 0);
+
+        // Output -> GetParent(IID_IDXGI_ADAPTER2) succeeds.
+        let mut output: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(a_enum_out(ad2, 0, &mut output), S_OK);
+        let ov = (*output).lp_vtbl;
+        let o_parent: FnGetParent = std::mem::transmute(*ov.add(6));
+        let mut ad_from_out: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            o_parent(output, &IID_IDXGI_ADAPTER2, &mut ad_from_out),
+            S_OK
+        );
+        assert!(!ad_from_out.is_null());
+        assert_eq!(f_rel(ad_from_out), 0);
+        assert_eq!(f_rel(output), 0);
+
+        // CreateSwapChainForHwnd -> QI IDXGISwapChain1 -> GetDesc1 -> Present1 -> GetParent(IDXGIFactory2).
+        let dev = bridge.create_d3d12_device();
+        let desc = DxgiSwapChainDesc1 {
+            width: 320,
+            height: 240,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            stereo: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: 0x20,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 4,
+            alpha_mode: 0,
+            flags: 0,
+        };
+        let mut sc: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            f_sc_hwnd(
+                factory2,
+                dev,
+                0x1001,
+                &desc,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut sc
+            ),
+            S_OK
+        );
+        let sv = (*sc).lp_vtbl;
+        let s_qi: FnQi = std::mem::transmute(*sv.add(0));
+        let s_parent: FnGetParent = std::mem::transmute(*sv.add(6));
+        let s_desc1: FnGetDesc1 = std::mem::transmute(*sv.add(18));
+        let s_pres1: FnPresent1 = std::mem::transmute(*sv.add(22));
+        let mut sc1: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(s_qi(sc, &IID_IDXGI_SWAP_CHAIN1, &mut sc1), S_OK);
+        let mut out_desc: DxgiSwapChainDesc1 = std::mem::zeroed();
+        assert_eq!(s_desc1(sc1, &mut out_desc), S_OK);
+        assert_eq!(out_desc.width, 320);
+        assert_eq!(out_desc.height, 240);
+        assert_eq!(s_pres1(sc1, 0, 0, ptr::null()), S_OK);
+        let mut f_from_sc: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(s_parent(sc1, &IID_IDXGI_FACTORY2, &mut f_from_sc), S_OK);
+        assert!(!f_from_sc.is_null());
+        assert_eq!(f_rel(f_from_sc), 0);
+        assert_eq!(f_rel(sc1), 1);
+        assert_eq!(f_rel(sc), 0);
+        assert_eq!(f_rel(dev), 0);
+        assert_eq!(f_rel(ad2), 1);
+        assert_eq!(f_rel(adapter), 0);
+        assert_eq!(f_rel(factory2), 1);
+        assert_eq!(f_rel(factory), 0);
+    }
+    assert_eq!(bridge.stats().live_com_objects, 0);
+}

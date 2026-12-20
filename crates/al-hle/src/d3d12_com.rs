@@ -9815,6 +9815,108 @@ unsafe fn dxgi_adapter3_unregister_budget_notification_impl(
     );
 }
 
+unsafe fn dxgi_factory_get_parent_impl(
+    _this: *mut GuestComObject,
+    _riid: *const Guid,
+    pp_parent: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_parent.is_null() {
+        return E_POINTER;
+    }
+    *pp_parent = ptr::null_mut();
+    E_NOINTERFACE
+}
+
+unsafe fn dxgi_adapter_get_parent_impl(
+    this: *mut GuestComObject,
+    riid: *const Guid,
+    pp_parent: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_parent.is_null() {
+        return E_POINTER;
+    }
+    *pp_parent = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let iid = ptr::read_unaligned(riid);
+    if supports_iid(ComObjectKind::DxgiFactory4, &iid) {
+        let id = obj.bridge.alloc_next_id();
+        *pp_parent = obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id);
+        obj.bridge.recorder.record_hle_call(
+            "dxgi.dll",
+            "IDXGIAdapter::GetParent",
+            HleCallDisposition::Handled,
+        );
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe fn dxgi_output_get_parent_impl(
+    this: *mut GuestComObject,
+    riid: *const Guid,
+    pp_parent: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_parent.is_null() {
+        return E_POINTER;
+    }
+    *pp_parent = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let iid = ptr::read_unaligned(riid);
+    if supports_iid(ComObjectKind::DxgiAdapter3, &iid) {
+        *pp_parent = obj.bridge.alloc_dxgi_adapter(1);
+        obj.bridge.recorder.record_hle_call(
+            "dxgi.dll",
+            "IDXGIOutput::GetParent",
+            HleCallDisposition::Handled,
+        );
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe fn dxgi_swapchain_get_parent_impl(
+    this: *mut GuestComObject,
+    riid: *const Guid,
+    pp_parent: *mut *mut GuestComObject,
+) -> i32 {
+    if pp_parent.is_null() {
+        return E_POINTER;
+    }
+    *pp_parent = ptr::null_mut();
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let iid = ptr::read_unaligned(riid);
+    if supports_iid(ComObjectKind::DxgiFactory4, &iid) {
+        let id = obj.bridge.alloc_next_id();
+        *pp_parent = obj.bridge.alloc_com(ComObjectKind::DxgiFactory4, id);
+        obj.bridge.recorder.record_hle_call(
+            "dxgi.dll",
+            "IDXGISwapChain::GetParent",
+            HleCallDisposition::Handled,
+        );
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+com_fn!(dxgi_factory_get_parent(this: *mut GuestComObject, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_factory_get_parent_impl);
+com_fn!(dxgi_adapter_get_parent(this: *mut GuestComObject, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_adapter_get_parent_impl);
+com_fn!(dxgi_output_get_parent(this: *mut GuestComObject, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_output_get_parent_impl);
+com_fn!(dxgi_swapchain_get_parent(this: *mut GuestComObject, riid: *const Guid, pp: *mut *mut GuestComObject) -> i32 => dxgi_swapchain_get_parent_impl);
 com_fn!(dxgi_adapter_enum_outputs(this: *mut GuestComObject, idx: u32, pp: *mut *mut GuestComObject) -> i32 => dxgi_adapter_enum_outputs_impl);
 com_fn!(dxgi_adapter_get_desc(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc) -> i32 => dxgi_adapter_get_desc_impl);
 com_fn!(dxgi_adapter_get_desc1(this: *mut GuestComObject, p_desc: *mut DxgiAdapterDesc1) -> i32 => dxgi_adapter_get_desc1_impl);
@@ -19320,7 +19422,7 @@ static VTBL_DXGI_FACTORY4: ComVTable<32> = ComVTable([
     pd_set(),                                                           // 3: SetPrivateData
     pd_set_iface(), // 4: SetPrivateDataInterface
     pd_get(),       // 5: GetPrivateData
-    s_ni(),         // 6: GetParent
+    dxgi_factory_get_parent as *const () as *const c_void, // 6: GetParent
     dxgi_factory_enum_adapters as *const () as *const c_void, // 7: EnumAdapters
     dxgi_factory_make_window_association as *const () as *const c_void, // 8: MakeWindowAssociation
     dxgi_factory_get_window_association as *const () as *const c_void, // 9: GetWindowAssociation
@@ -19355,7 +19457,7 @@ static VTBL_DXGI_ADAPTER3: ComVTable<19> = ComVTable([
     pd_set(),                                                                   // 3: SetPrivateData
     pd_set_iface(), // 4: SetPrivateDataInterface
     pd_get(),       // 5: GetPrivateData
-    s_ni(),         // 6: GetParent
+    dxgi_adapter_get_parent as *const () as *const c_void, // 6: GetParent
     dxgi_adapter_enum_outputs as *const () as *const c_void, // 7: EnumOutputs
     dxgi_adapter_get_desc as *const () as *const c_void, // 8: GetDesc
     s_hr(),         // 9: CheckInterfaceSupport
@@ -19377,7 +19479,7 @@ static VTBL_DXGI_OUTPUT6: ComVTable<29> = ComVTable([
     pd_set(),                                                 // 3: SetPrivateData
     pd_set_iface(),                                           // 4: SetPrivateDataInterface
     pd_get(),                                                 // 5: GetPrivateData
-    s_ni(),                                                   // 6: GetParent
+    dxgi_output_get_parent as *const () as *const c_void,     // 6: GetParent
     dxgi_output_get_desc as *const () as *const c_void,       // 7: GetDesc
     s_hr(),                                                   // 8: GetDisplayModeList
     s_hr(),                                                   // 9: FindClosestMatchingMode
@@ -19409,7 +19511,7 @@ static VTBL_DXGI_SWAPCHAIN3: ComVTable<41> = ComVTable([
     pd_set(),                                                    // 3: SetPrivateData
     pd_set_iface(),                                              // 4: SetPrivateDataInterface
     pd_get(),                                                    // 5: GetPrivateData
-    s_hr(),                                                      // 6: GetParent
+    dxgi_swapchain_get_parent as *const () as *const c_void,     // 6: GetParent
     gd(),                                                        // 7: GetDevice
     dxgi_sc_present as *const () as *const c_void,               // 8: Present
     dxgi_sc_get_buffer as *const () as *const c_void,            // 9: GetBuffer

@@ -4,6 +4,83 @@ use super::*;
 
 // ---- Symbol Table Dispatch ----
 
+// ---- Entry #336: Sandboxed AF_UNIX Winsock Wrappers ----
+
+unsafe extern "win64" fn hle_ws2_bind_entry336(s: usize, name: *const u8, namelen: i32) -> i32 {
+    if !name.is_null() && namelen >= 2 {
+        let raw = std::slice::from_raw_parts(name, (namelen as usize).min(110));
+        if let Some(path) = al_hle::winsock_sandbox::parse_sockaddr_un_path(raw) {
+            let Some(env) = LinuxExecEnv::get_env() else {
+                return SOCKET_ERROR;
+            };
+            return env.winsock.bind_unix_path(s as u64, &path, &env.recorder);
+        }
+    }
+    hle_ws2_bind(s, name, namelen)
+}
+
+unsafe extern "win64" fn hle_ws2_connect_entry336(s: usize, name: *const u8, namelen: i32) -> i32 {
+    if !name.is_null() && namelen >= 2 {
+        let raw = std::slice::from_raw_parts(name, (namelen as usize).min(110));
+        if let Some(path) = al_hle::winsock_sandbox::parse_sockaddr_un_path(raw) {
+            let Some(env) = LinuxExecEnv::get_env() else {
+                return SOCKET_ERROR;
+            };
+            return env
+                .winsock
+                .connect_unix_path(s as u64, &path, &env.recorder);
+        }
+    }
+    hle_ws2_connect(s, name, namelen)
+}
+
+unsafe extern "win64" fn hle_ws2_accept_entry336(s: usize, addr: *mut u8, len: *mut i32) -> usize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return INVALID_SOCKET as usize;
+    };
+    if env.winsock.socket_family(s as u64) == Some(al_hle::winsock_sandbox::AF_UNIX) {
+        return match env.winsock.accept(s as u64, &env.recorder) {
+            Ok((accepted, _)) => {
+                if !addr.is_null() && !len.is_null() && *len >= 2 {
+                    let cap = (*len as usize).min(110);
+                    let out = std::slice::from_raw_parts_mut(addr, cap);
+                    let path = env.winsock.bound_unix_path(accepted).unwrap_or_default();
+                    if let Some(written) =
+                        al_hle::winsock_sandbox::write_sockaddr_un_path(out, &path)
+                    {
+                        *len = written as i32;
+                    }
+                }
+                accepted as usize
+            }
+            Err(_) => INVALID_SOCKET as usize,
+        };
+    }
+    hle_ws2_accept(s, addr, len)
+}
+
+unsafe extern "win64" fn hle_ws2_getsockname_entry336(
+    s: usize,
+    addr: *mut u8,
+    len: *mut i32,
+) -> i32 {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        if env.winsock.socket_family(s as u64) == Some(al_hle::winsock_sandbox::AF_UNIX) {
+            if !addr.is_null() && !len.is_null() && *len >= 2 {
+                let cap = (*len as usize).min(110);
+                let out = std::slice::from_raw_parts_mut(addr, cap);
+                let path = env.winsock.bound_unix_path(s as u64).unwrap_or_default();
+                if let Some(written) = al_hle::winsock_sandbox::write_sockaddr_un_path(out, &path) {
+                    *len = written as i32;
+                }
+            }
+            env.winsock.set_last_error(0);
+            return 0;
+        }
+    }
+    hle_ws2_getsockname(s, addr, len)
+}
+
 pub(super) fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
     let ptr: usize = match sym_name {
         "_commode" => (&raw const *env.crt_data.commode) as usize,
@@ -1106,11 +1183,13 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         }
         ("ws2_32.dll" | "wsock32.dll", "socket") => hle_ws2_socket as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "closesocket") => hle_ws2_closesocket as *const () as usize,
-        ("ws2_32.dll" | "wsock32.dll", "bind") => hle_ws2_bind as *const () as usize,
-        ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "bind") => hle_ws2_bind_entry336 as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect_entry336 as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "listen") => hle_ws2_listen as *const () as usize,
-        ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept as *const () as usize,
-        ("ws2_32.dll" | "wsock32.dll", "getsockname") => hle_ws2_getsockname as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept_entry336 as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "getsockname") => {
+            hle_ws2_getsockname_entry336 as *const () as usize
+        }
         ("ws2_32.dll" | "wsock32.dll", "ioctlsocket") => hle_ws2_ioctlsocket as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "select") => hle_ws2_select as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "send") => hle_ws2_send as *const () as usize,
@@ -4163,4 +4242,20 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
         "msvcp140.dll",
         "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z",
     ),
+    // Entry #336: gui_apps_batch10 (desktop GUI, GDI+, Shell32, and multi-DLL unblocks)
+    ("kernel32.dll", "SetDllDirectoryW"),
+    ("kernel32.dll", "GetThreadErrorMode"),
+    ("gdi32.dll", "PatBlt"),
+    ("user32.dll", "GetSysColorBrush"),
+    ("user32.dll", "PostThreadMessageA"),
+    ("ucrtbase.dll", "_statusfp"),
+    ("msvcrt.dll", "_statusfp"),
+    ("msvcp140.dll", "_Lock_shared_ptr_spin_lock"),
+    ("msvcp140.dll", "_Unlock_shared_ptr_spin_lock"),
+    ("gdiplus.dll", "GdipAlloc"),
+    ("gdiplus.dll", "GdipFree"),
+    ("gdiplus.dll", "GdipCreateBitmapFromScan0"),
+    ("gdiplus.dll", "GdipCloneImage"),
+    ("shell32.dll", "ILCombine"),
+    ("shell32.dll", "#25"),
 ];

@@ -1,0 +1,291 @@
+{
+  "schema_version": 1,
+  "entry": 336,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry336-hle-dxgi12-ipv6-and-gui-215",
+  "base_commit": "019bc57",
+  "title": "M12: DXGI 1.2 GetParent/GetAdapter Wiring, Sandboxed Winsock AF_UNIX & AF_INET6 Dual-Stack, gui_apps_batch10 (15 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 201 -> 215",
+  "summary": "Fixed DXGI 1.2 parent traversal across d3d12_com.rs and d3d11on12_d2d.rs (IDXGIAdapter::GetParent -> IDXGIFactory2/4, IDXGIOutput::GetParent -> IDXGIAdapter, IDXGISwapChain::GetParent -> IDXGIFactory2/4, IDXGIFactory::GetParent -> E_NOINTERFACE, and D3D11On12 IDXGIDevice::GetParent/GetAdapter), unblocking Koma-0.11.5 past its 'd3d11: DXGI 1.2 is required' gate into D3DCompile. Fixed sandboxed Winsock AF_UNIX stream IPC (socket, bind_unix_path, connect_unix_path, listen, accept, getsockname, closesocket cleanup) plus AF_INET6 dual-stack IPV6_V6ONLY and ::ffff:127.0.0.0/8 loopback handling while keeping external addresses strictly blocked with WSAEHOSTUNREACH; this unblocked FastMarkdownViewer.exe (Apache-2.0) completely from WSAEAFNOSUPPORT (10047) and WSAEINVAL (10022) to full live Wayland rendering. Added 15 sandboxed pure-Rust Win64 (dll, symbol) export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch10.rs (wired into mod.rs and crates/al-runtime/src/linux64_exec/symbol_table.rs), and visually inspected live PNG captures via read_file for 14 new unmodified strictly permissive (MIT / Apache-2.0) Win64 desktop GUI apps on Linux Wayland (7 DXGI + 7 WGL), advancing 201 -> 215. Rejected oneasr.exe after visual inspection showed a blank white frame. Cleaned up all temporary /tmp downloads before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch10.rs",
+    "progress/traces/entry336_hle_dxgi12_ipv6_and_gui_215.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/d3d11on12_d2d.rs",
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/d3d12_com_tests.rs",
+    "crates/al-hle/src/lib.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/winsock_sandbox.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "core_fixes": [
+    {
+      "area": "DXGI 1.2 GetParent and D3D11On12 GetAdapter",
+      "files": [
+        "crates/al-hle/src/d3d12_com.rs",
+        "crates/al-hle/src/d3d11on12_d2d.rs"
+      ],
+      "detail": "Implemented IDXGIAdapter::GetParent (returns IDXGIFactory..7 for factory IIDs), IDXGIOutput::GetParent (returns IDXGIAdapter..4), IDXGISwapChain::GetParent (returns IDXGIFactory..7 instead of S_OK with uninitialized output pointer), IDXGIFactory::GetParent (nulls pointer and returns E_NOINTERFACE), and D3D11On12 IDXGIDevice::GetParent/GetAdapter. Verified Koma-0.11.5-Windows-x64-Portable.exe (MIT) now clears 'd3d11: DXGI 1.2 is required' and proceeds to D3DCompile."
+    },
+    {
+      "area": "Sandboxed Winsock AF_UNIX stream IPC and AF_INET6 dual-stack",
+      "files": [
+        "crates/al-hle/src/winsock_sandbox.rs",
+        "crates/al-hle/src/lib.rs",
+        "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+      ],
+      "detail": "Root-caused FastMarkdownViewer.exe error 10047 (WSAEAFNOSUPPORT) to Rust single-instance AF_UNIX (1) domain socket 'viewer.socket' creation. Added strictly in-memory AF_UNIX SOCK_STREAM support (socket, bind_unix_path, connect_unix_path, bound_unix_path, socket_family, listen, accept, getsockname, closesocket cleanup) with sockaddr_un helpers and symbol_table.rs routing wrappers. Also hardened AF_INET6 dual-stack support (IPPROTO_IPV6, IPV6_V6ONLY default true, IPv4-mapped ::ffff:127.0.0.0/8 loopback detection, and dual-stack bind/connect promotion while keeping external addresses blocked with WSAEHOSTUNREACH)."
+    }
+  ],
+  "win64_exports_added": {
+    "hle_count": 15,
+    "unique_export_names": 14,
+    "symbol_table_entries_added": 15,
+    "exports": [
+      "kernel32.dll!SetDllDirectoryW",
+      "kernel32.dll!GetThreadErrorMode",
+      "gdi32.dll!PatBlt",
+      "user32.dll!GetSysColorBrush",
+      "user32.dll!PostThreadMessageA",
+      "ucrtbase.dll!_statusfp",
+      "msvcrt.dll!_statusfp",
+      "msvcp140.dll!_Lock_shared_ptr_spin_lock",
+      "msvcp140.dll!_Unlock_shared_ptr_spin_lock",
+      "gdiplus.dll!GdipAlloc",
+      "gdiplus.dll!GdipFree",
+      "gdiplus.dll!GdipCreateBitmapFromScan0",
+      "gdiplus.dll!GdipCloneImage",
+      "shell32.dll!ILCombine",
+      "shell32.dll!#25"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 201,
+  "live_rendered_gui_apps_count": 215,
+  "new_live_gui_apps": [
+    {
+      "app": "FastMarkdownViewer-0.2.9-windows-x86_64.exe",
+      "repo": "https://github.com/Quetzalcohuatl/fastmarkdownviewer",
+      "version": "v0.2.9",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "932x778",
+      "png_bytes": 2176299,
+      "sha256": "64354fd65e73bd03d076d29b3ffbd4ba7c6dcf64b1eb29ae2abdbc5d184ccd4c",
+      "visual_audit": "Unblocked by Entry #336 Winsock AF_UNIX stream socket and listen fix. Dark-mode Markdown viewer showing File/Find/Settings bar, heading, Open Markdown file button, privacy line, and keyboard shortcuts."
+    },
+    {
+      "app": "Inca-3.0.0-win-x64-portable.exe",
+      "repo": "https://github.com/RX-7-GTC/inca",
+      "version": "v3.0.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1632x1078",
+      "png_bytes": 264807,
+      "sha256": "53fdb9892aaae36bdb80f9f50154366a49059aa3625c290c7b152271de3de8fb",
+      "visual_audit": "Full 3D modeling suite displaying menu bar, Poly Modeling shelf, perspective grid viewport, Channel Box / Layer Editor, timeline, and MEL command bar."
+    },
+    {
+      "app": "gitcraft.exe",
+      "repo": "https://github.com/Vancete/gitcraft",
+      "version": "v0.4.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1432x938",
+      "png_bytes": 69478,
+      "sha256": "23dac4ea96da33bacf2e8ad57640c427ba3fc021d445c12fc2446c51942c8ffb",
+      "visual_audit": "Dark-mode Git client rendering warning icon, 'Git was not found' prompt, Check again button, and Download git link."
+    },
+    {
+      "app": "laser-level-webcam.exe",
+      "repo": "https://github.com/bhowiebkr/laser-level-webcam",
+      "version": "2.0.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1312x878",
+      "png_bytes": 155931,
+      "sha256": "dd8a05f0ee38c2b951df35428a120a958a07120caa78a92060a60a2797c5a391",
+      "visual_audit": "Dark-mode camera measurement utility showing step tabs (Set up/Wait/Measure/Results), Camera and Orientation controls, annotated orientation diagram, and Profile across the line panel."
+    },
+    {
+      "app": "matlivre.exe",
+      "repo": "https://github.com/campuslivre/matlivre",
+      "version": "v0.2.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1360x860",
+      "png_bytes": 3509993,
+      "sha256": "898d48da298d7c87f26a31ff8973018df63f5fd1b46166c13986a23213145060",
+      "visual_audit": "Light-theme live script notebook displaying toolbar, 'Getting Started with MatLivre', syntax-highlighted matrix and plotting cells, Workspace pane, and Command window."
+    },
+    {
+      "app": "ctdozlite-0.1.8-portable-windows-x86_64.exe",
+      "repo": "https://github.com/ctdoteam1110/ctdozlite",
+      "version": "v0.1.8",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1020x700",
+      "png_bytes": 2142928,
+      "sha256": "a0bc8331ce369aba860b5cc9018702462161e86a601a3a926d1c91c011e27125",
+      "visual_audit": "Dark-mode Vietnamese messaging client rendering logo, login instructions, QR/phone tabs, and QR generation spinner."
+    },
+    {
+      "app": "dlss5oneclick.exe",
+      "repo": "https://github.com/faisalkindi/DLSS5oneclick",
+      "version": "v0.14.40",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1132x858",
+      "png_bytes": 74133,
+      "sha256": "93107fd1763d27093e2902eb33edda3495908db4c7381a7f6e8e5e8c07af7937",
+      "visual_audit": "Dark-mode utility UI showing top navigation bar (Setup/Settings/About), Ready status, version badge, Quick tip banner, search box, Sort: A-Z, Add folder, and Rescan buttons."
+    },
+    {
+      "app": "icy_term-0.9.2-x86_64.exe",
+      "repo": "https://github.com/mkrueger/icy_tools",
+      "version": "IcyTerm0.9.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1032x798",
+      "png_bytes": 63196,
+      "sha256": "d4b4bbd221ac6c01f757b6a245b548bbce2f7a228695d34bf43be78d173ebb18",
+      "visual_audit": "Retro ANSI BBS terminal displaying Dialing Directory toolbar, colorful block-art ICY TERM v0.9.2 banner, 'SESSION STARTED.' output, and ANSI 80x25 status bar."
+    },
+    {
+      "app": "autoshade-gui.exe",
+      "repo": "https://github.com/skymanbp/autoshade",
+      "version": "v1.19.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1400x880",
+      "png_bytes": 3697228,
+      "sha256": "353b95fec9ad015c6da22cf52ef64f91de4fb655dbfd5653947f214ec63e62c8",
+      "visual_audit": "Dark-mode photo editor mode picker showing English/Chinese toggle and four illustrated cards (Landscape, Portraits, Normal, Workshop)."
+    },
+    {
+      "app": "procraft.exe",
+      "repo": "https://github.com/surfrpt1/procraft-old",
+      "version": "v0.11.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1416x939",
+      "png_bytes": 157040,
+      "sha256": "7a3810d29241bf4636e62f5ccde1791b22d2e37f0f7cfe170bbcade4514cd552",
+      "visual_audit": "Digital painting studio displaying top brush/opacity/softness toolbar, Tool and Brushes panels, white canvas, Layers/Time-lapse inspector, and RGB color sliders."
+    },
+    {
+      "app": "llama_cpp_launcher_v0.3.0.exe",
+      "repo": "https://github.com/yihuishou/llama.cpp-launcher",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1301x830",
+      "png_bytes": 3240633,
+      "sha256": "5348aaf20e6ff807447d3f8377e2b0aeadb2b045749ff4f114e4f7f209139d5f",
+      "visual_audit": "Light-theme local inference server launcher rendering sidebar navigation, Server Config cards, download backend toggles, CPU/RAM/GPU/VRAM meters, and Network Host/Port inputs."
+    },
+    {
+      "app": "aircard.exe",
+      "repo": "https://github.com/Lumid-Off/AirCard-Windows",
+      "version": "v1.2.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1032x718",
+      "png_bytes": 2223879,
+      "sha256": "24b5e7e656456a02cdbe7f5a4114eb28ace5d7de539103880e2a2b18e31b1d2d",
+      "visual_audit": "Unblocked by Entry #336 kernel32.dll!SetDllDirectoryW. Dark-mode card skin tool rendering navigation bar, Card Configuration form, Wallet Preview canvas, and device selector footer."
+    },
+    {
+      "app": "anything.exe",
+      "repo": "https://github.com/prash-p/anything",
+      "version": "v0.11.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "companion_dll_count": 0,
+      "resolution": "1212x798",
+      "png_bytes": 89131,
+      "sha256": "be46354eaca117414eb5b0e9366b36a7753b2bb91a80b68230ca0cbbca4c66e9",
+      "visual_audit": "Unblocked by Entry #336 kernel32.dll!GetThreadErrorMode. Light-theme file search utility displaying 'Welcome to Anything', folder index buttons, path input, and status bar."
+    },
+    {
+      "app": "MetadataDecryptor.exe",
+      "repo": "https://github.com/stripesvr/il2cpp-metadata-decryptor",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "500x700",
+      "png_bytes": 1050848,
+      "sha256": "dfda5fd71a76b13512ac4cfe32bc56e945cb23508cabfefd40e862a385780a2a",
+      "visual_audit": "Compact dark-mode utility showing 'Metadata Decryptor' title bar, APK dropzone card, 'Extract the C# code' toggle, and Desktop output path."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "Koma-0.11.5-Windows-x64-Portable.exe",
+      "repo": "https://github.com/Kutius/koma",
+      "detail": "Entry #336 DXGI 1.2 GetParent fix cleared 'd3d11: DXGI 1.2 is required'; now hits al-shader HLSL parser error: shader.hlsl(144,11): error X3000: expected ';', found 'Comma' (crates/al-shader/src/hlsl/parser.rs is outside Entry #336 ownership)."
+    },
+    {
+      "app": "oneasr.exe",
+      "repo": "https://github.com/eclipse005/OneAsr",
+      "detail": "Entry #336 ucrtbase.dll!_statusfp resolved all imports across its 2 companion DLLs and presented a DXGI swapchain, but the captured 1360x760 frame was blank white (not counted)."
+    },
+    {
+      "app": "CactusViewer.exe",
+      "repo": "https://github.com/Wassimulator/CactusViewer",
+      "detail": "Entry #336 gdiplus.dll and shell32.dll!ILCombine (#25) resolved all 201 imports; now hits null-pointer read SIGSEGV at CactusViewer.exe+0x3def3 during init."
+    },
+    {
+      "app": "PaintFE.exe",
+      "repo": "https://github.com/kylejckson/PaintFE",
+      "detail": "Entry #336 gdi32.dll!PatBlt resolved all 332 imports; exits during graphics startup ('Graphics startup failed before the editor could be created')."
+    },
+    {
+      "app": "sorahk.exe",
+      "repo": "https://github.com/llnut/Sorahk",
+      "detail": "Entry #336 user32.dll!GetSysColorBrush and PostThreadMessageA resolved all imports; hits winit 0.30.12 RefCell already borrowed panic during event loop init."
+    }
+  ],
+  "tests_added": [
+    "d3d12_com::tests::entry336_dxgi12_get_parent_and_swapchain1_roundtrip",
+    "winsock_sandbox::tests::entry336_af_unix_ipc_and_ipv6_dual_stack_stay_sandboxed",
+    "win64_os_ext::gui_apps_batch10::tests::entry336_lookup_covers_all_batch10_exports",
+    "win64_os_ext::gui_apps_batch10::tests::entry336_batch10_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 786,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 838,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

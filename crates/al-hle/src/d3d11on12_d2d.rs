@@ -1387,6 +1387,60 @@ static VTBL_D3D11_ON_12_DEVICE: D11VTable<6> = D11VTable([
     d11on12_acquire_wrapped as *const () as *const c_void, // 5: AcquireWrappedResources
 ]);
 
+unsafe fn dxgi_on12_get_parent_impl(
+    this: *mut D3d11D2dComObject,
+    riid: *const Guid,
+    pp_parent: *mut *mut c_void,
+) -> i32 {
+    if pp_parent.is_null() {
+        return E_POINTER;
+    }
+    *pp_parent = ptr::null_mut();
+    let Some(obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let D3d11D2dPayload::DxgiDevice(ref shared) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    let iid = ptr::read_unaligned(riid);
+    if iid == IID_IUNKNOWN
+        || iid == IID_IDXGI_OBJECT
+        || iid == crate::d3d12_com::IID_IDXGI_ADAPTER
+        || iid == crate::d3d12_com::IID_IDXGI_ADAPTER1
+        || iid == crate::d3d12_com::IID_IDXGI_ADAPTER2
+        || iid == crate::d3d12_com::IID_IDXGI_ADAPTER3
+        || iid == crate::d3d12_com::IID_IDXGI_ADAPTER4
+    {
+        *pp_parent = shared.bridge.alloc_dxgi_adapter(1).cast();
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe fn dxgi_on12_get_adapter_impl(
+    this: *mut D3d11D2dComObject,
+    pp_adapter: *mut *mut c_void,
+) -> i32 {
+    if pp_adapter.is_null() {
+        return E_POINTER;
+    }
+    *pp_adapter = ptr::null_mut();
+    let Some(obj) = valid_d11_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let D3d11D2dPayload::DxgiDevice(ref shared) = obj.payload else {
+        return E_INVALIDARG;
+    };
+    *pp_adapter = shared.bridge.alloc_dxgi_adapter(1).cast();
+    S_OK
+}
+
+d11_com_fn!(dxgi_on12_get_parent(this: *mut D3d11D2dComObject, riid: *const Guid, pp: *mut *mut c_void) -> i32 => dxgi_on12_get_parent_impl);
+d11_com_fn!(dxgi_on12_get_adapter(this: *mut D3d11D2dComObject, pp: *mut *mut c_void) -> i32 => dxgi_on12_get_adapter_impl);
+
 static VTBL_DXGI_DEVICE: D11VTable<18> = D11VTable([
     qi(),
     ar(),
@@ -1394,18 +1448,18 @@ static VTBL_DXGI_DEVICE: D11VTable<18> = D11VTable([
     s_hr(),
     s_hr(),
     s_hr(),
-    s_ni(), // 0..6: IDXGIObject
-    s_ni(), // 7: GetAdapter
-    s_ni(), // 8: CreateSurface
-    s_hr(), // 9: QueryResourceResidency
-    s_hr(), // 10: SetGPUThreadPriority
-    s_hr(), // 11: GetGPUThreadPriority
-    s_hr(), // 12: IDXGIDevice1::SetMaximumFrameLatency
-    s_hr(), // 13: IDXGIDevice1::GetMaximumFrameLatency
-    s_hr(), // 14: IDXGIDevice2::OfferResources
-    s_hr(), // 15: IDXGIDevice2::ReclaimResources
-    s_hr(), // 16: IDXGIDevice2::EnqueueSetEvent
-    s_vd(), // 17: IDXGIDevice3::Trim
+    dxgi_on12_get_parent as *const () as *const c_void, // 6: GetParent
+    dxgi_on12_get_adapter as *const () as *const c_void, // 7: GetAdapter
+    s_ni(),                                             // 8: CreateSurface
+    s_hr(),                                             // 9: QueryResourceResidency
+    s_hr(),                                             // 10: SetGPUThreadPriority
+    s_hr(),                                             // 11: GetGPUThreadPriority
+    s_hr(),                                             // 12: IDXGIDevice1::SetMaximumFrameLatency
+    s_hr(),                                             // 13: IDXGIDevice1::GetMaximumFrameLatency
+    s_hr(),                                             // 14: IDXGIDevice2::OfferResources
+    s_hr(),                                             // 15: IDXGIDevice2::ReclaimResources
+    s_hr(),                                             // 16: IDXGIDevice2::EnqueueSetEvent
+    s_vd(),                                             // 17: IDXGIDevice3::Trim
 ]);
 
 static VTBL_D3D11_DEVICE_CONTEXT: D11VTable<115> = {

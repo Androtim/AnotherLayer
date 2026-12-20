@@ -25,8 +25,9 @@ pub const INVALID_SOCKET: u64 = u64::MAX;
 /// Standard Winsock error return value (`-1`).
 pub const SOCKET_ERROR: i32 = -1;
 
-/// Address families (`AF_UNSPEC`, `AF_INET`, `AF_INET6`).
+/// Address families (`AF_UNSPEC`, `AF_UNIX`, `AF_INET`, `AF_INET6`).
 pub const AF_UNSPEC: i32 = 0;
+pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
 pub const AF_INET6: i32 = 23;
 
@@ -34,10 +35,14 @@ pub const AF_INET6: i32 = 23;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 
-/// Protocols (`IPPROTO_IP`, `IPPROTO_TCP`, `IPPROTO_UDP`).
+/// Protocols (`IPPROTO_IP`, `IPPROTO_TCP`, `IPPROTO_UDP`, `IPPROTO_IPV6`).
 pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
+
+/// IPv6 socket option constants (ws2ipdef.h).
+pub const IPV6_V6ONLY: i32 = 27;
 
 /// Winsock error codes (WinError.h / Winsock2 specification).
 pub const WSA_SUCCESS: i32 = 0;
@@ -101,7 +106,7 @@ impl SandboxSockAddr {
         match self {
             Self::V4 { ip, .. } => ip[0] == 127,
             Self::V6 { ip, .. } => {
-                ip[0] == 0
+                (ip[0] == 0
                     && ip[1] == 0
                     && ip[2] == 0
                     && ip[3] == 0
@@ -116,8 +121,59 @@ impl SandboxSockAddr {
                     && ip[12] == 0
                     && ip[13] == 0
                     && ip[14] == 0
-                    && ip[15] == 1
+                    && ip[15] == 1)
+                    || (ip[0] == 0
+                        && ip[1] == 0
+                        && ip[2] == 0
+                        && ip[3] == 0
+                        && ip[4] == 0
+                        && ip[5] == 0
+                        && ip[6] == 0
+                        && ip[7] == 0
+                        && ip[8] == 0
+                        && ip[9] == 0
+                        && ip[10] == 0xff
+                        && ip[11] == 0xff
+                        && ip[12] == 127)
             }
+        }
+    }
+
+    /// Returns the embedded IPv4 address if this is an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+    #[must_use]
+    pub const fn to_ipv4_mapped(self) -> Option<[u8; 4]> {
+        match self {
+            Self::V6 { ip, .. }
+                if ip[0] == 0
+                    && ip[1] == 0
+                    && ip[2] == 0
+                    && ip[3] == 0
+                    && ip[4] == 0
+                    && ip[5] == 0
+                    && ip[6] == 0
+                    && ip[7] == 0
+                    && ip[8] == 0
+                    && ip[9] == 0
+                    && ip[10] == 0xff
+                    && ip[11] == 0xff =>
+            {
+                Some([ip[12], ip[13], ip[14], ip[15]])
+            }
+            _ => None,
+        }
+    }
+
+    /// Promotes an IPv4 address to its IPv4-mapped IPv6 form (`::ffff:a.b.c.d`).
+    #[must_use]
+    pub const fn to_v6_mapped(self) -> Self {
+        match self {
+            Self::V4 { ip, port } => Self::V6 {
+                ip: [
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3],
+                ],
+                port,
+            },
+            Self::V6 { .. } => self,
         }
     }
 
@@ -227,9 +283,47 @@ struct LoopbackTcpPipe {
     closed: AtomicBool,
 }
 
+/// Parses a Win32 `sockaddr_un` (`AF_UNIX = 1`, `sun_path[108]`) into a normalized UTF-8 key.
+#[must_use]
+pub fn parse_sockaddr_un_path(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let family = i32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    if family != AF_UNIX {
+        return None;
+    }
+    let path_bytes = &bytes[2..bytes.len().min(110)];
+    let trimmed = if let Some(nul) = path_bytes.iter().position(|&b| b == 0) {
+        &path_bytes[..nul]
+    } else {
+        path_bytes
+    };
+    Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
+/// Writes a Win32 `sockaddr_un` (`AF_UNIX = 1`, `sun_path[108]`) into `out`, returning bytes written.
+#[must_use]
+pub fn write_sockaddr_un_path(out: &mut [u8], path: &str) -> Option<usize> {
+    if out.len() < 2 {
+        return None;
+    }
+    let raw = path.as_bytes();
+    let max_path = out.len().saturating_sub(2).min(108);
+    let copy_len = raw.len().min(max_path.saturating_sub(1));
+    let total = (2 + copy_len + 1).min(out.len());
+    out[..total].fill(0);
+    out[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    if copy_len > 0 && 2 + copy_len <= out.len() {
+        out[2..2 + copy_len].copy_from_slice(&raw[..copy_len]);
+    }
+    Some(total)
+}
+
 #[derive(Debug, Clone)]
 struct PendingTcpAccept {
     peer_addr: SandboxSockAddr,
+    peer_unix_path: Option<String>,
     server_rx: Arc<LoopbackTcpPipe>,
     server_tx: Arc<LoopbackTcpPipe>,
 }
@@ -240,11 +334,13 @@ struct SandboxSocketState {
     sock_type: i32,
     _protocol: i32,
     bound_addr: Option<SandboxSockAddr>,
+    unix_path: Option<String>,
     owns_port_binding: bool,
     connected_peer: Option<SandboxSockAddr>,
     non_blocking: bool,
     listening: bool,
     connect_failed: bool,
+    ipv6_v6only: bool,
     accept_queue: VecDeque<PendingTcpAccept>,
     rx_stream: Option<Arc<LoopbackTcpPipe>>,
     tx_stream: Option<Arc<LoopbackTcpPipe>>,
@@ -257,6 +353,7 @@ struct WinsockInner {
     wsa_refcount: u32,
     sockets: BTreeMap<u64, SandboxSocketState>,
     bound_ports: BTreeSet<(i32, i32, u16)>,
+    bound_unix_paths: BTreeSet<String>,
     next_ephemeral_port: u16,
     sockets_created: u64,
     sockets_closed: u64,
@@ -369,20 +466,33 @@ impl WinsockSandbox {
             self.set_last_error(WSANOTINITIALISED);
             return INVALID_SOCKET;
         }
-        if !matches!(af, AF_INET | AF_INET6) {
+        if !matches!(af, AF_UNIX | AF_INET | AF_INET6) {
             self.set_last_error(WSAEAFNOSUPPORT);
             return INVALID_SOCKET;
         }
-        if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM) {
+        if af == AF_UNIX {
+            if sock_type != SOCK_STREAM {
+                self.set_last_error(WSAEINVAL);
+                return INVALID_SOCKET;
+            }
+        } else if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM) {
             self.set_last_error(WSAEINVAL);
             return INVALID_SOCKET;
         }
-        let resolved_proto = match (sock_type, protocol) {
-            (SOCK_STREAM, IPPROTO_IP | IPPROTO_TCP) => IPPROTO_TCP,
-            (SOCK_DGRAM, IPPROTO_IP | IPPROTO_UDP) => IPPROTO_UDP,
-            _ => {
+        let resolved_proto = if af == AF_UNIX {
+            if protocol != 0 {
                 self.set_last_error(WSAEINVAL);
                 return INVALID_SOCKET;
+            }
+            0
+        } else {
+            match (sock_type, protocol) {
+                (SOCK_STREAM, IPPROTO_IP | IPPROTO_TCP) => IPPROTO_TCP,
+                (SOCK_DGRAM, IPPROTO_IP | IPPROTO_UDP) => IPPROTO_UDP,
+                _ => {
+                    self.set_last_error(WSAEINVAL);
+                    return INVALID_SOCKET;
+                }
             }
         };
 
@@ -394,11 +504,13 @@ impl WinsockSandbox {
                 sock_type,
                 _protocol: resolved_proto,
                 bound_addr: None,
+                unix_path: None,
                 owns_port_binding: false,
                 connected_peer: None,
                 non_blocking: false,
                 listening: false,
                 connect_failed: false,
+                ipv6_v6only: true,
                 accept_queue: VecDeque::new(),
                 rx_stream: None,
                 tx_stream: None,
@@ -437,6 +549,9 @@ impl WinsockSandbox {
                 g.bound_ports
                     .remove(&(state.family, state.sock_type, bound.port()));
             }
+            if let Some(path) = state.unix_path {
+                g.bound_unix_paths.remove(&path);
+            }
         }
         g.sockets_closed += 1;
         self.cv.notify_all();
@@ -464,6 +579,12 @@ impl WinsockSandbox {
             self.set_last_error(WSAEINVAL);
             return SOCKET_ERROR;
         }
+        let addr =
+            if existing.family == AF_INET6 && !existing.ipv6_v6only && addr.family() == AF_INET {
+                addr.to_v6_mapped()
+            } else {
+                addr
+            };
         if existing.family != addr.family() {
             self.set_last_error(WSAEAFNOSUPPORT);
             return SOCKET_ERROR;
@@ -536,6 +657,132 @@ impl WinsockSandbox {
         WSA_SUCCESS
     }
 
+    /// `bind` shim for sandboxed local `AF_UNIX` stream sockets (no host filesystem socket created).
+    pub fn bind_unix_path(&self, sock: u64, path: &str, recorder: &FlightRecorder) -> i32 {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "bind", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return SOCKET_ERROR;
+        }
+        let Some(existing) = g.sockets.get(&sock).cloned() else {
+            self.set_last_error(WSAENOTSOCK);
+            return SOCKET_ERROR;
+        };
+        if existing.bound_addr.is_some() || existing.unix_path.is_some() {
+            self.set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+        if existing.family != AF_UNIX {
+            self.set_last_error(WSAEAFNOSUPPORT);
+            return SOCKET_ERROR;
+        }
+        let key = if path.is_empty() {
+            format!("@anon-{sock}")
+        } else {
+            path.to_owned()
+        };
+        if g.bound_unix_paths.contains(&key) {
+            self.set_last_error(WSAEADDRINUSE);
+            return SOCKET_ERROR;
+        }
+        g.bound_unix_paths.insert(key.clone());
+        if let Some(st) = g.sockets.get_mut(&sock) {
+            st.unix_path = Some(key);
+            st.owns_port_binding = true;
+        }
+        g.loopback_binds += 1;
+        self.set_last_error(WSA_SUCCESS);
+        WSA_SUCCESS
+    }
+
+    /// Returns the bound `AF_UNIX` path for a sandbox socket, if any.
+    #[must_use]
+    pub fn bound_unix_path(&self, sock: u64) -> Option<String> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sockets.get(&sock).and_then(|s| s.unix_path.clone())
+    }
+
+    /// Returns the address family of a live sandbox socket, if valid.
+    #[must_use]
+    pub fn socket_family(&self, sock: u64) -> Option<i32> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sockets.get(&sock).map(|s| s.family)
+    }
+
+    /// `connect` shim for sandboxed local `AF_UNIX` stream sockets (strictly in-memory).
+    pub fn connect_unix_path(&self, sock: u64, path: &str, recorder: &FlightRecorder) -> i32 {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "connect", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return SOCKET_ERROR;
+        }
+        let Some(existing) = g.sockets.get(&sock).cloned() else {
+            self.set_last_error(WSAENOTSOCK);
+            return SOCKET_ERROR;
+        };
+        if existing.family != AF_UNIX {
+            self.set_last_error(WSAEAFNOSUPPORT);
+            return SOCKET_ERROR;
+        }
+        let listener_id = g
+            .sockets
+            .iter()
+            .find(|(_, st)| {
+                st.listening && st.family == AF_UNIX && st.unix_path.as_deref() == Some(path)
+            })
+            .map(|(&id, _)| id);
+        if let Some(lid) = listener_id {
+            let c2s = Arc::new(LoopbackTcpPipe::default());
+            let s2c = Arc::new(LoopbackTcpPipe::default());
+            let cli_addr = SandboxSockAddr::V4 {
+                ip: [127, 0, 0, 1],
+                port: 0,
+            };
+            if let Some(listener) = g.sockets.get_mut(&lid) {
+                listener.accept_queue.push_back(PendingTcpAccept {
+                    peer_addr: cli_addr,
+                    peer_unix_path: existing.unix_path.clone(),
+                    server_rx: Arc::clone(&c2s),
+                    server_tx: Arc::clone(&s2c),
+                });
+            }
+            if let Some(cli) = g.sockets.get_mut(&sock) {
+                cli.connected_peer = Some(cli_addr);
+                cli.rx_stream = Some(s2c);
+                cli.tx_stream = Some(c2s);
+                cli.connect_failed = false;
+            }
+            g.loopback_connects += 1;
+            self.cv.notify_all();
+            self.set_last_error(WSA_SUCCESS);
+            return WSA_SUCCESS;
+        }
+        if existing.non_blocking {
+            if let Some(cli) = g.sockets.get_mut(&sock) {
+                cli.connect_failed = true;
+            }
+            self.cv.notify_all();
+            self.set_last_error(WSAEWOULDBLOCK);
+            return SOCKET_ERROR;
+        }
+        self.set_last_error(WSAECONNREFUSED);
+        SOCKET_ERROR
+    }
+
     /// `connect(s, name, namelen)` shim: permits loopback (`127.0.0.0/8`, `::1`) simulation only
     /// and returns `WSAEHOSTUNREACH` (`10065`) for any external address.
     pub fn connect(&self, sock: u64, addr: SandboxSockAddr, recorder: &FlightRecorder) -> i32 {
@@ -552,6 +799,12 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        let addr =
+            if existing.family == AF_INET6 && !existing.ipv6_v6only && addr.family() == AF_INET {
+                addr.to_v6_mapped()
+            } else {
+                addr
+            };
         if existing.family != addr.family() {
             self.set_last_error(WSAEAFNOSUPPORT);
             return SOCKET_ERROR;
@@ -566,13 +819,19 @@ impl WinsockSandbox {
 
         if existing.sock_type == SOCK_STREAM {
             let target_port = addr.port();
+            let target_is_v4_mapped = addr.to_ipv4_mapped().is_some();
             let listener_id = g
                 .sockets
                 .iter()
                 .find(|(_, st)| {
-                    st.listening
-                        && st.family == existing.family
-                        && st.bound_addr.is_some_and(|b| b.port() == target_port)
+                    if !st.listening || !st.bound_addr.is_some_and(|b| b.port() == target_port) {
+                        return false;
+                    }
+                    st.family == existing.family
+                        || (existing.family == AF_INET6
+                            && target_is_v4_mapped
+                            && st.family == AF_INET)
+                        || (existing.family == AF_INET && st.family == AF_INET6 && !st.ipv6_v6only)
                 })
                 .map(|(&id, _)| id);
             if let Some(lid) = listener_id {
@@ -593,6 +852,7 @@ impl WinsockSandbox {
                 if let Some(listener) = g.sockets.get_mut(&lid) {
                     listener.accept_queue.push_back(PendingTcpAccept {
                         peer_addr: cli_addr,
+                        peer_unix_path: None,
                         server_rx: Arc::clone(&c2s),
                         server_tx: Arc::clone(&s2c),
                     });
@@ -642,7 +902,7 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
-        if st.sock_type != SOCK_STREAM || st.bound_addr.is_none() {
+        if st.sock_type != SOCK_STREAM || (st.bound_addr.is_none() && st.unix_path.is_none()) {
             self.set_last_error(WSAEINVAL);
             return SOCKET_ERROR;
         }
@@ -692,13 +952,15 @@ impl WinsockSandbox {
                     SandboxSocketState {
                         family,
                         sock_type: SOCK_STREAM,
-                        _protocol: IPPROTO_TCP,
+                        _protocol: if family == AF_UNIX { 0 } else { IPPROTO_TCP },
                         bound_addr,
+                        unix_path: p.peer_unix_path,
                         owns_port_binding: false,
                         connected_peer: Some(p.peer_addr),
                         non_blocking: false,
                         listening: false,
                         connect_failed: false,
+                        ipv6_v6only: true,
                         accept_queue: VecDeque::new(),
                         rx_stream: Some(p.server_rx),
                         tx_stream: Some(p.server_tx),
@@ -1321,6 +1583,10 @@ impl WinsockSandbox {
             self.set_last_error(WSAENOTSOCK);
             return SOCKET_ERROR;
         };
+        if level == IPPROTO_IPV6 && optname == IPV6_V6ONLY && val.len() >= 4 {
+            let v = i32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+            st.ipv6_v6only = v != 0;
+        }
         st.sock_opts.insert((level, optname), val.to_vec());
         self.set_last_error(WSA_SUCCESS);
         WSA_SUCCESS
@@ -1361,6 +1627,8 @@ impl WinsockSandbox {
             err.to_le_bytes().to_vec()
         } else if level == SOL_SOCKET && optname == SO_TYPE {
             st.sock_type.to_le_bytes().to_vec()
+        } else if level == IPPROTO_IPV6 && optname == IPV6_V6ONLY {
+            i32::from(st.ipv6_v6only).to_le_bytes().to_vec()
         } else {
             0i32.to_le_bytes().to_vec()
         };
@@ -1735,5 +2003,86 @@ mod tests {
         .unwrap();
         assert_eq!(bg_err, WSAENOTCONN);
         assert_eq!(ws.get_last_error(), WSAEWOULDBLOCK);
+    }
+
+    #[test]
+    fn entry336_af_unix_ipc_and_ipv6_dual_stack_stay_sandboxed() {
+        let ws = WinsockSandbox::new();
+        let rec = test_recorder();
+        ws.wsa_startup(0x0202, &rec).unwrap();
+
+        // 1. AF_UNIX stream socket lifecycle (bind, listen, connect, accept, send/recv, close).
+        let srv = ws.socket(AF_UNIX, SOCK_STREAM, 0, &rec);
+        assert_ne!(srv, INVALID_SOCKET);
+        assert_eq!(ws.socket_family(srv), Some(AF_UNIX));
+        assert_eq!(ws.bind_unix_path(srv, "viewer.socket", &rec), WSA_SUCCESS);
+        assert_eq!(ws.listen(srv, 4, &rec), WSA_SUCCESS);
+        assert_eq!(ws.bound_unix_path(srv).as_deref(), Some("viewer.socket"));
+
+        // Duplicate bind must return WSAEADDRINUSE.
+        let dup = ws.socket(AF_UNIX, SOCK_STREAM, 0, &rec);
+        assert_eq!(ws.bind_unix_path(dup, "viewer.socket", &rec), SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), WSAEADDRINUSE);
+        assert_eq!(ws.closesocket(dup, &rec), WSA_SUCCESS);
+
+        let cli = ws.socket(AF_UNIX, SOCK_STREAM, 0, &rec);
+        assert_eq!(
+            ws.connect_unix_path(cli, "viewer.socket", &rec),
+            WSA_SUCCESS
+        );
+        let (acc, _) = ws.accept(srv, &rec).unwrap();
+        assert_eq!(ws.send(cli, b"open-md", &rec), 7);
+        assert_eq!(ws.recv(acc, 64, &rec), Ok(b"open-md".to_vec()));
+        assert_eq!(ws.closesocket(acc, &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(cli, &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(srv, &rec), WSA_SUCCESS);
+
+        // sockaddr_un roundtrip.
+        let mut raw_un = [0u8; 110];
+        let written = write_sockaddr_un_path(&mut raw_un, "viewer.socket").unwrap();
+        assert_eq!(
+            parse_sockaddr_un_path(&raw_un[..written]).as_deref(),
+            Some("viewer.socket")
+        );
+
+        // 2. AF_INET6 dual-stack with IPV6_V6ONLY = 0 accepts loopback IPv4 and blocks external IPv4.
+        let s6 = ws.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.get_sock_opt(s6, IPPROTO_IPV6, IPV6_V6ONLY, &rec),
+            Ok(1i32.to_le_bytes().to_vec())
+        );
+        // With IPV6_V6ONLY = 1 (default), IPv4 bind returns WSAEAFNOSUPPORT.
+        let v4_lo = SandboxSockAddr::ipv4([127, 0, 0, 1], 45678);
+        assert_eq!(ws.bind(s6, v4_lo, &rec), SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), WSAEAFNOSUPPORT);
+
+        // Enable dual-stack (IPV6_V6ONLY = 0).
+        assert_eq!(
+            ws.set_sock_opt(s6, IPPROTO_IPV6, IPV6_V6ONLY, &0i32.to_le_bytes(), &rec),
+            WSA_SUCCESS
+        );
+        let v4_ext = SandboxSockAddr::ipv4([8, 8, 8, 8], 443);
+        assert_eq!(ws.connect(s6, v4_ext, &rec), SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), WSAEHOSTUNREACH);
+
+        assert_eq!(ws.bind(s6, v4_lo, &rec), WSA_SUCCESS);
+        assert_eq!(ws.listen(s6, 2, &rec), WSA_SUCCESS);
+        let c4 = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(c4, v4_lo, &rec), WSA_SUCCESS);
+        let (acc6, _) = ws.accept(s6, &rec).unwrap();
+        assert_eq!(ws.closesocket(acc6, &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(c4, &rec), WSA_SUCCESS);
+        assert_eq!(ws.closesocket(s6, &rec), WSA_SUCCESS);
+
+        // Direct ::ffff:127.0.0.1 is recognized as loopback; ::ffff:8.8.8.8 is blocked.
+        assert!(SandboxSockAddr::ipv6(
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1],
+            80
+        )
+        .is_loopback());
+        assert!(
+            !SandboxSockAddr::ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8], 80)
+                .is_loopback()
+        );
     }
 }

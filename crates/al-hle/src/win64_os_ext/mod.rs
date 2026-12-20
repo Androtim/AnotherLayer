@@ -71,6 +71,7 @@ pub mod godot_msvcrt_gdi_final;
 pub mod godot_user32_batch6;
 pub mod godot_user32_final_a_m;
 pub mod godot_user32_final_n_z;
+pub mod gui_apps_batch10;
 pub mod gui_apps_batch2;
 pub mod gui_apps_batch3;
 pub mod gui_apps_batch4;
@@ -1586,6 +1587,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| gui_apps_batch7::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch8::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch9::classify_export(&canonical, name))
+            .or_else(|| gui_apps_batch10::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1654,7 +1656,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch5::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
             wgl_linux_bridge::lookup_export(&canonical, sym_name)
                 .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
@@ -1687,6 +1690,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1797,6 +1801,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1897,7 +1902,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
             .or_else(|| msvcp140_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch9::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name)),
         "wtsapi32.dll" => cli_batch17_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "msimg32.dll"
@@ -1909,7 +1915,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         | "prntvpt.dll"
         | "windows.data.pdf.dll" => gui_apps_batch2::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name)),
         "api-ms-win-core-path-l1-1-0.dll" | "icuuc.dll" | "winusb.dll" => {
             gui_apps_batch6::lookup_export(&canonical, sym_name)
         }
