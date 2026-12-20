@@ -4050,6 +4050,34 @@ impl D3d12VkExecutor {
         Ok(buf)
     }
 
+    /// Allocates a transient storage + indirect buffer retired with the current batch's fence.
+    pub(super) fn alloc_transient_indirect_storage_buffer(
+        &mut self,
+        needed: u64,
+    ) -> Result<(VkBuffer, u64), AlError> {
+        let alloc_bytes = needed.max(256);
+        let usage =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | super::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        let preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let (buf, mem) =
+            self.vk_dev
+                .create_buffer_with_memory(alloc_bytes, usage, preferred, fallback)?;
+        self.inline_ubo_bufs.push(GpuBufferRes {
+            buffer: buf,
+            memory: mem,
+            memory_offset: 0,
+            memory_size: alloc_bytes,
+            owns_memory: true,
+            size_bytes: alloc_bytes,
+            host_visible: false,
+            mapped_addr: 0,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
+        });
+        Ok((buf, alloc_bytes))
+    }
+
     pub(super) fn alloc_inline_ubo_slice(
         &mut self,
         words: &[u32],

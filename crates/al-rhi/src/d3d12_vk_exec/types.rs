@@ -1424,6 +1424,16 @@ pub enum D3d12ExecCommand {
         arg_buf_id: u64,
         arg_offset: u64,
     },
+    DispatchIndirectCounted {
+        pso_id: u64,
+        bindings: Vec<D3d12ExecBoundSlot>,
+        arg_buf_id: u64,
+        arg_offset: u64,
+        count_buf_id: Option<u64>,
+        count_offset: u64,
+        max_count: u32,
+        stride: u32,
+    },
     DispatchMesh {
         pso_id: u64,
         bindings: Vec<D3d12ExecBoundSlot>,

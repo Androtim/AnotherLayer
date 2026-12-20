@@ -150,6 +150,7 @@ pub struct D3d12VkExecutor {
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
+    dispatch_count_preclamp: Option<indirect::DispatchCountPreclampPipe>,
     inline_ubo_bufs: Vec<GpuBufferRes>,
     inline_ubo_active_chunks: Vec<InlineUboChunk>,
     inline_ubo_free_chunks: Vec<InlineUboChunk>,
@@ -324,6 +325,7 @@ impl D3d12VkExecutor {
             gfx_pso_data: BTreeMap::new(),
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
+            dispatch_count_preclamp: None,
             inline_ubo_bufs: Vec::new(),
             inline_ubo_active_chunks: Vec::new(),
             inline_ubo_free_chunks: Vec::new(),
@@ -956,6 +958,7 @@ impl D3d12VkExecutor {
                 match cmd {
                     D3d12ExecCommand::Dispatch { bindings, .. }
                     | D3d12ExecCommand::DispatchIndirect { bindings, .. }
+                    | D3d12ExecCommand::DispatchIndirectCounted { bindings, .. }
                     | D3d12ExecCommand::DrawInstanced { bindings, .. }
                     | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
                     | D3d12ExecCommand::DrawIndirect { bindings, .. }
@@ -1210,6 +1213,28 @@ impl D3d12VkExecutor {
                         budget.add_fallback_slots(bindings);
                     }
                 }
+                D3d12ExecCommand::DispatchIndirectCounted {
+                    pso_id,
+                    bindings,
+                    count_buf_id,
+                    ..
+                } => {
+                    if let Some(cp) = self.cmp_pipelines.get(pso_id) {
+                        if !cp.layout.uses_push_descriptor {
+                            budget.add_layout(
+                                cp.layout.descriptor_counts,
+                                cp.layout.uses_update_after_bind,
+                            );
+                        }
+                    } else {
+                        budget.add_fallback_slots(bindings);
+                    }
+                    if count_buf_id.is_some_and(|id| id != 0) {
+                        budget.set_count = budget.set_count.saturating_add(1);
+                        budget.ssbo_cnt = budget.ssbo_cnt.saturating_add(3);
+                        budget.ubo_cnt = budget.ubo_cnt.saturating_add(1);
+                    }
+                }
                 D3d12ExecCommand::TraceRays {
                     pso_id, bindings, ..
                 }
@@ -1458,6 +1483,12 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_shader_module)(dev, cp.shader, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, cp.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, cp.layout.set_layout, ptr::null());
+            }
+            if let Some(pc) = self.dispatch_count_preclamp.take() {
+                (dfns.destroy_pipeline)(dev, pc.pipeline, ptr::null());
+                (dfns.destroy_shader_module)(dev, pc.shader, ptr::null());
+                (dfns.destroy_pipeline_layout)(dev, pc.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, pc.set_layout, ptr::null());
             }
             for rp in self.rt_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, rp.pipeline, ptr::null());

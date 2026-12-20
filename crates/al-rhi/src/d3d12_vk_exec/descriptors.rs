@@ -2006,36 +2006,11 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn allocate_and_write_descriptor_set_cached(
-        &mut self,
+    pub(super) fn alloc_single_descriptor_set(
+        &self,
         pool_state: &mut BatchDescPoolState,
         set_layout: VkDescriptorSetLayout,
-        binding_defs: &[(u32, u32, u32)],
-        provided: &[D3d12ExecBoundSlot],
-        storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
-        binding_counts: Option<&BTreeMap<u32, u32>>,
-        scratch: &mut DescriptorWriteScratch,
-        dset_cache: Option<&mut BatchDsetCache>,
     ) -> Result<VkDescriptorSet, AlError> {
-        if binding_defs.is_empty() {
-            return Ok(VK_NULL_HANDLE);
-        }
-        self.resolve_descriptor_infos_into_scratch(
-            scratch,
-            binding_defs,
-            provided,
-            storage_image_kinds,
-            binding_counts,
-        )?;
-        if let Some(cache) = &dset_cache {
-            if let Some(cached) = cache.lookup(set_layout, &scratch.infos) {
-                if let Some(prof) = self.profiler.as_mut() {
-                    prof.counters.bind_dset_cached_reused += 1;
-                }
-                return Ok(cached);
-            }
-        }
         if pool_state.active_pool == VK_NULL_HANDLE {
             let growth = BatchDescriptorPoolBudget {
                 set_count: pool_state.budget.set_count.max(16),
@@ -2066,8 +2041,6 @@ impl D3d12VkExecutor {
         if crate::pso_cache::is_pool_exhaustion_vk_result(alloc_res)
             && pool_state.overflow_pools.len() < MAX_OVERFLOW_DESC_POOLS_PER_BATCH
         {
-            // Grow a bounded overflow descriptor pool chunk on VK_ERROR_OUT_OF_POOL_MEMORY
-            // or VK_ERROR_FRAGMENTED_POOL (-12), keeping the prior pool alive until fence retire.
             let next_sets = pool_state.budget.set_count.max(16).saturating_mul(2);
             let growth = BatchDescriptorPoolBudget {
                 set_count: next_sets,
@@ -2099,6 +2072,40 @@ impl D3d12VkExecutor {
                 format!("vkAllocateDescriptorSets failed: {alloc_res}"),
             ));
         }
+        Ok(dset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn allocate_and_write_descriptor_set_cached(
+        &mut self,
+        pool_state: &mut BatchDescPoolState,
+        set_layout: VkDescriptorSetLayout,
+        binding_defs: &[(u32, u32, u32)],
+        provided: &[D3d12ExecBoundSlot],
+        storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
+        binding_counts: Option<&BTreeMap<u32, u32>>,
+        scratch: &mut DescriptorWriteScratch,
+        dset_cache: Option<&mut BatchDsetCache>,
+    ) -> Result<VkDescriptorSet, AlError> {
+        if binding_defs.is_empty() {
+            return Ok(VK_NULL_HANDLE);
+        }
+        self.resolve_descriptor_infos_into_scratch(
+            scratch,
+            binding_defs,
+            provided,
+            storage_image_kinds,
+            binding_counts,
+        )?;
+        if let Some(cache) = &dset_cache {
+            if let Some(cached) = cache.lookup(set_layout, &scratch.infos) {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.bind_dset_cached_reused += 1;
+                }
+                return Ok(cached);
+            }
+        }
+        let dset = self.alloc_single_descriptor_set(pool_state, set_layout)?;
         build_writes_from_scratch(scratch, dset);
         if !scratch.writes.is_empty() {
             if let Some(prof) = self.profiler.as_mut() {

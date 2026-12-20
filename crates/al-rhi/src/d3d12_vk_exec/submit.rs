@@ -3770,6 +3770,120 @@ impl D3d12VkExecutor {
                     compute_dispatches += 1;
                     wrote_gpu_work = true;
                 }
+                D3d12ExecCommand::DispatchIndirectCounted {
+                    pso_id,
+                    bindings,
+                    arg_buf_id,
+                    arg_offset,
+                    count_buf_id,
+                    count_offset,
+                    max_count,
+                    stride,
+                } => {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.dispatches += 1;
+                    }
+                    if in_render_pass {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_dispatch += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.begin_span(
+                            self.fns.cmd_write_timestamp,
+                            vk_cmd,
+                            ProfSpanKind::Compute { pso_id: *pso_id },
+                        );
+                    }
+                    let prepared = self.prepare_dispatch_indirect_counted(
+                        vk_cmd,
+                        batch_pool,
+                        *arg_buf_id,
+                        *arg_offset,
+                        *count_buf_id,
+                        *count_offset,
+                        *max_count,
+                        *stride,
+                        &mut vk_barriers,
+                    )?;
+                    if count_buf_id.is_some_and(|id| id != 0) && prepared.is_some() {
+                        last_cmp_pipe = VK_NULL_HANDLE;
+                        last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                        last_cmp_dset_key = None;
+                    }
+                    if let Some((indirect_vk, indirect_base, count, eff_stride)) = prepared {
+                        srv_ids_scratch.clear();
+                        for_each_srv_texture_id(bindings, |id| srv_ids_scratch.push(id));
+                        uav_ids_scratch.clear();
+                        for_each_storage_image_id(bindings, |id| uav_ids_scratch.push(id));
+                        for id in srv_ids_scratch.iter().chain(uav_ids_scratch.iter()) {
+                            self.flush_pending_clears_for_id(
+                                vk_cmd,
+                                queue_kind,
+                                *id,
+                                &mut pending_qfots,
+                                &mut pending_rtv_clears,
+                                &mut pending_dsv_clears,
+                                &mut vk_barriers,
+                                &mut wrote_gpu_work,
+                            );
+                        }
+                        let pred_buf_id = cur_predication.map(|(id, _, _)| id);
+                        let indirect_barrier_id = if count_buf_id.is_some_and(|id| id != 0) {
+                            None
+                        } else {
+                            Some(*arg_buf_id)
+                        };
+                        self.bind_compute_pso_and_descriptors(
+                            vk_cmd,
+                            queue_kind,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            indirect_barrier_id,
+                            pred_buf_id,
+                            &mut pending_qfots,
+                            &mut last_cmp_pipe,
+                            &mut last_cmp_dset,
+                            &mut last_cmp_dset_key,
+                            &mut desc_scratch,
+                            &mut dset_cache,
+                            &mut srv_ids_scratch,
+                            &mut uav_ids_scratch,
+                            &mut buf_hazards_scratch,
+                            &mut vk_barriers,
+                        )?;
+                        self.flush_deferred_pipeline_stats_for_dispatch(
+                            vk_cmd,
+                            &mut pre_reset_unused,
+                            &mut deferred_occlusion_begins,
+                            &mut active_occlusion_queries,
+                        );
+                        let pred_active =
+                            self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
+                        for i in 0..count {
+                            let off = indirect_base + u64::from(i) * u64::from(eff_stride);
+                            unsafe {
+                                (self.fns.cmd_dispatch_indirect)(vk_cmd, indirect_vk, off);
+                            }
+                        }
+                        if let Some(end_cr) = pred_active {
+                            unsafe { end_cr(vk_cmd) };
+                        }
+                        self.mark_compute_uav_writes(bindings);
+                        compute_dispatches += 1;
+                        wrote_gpu_work = true;
+                    }
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                    }
+                }
                 D3d12ExecCommand::BuildRaytracingAs {
                     dst_res_id,
                     dst_offset,
