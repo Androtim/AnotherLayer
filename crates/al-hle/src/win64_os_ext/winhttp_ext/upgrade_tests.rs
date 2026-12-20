@@ -1,6 +1,7 @@
 use super::*;
 use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
 use crate::win64_os_ext::{bcrypt::Sha1, crypt32_ext};
+use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -98,7 +99,7 @@ impl PeerIo {
             let data = self.read_app(deadline);
             assert!(!data.is_empty(), "EOF before request headers");
             bytes.extend_from_slice(&data);
-            assert!(bytes.len() <= 8192, "oversized request");
+            assert!(bytes.len() <= 32 * 1024, "oversized request");
         }
         String::from_utf8(bytes).unwrap()
     }
@@ -147,8 +148,18 @@ fn client_request_to_host(
     port: u16,
     secure: bool,
 ) -> (usize, usize, usize) {
+    client_request_to_target(state, host, port, secure, "/test")
+}
+
+fn client_request_to_target(
+    state: &WinHttpState,
+    host: &str,
+    port: u16,
+    secure: bool,
+    target: &str,
+) -> (usize, usize, usize) {
     let host = wide(host);
-    let path = wide("/test");
+    let path = wide(target);
     let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
     // SAFETY: Host and path are readable, NUL-terminated UTF-16. The other pointers are optional.
     let (session, connection, request) = unsafe {
@@ -229,27 +240,38 @@ fn query_status(state: &WinHttpState, request: usize) -> u32 {
     status
 }
 
-fn assert_query_header(state: &WinHttpState, request: usize, name: &str, expected: &str) {
-    let name = wide(name);
+fn query_header(
+    state: &WinHttpState,
+    request: usize,
+    info_level: u32,
+    name: Option<&str>,
+) -> Option<String> {
+    let name = name.map(wide);
+    let name_ptr = name.as_ref().map_or(ptr::null(), |name| name.as_ptr());
     let mut buffer = [0u16; 64];
     let mut size = size_of_val(&buffer) as u32;
-    // SAFETY: The header name is NUL-terminated and the output buffers have the stated sizes.
+    // SAFETY: If supplied, the name is NUL-terminated. Outputs have the stated sizes.
+    let result = unsafe {
+        state.query_headers(
+            request,
+            info_level,
+            name_ptr,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        assert_eq!(state.last_error(), ERROR_WINHTTP_HEADER_NOT_FOUND);
+        return None;
+    }
+    Some(String::from_utf16(&buffer[..size as usize / 2]).unwrap())
+}
+
+fn assert_query_header(state: &WinHttpState, request: usize, name: &str, expected: &str) {
     assert_eq!(
-        unsafe {
-            state.query_headers(
-                request,
-                WINHTTP_QUERY_CUSTOM,
-                name.as_ptr(),
-                buffer.as_mut_ptr().cast(),
-                &mut size,
-                ptr::null_mut(),
-            )
-        },
-        1
-    );
-    assert_eq!(
-        String::from_utf16(&buffer[..size as usize / 2]).unwrap(),
-        expected
+        query_header(state, request, WINHTTP_QUERY_CUSTOM, Some(name)).as_deref(),
+        Some(expected)
     );
 }
 
@@ -263,7 +285,7 @@ fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
 
 fn request_accept(head: &str) -> String {
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
-    assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+    assert!(head.starts_with("GET "));
     let upgrade = header_values(head, "Upgrade");
     assert_eq!(upgrade.len(), 1);
     assert!(upgrade[0].eq_ignore_ascii_case("websocket"));
@@ -316,6 +338,7 @@ fn exchange(secure: bool, placement: FirstFrame) {
     let (client_ready, wait_for_client) = mpsc::channel();
     let peer = Peer::start(tls, move |mut io| {
         let request = io.read_request();
+        assert!(request.starts_with("GET /test HTTP/1.1\r\n"));
         let accept = request_accept(&request);
         assert_eq!(header_values(&request, "X-Added"), ["added"]);
         assert_eq!(header_values(&request, "X-Sent"), ["sent"]);
@@ -735,4 +758,202 @@ fn wss_requires_tls_opt_in_and_trusted_peer() {
     assert_eq!(send_request(&state, request, ""), 0);
     assert_eq!(state.last_error(), ERROR_WINHTTP_SECURE_FAILURE);
     peer.finish();
+}
+
+#[test]
+fn replacing_subprotocol_updates_wire_offer_and_selection() {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+    let (observed, offers) = mpsc::channel();
+    let peer = Peer::start(None, move |mut io| {
+        let request = io.read_request();
+        let accept = request_accept(&request);
+        observed
+            .send(header_values(&request, "Sec-WebSocket-Protocol").join(", "))
+            .unwrap();
+        io.send(
+            format!(
+                "{}Sec-WebSocket-Protocol: old\r\n\r\n",
+                switching_protocols(&accept)
+            )
+            .as_bytes(),
+        );
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (_, _, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    for (field, modifier) in [
+        ("Sec-WebSocket-Protocol: old\r\n", WINHTTP_ADDREQ_FLAG_ADD),
+        (
+            "sec-websocket-protocol: new\r\n",
+            WINHTTP_ADDREQ_FLAG_REPLACE,
+        ),
+    ] {
+        let header = wide(field);
+        // SAFETY: Each header is a readable, NUL-terminated UTF-16 string.
+        assert_eq!(
+            unsafe { state.add_request_headers(request, header.as_ptr(), u32::MAX, modifier) },
+            1
+        );
+    }
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 101);
+    let result = state.take_upgrade(request).err();
+    let wire = offers.recv_timeout(SERVER_TIMEOUT).unwrap();
+    peer.finish();
+    assert_eq!(
+        (wire.as_str(), result),
+        ("new", Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE))
+    );
+}
+
+#[test]
+fn upgrade_target_limit_preserves_exact_target_and_rejects_longer() {
+    let target = format!("/{}", "a".repeat(MAX_WSTRING_UNITS - 1));
+    let expected_request = format!("GET {target} HTTP/1.1\r\n");
+    let peer = Peer::start(None, move |mut io| {
+        let request = io.read_request();
+        assert!(request.starts_with(&expected_request));
+        let accept = request_accept(&request);
+        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (_, _, request) =
+        client_request_to_target(&state, "127.0.0.1", peer.address.port(), false, &target);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    drop(state.take_upgrade(request).unwrap());
+    peer.finish();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let overlong = format!("{target}?view=grid");
+    let (_, _, request) = client_request_to_target(
+        &state,
+        "127.0.0.1",
+        listener.local_addr().unwrap().port(),
+        false,
+        &overlong,
+    );
+    let denied = !try_set_upgrade(&state, request) || send_request(&state, request, "") == 0;
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "truncated target reached the network"
+    );
+    assert!(denied);
+}
+
+#[test]
+fn upgrade_content_length_queries_distinguish_absent_and_explicit() {
+    for content_length in [Some("0"), None] {
+        let peer = Peer::start(None, move |mut io| {
+            let accept = request_accept(&io.read_request());
+            let mut response = switching_protocols(&accept);
+            if let Some(value) = content_length {
+                response.push_str(&format!("Content-Length: {value}\r\n"));
+            }
+            response.push_str("\r\n");
+            io.send(response.as_bytes());
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_request(&state, request, ""), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 101);
+        assert_eq!(
+            query_header(
+                &state,
+                request,
+                WINHTTP_QUERY_CUSTOM,
+                Some("Content-Length")
+            )
+            .as_deref(),
+            content_length
+        );
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_CONTENT_LENGTH, None).as_deref(),
+            content_length
+        );
+        assert_eq!(
+            state.take_upgrade(request).is_ok(),
+            content_length.is_none()
+        );
+        assert_eq!(state.close_handle(request), 1);
+        peer.finish();
+    }
+}
+
+#[test]
+fn upgrade_recorder_distinguishes_rejections_from_consumed_upgrade() {
+    const PRIVATE_REQUEST: &str = "synthetic-request-value";
+    const PRIVATE_RESPONSE: &str = "synthetic-response-value";
+    for (wire_header, expected) in [
+        ("", None),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            Some("upgrade rejected: forbidden framing"),
+        ),
+        (
+            "Sec-WebSocket-Accept: synthetic-response-value\r\n",
+            Some("upgrade rejected: invalid handshake"),
+        ),
+    ] {
+        let peer = Peer::start(None, move |mut io| {
+            let request = io.read_request();
+            let accept = request_accept(&request);
+            let mut response = switching_protocols(&accept);
+            response.push_str(wire_header);
+            response.push_str(&format!("X-Probe: {PRIVATE_RESPONSE}\r\n\r\n"));
+            io.send(response.as_bytes());
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let recorder = Arc::new(FlightRecorder::new(ProvenanceMetadata::new(
+            "winhttp-upgrade-recorder-test",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        )));
+        state.attach_recorder(Arc::clone(&recorder));
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(
+            send_request(&state, request, &format!("X-Probe: {PRIVATE_REQUEST}\r\n")),
+            1
+        );
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 101);
+        assert_eq!(state.take_upgrade(request).is_ok(), expected.is_none());
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+        );
+        assert_eq!(state.close_handle(request), 1);
+        peer.finish();
+
+        let events = recorder.events();
+        let rejected = events.iter().find(|event| {
+            event.kind == "hle.winhttp" && event.message.contains("upgrade rejected:")
+        });
+        assert_eq!(
+            rejected.and_then(|event| event
+                .message
+                .split_once("upgrade rejected: ")
+                .map(|(_, reason)| reason)),
+            expected.and_then(|detail| detail.strip_prefix("upgrade rejected: ")),
+        );
+        assert!(events.iter().any(|event| event.kind == "hle.winhttp"));
+        for event in events {
+            let line = event.to_json_line();
+            assert!(!line.contains(PRIVATE_REQUEST));
+            assert!(!line.contains(PRIVATE_RESPONSE));
+        }
+    }
 }

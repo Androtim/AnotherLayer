@@ -222,6 +222,7 @@ impl Default for WinHttpTimeouts {
 #[derive(Debug, Clone)]
 struct SessionHandle {
     user_agent: Option<String>,
+    complete_user_agent: bool,
     access_type: u32,
     proxy: Option<String>,
     proxy_bypass: Option<String>,
@@ -235,6 +236,7 @@ struct SessionHandle {
 struct ConnectHandle {
     session_handle: usize,
     server_name: String,
+    complete_server_name: bool,
     server_port: u16,
     timeouts: WinHttpTimeouts,
     options: BTreeMap<u32, Vec<u8>>,
@@ -254,6 +256,7 @@ struct HttpResponseData {
 struct HttpExchange {
     response: HttpResponseData,
     upgrade: Option<Transport>,
+    upgrade_rejection: Option<&'static str>,
 }
 
 impl HttpExchange {
@@ -282,6 +285,7 @@ struct RequestMetadata {
     verb: String,
     object_name: String,
     version: String,
+    complete_request_line: bool,
     referrer: Option<String>,
     accept_types: Vec<String>,
     flags: u32,
@@ -306,14 +310,25 @@ struct RequestExchange {
 }
 
 impl RequestExchange {
-    fn from_table(table: &HandleTable, metadata: &RequestMetadata) -> Result<Self, u32> {
+    fn from_table(table: &HandleTable, metadata: &RequestMetadata) -> Result<Self, (u32, String)> {
         let Some(HandleEntry::Connect(conn)) = table.entries.get(&metadata.connect_handle) else {
-            return Err(ERROR_INVALID_HANDLE);
+            return Err((ERROR_INVALID_HANDLE, "orphaned request".into()));
         };
-        let user_agent = match table.entries.get(&conn.session_handle) {
-            Some(HandleEntry::Session(session)) => session.user_agent.clone(),
+        let session = match table.entries.get(&conn.session_handle) {
+            Some(HandleEntry::Session(session)) => Some(session),
             _ => None,
         };
+        if metadata.upgrade
+            && (!metadata.complete_request_line
+                || !conn.complete_server_name
+                || session.is_some_and(|session| !session.complete_user_agent))
+        {
+            return Err((
+                ERROR_INVALID_PARAMETER,
+                "incomplete WebSocket request strings".into(),
+            ));
+        }
+        let user_agent = session.and_then(|session| session.user_agent.clone());
         Ok(Self {
             server_name: conn.server_name.clone(),
             server_port: conn.server_port,
@@ -583,7 +598,9 @@ impl WinHttpState {
         dw_flags: u32,
     ) -> usize {
         // SAFETY: Helper checks null and `MIN_VALID_GUEST_PTR` before reading UTF-16LE units.
-        let Ok(user_agent) = (unsafe { read_optional_wstr(psz_agent, MAX_WSTRING_UNITS) }) else {
+        let Ok((user_agent, complete_user_agent)) =
+            (unsafe { read_optional_wstr(psz_agent, true) })
+        else {
             return self.fail_with(
                 "WinHttpOpen",
                 ERROR_INVALID_PARAMETER,
@@ -592,7 +609,7 @@ impl WinHttpState {
             );
         };
         // SAFETY: Helper checks null and `MIN_VALID_GUEST_PTR` before reading UTF-16LE units.
-        let Ok(proxy) = (unsafe { read_optional_wstr(psz_proxy, MAX_WSTRING_UNITS) }) else {
+        let Ok((proxy, _)) = (unsafe { read_optional_wstr(psz_proxy, false) }) else {
             return self.fail_with(
                 "WinHttpOpen",
                 ERROR_INVALID_PARAMETER,
@@ -601,8 +618,7 @@ impl WinHttpState {
             );
         };
         // SAFETY: Helper checks null and `MIN_VALID_GUEST_PTR` before reading UTF-16LE units.
-        let Ok(proxy_bypass) = (unsafe { read_optional_wstr(psz_proxy_bypass, MAX_WSTRING_UNITS) })
-        else {
+        let Ok((proxy_bypass, _)) = (unsafe { read_optional_wstr(psz_proxy_bypass, false) }) else {
             return self.fail_with(
                 "WinHttpOpen",
                 ERROR_INVALID_PARAMETER,
@@ -617,6 +633,7 @@ impl WinHttpState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(handle) = table.allocate(HandleEntry::Session(SessionHandle {
             user_agent: user_agent.clone(),
+            complete_user_agent,
             access_type: dw_access_type,
             proxy,
             proxy_bypass,
@@ -662,8 +679,8 @@ impl WinHttpState {
         }
 
         // SAFETY: Helper validates `MIN_VALID_GUEST_PTR` before reading UTF-16LE units.
-        let Some(server_name) =
-            (unsafe { read_required_wstr(pswz_server_name, MAX_WSTRING_UNITS) })
+        let Ok((Some(server_name), complete_server_name)) =
+            (unsafe { read_optional_wstr(pswz_server_name, true) })
         else {
             let mut table = self
                 .handles
@@ -719,6 +736,7 @@ impl WinHttpState {
         let Some(handle) = table.allocate(HandleEntry::Connect(ConnectHandle {
             session_handle: h_session,
             server_name: server_name.clone(),
+            complete_server_name,
             server_port: n_server_port,
             timeouts: session_timeouts,
             options: BTreeMap::new(),
@@ -766,7 +784,7 @@ impl WinHttpState {
         }
 
         // SAFETY: All helpers check null and `MIN_VALID_GUEST_PTR` before reading.
-        let Ok(verb_opt) = (unsafe { read_optional_wstr(pwsz_verb, MAX_WSTRING_UNITS) }) else {
+        let Ok((verb_opt, complete_verb)) = (unsafe { read_optional_wstr(pwsz_verb, true) }) else {
             return self.fail_with(
                 "WinHttpOpenRequest",
                 ERROR_INVALID_PARAMETER,
@@ -775,7 +793,8 @@ impl WinHttpState {
             );
         };
         // SAFETY: Helper validates pointer before reading UTF-16LE units.
-        let Ok(object_opt) = (unsafe { read_optional_wstr(pwsz_object_name, MAX_WSTRING_UNITS) })
+        let Ok((object_opt, complete_object)) =
+            (unsafe { read_optional_wstr(pwsz_object_name, true) })
         else {
             return self.fail_with(
                 "WinHttpOpenRequest",
@@ -785,7 +804,8 @@ impl WinHttpState {
             );
         };
         // SAFETY: Helper validates pointer before reading UTF-16LE units.
-        let Ok(version_opt) = (unsafe { read_optional_wstr(pwsz_version, MAX_WSTRING_UNITS) })
+        let Ok((version_opt, complete_version)) =
+            (unsafe { read_optional_wstr(pwsz_version, true) })
         else {
             return self.fail_with(
                 "WinHttpOpenRequest",
@@ -795,8 +815,7 @@ impl WinHttpState {
             );
         };
         // SAFETY: Helper validates pointer before reading UTF-16LE units.
-        let Ok(referrer_opt) = (unsafe { read_optional_wstr(pwsz_referrer, MAX_WSTRING_UNITS) })
-        else {
+        let Ok((referrer_opt, _)) = (unsafe { read_optional_wstr(pwsz_referrer, false) }) else {
             return self.fail_with(
                 "WinHttpOpenRequest",
                 ERROR_INVALID_PARAMETER,
@@ -854,6 +873,7 @@ impl WinHttpState {
                 verb: verb.clone(),
                 object_name: object_name.clone(),
                 version,
+                complete_request_line: complete_verb && complete_object && complete_version,
                 referrer: referrer_opt,
                 accept_types,
                 flags: dw_flags,
@@ -1409,8 +1429,7 @@ impl WinHttpState {
                         "incomplete WebSocket request headers".into(),
                     ));
                 }
-                let request = RequestExchange::from_table(&table, &req.metadata)
-                    .map_err(|code| (code, "orphaned request".into()))?;
+                let request = RequestExchange::from_table(&table, &req.metadata)?;
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
                     unreachable!("request was checked under the same lock");
                 };
@@ -1462,10 +1481,16 @@ impl WinHttpState {
         h_request: usize,
         old_state: RequestState,
         result: Result<RequestState, (u32, String)>,
-    ) -> Result<(), (u32, String)> {
+    ) -> Result<Option<&'static str>, (u32, String)> {
         let (next_state, error) = match result {
             Ok(state) => (state, None),
             Err(error) => (old_state, Some(error)),
+        };
+        let rejection = match &next_state {
+            RequestState::Sent(exchange) | RequestState::Received(exchange) => {
+                exchange.upgrade_rejection
+            }
+            _ => None,
         };
         {
             let mut table = self
@@ -1481,17 +1506,24 @@ impl WinHttpState {
             debug_assert!(matches!(req.state, RequestState::Exchanging));
             req.state = next_state;
         }
-        error.map_or(Ok(()), Err)
+        error.map_or(Ok(rejection), Err)
     }
 
     fn report_exchange(
         &self,
         symbol: &str,
         h_request: usize,
-        result: Result<(), (u32, String)>,
+        result: Result<Option<&'static str>, (u32, String)>,
     ) -> i32 {
         match result {
-            Ok(()) => self.succeed_with(symbol, format!("{symbol}(0x{h_request:x}) -> TRUE"), 1),
+            Ok(rejection) => {
+                let mut detail = format!("{symbol}(0x{h_request:x}) -> TRUE");
+                if let Some(rejection) = rejection {
+                    detail.push_str(" - upgrade rejected: ");
+                    detail.push_str(rejection);
+                }
+                self.succeed_with(symbol, detail, 1)
+            }
             Err((code, message)) => self.fail_with(
                 symbol,
                 code,
@@ -1605,10 +1637,9 @@ impl WinHttpState {
                     None => return Err((ERROR_INVALID_HANDLE, "unknown request".into())),
                 };
                 let exchange = match req.state {
-                    RequestState::Writing { .. } => Some(
-                        RequestExchange::from_table(&table, &req.metadata)
-                            .map_err(|code| (code, "orphaned request".into()))?,
-                    ),
+                    RequestState::Writing { .. } => {
+                        Some(RequestExchange::from_table(&table, &req.metadata)?)
+                    }
                     RequestState::Sent(_) => None,
                     _ => {
                         return Err((
@@ -1623,7 +1654,7 @@ impl WinHttpState {
                 match std::mem::replace(&mut req.state, RequestState::Exchanging) {
                     RequestState::Sent(response) => {
                         req.state = RequestState::Received(response);
-                        return Ok(());
+                        return Ok(None);
                     }
                     RequestState::Writing { send_headers, body } => (
                         exchange.expect("writing request has an exchange snapshot"),
@@ -1782,6 +1813,14 @@ impl WinHttpState {
             },
             WINHTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
                 Some(pair) => pair,
+                None if response.status_code == 101 => {
+                    return self.fail_with(
+                        "WinHttpQueryHeaders",
+                        ERROR_WINHTTP_HEADER_NOT_FOUND,
+                        "WinHttpQueryHeaders(Content-Length) -> HEADER_NOT_FOUND".to_owned(),
+                        0,
+                    );
+                }
                 None => (response.body.len().to_string(), start_idx),
             },
             WINHTTP_QUERY_RAW_HEADERS => {
@@ -2468,39 +2507,20 @@ fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
-unsafe fn read_optional_wstr(ptr: *const u16, max_units: usize) -> Result<Option<String>, ()> {
+unsafe fn read_optional_wstr(
+    ptr: *const u16,
+    inspect_nul_at_limit: bool,
+) -> Result<(Option<String>, bool), ()> {
     if ptr.is_null() {
-        return Ok(None);
+        return Ok((None, true));
     }
     if !is_valid_guest_ptr(ptr) {
         return Err(());
     }
-    let mut units = Vec::new();
-    for i in 0..max_units {
-        // SAFETY: `ptr` passed `is_valid_guest_ptr`.
-        let u = unsafe { ptr::read_unaligned(ptr.add(i)) };
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    Ok(Some(String::from_utf16_lossy(&units)))
-}
-
-unsafe fn read_required_wstr(ptr: *const u16, max_units: usize) -> Option<String> {
-    if !is_valid_guest_ptr(ptr) {
-        return None;
-    }
-    let mut units = Vec::new();
-    for i in 0..max_units {
-        // SAFETY: `ptr` passed `is_valid_guest_ptr`.
-        let u = unsafe { ptr::read_unaligned(ptr.add(i)) };
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    Some(String::from_utf16_lossy(&units))
+    // SAFETY: the caller provides a NUL-terminated buffer.
+    let (value, complete) =
+        unsafe { read_len_or_nul_wstr_with_limit(ptr, u32::MAX, inspect_nul_at_limit) };
+    Ok((Some(value), complete))
 }
 
 unsafe fn read_len_or_nul_wstr(ptr: *const u16, len: u32) -> String {
@@ -2554,7 +2574,7 @@ unsafe fn read_optional_wstr_array(arr: *const *const u16) -> Result<Vec<String>
             break;
         }
         // SAFETY: `read_optional_wstr` checks `is_valid_guest_ptr`.
-        let Some(item) = (unsafe { read_optional_wstr(item_ptr, MAX_WSTRING_UNITS)? }) else {
+        let (Some(item), _) = (unsafe { read_optional_wstr(item_ptr, false)? }) else {
             break;
         };
         out.push(item);
@@ -3293,6 +3313,7 @@ mod tests {
                 read_pos: 0,
             },
             upgrade: None,
+            upgrade_rejection: None,
         });
         assert_eq!(
             state

@@ -340,11 +340,6 @@ fn format_http11_request(
     };
 
     let mut header_lines = Vec::new();
-    let raw = req
-        .headers
-        .iter()
-        .map(|(_, raw)| raw.as_str())
-        .chain(send_headers);
     let upgrade = if req.upgrade {
         if server_name.trim() != server_name
             || server_name.chars().any(char::is_control)
@@ -354,9 +349,18 @@ fn format_http11_request(
         {
             return Err(invalid_upgrade_request());
         }
-        Some(upgrade_headers(&mut header_lines, raw)?)
+        Some(upgrade_headers(
+            &mut header_lines,
+            &req.headers,
+            send_headers,
+        )?)
     } else {
-        for value in raw {
+        for value in req
+            .headers
+            .iter()
+            .map(|(_, raw)| raw.as_str())
+            .chain(send_headers)
+        {
             append_parsed_headers(&mut header_lines, value);
         }
         None
@@ -663,19 +667,42 @@ fn valid_field_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (b >= b' ' && b != 0x7f))
 }
 
-fn upgrade_headers<'a>(
+fn upgrade_headers(
     fields: &mut Vec<(String, String)>,
-    raw_headers: impl Iterator<Item = &'a str>,
+    stored_headers: &[(u32, String)],
+    send_headers: Option<&str>,
 ) -> Result<UpgradeHeaders, (u32, String)> {
+    let source = stored_headers
+        .iter()
+        .map(|(flags, raw)| (*flags, raw.as_str()))
+        .chain(send_headers.map(|raw| (0, raw)));
+    let mut effective: Vec<(&str, &str)> = Vec::new();
+    for (flags, raw) in source {
+        for line in raw.lines().filter(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(':').ok_or_else(invalid_upgrade_request)?;
+            if !is_token(name) {
+                return Err(invalid_upgrade_request());
+            }
+            let value = trim_ows(value);
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+            if flags & WINHTTP_ADDREQ_FLAG_REPLACE != 0 {
+                let previous_count = effective.len();
+                effective.retain(|(field, _)| !name.eq_ignore_ascii_case(field));
+                let existed = previous_count != effective.len();
+                // Stored AddRequestHeaders calls already returned success. A
+                // REPLACE of a missing field contributes only with ADD set.
+                if value.is_empty() || (!existed && flags & WINHTTP_ADDREQ_FLAG_ADD == 0) {
+                    continue;
+                }
+            }
+            effective.push((name, value));
+        }
+    }
+
     let mut offered = Vec::new();
     let mut host_seen = false;
-    for line in raw_headers
-        .flat_map(str::lines)
-        .filter(|line| !line.is_empty())
-    {
-        let (name, value) = line.split_once(':').ok_or_else(invalid_upgrade_request)?;
-        let value = trim_ows(value);
-        if !is_token(name) || !valid_field_value(value) {
+    for (name, value) in effective {
+        if !valid_field_value(value) {
             return Err(invalid_upgrade_request());
         }
         match name.to_ascii_lowercase().as_str() {
@@ -762,18 +789,21 @@ pub(super) fn exchange(
         name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
     });
-    let valid_upgrade = response.status_code == 101
-        && !switching_framing
-        && upgrade.is_some_and(|upgrade| {
+    let (valid_upgrade, upgrade_rejection) = match upgrade.filter(|_| response.status_code == 101) {
+        Some(_) if switching_framing => (false, Some("forbidden framing")),
+        Some(upgrade) => {
             let offered: Vec<_> = upgrade.offered.iter().map(String::as_str).collect();
-            crate::websocket::validate_upgrade(
+            let valid = crate::websocket::validate_upgrade(
                 response.status_code,
                 &response.headers,
                 &upgrade.key,
                 &offered,
             )
-            .is_ok()
-        });
+            .is_ok();
+            (valid, (!valid).then_some("invalid handshake"))
+        }
+        None => (false, None),
+    };
     let upgrade = if valid_upgrade {
         let prefix = reader.buffer().to_vec();
         transport.preserve_prefix(prefix);
@@ -782,7 +812,11 @@ pub(super) fn exchange(
         let _ = transport.finish_tls();
         None
     };
-    Ok(HttpExchange { response, upgrade })
+    Ok(HttpExchange {
+        response,
+        upgrade,
+        upgrade_rejection,
+    })
 }
 
 #[cfg(test)]
