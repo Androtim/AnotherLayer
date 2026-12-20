@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-20T00:40:00Z",
+  "updated_at": "2026-12-20T11:25:00Z",
   "default_channel": "alpha",
   "latest": {
     "core": {
       "version": "Build 3",
       "tag": "build-3",
       "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
-      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep on main has reached 18 verified GPUs, 87 live Linux Win64 desktop GUI apps (including Zed GPUI), pure-Rust D3D11 + DirectComposition, and live DXR ray-tracing pipelines."
+      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep on main (debbf06, Entries #260-#362) has reached 18 verified GPUs, 332 live pixel-verified Linux Win64 desktop GUI apps (plus 1,090 CLI tools and 2,474 unique HLE exports), Standard 4K 708.75 FPS (175.1% of native DX12) and Heavy 4K 75.68 FPS (105.0%), Extreme 4K VRAM headroom fix, and 95,000+ deterministic fuzz cases."
     },
     "launcher": {
       "version": "0.1.6-alpha.1",
@@ -77,8 +77,8 @@
       "id": "launcher-v016-upgrade-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Launcher v0.1.6 Out Now",
-      "message": "Update to v0.1.6 for direct CDN installs (fixes GitHub API 403 errors), 1-click self-updates, Release Channels, and selective .zip report bundles.",
+      "title": "Launcher v0.1.6 Out Now (332+ Linux GUI Apps & Build 4 Prep)",
+      "message": "Update to v0.1.6 for direct CDN installs (zero GitHub API 403 errors), 1-click self-updates with auto-install, Release Channels, and selective .zip report bundles while Build 4 prep reaches 332+ live Linux GUI apps and 18 verified GPUs.",
       "cta_label": "Get Launcher v0.1.6",
       "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
       "dismissible": true,

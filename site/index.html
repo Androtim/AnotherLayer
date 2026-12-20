@@ -48,7 +48,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="./styles.css?v=260" />
+  <link rel="stylesheet" href="./styles.css?v=363" />
 </head>
 <body>
   <a class="skip-link" href="#overview">Skip to content</a>
@@ -122,9 +122,9 @@
 
           <ul class="hero-facts">
             <li>0 external crates &middot; 68 merged community PRs</li>
-            <li>1,090 Linux CLI tools &middot; 21 desktop GUI apps</li>
-            <li>15 verified GPUs &middot; 37,700+ fuzz cases</li>
-            <li>10-bit P010 codecs, HDR10 &amp; live Linux audio</li>
+            <li>332 Linux GUI apps &middot; 1,090 CLI tools</li>
+            <li>2,474 HLE exports &middot; 18 verified GPUs</li>
+            <li>95,000+ fuzz cases &middot; 4K 175.1% vs DX12</li>
           </ul>
         </div>
 
@@ -170,10 +170,10 @@
               <span class="status-pill status-pill-works">Verified</span>
             </div>
             <ul class="status-list">
-              <li><strong>Pre-Build 4 RTX 4060 Ti check (Entry #242):</strong> LayerBench v0.4.1 passes <code>102/102</code> checks (<code>SSIM 0.9996</code>), hitting <strong>682.1 vs 396.8 FPS (+72%)</strong> at Standard 4K RT OFF, <strong>98.3 vs 94.1 FPS</strong> at Heavy 1440p RT ON, and <strong>56.4 vs 68.8 FPS (82% of native)</strong> at Heavy 4K RT ON with zero regressions.</li>
-              <li><strong>15 verified real GPUs</strong> across NVIDIA, AMD, and Intel Arc (including <code>vl4d</code>'s Windows 11 RX 6800 16 GB at <code>279.67 FPS</code> + 30-min soak PASS, desktop Arc B580, and handheld Arc B390), alongside 26 Microsoft DirectX 12 samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native.</li>
-              <li><strong>1,090 unmodified Windows CLI tools</strong> and <strong>21 pixel-verified desktop GUI apps</strong> run live on Linux without Wine or Proton (incl. <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm -- /bin/sh</code>, <code>Lapce</code>, <code>objdiff</code>, <code>JereIDE</code>, <code>Rio</code> with pure-Rust <code>MSVCP140.dll</code>, <code>FlashTester</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>SpotiFast</code>, and <code>GridCraft</code>), plus pure-Rust <code>bcrypt.dll</code> asymmetric crypto, Linux ConPTY/WGL/GDI32/X11+Wayland presentation, live Linux <code>IXAudio2</code> playback (<code>@arthurvanl</code> PR #78), and <strong>68 merged community PRs</strong> (incl. <code>@Duty188</code> PRs #79-#81).</li>
-              <li><strong>10-bit P010 media, HDR10 &amp; security:</strong> Bit-exact 8-bit and 10-bit <code>P010</code> decoding across <strong>H.264 High10, HEVC Main10, VP9 Profile 2, and AV1 10-bit</strong>; <strong>HDR10 (PQ ST.2084) / HLG</strong> BT.2020-to-BT.709 tone-mapping and MP4/WebM HDR metadata; <code>IMFDXGIDeviceManager</code>/<code>IMFDXGIBuffer</code>; Opus RFC 6716 precision (<code>+0.98</code> Hybrid/SILK, <code>+0.91</code> CELT); Direct2D/DirectWrite OS font discovery; and <strong>37,700+ deterministic fuzz cases</strong> across all 6 workspace crates with zero panics.</li>
+              <li><strong>Build 4 Prep RTX 4060 Ti check (Entry #331):</strong> LayerBench v0.4.1 passes <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match), beating Native DX12 at 4K in every preset: <strong>Standard Off 708.75 FPS (175.1%)</strong>, <strong>Standard Full 438.86 (122.2%)</strong>, <strong>Heavy Off 104.29 (129.3%)</strong>, <strong>Heavy Full 75.68 / 12.22 ms (105.0%)</strong>, and <strong>Extreme Full 19.67 / 48.02 ms (111.2%)</strong>.</li>
+              <li><strong>332 live pixel-verified Linux desktop GUI apps (Entry #355)</strong> plus <strong>1,090 unmodified CLI tools</strong> and <strong>2,474 unique <code>PRE_EMIT_HLE_CATALOG</code> Win64 exports (0 duplicates)</strong>, including <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code>, and <code>RingScan</code>.</li>
+              <li><strong>18 verified real GPUs</strong> across NVIDIA (incl. dual RTX 5080 &amp; RTX 5070 Ti), AMD (RX 6800, RX 9070 XT, RX 6600), and Intel Arc (B580 desktop &amp; B390 handheld), alongside 26 MS DX12 samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native, plus <strong>68 merged community PRs</strong>.</li>
+              <li><strong>Reliability, HLSL/Vulkan &amp; fuzzing (Entries #261-#362):</strong> Extreme 4K VRAM headroom fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked, #334/#339), render-graph barrier coalescing (#329), 235 Win64 C ABI struct audit (#332), <code>ConnectNamedPipe</code> spin fix (<code>208,427 -&gt; 1</code> call, #346), <code>WndProc</code> non-reentrancy guard (#341), HLSL indexed resource arrays + <code>NonUniformResourceIndex</code> (#359/#361), <code>f16tof32</code>/<code>f32tof16</code> (#356/#360), <code>ConstantBuffer&lt;T&gt;</code> + register spaces + switch/overloads/LUTs (#362), and <strong>95,499+ deterministic fuzz cases</strong> with zero panics and zero external crates.</li>
             </ul>
           </article>
 
@@ -183,27 +183,26 @@
               <span class="status-pill status-pill-gaps">Phase 2 Gaps</span>
             </div>
             <ul class="status-list">
-              <li>Build 4 is still in prep on <code>main</code> (<code>4779555</code>); <strong>Build 3</strong> remains the latest published public alpha download until Build 4 ships.</li>
-              <li>On the latest single-run Entry #242 RTX 4060 Ti capture, Heavy 4K RT ON runs at <strong>56.4 vs 68.8 FPS (82% of native D3D12)</strong>, and Heavy 720p/1080p also trail native D3D12 on that single run. Closing single-run ray tracing overhead on Heavy scenes remains active optimization work.</li>
-              <li>Most everyday Windows desktop apps still do not run yet. 21 unmodified permissive GUI apps render live on Linux today, while broader desktop software still hits missing system or driver paths.</li>
+              <li>Build 4 is still in prep on <code>main</code> (<code>debbf06</code>); <strong>Build 3</strong> remains the latest published public alpha download until Build 4 ships.</li>
+              <li>In Entry #331 Heavy RT Off (720p-1440p) and Heavy RT Full (720p), lower-resolution sub-runs dipped when the RTX 4060 Ti stayed in P5 power state during the 5-second VRAM texture upload ramp (Entry #334). Once boosted to P0 at 4K, AnotherLayer leads Native DX12 in every preset.</li>
+              <li>Most everyday Windows desktop apps still do not run yet. 332 unmodified permissive GUI apps render live on Linux Wayland today, while broader desktop software still hits missing system or shader paths.</li>
               <li>Broader multi-vendor Linux 3D hardware driver sweeps, additional D3D11/media edge cases, and 12-bit/4:2:2/4:4:4/interlaced video profiles remain ahead.</li>
             </ul>
           </article>
         </div>
 
         <aside id="built-transparently" class="transparency-note" aria-label="Development transparency">
-          <p><strong>Built transparently:</strong> Human-directed, AI-assisted development paired with human review, 68 merged community pull requests, zero third-party Rust crates, and repeatable hardware verification on 15 NVIDIA, AMD, and Intel Arc GPUs.</p>
+          <p><strong>Built transparently:</strong> Human-directed, AI-assisted development paired with human review, 68 merged community pull requests, zero third-party Rust crates, and repeatable hardware verification on 18 NVIDIA, AMD, and Intel Arc GPUs.</p>
         </aside>
 
         <details class="tech-details status-tech-details">
           <summary>See full list &amp; numbers</summary>
           <div class="tech-details-body">
             <ul>
-              <li><strong>Pre-Build 4 RTX 4060 Ti Verification (Entry #242):</strong> <code>al-run --quick-test</code> READY (<code>60.00 FPS</code>, <code>0.377%</code> jitter, <code>105.3 us</code> mean GPU), <code>272/272</code> <code>al-rhi</code> live GPU tests PASS, and <code>LayerBench v0.4.1</code> <code>102/102</code> PASS (<code>SSIM 0.9996</code>, <code>0</code> HLE errors, <code>0</code> W^X violations, <code>0</code> COM leaks). Standard RT OFF: <code>2,595.0 / 1,853.1 / 1,246.6 / 682.1 FPS</code> vs native <code>2,543.6 / 1,464.0 / 849.5 / 396.8 FPS</code> (<strong>+72% at 4K</strong>). Heavy RT ON (single run): <code>143.5 / 79.3 / 98.3 / 56.4 FPS</code> vs native <code>259.3 / 144.0 / 94.1 / 68.8 FPS</code> (<code>104%</code> at 1440p, <code>82%</code> at 4K). Earlier Entry #160/#169 3-run warm medians remain available in the benchmark tabs below for historical comparison.</li>
-              <li><strong>1,090 Live Linux CLI Tools &amp; 21 Desktop GUI Apps (Entries #236-#257):</strong> Batch 24 (Entry #243) crossed 1,000+ (<code>750 -&gt; 1,086</code>) and Entry #245 <code>bcrypt</code> CLI retest added 4 more (<strong>1,090 unique unmodified tools</strong>, 0 Wine/Proton, 0 HLE errors, 0 W^X violations). Pixel-verified desktop GUI apps reached <strong>21</strong>: including <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm -- /bin/sh</code> interactive shell, <code>Lapce</code> (53 MB Rust IDE), <code>objdiff</code>, <code>JereIDE</code>, <code>Rio</code> (first live <code>MSVCP140.dll</code> GUI app), <code>FlashTester</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>SpotiFast</code>, and <code>GridCraft</code>.</li>
-              <li><strong>10-Bit P010 Codecs, HDR10/HLG Tone-Mapping &amp; Audio/2D (Entries #231-#258):</strong> Bit-exact 8-bit and 10-bit <code>P010</code> decoding across <strong>H.264 High10</strong> (#254), <strong>HEVC Main10</strong> (#251), <strong>VP9 Profile 2</strong> (#252), and <strong>AV1 10-bit</strong> (#251). Added <strong>HDR10 (PQ ST.2084) / HLG BT.2020-&gt;BT.709</strong> tone-mapping plus MP4 (<code>colr</code>/<code>cLLI</code>/<code>mDCv</code>) and WebM (<code>Colour</code>/<code>MasteringMetadata</code>) HDR metadata (#258), <code>IMFDXGIDeviceManager</code>/<code>IMFDXGIBuffer</code>, multi-track A/V seek/sync, Opus RFC 6716 precision fixes (<code>36/36</code> exact counts, <code>+0.98</code> Hybrid/SILK, <code>+0.91</code> CELT, #234/#240/#247), pure-Rust <code>bcrypt.dll</code> asymmetric crypto (#244), Direct2D radial gradients/AA/clips (#231), DirectWrite bounded SFNT OS font discovery (#233), and live Linux <code>IXAudio2</code> playback (<code>@arthurvanl</code> PR #78).</li>
-              <li><strong>68 Merged Community PRs &amp; 37,700+ Fuzz Cases (Entries #250, #253, #255, PRs #78-#81):</strong> Added <strong>37,724 deterministic mutation fuzz cases</strong> across all 6 workspace crates (<code>al-hle</code> 5,872, <code>al-loader</code>+<code>al-shader</code> 5,621, <code>al-rhi</code>+<code>al-runtime</code>+<code>al-bench</code> 26,231) with zero panics and zero external crates in <code>Cargo.lock</code>. Recent PRs: <code>@arthurvanl</code> PR #78 (live Linux <code>IXAudio2</code>), <code>@Duty188</code> PR #79 (DXIL raw buffers), PR #80 (SM5 <code>Texture2D.Load</code>), PR #81 (SEH/keyboard lock), plus Launcher PR #2.</li>
-              <li><strong>15 Verified GPUs Across All 3 Vendors:</strong> NVIDIA, AMD (incl. <code>vl4d</code>'s Windows 11 RX 6800 16 GB at <code>279.67 FPS</code> + 30-min soak PASS, <code>6/6</code> recoveries, <code>+0.0000 MiB/min</code> Healthy, and RDNA4 RX 9070 XT), and Intel Arc (dual B580 + handheld B390 OneXPlayer 3 at <code>102/102</code>).</li>
+              <li><strong>Build 4 Prep RTX 4060 Ti Benchmark (Entry #331 on <code>main</code>):</strong> <code>LayerBench v0.4.1</code> passes <code>9/9</code> suites and <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match including Extreme 4K <code>0.2097</code> vs <code>0.2097</code> SSIM). Standard 4K RT Off: <code>708.75</code> vs <code>404.73 FPS</code> (<code>175.1%</code>); Standard 4K RT Full: <code>438.86</code> vs <code>359.28 FPS</code> (<code>122.2%</code>); Heavy 4K RT Off: <code>104.29</code> vs <code>80.69 FPS</code> (<code>129.3%</code>); Heavy 4K RT Full: <code>75.68</code> vs <code>72.10 FPS</code> (<code>105.0%</code>, <code>12.22</code> vs <code>13.18 ms</code> GPU); Extreme 4K RT Full: <code>19.67</code> vs <code>17.69 FPS</code> (<code>111.2%</code>, <code>48.02</code> vs <code>54.34 ms</code> GPU).</li>
+              <li><strong>332 Live Linux GUI Apps, 1,090 CLI Tools &amp; 2,474 HLE Exports (Entries #243-#355):</strong> Reached <code>332</code> pixel-verified unmodified Win64 desktop GUI apps on Linux Wayland (up from <code>21</code> in Rev 3.8), backed by <code>1,090</code> CLI tools and <code>2,474</code> unique <code>PRE_EMIT_HLE_CATALOG</code> exports with <code>0</code> duplicates. Real DX12/DXGI and OpenGL apps include <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code>, and <code>RingScan</code>.</li>
+              <li><strong>Reliability &amp; HLSL/Vulkan Parity (Entries #261-#362):</strong> Extreme 4K VRAM headroom fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked, post-teardown <code>7,181 MiB</code>, #334/#339); render-graph barrier coalescing (#329/#329b, 7 barriers -&gt; 3 <code>vkCmdPipelineBarrier2</code> calls); 235 Win64 C ABI struct audit (2 real bugs fixed, #332); <code>ConnectNamedPipe</code> busy-spin fix (<code>208,427 -&gt; 1</code> call on <code>PaintFE.exe</code>, #346); <code>WndProc</code> non-reentrancy guard (#341); HLSL indexed resource arrays + <code>NonUniformResourceIndex</code> (#359/#361); <code>f16tof32</code>/<code>f32tof16</code> for <code>iced_wgpu</code> (#356/#360); <code>ConstantBuffer&lt;T&gt;</code> + register spaces + switch/overloads/LUTs (#362); GS, tessellation, logicOp, barycentrics, coverage, stencil export, and <code>SamplerComparisonState</code> live on RTX 4060 Ti + Lavapipe.</li>
+              <li><strong>95,499+ Fuzz Cases, 68 PRs &amp; 18 Verified GPUs:</strong> Zero-panic deterministic fuzzing across all 6+ workspace crates (<code>37,724</code> baseline in #250/#253/#255 + <code>57,775</code> new randomized cases in #290-#362) with <code>0</code> external crates in <code>Cargo.lock</code>. Verified on 18 GPUs across NVIDIA (incl. <code>@ElBiggus</code> &amp; <code>stricttimerjl</code> RTX 5080, <code>Dude01</code> RTX 5070 Ti), AMD (incl. <code>vl4d</code> RX 6800 &amp; <code>@groknt</code> RX 9070 XT), and Intel Arc (dual B580 &amp; handheld B390).</li>
             </ul>
           </div>
         </details>
@@ -220,7 +219,7 @@
         <div class="features-grid">
           <article class="feature-block accent-cobalt">
             <h3>Zero External Dependencies</h3>
-            <p>Written entirely in standard Rust with zero third-party packages (0 crates in <code>Cargo.lock</code>). Hardened by 37,700+ deterministic mutation fuzz cases across all 6 workspace crates with zero panics.</p>
+            <p>Written entirely in standard Rust with zero third-party packages (0 crates in <code>Cargo.lock</code>). Hardened by 95,000+ deterministic mutation fuzz cases across all 6+ workspace crates with zero panics.</p>
           </article>
 
           <article class="feature-block accent-cyan">
@@ -235,7 +234,7 @@
 
           <article class="feature-block accent-amber">
             <h3>Tested on Real Engines &amp; Suites</h3>
-            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 1,090 Windows CLI tools and 21 desktop GUI apps live on Linux.</p>
+            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 1,090 Windows CLI tools and 332 desktop GUI apps live on Linux.</p>
           </article>
         </div>
       </div>
@@ -247,14 +246,14 @@
           <div>
             <p class="section-kicker">Benchmarks</p>
             <h2 id="layerbench-heading">LayerBench v0.4.1 &amp; v0.3.0</h2>
-            <p>Click any tab below to compare real RTX 4060 Ti numbers honestly. On the latest Pre-Build 4 verification (Entry #242), Standard 4K RT OFF is <strong>+72% faster</strong> than native D3D12 (682.1 vs 396.8 FPS), Heavy 1440p RT ON is slightly ahead (98.3 vs 94.1 FPS), and Heavy 4K RT ON is at <strong>82% of native</strong> (56.4 vs 68.8 FPS).</p>
+            <p>Click any preset below to compare exact verified RTX 4060 Ti numbers from <strong>Entry #331</strong> on <code>main</code> (102/102 checks, 0.9996 PBR SSIM, exact Native DX12 visual match). At 4K, AnotherLayer beats Native DX12 in every single preset: Standard Off <strong>175.1%</strong>, Standard Full <strong>122.2%</strong>, Heavy Off <strong>129.3%</strong>, Heavy Full <strong>105.0%</strong>, and Extreme Full <strong>111.2%</strong>.</p>
           </div>
           <div class="view-tabs view-tabs-lg" role="tablist" aria-label="LayerBench render mode">
-            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="v04-std-242">v0.4.1 Standard (#242)</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-heavy-242">v0.4.1 Heavy (#242)</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-heavy">Heavy Median (#160)</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="v04-vram80">80% VRAM (#160)</button>
-            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="4k">v0.3.0 4K</button>
+            <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="std-off-331">Std RT Off</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="std-full-331">Std RT Full</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="heavy-off-331">Heavy RT Off</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="heavy-full-331">Heavy RT Full</button>
+            <button type="button" class="view-tab" role="tab" aria-selected="false" data-showcase-target="bench" data-view="extreme-full-331">Extreme RT Full</button>
           </div>
         </div>
 
@@ -263,22 +262,22 @@
             <img
               id="bench-showcase-img"
               src="./assets/layerbench-4k.png"
-              alt="LayerBench v0.4.1 Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti (SSIM 0.9996)"
+              alt="LayerBench v0.4.1 Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti (0.9996 PBR SSIM)"
               width="1920"
               height="1080"
               loading="lazy"
             />
             <p id="bench-showcase-caption" class="bench-viewer-note">
-              Pre-Build 4 RTX 4060 Ti Standard RT OFF run (Entry #242, 102/102 checks, SSIM 0.9996). 4K reaches 682.1 FPS vs 396.8 FPS native D3D12 (+72%).
+              Build 4 Prep RTX 4060 Ti Standard RT Off run (Entry #331, 102/102 checks, 0.9996 PBR SSIM). 4K hits 708.75 FPS vs 404.73 FPS native DX12 (175.1%).
             </p>
           </div>
 
           <div class="bench-panel">
             <div class="bench-panel-header">
-              <h3 id="bench-chart-title">RTX 4060 Ti Standard RT OFF (Entry #242)</h3>
-              <span id="bench-chart-badge" class="bench-badge bench-badge-emerald">+72% at 4K &middot; 102/102 PASS</span>
+              <h3 id="bench-chart-title">RTX 4060 Ti Standard RT Off (Entry #331)</h3>
+              <span id="bench-chart-badge" class="bench-badge bench-badge-emerald">175.1% at 4K &middot; 102/102 PASS</span>
             </div>
-            <p id="bench-chart-sub" class="bench-panel-sub">Latest Pre-Build 4 hardware verification (Entry #242) with LayerBench v0.4.1 Standard preset (RT OFF). Switch to Heavy (#242) for honest ray-traced numbers.</p>
+            <p id="bench-chart-sub" class="bench-panel-sub">Build 4 prep benchmark on main (Entry #331, commit 8f76d78) running LayerBench Standard preset (RT Off) with zero external crates.</p>
 
             <div id="bench-chart-legend" class="bench-legend" aria-label="Chart legend">
               <span class="bench-legend-item"><span class="legend-swatch swatch-cobalt"></span>AnotherLayer (Vulkan 1.4)</span>
@@ -294,15 +293,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 100%;"></div></div>
-                    <strong class="fps-val">2,595.0 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 90.8%;"></div></div>
+                    <strong class="fps-val">2,500.2 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 98.0%;"></div></div>
-                    <strong class="fps-val">2,543.6 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 100.0%;"></div></div>
+                    <strong class="fps-val">2,754.0 FPS</strong>
                   </div>
-                  <div class="fps-meta">vs Native DX12<span class="fps-pct">102% of native</span></div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct fps-pct-neutral">90.8% of native</span></div>
                 </div>
               </div>
 
@@ -314,15 +313,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 71.4%;"></div></div>
-                    <strong class="fps-val">1,853.1 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 63.8%;"></div></div>
+                    <strong class="fps-val">1,756.4 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 56.4%;"></div></div>
-                    <strong class="fps-val">1,464.0 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 53.2%;"></div></div>
+                    <strong class="fps-val">1,465.2 FPS</strong>
                   </div>
-                  <div class="fps-meta">vs Native DX12<span class="fps-pct">127% of native</span></div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct">119.9% of native</span></div>
                 </div>
               </div>
 
@@ -334,15 +333,15 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 48.0%;"></div></div>
-                    <strong class="fps-val">1,246.6 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 47.8%;"></div></div>
+                    <strong class="fps-val">1,317.6 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 32.7%;"></div></div>
-                    <strong class="fps-val">849.5 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 31.2%;"></div></div>
+                    <strong class="fps-val">859.9 FPS</strong>
                   </div>
-                  <div class="fps-meta">vs Native DX12<span class="fps-pct">147% of native</span></div>
+                  <div class="fps-meta">vs Native DX12<span class="fps-pct">153.2% of native</span></div>
                 </div>
               </div>
 
@@ -354,29 +353,29 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 26.3%;"></div></div>
-                    <strong class="fps-val">682.1 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 25.7%;"></div></div>
+                    <strong class="fps-val">708.75 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 15.3%;"></div></div>
-                    <strong class="fps-val">396.8 FPS</strong>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 14.7%;"></div></div>
+                    <strong class="fps-val">404.73 FPS</strong>
                   </div>
-                  <div class="fps-meta">1% low 666.4 FPS &middot; 1.12 ms GPU<span class="fps-pct">172% of native</span></div>
+                  <div class="fps-meta">1% low 667.1 FPS &middot; 1.12 ms GPU<span class="fps-pct">175.1% of native</span></div>
                 </div>
               </div>
             </div>
 
-            <p id="bench-chart-note" class="bench-panel-note">4K 1% low: 666.4 FPS (vs 390.7 native) | 4K GPU time: 1.12 ms (vs 2.33 ms native). Source: Entry #242 Pre-Build 4 trace (SSIM 0.9996).</p>
+            <p id="bench-chart-note" class="bench-panel-note">4K 1% low: 667.1 FPS (vs 379.5 native) | 4K GPU time: 1.12 ms (vs 2.33 ms native, -52.0%). Source: Entry #331 trace (0.9996 PBR SSIM, 0 HLE errors, 0 COM leaks).</p>
 
             <details class="tech-details">
-              <summary>What Entry #242, #160, v0.4.1 (102 checks) &amp; v0.3.0 (86 checks) cover</summary>
+              <summary>About Entry #331, VRAM headroom fix (#334/#339) &amp; hardware notes</summary>
               <div class="tech-details-body">
                 <ul>
-                  <li><strong>Entry #242 Pre-Build 4 RTX 4060 Ti Verification:</strong> Verified zero regressions across <code>272/272</code> <code>al-rhi</code> live GPU tests and <code>LayerBench v0.4.1</code> Standard &amp; Heavy (<code>102/102</code> PASS each, <code>SSIM 0.9996</code>, <code>0</code> HLE errors, <code>0</code> W^X violations, <code>0</code> COM leaks). Standard 4K RT OFF: <code>682.1</code> vs <code>396.8 FPS</code> (<code>+72%</code>). Heavy RT ON single run: 1440p <code>98.3</code> vs <code>94.1 FPS</code> (<code>104%</code>), 4K <code>56.4</code> vs <code>68.8 FPS</code> (<code>82%</code>, <code>16.81</code> vs <code>13.75 ms</code> GPU).</li>
-                  <li><strong>Historical Entry #160/#169 3-Run Warm Medians:</strong> Kept in separate tabs for full transparency (<code>74.7</code> vs <code>67.5 FPS</code> at 4K Heavy warm median; <code>66.1</code> vs <code>65.7 FPS</code> at 80% VRAM load). Single-run Heavy captures can sit below warm 3-run medians, and closing Heavy RT ON overhead remains active work.</li>
-                  <li><strong>1,090 Live Windows Tools, 21 GUI Apps, 10-Bit Codecs &amp; Fuzzing:</strong> Verified <code>1,090</code> deduplicated Win64 CLI tools and <code>21</code> desktop GUI apps live on Linux; 8-bit &amp; 10-bit <code>P010</code> decoding across H.264 High10, HEVC Main10, VP9 Profile 2, and AV1 10-bit with HDR10/HLG BT.2020-to-BT.709 tone-mapping; Opus RFC 6716 precision; pure-Rust <code>bcrypt.dll</code> asymmetric crypto &amp; <code>MSVCP140.dll</code>; and <strong>37,724 deterministic fuzz cases</strong> across all 6 workspace crates.</li>
-                  <li><strong>All 3 GPU Vendors (15 Verified GPUs):</strong> Includes <code>vl4d</code>'s Windows 11 RX 6800 16 GB (<code>279.67 FPS</code> + 30-min soak PASS), RDNA4 RX 9070 XT, dual Intel Arc B580 passes, and the Intel Arc B390 handheld pass (<code>@krogoth2k</code> OneXPlayer 3, <code>102/102</code>).</li>
+                  <li><strong>Entry #331 Build 4 Prep RTX 4060 Ti (<code>main</code>):</strong> All 5 presets pass <code>9/9</code> suites and <code>102/102</code> checks with <code>0.9996</code> PBR SSIM, <code>0</code> HLE errors, <code>0</code> W^X violations, <code>0</code> COM leaks, and exact Native DX12 visual match (Extreme 4K SSIM <code>0.2097</code> vs <code>0.2097</code> native).</li>
+                  <li><strong>Power-state note on Heavy 720p-1440p (Entry #334):</strong> Paired 150 ms <code>nvidia-smi</code> telemetry confirmed that NVIDIA dynamic power management downclocks the RTX 4060 Ti from P0 to P5 during LayerBench's 5-second VRAM texture upload ramp on lower-resolution presets, affecting both Native DX12 and AnotherLayer. Once boosted to P0 at 4K, AnotherLayer leads Native DX12 in every single preset.</li>
+                  <li><strong>Extreme 4K VRAM headroom fix (Entries #334/#339):</strong> Reported <code>budget_mb</code> restored from <code>5,071 -&gt; 6,735 MiB</code> during Extreme 4K (<code>7,181 MiB</code> post-teardown) with <code>0 MiB</code> leaked.</li>
+                  <li><strong>All 3 GPU Vendors (18 Verified GPUs):</strong> Includes dual RTX 5080 (<code>@ElBiggus</code> &amp; <code>stricttimerjl</code>), RTX 5070 Ti (<code>Dude01</code>), <code>vl4d</code>'s RX 6800 16 GB, RDNA4 RX 9070 XT, dual Intel Arc B580 passes, and the Intel Arc B390 handheld pass (<code>@krogoth2k</code> OneXPlayer 3).</li>
                 </ul>
               </div>
             </details>
@@ -389,8 +388,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
-          <h2 id="hardware-heading">Community Hardware (15 Verified GPUs &middot; All 3 Vendors)</h2>
-          <p>Test runs across 15 GPUs on Windows and Linux covering NVIDIA, AMD (including RDNA4 RX 9070 XT and vl4d's Windows 11 RX 6800 16 GB), and Intel Arc (B580 desktop and B390 handheld). Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
+          <h2 id="hardware-heading">Community Hardware (18 Verified GPUs &middot; All 3 Vendors)</h2>
+          <p>Test runs across 18 GPUs on Windows and Linux covering NVIDIA (including dual RTX 5080 and RTX 5070 Ti), AMD (RDNA4 RX 9070 XT and RX 6800 16 GB), and Intel Arc (B580 desktop and B390 handheld). Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -408,7 +407,7 @@
                 <td class="hw-os">Windows 11 (64-bit)</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Pre-Build 4 (Entry #242): 102/102, Standard 4K +72% vs native DX12, Heavy 4K 56.4 vs 68.8 FPS; 26 MS samples, 26 bgfx, Godot 4.8, SDL3, wgpu-native</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Build 4 Prep (Entry #331): 102/102, 4K Std Off 175.1%, Std Full 122.2%, Hvy Off 129.3%, Hvy Full 105.0%, Ext Full 111.2%; 26 MS, 26 bgfx, Godot 4.8</td>
               </tr>
               <tr>
                 <td class="hw-os">Linux Wayland (RADV)</td>
@@ -451,6 +450,24 @@
                 <td class="hw-gpu"><strong>NVIDIA RTX 5090 FE 32 GB</strong><span class="hw-sub">AMD Ryzen 9 9950X3D</span></td>
                 <td class="hw-tester">smkog</td>
                 <td class="hw-result"><span class="status-tag status-pass">PASS</span>60.00 FPS live window, 30-min soak (6/6 recoveries)</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows x64</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell &middot; Vulkan 1.4.357</span></td>
+                <td class="hw-tester">@ElBiggus</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 1,398.0 FPS, Hvy 4K 175.9 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows x64</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell &middot; Vulkan 1.4.341</span></td>
+                <td class="hw-tester">stricttimerjl</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 1,057.2 FPS, Ext 4K 48.6 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
+              </tr>
+              <tr>
+                <td class="hw-os">Windows x64</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5070 Ti 16 GB</strong><span class="hw-sub">Blackwell &middot; Ryzen 9800X3D</span></td>
+                <td class="hw-tester">Dude01</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 843.0 FPS, Ext 4K 35.7 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
               </tr>
               <tr>
                 <td class="hw-os">Windows 11 (64-bit)</td>
@@ -580,12 +597,12 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
 
         <div class="download-companion">
           <div>
-            <span class="release-tag tag-emerald">Companion App &middot; v0.1.4 Alpha &middot; MIT OR Apache-2.0</span>
-            <h3>AnotherLayer Launcher v0.1.4</h3>
-            <p>1-click SHA-256 installs, Run App live logs and working-directory support, maximized launch with 1080p/1440p/4K scaling, live announcements from <code>anotherlayer.dev</code>, quick hardware checks, and opt-in plugin browsing.</p>
+            <span class="release-tag tag-emerald">Companion App &middot; v0.1.6 Alpha &middot; MIT OR Apache-2.0</span>
+            <h3>AnotherLayer Launcher v0.1.6</h3>
+            <p>Direct CDN installs (zero GitHub API 403 rate limits), 1-click self-updates with auto-install, selectable ZIP report bundles, version-gated announcements from <code>anotherlayer.dev</code>, Release Channels, and quick hardware checks.</p>
           </div>
           <div class="download-actions">
-            <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.4-alpha.1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Launcher v0.1.4</a>
+            <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Launcher v0.1.6</a>
             <a href="https://github.com/Androtim/AnotherLayer-Launcher" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Source on GitHub</a>
           </div>
         </div>
@@ -653,6 +670,6 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
     </div>
   </footer>
 
-  <script src="./app.js?v=260"></script>
+  <script src="./app.js?v=363"></script>
 </body>
 </html>

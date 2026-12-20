@@ -6,9 +6,9 @@
   "beta_series": "Build 1, Build 2, ...",
   "first_beta_release": "AnotherLayer Build 1",
   "beta_milestone": "M9",
-  "current_stage": "Build 3 Public Alpha - M10, M11 & M14 Complete (397 Live Linux Tools, Opus, H.264 High, Lossy/Lossless WebP, Linux Keyboard #75-#77 & 3D Parity, 64 PRs, 14 GPUs)",
-  "status_note": "AnotherLayer Build 3 (Public Alpha) is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-3 alongside LayerBench v0.4.1 and companion AnotherLayer Launcher v0.1.2 (https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.2-alpha.1, MIT OR Apache-2.0, remote catalog at /launcher/catalog.json)! Phase 2 milestones M10, M11, and M14 are COMPLETE: LayerBench v0.4.1 Heavy beats native DX12 across 720p-4K (363.0/225.4/139.8/74.7 FPS vs 324.1/200.2/126.9/67.5 FPS native; 12.38 vs 13.91 ms at 4K) and at 80% VRAM load (66.1 vs 65.7 FPS median at 4K; Entry #169 measured 68.1-68.4 FPS). Godot 4.8 Forward+ matches native across heavy GI/particle shadows (SSIM 0.9956) and our M14 wrap-up scene (SSIM 0.9984, 48.91 dB). Built-from-scratch media, 2D, and COM stack (zero external crates) now includes bit-exact H.264 Baseline + Main + High Profile video decoding (CABAC, B-slices, 8x8 DCT, custom scaling lists; 39 real ffmpeg streams, 388 frames, 9,476,928 YUV bytes, 0 differing bytes, Entries #198/#200/#202/#205), Opus (RFC 6716 / Ogg + WebM, SILK/Hybrid/CELT + exact Ogg granule end-trimming on 25/25 files, Entries #207/#212), real-world AAC-LC (ISO/IEC 14496-3 Tables A.1-A.12, Entry #189), Ogg Vorbis I, MP3, FLAC, WAV, G.711, ADPCM, XAudio2 + X3DAudio software mixer (Entries #196 & #197), WIC BMP/TGA/PNG/JPEG/GIF/ICO/CUR/TIFF plus lossy + lossless WebP (VP8 + VP8L + ALPH, 0 differing YUV420p/alpha bytes, 67.8-78.2 dB PSNR vs libwebp, Entries #192/#199/#206), DirectWrite + TrueType loca/glyf 4x4 rasterizer, Direct2D DrawText/DrawTextLayout, and oleaut32.dll (Entries #188, #191, #194, #203). On Linux, 397 unique unmodified Win64 CLI tools run live natively with zero Wine or Proton (Batches 1-21, Entries #201/#215, incl. Microsoft edit.exe, hurl, gleam, nats-server, pocketbase, buf, kustomize, wizer, xurls, minijinja-cli, resvg, gocloc, gzip, and crlfuzz), native Linux 3D verification passes 26/26 bgfx 3D demos, LayerBench 102/102 (SSIM 0.9993), D3D12Multithreading, D3D12ExecuteIndirect, D3D12MeshletRender via VK_EXT_mesh_shader (MAE 0.0256/255, 60.94 dB vs RTX 4060 Ti), and unmodified Godot 4.8 Forward+ 3D on Linux llvmpipe (Entries #209-#213), and @Duty188 landed the full Linux keyboard and text input stack (PRs #75, #76, #77; 64 merged community PRs total). Verified on 14 GPUs across all 3 vendors (adding @krogoth2k Intel Arc B390 OneXPlayer 3 handheld: 102/102 in 20.11s, SSIM 0.9999, 4K 192.4 FPS, 144.95 FPS window, Issue #29).",
-  "plain_status_note": "AnotherLayer Build 3 (Public Alpha) and Launcher v0.1.2 are out now! Heavy Apps and Smoothness (M14) is complete: v0.4.1 Heavy beats native DirectX 12 from 720p to 4K, 397 unmodified Windows command-line tools now run live on Linux without Wine or Proton, native Linux 3D passes 26/26 bgfx demos + LayerBench 102/102 + D3D12Multithreading + D3D12ExecuteIndirect + D3D12MeshletRender (VK_EXT_mesh_shader) + Godot 4.8 D3D12 on llvmpipe, full Linux keyboard and Unicode text input are in (PRs #75-#77, 64 merged community PRs), and a built-from-scratch stack adds H.264 Baseline/Main/High video, Opus audio, AAC-LC audio, XAudio2 sound mixing, lossy and lossless WebP/TIFF/ICO images, DirectWrite/Direct2D text, and oleaut32. 14 GPUs across NVIDIA, AMD, and Intel Arc (including the B390 handheld) are verified.",
+  "current_stage": "Build 3 Public Alpha - Build 4 Prep (332 Linux GUI Apps, 1,090 CLI Tools, 2,474 HLE Exports, Std 4K 708.75 FPS / Hvy 4K 75.68 FPS, 95,000+ Fuzz Cases, 68 PRs, 18 GPUs)",
+  "status_note": "AnotherLayer Build 3 (Public Alpha) is LIVE at https://github.com/Androtim/AnotherLayer/releases/tag/build-3 alongside LayerBench v0.4.1 and companion AnotherLayer Launcher v0.1.6-alpha.1 (https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1, MIT OR Apache-2.0, zero GitHub API 403 rate limits, 1-click self-update + auto-install, selectable ZIP reports, version-gated catalog at /launcher/catalog.json)! Build 4 prep on main (debbf06, Entries #260-#362) is advancing M12, M13, and M15 with zero external crates in Cargo.lock: Entry #331 RTX 4060 Ti LayerBench v0.4.1 passes 102/102 checks (0.9996 PBR SSIM, exact Native DX12 visual match): Standard 4K RT Off 708.75 FPS (175.1% of native DX12), Standard 4K RT Full 438.86 FPS (122.2%), Heavy 4K RT Off 104.29 FPS (129.3%), Heavy 4K RT Full 75.68 FPS / 12.22 ms (105.0%), and Extreme 4K RT Full 19.67 FPS / 48.02 ms (111.2%). Extreme 4K VRAM headroom fixed (5,071 -> 6,735 MiB, 0 MiB leaked, #334/#339), render-graph barrier coalescing (#329), 235 Win64 C ABI struct audit (2 real bugs fixed, #332), ConnectNamedPipe busy-spin fix (208,427 -> 1 call, #346), WndProc non-reentrancy guard (#341), HLSL indexed resource arrays + NonUniformResourceIndex (#359/#361), f16tof32/f32tof16 for iced_wgpu (#356/#360), ConstantBuffer<T> + register spaces + switch/overloads/LUTs (#362), and GS/Tessellation/LogicOp/Barycentrics/Coverage/Stencil Export/SamplerComparisonState live on RTX 4060 Ti + Lavapipe. On Linux Wayland, 332 live pixel-verified unmodified Win64 desktop GUI apps run natively (Entry #355, up from 21 in Rev 3.8; incl. PaintFE, Koma, Alacritty, Lite-XL, Neovide, WezTerm, Lapce, Rio, Oculante, Ferrite, Envelist, Hikasa, Patina, RingScan), backed by 1,090 CLI tools and 2,474 unique PRE_EMIT_HLE_CATALOG Win64 exports (0 duplicates). Hardened by 95,499+ deterministic fuzz cases across all 6+ workspace crates (0 panics), 68 merged community PRs, and 18 verified GPUs across NVIDIA, AMD, and Intel Arc (adding @ElBiggus and stricttimerjl RTX 5080 and Dude01 RTX 5070 Ti).",
+  "plain_status_note": "AnotherLayer Build 3 (Public Alpha) and Launcher v0.1.6 are out now! On main (Build 4 prep, debbf06), 332 unmodified Windows desktop GUI apps and 1,090 command-line tools now run live on Linux without Wine or Proton (backed by 2,474 unique Windows API exports with zero duplicates). Our latest RTX 4060 Ti benchmark (Entry #331) beats native DirectX 12 at 4K in every preset: Standard RT Off 708.75 FPS (175.1%), Standard RT Full 438.86 FPS (122.2%), Heavy RT Off 104.29 FPS (129.3%), Heavy RT Full 75.68 FPS (105.0%), and Extreme RT Full 19.67 FPS (111.2%), with 95,000+ zero-panic fuzz tests and 18 verified GPUs across NVIDIA, AMD, and Intel Arc.",
   "repo_visibility": "public",
   "contact_email": "contact@anotherlayer.dev",
   "planned_public_domain": "anotherlayer.dev",
@@ -305,6 +305,39 @@
       "m4_rayquery_note": "Verified by smkog on Windows 11 + AMD Ryzen 9 9950X3D + NVIDIA GeForce RTX 5090 FE 32 GB (driver 616.92, Vulkan 1.4.351, D3D12 SM 6.7): --compat-report READY (31,419 MiB budget, WASAPI 48 kHz, xinput1_4.dll), --demo-window 600 live frames (60.00 FPS, 1% Low 59.41, 0.222% jitter, 406.8 us GPU), and full 30-min --m5-30min-soak PASS (1,800.00s, 6/6 recoveries, peak 26,309.93 MiB under +8,064 MiB surges, min headroom 3,344.71 MiB, steady_ols=+0.0000 MiB/min Healthy, 181 4 KiB pool hits saving 10.61 MiB, 0 OOM, rows_lost=0 -> traces/m5-soak-smkog-rtx5090.json)",
       "runtime_fps_status": "in_progress",
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
+    },
+    {
+      "id": "rig13-nvidia-rtx5080-elbiggus",
+      "label": "NVIDIA RTX 5080 16 GB (@ElBiggus)",
+      "os": "Windows x64 (Vulkan 1.4.357)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 1,398.0 / Hvy 4K 175.9 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "First verified NVIDIA GeForce RTX 5080 16 GB (Blackwell, 0x10de:0x2c02, budget=15,209.0 MiB) by @ElBiggus: --quick-test READY (10.5 us mean GPU, 60.00 FPS, 0.331% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 11,643.68 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM, 0 device-lost), and LayerBench v0.4.1 102/102 PASS in Standard (1,398.0 FPS at 4K) and Heavy full-RT (175.9 FPS at 4K, Issue #4).",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5080 16 GB Verified (Std 4K 1,398.0 / Hvy 4K 175.9 FPS)"
+    },
+    {
+      "id": "rig14-nvidia-rtx5080-stricttimerjl",
+      "label": "NVIDIA RTX 5080 16 GB (stricttimerjl)",
+      "os": "Windows x64 (Vulkan 1.4.341)",
+      "backends": ["Vulkan 1.4.341", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 1,057.2 / Ext 4K 48.6 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "Second independent NVIDIA GeForce RTX 5080 16 GB (Blackwell, 0x10de:0x2c02, budget=15,209.0 MiB) by stricttimerjl: --quick-test READY (10.2 us mean GPU, 60.00 FPS, 0.196% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 11,361.29 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM), LayerBench v0.4.1 Standard 102/102 PASS (1,057.2 FPS at 4K), and Extreme full-RT 85%-VRAM 102/102 PASS (48.6 FPS at 4K).",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5080 16 GB Verified (Std 4K 1,057.2 / Ext 4K 48.6 FPS)"
+    },
+    {
+      "id": "rig15-nvidia-rtx5070ti-dude01",
+      "label": "NVIDIA RTX 5070 Ti 16 GB (Dude01) / Ryzen 9800X3D",
+      "os": "Windows x64 (Vulkan 1.4.357)",
+      "backends": ["Vulkan 1.4.357", "DirectX 12"],
+      "m2_bringup_status": "pass",
+      "m2_bringup_label": "VERIFIED: LayerBench 102/102 (Std 4K 843.0 / Ext 4K 35.7 FPS) + 30-Min Soak (6/6)",
+      "m4_rayquery_note": "First verified NVIDIA GeForce RTX 5070 Ti 16 GB (Blackwell, 0x10de:0x2c05, Ryzen 9800X3D, budget=15,227.0 MiB) by Dude01: --quick-test READY (12.3 us mean GPU, 60.00 FPS, 0.165% jitter, rows_lost=0), full 30-min --m5-30min-soak PASS (1,800.0s, 6/6 recoveries, peak 12,410.80 MiB, steady_ols=+0.0000 MiB/min Healthy, 0 OOM), LayerBench v0.4.1 Standard (843.0 FPS at 4K) & Extreme full-RT (35.7 FPS at 4K) 102/102 PASS.",
+      "runtime_fps_status": "pass",
+      "runtime_fps_label": "RTX 5070 Ti 16 GB Verified (Std 4K 843.0 / Ext 4K 35.7 FPS)"
     },
     {
       "id": "rig8-amd-rx6800-win",

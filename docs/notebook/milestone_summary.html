@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AnotherLayer: Milestone &amp; Hardware Summary</title>
+  <title>AnotherLayer: Milestone &amp; Hardware Summary (Rev 3.9)</title>
   <style>
     :root {
       --bg: #FAF9F6;
@@ -515,7 +515,7 @@
       padding-top: 7px;
       border-top: 1px solid var(--border-warm);
       font-size: 11px;
-      font-weight: 600;
+      font-weight: 400;
       color: var(--ink-soft);
     }
 
@@ -532,7 +532,7 @@
 <body>
 <div class="deck">
 
-  <!-- ==================== PAGE 1: BUILD 1 & BUILD 2 AT A GLANCE ==================== -->
+  <!-- ==================== PAGE 1: BUILD 1 & BUILD 2 AT A GLANCE (REV 3.9) ==================== -->
   <section class="slide">
     <div>
       <div class="slide-top">
@@ -548,7 +548,7 @@
 
       <div class="title-block">
         <h1>Build 1 to Build 3 &amp; Build 4 Prep At a Glance</h1>
-        <p class="takeaway">Synced to HEAD 4779555 (Entries #231-#258): 1,090 live Linux CLI tools, 21 desktop GUI apps, 10-bit P010 across all 4 codecs + HDR10/HLG tone-mapping, 37,724 fuzz cases, 68 merged PRs (#78-#81), Launcher v0.1.4, and 15 verified GPUs.</p>
+        <p class="takeaway">Synced to main debbf06 (Entries #260-#362): 332 live Linux GUI apps, 1,090 CLI tools, 2,474 unique HLE exports, Entry #331 beating Native DX12 at 4K across all 5 presets, 95,000+ fuzz cases, Launcher v0.1.6, and 18 verified GPUs.</p>
       </div>
     </div>
 
@@ -595,39 +595,39 @@
       <div class="ms-card build2">
         <div>
           <div class="ms-head">
-            <h2>Build 3 Alpha &amp; Build 4 Prep (HEAD 4779555)</h2>
-            <span class="status-pill blue">Rev 3.8 Preview</span>
+            <h2>Build 3 Alpha &amp; Build 4 Prep (main debbf06)</h2>
+            <span class="status-pill blue">Rev 3.9 Preview</span>
           </div>
           <ul class="ms-list">
             <li>
-              <strong>Pre-Build 4 RTX 4060 Ti Check (Entry #242)</strong>
-              <code>LayerBench v0.4.1</code> passes <code>102/102</code> (<code>SSIM 0.9996</code>): Standard 4K <code>682.1 vs 396.8 FPS (+72%)</code>, Heavy 1440p <code>98.3 vs 94.1</code>, Heavy 4K <code>56.4 vs 68.8 FPS (82% DX12)</code>.
+              <strong>Build 4 Prep RTX 4060 Ti (Entry #331 · 102/102 · SSIM 0.9996)</strong>
+              Beats Native DX12 at 4K in every preset: Std Off <code>708.75 (175.1%)</code>, Std Full <code>438.86 (122.2%)</code>, Heavy Off <code>104.29 (129.3%)</code>, Heavy Full <code>75.68 (105.0%)</code>, Extreme Full <code>19.67 (111.2%)</code>.
             </li>
             <li>
-              <strong>1,090 CLI Tools &amp; 21 Live Desktop GUI Apps on Linux</strong>
-              Zero Wine/Proton: <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm -- /bin/sh</code>, <code>Lapce</code>, <code>objdiff</code>, <code>JereIDE</code>, <code>Rio</code> (<code>MSVCP140.dll</code>), <code>FlashTester</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>SpotiFast</code> &amp; <code>GridCraft</code>.
+              <strong>332 Live Linux GUI Apps · 1,090 CLI Tools · 2,474 HLE Exports</strong>
+              Zero Wine/Proton, zero duplicate exports: <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code> &amp; <code>RingScan</code>.
             </li>
             <li>
-              <strong>10-Bit P010 Codecs, HDR10/HLG, Opus &amp; Pure-Rust Crypto</strong>
-              Bit-exact 8/10-bit <code>P010</code> for H.264 High10, HEVC Main10, VP9 Profile 2 &amp; AV1 10-bit; HDR10/HLG BT.2020-&gt;BT.709 + MP4/WebM metadata; Opus (<code>+0.98</code>/<code>+0.91</code>); <code>bcrypt.dll</code> asymmetric crypto; live Linux <code>IXAudio2</code> (<code>#78</code>).
+              <strong>Reliability, VRAM &amp; HLSL/Vulkan Parity (Entries #261-#362)</strong>
+              Extreme 4K VRAM headroom fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0</code> leaked, <code>#334/#339</code>), barrier coalescing (<code>#329</code>), 235 ABI audit (<code>#332</code>), <code>ConnectNamedPipe</code> fix (<code>208,427 -&gt; 1</code>, <code>#346</code>), <code>WndProc</code> guard (<code>#341</code>), indexed resource arrays (<code>#359/#361</code>), <code>f16tof32</code> (<code>#356/#360</code>), spaces/overloads/LUTs (<code>#362</code>).
             </li>
             <li>
-              <strong>37,724 Fuzz Cases, Launcher v0.1.4, 15 GPUs &amp; 68 PRs</strong>
-              Zero-panic fuzzing across all 6 crates (<code>0</code> external crates); <code>AnotherLayer-Launcher v0.1.4-alpha.1</code>; <code>vl4d</code> RX 6800 (<code>279.67 FPS</code> + soak); PRs <code>#78-#81</code> + Launcher PR <code>#2</code>.
+              <strong>95,000+ Fuzz Cases, Launcher v0.1.6, 18 GPUs &amp; 68 PRs</strong>
+              Zero-panic fuzzing across all 6+ crates (<code>0</code> external crates in <code>Cargo.lock</code>); Launcher <code>v0.1.6-alpha.1</code> (zero 403 limits, 1-click update, ZIP reports); dual RTX 5080, RTX 5070 Ti, RX 6800, RX 9070 XT, B580 &amp; B390.
             </li>
           </ul>
         </div>
         <div class="ms-kpi-row">
           <div class="kpi-box blue">
-            <div class="kpi-val">1,090 · 21 GUI</div>
-            <div class="kpi-lbl">Linux Win64 (0 Wine)</div>
+            <div class="kpi-val">332 GUI · 1,090</div>
+            <div class="kpi-lbl">Linux Win64 (2,474 HLE)</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">37,724 Fuzz</div>
-            <div class="kpi-lbl">6 Crates · 0 Panics</div>
+            <div class="kpi-val">95,000+ Fuzz</div>
+            <div class="kpi-lbl">6+ Crates · 0 Panics</div>
           </div>
           <div class="kpi-box blue">
-            <div class="kpi-val">68 PRs · 15 GPUs</div>
+            <div class="kpi-val">68 PRs · 18 GPUs</div>
             <div class="kpi-lbl">All 3 GPU Vendors</div>
           </div>
         </div>
@@ -640,7 +640,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.8 (Build 3 &amp; Build 4 Prep · HEAD 4779555 · Entries #231-#258 &amp; PRs #78-#81) · Dec 19, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.9 (Build 3 &amp; Build 4 Prep · main debbf06 · Entries #260-#362 &amp; PRs #78-#81) · Dec 20, 2026</span>
       <span>Source-Available (AnotherLayer LICENSE v1.0) · LayerBench: MIT / Apache-2.0</span>
     </div>
   </section>
@@ -660,19 +660,19 @@
       </div>
 
       <div class="title-block">
-        <h1>Verified Real-Hardware Matrix (15 GPUs · All 3 Vendors)</h1>
-        <p class="takeaway teal">Tested across 15 Windows and Linux GPUs from NVIDIA, AMD (incl. RX 6800 at 279.67 FPS + RDNA4 RX 9070 XT), and Intel Arc (B580 desktop and B390 handheld). Honest Entry #242 RTX 4060 Ti numbers shown right.</p>
+        <h1>Verified Real-Hardware Matrix (18 GPUs · All 3 Vendors)</h1>
+        <p class="takeaway teal">Tested across 18 Windows and Linux GPUs from NVIDIA (incl. dual RTX 5080 &amp; RTX 5070 Ti), AMD (RX 6800 &amp; RDNA4 RX 9070 XT), and Intel Arc (B580 desktop &amp; B390 handheld). Entry #331 RTX 4060 Ti 4K results shown right.</p>
       </div>
     </div>
 
     <div class="hw-layout">
-      <!-- Left: 15 Verified GPUs Table -->
+      <!-- Left: 18 Verified GPUs Table -->
       <div class="table-card">
         <div class="card-title">
-          15 Verified GPUs Across Windows &amp; Linux
-          <span>10 NVIDIA · 3 AMD · 2 Intel Arc</span>
+          18 Verified GPUs Across Windows &amp; Linux
+          <span>13 NVIDIA · 3 AMD · 2 Intel Arc</span>
         </div>
-        <table class="hw">
+        <table class="hw" style="font-size: 8.6px;">
           <thead>
             <tr>
               <th>GPU &amp; Memory</th>
@@ -686,13 +686,25 @@
               <td><strong>NVIDIA RTX 4060 Ti 8 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>Androtim</td>
-              <td><span class="tag-pass">PASS</span>Entry #242: 102/102, Std 4K +72%, Hvy 4K 56.4 vs 68.8 FPS; 26 MS + 26 bgfx</td>
+              <td><span class="tag-pass">PASS</span>Entry #331: 102/102, Std 4K 175.1%, Hvy 4K 105.0%, Ext 4K 111.2%</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 5090 FE 32 GB</strong></td>
               <td>Windows 11 (x64)</td>
               <td>smkog &amp; Tester</td>
               <td><span class="tag-pass">PASS</span>60.00 FPS live window, 30-min soak (6/6, 0 leak)</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 5080 16 GB</strong></td>
+              <td>Windows x64 (Vk 1.4)</td>
+              <td>@ElBiggus &amp; stricttimerjl</td>
+              <td><span class="tag-pass">PASS</span>Dual pass: 102/102, Std 4K 1,398 / 1,057 FPS, Hvy 175.9, Ext 48.6, 30m soak</td>
+            </tr>
+            <tr>
+              <td><strong>NVIDIA RTX 5070 Ti 16 GB</strong></td>
+              <td>Windows x64 (9800X3D)</td>
+              <td>Dude01</td>
+              <td><span class="tag-pass">PASS</span>102/102, Std 4K 843.0, Ext 4K 35.7 FPS, 30-min soak (6/6, 0 leak)</td>
             </tr>
             <tr>
               <td><strong>NVIDIA RTX 4070 12 GB</strong></td>
@@ -778,54 +790,55 @@
         </div>
 
         <svg viewBox="0 0 440 315" fill="none" aria-label="Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
-          <!-- Section 1: LayerBench v0.4.1 Entry #242 RTX 4060 Ti -->
-          <text x="4" y="18" font-size="11.2" font-weight="800" fill="#1E3A8A">LayerBench v0.4.1 Entry #242 (RTX 4060 Ti · 102/102)</text>
+          <!-- Section 1: LayerBench Entry #331 RTX 4060 Ti (4K) -->
+          <text x="4" y="18" font-size="11.2" font-weight="800" fill="#1E3A8A">LayerBench Entry #331 (RTX 4060 Ti · 4K · 102/102)</text>
 
-          <!-- Standard 4K RT OFF -->
-          <text x="4" y="46" font-size="10.8" font-weight="700" fill="#111827">Std 4K</text>
-          <rect x="74" y="34" width="210" height="12" rx="4" fill="#2563EB"/>
-          <rect x="74" y="34" width="122" height="12" rx="4" fill="#94A3B8" opacity="0.6"/>
-          <text x="292" y="44" font-size="10" font-weight="700" fill="#111827">682.1 / 396.8 FPS (+72%)</text>
+          <!-- Standard 4K RT Off -->
+          <text x="4" y="45" font-size="10.2" font-weight="700" fill="#111827">Std Off</text>
+          <rect x="74" y="33" width="206" height="11" rx="3.5" fill="#2563EB"/>
+          <rect x="74" y="33" width="118" height="11" rx="3.5" fill="#94A3B8" opacity="0.58"/>
+          <text x="286" y="42" font-size="9.6" font-weight="700" fill="#111827">708.8 / 404.7 FPS (175.1%)</text>
 
-          <!-- Heavy 1440p RT ON -->
-          <text x="4" y="76" font-size="10.8" font-weight="700" fill="#111827">Hvy 1440p</text>
-          <rect x="74" y="64" width="160" height="12" rx="4" fill="#2563EB"/>
-          <rect x="74" y="64" width="153" height="12" rx="4" fill="#94A3B8" opacity="0.6"/>
-          <text x="292" y="74" font-size="10" font-weight="700" fill="#111827">98.3 / 94.1 FPS (104%)</text>
+          <!-- Standard 4K RT Full -->
+          <text x="4" y="72" font-size="10.2" font-weight="700" fill="#111827">Std Full</text>
+          <rect x="74" y="60" width="128" height="11" rx="3.5" fill="#2563EB"/>
+          <rect x="74" y="60" width="104" height="11" rx="3.5" fill="#94A3B8" opacity="0.58"/>
+          <text x="286" y="69" font-size="9.6" font-weight="700" fill="#111827">438.9 / 359.3 FPS (122.2%)</text>
 
-          <!-- Heavy 4K RT ON -->
-          <text x="4" y="106" font-size="10.8" font-weight="700" fill="#111827">Hvy 4K</text>
-          <rect x="74" y="94" width="160" height="12" rx="4" fill="#CBD5E1"/>
-          <rect x="74" y="94" width="131" height="12" rx="4" fill="#0EA5E9"/>
-          <text x="292" y="104" font-size="10" font-weight="700" fill="#111827">56.4 / 68.8 FPS (82%)</text>
+          <!-- Heavy 4K RT Off -->
+          <text x="4" y="99" font-size="10.2" font-weight="700" fill="#111827">Hvy Off</text>
+          <rect x="74" y="87" width="160" height="11" rx="3.5" fill="#0D9488"/>
+          <rect x="74" y="87" width="124" height="11" rx="3.5" fill="#94A3B8" opacity="0.58"/>
+          <text x="286" y="96" font-size="9.6" font-weight="700" fill="#111827">104.3 / 80.7 FPS (129.3%)</text>
 
-          <line x1="4" y1="126" x2="436" y2="126" stroke="#E5E7EB" stroke-width="1"/>
+          <!-- Heavy 4K RT Full -->
+          <text x="4" y="126" font-size="10.2" font-weight="700" fill="#111827">Hvy Full</text>
+          <rect x="74" y="114" width="160" height="11" rx="3.5" fill="#0D9488"/>
+          <rect x="74" y="114" width="152" height="11" rx="3.5" fill="#94A3B8" opacity="0.58"/>
+          <text x="286" y="123" font-size="9.6" font-weight="700" fill="#111827">75.7 / 72.1 FPS (105.0%)</text>
 
-          <!-- Section 2: LayerBench v0.3.0 4K Baseline & RT -->
-          <text x="4" y="148" font-size="11.5" font-weight="800" fill="#065F46">LayerBench v0.3.0 4K (3840×2160 · RT OFF &amp; RT ON)</text>
+          <!-- Extreme 4K RT Full -->
+          <text x="4" y="153" font-size="10.2" font-weight="700" fill="#111827">Ext Full</text>
+          <rect x="74" y="141" width="160" height="11" rx="3.5" fill="#10B981"/>
+          <rect x="74" y="141" width="144" height="11" rx="3.5" fill="#94A3B8" opacity="0.58"/>
+          <text x="286" y="150" font-size="9.6" font-weight="700" fill="#111827">19.7 / 17.7 FPS (111.2%)</text>
 
-          <!-- 4K RT OFF -->
-          <text x="4" y="178" font-size="11" font-weight="700" fill="#111827">4K RT OFF</text>
-          <rect x="82" y="166" width="212" height="13" rx="4" fill="#CBD5E1"/>
-          <rect x="82" y="166" width="189" height="13" rx="4" fill="#0D9488"/>
-          <text x="302" y="177" font-size="10.5" font-weight="700" fill="#111827">351.6 / 394.5 FPS (89.1%)</text>
+          <line x1="4" y1="168" x2="436" y2="168" stroke="#E5E7EB" stroke-width="1"/>
 
-          <!-- 4K RT ON -->
-          <text x="4" y="208" font-size="11" font-weight="700" fill="#111827">4K RT ON</text>
-          <rect x="82" y="196" width="169" height="13" rx="4" fill="#CBD5E1"/>
-          <rect x="82" y="196" width="160" height="13" rx="4" fill="#10B981"/>
-          <text x="302" y="207" font-size="10.5" font-weight="700" fill="#111827">297.0 / 314.5 FPS (94.4%)</text>
+          <!-- Section 2: LayerBench v0.3.0 4K Baseline -->
+          <text x="4" y="186" font-size="10.6" font-weight="800" fill="#065F46">Historical Alpha Baseline (v0.3.0 · 4K · Entry #41)</text>
+          <text x="4" y="208" font-size="9.8" font-weight="700" fill="#4B5563">RT OFF: 351.6 / 394.5 FPS (89.1%) · RT ON: 297.0 / 314.5 FPS (94.4%)</text>
 
           <!-- Legend -->
-          <rect x="4" y="232" width="12" height="10" rx="2" fill="#2563EB"/>
-          <text x="22" y="241" font-size="10.5" font-weight="600" fill="#4B5563">AnotherLayer Vulkan 1.4</text>
-          <rect x="168" y="232" width="12" height="10" rx="2" fill="#CBD5E1"/>
-          <text x="186" y="241" font-size="10.5" font-weight="600" fill="#4B5563">Native DirectX 12 Baseline</text>
+          <rect x="4" y="226" width="12" height="10" rx="2" fill="#2563EB"/>
+          <text x="22" y="235" font-size="10.2" font-weight="600" fill="#4B5563">AnotherLayer Vulkan 1.4</text>
+          <rect x="168" y="226" width="12" height="10" rx="2" fill="#94A3B8" opacity="0.7"/>
+          <text x="186" y="235" font-size="10.2" font-weight="600" fill="#4B5563">Native DirectX 12 Baseline</text>
 
           <!-- Visual Parity Pill -->
-          <rect x="4" y="256" width="432" height="48" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
-          <text x="220" y="276" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1E3A8A">Visual Parity Confirmed: 0.9996–1.0000 SSIM</text>
-          <text x="220" y="293" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3B82F6">4-decimal image parity match against native DirectX 12</text>
+          <rect x="4" y="252" width="432" height="52" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+          <text x="220" y="274" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1E3A8A">Visual Parity Match: 0.9996 PBR SSIM</text>
+          <text x="220" y="292" text-anchor="middle" font-size="10.0" font-weight="600" fill="#3B82F6">Extreme 4K SSIM 0.2097 vs 0.2097 native · VRAM headroom 6,735 MiB</text>
         </svg>
 
         <div class="soak-note">
@@ -836,7 +849,7 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.8 (Build 3 &amp; Build 4 Prep · HEAD 4779555 · Entries #231-#258 &amp; PRs #78-#81) · Dec 19, 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.9 (Build 3 &amp; Build 4 Prep · main debbf06 · Entries #260-#362 &amp; PRs #78-#81) · Dec 20, 2026</span>
       <span>Targets: Windows &amp; Linux x86-64 · Vulkan 1.4</span>
     </div>
   </section>
@@ -908,7 +921,7 @@
             <span class="comm-name">@Praisser</span>
             <span class="comm-role">DXIL, HLSL, Vulkan &amp; ABI</span>
           </div>
-          <p class="comm-desc">Authored 13 PRs (9-for-9 streak #48–#56) spanning DXIL/GS SPIR-V, Vulkan VUIDs, HLSL, loader/DirectStorage/D3D12/audio &amp; sandbox, plus Laptop RTX 3070 soak.</p>
+          <p class="comm-desc">Authored 13 PRs (9-for-9 streak #48-#56) spanning DXIL/GS SPIR-V, Vulkan VUIDs, HLSL, loader/DirectStorage/D3D12/audio &amp; sandbox, plus Laptop RTX 3070 soak.</p>
         </div>
       </div>
 
@@ -935,20 +948,20 @@
       <div class="comm-card teal">
         <div>
           <div class="comm-top">
-            <span class="comm-name">vl4d</span>
-            <span class="comm-role">AMD RX 6800 Wave64</span>
+            <span class="comm-name">@ElBiggus, stricttimerjl &amp; Dude01</span>
+            <span class="comm-role">RTX 5080 &amp; 5070 Ti</span>
           </div>
-          <p class="comm-desc">Delivered the first Windows AMD RX 6800 native 64-lane Wave verification (15th GPU), 279.67 FPS live swapchain, and 30-min zero-leak soak PASS.</p>
+          <p class="comm-desc">First Blackwell RTX 5080 dual passes (Std 4K 1,398 / 1,057 FPS, Hvy 175.9, Ext 48.6) and RTX 5070 Ti (843 / 35.7 FPS) with 30-min soaks &amp; Launcher fix.</p>
         </div>
       </div>
 
       <div class="comm-card emerald">
         <div>
           <div class="comm-top">
-            <span class="comm-name">@groknt, @rafal52, @OneRadRedDad &amp; @krogoth2k</span>
-            <span class="comm-role">RDNA4 &amp; Intel Arc</span>
+            <span class="comm-name">@groknt, vl4d, @rafal52, @OneRadRedDad &amp; @krogoth2k</span>
+            <span class="comm-role">AMD &amp; Intel Arc</span>
           </div>
-          <p class="comm-desc">RDNA4 RX 9070 XT (@groknt), Intel Arc B580 dual 102/102 (#73), Arc B390 handheld OneXPlayer 3 (@krogoth2k, #29), Traktool &amp; brat48.</p>
+          <p class="comm-desc">RX 9070 XT (@groknt), RX 6800 Wave64 279.67 FPS (vl4d), Arc B580 dual 102/102 (#73), Arc B390 handheld (#29), Traktool &amp; brat48.</p>
         </div>
       </div>
     </div>
@@ -973,8 +986,8 @@
     </div>
 
     <div class="doc-footer">
-      <span><strong>AL-SUM-002</strong> · Revision 3.8 (Build 3 &amp; Build 4 Prep · HEAD 4779555 · Entries #231-#258 &amp; PRs #78-#81) · Dec 19, 2026</span>
-      <span>anotherlayer.dev &middot; github.com/Androtim/AnotherLayer · Dec 2026</span>
+      <span><strong>AL-SUM-002</strong> · Revision 3.9 (Build 3 &amp; Build 4 Prep · main debbf06 · Entries #260-#362 &amp; PRs #78-#81) · Dec 20, 2026</span>
+      <span>anotherlayer.dev &middot; QA &amp; JSON Traces: github.com/Androtim/AnotherLayer · Rev 3.9 · Dec 2026</span>
     </div>
   </section>
 

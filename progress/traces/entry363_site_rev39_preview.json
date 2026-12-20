@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "entry": 363,
+  "date": "2026-12-20",
+  "milestone": "M15",
+  "branch": "entry363-site-and-handbook-rev39-local-preview",
+  "base_commit": "debbf06",
+  "title": "Entry #363: Engineering Handbook Rev 3.9 PDFs and anotherlayer.dev Local Preview",
+  "summary": "Updated Engineering Handbook (Rev 3.9, 12 pages), Milestone Summary (Rev 3.9, 3 pages), README.md, docs/ENGINEERING_NOTEBOOK.md, progress/ROADMAP_STATUS.md, progress/config.json, progress/milestones.json, site/index.html, site/app.js, site/progress/index.html, site/progress/tracker.js, site/sitemap.xml, and site/launcher/catalog.json for local preview review before any live deploy. Zero changes under crates/ or Cargo.lock, zero Cloudflare Pages deploys, and zero pushes to origin.",
+  "local_preview_only": true,
+  "deployed": false,
+  "pushed_to_origin": false,
+  "external_crates_in_cargo_lock": 0,
+  "verified_metrics_synced": {
+    "handbook_revision": "3.9",
+    "base_commit_synced": "debbf06",
+    "public_alpha_download_tag": "build-3",
+    "launcher_version": "0.1.6-alpha.1",
+    "catalog_banner_max_launcher_version": "0.1.5",
+    "linux_wayland_gui_apps_pixel_verified": 332,
+    "linux_cli_tools_verified": 1090,
+    "pre_emit_hle_catalog_exports": 2474,
+    "pre_emit_hle_catalog_duplicates": 0,
+    "verified_real_gpus": 18,
+    "merged_community_prs": 68,
+    "deterministic_fuzz_cases_total": 95499,
+    "deterministic_fuzz_breakdown": {
+      "baseline_entries_250_253_255": 37724,
+      "new_randomized_entries_290_to_362": 57775
+    },
+    "entry331_rtx4060ti_4k_vs_native_dx12": {
+      "checks_passed": "102/102",
+      "pbr_ssim": 0.9996,
+      "extreme_4k_ssim_match": "0.2097 vs 0.2097",
+      "standard_4k_rt_off": { "al_fps": 708.75, "native_fps": 404.73, "pct_of_native": 175.1, "al_gpu_ms": 1.12, "native_gpu_ms": 2.33 },
+      "standard_4k_rt_full": { "al_fps": 438.86, "native_fps": 359.28, "pct_of_native": 122.2, "al_gpu_ms": 1.95, "native_gpu_ms": 2.63 },
+      "heavy_4k_rt_off": { "al_fps": 104.29, "native_fps": 80.69, "pct_of_native": 129.3, "al_gpu_ms": 8.46, "native_gpu_ms": 11.69 },
+      "heavy_4k_rt_full": { "al_fps": 75.68, "native_fps": 72.10, "pct_of_native": 105.0, "al_gpu_ms": 12.22, "native_gpu_ms": 13.18 },
+      "extreme_4k_rt_full": { "al_fps": 19.67, "native_fps": 17.69, "pct_of_native": 111.2, "al_gpu_ms": 48.02, "native_gpu_ms": 54.34 }
+    },
+    "extreme_4k_vram_headroom_fix_mib": "5071 -> 6735 (7181 post-teardown, 0 MiB leaked, Entries #334/#339)"
+  },
+  "generated_pdfs": {
+    "docs/ENGINEERING_NOTEBOOK.pdf": { "pages": 12, "bytes": 485748 },
+    "docs/MILESTONE_SUMMARY.pdf": { "pages": 3, "bytes": 238964 }
+  },
+  "visual_verification": {
+    "preview_dir": "C:\\Users\\Androtim\\.gemini\\antigravity\\brain\\c3a6af11-aa6c-4d36-a2e3-9aeaaf41a9a6\\preview_363",
+    "desktop_home_1440": "PASS (innerW=1440, scrollW=1425, 0 horizontal overflow)",
+    "mobile_home_390": "PASS (innerW=390, scrollW=390, 0 horizontal overflow)",
+    "desktop_bench_tabs_1440": "PASS (Std RT Off, Heavy RT Full, Extreme RT Full visually inspected)",
+    "desktop_progress_1440": "PASS (live config/milestones JSON loaded, 0 404 errors)",
+    "mobile_progress_390": "PASS (innerW=390, scrollW=390, 0 horizontal overflow)",
+    "pdf_pages_inspected": [
+      "handbook_page_01.png",
+      "handbook_page_02.png",
+      "handbook_page_11.png",
+      "handbook_page_12.png",
+      "milestone_page_01.png",
+      "milestone_page_02.png",
+      "milestone_page_03.png"
+    ],
+    "local_http_server_stopped": true
+  },
+  "files_modified": [
+    "README.md",
+    "docs/ENGINEERING_NOTEBOOK.md",
+    "docs/ENGINEERING_NOTEBOOK.pdf",
+    "docs/MILESTONE_SUMMARY.pdf",
+    "docs/notebook/handbook.html",
+    "docs/notebook/milestone_summary.html",
+    "progress/ROADMAP_STATUS.md",
+    "progress/config.json",
+    "progress/milestones.json",
+    "site/app.js",
+    "site/index.html",
+    "site/launcher/catalog.json",
+    "site/progress/index.html",
+    "site/progress/tracker.js",
+    "site/sitemap.xml"
+  ]
+}

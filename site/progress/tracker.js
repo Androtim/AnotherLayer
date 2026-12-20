@@ -2880,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Build 3 & Launcher v0.1.4 are live while Build 4 prep advances on HEAD 4779555! 1,090 unmodified Windows CLI tools and 21 desktop GUI apps now run live on Linux (incl. Alacritty, Lite-XL, Neovide, WezTerm -- /bin/sh, Lapce, objdiff, JereIDE, Rio with pure-Rust MSVCP140.dll, FlashTester, Oculante, Ferrite, SpotiFast, and GridCraft). All four major video codecs decode 8-bit & 10-bit P010 with HDR10/HLG BT.2020-to-BT.709 tone-mapping and MP4/WebM HDR metadata, Opus RFC 6716 hits +0.98 Hybrid/SILK and +0.91 CELT, 37,724 deterministic fuzz cases pass across all 6 crates (0 external crates), 68 community PRs are merged (incl. PR #78 live Linux IXAudio2 and PRs #79-#81), and 15 GPUs across NVIDIA, AMD (incl. vl4d RX 6800 at 279.67 FPS + 30-min soak PASS), and Intel Arc are verified.";
+      "Build 3 & Launcher v0.1.6 are live while Build 4 prep advances on main (debbf06, Entries #260-#362)! 332 live pixel-verified Win64 desktop GUI apps (up from 21 in Rev 3.8) and 1,090 CLI tools now run natively on Linux Wayland, backed by 2,474 unique PRE_EMIT_HLE_CATALOG exports (0 duplicates). On Entry #331 RTX 4060 Ti LayerBench v0.4.1 (102/102, 0.9996 PBR SSIM), AnotherLayer beats Native DX12 at 4K in every preset: Standard Off 708.75 FPS (175.1%), Standard Full 438.86 (122.2%), Heavy Off 104.29 (129.3%), Heavy Full 75.68 / 12.22 ms (105.0%), and Extreme Full 19.67 / 48.02 ms (111.2%). Extreme 4K VRAM headroom fixed (5,071 -> 6,735 MiB, 0 MiB leaked), 95,499+ deterministic fuzz cases pass (0 panics, 0 external crates), 68 community PRs are merged, and 18 GPUs across NVIDIA, AMD, and Intel Arc are verified.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -3016,28 +3016,28 @@
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "1,090 unique unmodified Windows CLI tools and 21 pixel-verified desktop GUI apps run live on Linux without Wine or Proton (incl. Alacritty, Lite-XL, Neovide, WezTerm -- /bin/sh, Lapce, objdiff, JereIDE, Rio with pure-Rust MSVCP140.dll, FlashTester, Oculante, Ferrite, SpotiFast, and GridCraft). Backed by ConPTY/WGL/GDI32/X11+Wayland presentation, live Linux IXAudio2 playback (PR #78), full XKB keyboard & mouse input (PRs #74-#77), and SEH/keyboard lock (PR #81): 68 merged community PRs total.",
+      desc: "332 live pixel-verified unmodified Win64 desktop GUI apps on Linux Wayland (up from 21 in Rev 3.8; Entry #355) plus 1,090 CLI tools and 2,474 unique PRE_EMIT_HLE_CATALOG exports (0 duplicates). Includes PaintFE, Koma, Alacritty, Lite-XL, Neovide, WezTerm, Lapce, Rio, Oculante, Ferrite, Envelist, Hikasa, Patina, and RingScan. Fixed ConnectNamedPipe spin (208,427 -> 1 call, #346), added WndProc non-reentrancy guard (#341), and audited 235 Win64 C ABI structs (2 real bugs fixed, #332).",
     },
     {
       id: "M13",
       title: "Everyday Windows Features",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-from-scratch pure-Rust stack (zero external crates): bit-exact 8-bit & 10-bit P010 decoding across all four major video codecs (H.264 High10, HEVC Main10, VP9 Profile 2, AV1 10-bit), HDR10 (PQ ST.2084) / HLG BT.2020-to-BT.709 tone-mapping and MP4/WebM HDR metadata, IMFDXGIDeviceManager/IMFDXGIBuffer, multi-track A/V seek/sync, Opus RFC 6716 precision (+0.98 Hybrid/SILK, +0.91 CELT), bcrypt.dll asymmetric crypto, Direct2D radial gradients/AA/clips, and DirectWrite OS font discovery.",
+      desc: "Built-from-scratch pure-Rust stack (zero external crates): bit-exact 8-bit & 10-bit P010 decoding across all four major video codecs (H.264 High10, HEVC Main10, VP9 Profile 2, AV1 10-bit), HDR10 (PQ ST.2084) / HLG BT.2020-to-BT.709 tone-mapping and VK_EXT_hdr_metadata/scRGB luminance sanitization (#258, #339), IMFDXGIDeviceManager/IMFDXGIBuffer, Opus RFC 6716 precision (+0.98 Hybrid/SILK, +0.91 CELT), bcrypt.dll asymmetric crypto, Direct2D, and DirectWrite.",
     },
     {
       id: "M14",
       title: "Heavy Apps & Smoothness",
       status: "pass",
       badgeText: "Done",
-      desc: "Complete with Lavapipe subrect clear fix (#241). On the latest Pre-Build 4 RTX 4060 Ti check (Entry #242), LayerBench v0.4.1 passes 102/102 (SSIM 0.9996): Standard 4K hits 682.1 vs 396.8 FPS (+72% vs native D3D12), Heavy 1440p hits 98.3 vs 94.1 FPS, and Heavy 4K sits at 56.4 vs 68.8 FPS (82% of native). Historical #160 warm medians stay documented separately.",
+      desc: "Render-graph barrier coalescing (#329), Extreme 4K VRAM headroom fix (5,071 -> 6,735 MiB, 0 MiB leaked, #334/#339), and Entry #331 RTX 4060 Ti LayerBench v0.4.1 (102/102, 0.9996 PBR SSIM, exact Native DX12 visual match): Standard 4K RT Off 708.75 FPS (175.1%), Standard 4K RT Full 438.86 (122.2%), Heavy 4K RT Off 104.29 (129.3%), Heavy 4K RT Full 75.68 / 12.22 ms (105.0%), and Extreme 4K RT Full 19.67 / 48.02 ms (111.2%).",
     },
     {
       id: "M15",
       title: "Security & First Public Beta",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "37,724 deterministic mutation fuzz cases across all 6 workspace crates with zero panics and zero external crates. Backed by AnotherLayer Launcher v0.1.4-alpha.1 (plus Launcher PR #2), live remote catalog (/launcher/catalog.json), Engineering Handbook Rev 3.8 (/handbook/), beginner hardware testing guide, and 15 verified GPUs across NVIDIA, AMD (incl. vl4d RX 6800 at 279.67 FPS + 30-min soak PASS), and Intel Arc.",
+      desc: "95,499+ deterministic fuzz cases across all 6+ workspace crates (0 panics, 0 external crates in Cargo.lock). Backed by AnotherLayer Launcher v0.1.6-alpha.1 (zero GitHub API 403 limits, 1-click self-update, selectable ZIP reports), version-gated remote catalog (/launcher/catalog.json), Engineering Handbook Rev 3.9 (/handbook/), and 18 verified GPUs across NVIDIA (incl. dual RTX 5080 & RTX 5070 Ti), AMD (RX 6800, RX 9070 XT, RX 6600), and Intel Arc (B580 & B390).",
     },
   ];
 

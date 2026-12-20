@@ -590,7 +590,7 @@
       <div class="doc-ctrl">
         <span><strong>Document ID:</strong> AL-ARCH-001</span>
         <span class="doc-sep">·</span>
-        <span><strong>Revision:</strong> 3.8 (Build 3 Public Alpha &amp; Build 4 Prep · HEAD 4779555 · Entries #231-#258 &amp; PRs #78-#81)</span>
+        <span><strong>Revision:</strong> 3.9 (Build 3 Public Alpha &amp; Build 4 Prep · main debbf06 · Entries #260-#362 &amp; PRs #78-#81)</span>
         <span class="doc-sep">·</span>
         <span><strong>Targets:</strong> Windows &amp; Linux x86-64</span>
         <span class="doc-sep">·</span>
@@ -695,7 +695,7 @@
               <span class="toc-item-name">07 · OS Integration &amp; Safety</span>
               <span class="toc-page-num">p. 9</span>
             </div>
-            <p class="toc-item-desc">1,090 live Linux CLI tools, 21 GUI apps, MSVCP140, bcrypt crypto, 10-bit P010 codecs, HDR10/HLG, Opus, live Linux IXAudio2 (#78) &amp; PRs #79-#81.</p>
+            <p class="toc-item-desc">332 live Linux GUI apps, 1,090 CLI tools, 2,474 HLE exports, 235 C ABI struct audit (#332), NamedPipe fix (#346) &amp; WndProc guard (#341).</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -709,7 +709,7 @@
               <span class="toc-item-name">09 · Verification &amp; Quality</span>
               <span class="toc-page-num">p. 11</span>
             </div>
-            <p class="toc-item-desc">Entry #242 RTX 4060 Ti (Std 4K +72%, Heavy 4K 82%), 37,724 fuzz cases across 6 crates, and 15 verified GPUs across all 3 vendors.</p>
+            <p class="toc-item-desc">Entry #331 RTX 4060 Ti (Std 4K 175.1%, Hvy 4K 105.0%, Ext 4K 111.2%), 95,000+ fuzz cases, and 18 verified GPUs across all 3 vendors.</p>
           </div>
           <div class="toc-item">
             <div class="toc-item-top">
@@ -1794,26 +1794,26 @@
         <rect x="16" y="20" width="262" height="234" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
         <rect x="34" y="38" width="96" height="22" rx="11" fill="#2563EB"/>
         <text x="82" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 1</text>
-        <text x="34" y="88" class="svg-title" fill="#1E3A8A">1,090 CLI + 21 GUI</text>
-        <text x="34" y="108" class="svg-sub">LayerBench v0.4.1, 10-bit &amp; Fuzz</text>
+        <text x="34" y="88" class="svg-title" fill="#1E3A8A">1,090 CLI + 332 GUI</text>
+        <text x="34" y="108" class="svg-sub">2,474 HLE Exports · 0 Duplicates</text>
         <line x1="34" y1="122" x2="260" y2="122" stroke="#BFDBFE" stroke-width="1.5"/>
         <text x="34" y="144" class="svg-sub">• LayerBench 102/102 (SSIM 0.9996)</text>
-        <text x="34" y="166" class="svg-sub">• 10-bit P010: H264/HEVC/VP9/AV1</text>
-        <text x="34" y="188" class="svg-sub">• HDR10/HLG + MP4/WebM metadata</text>
-        <text x="34" y="210" class="svg-sub">• 37,724 fuzz cases (6 crates, 0 panic)</text>
-        <text x="34" y="236" font-size="11.5" font-weight="800" fill="#1D4ED8">Std 4K: +72% · Heavy 4K: 82% DX12</text>
+        <text x="34" y="166" class="svg-sub">• PaintFE, Koma, Lapce, RingScan</text>
+        <text x="34" y="188" class="svg-sub">• 235 ABI audit + NamedPipe fix</text>
+        <text x="34" y="210" class="svg-sub">• 95,000+ fuzz cases (0 panics)</text>
+        <text x="34" y="236" font-size="11.5" font-weight="800" fill="#1D4ED8">0 External Crates in Cargo.lock</text>
 
         <rect x="298" y="20" width="262" height="234" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
         <rect x="316" y="38" width="96" height="22" rx="11" fill="#0D9488"/>
         <text x="364" y="53" text-anchor="middle" font-size="10.5" font-weight="800" fill="#FFFFFF">PILLAR 2</text>
-        <text x="316" y="88" class="svg-title" fill="#115E59">Heavy &amp; Extreme 3D</text>
-        <text x="316" y="108" class="svg-sub">720p to 4K Stress Scenes</text>
+        <text x="316" y="88" class="svg-title" fill="#115E59">Entry #331 · 4K Results</text>
+        <text x="316" y="108" class="svg-sub">RTX 4060 Ti vs Native DX12</text>
         <line x1="316" y1="122" x2="542" y2="122" stroke="#99F6E4" stroke-width="1.5"/>
-        <text x="316" y="144" class="svg-sub">• Entry #242 RTX 4060 Ti check</text>
-        <text x="316" y="166" class="svg-sub">• Std 4K: 682.1 vs 396.8 (+72%)</text>
-        <text x="316" y="188" class="svg-sub">• Heavy 1440p: 98.3 vs 94.1 (104%)</text>
-        <text x="316" y="210" class="svg-sub">• Heavy 4K: 56.4 vs 68.8 (82%)</text>
-        <text x="316" y="236" font-size="11.5" font-weight="800" fill="#0F766E">Honest Single-Run Telemetry</text>
+        <text x="316" y="144" class="svg-sub">• Std 4K Off: 708.75 (175.1%)</text>
+        <text x="316" y="166" class="svg-sub">• Std 4K Full: 438.86 (122.2%)</text>
+        <text x="316" y="188" class="svg-sub">• Hvy 4K Off: 104.29 (129.3%)</text>
+        <text x="316" y="210" class="svg-sub">• Hvy 4K Full: 75.68 (105.0%)</text>
+        <text x="316" y="236" font-size="11.5" font-weight="800" fill="#0F766E">Ext 4K Full: 19.67 FPS (111.2%)</text>
 
         <rect x="580" y="20" width="262" height="234" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
         <rect x="598" y="38" width="96" height="22" rx="11" fill="#D97706"/>
@@ -1841,8 +1841,8 @@
 
         <!-- Bottom Banner: Multi-Vendor & Lossless Telemetry -->
         <rect x="16" y="272" width="1108" height="72" rx="12" fill="#FAF9F6" stroke="#E2DDD2" stroke-width="1.5"/>
-        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 15 Real Community &amp; Developer GPUs (All 3 Vendors · 68 PRs · 0 External Crates)</text>
-        <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 2060L-5090 (10) · AMD RX 6600/6800/9070 XT (3) · Intel Arc B580 &amp; B390 Handheld (2)</text>
+        <text x="570" y="300" text-anchor="middle" class="svg-title">Verified Across 18 Real Community &amp; Developer GPUs (All 3 Vendors · 68 PRs · 0 External Crates)</text>
+        <text x="570" y="324" text-anchor="middle" class="svg-sub">NVIDIA RTX 2060L-5090 (13) · AMD RX 6600/6800/9070 XT (3) · Intel Arc B580 &amp; B390 Handheld (2)</text>
       </svg>
     </div>
 
@@ -1915,12 +1915,12 @@
         <rect x="417" y="118" width="118" height="24" rx="12" fill="#2563EB"/>
         <text x="476" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 3 · ALPHA</text>
         <text x="417" y="168" class="svg-title" fill="#1E3A8A">Build 3 Live · Build 4 Prep</text>
-        <text x="417" y="192" class="svg-sub">• 1,090 CLI + 21 GUI apps on Linux</text>
-        <text x="417" y="214" class="svg-sub">• 10-bit P010 (4 codecs) + HDR10</text>
-        <text x="417" y="236" class="svg-sub">• 37,724 fuzz cases (6 crates, 0 panic)</text>
-        <text x="417" y="258" class="svg-sub">• MSVCP140, bcrypt, IXAudio2 (#78)</text>
-        <text x="417" y="280" class="svg-sub">• Launcher v0.1.4 · 15 GPUs · 68 PRs</text>
-        <text x="417" y="314" font-size="11.5" font-weight="800" fill="#1D4ED8">RX 6800 279.67 FPS · Std 4K +72%</text>
+        <text x="417" y="192" class="svg-sub">• 1,090 CLI + 332 GUI apps on Linux</text>
+        <text x="417" y="214" class="svg-sub">• 2,474 HLE exports (0 duplicates)</text>
+        <text x="417" y="236" class="svg-sub">• 95,000+ fuzz cases (0 panics)</text>
+        <text x="417" y="258" class="svg-sub">• HLSL arrays/f16/spaces &amp; VRAM fix</text>
+        <text x="417" y="280" class="svg-sub">• Launcher v0.1.6 · 18 GPUs · 68 PRs</text>
+        <text x="417" y="314" font-size="11.5" font-weight="800" fill="#1D4ED8">4K: Std +75.1% · Hvy +5% · Ext +11.2%</text>
 
         <line x1="741" y1="218" x2="767" y2="218" stroke="#0D9488" stroke-width="2.4" marker-end="url(#arr11)"/>
 
@@ -1930,9 +1930,9 @@
         <rect x="792" y="118" width="136" height="24" rx="12" fill="#0D9488"/>
         <text x="860" y="134" text-anchor="middle" font-size="11" font-weight="800" fill="#FFFFFF">BUILD 4+ · UPCOMING</text>
         <text x="792" y="168" class="svg-title" fill="#115E59">Build 4 &amp; Beta (M12/M13/M15)</text>
-        <text x="792" y="192" class="svg-sub">• Close Heavy 4K RT ON overhead</text>
+        <text x="792" y="192" class="svg-sub">• Publish Build 4 public alpha</text>
         <text x="792" y="214" class="svg-sub">• Broader Linux 3D GPU driver sweeps</text>
-        <text x="792" y="236" class="svg-sub">• D3D11 &amp; wider desktop app support</text>
+        <text x="792" y="236" class="svg-sub">• Wider desktop app &amp; D3D11 support</text>
         <text x="792" y="258" class="svg-sub">• 12-bit / 4:2:2 / 4:4:4 media profiles</text>
         <text x="792" y="280" class="svg-sub">• Continued zero-dependency discipline</text>
         <text x="792" y="314" font-size="12" font-weight="800" fill="#0F766E">Community Testing Open at anotherlayer.dev</text>
