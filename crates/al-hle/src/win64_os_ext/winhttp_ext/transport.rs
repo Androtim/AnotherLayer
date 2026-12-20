@@ -12,6 +12,20 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_WIRE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn before_next_wire_write_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_WIRE_WRITE.with_borrow_mut(|previous| {
+        assert!(previous.is_none());
+        *previous = Some(Box::new(hook));
+    });
+}
+
 #[derive(Debug, Default)]
 struct ReadState {
     pending: Cursor<Vec<u8>>,
@@ -79,8 +93,9 @@ impl UpgradeCancellation {
 pub(super) struct Transport {
     socket: TcpStream,
     reader: Mutex<ReadState>,
-    // Serialize TLS state transitions and their writes with application writes.
-    writer: Mutex<Option<Box<Tls13Client>>>,
+    // Operations that produce TLS records acquire writer while holding tls.
+    tls: Mutex<Option<Box<Tls13Client>>>,
+    writer: Mutex<()>,
     receive_timeout: Option<Duration>,
     send_timeout: Option<Duration>,
     secure: bool,
@@ -208,7 +223,8 @@ impl Transport {
             expire_poll_before_tls_reply: None,
             socket,
             reader: Mutex::new(reader),
-            writer: Mutex::new(tls),
+            tls: Mutex::new(tls),
+            writer: Mutex::new(()),
         })
     }
 
@@ -246,7 +262,7 @@ impl Transport {
             };
             if reader.encrypted.is_empty() {
                 self.socket.set_read_timeout(timeout)?;
-                // No writer lock is held during the blocking socket read.
+                // The socket read holds neither the TLS nor the writer lock.
                 if !self.secure {
                     return (&self.socket).read(dst);
                 }
@@ -258,8 +274,8 @@ impl Transport {
                 }
                 reader.encrypted.extend_from_slice(&buf[..n]);
             }
-            let mut writer = lock_until(&self.writer, poll_deadline)?;
-            let tls = writer
+            let mut tls_state = lock_until(&self.tls, poll_deadline)?;
+            let tls = tls_state
                 .as_mut()
                 .expect("secure transport owns its TLS client");
             // The first HTTP response read may also contain WebSocket frames
@@ -269,35 +285,31 @@ impl Transport {
             } else {
                 tls.process_incoming_bytes(&reader.encrypted)
             };
-            let output = output.map_err(tls_error).and_then(|out| {
-                #[cfg(test)]
-                if !out.outbound_records.is_empty() {
-                    if let Some(expired) = &self.expire_poll_before_tls_reply {
-                        let poll = poll_deadline.expect("test must use a read poll");
-                        while let Ok(wait) = remaining(poll) {
-                            std::thread::park_timeout(wait);
-                        }
-                        expired.store(true, Ordering::Relaxed);
-                    }
-                }
-                // The TLS state has committed these records. Keep writer order
-                // and use the operation budget, even if the read poll expires.
-                self.write_wire(&out.outbound_records, reply_deadline)?;
-                Ok(out)
-            });
-            match output {
-                Ok(out) => {
-                    reader.encrypted.clear();
-                    if out.close_notify_received {
-                        reader.tls_end = Some(TlsReadEnd::CloseNotify);
-                    }
-                    reader.pending = Cursor::new(out.app_data);
-                }
+            let out = match output {
+                Ok(out) => out,
                 Err(error) => {
                     let _ = self.shutdown();
-                    return Err(error);
+                    return Err(tls_error(error));
+                }
+            };
+            #[cfg(test)]
+            if !out.outbound_records.is_empty() {
+                if let Some(expired) = &self.expire_poll_before_tls_reply {
+                    let poll = poll_deadline.expect("test must use a read poll");
+                    while let Ok(wait) = remaining(poll) {
+                        std::thread::park_timeout(wait);
+                    }
+                    expired.store(true, Ordering::Relaxed);
                 }
             }
+            // The TLS state has committed these records. Keep writer order
+            // and use the operation budget, even if the read poll expires.
+            self.write_ordered(tls_state, &out.outbound_records, reply_deadline)?;
+            reader.encrypted.clear();
+            if out.close_notify_received {
+                reader.tls_end = Some(TlsReadEnd::CloseNotify);
+            }
+            reader.pending = Cursor::new(out.app_data);
         }
     }
 
@@ -306,14 +318,32 @@ impl Transport {
     }
 
     pub(super) fn write_until(&self, data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        let mut writer = lock_until(&self.writer, deadline)?;
+        let mut tls_state = lock_until(&self.tls, deadline)?;
         let encoded;
-        let wire = if let Some(tls) = writer.as_mut() {
+        let wire = if let Some(tls) = tls_state.as_mut() {
             encoded = tls.encrypt_app_data(data).map_err(tls_error)?;
             &encoded
         } else {
             data
         };
+        self.write_ordered(tls_state, wire, deadline)
+    }
+
+    fn write_ordered(
+        &self,
+        tls_state: MutexGuard<'_, Option<Box<Tls13Client>>>,
+        wire: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        if wire.is_empty() {
+            return Ok(());
+        }
+        // Acquire the wire before unlocking TLS so committed records stay in order.
+        // Release TLS before writing so an independent read can decrypt data.
+        let _writer = lock_until(&self.writer, deadline).inspect_err(|_| {
+            let _ = self.shutdown();
+        })?;
+        drop(tls_state);
         let result = self.write_wire(wire, deadline);
         if result.is_err() {
             let _ = self.shutdown();
@@ -322,8 +352,12 @@ impl Transport {
     }
 
     fn write_wire(&self, mut wire: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        if wire.is_empty() {
-            return Ok(());
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_WIRE_WRITE.with_borrow_mut(Option::take) {
+            hook();
+        }
+        if self.is_shutdown() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         let Some(deadline) = deadline else {
             self.socket.set_write_timeout(self.send_timeout)?;
@@ -359,10 +393,11 @@ impl Transport {
     }
 
     pub(super) fn finish_tls_until(&self, deadline: Option<Instant>) -> io::Result<()> {
-        let mut writer = lock_until(&self.writer, deadline)?;
-        if let Some(tls) = writer.as_mut() {
+        let mut tls_state = lock_until(&self.tls, deadline)?;
+        if let Some(tls) = tls_state.as_mut() {
             if tls.state() == Tls13ClientState::Connected {
-                self.write_wire(&tls.build_close_notify().map_err(tls_error)?, deadline)?;
+                let wire = tls.build_close_notify().map_err(tls_error)?;
+                return self.write_ordered(tls_state, &wire, deadline);
             }
         }
         Ok(())

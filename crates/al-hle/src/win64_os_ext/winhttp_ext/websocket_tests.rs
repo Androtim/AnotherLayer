@@ -1090,6 +1090,59 @@ fn ws_and_wss_receive_pending_allows_send_and_other_handle() {
 }
 
 #[test]
+fn wss_receive_progresses_during_application_write() {
+    const OUTBOUND: &[u8] = b"\x00client\xFF";
+    const OBSERVATION: Duration = Duration::from_millis(500);
+
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let (writer_at_socket, wait_for_writer) = mpsc::channel();
+    let (peer_sent, wait_for_peer) = mpsc::channel();
+    let server = peer(true, b"", move |mut wire| {
+        wait_for_writer.recv_timeout(SERVER_TIMEOUT).unwrap();
+        wire.send(b"\x82\x03\xFF\x00\x01");
+        peer_sent.send(()).unwrap();
+        wire.expect_frame(0x82, OUTBOUND);
+        wire.eof();
+    });
+    let socket = upgrade(http, ws, server.address.port(), true);
+    let (release_writer, wait_for_release) = mpsc::channel();
+    let (received, wait_for_receive) = mpsc::channel();
+    let (peer_ready, during_write, released, sent) = thread::scope(|scope| {
+        let send = scope.spawn(move || {
+            transport::before_next_wire_write_for_test(move || {
+                // The application record is encrypted and has not reached TCP.
+                writer_at_socket.send(()).unwrap();
+                wait_for_release.recv_timeout(SERVER_TIMEOUT).unwrap();
+            });
+            ws.send_data(socket, BINARY, OUTBOUND)
+        });
+        let peer_ready = wait_for_peer.recv_timeout(SERVER_TIMEOUT);
+        scope.spawn(move || {
+            let mut buffer = [0xA5; 4];
+            let outputs = ws.receive_data(socket, &mut buffer);
+            received.send((outputs, buffer)).unwrap();
+        });
+
+        let during_write = wait_for_receive.recv_timeout(OBSERVATION);
+        let released = release_writer.send(());
+        (peer_ready, during_write, released, send.join())
+    });
+    http.release(socket);
+    server.finish();
+    assert_eq!(state().open_handle_count(), 0);
+
+    assert_eq!(peer_ready, Ok(()));
+    assert_eq!(released, Ok(()));
+    assert_eq!(sent.unwrap(), 0);
+    assert_eq!(
+        during_write,
+        Ok(((0, 3, BINARY), [0xFF, 0x00, 0x01, 0xA5])),
+        "Receive must deliver the peer frame while the encrypted Send waits to write"
+    );
+}
+
+#[test]
 fn ws_and_wss_close_interrupts_receive() {
     let _global = Global::acquire();
     pending_receive(false, Pending::Close);

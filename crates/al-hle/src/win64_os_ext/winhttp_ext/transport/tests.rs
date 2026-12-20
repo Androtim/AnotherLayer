@@ -107,7 +107,8 @@ fn staged_tls_transport(
     let transport = Transport {
         socket,
         reader: Mutex::default(),
-        writer: Mutex::new(Some(Box::new(client))),
+        tls: Mutex::new(Some(Box::new(client))),
+        writer: Mutex::new(()),
         receive_timeout: Some(TLS_TEST_TIMEOUT),
         send_timeout: Some(TLS_TEST_TIMEOUT),
         secure: true,
@@ -223,7 +224,8 @@ fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
             encrypted,
             ..ReadState::default()
         }),
-        writer: Mutex::new(Some(Box::new(client))),
+        tls: Mutex::new(Some(Box::new(client))),
+        writer: Mutex::new(()),
         receive_timeout: Some(timeout),
         send_timeout: Some(timeout),
         secure: true,
@@ -277,7 +279,8 @@ fn round3_loopback_transport(
         Transport {
             socket,
             reader: Mutex::new(ReadState::default()),
-            writer: Mutex::new(client),
+            tls: Mutex::new(client),
+            writer: Mutex::new(()),
             receive_timeout: Some(timeout),
             send_timeout: Some(timeout),
             secure,
