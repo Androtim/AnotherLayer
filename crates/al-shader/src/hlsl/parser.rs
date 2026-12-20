@@ -362,6 +362,8 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
         "bool" => Some(Ty::Scalar(ScalarTy::Bool)),
         "int" | "min16int" | "min12int" => Some(Ty::Scalar(ScalarTy::Int)),
         "uint" | "dword" | "min16uint" => Some(Ty::Scalar(ScalarTy::Uint)),
+        "int64_t" => Some(Ty::Scalar(ScalarTy::Int64)),
+        "uint64_t" => Some(Ty::Scalar(ScalarTy::Uint64)),
         "float" | "half" | "min16float" | "min10float" => Some(Ty::Scalar(ScalarTy::Float)),
         "double" => Some(Ty::Scalar(ScalarTy::Double)),
         "SamplerState" => Some(Ty::SamplerState { comparison: false }),
@@ -372,6 +374,8 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
         _ => {
             for (prefix, scalar) in [
                 ("bool", ScalarTy::Bool),
+                ("int64_t", ScalarTy::Int64),
+                ("uint64_t", ScalarTy::Uint64),
                 ("int", ScalarTy::Int),
                 ("min16int", ScalarTy::Int),
                 ("min12int", ScalarTy::Int),

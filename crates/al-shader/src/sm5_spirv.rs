@@ -90,6 +90,7 @@ const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
 const OP_BITCAST: u16 = 124;
 const OP_S_NEGATE: u16 = 126;
 const OP_F_NEGATE: u16 = 127;
@@ -180,6 +181,7 @@ const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
 const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
 const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
 const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
@@ -235,6 +237,8 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_INT64: u32 = 11;
+const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
@@ -583,6 +587,9 @@ struct ProgramDecls {
     uses_subgroup_ballot: bool,
     uses_subgroup_shuffle: bool,
     uses_subgroup_quad: bool,
+    uses_int64_atomics: bool,
+    uav_buf_u64_keys: BTreeSet<(u32, u32)>,
+    tgsm_u64_slots: BTreeSet<u32>,
     uses_subgroup_size: bool,
     uses_subgroup_lane_id: bool,
     gs_input_primitive: u32,
@@ -724,6 +731,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_subgroup_ballot = false;
     let mut uses_subgroup_shuffle = false;
     let mut uses_subgroup_quad = false;
+    let mut uses_int64_atomics = false;
+    let mut uav_buf_u64_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut tgsm_u64_slots: BTreeSet<u32> = BTreeSet::new();
     let mut uses_subgroup_size = false;
     let mut uses_subgroup_lane_id = false;
     let mut gs_input_primitive = 1u32;
@@ -1640,9 +1650,61 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             }
             Sm5Opcode::QuadReadAcrossX
             | Sm5Opcode::QuadReadAcrossY
-            | Sm5Opcode::QuadReadAcrossDiag => {
+            | Sm5Opcode::QuadReadAcrossDiag
+            | Sm5Opcode::QuadReadLaneAt => {
                 uses_subgroup = true;
                 uses_subgroup_quad = true;
+            }
+            Sm5Opcode::Atomic64Iadd
+            | Sm5Opcode::Atomic64And
+            | Sm5Opcode::Atomic64Or
+            | Sm5Opcode::Atomic64Xor
+            | Sm5Opcode::Atomic64Imin
+            | Sm5Opcode::Atomic64Umin
+            | Sm5Opcode::Atomic64Imax
+            | Sm5Opcode::Atomic64Umax
+            | Sm5Opcode::Atomic64CmpStore
+            | Sm5Opcode::ImmAtomic64Iadd
+            | Sm5Opcode::ImmAtomic64And
+            | Sm5Opcode::ImmAtomic64Or
+            | Sm5Opcode::ImmAtomic64Xor
+            | Sm5Opcode::ImmAtomic64Exch
+            | Sm5Opcode::ImmAtomic64CmpExch
+            | Sm5Opcode::ImmAtomic64Imin
+            | Sm5Opcode::ImmAtomic64Umin
+            | Sm5Opcode::ImmAtomic64Imax
+            | Sm5Opcode::ImmAtomic64Umax => {
+                uses_int64_atomics = true;
+                let res_op_idx = if matches!(
+                    insn.opcode,
+                    Sm5Opcode::ImmAtomic64Iadd
+                        | Sm5Opcode::ImmAtomic64And
+                        | Sm5Opcode::ImmAtomic64Or
+                        | Sm5Opcode::ImmAtomic64Xor
+                        | Sm5Opcode::ImmAtomic64Exch
+                        | Sm5Opcode::ImmAtomic64CmpExch
+                        | Sm5Opcode::ImmAtomic64Imin
+                        | Sm5Opcode::ImmAtomic64Umin
+                        | Sm5Opcode::ImmAtomic64Imax
+                        | Sm5Opcode::ImmAtomic64Umax
+                ) {
+                    1
+                } else {
+                    0
+                };
+                if let Some(s_res) = insn.operands.get(res_op_idx) {
+                    match s_res.reg_type {
+                        Sm5RegType::UnorderedAccessView => {
+                            let key = LowerCtx::resolve_res_key(is_sm51, &uav_id_space, s_res);
+                            uav_buf_u64_keys.insert(key);
+                        }
+                        Sm5RegType::ThreadGroupSharedMemory => {
+                            let slot = s_res.indices.first().copied().unwrap_or(0);
+                            tgsm_u64_slots.insert(slot);
+                        }
+                        _ => {}
+                    }
+                }
             }
             Sm5Opcode::RayQueryTraceRayInline
             | Sm5Opcode::RayQueryAbort
@@ -1995,6 +2057,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_subgroup_ballot,
         uses_subgroup_shuffle,
         uses_subgroup_quad,
+        uses_int64_atomics,
+        uav_buf_u64_keys,
+        tgsm_u64_slots,
         uses_subgroup_size,
         uses_subgroup_lane_id,
         gs_input_primitive,
@@ -2679,6 +2744,10 @@ struct LowerCtx<'a> {
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, Sm5TexDecl)>,
     uav_img_arr_vars: UavImgArrVarMap,
     tgsm_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
+    uav_buf_u64_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
+    tgsm_u64_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
+    t_u64: u32,
+    const_u64_cache: BTreeMap<u64, u32>,
     t_accel_struct: Option<u32>,
     t_ray_query: Option<u32>,
     accel_vars: BTreeMap<(u32, u32), u32>,
@@ -2794,6 +2863,10 @@ impl<'a> LowerCtx<'a> {
         if decls.uses_subgroup_quad {
             b.cap(CAP_GROUP_NON_UNIFORM_QUAD);
         }
+        if decls.uses_int64_atomics {
+            b.cap(CAP_INT64);
+            b.cap(CAP_INT64_ATOMICS);
+        }
         if stage == ShaderStage::Fragment {
             if decls.uses_sample_rate_shading || decls.uses_eval_ops {
                 b.cap(CAP_SAMPLE_RATE_SHADING);
@@ -2905,6 +2978,10 @@ impl<'a> LowerCtx<'a> {
             uav_img_vars: BTreeMap::new(),
             uav_img_arr_vars: BTreeMap::new(),
             tgsm_vars: BTreeMap::new(),
+            uav_buf_u64_vars: BTreeMap::new(),
+            tgsm_u64_vars: BTreeMap::new(),
+            t_u64: 0,
+            const_u64_cache: BTreeMap::new(),
             t_accel_struct: None,
             t_ray_query: None,
             accel_vars: BTreeMap::new(),
@@ -3709,6 +3786,24 @@ impl<'a> LowerCtx<'a> {
                 }
                 self.uav_vars.insert(key, (var_id, (stride / 4).max(1)));
                 iface_vars.push(var_id);
+                if self.decls.uav_buf_u64_keys.contains(&key) {
+                    let (t_ssbo_u64, ptr_ssbo_u64) = self.ensure_ssbo_u64_type();
+                    let _ = t_ssbo_u64;
+                    let var64 = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_ssbo_u64, var64, SC_STORAGE_BUFFER],
+                    );
+                    self.b.dec(var64, DEC_DESCRIPTOR_SET, &[0]);
+                    self.b.dec(var64, DEC_BINDING, &[plan.uav[&key]]);
+                    if self.decls.coherent_uavs.contains(&key) {
+                        self.b.dec(var64, DEC_COHERENT, &[]);
+                    }
+                    self.uav_buf_u64_vars
+                        .insert(key, (var64, (stride / 4).max(1)));
+                    iface_vars.push(var64);
+                }
             }
             let counters: Vec<(u32, u32)> = self.decls.uav_counter_slots.iter().copied().collect();
             for key in counters {
@@ -3821,22 +3916,43 @@ impl<'a> LowerCtx<'a> {
         for (slot, stride, count) in tgsms {
             let stride_words = (stride / 4).max(1);
             let total_words = stride_words.saturating_mul(count.max(1));
-            let len_id = self.const_u32(total_words);
-            let t_arr = self.b.alloc();
-            SpvBuilder::push_inst(
-                &mut self.b.types_globals,
-                OP_TYPE_ARRAY,
-                &[t_arr, self.t_u32, len_id],
-            );
-            let ptr_wg = self.ptr_type(SC_WORKGROUP, t_arr);
-            let var_id = self.b.alloc();
-            SpvBuilder::push_inst(
-                &mut self.b.types_globals,
-                OP_VARIABLE,
-                &[ptr_wg, var_id, SC_WORKGROUP],
-            );
-            self.tgsm_vars.insert(slot, (var_id, stride_words));
-            iface_vars.push(var_id);
+            if self.decls.tgsm_u64_slots.contains(&slot) {
+                let t_u64 = self.ensure_u64_type();
+                let elem64_count = total_words.div_ceil(2).max(1);
+                let len_id = self.const_u32(elem64_count);
+                let t_arr = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[t_arr, t_u64, len_id],
+                );
+                let ptr_wg = self.ptr_type(SC_WORKGROUP, t_arr);
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_wg, var_id, SC_WORKGROUP],
+                );
+                self.tgsm_u64_vars.insert(slot, (var_id, stride_words));
+                iface_vars.push(var_id);
+            } else {
+                let len_id = self.const_u32(total_words);
+                let t_arr = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[t_arr, self.t_u32, len_id],
+                );
+                let ptr_wg = self.ptr_type(SC_WORKGROUP, t_arr);
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_wg, var_id, SC_WORKGROUP],
+                );
+                self.tgsm_vars.insert(slot, (var_id, stride_words));
+                iface_vars.push(var_id);
+            }
         }
 
         // Builtin inputs
@@ -9433,6 +9549,53 @@ impl<'a> LowerCtx<'a> {
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = s_res.indices.first().copied().unwrap_or(0);
+                        if let Some(&(v64, sw)) = self.tgsm_u64_vars.get(&slot) {
+                            let elem_base =
+                                addr_lane.const_bits.map(|addr_c| addr_c.wrapping_mul(sw));
+                            let const_word_off = off_lane.const_bits.map(|b| b >> 2);
+                            let base_word = match (elem_base, const_word_off) {
+                                (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
+                                _ => None,
+                            };
+                            let base_word_id = if let Some(bw) = base_word {
+                                self.const_u32(bw)
+                            } else {
+                                let addr =
+                                    self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                                let eb_id = if sw == 1 {
+                                    addr
+                                } else {
+                                    let cs = self.const_u32(sw);
+                                    self.emit(OP_I_MUL, self.t_u32, &[addr, cs])
+                                };
+                                let byte_off =
+                                    self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                                let c2 = self.const_u32(2);
+                                let wo =
+                                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                                self.emit(OP_I_ADD, self.t_u32, &[eb_id, wo])
+                            };
+                            let mut out = [0u32; 4];
+                            for (lane, dst_lane) in out.iter_mut().enumerate() {
+                                if (dst.write_mask & (1 << lane)) == 0 {
+                                    continue;
+                                }
+                                let src_comp = if s_res.num_components <= 1 {
+                                    0usize
+                                } else {
+                                    usize::from(s_res.swizzle[lane] & 3)
+                                };
+                                let idx = if src_comp == 0 {
+                                    base_word_id
+                                } else {
+                                    let ck = self.const_u32(src_comp as u32);
+                                    self.emit(OP_I_ADD, self.t_u32, &[base_word_id, ck])
+                                };
+                                *dst_lane = self.load_tgsm_u64_word(v64, idx);
+                            }
+                            self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                            return Ok(());
+                        }
                         let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
                         })?;
@@ -9597,6 +9760,60 @@ impl<'a> LowerCtx<'a> {
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = dst.indices.first().copied().unwrap_or(0);
+                        if let Some(&(v64, sw)) = self.tgsm_u64_vars.get(&slot) {
+                            let elem_base =
+                                addr_lane.const_bits.map(|addr_c| addr_c.wrapping_mul(sw));
+                            let const_word_off = off_lane.const_bits.map(|b| b >> 2);
+                            let base_word_id = match (elem_base, const_word_off) {
+                                (Some(eb), Some(wo)) => self.const_u32(eb.wrapping_add(wo)),
+                                _ => {
+                                    let addr =
+                                        self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                                    let eb_id = if sw == 1 {
+                                        addr
+                                    } else {
+                                        let cs = self.const_u32(sw);
+                                        self.emit(OP_I_MUL, self.t_u32, &[addr, cs])
+                                    };
+                                    let byte_off =
+                                        self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                                    let c2 = self.const_u32(2);
+                                    let wo = self.emit(
+                                        OP_SHIFT_RIGHT_LOGICAL,
+                                        self.t_u32,
+                                        &[byte_off, c2],
+                                    );
+                                    self.emit(OP_I_ADD, self.t_u32, &[eb_id, wo])
+                                }
+                            };
+                            if mask == 0x3 {
+                                let c1 = self.const_u32(1);
+                                let e64 = self.emit(
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    self.t_u32,
+                                    &[base_word_id, c1],
+                                );
+                                let t_u64 = self.ensure_u64_type();
+                                let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
+                                let p64 = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[v64, e64]);
+                                let val64 = self.pack_u64(src_vals[0], src_vals[1]);
+                                self.emit_void(OP_STORE, &[p64, val64]);
+                            } else {
+                                for (i, &src_word) in src_vals.iter().enumerate() {
+                                    if (mask & (1 << i)) == 0 {
+                                        continue;
+                                    }
+                                    let idx = if i == 0 {
+                                        base_word_id
+                                    } else {
+                                        let ck = self.const_u32(i as u32);
+                                        self.emit(OP_I_ADD, self.t_u32, &[base_word_id, ck])
+                                    };
+                                    self.store_tgsm_u64_word(v64, idx, src_word);
+                                }
+                            }
+                            return Ok(());
+                        }
                         let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
                         })?;
@@ -10105,6 +10322,33 @@ impl<'a> LowerCtx<'a> {
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = s_res.indices.first().copied().unwrap_or(0);
+                        if let Some(&(v64, _)) = self.tgsm_u64_vars.get(&slot) {
+                            let byte_addr =
+                                self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                            let c2 = self.const_u32(2);
+                            let base_word =
+                                self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2]);
+                            let mut out = [0u32; 4];
+                            for (lane, dst_lane) in out.iter_mut().enumerate() {
+                                if (dst.write_mask & (1 << lane)) == 0 {
+                                    continue;
+                                }
+                                let sc = if s_res.num_components <= 1 {
+                                    0usize
+                                } else {
+                                    usize::from(s_res.swizzle[lane] & 3)
+                                };
+                                let idx = if sc == 0 {
+                                    base_word
+                                } else {
+                                    let ck = self.const_u32(sc as u32);
+                                    self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                                };
+                                *dst_lane = self.load_tgsm_u64_word(v64, idx);
+                            }
+                            self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                            return Ok(());
+                        }
                         let &(v, _) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared raw TGSM g{slot}"))
                         })?;
@@ -10179,6 +10423,38 @@ impl<'a> LowerCtx<'a> {
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = dst.indices.first().copied().unwrap_or(0);
+                        if let Some(&(v64, _)) = self.tgsm_u64_vars.get(&slot) {
+                            let byte_addr =
+                                self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                            let src_vals = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                            let c2 = self.const_u32(2);
+                            let base_word =
+                                self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2]);
+                            if mask == 0x3 {
+                                let c1 = self.const_u32(1);
+                                let e64 =
+                                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[base_word, c1]);
+                                let t_u64 = self.ensure_u64_type();
+                                let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
+                                let p64 = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[v64, e64]);
+                                let val64 = self.pack_u64(src_vals[0], src_vals[1]);
+                                self.emit_void(OP_STORE, &[p64, val64]);
+                            } else {
+                                for (i, &src_word) in src_vals.iter().enumerate() {
+                                    if (mask & (1 << i)) == 0 {
+                                        continue;
+                                    }
+                                    let idx = if i == 0 {
+                                        base_word
+                                    } else {
+                                        let ck = self.const_u32(i as u32);
+                                        self.emit(OP_I_ADD, self.t_u32, &[base_word, ck])
+                                    };
+                                    self.store_tgsm_u64_word(v64, idx, src_word);
+                                }
+                            }
+                            return Ok(());
+                        }
                         let &(v, _) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared raw TGSM g{slot}"))
                         })?;
@@ -10651,6 +10927,121 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::QuadReadLaneAt => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        out[lane] = self.emit(
+                            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                            self.t_u32,
+                            &[scope, srcs[lane], lane_id],
+                        );
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Atomic64Iadd
+            | Sm5Opcode::Atomic64And
+            | Sm5Opcode::Atomic64Or
+            | Sm5Opcode::Atomic64Xor
+            | Sm5Opcode::Atomic64Imin
+            | Sm5Opcode::Atomic64Umin
+            | Sm5Opcode::Atomic64Imax
+            | Sm5Opcode::Atomic64Umax
+            | Sm5Opcode::Atomic64CmpStore => {
+                let is_cmp = insn.opcode == Sm5Opcode::Atomic64CmpStore;
+                let (s_res, s_addr, s_val) = ops3(insn)?;
+                let (ptr_id, scope_id) = self.resolve_atomic64_ptr(s_res, s_addr)?;
+                let t_u64 = self.ensure_u64_type();
+                let sem_id = self.const_u32(SEMANTICS_RELAXED);
+                let v0_pair = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x3)?;
+                let v0 = self.pack_u64(v0_pair[0], v0_pair[1]);
+                if is_cmp {
+                    let s_new = insn.operands.get(3).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "atomic64_cmp_store missing value operand")
+                    })?;
+                    let vnew_pair = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x3)?;
+                    let v_new = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    self.emit(
+                        OP_ATOMIC_COMPARE_EXCHANGE,
+                        t_u64,
+                        &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
+                    );
+                } else {
+                    let spv_op = match insn.opcode {
+                        Sm5Opcode::Atomic64Iadd => OP_ATOMIC_I_ADD,
+                        Sm5Opcode::Atomic64And => OP_ATOMIC_AND,
+                        Sm5Opcode::Atomic64Or => OP_ATOMIC_OR,
+                        Sm5Opcode::Atomic64Xor => OP_ATOMIC_XOR,
+                        Sm5Opcode::Atomic64Imin => OP_ATOMIC_S_MIN,
+                        Sm5Opcode::Atomic64Umin => OP_ATOMIC_U_MIN,
+                        Sm5Opcode::Atomic64Imax => OP_ATOMIC_S_MAX,
+                        Sm5Opcode::Atomic64Umax => OP_ATOMIC_U_MAX,
+                        _ => unreachable!(),
+                    };
+                    self.emit(spv_op, t_u64, &[ptr_id, scope_id, sem_id, v0]);
+                }
+            }
+
+            Sm5Opcode::ImmAtomic64Iadd
+            | Sm5Opcode::ImmAtomic64And
+            | Sm5Opcode::ImmAtomic64Or
+            | Sm5Opcode::ImmAtomic64Xor
+            | Sm5Opcode::ImmAtomic64Exch
+            | Sm5Opcode::ImmAtomic64CmpExch
+            | Sm5Opcode::ImmAtomic64Imin
+            | Sm5Opcode::ImmAtomic64Umin
+            | Sm5Opcode::ImmAtomic64Imax
+            | Sm5Opcode::ImmAtomic64Umax => {
+                let is_cmp = insn.opcode == Sm5Opcode::ImmAtomic64CmpExch;
+                let (dst, s_res, s_addr, s_val) = ops4(insn)?;
+                let (ptr_id, scope_id) = self.resolve_atomic64_ptr(s_res, s_addr)?;
+                let t_u64 = self.ensure_u64_type();
+                let sem_id = self.const_u32(SEMANTICS_RELAXED);
+                let v0_pair = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x3)?;
+                let v0 = self.pack_u64(v0_pair[0], v0_pair[1]);
+                let old64 = if is_cmp {
+                    let s_new = insn.operands.get(4).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxbc",
+                            "imm_atomic64_cmp_exch missing value operand",
+                        )
+                    })?;
+                    let vnew_pair = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x3)?;
+                    let v_new = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    self.emit(
+                        OP_ATOMIC_COMPARE_EXCHANGE,
+                        t_u64,
+                        &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
+                    )
+                } else {
+                    let spv_op = match insn.opcode {
+                        Sm5Opcode::ImmAtomic64Iadd => OP_ATOMIC_I_ADD,
+                        Sm5Opcode::ImmAtomic64And => OP_ATOMIC_AND,
+                        Sm5Opcode::ImmAtomic64Or => OP_ATOMIC_OR,
+                        Sm5Opcode::ImmAtomic64Xor => OP_ATOMIC_XOR,
+                        Sm5Opcode::ImmAtomic64Exch => OP_ATOMIC_EXCHANGE,
+                        Sm5Opcode::ImmAtomic64Imin => OP_ATOMIC_S_MIN,
+                        Sm5Opcode::ImmAtomic64Umin => OP_ATOMIC_U_MIN,
+                        Sm5Opcode::ImmAtomic64Imax => OP_ATOMIC_S_MAX,
+                        Sm5Opcode::ImmAtomic64Umax => OP_ATOMIC_U_MAX,
+                        _ => unreachable!(),
+                    };
+                    self.emit(spv_op, t_u64, &[ptr_id, scope_id, sem_id, v0])
+                };
+                let (lo, hi) = self.unpack_u64(old64);
+                self.write_dst(dst, [lo, hi, lo, hi], RegValKind::U32Raw, false)?;
             }
 
             Sm5Opcode::RayQueryTraceRayInline => {
@@ -11265,6 +11656,183 @@ impl<'a> LowerCtx<'a> {
             other => Err(AlError::parse(
                 "shader::dxbc",
                 format!("unsupported atomic target operand {other:?}"),
+            )),
+        }
+    }
+
+    fn ensure_u64_type(&mut self) -> u32 {
+        if self.t_u64 != 0 {
+            return self.t_u64;
+        }
+        self.b.cap(CAP_INT64);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_INT, &[t, 64, 0]);
+        self.t_u64 = t;
+        t
+    }
+
+    fn ensure_ssbo_u64_type(&mut self) -> (u32, u32) {
+        let t_u64 = self.ensure_u64_type();
+        let t_rt_arr = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[t_rt_arr, t_u64],
+        );
+        self.b.dec(t_rt_arr, DEC_ARRAY_STRIDE, &[8]);
+        let t_ssbo = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_TYPE_STRUCT,
+            &[t_ssbo, t_rt_arr],
+        );
+        self.b.dec(t_ssbo, DEC_BLOCK, &[]);
+        self.b.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+        let ptr_ssbo = self.ptr_type(SC_STORAGE_BUFFER, t_ssbo);
+        (t_ssbo, ptr_ssbo)
+    }
+
+    fn const_u64(&mut self, val: u64) -> u32 {
+        if let Some(&id) = self.const_u64_cache.get(&val) {
+            return id;
+        }
+        let t_u64 = self.ensure_u64_type();
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_CONSTANT,
+            &[t_u64, id, val as u32, (val >> 32) as u32],
+        );
+        self.const_u64_cache.insert(val, id);
+        id
+    }
+
+    fn pack_u64(&mut self, lo: u32, hi: u32) -> u32 {
+        let t_u64 = self.ensure_u64_type();
+        let lo64 = self.emit(OP_U_CONVERT, t_u64, &[lo]);
+        let hi64 = self.emit(OP_U_CONVERT, t_u64, &[hi]);
+        let c32 = self.const_u32(32);
+        let hi_sh = self.emit(OP_SHIFT_LEFT_LOGICAL, t_u64, &[hi64, c32]);
+        self.emit(OP_BITWISE_OR, t_u64, &[lo64, hi_sh])
+    }
+
+    fn unpack_u64(&mut self, v64: u32) -> (u32, u32) {
+        let t_u64 = self.ensure_u64_type();
+        let lo = self.emit(OP_U_CONVERT, self.t_u32, &[v64]);
+        let c32 = self.const_u32(32);
+        let hi64 = self.emit(OP_SHIFT_RIGHT_LOGICAL, t_u64, &[v64, c32]);
+        let hi = self.emit(OP_U_CONVERT, self.t_u32, &[hi64]);
+        (lo, hi)
+    }
+
+    fn load_tgsm_u64_word(&mut self, var_id: u32, word_idx: u32) -> u32 {
+        let t_u64 = self.ensure_u64_type();
+        let c1 = self.const_u32(1);
+        let c5 = self.const_u32(5);
+        let e64 = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[word_idx, c1]);
+        let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
+        let p = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var_id, e64]);
+        let v64 = self.load(t_u64, p);
+        let half = self.emit(OP_BITWISE_AND, self.t_u32, &[word_idx, c1]);
+        let sh = self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[half, c5]);
+        let shifted = self.emit(OP_SHIFT_RIGHT_LOGICAL, t_u64, &[v64, sh]);
+        self.emit(OP_U_CONVERT, self.t_u32, &[shifted])
+    }
+
+    fn store_tgsm_u64_word(&mut self, var_id: u32, word_idx: u32, word_val: u32) {
+        let t_u64 = self.ensure_u64_type();
+        let c1 = self.const_u32(1);
+        let c5 = self.const_u32(5);
+        let e64 = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[word_idx, c1]);
+        let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
+        let p = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var_id, e64]);
+        let cur = self.load(t_u64, p);
+        let half = self.emit(OP_BITWISE_AND, self.t_u32, &[word_idx, c1]);
+        let sh = self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[half, c5]);
+        let mask_lo = self.const_u64(0xFFFF_FFFF);
+        let clear_bits = self.emit(OP_SHIFT_LEFT_LOGICAL, t_u64, &[mask_lo, sh]);
+        let all1 = self.const_u64(u64::MAX);
+        let keep_mask = self.emit(OP_BITWISE_XOR, t_u64, &[clear_bits, all1]);
+        let cleared = self.emit(OP_BITWISE_AND, t_u64, &[cur, keep_mask]);
+        let w64 = self.emit(OP_U_CONVERT, t_u64, &[word_val]);
+        let ins = self.emit(OP_SHIFT_LEFT_LOGICAL, t_u64, &[w64, sh]);
+        let next = self.emit(OP_BITWISE_OR, t_u64, &[cleared, ins]);
+        self.emit_void(OP_STORE, &[p, next]);
+    }
+
+    fn resolve_atomic64_ptr(
+        &mut self,
+        s_res: &Sm5Operand,
+        s_addr: &Sm5Operand,
+    ) -> Result<(u32, u32), AlError> {
+        let t_u64 = self.ensure_u64_type();
+        let c0 = self.const_u32(0);
+        let c3 = self.const_u32(3);
+        match s_res.reg_type {
+            Sm5RegType::UnorderedAccessView => {
+                let key =
+                    Self::resolve_res_key(self.decls.is_sm51, &self.decls.uav_id_space, s_res);
+                let &(var64, stride_words) = self.uav_buf_u64_vars.get(&key).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("missing u64 UAV buffer view for u{} space {}", key.1, key.0),
+                    )
+                })?;
+                let is_raw = self.decls.raw_uavs.contains(&key);
+                let elem64_idx = if is_raw {
+                    let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c3])
+                } else {
+                    let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
+                    let c2 = self.const_u32(2);
+                    let base_words = if stride_words == 1 {
+                        addr_c[0]
+                    } else {
+                        let cs = self.const_u32(stride_words);
+                        self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs])
+                    };
+                    let woff = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[addr_c[1], c2]);
+                    let total_words = self.emit(OP_I_ADD, self.t_u32, &[base_words, woff]);
+                    let c1 = self.const_u32(1);
+                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[total_words, c1])
+                };
+                let ptr_u64 = self.ptr_type(SC_STORAGE_BUFFER, t_u64);
+                let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var64, c0, elem64_idx]);
+                Ok((ptr, self.const_u32(SCOPE_DEVICE)))
+            }
+            Sm5RegType::ThreadGroupSharedMemory => {
+                let slot = s_res.indices.first().copied().unwrap_or(0);
+                let &(var64, stride_words) = self.tgsm_u64_vars.get(&slot).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("undeclared u64 TGSM g{slot} for atomic64"),
+                    )
+                })?;
+                let is_raw = self.decls.raw_tgsms.contains(&slot);
+                let elem64_idx = if is_raw {
+                    let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c3])
+                } else {
+                    let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
+                    let c2 = self.const_u32(2);
+                    let base_words = if stride_words == 1 {
+                        addr_c[0]
+                    } else {
+                        let cs = self.const_u32(stride_words);
+                        self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs])
+                    };
+                    let woff = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[addr_c[1], c2]);
+                    let total_words = self.emit(OP_I_ADD, self.t_u32, &[base_words, woff]);
+                    let c1 = self.const_u32(1);
+                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[total_words, c1])
+                };
+                let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
+                let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var64, elem64_idx]);
+                Ok((ptr, self.const_u32(SCOPE_WORKGROUP)))
+            }
+            other => Err(AlError::parse(
+                "shader::dxbc",
+                format!("unsupported atomic64 target operand {other:?}"),
             )),
         }
     }

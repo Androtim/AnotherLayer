@@ -257,6 +257,7 @@ pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST: u16 = 0x317;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_X: u16 = 0x318;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y: u16 = 0x319;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG: u16 = 0x31A;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT: u16 = 0x31B;
 // Internal SM5.1/6.x extension opcodes for DXR 1.1 RayQuery inline ray tracing (11-bit opcode space 0x320..=0x32B).
 pub(crate) const SM5_OP_RAY_QUERY_TRACE_RAY_INLINE: u16 = 0x320;
 pub(crate) const SM5_OP_RAY_QUERY_PROCEED: u16 = 0x321;
@@ -281,6 +282,26 @@ pub(crate) const SM5_OP_SPARSE_SAMPLE_C_LZ: u16 = 0x336;
 pub(crate) const SM5_OP_SPARSE_LD: u16 = 0x337;
 pub(crate) const SM5_OP_SPARSE_GATHER4: u16 = 0x338;
 pub(crate) const SM5_OP_SPARSE_GATHER4_C: u16 = 0x339;
+// Internal SM6.6 extension opcodes for 64-bit integer atomics (11-bit opcode space 0x340..=0x353).
+pub(crate) const SM5_OP_ATOMIC64_IADD: u16 = 0x340;
+pub(crate) const SM5_OP_ATOMIC64_AND: u16 = 0x341;
+pub(crate) const SM5_OP_ATOMIC64_OR: u16 = 0x342;
+pub(crate) const SM5_OP_ATOMIC64_XOR: u16 = 0x343;
+pub(crate) const SM5_OP_ATOMIC64_IMIN: u16 = 0x344;
+pub(crate) const SM5_OP_ATOMIC64_UMIN: u16 = 0x345;
+pub(crate) const SM5_OP_ATOMIC64_IMAX: u16 = 0x346;
+pub(crate) const SM5_OP_ATOMIC64_UMAX: u16 = 0x347;
+pub(crate) const SM5_OP_ATOMIC64_CMP_STORE: u16 = 0x348;
+pub(crate) const SM5_OP_IMM_ATOMIC64_IADD: u16 = 0x349;
+pub(crate) const SM5_OP_IMM_ATOMIC64_AND: u16 = 0x34A;
+pub(crate) const SM5_OP_IMM_ATOMIC64_OR: u16 = 0x34B;
+pub(crate) const SM5_OP_IMM_ATOMIC64_XOR: u16 = 0x34C;
+pub(crate) const SM5_OP_IMM_ATOMIC64_EXCH: u16 = 0x34D;
+pub(crate) const SM5_OP_IMM_ATOMIC64_CMP_EXCH: u16 = 0x34E;
+pub(crate) const SM5_OP_IMM_ATOMIC64_IMIN: u16 = 0x34F;
+pub(crate) const SM5_OP_IMM_ATOMIC64_UMIN: u16 = 0x350;
+pub(crate) const SM5_OP_IMM_ATOMIC64_IMAX: u16 = 0x351;
+pub(crate) const SM5_OP_IMM_ATOMIC64_UMAX: u16 = 0x352;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -782,6 +803,7 @@ pub enum Sm5Opcode {
     QuadReadAcrossX,
     QuadReadAcrossY,
     QuadReadAcrossDiag,
+    QuadReadLaneAt,
     RayQueryTraceRayInline,
     RayQueryProceed,
     RayQueryAbort,
@@ -804,6 +826,25 @@ pub enum Sm5Opcode {
     SparseLd,
     SparseGather4,
     SparseGather4C,
+    Atomic64Iadd,
+    Atomic64And,
+    Atomic64Or,
+    Atomic64Xor,
+    Atomic64Imin,
+    Atomic64Umin,
+    Atomic64Imax,
+    Atomic64Umax,
+    Atomic64CmpStore,
+    ImmAtomic64Iadd,
+    ImmAtomic64And,
+    ImmAtomic64Or,
+    ImmAtomic64Xor,
+    ImmAtomic64Exch,
+    ImmAtomic64CmpExch,
+    ImmAtomic64Imin,
+    ImmAtomic64Umin,
+    ImmAtomic64Imax,
+    ImmAtomic64Umax,
     Ret,
     Retc,
     Unknown(u16),
@@ -1732,6 +1773,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_QUAD_READ_ACROSS_X => Sm5Opcode::QuadReadAcrossX,
         SM5_OP_QUAD_READ_ACROSS_Y => Sm5Opcode::QuadReadAcrossY,
         SM5_OP_QUAD_READ_ACROSS_DIAG => Sm5Opcode::QuadReadAcrossDiag,
+        SM5_OP_QUAD_READ_LANE_AT => Sm5Opcode::QuadReadLaneAt,
         SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
         SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
         SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,
@@ -1758,6 +1800,25 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_SPARSE_LD => Sm5Opcode::SparseLd,
         SM5_OP_SPARSE_GATHER4 => Sm5Opcode::SparseGather4,
         SM5_OP_SPARSE_GATHER4_C => Sm5Opcode::SparseGather4C,
+        SM5_OP_ATOMIC64_IADD => Sm5Opcode::Atomic64Iadd,
+        SM5_OP_ATOMIC64_AND => Sm5Opcode::Atomic64And,
+        SM5_OP_ATOMIC64_OR => Sm5Opcode::Atomic64Or,
+        SM5_OP_ATOMIC64_XOR => Sm5Opcode::Atomic64Xor,
+        SM5_OP_ATOMIC64_IMIN => Sm5Opcode::Atomic64Imin,
+        SM5_OP_ATOMIC64_UMIN => Sm5Opcode::Atomic64Umin,
+        SM5_OP_ATOMIC64_IMAX => Sm5Opcode::Atomic64Imax,
+        SM5_OP_ATOMIC64_UMAX => Sm5Opcode::Atomic64Umax,
+        SM5_OP_ATOMIC64_CMP_STORE => Sm5Opcode::Atomic64CmpStore,
+        SM5_OP_IMM_ATOMIC64_IADD => Sm5Opcode::ImmAtomic64Iadd,
+        SM5_OP_IMM_ATOMIC64_AND => Sm5Opcode::ImmAtomic64And,
+        SM5_OP_IMM_ATOMIC64_OR => Sm5Opcode::ImmAtomic64Or,
+        SM5_OP_IMM_ATOMIC64_XOR => Sm5Opcode::ImmAtomic64Xor,
+        SM5_OP_IMM_ATOMIC64_EXCH => Sm5Opcode::ImmAtomic64Exch,
+        SM5_OP_IMM_ATOMIC64_CMP_EXCH => Sm5Opcode::ImmAtomic64CmpExch,
+        SM5_OP_IMM_ATOMIC64_IMIN => Sm5Opcode::ImmAtomic64Imin,
+        SM5_OP_IMM_ATOMIC64_UMIN => Sm5Opcode::ImmAtomic64Umin,
+        SM5_OP_IMM_ATOMIC64_IMAX => Sm5Opcode::ImmAtomic64Imax,
+        SM5_OP_IMM_ATOMIC64_UMAX => Sm5Opcode::ImmAtomic64Umax,
         other => Sm5Opcode::Unknown(other),
     }
 }

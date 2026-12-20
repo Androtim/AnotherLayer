@@ -1449,7 +1449,206 @@ pub(crate) fn eval_builtin_call(
         | "InterlockedMax"
         | "InterlockedExchange"
         | "InterlockedCompareStore"
-        | "InterlockedCompareExchange" => emit_interlocked(l, name, args, span),
+        | "InterlockedCompareExchange"
+        | "InterlockedAdd64"
+        | "InterlockedAnd64"
+        | "InterlockedOr64"
+        | "InterlockedXor64"
+        | "InterlockedMin64"
+        | "InterlockedMax64"
+        | "InterlockedExchange64"
+        | "InterlockedCompareStore64"
+        | "InterlockedCompareExchange64" => emit_interlocked(l, name, args, span),
+        "dot4add_u8packed" | "dot4add_i8packed" => {
+            expect_arg_count(l, name, args, 3, span)?;
+            let is_signed = name == "dot4add_i8packed";
+            let a_raw = l.eval_expr(&args[0])?;
+            let a = l.cast_val(&a_raw, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+            l.free_val(&a_raw);
+            let b_raw = l.eval_expr(&args[1])?;
+            let b = l.cast_val(&b_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+            l.free_val(&b_raw);
+            let acc_ty = if is_signed {
+                Ty::Scalar(ScalarTy::Int)
+            } else {
+                Ty::Scalar(ScalarTy::Uint)
+            };
+            let acc_raw = l.eval_expr(&args[2])?;
+            let acc = l.cast_val(&acc_raw, &acc_ty, args[2].span)?;
+            l.free_val(&acc_raw);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(acc.regs[0], [0, 0, 0, 0])],
+            );
+            let la = l.alloc_temp();
+            let lb = l.alloc_temp();
+            for lane in 0u32..4u32 {
+                if is_signed {
+                    let left = (3 - lane) * 8;
+                    if left == 0 {
+                        l.sm5.emit_body(
+                            OP_ISHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(24),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_ISHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(b.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(24),
+                            ],
+                        );
+                    } else {
+                        l.sm5.emit_body(
+                            OP_ISHL,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(left),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_ISHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(la, [0, 0, 0, 0]),
+                                Op::imm1(24),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_ISHL,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(b.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(left),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_ISHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(lb, [0, 0, 0, 0]),
+                                Op::imm1(24),
+                            ],
+                        );
+                    }
+                    l.sm5.emit_body(
+                        OP_IMAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(la, [0, 0, 0, 0]),
+                            Op::src_r(lb, [0, 0, 0, 0]),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                        ],
+                    );
+                } else {
+                    let shift = lane * 8;
+                    if shift == 0 {
+                        l.sm5.emit_body(
+                            OP_AND,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(0xFF),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_AND,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(b.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(0xFF),
+                            ],
+                        );
+                    } else {
+                        l.sm5.emit_body(
+                            OP_USHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(shift),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_AND,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(la, 0x1),
+                                Op::src_r(la, [0, 0, 0, 0]),
+                                Op::imm1(0xFF),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_USHR,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(b.regs[0], [0, 0, 0, 0]),
+                                Op::imm1(shift),
+                            ],
+                        );
+                        l.sm5.emit_body(
+                            OP_AND,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(lb, 0x1),
+                                Op::src_r(lb, [0, 0, 0, 0]),
+                                Op::imm1(0xFF),
+                            ],
+                        );
+                    }
+                    l.sm5.emit_body(
+                        OP_UMAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(la, [0, 0, 0, 0]),
+                            Op::src_r(lb, [0, 0, 0, 0]),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                        ],
+                    );
+                }
+            }
+            l.free_regs(&[la, lb]);
+            l.free_val(&a);
+            l.free_val(&b);
+            l.free_val(&acc);
+            Ok(Val {
+                ty: acc_ty,
+                regs: vec![dst],
+            })
+        }
         "WaveGetLaneCount"
         | "WaveGetLaneIndex"
         | "WaveIsFirstLane"
@@ -1467,6 +1666,7 @@ pub(crate) fn eval_builtin_call(
         | "WavePrefixCountBits"
         | "WaveReadLaneAt"
         | "WaveReadLaneFirst"
+        | "QuadReadLaneAt"
         | "QuadReadAcrossX"
         | "QuadReadAcrossY"
         | "QuadReadAcrossDiagonal" => emit_wave_intrinsic(l, name, args, span),
@@ -2032,7 +2232,7 @@ pub(crate) fn eval_builtin_call(
                     l.sm5
                         .emit_body(OP_MOV, false, false, &[Op::dst_r(neg_c, mask), Op::imm1(0)]);
                 }
-                ScalarTy::Void | ScalarTy::Double => {}
+                ScalarTy::Void | ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64 => {}
             }
             l.sm5.emit_body(
                 OP_MOVC,
@@ -4213,7 +4413,7 @@ fn emit_wave_intrinsic(
                 regs: vec![dst],
             })
         }
-        "WaveReadLaneAt" => {
+        "WaveReadLaneAt" | "QuadReadLaneAt" => {
             expect_arg_count(l, name, args, 2, span)?;
             let val = l.eval_expr(&args[0])?;
             let lane_raw = l.eval_expr(&args[1])?;
@@ -4221,8 +4421,13 @@ fn emit_wave_intrinsic(
             l.free_val(&lane_raw);
             let mask = ty_mask(&val.ty);
             let dst = l.alloc_temp();
+            let op = if name == "QuadReadLaneAt" {
+                OP_QUAD_READ_LANE_AT
+            } else {
+                OP_WAVE_READ_LANE_AT
+            };
             l.sm5.emit_body(
-                OP_WAVE_READ_LANE_AT,
+                op,
                 false,
                 false,
                 &[
@@ -4497,9 +4702,11 @@ fn emit_interlocked_op(
     args: &[Expr],
     span: Span,
 ) -> Result<Val, HlslCompileError> {
-    let is_cmp_store = name == "InterlockedCompareStore";
-    let is_cmp_exch = name == "InterlockedCompareExchange";
-    let is_exch = name == "InterlockedExchange";
+    let is_64 = name.ends_with("64");
+    let base_name = name.strip_suffix("64").unwrap_or(name);
+    let is_cmp_store = base_name == "InterlockedCompareStore";
+    let is_cmp_exch = base_name == "InterlockedCompareExchange";
+    let is_exch = base_name == "InterlockedExchange";
     let has_orig = if is_cmp_store {
         expect_arg_count(l, name, args, 2, span)?;
         false
@@ -4523,12 +4730,20 @@ fn emit_interlocked_op(
         args.len() == 2
     };
 
-    let is_signed = elem_ty.scalar_kind() == Some(ScalarTy::Int);
-    let val_ty = if is_signed {
+    let is_signed = matches!(elem_ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Int64));
+    let val_ty = if is_64 {
+        if is_signed {
+            Ty::Scalar(ScalarTy::Int64)
+        } else {
+            Ty::Scalar(ScalarTy::Uint64)
+        }
+    } else if is_signed {
         Ty::Scalar(ScalarTy::Int)
     } else {
         Ty::Scalar(ScalarTy::Uint)
     };
+    let val_mask = if is_64 { 0x3 } else { 0x1 };
+    let val_swiz = if is_64 { [0, 1, 0, 1] } else { [0, 0, 0, 0] };
     let v0_raw = l.eval_expr(&args[0])?;
     let v0 = l.cast_val(&v0_raw, &val_ty, args[0].span)?;
     l.free_val(&v0_raw);
@@ -4543,18 +4758,34 @@ fn emit_interlocked_op(
     };
 
     if has_orig {
-        let op = match (name, is_signed) {
-            ("InterlockedAdd", _) => OP_IMM_ATOMIC_IADD,
-            ("InterlockedAnd", _) => OP_IMM_ATOMIC_AND,
-            ("InterlockedOr", _) => OP_IMM_ATOMIC_OR,
-            ("InterlockedXor", _) => OP_IMM_ATOMIC_XOR,
-            ("InterlockedExchange", _) => OP_IMM_ATOMIC_EXCH,
-            ("InterlockedCompareExchange", _) => OP_IMM_ATOMIC_CMP_EXCH,
-            ("InterlockedMin", true) => OP_IMM_ATOMIC_IMIN,
-            ("InterlockedMin", false) => OP_IMM_ATOMIC_UMIN,
-            ("InterlockedMax", true) => OP_IMM_ATOMIC_IMAX,
-            ("InterlockedMax", false) => OP_IMM_ATOMIC_UMAX,
-            _ => unreachable!(),
+        let op = if is_64 {
+            match (base_name, is_signed) {
+                ("InterlockedAdd", _) => OP_IMM_ATOMIC64_IADD,
+                ("InterlockedAnd", _) => OP_IMM_ATOMIC64_AND,
+                ("InterlockedOr", _) => OP_IMM_ATOMIC64_OR,
+                ("InterlockedXor", _) => OP_IMM_ATOMIC64_XOR,
+                ("InterlockedExchange", _) => OP_IMM_ATOMIC64_EXCH,
+                ("InterlockedCompareExchange", _) => OP_IMM_ATOMIC64_CMP_EXCH,
+                ("InterlockedMin", true) => OP_IMM_ATOMIC64_IMIN,
+                ("InterlockedMin", false) => OP_IMM_ATOMIC64_UMIN,
+                ("InterlockedMax", true) => OP_IMM_ATOMIC64_IMAX,
+                ("InterlockedMax", false) => OP_IMM_ATOMIC64_UMAX,
+                _ => unreachable!(),
+            }
+        } else {
+            match (base_name, is_signed) {
+                ("InterlockedAdd", _) => OP_IMM_ATOMIC_IADD,
+                ("InterlockedAnd", _) => OP_IMM_ATOMIC_AND,
+                ("InterlockedOr", _) => OP_IMM_ATOMIC_OR,
+                ("InterlockedXor", _) => OP_IMM_ATOMIC_XOR,
+                ("InterlockedExchange", _) => OP_IMM_ATOMIC_EXCH,
+                ("InterlockedCompareExchange", _) => OP_IMM_ATOMIC_CMP_EXCH,
+                ("InterlockedMin", true) => OP_IMM_ATOMIC_IMIN,
+                ("InterlockedMin", false) => OP_IMM_ATOMIC_UMIN,
+                ("InterlockedMax", true) => OP_IMM_ATOMIC_IMAX,
+                ("InterlockedMax", false) => OP_IMM_ATOMIC_UMAX,
+                _ => unreachable!(),
+            }
         };
         let orig_tmp = l.alloc_temp();
         if let Some(ref v1) = v1_opt {
@@ -4563,11 +4794,11 @@ fn emit_interlocked_op(
                 false,
                 false,
                 &[
-                    Op::dst_r(orig_tmp, 0x1),
+                    Op::dst_r(orig_tmp, val_mask),
                     res_op,
                     Op::src_r(addr_reg, [0, 1, 2, 3]),
-                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
-                    Op::src_r(v1.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v0.regs[0], val_swiz),
+                    Op::src_r(v1.regs[0], val_swiz),
                 ],
             );
         } else {
@@ -4576,10 +4807,10 @@ fn emit_interlocked_op(
                 false,
                 false,
                 &[
-                    Op::dst_r(orig_tmp, 0x1),
+                    Op::dst_r(orig_tmp, val_mask),
                     res_op,
                     Op::src_r(addr_reg, [0, 1, 2, 3]),
-                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v0.regs[0], val_swiz),
                 ],
             );
         }
@@ -4592,17 +4823,32 @@ fn emit_interlocked_op(
         l.write_lvalue(orig_lv, &orig_val, args[orig_idx].span)?;
         l.free_val(&orig_val);
     } else {
-        let op = match (name, is_signed) {
-            ("InterlockedAdd", _) => OP_ATOMIC_IADD,
-            ("InterlockedAnd", _) => OP_ATOMIC_AND,
-            ("InterlockedOr", _) => OP_ATOMIC_OR,
-            ("InterlockedXor", _) => OP_ATOMIC_XOR,
-            ("InterlockedCompareStore", _) => OP_ATOMIC_CMP_STORE,
-            ("InterlockedMin", true) => OP_ATOMIC_IMIN,
-            ("InterlockedMin", false) => OP_ATOMIC_UMIN,
-            ("InterlockedMax", true) => OP_ATOMIC_IMAX,
-            ("InterlockedMax", false) => OP_ATOMIC_UMAX,
-            _ => unreachable!(),
+        let op = if is_64 {
+            match (base_name, is_signed) {
+                ("InterlockedAdd", _) => OP_ATOMIC64_IADD,
+                ("InterlockedAnd", _) => OP_ATOMIC64_AND,
+                ("InterlockedOr", _) => OP_ATOMIC64_OR,
+                ("InterlockedXor", _) => OP_ATOMIC64_XOR,
+                ("InterlockedCompareStore", _) => OP_ATOMIC64_CMP_STORE,
+                ("InterlockedMin", true) => OP_ATOMIC64_IMIN,
+                ("InterlockedMin", false) => OP_ATOMIC64_UMIN,
+                ("InterlockedMax", true) => OP_ATOMIC64_IMAX,
+                ("InterlockedMax", false) => OP_ATOMIC64_UMAX,
+                _ => unreachable!(),
+            }
+        } else {
+            match (base_name, is_signed) {
+                ("InterlockedAdd", _) => OP_ATOMIC_IADD,
+                ("InterlockedAnd", _) => OP_ATOMIC_AND,
+                ("InterlockedOr", _) => OP_ATOMIC_OR,
+                ("InterlockedXor", _) => OP_ATOMIC_XOR,
+                ("InterlockedCompareStore", _) => OP_ATOMIC_CMP_STORE,
+                ("InterlockedMin", true) => OP_ATOMIC_IMIN,
+                ("InterlockedMin", false) => OP_ATOMIC_UMIN,
+                ("InterlockedMax", true) => OP_ATOMIC_IMAX,
+                ("InterlockedMax", false) => OP_ATOMIC_UMAX,
+                _ => unreachable!(),
+            }
         };
         if let Some(ref v1) = v1_opt {
             l.sm5.emit_body(
@@ -4612,8 +4858,8 @@ fn emit_interlocked_op(
                 &[
                     res_op,
                     Op::src_r(addr_reg, [0, 1, 2, 3]),
-                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
-                    Op::src_r(v1.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v0.regs[0], val_swiz),
+                    Op::src_r(v1.regs[0], val_swiz),
                 ],
             );
         } else {
@@ -4624,7 +4870,7 @@ fn emit_interlocked_op(
                 &[
                     res_op,
                     Op::src_r(addr_reg, [0, 1, 2, 3]),
-                    Op::src_r(v0.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(v0.regs[0], val_swiz),
                 ],
             );
         }
@@ -6427,6 +6673,15 @@ pub(crate) fn eval_method_call(
                         | "InterlockedExchange"
                         | "InterlockedCompareStore"
                         | "InterlockedCompareExchange"
+                        | "InterlockedAdd64"
+                        | "InterlockedAnd64"
+                        | "InterlockedOr64"
+                        | "InterlockedXor64"
+                        | "InterlockedMin64"
+                        | "InterlockedMax64"
+                        | "InterlockedExchange64"
+                        | "InterlockedCompareStore64"
+                        | "InterlockedCompareExchange64"
                 )
             {
                 if args.is_empty() {
@@ -6440,13 +6695,20 @@ pub(crate) fn eval_method_call(
                 let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                 l.free_val(&addr);
                 let res_op = l.op_u_dst_rel(t_sym_id, t_slot, 0x1, t_rel);
+                let elem_ty = if method.ends_with("64") {
+                    args.get(1)
+                        .and_then(|a| l.infer_expr_ty(a))
+                        .unwrap_or(Ty::Scalar(ScalarTy::Uint64))
+                } else {
+                    Ty::Scalar(ScalarTy::Uint)
+                };
                 return emit_interlocked_op(
                     l,
                     method,
                     res_op,
                     addr_u.regs[0],
                     true,
-                    Ty::Scalar(ScalarTy::Uint),
+                    elem_ty,
                     &args[1..],
                     span,
                 );
