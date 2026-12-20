@@ -6163,3 +6163,1345 @@ mod tests {
         assert_eq!(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, 1_000_267_004);
     }
 }
+
+#[cfg(test)]
+mod vk14_abi_audit_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn vulkan_core_constants_match_vk14_header() {
+        assert_eq!(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0x100);
+        assert_eq!(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT, 0x200);
+        assert_eq!(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, 0x400);
+        assert_eq!(VK_ACCESS_HOST_READ_BIT, 0x2000);
+        assert_eq!(VK_ACCESS_INDEX_READ_BIT, 0x2);
+        assert_eq!(VK_ACCESS_INDIRECT_COMMAND_READ_BIT, 0x1);
+        assert_eq!(VK_ACCESS_TRANSFER_READ_BIT, 0x800);
+        assert_eq!(VK_ACCESS_TRANSFER_WRITE_BIT, 0x1000);
+        assert_eq!(VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, 0x4);
+        assert_eq!(VK_ATTACHMENT_LOAD_OP_CLEAR, 1);
+        assert_eq!(VK_ATTACHMENT_STORE_OP_STORE, 0);
+        assert_eq!(VK_BUFFER_CREATE_SPARSE_BINDING_BIT, 0x1);
+        assert_eq!(VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT, 0x2);
+        assert_eq!(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 0x40);
+        assert_eq!(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0x20);
+        assert_eq!(VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0x2);
+        assert_eq!(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0x1);
+        assert_eq!(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0x10);
+        assert_eq!(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 0x80);
+        assert_eq!(VK_COMMAND_BUFFER_LEVEL_PRIMARY, 0);
+        assert_eq!(VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1);
+        assert_eq!(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, 0x1);
+        assert_eq!(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, 0x2);
+        assert_eq!(VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT, 0x4);
+        assert_eq!(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, 0x2);
+        assert_eq!(VK_COMPARE_OP_LESS, 1);
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT, 0);
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, 1);
+        assert_eq!(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT, 2);
+        assert_eq!(VK_CULL_MODE_BACK_BIT, 0x2);
+        assert_eq!(VK_CULL_MODE_NONE, 0);
+        assert_eq!(VK_DYNAMIC_STATE_BLEND_CONSTANTS, 4);
+        assert_eq!(VK_DYNAMIC_STATE_DEPTH_BIAS, 3);
+        assert_eq!(VK_DYNAMIC_STATE_DEPTH_BOUNDS, 5);
+        assert_eq!(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, 1000226000);
+        assert_eq!(VK_DYNAMIC_STATE_LINE_WIDTH, 2);
+        assert_eq!(VK_DYNAMIC_STATE_SCISSOR, 1);
+        assert_eq!(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, 1000267004);
+        assert_eq!(VK_DYNAMIC_STATE_STENCIL_REFERENCE, 8);
+        assert_eq!(VK_DYNAMIC_STATE_VIEWPORT, 0);
+        assert_eq!(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, 1000267003);
+        assert_eq!(VK_FORMAT_D32_SFLOAT, 126);
+        assert_eq!(VK_FORMAT_R16G16B16A16_SFLOAT, 97);
+        assert_eq!(VK_FORMAT_R32G32B32A32_SFLOAT, 109);
+        assert_eq!(VK_FORMAT_R32G32_SFLOAT, 103);
+        assert_eq!(VK_FORMAT_R8G8B8A8_UNORM, 37);
+        assert_eq!(VK_FRONT_FACE_COUNTER_CLOCKWISE, 0);
+        assert_eq!(VK_IMAGE_ASPECT_COLOR_BIT, 0x1);
+        assert_eq!(VK_IMAGE_ASPECT_DEPTH_BIT, 0x2);
+        assert_eq!(VK_IMAGE_CREATE_SPARSE_BINDING_BIT, 0x1);
+        assert_eq!(VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT, 0x2);
+        assert_eq!(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 2);
+        assert_eq!(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 3);
+        assert_eq!(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 7);
+        assert_eq!(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 6);
+        assert_eq!(VK_IMAGE_LAYOUT_UNDEFINED, 0);
+        assert_eq!(VK_IMAGE_TILING_OPTIMAL, 0);
+        assert_eq!(VK_IMAGE_TYPE_1D, 0);
+        assert_eq!(VK_IMAGE_TYPE_2D, 1);
+        assert_eq!(VK_IMAGE_TYPE_3D, 2);
+        assert_eq!(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0x10);
+        assert_eq!(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0x20);
+        assert_eq!(VK_IMAGE_USAGE_SAMPLED_BIT, 0x4);
+        assert_eq!(VK_IMAGE_USAGE_STORAGE_BIT, 0x8);
+        assert_eq!(VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0x2);
+        assert_eq!(VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0x1);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_2D, 1);
+        assert_eq!(VK_INDEX_TYPE_UINT16, 0);
+        assert_eq!(VK_MEMORY_HEAP_DEVICE_LOCAL_BIT, 0x1);
+        assert_eq!(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0x1);
+        assert_eq!(VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0x8);
+        assert_eq!(VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0x4);
+        assert_eq!(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0x2);
+        assert_eq!(VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 2);
+        assert_eq!(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 1);
+        assert_eq!(VK_PIPELINE_BIND_POINT_GRAPHICS, 0);
+        assert_eq!(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0x400);
+        assert_eq!(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0x800);
+        assert_eq!(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0x2);
+        assert_eq!(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0x100);
+        assert_eq!(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0x80);
+        assert_eq!(VK_PIPELINE_STAGE_HOST_BIT, 0x4000);
+        assert_eq!(VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, 0x200);
+        assert_eq!(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0x1);
+        assert_eq!(VK_PIPELINE_STAGE_TRANSFER_BIT, 0x1000);
+        assert_eq!(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0x4);
+        assert_eq!(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0x8);
+        assert_eq!(VK_POLYGON_MODE_FILL, 0);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, 10);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 3);
+        assert_eq!(VK_QUEUE_COMPUTE_BIT, 0x2);
+        assert_eq!(VK_QUEUE_GRAPHICS_BIT, 0x1);
+        assert_eq!(VK_QUEUE_SPARSE_BINDING_BIT, 0x8);
+        assert_eq!(VK_QUEUE_TRANSFER_BIT, 0x4);
+        assert_eq!(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, 0x1);
+        assert_eq!(VK_SAMPLE_COUNT_1_BIT, 0x1);
+        assert_eq!(VK_SEMAPHORE_TYPE_TIMELINE, 1);
+        assert_eq!(VK_SHADER_STAGE_COMPUTE_BIT, 0x20);
+        assert_eq!(VK_SHADER_STAGE_FRAGMENT_BIT, 0x10);
+        assert_eq!(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0x2);
+        assert_eq!(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, 0x4);
+        assert_eq!(VK_SHADER_STAGE_VERTEX_BIT, 0x1);
+        assert_eq!(VK_SHARING_MODE_CONCURRENT, 1);
+        assert_eq!(VK_SHARING_MODE_EXCLUSIVE, 0);
+        assert_eq!(VK_STENCIL_FACE_FRONT_AND_BACK, 3);
+        assert_eq!(VK_STRUCTURE_TYPE_APPLICATION_INFO, 0);
+        assert_eq!(VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, 7);
+        assert_eq!(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 12);
+        assert_eq!(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, 44);
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 40);
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 42);
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, 41);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+            1000044004
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 39);
+        assert_eq!(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, 3);
+        assert_eq!(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 2);
+        assert_eq!(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, 8);
+        assert_eq!(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, 28);
+        assert_eq!(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 14);
+        assert_eq!(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 45);
+        assert_eq!(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 15);
+        assert_eq!(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 1);
+        assert_eq!(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 5);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+            1000238001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+            1000150013
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
+            1000201000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT,
+            1000081001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT,
+            1000101000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+            1000287002
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT,
+            1000287001
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, 1000059000);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR,
+            1000226003
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR,
+            1000226002
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, 1000071004);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+            1000237000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+            1000238000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+            1000059006
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+            1000328000
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, 1000059001);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
+            1000348013
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+            1000347000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR,
+            1000347001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+            1000094000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+            1000225000
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, 49);
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, 51);
+        assert_eq!(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, 53);
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, 26);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            25
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, 27);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            20
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 30);
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, 24);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+            1000101001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            23
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, 1000044002);
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 18);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+            21
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            19
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, 22);
+        assert_eq!(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, 1000044001);
+        assert_eq!(VK_STRUCTURE_TYPE_RENDERING_INFO, 1000044000);
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, 9);
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, 1000207005);
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, 1000207002);
+        assert_eq!(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, 1000207004);
+        assert_eq!(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 16);
+        assert_eq!(VK_STRUCTURE_TYPE_SUBMIT_INFO, 4);
+        assert_eq!(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, 1000207003);
+        assert_eq!(VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, 0x4);
+        assert_eq!(VK_SUBGROUP_FEATURE_BALLOT_BIT, 0x8);
+        assert_eq!(VK_SUBGROUP_FEATURE_BASIC_BIT, 0x1);
+        assert_eq!(VK_SUBGROUP_FEATURE_CLUSTERED_BIT, 0x40);
+        assert_eq!(VK_SUBGROUP_FEATURE_QUAD_BIT, 0x80);
+        assert_eq!(VK_SUBGROUP_FEATURE_SHUFFLE_BIT, 0x10);
+        assert_eq!(VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT, 0x20);
+        assert_eq!(VK_SUBGROUP_FEATURE_VOTE_BIT, 0x2);
+        assert_eq!(VK_SUCCESS, 0);
+        assert_eq!(VK_VERTEX_INPUT_RATE_INSTANCE, 1);
+        assert_eq!(VK_VERTEX_INPUT_RATE_VERTEX, 0);
+        assert_eq!(
+            crate::pso_cache::VK_ERROR_OUT_OF_POOL_MEMORY,
+            -1_000_069_000
+        );
+        assert_eq!(crate::pso_cache::VK_ERROR_FRAGMENTED_POOL, -12);
+    }
+
+    #[test]
+    fn vulkan_core_struct_layouts_match_vk14_header() {
+        assert_eq!(size_of::<VkPhysicalDeviceProperties2>(), 840);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties2, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties2, p_next), 8);
+        assert_eq!(offset_of!(VkPhysicalDeviceProperties2, properties), 16);
+        assert_eq!(size_of::<VkPhysicalDeviceSubgroupProperties>(), 32);
+        assert_eq!(offset_of!(VkPhysicalDeviceSubgroupProperties, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceSubgroupProperties, p_next), 8);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceSubgroupProperties, subgroup_size),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceSubgroupProperties, supported_stages),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceSubgroupProperties, supported_operations),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceSubgroupProperties,
+                quad_operations_in_all_stages
+            ),
+            28
+        );
+        assert_eq!(
+            size_of::<VkPhysicalDeviceSubgroupSizeControlProperties>(),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceSubgroupSizeControlProperties, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceSubgroupSizeControlProperties, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceSubgroupSizeControlProperties,
+                min_subgroup_size
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceSubgroupSizeControlProperties,
+                max_subgroup_size
+            ),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceSubgroupSizeControlProperties,
+                max_compute_workgroup_subgroups
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceSubgroupSizeControlProperties,
+                required_subgroup_size_stages
+            ),
+            28
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceIDProperties>(), 64);
+        assert_eq!(offset_of!(VkPhysicalDeviceIDProperties, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceIDProperties, p_next), 8);
+        assert_eq!(offset_of!(VkPhysicalDeviceIDProperties, device_uuid), 16);
+        assert_eq!(offset_of!(VkPhysicalDeviceIDProperties, driver_uuid), 32);
+        assert_eq!(offset_of!(VkPhysicalDeviceIDProperties, device_luid), 48);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceIDProperties, device_node_mask),
+            56
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceIDProperties, device_luid_valid),
+            60
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceMemoryProperties>(), 520);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryProperties, memory_type_count),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryProperties, memory_types),
+            4
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryProperties, memory_heap_count),
+            260
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryProperties, memory_heaps),
+            264
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceMemoryProperties2>(), 536);
+        assert_eq!(offset_of!(VkPhysicalDeviceMemoryProperties2, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceMemoryProperties2, p_next), 8);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryProperties2, memory_properties),
+            16
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceMemoryBudgetPropertiesEXT>(), 272);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryBudgetPropertiesEXT, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryBudgetPropertiesEXT, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryBudgetPropertiesEXT, heap_budget),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMemoryBudgetPropertiesEXT, heap_usage),
+            144
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceVulkan11Features>(), 64);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan11Features, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan11Features, p_next), 8);
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan11Features,
+                storage_buffer_16bit_access
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan11Features,
+                uniform_and_storage_buffer_16bit_access
+            ),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, storage_push_constant_16),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, storage_input_output_16),
+            28
+        );
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan11Features, multiview), 32);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, multiview_geometry_shader),
+            36
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan11Features,
+                multiview_tessellation_shader
+            ),
+            40
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan11Features,
+                variable_pointers_storage_buffer
+            ),
+            44
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, variable_pointers),
+            48
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, protected_memory),
+            52
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, sampler_ycbcr_conversion),
+            56
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan11Features, shader_draw_parameters),
+            60
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceVulkan12Features>(), 208);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan12Features, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan12Features, p_next), 8);
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                sampler_mirror_clamp_to_edge
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, draw_indirect_count),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, storage_buffer_8bit_access),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                uniform_and_storage_buffer_8bit_access
+            ),
+            28
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, storage_push_constant_8),
+            32
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_buffer_int64_atomics
+            ),
+            36
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_shared_int64_atomics
+            ),
+            40
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, shader_float16),
+            44
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, shader_int8),
+            48
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, descriptor_indexing),
+            52
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_input_attachment_array_dynamic_indexing
+            ),
+            56
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_uniform_texel_buffer_array_dynamic_indexing
+            ),
+            60
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_storage_texel_buffer_array_dynamic_indexing
+            ),
+            64
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_uniform_buffer_array_non_uniform_indexing
+            ),
+            68
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_sampled_image_array_non_uniform_indexing
+            ),
+            72
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_storage_buffer_array_non_uniform_indexing
+            ),
+            76
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_storage_image_array_non_uniform_indexing
+            ),
+            80
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_input_attachment_array_non_uniform_indexing
+            ),
+            84
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_uniform_texel_buffer_array_non_uniform_indexing
+            ),
+            88
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_storage_texel_buffer_array_non_uniform_indexing
+            ),
+            92
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_uniform_buffer_update_after_bind
+            ),
+            96
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_sampled_image_update_after_bind
+            ),
+            100
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_storage_image_update_after_bind
+            ),
+            104
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_storage_buffer_update_after_bind
+            ),
+            108
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_uniform_texel_buffer_update_after_bind
+            ),
+            112
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_storage_texel_buffer_update_after_bind
+            ),
+            116
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_update_unused_while_pending
+            ),
+            120
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_partially_bound
+            ),
+            124
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                descriptor_binding_variable_descriptor_count
+            ),
+            128
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, runtime_descriptor_array),
+            132
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, sampler_filter_minmax),
+            136
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, scalar_block_layout),
+            140
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, imageless_framebuffer),
+            144
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                uniform_buffer_standard_layout
+            ),
+            148
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_subgroup_extended_types
+            ),
+            152
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                separate_depth_stencil_layouts
+            ),
+            156
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, host_query_reset),
+            160
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, timeline_semaphore),
+            164
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, buffer_device_address),
+            168
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                buffer_device_address_capture_replay
+            ),
+            172
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                buffer_device_address_multi_device
+            ),
+            176
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, vulkan_memory_model),
+            180
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                vulkan_memory_model_device_scope
+            ),
+            184
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                vulkan_memory_model_availability_visibility_chains
+            ),
+            188
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                shader_output_viewport_index
+            ),
+            192
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan12Features, shader_output_layer),
+            196
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan12Features,
+                subgroup_broadcast_dynamic_id
+            ),
+            200
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceVulkan13Features>(), 80);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan13Features, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceVulkan13Features, p_next), 8);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, robust_image_access),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, inline_uniform_block),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                descriptor_binding_inline_uniform_block_update_after_bind
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                pipeline_creation_cache_control
+            ),
+            28
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, private_data),
+            32
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                shader_demote_to_helper_invocation
+            ),
+            36
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                shader_terminate_invocation
+            ),
+            40
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, subgroup_size_control),
+            44
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, compute_full_subgroups),
+            48
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, synchronization2),
+            52
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                texture_compression_astc_hdr
+            ),
+            56
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceVulkan13Features,
+                shader_zero_initialize_workgroup_memory
+            ),
+            60
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, dynamic_rendering),
+            64
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, shader_integer_dot_product),
+            68
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceVulkan13Features, maintenance4),
+            72
+        );
+        assert_eq!(
+            size_of::<VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR>(),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+                compute_derivative_group_quads
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+                compute_derivative_group_linear
+            ),
+            20
+        );
+        assert_eq!(size_of::<VkPhysicalDeviceMeshShaderFeaturesEXT>(), 40);
+        assert_eq!(offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, s_type), 0);
+        assert_eq!(offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, p_next), 8);
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, task_shader),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, mesh_shader),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, multiview_mesh_shader),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceMeshShaderFeaturesEXT,
+                primitive_fragment_shading_rate_mesh_shader
+            ),
+            28
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceMeshShaderFeaturesEXT, mesh_shader_queries),
+            32
+        );
+        assert_eq!(
+            size_of::<VkPhysicalDeviceFragmentShadingRateFeaturesKHR>(),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceFragmentShadingRateFeaturesKHR, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPhysicalDeviceFragmentShadingRateFeaturesKHR, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
+                pipeline_fragment_shading_rate
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
+                primitive_fragment_shading_rate
+            ),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
+                attachment_fragment_shading_rate
+            ),
+            24
+        );
+        assert_eq!(size_of::<VkRenderingInfo>(), 72);
+        assert_eq!(offset_of!(VkRenderingInfo, s_type), 0);
+        assert_eq!(offset_of!(VkRenderingInfo, p_next), 8);
+        assert_eq!(offset_of!(VkRenderingInfo, flags), 16);
+        assert_eq!(offset_of!(VkRenderingInfo, render_area), 20);
+        assert_eq!(offset_of!(VkRenderingInfo, layer_count), 36);
+        assert_eq!(offset_of!(VkRenderingInfo, view_mask), 40);
+        assert_eq!(offset_of!(VkRenderingInfo, color_attachment_count), 44);
+        assert_eq!(offset_of!(VkRenderingInfo, p_color_attachments), 48);
+        assert_eq!(offset_of!(VkRenderingInfo, p_depth_attachment), 56);
+        assert_eq!(offset_of!(VkRenderingInfo, p_stencil_attachment), 64);
+        assert_eq!(size_of::<VkRenderingAttachmentInfo>(), 72);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, s_type), 0);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, p_next), 8);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, image_view), 16);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, image_layout), 24);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, resolve_mode), 28);
+        assert_eq!(
+            offset_of!(VkRenderingAttachmentInfo, resolve_image_view),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkRenderingAttachmentInfo, resolve_image_layout),
+            40
+        );
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, load_op), 44);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, store_op), 48);
+        assert_eq!(offset_of!(VkRenderingAttachmentInfo, clear_value), 52);
+        assert_eq!(size_of::<VkPipelineRenderingCreateInfo>(), 40);
+        assert_eq!(offset_of!(VkPipelineRenderingCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineRenderingCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineRenderingCreateInfo, view_mask), 16);
+        assert_eq!(
+            offset_of!(VkPipelineRenderingCreateInfo, color_attachment_count),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRenderingCreateInfo, p_color_attachment_formats),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRenderingCreateInfo, depth_attachment_format),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRenderingCreateInfo, stencil_attachment_format),
+            36
+        );
+        assert_eq!(size_of::<VkCommandBufferInheritanceInfo>(), 56);
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, s_type), 0);
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, p_next), 8);
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, render_pass), 16);
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, subpass), 24);
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, framebuffer), 32);
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceInfo, occlusion_query_enable),
+            40
+        );
+        assert_eq!(offset_of!(VkCommandBufferInheritanceInfo, query_flags), 44);
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceInfo, pipeline_statistics),
+            48
+        );
+        assert_eq!(size_of::<VkCommandBufferInheritanceRenderingInfo>(), 56);
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceRenderingInfo, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceRenderingInfo, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceRenderingInfo, flags),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkCommandBufferInheritanceRenderingInfo, view_mask),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                color_attachment_count
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                p_color_attachment_formats
+            ),
+            32
+        );
+        assert_eq!(
+            offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                depth_attachment_format
+            ),
+            40
+        );
+        assert_eq!(
+            offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                stencil_attachment_format
+            ),
+            44
+        );
+        assert_eq!(
+            offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                rasterization_samples
+            ),
+            48
+        );
+        assert_eq!(size_of::<VkGraphicsPipelineCreateInfo>(), 144);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, stage_count), 20);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, p_stages), 24);
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_vertex_input_state),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_input_assembly_state),
+            40
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_tessellation_state),
+            48
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_viewport_state),
+            56
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_rasterization_state),
+            64
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_multisample_state),
+            72
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_depth_stencil_state),
+            80
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_color_blend_state),
+            88
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, p_dynamic_state),
+            96
+        );
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, layout), 104);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, render_pass), 112);
+        assert_eq!(offset_of!(VkGraphicsPipelineCreateInfo, subpass), 120);
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, base_pipeline_handle),
+            128
+        );
+        assert_eq!(
+            offset_of!(VkGraphicsPipelineCreateInfo, base_pipeline_index),
+            136
+        );
+        assert_eq!(size_of::<VkPipelineViewportStateCreateInfo>(), 48);
+        assert_eq!(offset_of!(VkPipelineViewportStateCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineViewportStateCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineViewportStateCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkPipelineViewportStateCreateInfo, viewport_count),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPipelineViewportStateCreateInfo, p_viewports),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPipelineViewportStateCreateInfo, scissor_count),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPipelineViewportStateCreateInfo, p_scissors),
+            40
+        );
+        assert_eq!(size_of::<VkPipelineRasterizationStateCreateInfo>(), 64);
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, flags),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, depth_clamp_enable),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkPipelineRasterizationStateCreateInfo,
+                rasterizer_discard_enable
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, polygon_mode),
+            28
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, cull_mode),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, front_face),
+            36
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, depth_bias_enable),
+            40
+        );
+        assert_eq!(
+            offset_of!(
+                VkPipelineRasterizationStateCreateInfo,
+                depth_bias_constant_factor
+            ),
+            44
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, depth_bias_clamp),
+            48
+        );
+        assert_eq!(
+            offset_of!(
+                VkPipelineRasterizationStateCreateInfo,
+                depth_bias_slope_factor
+            ),
+            52
+        );
+        assert_eq!(
+            offset_of!(VkPipelineRasterizationStateCreateInfo, line_width),
+            56
+        );
+        assert_eq!(size_of::<VkPipelineDepthStencilStateCreateInfo>(), 104);
+        assert_eq!(offset_of!(VkPipelineDepthStencilStateCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineDepthStencilStateCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineDepthStencilStateCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, depth_test_enable),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, depth_write_enable),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, depth_compare_op),
+            28
+        );
+        assert_eq!(
+            offset_of!(
+                VkPipelineDepthStencilStateCreateInfo,
+                depth_bounds_test_enable
+            ),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, stencil_test_enable),
+            36
+        );
+        assert_eq!(offset_of!(VkPipelineDepthStencilStateCreateInfo, front), 40);
+        assert_eq!(offset_of!(VkPipelineDepthStencilStateCreateInfo, back), 68);
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, min_depth_bounds),
+            96
+        );
+        assert_eq!(
+            offset_of!(VkPipelineDepthStencilStateCreateInfo, max_depth_bounds),
+            100
+        );
+        assert_eq!(size_of::<VkPipelineColorBlendStateCreateInfo>(), 56);
+        assert_eq!(offset_of!(VkPipelineColorBlendStateCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineColorBlendStateCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineColorBlendStateCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkPipelineColorBlendStateCreateInfo, logic_op_enable),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPipelineColorBlendStateCreateInfo, logic_op),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkPipelineColorBlendStateCreateInfo, attachment_count),
+            28
+        );
+        assert_eq!(
+            offset_of!(VkPipelineColorBlendStateCreateInfo, p_attachments),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkPipelineColorBlendStateCreateInfo, blend_constants),
+            40
+        );
+        assert_eq!(size_of::<VkPipelineDynamicStateCreateInfo>(), 32);
+        assert_eq!(offset_of!(VkPipelineDynamicStateCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineDynamicStateCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineDynamicStateCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkPipelineDynamicStateCreateInfo, dynamic_state_count),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkPipelineDynamicStateCreateInfo, p_dynamic_states),
+            24
+        );
+        assert_eq!(size_of::<VkPipelineTessellationStateCreateInfo>(), 24);
+        assert_eq!(offset_of!(VkPipelineTessellationStateCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineTessellationStateCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineTessellationStateCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkPipelineTessellationStateCreateInfo, patch_control_points),
+            20
+        );
+        assert_eq!(size_of::<VkBufferMemoryBarrier>(), 56);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, s_type), 0);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, p_next), 8);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, src_access_mask), 16);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, dst_access_mask), 20);
+        assert_eq!(
+            offset_of!(VkBufferMemoryBarrier, src_queue_family_index),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkBufferMemoryBarrier, dst_queue_family_index),
+            28
+        );
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, buffer), 32);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, offset), 40);
+        assert_eq!(offset_of!(VkBufferMemoryBarrier, size), 48);
+        assert_eq!(size_of::<VkImageMemoryBarrier>(), 72);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, s_type), 0);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, p_next), 8);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, src_access_mask), 16);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, dst_access_mask), 20);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, old_layout), 24);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, new_layout), 28);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, src_queue_family_index), 32);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, dst_queue_family_index), 36);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, image), 40);
+        assert_eq!(offset_of!(VkImageMemoryBarrier, subresource_range), 48);
+        assert_eq!(size_of::<VkSubmitInfo>(), 72);
+        assert_eq!(offset_of!(VkSubmitInfo, s_type), 0);
+        assert_eq!(offset_of!(VkSubmitInfo, p_next), 8);
+        assert_eq!(offset_of!(VkSubmitInfo, wait_semaphore_count), 16);
+        assert_eq!(offset_of!(VkSubmitInfo, p_wait_semaphores), 24);
+        assert_eq!(offset_of!(VkSubmitInfo, p_wait_dst_stage_mask), 32);
+        assert_eq!(offset_of!(VkSubmitInfo, command_buffer_count), 40);
+        assert_eq!(offset_of!(VkSubmitInfo, p_command_buffers), 48);
+        assert_eq!(offset_of!(VkSubmitInfo, signal_semaphore_count), 56);
+        assert_eq!(offset_of!(VkSubmitInfo, p_signal_semaphores), 64);
+        assert_eq!(size_of::<VkTimelineSemaphoreSubmitInfo>(), 48);
+        assert_eq!(offset_of!(VkTimelineSemaphoreSubmitInfo, s_type), 0);
+        assert_eq!(offset_of!(VkTimelineSemaphoreSubmitInfo, p_next), 8);
+        assert_eq!(
+            offset_of!(VkTimelineSemaphoreSubmitInfo, wait_semaphore_value_count),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkTimelineSemaphoreSubmitInfo, p_wait_semaphore_values),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkTimelineSemaphoreSubmitInfo, signal_semaphore_value_count),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkTimelineSemaphoreSubmitInfo, p_signal_semaphore_values),
+            40
+        );
+        assert_eq!(size_of::<VkSemaphoreWaitInfo>(), 40);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, s_type), 0);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, p_next), 8);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, flags), 16);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, semaphore_count), 20);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, p_semaphores), 24);
+        assert_eq!(offset_of!(VkSemaphoreWaitInfo, p_values), 32);
+        assert_eq!(size_of::<VkSemaphoreSignalInfo>(), 32);
+        assert_eq!(offset_of!(VkSemaphoreSignalInfo, s_type), 0);
+        assert_eq!(offset_of!(VkSemaphoreSignalInfo, p_next), 8);
+        assert_eq!(offset_of!(VkSemaphoreSignalInfo, semaphore), 16);
+        assert_eq!(offset_of!(VkSemaphoreSignalInfo, value), 24);
+        assert_eq!(size_of::<VkBufferCreateInfo>(), 56);
+        assert_eq!(offset_of!(VkBufferCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkBufferCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkBufferCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkBufferCreateInfo, size), 24);
+        assert_eq!(offset_of!(VkBufferCreateInfo, usage), 32);
+        assert_eq!(offset_of!(VkBufferCreateInfo, sharing_mode), 36);
+        assert_eq!(offset_of!(VkBufferCreateInfo, queue_family_index_count), 40);
+        assert_eq!(offset_of!(VkBufferCreateInfo, p_queue_family_indices), 48);
+        assert_eq!(size_of::<VkImageCreateInfo>(), 88);
+        assert_eq!(offset_of!(VkImageCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkImageCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkImageCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkImageCreateInfo, image_type), 20);
+        assert_eq!(offset_of!(VkImageCreateInfo, format), 24);
+        assert_eq!(offset_of!(VkImageCreateInfo, extent), 28);
+        assert_eq!(offset_of!(VkImageCreateInfo, mip_levels), 40);
+        assert_eq!(offset_of!(VkImageCreateInfo, array_layers), 44);
+        assert_eq!(offset_of!(VkImageCreateInfo, samples), 48);
+        assert_eq!(offset_of!(VkImageCreateInfo, tiling), 52);
+        assert_eq!(offset_of!(VkImageCreateInfo, usage), 56);
+        assert_eq!(offset_of!(VkImageCreateInfo, sharing_mode), 60);
+        assert_eq!(offset_of!(VkImageCreateInfo, queue_family_index_count), 64);
+        assert_eq!(offset_of!(VkImageCreateInfo, p_queue_family_indices), 72);
+        assert_eq!(offset_of!(VkImageCreateInfo, initial_layout), 80);
+        assert_eq!(size_of::<VkImageViewCreateInfo>(), 80);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, image), 24);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, view_type), 32);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, format), 36);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, components), 40);
+        assert_eq!(offset_of!(VkImageViewCreateInfo, subresource_range), 56);
+        assert_eq!(size_of::<VkPhysicalDevicePropertiesHeader>(), 824);
+    }
+}

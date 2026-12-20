@@ -1,0 +1,90 @@
+{
+  "entry": 316,
+  "milestone": "M14",
+  "title": "Systematic Vulkan 1.4.341 FFI ABI/enum audit across al-rhi and hot-path draw/compute cleanup",
+  "branch": "entry316-rhi-vk14-abi-enum-audit-and-perf",
+  "base_commit": "54623c0",
+  "header_reference": {
+    "package": "libvulkan-dev",
+    "version": "1.4.341.0-1",
+    "header": "vulkan_core.h (VK_HEADER_VERSION 341)"
+  },
+  "audit_coverage": {
+    "vk_const_declarations_scanned": 776,
+    "unique_integer_constants_verified_against_c": 455,
+    "enhanced_barriers_impl_constants_verified": 99,
+    "comment_annotated_literal_pairs_checked": 87,
+    "ffi_mapping_table_values_verified": 127,
+    "repr_c_vk_structs_scanned": 243,
+    "repr_c_vk_structs_verified_against_c": 227,
+    "unsized_and_union_structs_verified_manually": 15,
+    "extern_system_fn_typedefs_verified_against_pfn": 249
+  },
+  "mismatches_fixed": [
+    {
+      "file": "crates/al-rhi/src/pso_cache.rs",
+      "line": 654,
+      "symbol": "VK_ERROR_FRAGMENTED_POOL",
+      "before": -1000069001,
+      "after": -12,
+      "impact": "is_pool_exhaustion_vk_result(-12) and DescriptorPoolError::from_vk_result(-12, ...) previously failed to recognize VK_ERROR_FRAGMENTED_POOL from real Vulkan drivers, breaking adaptive descriptor pool chunk growth recovery."
+    },
+    {
+      "file": "crates/al-rhi/src/skinning_particles.rs",
+      "line": 93,
+      "symbol": "VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT",
+      "before": "0x0000_0020",
+      "after": "0x0000_0004",
+      "impact": "0x20 is VK_ACCESS_2_SHADER_READ_BIT, not VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT (0x04). Skinning and particle barriers paired VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT with the wrong access flag."
+    },
+    {
+      "file": "crates/al-rhi/src/enhanced_barriers.rs",
+      "line": 864,
+      "symbol": "VkAccessFlags2::ALL_WRITE_BITS (VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV)",
+      "before": "0x0080_0000_0000",
+      "after": "0x0800_0000_0000",
+      "impact": "Missing one hex zero put the mask on bit 39 (unassigned) instead of bit 43 (0x80000000000ULL), causing VkAccessFlags2::has_write() to return false for VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV."
+    }
+  ],
+  "hot_path_improvements": [
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "change": "Added inline helper descriptors_match_cached and reused it inside bind_or_push_descriptors to avoid duplicating bound-slot equality logic and let callers skip unnecessary Arc::clone on descriptor cache hits."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "change": "Consolidated three separate self.gfx_pso_data.get(pso_id) lookups per draw into a single lookup in both primary draw recording and secondary bundle replay, and skipped Arc::clone(&d.layout.storage_image_kinds) whenever descriptors match the cached key or the map is empty."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "change": "Eliminated redundant double/triple last_bound_vbs.get(&slot) lookups per vertex buffer slot per draw in the primary draw loop."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "change": "Skipped Arc::clone(&cp.layout.storage_image_kinds) in prepare_compute_dispatch on descriptor cache hits or empty maps, and eliminated both per-dispatch Vec::new() heap allocations (uav_imgs and uav_bufs) in mark_compute_uav_writes."
+    }
+  ],
+  "new_tests": [
+    "vulkan::vk14_abi_audit_tests::vulkan_core_constants_match_vk14_header (182 VK_* constants + VK_ERROR_OUT_OF_POOL_MEMORY / VK_ERROR_FRAGMENTED_POOL)",
+    "vulkan::vk14_abi_audit_tests::vulkan_core_struct_layouts_match_vk14_header (34 structs, 350 size_of/offset_of assertions)",
+    "d3d12_vk_exec::ffi::vk14_abi_audit_tests::d3d12_vk_exec_ffi_constants_match_vk14_header (119 VK_* constants)",
+    "d3d12_vk_exec::ffi::vk14_abi_audit_tests::d3d12_vk_exec_ffi_struct_layouts_match_vk14_header (26 structs, 171 size_of/offset_of assertions)",
+    "d3d12_vk_exec::ffi::vk14_abi_audit_tests::d3d12_vk_exec_mapping_tables_match_vk14_header (stencil op, address mode, blend factor, blend op, compare op)",
+    "enhanced_barriers::tests::vk14_abi_audit_extended_write_bits",
+    "skinning_particles::tests::vk14_abi_audit_vertex_attribute_read_bit"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_rhi_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_rhi": {
+      "passed": 402,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 316,
+      "al_gpu_probe_tests": 18,
+      "integration_and_lavapipe_e2e_tests": 68
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

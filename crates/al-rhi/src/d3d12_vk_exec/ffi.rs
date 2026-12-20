@@ -1822,3 +1822,461 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod vk14_abi_audit_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn d3d12_vk_exec_ffi_constants_match_vk14_header() {
+        assert_eq!(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 0x80);
+        assert_eq!(VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT, 0x100000);
+        assert_eq!(VK_ACCESS_MEMORY_READ_BIT, 0x8000);
+        assert_eq!(VK_ACCESS_MEMORY_WRITE_BIT, 0x10000);
+        assert_eq!(VK_ACCESS_SHADER_READ_BIT, 0x20);
+        assert_eq!(VK_ACCESS_SHADER_WRITE_BIT, 0x40);
+        assert_eq!(VK_ACCESS_UNIFORM_READ_BIT, 0x8);
+        assert_eq!(VK_ATTACHMENT_LOAD_OP_LOAD, 0);
+        assert_eq!(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, 1000287003);
+        assert_eq!(
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            0x80000
+        );
+        assert_eq!(
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+            0x100000
+        );
+        assert_eq!(VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT, 0x200);
+        assert_eq!(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, 0x100);
+        assert_eq!(VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR, 0x400);
+        assert_eq!(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0x20000);
+        assert_eq!(VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT, 0x8);
+        assert_eq!(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0x10);
+        assert_eq!(VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0x4);
+        assert_eq!(VK_COMPONENT_SWIZZLE_A, 6);
+        assert_eq!(VK_COMPONENT_SWIZZLE_B, 5);
+        assert_eq!(VK_COMPONENT_SWIZZLE_G, 4);
+        assert_eq!(VK_COMPONENT_SWIZZLE_IDENTITY, 0);
+        assert_eq!(VK_COMPONENT_SWIZZLE_ONE, 2);
+        assert_eq!(VK_COMPONENT_SWIZZLE_R, 3);
+        assert_eq!(VK_COMPONENT_SWIZZLE_ZERO, 1);
+        assert_eq!(VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT, 0x1);
+        assert_eq!(VK_CULL_MODE_BACK_BIT, 0x2);
+        assert_eq!(VK_CULL_MODE_FRONT_BIT, 0x1);
+        assert_eq!(VK_CULL_MODE_NONE, 0);
+        assert_eq!(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0x4);
+        assert_eq!(VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, 0x1);
+        assert_eq!(VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, 0x2);
+        assert_eq!(VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 0x1);
+        assert_eq!(
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+            0x2
+        );
+        assert_eq!(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1000150000);
+        assert_eq!(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2);
+        assert_eq!(VK_DESCRIPTOR_TYPE_SAMPLER, 0);
+        assert_eq!(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7);
+        assert_eq!(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3);
+        assert_eq!(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 5);
+        assert_eq!(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6);
+        assert_eq!(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4);
+        assert_eq!(VK_FORMAT_B8G8R8A8_UNORM, 44);
+        assert_eq!(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, 0x2);
+        assert_eq!(VK_FORMAT_R32G32B32_SFLOAT, 106);
+        assert_eq!(VK_FORMAT_R32_SFLOAT, 100);
+        assert_eq!(VK_FORMAT_R32_UINT, 98);
+        assert_eq!(VK_FORMAT_R8G8B8A8_SRGB, 43);
+        assert_eq!(VK_FRONT_FACE_CLOCKWISE, 1);
+        assert_eq!(VK_FRONT_FACE_COUNTER_CLOCKWISE, 0);
+        assert_eq!(VK_IMAGE_ASPECT_STENCIL_BIT, 0x4);
+        assert_eq!(VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, 0x20);
+        assert_eq!(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, 0x10);
+        assert_eq!(VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 0x100);
+        assert_eq!(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 0x8);
+        assert_eq!(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, 4);
+        assert_eq!(VK_IMAGE_LAYOUT_GENERAL, 1);
+        assert_eq!(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 5);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_1D, 0);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_1D_ARRAY, 4);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_2D_ARRAY, 5);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_3D, 2);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_CUBE, 3);
+        assert_eq!(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6);
+        assert_eq!(VK_INCOMPLETE, 5);
+        assert_eq!(VK_INDEX_TYPE_UINT16, 0);
+        assert_eq!(VK_INDEX_TYPE_UINT32, 1);
+        assert_eq!(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0x2);
+        assert_eq!(VK_PIPELINE_BIND_POINT_COMPUTE, 1);
+        assert_eq!(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0x10000);
+        assert_eq!(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0x2000);
+        assert_eq!(VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0x40000);
+        assert_eq!(VK_POLYGON_MODE_FILL, 0);
+        assert_eq!(VK_POLYGON_MODE_LINE, 1);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_LINE_LIST, 1);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, 2);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 0);
+        assert_eq!(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 4);
+        assert_eq!(VK_QUERY_CONTROL_PRECISE_BIT, 0x1);
+        assert_eq!(VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT, 0x20);
+        assert_eq!(VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT, 0x40);
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT,
+            0x400
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+            0x80
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT,
+            0x8
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT,
+            0x10
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+            0x2
+        );
+        assert_eq!(VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT, 0x1);
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,
+            0x100
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT,
+            0x200
+        );
+        assert_eq!(
+            VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+            0x4
+        );
+        assert_eq!(VK_QUERY_RESULT_64_BIT, 0x1);
+        assert_eq!(VK_QUERY_RESULT_WAIT_BIT, 0x2);
+        assert_eq!(VK_QUERY_TYPE_OCCLUSION, 0);
+        assert_eq!(VK_QUERY_TYPE_PIPELINE_STATISTICS, 1);
+        assert_eq!(VK_QUERY_TYPE_TIMESTAMP, 2);
+        assert_eq!(VK_SHADER_STAGE_ALL_GRAPHICS, 31);
+        assert_eq!(VK_SHADER_STAGE_COMPUTE_BIT, 0x20);
+        assert_eq!(VK_SHADER_STAGE_GEOMETRY_BIT, 0x8);
+        assert_eq!(VK_SHADER_STAGE_MESH_BIT_EXT, 0x80);
+        assert_eq!(VK_SHADER_STAGE_TASK_BIT_EXT, 0x40);
+        assert_eq!(VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 1000244001);
+        assert_eq!(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, 13);
+        assert_eq!(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, 29);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+            1000081002
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 33);
+        assert_eq!(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 34);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            1000161000
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 32);
+        assert_eq!(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, 1000147000);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+            1000146002
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, 1000060000);
+        assert_eq!(VK_STRUCTURE_TYPE_MEMORY_BARRIER, 46);
+        assert_eq!(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, 17);
+        assert_eq!(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, 11);
+        assert_eq!(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, 31);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+            1000287000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2,
+            1000146004
+        );
+        assert_eq!(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 35);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+            1000150007
+        );
+    }
+
+    #[test]
+    fn d3d12_vk_exec_ffi_struct_layouts_match_vk14_header() {
+        assert_eq!(size_of::<VkBufferViewCreateInfo>(), 56);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, buffer), 24);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, format), 32);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, offset), 40);
+        assert_eq!(offset_of!(VkBufferViewCreateInfo, range), 48);
+        assert_eq!(size_of::<VkDescriptorSetLayoutBinding>(), 24);
+        assert_eq!(offset_of!(VkDescriptorSetLayoutBinding, binding), 0);
+        assert_eq!(offset_of!(VkDescriptorSetLayoutBinding, descriptor_type), 4);
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBinding, descriptor_count),
+            8
+        );
+        assert_eq!(offset_of!(VkDescriptorSetLayoutBinding, stage_flags), 12);
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBinding, p_immutable_samplers),
+            16
+        );
+        assert_eq!(size_of::<VkDescriptorSetLayoutCreateInfo>(), 32);
+        assert_eq!(offset_of!(VkDescriptorSetLayoutCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkDescriptorSetLayoutCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkDescriptorSetLayoutCreateInfo, flags), 16);
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutCreateInfo, binding_count),
+            20
+        );
+        assert_eq!(offset_of!(VkDescriptorSetLayoutCreateInfo, p_bindings), 24);
+        assert_eq!(size_of::<VkDescriptorSetLayoutBindingFlagsCreateInfo>(), 32);
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBindingFlagsCreateInfo, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBindingFlagsCreateInfo, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBindingFlagsCreateInfo, binding_count),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkDescriptorSetLayoutBindingFlagsCreateInfo, p_binding_flags),
+            24
+        );
+        assert_eq!(size_of::<VkDescriptorPoolSize>(), 8);
+        assert_eq!(offset_of!(VkDescriptorPoolSize, ty), 0);
+        assert_eq!(offset_of!(VkDescriptorPoolSize, descriptor_count), 4);
+        assert_eq!(size_of::<VkDescriptorPoolCreateInfo>(), 40);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, max_sets), 20);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, pool_size_count), 24);
+        assert_eq!(offset_of!(VkDescriptorPoolCreateInfo, p_pool_sizes), 32);
+        assert_eq!(size_of::<VkDescriptorSetAllocateInfo>(), 40);
+        assert_eq!(offset_of!(VkDescriptorSetAllocateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkDescriptorSetAllocateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkDescriptorSetAllocateInfo, descriptor_pool), 16);
+        assert_eq!(
+            offset_of!(VkDescriptorSetAllocateInfo, descriptor_set_count),
+            24
+        );
+        assert_eq!(offset_of!(VkDescriptorSetAllocateInfo, p_set_layouts), 32);
+        assert_eq!(size_of::<VkDescriptorBufferInfo>(), 24);
+        assert_eq!(offset_of!(VkDescriptorBufferInfo, buffer), 0);
+        assert_eq!(offset_of!(VkDescriptorBufferInfo, offset), 8);
+        assert_eq!(offset_of!(VkDescriptorBufferInfo, range), 16);
+        assert_eq!(size_of::<VkDescriptorImageInfo>(), 24);
+        assert_eq!(offset_of!(VkDescriptorImageInfo, sampler), 0);
+        assert_eq!(offset_of!(VkDescriptorImageInfo, image_view), 8);
+        assert_eq!(offset_of!(VkDescriptorImageInfo, image_layout), 16);
+        assert_eq!(size_of::<VkWriteDescriptorSet>(), 64);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, s_type), 0);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, p_next), 8);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, dst_set), 16);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, dst_binding), 24);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, dst_array_element), 28);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, descriptor_count), 32);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, descriptor_type), 36);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, p_image_info), 40);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, p_buffer_info), 48);
+        assert_eq!(offset_of!(VkWriteDescriptorSet, p_texel_buffer_view), 56);
+        assert_eq!(size_of::<VkSamplerCreateInfo>(), 80);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, mag_filter), 20);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, min_filter), 24);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, mipmap_mode), 28);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, address_mode_u), 32);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, address_mode_v), 36);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, address_mode_w), 40);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, mip_lod_bias), 44);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, anisotropy_enable), 48);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, max_anisotropy), 52);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, compare_enable), 56);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, compare_op), 60);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, min_lod), 64);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, max_lod), 68);
+        assert_eq!(offset_of!(VkSamplerCreateInfo, border_color), 72);
+        assert_eq!(
+            offset_of!(VkSamplerCreateInfo, unnormalized_coordinates),
+            76
+        );
+        assert_eq!(size_of::<VkSamplerCustomBorderColorCreateInfoEXT>(), 40);
+        assert_eq!(
+            offset_of!(VkSamplerCustomBorderColorCreateInfoEXT, s_type),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkSamplerCustomBorderColorCreateInfoEXT, p_next),
+            8
+        );
+        assert_eq!(
+            offset_of!(VkSamplerCustomBorderColorCreateInfoEXT, custom_border_color),
+            16
+        );
+        assert_eq!(
+            offset_of!(VkSamplerCustomBorderColorCreateInfoEXT, format),
+            32
+        );
+        assert_eq!(size_of::<VkQueryPoolCreateInfo>(), 32);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, query_type), 20);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, query_count), 24);
+        assert_eq!(offset_of!(VkQueryPoolCreateInfo, pipeline_statistics), 28);
+        assert_eq!(size_of::<VkConditionalRenderingBeginInfoEXT>(), 40);
+        assert_eq!(offset_of!(VkConditionalRenderingBeginInfoEXT, s_type), 0);
+        assert_eq!(offset_of!(VkConditionalRenderingBeginInfoEXT, p_next), 8);
+        assert_eq!(offset_of!(VkConditionalRenderingBeginInfoEXT, buffer), 16);
+        assert_eq!(offset_of!(VkConditionalRenderingBeginInfoEXT, offset), 24);
+        assert_eq!(offset_of!(VkConditionalRenderingBeginInfoEXT, flags), 32);
+        assert_eq!(size_of::<VkComputePipelineCreateInfo>(), 96);
+        assert_eq!(offset_of!(VkComputePipelineCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkComputePipelineCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkComputePipelineCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkComputePipelineCreateInfo, stage), 24);
+        assert_eq!(offset_of!(VkComputePipelineCreateInfo, layout), 72);
+        assert_eq!(
+            offset_of!(VkComputePipelineCreateInfo, base_pipeline_handle),
+            80
+        );
+        assert_eq!(
+            offset_of!(VkComputePipelineCreateInfo, base_pipeline_index),
+            88
+        );
+        assert_eq!(size_of::<VkPipelineCacheCreateInfo>(), 40);
+        assert_eq!(offset_of!(VkPipelineCacheCreateInfo, s_type), 0);
+        assert_eq!(offset_of!(VkPipelineCacheCreateInfo, p_next), 8);
+        assert_eq!(offset_of!(VkPipelineCacheCreateInfo, flags), 16);
+        assert_eq!(offset_of!(VkPipelineCacheCreateInfo, initial_data_size), 24);
+        assert_eq!(offset_of!(VkPipelineCacheCreateInfo, p_initial_data), 32);
+        assert_eq!(size_of::<VkClearAttachment>(), 24);
+        assert_eq!(offset_of!(VkClearAttachment, aspect_mask), 0);
+        assert_eq!(offset_of!(VkClearAttachment, color_attachment), 4);
+        assert_eq!(offset_of!(VkClearAttachment, clear_value), 8);
+        assert_eq!(size_of::<VkClearRect>(), 24);
+        assert_eq!(offset_of!(VkClearRect, rect), 0);
+        assert_eq!(offset_of!(VkClearRect, base_array_layer), 16);
+        assert_eq!(offset_of!(VkClearRect, layer_count), 20);
+        assert_eq!(size_of::<VkImageCopy>(), 68);
+        assert_eq!(offset_of!(VkImageCopy, src_subresource), 0);
+        assert_eq!(offset_of!(VkImageCopy, src_offset), 16);
+        assert_eq!(offset_of!(VkImageCopy, dst_subresource), 28);
+        assert_eq!(offset_of!(VkImageCopy, dst_offset), 44);
+        assert_eq!(offset_of!(VkImageCopy, extent), 56);
+        assert_eq!(size_of::<VkImageResolve>(), 68);
+        assert_eq!(offset_of!(VkImageResolve, src_subresource), 0);
+        assert_eq!(offset_of!(VkImageResolve, src_offset), 16);
+        assert_eq!(offset_of!(VkImageResolve, dst_subresource), 28);
+        assert_eq!(offset_of!(VkImageResolve, dst_offset), 44);
+        assert_eq!(offset_of!(VkImageResolve, extent), 56);
+        assert_eq!(size_of::<VkSparseMemoryBind>(), 40);
+        assert_eq!(offset_of!(VkSparseMemoryBind, resource_offset), 0);
+        assert_eq!(offset_of!(VkSparseMemoryBind, size), 8);
+        assert_eq!(offset_of!(VkSparseMemoryBind, memory), 16);
+        assert_eq!(offset_of!(VkSparseMemoryBind, memory_offset), 24);
+        assert_eq!(offset_of!(VkSparseMemoryBind, flags), 32);
+        assert_eq!(size_of::<VkSparseImageMemoryBind>(), 64);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, subresource), 0);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, offset), 12);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, extent), 24);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, memory), 40);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, memory_offset), 48);
+        assert_eq!(offset_of!(VkSparseImageMemoryBind, flags), 56);
+        assert_eq!(size_of::<VkBindSparseInfo>(), 96);
+        assert_eq!(offset_of!(VkBindSparseInfo, s_type), 0);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_next), 8);
+        assert_eq!(offset_of!(VkBindSparseInfo, wait_semaphore_count), 16);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_wait_semaphores), 24);
+        assert_eq!(offset_of!(VkBindSparseInfo, buffer_bind_count), 32);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_buffer_binds), 40);
+        assert_eq!(offset_of!(VkBindSparseInfo, image_opaque_bind_count), 48);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_image_opaque_binds), 56);
+        assert_eq!(offset_of!(VkBindSparseInfo, image_bind_count), 64);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_image_binds), 72);
+        assert_eq!(offset_of!(VkBindSparseInfo, signal_semaphore_count), 80);
+        assert_eq!(offset_of!(VkBindSparseInfo, p_signal_semaphores), 88);
+        assert_eq!(size_of::<VkSparseImageMemoryRequirements>(), 48);
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements, format_properties),
+            0
+        );
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_first_lod),
+            20
+        );
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_size),
+            24
+        );
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_offset),
+            32
+        );
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_stride),
+            40
+        );
+        assert_eq!(size_of::<VkSparseImageMemoryRequirements2>(), 64);
+        assert_eq!(offset_of!(VkSparseImageMemoryRequirements2, s_type), 0);
+        assert_eq!(offset_of!(VkSparseImageMemoryRequirements2, p_next), 8);
+        assert_eq!(
+            offset_of!(VkSparseImageMemoryRequirements2, memory_requirements),
+            16
+        );
+        assert_eq!(size_of::<VkImageSparseMemoryRequirementsInfo2>(), 24);
+        assert_eq!(offset_of!(VkImageSparseMemoryRequirementsInfo2, s_type), 0);
+        assert_eq!(offset_of!(VkImageSparseMemoryRequirementsInfo2, p_next), 8);
+        assert_eq!(offset_of!(VkImageSparseMemoryRequirementsInfo2, image), 16);
+    }
+
+    #[test]
+    fn d3d12_vk_exec_mapping_tables_match_vk14_header() {
+        assert_eq!(d3d12_stencil_op_to_vk(1), 0);
+        assert_eq!(d3d12_stencil_op_to_vk(2), 1);
+        assert_eq!(d3d12_stencil_op_to_vk(3), 2);
+        assert_eq!(d3d12_stencil_op_to_vk(4), 3);
+        assert_eq!(d3d12_stencil_op_to_vk(5), 4);
+        assert_eq!(d3d12_stencil_op_to_vk(6), 5);
+        assert_eq!(d3d12_stencil_op_to_vk(7), 6);
+        assert_eq!(d3d12_stencil_op_to_vk(8), 7);
+        assert_eq!(d3d12_address_to_vk(1), 0);
+        assert_eq!(d3d12_address_to_vk(2), 1);
+        assert_eq!(d3d12_address_to_vk(3), 2);
+        assert_eq!(d3d12_address_to_vk(4), 3);
+        assert_eq!(d3d12_address_to_vk(5), 4);
+        assert_eq!(d3d12_blend_to_vk_checked(1, true), 0);
+        assert_eq!(d3d12_blend_to_vk_checked(2, true), 1);
+        assert_eq!(d3d12_blend_to_vk_checked(3, true), 2);
+        assert_eq!(d3d12_blend_to_vk_checked(4, true), 3);
+        assert_eq!(d3d12_blend_to_vk_checked(5, true), 6);
+        assert_eq!(d3d12_blend_to_vk_checked(6, true), 7);
+        assert_eq!(d3d12_blend_to_vk_checked(7, true), 8);
+        assert_eq!(d3d12_blend_to_vk_checked(8, true), 9);
+        assert_eq!(d3d12_blend_to_vk_checked(9, true), 4);
+        assert_eq!(d3d12_blend_to_vk_checked(10, true), 5);
+        assert_eq!(d3d12_blend_to_vk_checked(11, true), 14);
+        assert_eq!(d3d12_blend_to_vk_checked(14, true), 10);
+        assert_eq!(d3d12_blend_to_vk_checked(15, true), 11);
+        assert_eq!(d3d12_blend_to_vk_checked(16, true), 15);
+        assert_eq!(d3d12_blend_to_vk_checked(17, true), 16);
+        assert_eq!(d3d12_blend_to_vk_checked(18, true), 17);
+        assert_eq!(d3d12_blend_to_vk_checked(19, true), 18);
+        assert_eq!(d3d12_blend_to_vk_checked(20, true), 12);
+        assert_eq!(d3d12_blend_to_vk_checked(21, true), 13);
+        assert_eq!(d3d12_blend_op_to_vk(1), 0);
+        assert_eq!(d3d12_blend_op_to_vk(5), 4);
+        assert_eq!(d3d12_cmp_to_vk(1), 0);
+        assert_eq!(d3d12_cmp_to_vk(8), 7);
+    }
+}

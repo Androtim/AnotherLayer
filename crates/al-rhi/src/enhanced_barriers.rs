@@ -861,7 +861,7 @@ impl VkAccessFlags2 {
         | Self::SHADER_STORAGE_WRITE_BIT.0
         | Self::VIDEO_DECODE_WRITE_BIT_KHR.0
         | Self::VIDEO_ENCODE_WRITE_BIT_KHR.0
-        | 0x0080_0000_0000 // VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV
+        | 0x0800_0000_0000 // VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV
         | 0x2000_0000_0000 // VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT
         | 0x0001_0000_0000_0000 // VK_ACCESS_2_DATA_GRAPH_WRITE_BIT_ARM
         | 0x0010_0000_0000_0000 // VK_ACCESS_2_SHADER_TILE_ATTACHMENT_WRITE_BIT_QCOM
@@ -4508,5 +4508,20 @@ mod tests {
             flushed.buffer_barriers[0].dst_stage_mask,
             VK_PIPELINE_STAGE_2_NONE
         );
+    }
+
+    #[test]
+    fn vk14_abi_audit_extended_write_bits() {
+        // Entry #316: VK_ACCESS_2_OPTICAL_FLOW_WRITE_BIT_NV is 0x0800_0000_0000 (bit 43),
+        // not 0x0080_0000_0000 (bit 39, unassigned).
+        assert!(VkAccessFlags2(0x0800_0000_0000).has_write());
+        assert!(!VkAccessFlags2(0x0080_0000_0000).has_write());
+        assert!(VkAccessFlags2(0x2000_0000_0000).has_write());
+        assert!(VkAccessFlags2(0x0001_0000_0000_0000).has_write());
+        assert!(VkAccessFlags2(0x0010_0000_0000_0000).has_write());
+        assert!(VkAccessFlags2(0x0100_0000_0000_0000).has_write());
+        assert!(!VK_ACCESS_2_SHADER_SAMPLED_READ_BIT.has_write());
+        assert!(!VK_ACCESS_2_SHADER_STORAGE_READ_BIT.has_write());
+        assert!(!VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT.has_write());
     }
 }

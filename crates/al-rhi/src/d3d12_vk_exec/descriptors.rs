@@ -773,6 +773,17 @@ pub(super) fn bound_slots_eq(a: &[D3d12ExecBoundSlot], b: &[D3d12ExecBoundSlot])
         })
 }
 
+#[inline]
+pub(super) fn descriptors_match_cached<'cmd>(
+    last_desc_key: &Option<(VkPipelineLayout, &'cmd [D3d12ExecBoundSlot])>,
+    pipe_layout: VkPipelineLayout,
+    provided: &'cmd [D3d12ExecBoundSlot],
+) -> bool {
+    last_desc_key.is_some_and(|(cached_pl, cached_slots)| {
+        cached_pl == pipe_layout && bound_slots_eq(cached_slots, provided)
+    })
+}
+
 pub(super) fn for_each_srv_and_uav_buffer_ids(
     bindings: &[D3d12ExecBoundSlot],
     mut f: impl FnMut(u64, bool),
@@ -1502,13 +1513,11 @@ impl D3d12VkExecutor {
         if binding_defs.is_empty() {
             return Ok(());
         }
-        if let Some((cached_pl, cached_slots)) = *last_desc_key {
-            if cached_pl == pipe_layout && bound_slots_eq(cached_slots, provided) {
-                if let Some(prof) = self.profiler.as_mut() {
-                    prof.counters.bind_dset_identical_reused += 1;
-                }
-                return Ok(());
+        if descriptors_match_cached(last_desc_key, pipe_layout, provided) {
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.bind_dset_identical_reused += 1;
             }
+            return Ok(());
         }
         if uses_push_descriptor {
             if let Some(push_fn) = self.fns.cmd_push_descriptor_set_khr {

@@ -4188,10 +4188,32 @@ impl D3d12VkExecutor {
                             last_line_width = Some(lw_key);
                             (self.fns.cmd_set_line_width)(vk_cmd, lw);
                         }
-                        let (pso_db, pso_slope_db) =
-                            self.gfx_pso_data.get(pso_id).map_or((0.0, 0.0), |d| {
-                                (d.spec.depth_bias as f32, d.spec.slope_scaled_depth_bias)
-                            });
+                        let desc_hit = !binding_defs.is_empty()
+                            && super::descriptors::descriptors_match_cached(
+                                &last_gfx_dset_key,
+                                pipe_layout,
+                                bindings,
+                            );
+                        let (pso_db, pso_slope_db, pso_uses_depth_bounds, gfx_storage_kinds) =
+                            match self.gfx_pso_data.get(pso_id) {
+                                Some(d) => {
+                                    let kinds = if !desc_hit
+                                        && !binding_defs.is_empty()
+                                        && !d.layout.storage_image_kinds.is_empty()
+                                    {
+                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        d.spec.depth_bias as f32,
+                                        d.spec.slope_scaled_depth_bias,
+                                        d.spec.depth_bounds_test_enable,
+                                        kinds,
+                                    )
+                                }
+                                None => (0.0, 0.0, false, None),
+                            };
                         let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                         let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                             raw_bias.0,
@@ -4249,10 +4271,6 @@ impl D3d12VkExecutor {
                                 set_fsr(vk_cmd, &extent, combiners.as_ptr());
                             }
                         }
-                        let pso_uses_depth_bounds = self
-                            .gfx_pso_data
-                            .get(pso_id)
-                            .is_some_and(|d| d.spec.depth_bounds_test_enable);
                         if self.vk_dev.supports_depth_bounds() && pso_uses_depth_bounds {
                             if let Some(set_db) = self.fns.cmd_set_depth_bounds {
                                 let lo = if cur_depth_bounds.0.is_finite() {
@@ -4281,13 +4299,6 @@ impl D3d12VkExecutor {
                         } else {
                             None
                         };
-                        let gfx_storage_kinds = self.gfx_pso_data.get(pso_id).and_then(|d| {
-                            if d.layout.storage_image_kinds.is_empty() {
-                                None
-                            } else {
-                                Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
-                            }
-                        });
                         self.bind_or_push_descriptors(
                             vk_cmd,
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -4315,17 +4326,17 @@ impl D3d12VkExecutor {
                     ) {
                         for (&slot, &(vb_id, vb_off, _)) in &cur_vbs {
                             if let Some(buf) = self.buffers.get(&vb_id) {
+                                let vb_key = (buf.buffer, vb_off);
+                                let already_bound =
+                                    last_bound_vbs.get(&slot).copied() == Some(vb_key);
                                 if let Some(prof) = self.profiler.as_mut() {
                                     prof.counters.bind_vb += 1;
-                                    if last_bound_vbs.get(&slot).copied()
-                                        == Some((buf.buffer, vb_off))
-                                    {
+                                    if already_bound {
                                         prof.counters.bind_vb_skipped += 1;
                                     }
                                 }
-                                if last_bound_vbs.get(&slot).copied() != Some((buf.buffer, vb_off))
-                                {
-                                    last_bound_vbs.insert(slot, (buf.buffer, vb_off));
+                                if !already_bound {
+                                    last_bound_vbs.insert(slot, vb_key);
                                     unsafe {
                                         (self.vk_dev.device_fns().cmd_bind_vertex_buffers)(
                                             vk_cmd,
@@ -5239,10 +5250,34 @@ impl D3d12VkExecutor {
                                 sec_last_line_width = Some(lw_key);
                                 (self.fns.cmd_set_line_width)(sec_cmd, lw);
                             }
-                            let (pso_db, pso_slope_db) =
-                                self.gfx_pso_data.get(pso_id).map_or((0.0, 0.0), |d| {
-                                    (d.spec.depth_bias as f32, d.spec.slope_scaled_depth_bias)
-                                });
+                            let sec_desc_hit = !binding_defs.is_empty()
+                                && super::descriptors::descriptors_match_cached(
+                                    &sec_last_dset_key,
+                                    pipe_layout,
+                                    bindings,
+                                );
+                            let (pso_db, pso_slope_db, pso_uses_depth_bounds, gfx_storage_kinds) =
+                                match self.gfx_pso_data.get(pso_id) {
+                                    Some(d) => {
+                                        let kinds = if !sec_desc_hit
+                                            && !binding_defs.is_empty()
+                                            && !d.layout.storage_image_kinds.is_empty()
+                                        {
+                                            Some(std::sync::Arc::clone(
+                                                &d.layout.storage_image_kinds,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        (
+                                            d.spec.depth_bias as f32,
+                                            d.spec.slope_scaled_depth_bias,
+                                            d.spec.depth_bounds_test_enable,
+                                            kinds,
+                                        )
+                                    }
+                                    None => (0.0, 0.0, false, None),
+                                };
                             let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                             let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                                 raw_bias.0,
@@ -5306,10 +5341,6 @@ impl D3d12VkExecutor {
                                     set_fsr(sec_cmd, &extent, combiners.as_ptr());
                                 }
                             }
-                            let pso_uses_depth_bounds = self
-                                .gfx_pso_data
-                                .get(pso_id)
-                                .is_some_and(|d| d.spec.depth_bounds_test_enable);
                             if self.vk_dev.supports_depth_bounds() && pso_uses_depth_bounds {
                                 if let Some(set_db) = self.fns.cmd_set_depth_bounds {
                                     let lo = if cur_depth_bounds.0.is_finite() {
@@ -5331,13 +5362,6 @@ impl D3d12VkExecutor {
                             } else {
                                 sec_last_depth_bounds = None;
                             }
-                            let gfx_storage_kinds = self.gfx_pso_data.get(pso_id).and_then(|d| {
-                                if d.layout.storage_image_kinds.is_empty() {
-                                    None
-                                } else {
-                                    Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
-                                }
-                            });
                             self.bind_or_push_descriptors(
                                 sec_cmd,
                                 VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -5728,12 +5752,26 @@ impl D3d12VkExecutor {
                     format!("unknown compute PSO {pso_id}"),
                 )
             })?;
+            let desc_hit = !cp.layout.binding_defs.is_empty()
+                && super::descriptors::descriptors_match_cached(
+                    last_cmp_dset_key,
+                    cp.layout.pipe_layout,
+                    bindings,
+                );
+            let kinds = if !desc_hit
+                && !cp.layout.binding_defs.is_empty()
+                && !cp.layout.storage_image_kinds.is_empty()
+            {
+                Some(std::sync::Arc::clone(&cp.layout.storage_image_kinds))
+            } else {
+                None
+            };
             (
                 cp.pipeline,
                 cp.layout.pipe_layout,
                 cp.layout.set_layout,
                 cp.layout.binding_defs.clone(),
-                cp.layout.storage_image_kinds.clone(),
+                kinds,
                 cp.layout.uses_push_descriptor,
             )
         };
@@ -5754,7 +5792,7 @@ impl D3d12VkExecutor {
             pipe_layout,
             set_layout,
             &binding_defs,
-            Some(&storage_image_kinds),
+            storage_image_kinds.as_deref(),
             uses_push_descriptor,
             bindings,
             desc_scratch,
@@ -5766,26 +5804,22 @@ impl D3d12VkExecutor {
     }
 
     pub(super) fn mark_compute_uav_writes(&mut self, bindings: &[D3d12ExecBoundSlot]) {
-        let mut uav_imgs = Vec::new();
-        for_each_storage_image_id(bindings, |id| uav_imgs.push(id));
-        for id in uav_imgs {
-            if let Some(img) = self.images.get_mut(&id) {
+        let images = &mut self.images;
+        for_each_storage_image_id(bindings, |id| {
+            if let Some(img) = images.get_mut(&id) {
                 img.pending_write_stage2 |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
                 img.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
             }
-        }
-        let mut uav_bufs = Vec::new();
+        });
+        let buffers = &mut self.buffers;
         for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
             if is_uav {
-                uav_bufs.push(id);
+                if let Some(buf) = buffers.get_mut(&id) {
+                    buf.pending_write_stage2 |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
+                    buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
+                }
             }
         });
-        for id in uav_bufs {
-            if let Some(buf) = self.buffers.get_mut(&id) {
-                buf.pending_write_stage2 |= VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
-                buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]

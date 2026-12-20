@@ -650,8 +650,8 @@ impl DescriptorPoolRing {
 
 /// Vulkan `VkResult` value for `VK_ERROR_OUT_OF_POOL_MEMORY` (`-1000069000`).
 pub const VK_ERROR_OUT_OF_POOL_MEMORY: i32 = -1_000_069_000;
-/// Vulkan `VkResult` value for `VK_ERROR_FRAGMENTED_POOL` (`-1000069001`).
-pub const VK_ERROR_FRAGMENTED_POOL: i32 = -1_000_069_001;
+/// Vulkan `VkResult` value for `VK_ERROR_FRAGMENTED_POOL` (`-12`).
+pub const VK_ERROR_FRAGMENTED_POOL: i32 = -12;
 
 /// Returns `true` when a Vulkan `VkResult` signals descriptor pool exhaustion or fragmentation
 /// that can be recovered by growing a new pool chunk cleanly.
@@ -2873,8 +2873,12 @@ mod tests {
 
     #[test]
     fn adaptive_descriptor_pool_recovers_from_pool_exhaustion_and_reclaims_on_fence() {
+        assert_eq!(VK_ERROR_OUT_OF_POOL_MEMORY, -1_000_069_000);
+        assert_eq!(VK_ERROR_FRAGMENTED_POOL, -12);
         assert!(is_pool_exhaustion_vk_result(VK_ERROR_OUT_OF_POOL_MEMORY));
         assert!(is_pool_exhaustion_vk_result(VK_ERROR_FRAGMENTED_POOL));
+        assert!(is_pool_exhaustion_vk_result(-12));
+        assert!(!is_pool_exhaustion_vk_result(-1_000_069_001));
         assert!(!is_pool_exhaustion_vk_result(0));
 
         let next_handle = std::cell::Cell::new(100u64);

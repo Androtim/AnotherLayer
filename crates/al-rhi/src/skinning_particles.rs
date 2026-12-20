@@ -90,7 +90,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::time::Instant;
 
-const VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT: u64 = 0x0000_0020;
+const VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT: u64 = 0x0000_0004;
 const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: u64 = 0x0000_0002_0000_0000;
 const VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT: u64 = 0x0000_0004;
 const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: u64 = 0x0000_0008;
@@ -4771,5 +4771,15 @@ mod tests {
         assert!(last_live > 0 && last_live < M6_PARTICLE_COUNT);
         assert!(total_bounces > 0);
         assert!(total_respawns > 0);
+    }
+
+    #[test]
+    fn vk14_abi_audit_vertex_attribute_read_bit() {
+        // Entry #316: VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT is 0x4 (not 0x20 SHADER_READ_BIT).
+        assert_eq!(VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT, 0x0000_0004);
+        assert_eq!(
+            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+            crate::enhanced_barriers::VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT.0
+        );
     }
 }
