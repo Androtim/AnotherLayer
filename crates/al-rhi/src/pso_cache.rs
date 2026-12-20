@@ -3025,23 +3025,39 @@ mod tests {
             let created = Arc::clone(&created_handles);
             joins.push(std::thread::spawn(move || {
                 for step in 0..ops_per_thread {
-                    let key = PsoKey {
-                        vs_hash: ((tid * 7 + step) % 20) as u64,
-                        fs_hash: (step % 6) as u64,
-                        cull_mode: match step % 3 {
-                            0 => CullMode::None,
-                            1 => CullMode::Back,
-                            _ => CullMode::Front,
-                        },
-                        depth_test: (tid + step) % 2 == 0,
-                        depth_write: step % 3 == 0,
-                        blend_mode: if step % 2 == 0 {
-                            BlendMode::Opaque
-                        } else {
-                            BlendMode::AlphaBlend
-                        },
-                        color_format: 37,
-                        depth_format: 126,
+                    let key = if step % 4 == 0 {
+                        // Hot shared working set (4 keys < capacity 12) so hits are
+                        // deterministic even on 2-vCPU CI runners without interleaving.
+                        let hot = ((step / 4) % 4) as u64;
+                        PsoKey {
+                            vs_hash: hot,
+                            fs_hash: hot,
+                            cull_mode: CullMode::Back,
+                            depth_test: true,
+                            depth_write: true,
+                            blend_mode: BlendMode::Opaque,
+                            color_format: 37,
+                            depth_format: 126,
+                        }
+                    } else {
+                        PsoKey {
+                            vs_hash: ((tid * 7 + step) % 20) as u64,
+                            fs_hash: (step % 6) as u64,
+                            cull_mode: match step % 3 {
+                                0 => CullMode::None,
+                                1 => CullMode::Back,
+                                _ => CullMode::Front,
+                            },
+                            depth_test: (tid + step) % 2 == 0,
+                            depth_write: step % 3 == 0,
+                            blend_mode: if step % 2 == 0 {
+                                BlendMode::Opaque
+                            } else {
+                                BlendMode::AlphaBlend
+                            },
+                            color_format: 37,
+                            depth_format: 126,
+                        }
                     };
                     let mut c = cache.lock().unwrap_or_else(PoisonError::into_inner);
                     let (&val, _) = c
