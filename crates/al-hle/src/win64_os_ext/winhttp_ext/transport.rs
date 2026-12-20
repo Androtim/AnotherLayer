@@ -659,16 +659,7 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
                 ));
             }
             let key = k.trim().to_owned();
-            let val = if switching
-                || matches!(v, Cow::Owned(_))
-                || key.eq_ignore_ascii_case("content-length")
-                || key.eq_ignore_ascii_case("transfer-encoding")
-            {
-                trim_ows(&v)
-            } else {
-                v.trim()
-            }
-            .to_owned();
+            let val = trim_ows(&v).to_owned();
             headers.push((key, val));
         } else if switching {
             return Err(io::Error::new(
