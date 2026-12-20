@@ -295,8 +295,11 @@ pub(crate) const VK_DYNAMIC_STATE_DEPTH_BOUNDS: u32 = 5;
 pub(crate) const VK_DYNAMIC_STATE_STENCIL_REFERENCE: u32 = 8;
 pub(crate) const VK_STENCIL_FACE_FRONT_AND_BACK: u32 = 0x0000_0003;
 pub(crate) const VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR: u32 = 1_000_226_000;
-pub(crate) const VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: u32 = 1_000_267_000;
-pub(crate) const VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: u32 = 1_000_267_001;
+// Vulkan 1.3 / VK_EXT_extended_dynamic_state (ext 268):
+// 1000267000 = CULL_MODE, 1000267001 = FRONT_FACE, 1000267002 = PRIMITIVE_TOPOLOGY,
+// 1000267003 = VIEWPORT_WITH_COUNT, 1000267004 = SCISSOR_WITH_COUNT.
+pub(crate) const VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: u32 = 1_000_267_003;
+pub(crate) const VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: u32 = 1_000_267_004;
 pub(crate) const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
 pub(crate) const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
@@ -6131,5 +6134,32 @@ mod tests {
             ),
             20
         );
+    }
+
+    #[test]
+    fn entry313_dynamic_viewport_scissor_with_count_enum_values() {
+        // Core Vulkan 1.0 dynamic states.
+        assert_eq!(VK_DYNAMIC_STATE_VIEWPORT, 0);
+        assert_eq!(VK_DYNAMIC_STATE_SCISSOR, 1);
+        assert_eq!(VK_DYNAMIC_STATE_LINE_WIDTH, 2);
+        assert_eq!(VK_DYNAMIC_STATE_DEPTH_BIAS, 3);
+        assert_eq!(VK_DYNAMIC_STATE_BLEND_CONSTANTS, 4);
+        assert_eq!(VK_DYNAMIC_STATE_DEPTH_BOUNDS, 5);
+        assert_eq!(VK_DYNAMIC_STATE_STENCIL_REFERENCE, 8);
+        assert_eq!(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, 1_000_226_000);
+        // Vulkan 1.3 / VK_EXT_extended_dynamic_state: must never collide with
+        // VK_DYNAMIC_STATE_CULL_MODE (1000267000) or VK_DYNAMIC_STATE_FRONT_FACE (1000267001).
+        const VK_DYNAMIC_STATE_CULL_MODE: u32 = 1_000_267_000;
+        const VK_DYNAMIC_STATE_FRONT_FACE: u32 = 1_000_267_001;
+        assert_ne!(
+            VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+            VK_DYNAMIC_STATE_CULL_MODE
+        );
+        assert_ne!(
+            VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+            VK_DYNAMIC_STATE_FRONT_FACE
+        );
+        assert_eq!(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, 1_000_267_003);
+        assert_eq!(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, 1_000_267_004);
     }
 }

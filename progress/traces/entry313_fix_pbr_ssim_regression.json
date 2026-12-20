@@ -1,0 +1,192 @@
+{
+  "entry": 313,
+  "milestone": "M14",
+  "title": "Fix PBR 1280x720 SSIM regression (0.9931 -> 0.9996) and restore LayerBench 102/102 PASS",
+  "branch": "entry313-fix-pbr-ssim-regression-102-of-102",
+  "base_commit": "91ece1d",
+  "root_cause": {
+    "introducing_commit": "d04ca81",
+    "introducing_entry": 301,
+    "file": "crates/al-rhi/src/vulkan.rs",
+    "summary": "VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT and VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT were mistakenly defined as 1_000_267_000 and 1_000_267_001 (which are VK_DYNAMIC_STATE_CULL_MODE and VK_DYNAMIC_STATE_FRONT_FACE in VK_EXT_extended_dynamic_state / Vulkan 1.3) instead of 1_000_267_003 and 1_000_267_004. Every graphics PSO therefore enabled dynamic cull mode and front face without ever calling vkCmdSetCullMode or vkCmdSetFrontFace, causing back-face culling to default to disabled (VK_CULL_MODE_NONE) across the renderer. In LayerBench Suite 06, back-facing extruded sub-triangles (sub_id == 3 at radius * 1.05) of the central faceted icosahedron bled through both the main pass and the shadow map, dropping pbr_scene_1280x720_ssim from 0.9996 to 0.9931.",
+    "fix": "Corrected VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT to 1_000_267_003 and VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT to 1_000_267_004 in crates/al-rhi/src/vulkan.rs, and added unit regression test entry313_dynamic_viewport_scissor_with_count_enum_values asserting all core and Vulkan 1.3 dynamic state enum values and non-collision with CULL_MODE/FRONT_FACE."
+  },
+  "bisect_log": [
+    {
+      "commit": "206a870",
+      "entry": 298,
+      "pbr_scene_1280x720_ssim": 0.9996,
+      "status": "PASS"
+    },
+    {
+      "commit": "d04ca81",
+      "entry": 301,
+      "pbr_scene_1280x720_ssim": 0.9931,
+      "status": "FAIL"
+    },
+    {
+      "commit": "cc0f2b0",
+      "entry": 302,
+      "pbr_scene_1280x720_ssim": 0.9931,
+      "status": "FAIL"
+    },
+    {
+      "commit": "0980b15",
+      "entry": 304,
+      "pbr_scene_1280x720_ssim": 0.9931,
+      "status": "FAIL"
+    }
+  ],
+  "environment": {
+    "os": "Windows 11 x86_64",
+    "rustc": "1.98.1-x86_64-pc-windows-gnu",
+    "build_profile": "release (al-runtime --bin al-run)",
+    "gpu": "NVIDIA GeForce RTX 4060 Ti",
+    "vram_total_mib": 8188,
+    "nvidia_driver": "621.24",
+    "vulkan_api": "1.4.357",
+    "layerbench_cli_version": "0.4.0"
+  },
+  "visual_diff_1280x720_vs_native": {
+    "before": {
+      "ssim": 0.9931,
+      "differing_pixels": 3885,
+      "differing_pixels_pct": 0.42,
+      "max_channel_diff": 187,
+      "mean_channel_diff": 0.134438
+    },
+    "after": {
+      "ssim": 0.9996,
+      "differing_pixels": 65,
+      "differing_pixels_pct": 0.0071,
+      "max_channel_diff": 44,
+      "mean_channel_diff": 0.000038
+    }
+  },
+  "layerbench_verification": {
+    "standard": {
+      "suites_passed": "9/9",
+      "checks_passed": "102/102",
+      "pbr_scene_1280x720_ssim": 0.9996,
+      "matrix": [
+        {
+          "preset": "720p",
+          "resolution": "1280x720",
+          "rt": "off",
+          "avg_fps": 2396.36,
+          "low_1_fps": 2239.14,
+          "gpu_ms": 0.141,
+          "ssim": 0.9764
+        },
+        {
+          "preset": "1080p",
+          "resolution": "1920x1080",
+          "rt": "off",
+          "avg_fps": 1752.62,
+          "low_1_fps": 1671.12,
+          "gpu_ms": 0.284,
+          "ssim": 0.9827
+        },
+        {
+          "preset": "1440p",
+          "resolution": "2560x1440",
+          "rt": "off",
+          "avg_fps": 1231.91,
+          "low_1_fps": 1163.47,
+          "gpu_ms": 0.49,
+          "ssim": 0.9815
+        },
+        {
+          "preset": "4k",
+          "resolution": "3840x2160",
+          "rt": "off",
+          "avg_fps": 671.14,
+          "low_1_fps": 646.87,
+          "gpu_ms": 1.12,
+          "ssim": 0.9819
+        }
+      ]
+    },
+    "heavy": {
+      "suites_passed": "9/9",
+      "checks_passed": "102/102",
+      "pbr_scene_1280x720_ssim": 0.9996,
+      "matrix_run1": [
+        {
+          "preset": "720p",
+          "resolution": "1280x720",
+          "rt": "full",
+          "avg_fps": 86.01,
+          "low_1_fps": 84.48,
+          "gpu_ms": 9.969,
+          "ssim": 0.2042
+        },
+        {
+          "preset": "1080p",
+          "resolution": "1920x1080",
+          "rt": "full",
+          "avg_fps": 56.37,
+          "low_1_fps": 55.0,
+          "gpu_ms": 16.1,
+          "ssim": 0.2046
+        },
+        {
+          "preset": "1440p",
+          "resolution": "2560x1440",
+          "rt": "full",
+          "avg_fps": 139.69,
+          "low_1_fps": 136.37,
+          "gpu_ms": 6.099,
+          "ssim": 0.2047
+        },
+        {
+          "preset": "4k",
+          "resolution": "3840x2160",
+          "rt": "full",
+          "avg_fps": 74.65,
+          "low_1_fps": 74.38,
+          "gpu_ms": 12.513,
+          "ssim": 0.2051
+        }
+      ],
+      "matrix_run2_warm": [
+        {
+          "preset": "720p",
+          "resolution": "1280x720",
+          "rt": "full",
+          "avg_fps": 136.9,
+          "low_1_fps": 133.4,
+          "gpu_ms": 5.91,
+          "ssim": 0.2042
+        },
+        {
+          "preset": "1080p",
+          "resolution": "1920x1080",
+          "rt": "full",
+          "avg_fps": 74.5,
+          "low_1_fps": 69.9,
+          "gpu_ms": 11.61,
+          "ssim": 0.2046
+        },
+        {
+          "preset": "1440p",
+          "resolution": "2560x1440",
+          "rt": "full",
+          "avg_fps": 62.4,
+          "low_1_fps": 61.3,
+          "gpu_ms": 14.18,
+          "ssim": 0.2047
+        },
+        {
+          "preset": "4k",
+          "resolution": "3840x2160",
+          "rt": "full",
+          "avg_fps": 71.4,
+          "low_1_fps": 70.8,
+          "gpu_ms": 13.08,
+          "ssim": 0.2051
+        }
+      ]
+    }
+  }
+}
