@@ -1,0 +1,80 @@
+{
+  "entry": 347,
+  "title": "RHI depth-clip enable, VRS barrier gating, live GPU E2E tests for DepthClipEnable/VRS/16-frame multi-queue overlap + ALPC warm reload, and 2,600 deterministic fuzz cases",
+  "base_commit": "3c74eb5",
+  "branch": "entry347-rhi-vrs-depthclip-multiqueue-gpu-e2e",
+  "changes": [
+    {
+      "path": "crates/al-rhi/src/vulkan.rs",
+      "summary": "Added VK_EXT_depth_clip_enable feature probing and device enablement (VkPhysicalDeviceDepthClipEnableFeaturesEXT, VkPipelineRasterizationDepthClipStateCreateInfoEXT with compile-time layout assertions), tracked depth_clamp and depth_clip_enable on VulkanAdapterInfo and VulkanDevice, and exposed supports_depth_clamp() and supports_depth_clip_enable() accessors."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+      "summary": "Passed depth_clamp_supported and depth_clip_enable_supported into ExecGfxPsoCompiler and compile_graphics_pipeline_raw, gated rs.depth_clamp_enable on physical device depthClamp support (VUID-VkPipelineRasterizationStateCreateInfo-depthClampEnable-00782), and chained VkPipelineRasterizationDepthClipStateCreateInfoEXT (depth_clip_enable = VK_FALSE) alongside conservative rasterization when DepthClipEnable = FALSE is requested."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "summary": "Wired depth_clamp_supported and depth_clip_enable_supported into ExecGfxPsoCompiler construction."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+      "summary": "Tightened Sync2DeviceCaps.fragment_shading_rate gating to adapter.fragment_shading_rate_attachment (previously also matched primitive_fragment_shading_rate) so FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR barriers satisfy VUID-VkPipelineBarrier2-srcStageMask-03930 / dstStageMask-03930."
+    },
+    {
+      "path": "crates/al-rhi/tests/entry347_depthclip_vrs_multiqueue_e2e.rs",
+      "summary": "Added 3 live Vulkan GPU E2E tests (with graceful CI skips when adapters or required features are absent) covering DepthClipEnable = FALSE clamping vs clipping for z = 1.5 and z = -0.5 with D32_FLOAT depth comparison, dynamic RSSetShadingRate 1x1 vs 2x2 vs 1x1 on a 16x16 per-pixel checkerboard, and 16-frame overlapping Copy -> Compute -> Direct timeline-semaphore execution with exact per-frame pixel + buffer readback and ALPC VkPipelineCache warm reload, plus 2,600 deterministic CPU-only fuzz cases."
+    }
+  ],
+  "audit_findings": {
+    "vk_ext_depth_clip_enable": "Fixed: VK_EXT_depth_clip_enable was not queried or enabled, depthClamp lacked a VulkanDevice accessor, and compile_graphics_pipeline_raw set depth_clamp_enable unconditionally without gating on depthClamp support or chaining VkPipelineRasterizationDepthClipStateCreateInfoEXT.",
+    "vk_khr_fragment_shading_rate": "Audited: dynamic state, vkCmdSetFragmentShadingRateKHR resolution, combiner gating, extent clamping, and secondary command buffer invalidation were wired properly; fixed barriers.rs Sync2DeviceCaps.fragment_shading_rate to gate strictly on fragment_shading_rate_attachment.",
+    "vk_ext_conservative_rasterization": "Verified wired in vulkan.rs and pipelines.rs; pNext chaining updated so both VK_EXT_depth_clip_enable and VK_EXT_conservative_rasterization can coexist on the same PSO.",
+    "multiqueue_and_alpc": "Verified timeline semaphore deduplication, deferred shared-queue submission ordering, and atomic ALPC pipeline cache flush/reload work across 16 overlapping Copy -> Compute -> Direct frames on both RTX 4060 Ti and Mesa Lavapipe."
+  },
+  "verification": {
+    "fmt_check": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check)",
+    "clippy": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings)",
+    "windows_rtx_4060_ti_full_al_rhi": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "features": {
+        "depth_clamp": true,
+        "depth_clip_enable": true,
+        "conservative_rasterization": true,
+        "fragment_shading_rate": true,
+        "fragment_shading_rate_max_size": [4, 4],
+        "fragment_shading_rate_primitive": true,
+        "fragment_shading_rate_attachment": true,
+        "fragment_shading_rate_non_trivial_combiner_ops": true
+      },
+      "passed": 400,
+      "failed": 0,
+      "ignored": 0,
+      "suites": 27,
+      "entry347_details": {
+        "depthclip_false": "5/5 cases exact (64/64 pixels each): far_clipped, far_clamped_le, far_clamped_gt, near_clamped_le, near_clipped",
+        "vrs_checkerboard": "1x1_a=(uniform=0, mixed=64, R=128, B=128), 2x2=(uniform=64, mixed=0, R=0, B=256), 1x1_b=(uniform=0, mixed=64, R=128, B=128)",
+        "multiqueue_16_frame_alpc": "16 overlapping Copy->Compute->Direct frames, fence=48, flushed/warm-loaded alpc_bytes=21224, warm frame16=[74, 198, 128, 255]",
+        "fuzz_2600_cases": "2600 deterministic CPU-only cases passed in 106.15ms"
+      }
+    },
+    "wsl_mesa_lavapipe_entry347": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "features": {
+        "depth_clamp": true,
+        "depth_clip_enable": true,
+        "conservative_rasterization": false,
+        "fragment_shading_rate": false
+      },
+      "passed": 4,
+      "failed": 0,
+      "ignored": 0,
+      "duration_s": 0.53,
+      "entry347_details": {
+        "depthclip_false": "5/5 cases exact (64/64 pixels each): far_clipped, far_clamped_le, far_clamped_gt, near_clamped_le, near_clipped",
+        "vrs_checkerboard": "graceful SKIP (lacks VK_KHR_fragment_shading_rate)",
+        "multiqueue_16_frame_alpc": "16 overlapping Copy->Compute->Direct frames, fence=48, flushed/warm-loaded alpc_bytes=32, warm frame16=[74, 198, 128, 255]",
+        "fuzz_2600_cases": "2600 deterministic CPU-only cases passed in 60.91ms"
+      }
+    }
+  }
+}

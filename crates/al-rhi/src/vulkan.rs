@@ -216,6 +216,12 @@ pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT: u32 = 0;
 pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT: u32 = 1;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT: u32 = 2;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthClipEnableFeaturesEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: u32 =
+    1_000_102_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationDepthClipStateCreateInfoEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT: u32 =
+    1_000_102_001;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -784,9 +790,28 @@ pub(crate) struct VkPipelineRasterizationConservativeStateCreateInfoEXT {
     pub(crate) extra_primitive_overestimation_size: f32,
 }
 
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthClipEnableFeaturesEXT.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceDepthClipEnableFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) depth_clip_enable: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationDepthClipStateCreateInfoEXT.html
+#[repr(C)]
+pub(crate) struct VkPipelineRasterizationDepthClipStateCreateInfoEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) flags: VkFlags,
+    pub(crate) depth_clip_enable: VkBool32,
+}
+
 const _: () = assert!(size_of::<VkPipelineTessellationStateCreateInfo>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>() == 32);
 const _: () = assert!(size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>() == 56);
+const _: () = assert!(size_of::<VkPhysicalDeviceDepthClipEnableFeaturesEXT>() == 24);
+const _: () = assert!(size_of::<VkPipelineRasterizationDepthClipStateCreateInfoEXT>() == 24);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
@@ -1832,6 +1857,8 @@ pub struct VulkanAdapterInfo {
     pub conservative_rasterization: bool,
     pub conservative_raster_primitive_underestimation: bool,
     pub conservative_raster_max_extra_overestimation_bits: u32,
+    pub depth_clamp: bool,
+    pub depth_clip_enable: bool,
     pub custom_border_color: bool,
     pub max_custom_border_color_samplers: u32,
     pub compute_shader_derivatives_quads: bool,
@@ -2116,8 +2143,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut depth_clip_feats: VkPhysicalDeviceDepthClipEnableFeaturesEXT = unsafe { zeroed() };
+    depth_clip_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+
     let mut deriv_feats: VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR = unsafe { zeroed() };
     deriv_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+    deriv_feats.p_next = (&raw mut depth_clip_feats).cast();
 
     let mut border_feats: VkPhysicalDeviceCustomBorderColorFeaturesEXT = unsafe { zeroed() };
     border_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
@@ -2268,6 +2299,9 @@ pub(crate) fn inspect_physical_device(
     let compute_shader_derivatives_linear =
         has_compute_deriv_ext && deriv_feats.compute_derivative_group_linear == VK_TRUE;
 
+    let depth_clamp = feats2.features.features[11] == VK_TRUE;
+    let depth_clip_enable =
+        has_ext("VK_EXT_depth_clip_enable") && depth_clip_feats.depth_clip_enable == VK_TRUE;
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
     let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
@@ -2479,6 +2513,8 @@ pub(crate) fn inspect_physical_device(
         conservative_rasterization,
         conservative_raster_primitive_underestimation,
         conservative_raster_max_extra_overestimation_bits,
+        depth_clamp,
+        depth_clip_enable,
         custom_border_color,
         max_custom_border_color_samplers,
         compute_shader_derivatives_quads,
@@ -2688,6 +2724,8 @@ pub struct VulkanDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    depth_clamp_enabled: bool,
+    depth_clip_enable_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -2798,6 +2836,8 @@ struct InitializedDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    depth_clamp_enabled: bool,
+    depth_clip_enable_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -2974,6 +3014,8 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_clamp_enabled,
+            depth_clip_enable_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3071,6 +3113,8 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_clamp_enabled,
+            depth_clip_enable_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3220,6 +3264,15 @@ impl VulkanDevice {
         if adapter_info.conservative_rasterization {
             ext_names.push(c"VK_EXT_conservative_rasterization".as_ptr().cast());
         }
+        let mut depth_clip_enable_chain: VkPhysicalDeviceDepthClipEnableFeaturesEXT =
+            unsafe { zeroed() };
+        depth_clip_enable_chain.s_type =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+        let depth_clip_enable_enabled = adapter_info.depth_clip_enable;
+        if depth_clip_enable_enabled {
+            depth_clip_enable_chain.depth_clip_enable = VK_TRUE;
+            ext_names.push(c"VK_EXT_depth_clip_enable".as_ptr().cast());
+        }
 
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -3291,6 +3344,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if depth_clip_enable_enabled {
+            depth_clip_enable_chain.p_next = vk13_next;
+            vk13_next = (&raw mut depth_clip_enable_chain).cast();
+        }
         if compute_deriv_enabled {
             deriv_enable.p_next = vk13_next;
             vk13_next = (&raw mut deriv_enable).cast();
@@ -3482,6 +3539,7 @@ impl VulkanDevice {
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
+        let depth_clamp_enabled = feats2_enable.features.features[11] != 0;
         let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
         let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
@@ -3627,6 +3685,8 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_clamp_enabled,
+            depth_clip_enable_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3765,6 +3825,16 @@ impl VulkanDevice {
     pub const fn supports_conservative_raster_underestimation(&self) -> bool {
         self.adapter_info
             .conservative_raster_primitive_underestimation
+    }
+
+    #[must_use]
+    pub const fn supports_depth_clamp(&self) -> bool {
+        self.depth_clamp_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_depth_clip_enable(&self) -> bool {
+        self.depth_clip_enable_enabled
     }
 
     #[must_use]
@@ -6475,6 +6545,28 @@ mod vk14_abi_audit_tests {
         assert_eq!(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
             1000101001
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+            1000102000
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+            1000102001
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceDepthClipEnableFeaturesEXT,
+                depth_clip_enable
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPipelineRasterizationDepthClipStateCreateInfoEXT,
+                depth_clip_enable
+            ),
+            20
         );
         assert_eq!(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,

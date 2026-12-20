@@ -27,7 +27,8 @@ use crate::vulkan::{
     VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
     VkPipelineDepthStencilStateCreateInfo, VkPipelineDynamicStateCreateInfo,
     VkPipelineInputAssemblyStateCreateInfo, VkPipelineLayout, VkPipelineMultisampleStateCreateInfo,
-    VkPipelineRasterizationConservativeStateCreateInfoEXT, VkPipelineRasterizationStateCreateInfo,
+    VkPipelineRasterizationConservativeStateCreateInfoEXT,
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT, VkPipelineRasterizationStateCreateInfo,
     VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
     VkPipelineTessellationStateCreateInfo, VkPipelineVertexInputStateCreateInfo,
     VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo,
@@ -48,6 +49,7 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
@@ -135,6 +137,8 @@ pub(super) struct ExecGfxPsoCompiler {
     pub fragment_shading_rate_supported: bool,
     pub max_tessellation_patch_size: u32,
     pub conservative_raster_supported: bool,
+    pub depth_clamp_supported: bool,
+    pub depth_clip_enable_supported: bool,
 }
 
 // SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
@@ -159,6 +163,8 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.fragment_shading_rate_supported,
             self.max_tessellation_patch_size,
             self.conservative_raster_supported,
+            self.depth_clamp_supported,
+            self.depth_clip_enable_supported,
             &desc.spec,
             &desc.ext,
             desc.pipe_layout,
@@ -437,6 +443,8 @@ fn compile_graphics_pipeline_raw(
     fragment_shading_rate_supported: bool,
     max_tessellation_patch_size: u32,
     conservative_raster_supported: bool,
+    depth_clamp_supported: bool,
+    depth_clip_enable_supported: bool,
     spec: &D3d12ExecGraphicsPsoSpec,
     ext: &D3d12ExecGraphicsPsoExt,
     pipe_layout: VkPipelineLayout,
@@ -532,13 +540,28 @@ fn compile_graphics_pipeline_raw(
             conservative_rasterization_mode: VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
             extra_primitive_overestimation_size: 0.0,
         });
+    let cons_p_next = cons_ci.as_ref().map_or(ptr::null(), |c| {
+        (c as *const VkPipelineRasterizationConservativeStateCreateInfoEXT).cast::<c_void>()
+    });
+    // D3D12 DepthClipEnable = FALSE disables depth clipping and clamps z to [MinDepth, MaxDepth].
+    // Chain VK_EXT_depth_clip_enable when supported alongside depthClampEnable (gated safely on
+    // physical device support to satisfy VUID-VkPipelineRasterizationStateCreateInfo-depthClampEnable-00782).
+    let depth_clip_ci = (depth_clip_enable_supported && spec.depth_clamp_enable).then_some(
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+            p_next: cons_p_next,
+            flags: 0,
+            depth_clip_enable: 0,
+        },
+    );
+    let rs_p_next = depth_clip_ci.as_ref().map_or(cons_p_next, |d| {
+        (d as *const VkPipelineRasterizationDepthClipStateCreateInfoEXT).cast::<c_void>()
+    });
     let rs = VkPipelineRasterizationStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO_VAL,
-        p_next: cons_ci.as_ref().map_or(ptr::null(), |c| {
-            (c as *const VkPipelineRasterizationConservativeStateCreateInfoEXT).cast::<c_void>()
-        }),
+        p_next: rs_p_next,
         flags: 0,
-        depth_clamp_enable: u32::from(spec.depth_clamp_enable),
+        depth_clamp_enable: u32::from(depth_clamp_supported && spec.depth_clamp_enable),
         rasterizer_discard_enable: 0,
         polygon_mode: if spec.fill_mode == 2 {
             VK_POLYGON_MODE_LINE
@@ -1373,6 +1396,8 @@ impl D3d12VkExecutor {
                     self.vk_dev.supports_fragment_shading_rate(),
                     self.vk_dev.max_tessellation_patch_size(),
                     self.vk_dev.supports_conservative_rasterization(),
+                    self.vk_dev.supports_depth_clamp(),
+                    self.vk_dev.supports_depth_clip_enable(),
                     &pso_data.spec,
                     &pso_data.ext,
                     pipe_layout,
@@ -1403,6 +1428,8 @@ impl D3d12VkExecutor {
                 self.vk_dev.supports_fragment_shading_rate(),
                 self.vk_dev.max_tessellation_patch_size(),
                 self.vk_dev.supports_conservative_rasterization(),
+                self.vk_dev.supports_depth_clamp(),
+                self.vk_dev.supports_depth_clip_enable(),
                 &pso_data.spec,
                 &pso_data.ext,
                 pipe_layout,

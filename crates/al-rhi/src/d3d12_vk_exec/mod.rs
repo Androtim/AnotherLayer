@@ -262,6 +262,8 @@ impl D3d12VkExecutor {
             fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
             max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
+            depth_clamp_supported: vk_dev.supports_depth_clamp(),
+            depth_clip_enable_supported: vk_dev.supports_depth_clip_enable(),
         });
         let prewarmer = Arc::new(PsoPrewarmer::new(
             prewarm_compiler,

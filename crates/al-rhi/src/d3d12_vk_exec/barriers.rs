@@ -779,8 +779,9 @@ impl D3d12VkExecutor {
         let caps = Sync2DeviceCaps {
             ray_tracing: adapter.ray_tracing_supported,
             transform_feedback: false,
-            fragment_shading_rate: adapter.fragment_shading_rate_primitive
-                || adapter.fragment_shading_rate_attachment,
+            // VUID-VkPipelineBarrier2-srcStageMask-03930 / dstStageMask-03930:
+            // FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR requires attachmentFragmentShadingRate.
+            fragment_shading_rate: adapter.fragment_shading_rate_attachment,
             conditional_rendering: adapter.conditional_rendering,
             video_decode: false,
             video_encode: false,
