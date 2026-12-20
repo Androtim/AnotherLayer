@@ -244,11 +244,22 @@ pub(crate) struct GlobalVarDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MeshParamKind {
+    #[default]
+    None,
+    Payload,
+    Vertices,
+    Indices,
+    Primitives,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ParamDecl {
     pub dir: ParamDir,
     pub interp: InterpMode,
     pub gs_prim: Option<GsInputPrim>,
+    pub mesh_kind: MeshParamKind,
     pub ty: Ty,
     pub name: String,
     pub semantic: Option<Semantic>,

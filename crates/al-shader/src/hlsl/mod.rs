@@ -1,6 +1,7 @@
 //! Pure-Rust zero-dependency HLSL SM5 compiler (`hlsl` -> `DXBC` `RDEF`/`ISGN`/`OSGN`/`SHEX`).
 
 mod ast;
+mod dx12u_spirv;
 mod intrinsics;
 mod lower;
 mod parser;
@@ -8,6 +9,11 @@ mod preproc;
 mod sm5_emit;
 
 use std::fmt;
+
+use crate::dxbc::{lower_dxbc_to_spirv, parse_dxbc_container, DxbcSpirvBinding};
+use crate::ir::ShaderStage;
+use crate::passes::WaveTarget;
+use crate::spirv::SpirvCompileResult;
 
 /// Macro definition equivalent to Win32 `D3D_SHADER_MACRO`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +69,9 @@ pub(crate) enum ShaderStageKind {
     Hull,
     Domain,
     Compute,
+    Mesh,
+    Amplification,
+    Library,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +95,12 @@ impl ShaderTarget {
             (ShaderStageKind::Domain, r)
         } else if let Some(r) = lower.strip_prefix("cs_") {
             (ShaderStageKind::Compute, r)
+        } else if let Some(r) = lower.strip_prefix("ms_") {
+            (ShaderStageKind::Mesh, r)
+        } else if let Some(r) = lower.strip_prefix("as_") {
+            (ShaderStageKind::Amplification, r)
+        } else if let Some(r) = lower.strip_prefix("lib_") {
+            (ShaderStageKind::Library, r)
         } else {
             return Err(HlslCompileError::new(
                 source_name,
@@ -93,7 +108,7 @@ impl ShaderTarget {
                 1,
                 "X3500",
                 format!(
-                    "unsupported shader target `{target}` (expected vs_*, ps_*, gs_*, hs_*, ds_*, or cs_*)"
+                    "unsupported shader target `{target}` (expected vs_*, ps_*, gs_*, hs_*, ds_*, cs_*, ms_*, as_*, or lib_*)"
                 ),
             ));
         };
@@ -113,12 +128,33 @@ impl ShaderTarget {
             ShaderStageKind::Hull => 3,
             ShaderStageKind::Domain => 4,
             ShaderStageKind::Compute => 5,
+            ShaderStageKind::Mesh => 6,
+            ShaderStageKind::Amplification => 7,
+            ShaderStageKind::Library => 8,
         }
     }
 
     pub(crate) const fn is_sm51(self) -> bool {
         self.sm_minor >= 1
     }
+
+    pub(crate) const fn is_dx12u_direct(self) -> bool {
+        matches!(
+            self.stage,
+            ShaderStageKind::Mesh | ShaderStageKind::Amplification | ShaderStageKind::Library
+        )
+    }
+}
+
+/// Output artifact from [`compile_hlsl_to_spirv`], covering both SM5 DXBC-lowered stages
+/// and direct DX12 Ultimate stages (`ms_6_5`/`ms_6_6`, `as_6_5`/`as_6_6`, `lib_6_3`/`lib_6_5`).
+#[derive(Debug, Clone)]
+pub struct CompiledHlslSpirv {
+    pub entry_point: String,
+    pub stage: ShaderStage,
+    pub bindings: Vec<DxbcSpirvBinding>,
+    pub workgroup_size: [u32; 3],
+    pub spirv: SpirvCompileResult,
 }
 
 /// Compiles HLSL source text into a validated `DXBC` SM5 container byte stream.
@@ -127,11 +163,81 @@ pub fn compile_hlsl_to_dxbc(
     opts: &HlslCompileOptions<'_>,
 ) -> Result<Vec<u8>, HlslCompileError> {
     let target = ShaderTarget::parse(opts.target, opts.source_name)?;
+    if target.is_dx12u_direct() {
+        return Err(HlslCompileError::new(
+            opts.source_name,
+            1,
+            1,
+            "X3500",
+            format!(
+                "target `{}` is a DX12 Ultimate SM6+ stage; use compile_hlsl_to_spirv instead of SM5 DXBC output",
+                opts.target
+            ),
+        ));
+    }
     // Spec: d3dcompiler.h `D3DCOMPILE_PACK_MATRIX_ROW_MAJOR = 0x0000_0008`
     let default_row_major = (opts.flags & 0x0000_0008) != 0;
     let expanded = preproc::preprocess(source, opts.source_name, opts.defines)?;
     let tu = parser::parse_hlsl(&expanded, opts.source_name, default_row_major)?;
     lower::Lowerer::compile_entry(tu, opts.source_name, opts.entry_point, target)
+}
+
+/// Compiles HLSL source text directly into validated SPIR-V 1.5.
+///
+/// - For `ms_6_5`/`ms_6_6`, `as_6_5`/`as_6_6`, and `lib_6_3`/`lib_6_5`, lowers the HLSL AST
+///   directly to `SPV_EXT_mesh_shader` or `SPV_KHR_ray_tracing` SPIR-V 1.5.
+/// - For `vs_*`, `ps_*`, `gs_*`, `hs_*`, `ds_*`, and `cs_*`, delegates through the existing
+///   `compile_hlsl_to_dxbc` -> `lower_dxbc_to_spirv` pipeline.
+pub fn compile_hlsl_to_spirv(
+    source: &str,
+    opts: &HlslCompileOptions<'_>,
+) -> Result<CompiledHlslSpirv, HlslCompileError> {
+    let target = ShaderTarget::parse(opts.target, opts.source_name)?;
+    if target.is_dx12u_direct() {
+        let default_row_major = (opts.flags & 0x0000_0008) != 0;
+        let expanded = preproc::preprocess(source, opts.source_name, opts.defines)?;
+        let tu = parser::parse_hlsl(&expanded, opts.source_name, default_row_major)?;
+        let out = dx12u_spirv::compile_dx12u_hlsl_to_spirv(
+            tu,
+            opts.source_name,
+            opts.entry_point,
+            target,
+        )?;
+        return Ok(CompiledHlslSpirv {
+            entry_point: opts.entry_point.to_owned(),
+            stage: out.stage,
+            bindings: out.bindings,
+            workgroup_size: out.workgroup_size,
+            spirv: out.spirv,
+        });
+    }
+    let dxbc = compile_hlsl_to_dxbc(source, opts)?;
+    let container = parse_dxbc_container(&dxbc).map_err(|e| {
+        HlslCompileError::new(
+            opts.source_name,
+            1,
+            1,
+            "X3500",
+            format!("parse_dxbc_container failed: {e}"),
+        )
+    })?;
+    let lowered = lower_dxbc_to_spirv(&container, opts.entry_point, WaveTarget::Wave32, None)
+        .map_err(|e| {
+            HlslCompileError::new(
+                opts.source_name,
+                1,
+                1,
+                "X3500",
+                format!("lower_dxbc_to_spirv failed: {e}"),
+            )
+        })?;
+    Ok(CompiledHlslSpirv {
+        entry_point: opts.entry_point.to_owned(),
+        stage: lowered.stage,
+        bindings: lowered.bindings,
+        workgroup_size: lowered.workgroup_size,
+        spirv: lowered.spirv,
+    })
 }
 
 #[cfg(test)]

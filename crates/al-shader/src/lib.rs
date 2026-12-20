@@ -50,7 +50,10 @@ pub use dxil::{
     wrap_bitcode_as_dxil_chunk, BitcodeWriter, DxilLibraryEntryDesc, DxilLowerOptions,
     LoweredDxilShader,
 };
-pub use hlsl::{compile_hlsl_to_dxbc, HlslCompileError, HlslCompileOptions, HlslDefine};
+pub use hlsl::{
+    compile_hlsl_to_dxbc, compile_hlsl_to_spirv, CompiledHlslSpirv, HlslCompileError,
+    HlslCompileOptions, HlslDefine,
+};
 pub use sm5_spirv::{
     detect_dxbc_dual_source_outputs, extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size,
     lower_sm5_dxbc_to_spirv_with_options, spirv_binding_for_cbv, spirv_binding_for_sampler,

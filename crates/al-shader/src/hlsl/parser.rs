@@ -345,6 +345,8 @@ pub(crate) fn dxr_builtin_const_u32(name: &str) -> Option<u32> {
         "RAY_FLAG_CULL_NON_OPAQUE" => Some(0x80),
         "RAY_FLAG_SKIP_TRIANGLES" => Some(0x100),
         "RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES" => Some(0x200),
+        "HIT_KIND_TRIANGLE_FRONT_FACE" => Some(0xFE),
+        "HIT_KIND_TRIANGLE_BACK_FACE" => Some(0xFF),
         "COMMITTED_NOTHING" => Some(0),
         "COMMITTED_TRIANGLE_HIT" => Some(1),
         "COMMITTED_PROCEDURAL_PRIMITIVE_HIT" => Some(2),
@@ -1541,6 +1543,7 @@ impl<'a> Parser<'a> {
                 let mut centroid = false;
                 let mut sample = false;
                 let mut gs_prim = None;
+                let mut mesh_kind = MeshParamKind::None;
                 while let TokKind::Ident(s) = &self.cur().kind {
                     match s.as_str() {
                         "in" => {
@@ -1553,6 +1556,22 @@ impl<'a> Parser<'a> {
                         }
                         "inout" => {
                             dir = ParamDir::InOut;
+                            self.pos += 1;
+                        }
+                        "payload" => {
+                            mesh_kind = MeshParamKind::Payload;
+                            self.pos += 1;
+                        }
+                        "vertices" => {
+                            mesh_kind = MeshParamKind::Vertices;
+                            self.pos += 1;
+                        }
+                        "indices" => {
+                            mesh_kind = MeshParamKind::Indices;
+                            self.pos += 1;
+                        }
+                        "primitives" => {
+                            mesh_kind = MeshParamKind::Primitives;
                             self.pos += 1;
                         }
                         "point" => {
@@ -1618,6 +1637,7 @@ impl<'a> Parser<'a> {
                     dir,
                     interp,
                     gs_prim,
+                    mesh_kind,
                     ty: p_ty,
                     name: p_name,
                     semantic,
@@ -2463,6 +2483,7 @@ pub(crate) fn parse_hlsl(
     // inside `StructuredBuffer<T>`, `ConstantBuffer<T>`, and nested structs parse cleanly.
     let mut struct_names = BTreeSet::new();
     struct_names.insert("RayDesc".to_owned());
+    struct_names.insert("BuiltInTriangleIntersectionAttributes".to_owned());
     let mut brace_depth = 0usize;
     let mut i = 0usize;
     while i < toks.len() {

@@ -1,0 +1,85 @@
+{
+  "entry": 380,
+  "milestone": "M12",
+  "title": "Add pure-Rust DirectX 12 Ultimate HLSL -> SPIR-V 1.5 frontend support for Mesh shaders (ms_6_5 / ms_6_6), Amplification/Task shaders (as_6_5 / as_6_6), and DXR 1.0/1.1 Ray-Tracing Shader Libraries (lib_6_3 / lib_6_5) with 2,600 deterministic fuzz cases",
+  "branch": "entry380-shader-hlsl-mesh-amplification-dxr-lib-fuzz",
+  "base_commit": "774ec65",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry380_shader_hlsl_mesh_amplification_dxr_lib_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs",
+      "area": "HLSL DX12 Ultimate parameter qualifiers and built-in DXR declarations",
+      "issue": "ParamDecl lacked mesh/task parameter modifiers (payload, vertices, indices, primitives), struct_names did not pre-register BuiltInTriangleIntersectionAttributes, and dxr_builtin_const_u32 omitted HIT_KIND_TRIANGLE_FRONT_FACE and HIT_KIND_TRIANGLE_BACK_FACE.",
+      "fix": "Added MeshParamKind enum (None, Payload, Vertices, Indices, Primitives) on ParamDecl in ast.rs, parsed payload/vertices/indices/primitives modifiers in parser.rs, pre-registered BuiltInTriangleIntersectionAttributes alongside RayDesc, and added HIT_KIND_TRIANGLE_FRONT_FACE (0xFE) and HIT_KIND_TRIANGLE_BACK_FACE (0xFF) constants."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/dx12u_spirv.rs, crates/al-shader/src/hlsl/mod.rs, crates/al-shader/src/lib.rs",
+      "area": "Unified compile_hlsl_to_spirv API and direct HLSL AST -> SPIR-V 1.5 compiler for ms_6_5/ms_6_6, as_6_5/as_6_6, and lib_6_3/lib_6_5",
+      "issue": "The HLSL frontend only accepted SM5 targets (vs_*, ps_*, gs_*, hs_*, ds_*, cs_*) and lowered exclusively through SM5 DXBC, which cannot represent MeshEXT, TaskEXT, or DXR 1.0/1.1 shader library stages.",
+      "fix": "Added ShaderStageKind::{Mesh, Amplification, Library} and public compile_hlsl_to_spirv / CompiledHlslSpirv (re-exported from al_shader). SM5 targets forward through compile_hlsl_to_dxbc -> lower_dxbc_to_spirv; SM6+ DX12 Ultimate targets compile directly via dx12u_spirv.rs to validated SPIR-V 1.5. Calling compile_hlsl_to_dxbc on ms_*/as_*/lib_* returns an X3500 diagnostic pointing callers to compile_hlsl_to_spirv. Supported MeshEXT (triangle/line/point topologies, LocalSize, OutputVertices, OutputPrimitivesEXT, OutputTrianglesEXT/OutputLinesEXT/OutputPoints, OpSetMeshOutputsEXT, SV_Position block array, PrimitiveTriangleIndicesEXT/PrimitiveLineIndicesEXT/PrimitivePointIndicesEXT, PerPrimitiveEXT, CullPrimitiveEXT with PerPrimitiveEXT and bool/uint coercion, and incoming TaskPayloadWorkgroupEXT), TaskEXT (groupshared payload promotion to TaskPayloadWorkgroupEXT, 3- and 4-arg OpEmitMeshTasksEXT, barriers, and atomics), and DXR 1.0/1.1 library stages (raygeneration, closesthit, miss, anyhit with OpTraceRayKHR, RayPayloadKHR, IncomingRayPayloadKHR, HitAttributeKHR, DispatchRaysIndex/Dimensions, WorldRayOrigin/Direction, ObjectRayOrigin/Direction, RayTMin/TCurrent, PrimitiveIndex, InstanceID, InstanceIndex, GeometryIndex, HitKind, RayFlags, IgnoreHit, and AcceptHitAndEndSearch)."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/dx12u_spirv.rs",
+      "area": "Fuzz-discovered SPIR-V structural fixes",
+      "issue": "During initial testing, the 2,600-case fuzz suite caught OpLoopMerge being emitted before evaluating the Stmt::For condition expression (putting OpLoad between OpLoopMerge and OpBranchConditional). Audit also caught OpSelectionMerge before an unconditional branch in helper inlining and MeshFieldOut struct-field extraction using output bool type instead of source uint type for uint SV_CullPrimitive fields.",
+      "fix": "Moved OpLoopMerge immediately before OpBranchConditional/OpBranch in Stmt::For after evaluating the condition, removed the invalid OpSelectionMerge around unconditional branch helper inlining, and tracked src_ty alongside output ty in MeshFieldOut so struct-wide assignments coerce uint/bool SV_CullPrimitive fields cleanly."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/dx12u_spirv.rs",
+      "area": "Clippy MSRV 1.80.0 and dead-code cleanup",
+      "issue": "is_multiple_of required Rust 1.87.0 (above crate MSRV 1.80.0), sign used args.first().is_some(), and three internal fields were unused.",
+      "fix": "Replaced is_multiple_of(4) with % 4 != 0, replaced args.first().is_some() with !args.is_empty(), and removed unused StructInfo::name, ResourceBindingInfo::StructuredBuf::rw, and LValue::Swizzle::sc fields."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "fuzz_breakdown": {
+      "mesh_ms_6_5_and_6_6": 800,
+      "amplification_as_6_5_and_6_6": 600,
+      "dxr_lib_6_3_and_6_5": 1200
+    },
+    "spirv_val_available": false,
+    "spirv_val_note": "spirv-val is not installed on Windows PATH or WSL in this environment; all emitted SPIR-V modules were validated with internal validate_spirv both before and after spv_opt::optimize_spirv_with_stats.",
+    "targeted_new_tests": [
+      "entry380_mesh_shader_triangle_with_payload_and_per_primitive_cull",
+      "entry380_mesh_shader_line_and_point_topologies_and_uint_cull",
+      "entry380_amplification_shader_dispatch_mesh_with_payload_and_without",
+      "entry380_dxr_library_raygen_closesthit_miss_anyhit",
+      "entry380_negative_diagnostics_and_sm5_forwarding",
+      "entry380_deterministic_fuzz_2600_mesh_amplification_dxr_lib"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "al_shader_entry366_integration": 6,
+      "al_shader_entry371_integration": 6,
+      "al_shader_entry374_integration": 5,
+      "al_shader_entry376_integration": 6,
+      "al_shader_entry380_integration": 6,
+      "total_passed": 389,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "cargo_target_dir": "D:\\AnotherLayer-cache\\target-shader",
+    "notes": "Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry380_shader_hlsl_mesh_amplification_dxr_lib_fuzz.json modified."
+  }
+}

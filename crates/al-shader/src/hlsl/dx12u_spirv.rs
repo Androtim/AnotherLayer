@@ -1,0 +1,5488 @@
+//! Direct pure-Rust HLSL AST -> SPIR-V 1.5 compiler for DirectX 12 Ultimate stages:
+//! - Mesh Shaders (`ms_6_5` / `ms_6_6`) -> `SPV_EXT_mesh_shader` (`MeshEXT`)
+//! - Amplification / Task Shaders (`as_6_5` / `as_6_6`) -> `SPV_EXT_mesh_shader` (`TaskEXT`)
+//! - DXR 1.0/1.1 Ray-Tracing Shader Libraries (`lib_6_3` / `lib_6_5`) -> `SPV_KHR_ray_tracing`
+//!   (`RayGenerationKHR`, `ClosestHitKHR`, `MissKHR`, `AnyHitKHR`)
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::ast::*;
+use super::parser::dxr_builtin_const_u32;
+use super::{HlslCompileError, ShaderStageKind, ShaderTarget};
+use crate::dxbc::{DxbcBindingKind, DxbcSpirvBinding};
+use crate::ir::ShaderStage;
+use crate::sm5_spirv::{
+    spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
+};
+use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
+
+// ============================================================================
+// SPIR-V 1.5 Spec Constants (aligned with `spirv.rs` / `dxil.rs`)
+// ============================================================================
+
+const CAP_SHADER: u32 = 1;
+const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_RAY_TRACING_KHR: u32 = 4479;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
+
+const ADDR_MODEL_LOGICAL: u32 = 0;
+const MEM_MODEL_GLSL450: u32 = 1;
+
+const EXEC_MODEL_RAY_GENERATION_KHR: u32 = 5313;
+const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
+const EXEC_MODEL_CLOSEST_HIT_KHR: u32 = 5316;
+const EXEC_MODEL_MISS_KHR: u32 = 5317;
+const EXEC_MODEL_TASK_EXT: u32 = 5364;
+const EXEC_MODEL_MESH_EXT: u32 = 5365;
+
+const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
+const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
+const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
+
+const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_INPUT: u32 = 1;
+const SC_UNIFORM: u32 = 2;
+const SC_OUTPUT: u32 = 3;
+const SC_WORKGROUP: u32 = 4;
+const SC_FUNCTION: u32 = 7;
+const SC_STORAGE_BUFFER: u32 = 12;
+const SC_RAY_PAYLOAD_KHR: u32 = 5338;
+const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
+const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
+const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
+
+const DEC_BLOCK: u32 = 2;
+const DEC_ROW_MAJOR: u32 = 4;
+const DEC_COL_MAJOR: u32 = 5;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_MATRIX_STRIDE: u32 = 7;
+const DEC_BUILTIN: u32 = 11;
+const DEC_FLAT: u32 = 14;
+const DEC_INVARIANT: u32 = 15;
+const DEC_NON_WRITABLE: u32 = 24;
+const DEC_LOCATION: u32 = 30;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const DEC_OFFSET: u32 = 35;
+const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+
+const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_INSTANCE_ID: u32 = 6;
+const BUILTIN_PRIMITIVE_ID: u32 = 7;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_PRIMITIVE_POINT_INDICES_EXT: u32 = 5294;
+const BUILTIN_PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
+const BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
+const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
+const BUILTIN_LAUNCH_ID_KHR: u32 = 5319;
+const BUILTIN_LAUNCH_SIZE_KHR: u32 = 5320;
+const BUILTIN_WORLD_RAY_ORIGIN_KHR: u32 = 5321;
+const BUILTIN_WORLD_RAY_DIRECTION_KHR: u32 = 5322;
+const BUILTIN_OBJECT_RAY_ORIGIN_KHR: u32 = 5323;
+const BUILTIN_OBJECT_RAY_DIRECTION_KHR: u32 = 5324;
+const BUILTIN_RAY_TMIN_KHR: u32 = 5325;
+const BUILTIN_RAY_TMAX_KHR: u32 = 5326;
+const BUILTIN_INSTANCE_CUSTOM_INDEX_KHR: u32 = 5327;
+const BUILTIN_HIT_KIND_KHR: u32 = 5333;
+const BUILTIN_INCOMING_RAY_FLAGS_KHR: u32 = 5351;
+const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
+
+const DIM_2D: u32 = 1;
+const IMAGE_FORMAT_UNKNOWN: u32 = 0;
+const IMAGE_FORMAT_RGBA32F: u32 = 1;
+const IMAGE_FORMAT_RGBA32I: u32 = 17;
+const IMAGE_FORMAT_RGBA32UI: u32 = 22;
+
+const SCOPE_DEVICE: u32 = 1;
+const SCOPE_WORKGROUP: u32 = 2;
+const MEM_SEM_ACQUIRE_RELEASE: u32 = 0x8;
+const MEM_SEM_UNIFORM_MEM: u32 = 0x40;
+const MEM_SEM_WORKGROUP_MEM: u32 = 0x100;
+const MEM_SEM_IMAGE_MEM: u32 = 0x800;
+
+const IMAGE_OPERAND_LOD: u32 = 0x2;
+
+// Core SPIR-V opcodes
+const OP_EXTENSION: u16 = 10;
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
+const OP_MEMORY_MODEL: u16 = 14;
+const OP_ENTRY_POINT: u16 = 15;
+const OP_EXECUTION_MODE: u16 = 16;
+const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
+const OP_TYPE_INT: u16 = 21;
+const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_VECTOR: u16 = 23;
+const OP_TYPE_MATRIX: u16 = 24;
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const OP_TYPE_ARRAY: u16 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_POINTER: u16 = 32;
+const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
+const OP_CONSTANT: u16 = 43;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_CONSTANT_NULL: u16 = 46;
+const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_END: u16 = 56;
+const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_DECORATE: u16 = 71;
+const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_COMPOSITE_INSERT: u16 = 82;
+const OP_SAMPLED_IMAGE: u16 = 86;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_SIZE: u16 = 104;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_BITCAST: u16 = 124;
+const OP_S_NEGATE: u16 = 126;
+const OP_F_NEGATE: u16 = 127;
+const OP_I_ADD: u16 = 128;
+const OP_F_ADD: u16 = 129;
+const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
+const OP_I_MUL: u16 = 132;
+const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_S_DIV: u16 = 135;
+const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 137;
+const OP_S_MOD: u16 = 138;
+const OP_F_MOD: u16 = 141;
+const OP_VECTOR_TIMES_SCALAR: u16 = 142;
+const OP_MATRIX_TIMES_SCALAR: u16 = 143;
+const OP_VECTOR_TIMES_MATRIX: u16 = 144;
+const OP_MATRIX_TIMES_VECTOR: u16 = 145;
+const OP_MATRIX_TIMES_MATRIX: u16 = 146;
+const OP_DOT: u16 = 148;
+const OP_ANY: u16 = 154;
+const OP_ALL: u16 = 155;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_U_GREATER_THAN: u16 = 172;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_U_GREATER_THAN_EQUAL: u16 = 174;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
+const OP_U_LESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_U_LESS_THAN_EQUAL: u16 = 178;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
+const OP_CONTROL_BARRIER: u16 = 224;
+const OP_MEMORY_BARRIER: u16 = 225;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH: u16 = 249;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_SWITCH: u16 = 251;
+const OP_RETURN: u16 = 253;
+
+// SPV_KHR_ray_tracing / SPV_EXT_mesh_shader opcodes
+const OP_TRACE_RAY_KHR: u16 = 4445;
+const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
+const OP_TERMINATE_RAY_KHR: u16 = 4449;
+const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
+const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+
+// GLSL.std.450 extended instruction IDs
+const GLSL_ROUND_EVEN: u32 = 2;
+const GLSL_TRUNC: u32 = 3;
+const GLSL_F_ABS: u32 = 4;
+const GLSL_S_ABS: u32 = 5;
+const GLSL_F_SIGN: u32 = 6;
+const GLSL_S_SIGN: u32 = 7;
+const GLSL_FLOOR: u32 = 8;
+const GLSL_CEIL: u32 = 9;
+const GLSL_FRACT: u32 = 10;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+const GLSL_TAN: u32 = 15;
+const GLSL_ASIN: u32 = 16;
+const GLSL_ACOS: u32 = 17;
+const GLSL_ATAN: u32 = 18;
+const GLSL_ATAN2: u32 = 25;
+const GLSL_POW: u32 = 26;
+const GLSL_EXP: u32 = 27;
+const GLSL_LOG: u32 = 28;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
+const GLSL_SQRT: u32 = 31;
+const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_F_MIN: u32 = 37;
+const GLSL_U_MIN: u32 = 38;
+const GLSL_S_MIN: u32 = 39;
+const GLSL_F_MAX: u32 = 40;
+const GLSL_U_MAX: u32 = 41;
+const GLSL_S_MAX: u32 = 42;
+const GLSL_F_CLAMP: u32 = 43;
+const GLSL_U_CLAMP: u32 = 44;
+const GLSL_S_CLAMP: u32 = 45;
+const GLSL_F_MIX: u32 = 46;
+const GLSL_STEP: u32 = 48;
+const GLSL_SMOOTH_STEP: u32 = 49;
+const GLSL_FMA: u32 = 50;
+const GLSL_UNPACK_HALF2X16: u32 = 62;
+const GLSL_PACK_HALF2X16: u32 = 58;
+const GLSL_LENGTH: u32 = 66;
+const GLSL_DISTANCE: u32 = 67;
+const GLSL_CROSS: u32 = 68;
+const GLSL_NORMALIZE: u32 = 69;
+const GLSL_REFLECT: u32 = 71;
+const GLSL_REFRACT: u32 = 72;
+const GLSL_FIND_I_LSB: u32 = 73;
+const GLSL_FIND_U_MSB: u32 = 75;
+const GLSL_FIND_S_MSB: u32 = 74;
+
+// ============================================================================
+// Minimal SPIR-V Module Builder
+// ============================================================================
+
+struct SpvBuilder {
+    next_id: u32,
+    caps: BTreeSet<u32>,
+    exts: BTreeSet<String>,
+    ext_glsl: u32,
+    entry_points: Vec<Vec<u32>>,
+    exec_modes: Vec<Vec<u32>>,
+    annotations: Vec<u32>,
+    types_globals: Vec<u32>,
+    functions: Vec<u32>,
+    // Cached types & constants
+    t_void: u32,
+    t_bool: u32,
+    t_i32: u32,
+    t_u32: u32,
+    t_f32: u32,
+    t_f64: u32,
+    t_accel: Option<u32>,
+    vec_types: BTreeMap<(u32, u8), u32>,
+    mat_types: BTreeMap<(u32, u8), u32>,
+    arr_types: BTreeMap<(u32, u32, Option<u32>), u32>,
+    rt_arr_types: BTreeMap<(u32, u32), u32>,
+    ptr_types: BTreeMap<(u32, u32), u32>,
+    fn_types: BTreeMap<(u32, Vec<u32>), u32>,
+    struct_types: BTreeMap<(String, bool), u32>,
+    image_types: BTreeMap<(u32, u32, u32, u32), u32>,
+    t_sampler: Option<u32>,
+    sampled_img_types: BTreeMap<u32, u32>,
+    c_true: Option<u32>,
+    c_false: Option<u32>,
+    c_u32: BTreeMap<u32, u32>,
+    c_i32: BTreeMap<i32, u32>,
+    c_f32: BTreeMap<u32, u32>,
+    c_null: BTreeMap<u32, u32>,
+}
+
+fn encode_str_words(s: &str) -> Vec<u32> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn push_inst(buf: &mut Vec<u32>, op: u16, ops: &[u32]) {
+    let wc = (ops.len() + 1) as u32;
+    buf.push((wc << 16) | (op as u32));
+    buf.extend_from_slice(ops);
+}
+
+impl SpvBuilder {
+    fn new() -> Self {
+        let mut b = Self {
+            next_id: 1,
+            caps: BTreeSet::new(),
+            exts: BTreeSet::new(),
+            ext_glsl: 0,
+            entry_points: Vec::new(),
+            exec_modes: Vec::new(),
+            annotations: Vec::new(),
+            types_globals: Vec::new(),
+            functions: Vec::new(),
+            t_void: 0,
+            t_bool: 0,
+            t_i32: 0,
+            t_u32: 0,
+            t_f32: 0,
+            t_f64: 0,
+            t_accel: None,
+            vec_types: BTreeMap::new(),
+            mat_types: BTreeMap::new(),
+            arr_types: BTreeMap::new(),
+            rt_arr_types: BTreeMap::new(),
+            ptr_types: BTreeMap::new(),
+            fn_types: BTreeMap::new(),
+            struct_types: BTreeMap::new(),
+            image_types: BTreeMap::new(),
+            t_sampler: None,
+            sampled_img_types: BTreeMap::new(),
+            c_true: None,
+            c_false: None,
+            c_u32: BTreeMap::new(),
+            c_i32: BTreeMap::new(),
+            c_f32: BTreeMap::new(),
+            c_null: BTreeMap::new(),
+        };
+        b.caps.insert(CAP_SHADER);
+        b.ext_glsl = b.alloc();
+        b.t_void = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_VOID, &[b.t_void]);
+        b.t_bool = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_BOOL, &[b.t_bool]);
+        b.t_i32 = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_INT, &[b.t_i32, 32, 1]);
+        b.t_u32 = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_INT, &[b.t_u32, 32, 0]);
+        b.t_f32 = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_FLOAT, &[b.t_f32, 32]);
+        b.t_f64 = b.alloc();
+        push_inst(&mut b.types_globals, OP_TYPE_FLOAT, &[b.t_f64, 64]);
+        b
+    }
+
+    fn alloc(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn dec(&mut self, target: u32, d: u32, args: &[u32]) {
+        let mut ops = Vec::with_capacity(2 + args.len());
+        ops.push(target);
+        ops.push(d);
+        ops.extend_from_slice(args);
+        push_inst(&mut self.annotations, OP_DECORATE, &ops);
+    }
+
+    fn member_dec(&mut self, target: u32, member: u32, d: u32, args: &[u32]) {
+        let mut ops = Vec::with_capacity(3 + args.len());
+        ops.push(target);
+        ops.push(member);
+        ops.push(d);
+        ops.extend_from_slice(args);
+        push_inst(&mut self.annotations, OP_MEMBER_DECORATE, &ops);
+    }
+
+    fn t_vec(&mut self, elem_spv: u32, n: u8) -> u32 {
+        if let Some(&id) = self.vec_types.get(&(elem_spv, n)) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_VECTOR,
+            &[id, elem_spv, n as u32],
+        );
+        self.vec_types.insert((elem_spv, n), id);
+        id
+    }
+
+    fn t_mat(&mut self, col_vec_spv: u32, cols: u8) -> u32 {
+        if let Some(&id) = self.mat_types.get(&(col_vec_spv, cols)) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_MATRIX,
+            &[id, col_vec_spv, cols as u32],
+        );
+        self.mat_types.insert((col_vec_spv, cols), id);
+        id
+    }
+
+    fn t_arr(&mut self, elem_spv: u32, len: u32, stride: Option<u32>) -> u32 {
+        let len = len.max(1);
+        if let Some(&id) = self.arr_types.get(&(elem_spv, len, stride)) {
+            return id;
+        }
+        let len_id = self.const_u32(len);
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_ARRAY,
+            &[id, elem_spv, len_id],
+        );
+        if let Some(s) = stride {
+            self.dec(id, DEC_ARRAY_STRIDE, &[s]);
+        }
+        self.arr_types.insert((elem_spv, len, stride), id);
+        id
+    }
+
+    fn t_rt_arr(&mut self, elem_spv: u32, stride: u32) -> u32 {
+        if let Some(&id) = self.rt_arr_types.get(&(elem_spv, stride)) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[id, elem_spv],
+        );
+        self.dec(id, DEC_ARRAY_STRIDE, &[stride]);
+        self.rt_arr_types.insert((elem_spv, stride), id);
+        id
+    }
+
+    fn t_ptr(&mut self, sc: u32, pointee: u32) -> u32 {
+        if let Some(&id) = self.ptr_types.get(&(sc, pointee)) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_POINTER, &[id, sc, pointee]);
+        self.ptr_types.insert((sc, pointee), id);
+        id
+    }
+
+    fn t_fn(&mut self, ret: u32, params: Vec<u32>) -> u32 {
+        if let Some(&id) = self.fn_types.get(&(ret, params.clone())) {
+            return id;
+        }
+        let id = self.alloc();
+        let mut ops = Vec::with_capacity(2 + params.len());
+        ops.push(id);
+        ops.push(ret);
+        ops.extend_from_slice(&params);
+        push_inst(&mut self.types_globals, OP_TYPE_FUNCTION, &ops);
+        self.fn_types.insert((ret, params), id);
+        id
+    }
+
+    fn t_accel(&mut self) -> u32 {
+        if let Some(id) = self.t_accel {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_ACCELERATION_STRUCTURE_KHR,
+            &[id],
+        );
+        self.t_accel = Some(id);
+        id
+    }
+
+    fn t_image(&mut self, sampled_ty: u32, dim: u32, sampled_flag: u32, fmt: u32) -> u32 {
+        let key = (sampled_ty, dim, sampled_flag, fmt);
+        if let Some(&id) = self.image_types.get(&key) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_IMAGE,
+            &[id, sampled_ty, dim, 0, 0, 0, sampled_flag, fmt],
+        );
+        self.image_types.insert(key, id);
+        id
+    }
+
+    fn t_sampler(&mut self) -> u32 {
+        if let Some(id) = self.t_sampler {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_SAMPLER, &[id]);
+        self.t_sampler = Some(id);
+        id
+    }
+
+    fn t_sampled_img(&mut self, img_ty: u32) -> u32 {
+        if let Some(&id) = self.sampled_img_types.get(&img_ty) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_SAMPLED_IMAGE,
+            &[id, img_ty],
+        );
+        self.sampled_img_types.insert(img_ty, id);
+        id
+    }
+
+    fn const_bool(&mut self, v: bool) -> u32 {
+        if v {
+            if let Some(id) = self.c_true {
+                return id;
+            }
+            let id = self.alloc();
+            push_inst(
+                &mut self.types_globals,
+                OP_CONSTANT_TRUE,
+                &[self.t_bool, id],
+            );
+            self.c_true = Some(id);
+            id
+        } else {
+            if let Some(id) = self.c_false {
+                return id;
+            }
+            let id = self.alloc();
+            push_inst(
+                &mut self.types_globals,
+                OP_CONSTANT_FALSE,
+                &[self.t_bool, id],
+            );
+            self.c_false = Some(id);
+            id
+        }
+    }
+
+    fn const_u32(&mut self, v: u32) -> u32 {
+        if let Some(&id) = self.c_u32.get(&v) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_CONSTANT, &[self.t_u32, id, v]);
+        self.c_u32.insert(v, id);
+        id
+    }
+
+    fn const_i32(&mut self, v: i32) -> u32 {
+        if let Some(&id) = self.c_i32.get(&v) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_CONSTANT,
+            &[self.t_i32, id, v as u32],
+        );
+        self.c_i32.insert(v, id);
+        id
+    }
+
+    fn const_f32(&mut self, v: f32) -> u32 {
+        let bits = v.to_bits();
+        if let Some(&id) = self.c_f32.get(&bits) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_CONSTANT,
+            &[self.t_f32, id, bits],
+        );
+        self.c_f32.insert(bits, id);
+        id
+    }
+
+    fn const_null(&mut self, ty_id: u32) -> u32 {
+        if let Some(&id) = self.c_null.get(&ty_id) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_CONSTANT_NULL, &[ty_id, id]);
+        self.c_null.insert(ty_id, id);
+        id
+    }
+
+    fn global_var(&mut self, sc: u32, pointee: u32) -> u32 {
+        let ptr_ty = self.t_ptr(sc, pointee);
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_VARIABLE, &[ptr_ty, id, sc]);
+        id
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let mut words = Vec::with_capacity(
+            5 + self.caps.len() * 2
+                + self.exts.len() * 8
+                + self.annotations.len()
+                + self.types_globals.len()
+                + self.functions.len(),
+        );
+        words.push(SPIRV_MAGIC);
+        words.push(SPIRV_VERSION_1_5);
+        words.push(0x000A_1000);
+        words.push(self.next_id);
+        words.push(0);
+
+        for &cap in &self.caps {
+            push_inst(&mut words, OP_CAPABILITY, &[cap]);
+        }
+        for ext in &self.exts {
+            let sw = encode_str_words(ext);
+            push_inst(&mut words, OP_EXTENSION, &sw);
+        }
+        {
+            let mut ops = vec![self.ext_glsl];
+            ops.extend(encode_str_words("GLSL.std.450"));
+            push_inst(&mut words, OP_EXT_INST_IMPORT, &ops);
+        }
+        push_inst(
+            &mut words,
+            OP_MEMORY_MODEL,
+            &[ADDR_MODEL_LOGICAL, MEM_MODEL_GLSL450],
+        );
+        for ep in &self.entry_points {
+            push_inst(&mut words, OP_ENTRY_POINT, ep);
+        }
+        for em in &self.exec_modes {
+            push_inst(&mut words, OP_EXECUTION_MODE, em);
+        }
+        words.extend_from_slice(&self.annotations);
+        words.extend_from_slice(&self.types_globals);
+        words.extend_from_slice(&self.functions);
+        words
+    }
+}
+
+// ============================================================================
+// Compiler State & Types
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct StructFieldInfo {
+    ty: Ty,
+    name: String,
+    semantic: Option<Semantic>,
+}
+
+#[derive(Debug, Clone)]
+struct StructInfo {
+    fields: Vec<StructFieldInfo>,
+}
+
+#[derive(Debug, Clone)]
+enum ResourceBindingInfo {
+    CBuffer {
+        var_id: u32,
+        fields: Vec<(String, Ty, u32)>,
+    },
+    StructuredBuf {
+        var_id: u32,
+        elem_ty: Ty,
+    },
+    ByteAddressBuf {
+        var_id: u32,
+        rw: bool,
+    },
+    Texture2D {
+        var_id: u32,
+        elem_ty: Ty,
+    },
+    RwTexture2D {
+        var_id: u32,
+        elem_ty: Ty,
+    },
+    Sampler {
+        var_id: u32,
+    },
+    AccelStruct {
+        var_id: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct MeshFieldOut {
+    name: String,
+    src_ty: Ty,
+    ty: Ty,
+    var_id: u32,
+    is_position: bool,
+}
+
+#[derive(Debug, Clone)]
+enum LValue {
+    Ptr {
+        id: u32,
+        ty: Ty,
+        sc: u32,
+    },
+    Swizzle {
+        ptr_id: u32,
+        vec_ty: Ty,
+        comps: Vec<u8>,
+    },
+    MeshOutArray {
+        is_prim: bool,
+    },
+    MeshOutElem {
+        is_prim: bool,
+        idx_id: u32,
+    },
+    ImageElem {
+        img_var: u32,
+        elem_ty: Ty,
+        coord_id: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Val {
+    id: u32,
+    ty: Ty,
+}
+
+#[derive(Debug, Clone)]
+struct LocalVar {
+    ptr_id: u32,
+    ty: Ty,
+    sc: u32,
+    mesh_out_arr: Option<bool>, // Some(false) = vertices, Some(true) = primitives
+}
+
+#[derive(Debug, Clone)]
+struct LoopCtx {
+    cont_label: u32,
+    break_label: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshTopo {
+    Triangle,
+    Line,
+    Point,
+}
+
+struct Compiler<'a> {
+    source_name: &'a str,
+    stage: ShaderStage,
+    exec_model: u32,
+    spv: SpvBuilder,
+    structs: BTreeMap<String, StructInfo>,
+    functions: BTreeMap<String, FunctionDecl>,
+    globals: BTreeMap<String, GlobalVarDecl>,
+    const_eval_ints: BTreeMap<String, i64>,
+    resources: BTreeMap<String, ResourceBindingInfo>,
+    cbuffer_field_map: BTreeMap<String, (u32, u32, Ty)>, // field_name -> (cb_var_id, member_idx, ty)
+    groupshared_vars: BTreeMap<String, (u32, Ty, u32)>,  // name -> (var_id, ty, storage_class)
+    bindings: Vec<DxbcSpirvBinding>,
+    interface_vars: BTreeSet<u32>,
+    // Mesh/Task state
+    workgroup_size: [u32; 3],
+    mesh_topo: MeshTopo,
+    mesh_max_verts: u32,
+    mesh_max_prims: u32,
+    mesh_vert_fields: Vec<MeshFieldOut>,
+    mesh_prim_fields: Vec<MeshFieldOut>,
+    mesh_indices_var: Option<(u32, Ty)>,
+    mesh_payload_param: Option<(String, u32, Ty)>,
+    task_payload_var: Option<(String, u32, Ty)>,
+    // DXR state
+    incoming_payload_var: Option<(String, u32, Ty)>,
+    hit_attr_var: Option<(String, u32, Ty)>,
+    ray_payload_globals: BTreeMap<String, (u32, Ty)>, // struct type key -> (global var id, ty)
+    builtin_vars: BTreeMap<u32, u32>,                 // builtin_id -> var_id
+    // Current function emission buffers
+    fn_vars: Vec<u32>,
+    fn_body: Vec<u32>,
+    terminated: bool,
+    scopes: Vec<BTreeMap<String, LocalVar>>,
+    loop_stack: Vec<LoopCtx>,
+    switch_break_stack: Vec<u32>,
+    inline_ret_slot: Option<(u32, Ty, u32)>, // (ptr, ty, merge_label)
+    inline_depth: usize,
+}
+
+fn err(file: &str, span: Span, code: &'static str, msg: impl Into<String>) -> HlslCompileError {
+    HlslCompileError::new(file, span.line, span.col, code, msg)
+}
+
+fn scalar_is_int_or_bool(ty: &Ty) -> bool {
+    matches!(
+        ty.scalar_kind(),
+        Some(ScalarTy::Int | ScalarTy::Uint | ScalarTy::Bool)
+    )
+}
+
+fn ty_loc_slots(ty: &Ty, structs: &BTreeMap<String, StructInfo>) -> u32 {
+    match ty {
+        Ty::Scalar(_) | Ty::Vec(_, _) => 1,
+        Ty::Mat { cols, .. } => *cols as u32,
+        Ty::Array(elem, n) => ty_loc_slots(elem, structs).saturating_mul((*n).max(1) as u32),
+        Ty::Struct(name) => structs.get(name).map_or(1, |s| {
+            s.fields
+                .iter()
+                .map(|f| ty_loc_slots(&f.ty, structs))
+                .sum::<u32>()
+                .max(1)
+        }),
+        _ => 1,
+    }
+}
+
+fn align_up(v: u32, align: u32) -> u32 {
+    let a = align.max(1);
+    let rem = v % a;
+    if rem == 0 {
+        v
+    } else {
+        v + (a - rem)
+    }
+}
+
+fn swizzle_index(ch: char) -> Option<u8> {
+    match ch {
+        'x' | 'r' => Some(0),
+        'y' | 'g' => Some(1),
+        'z' | 'b' => Some(2),
+        'w' | 'a' => Some(3),
+        _ => None,
+    }
+}
+
+fn parse_swizzle(name: &str, vec_len: u8) -> Option<Vec<u8>> {
+    if name.is_empty() || name.len() > 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(name.len());
+    for ch in name.chars() {
+        let idx = swizzle_index(ch)?;
+        if idx >= vec_len {
+            return None;
+        }
+        out.push(idx);
+    }
+    Some(out)
+}
+
+fn eval_const_i64_expr(e: &Expr, consts: &BTreeMap<String, i64>) -> Option<i64> {
+    match &e.kind {
+        ExprKind::IntLit(v) => Some(*v),
+        ExprKind::UintLit(v) => i64::try_from(*v).ok(),
+        ExprKind::BoolLit(b) => Some(if *b { 1 } else { 0 }),
+        ExprKind::Ident(n) => {
+            if let Some(&v) = consts.get(n) {
+                Some(v)
+            } else {
+                dxr_builtin_const_u32(n).map(|u| u as i64)
+            }
+        }
+        ExprKind::Unary(UnaryOp::Neg, x) => eval_const_i64_expr(x, consts).map(|v| -v),
+        ExprKind::Unary(UnaryOp::Pos, x) => eval_const_i64_expr(x, consts),
+        ExprKind::Unary(UnaryOp::BitNot, x) => eval_const_i64_expr(x, consts).map(|v| !v),
+        ExprKind::Binary(op, a, b) => {
+            let l = eval_const_i64_expr(a, consts)?;
+            let r = eval_const_i64_expr(b, consts)?;
+            match op {
+                BinaryOp::Add => Some(l.wrapping_add(r)),
+                BinaryOp::Sub => Some(l.wrapping_sub(r)),
+                BinaryOp::Mul => Some(l.wrapping_mul(r)),
+                BinaryOp::Div if r != 0 => Some(l / r),
+                BinaryOp::Rem if r != 0 => Some(l % r),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitXor => Some(l ^ r),
+                BinaryOp::Shl => Some(l << (r & 63)),
+                BinaryOp::Shr => Some(l >> (r & 63)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_dispatch_mesh_payload_name(stmts: &[Stmt]) -> Option<String> {
+    fn walk_expr(e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Call(name, args) if name == "DispatchMesh" && args.len() >= 4 => {
+                if let ExprKind::Ident(p) = &args[3].kind {
+                    return Some(p.clone());
+                }
+                None
+            }
+            ExprKind::Call(_, args)
+            | ExprKind::Construct(_, args)
+            | ExprKind::InitList(args)
+            | ExprKind::Comma(args) => args.iter().find_map(walk_expr),
+            ExprKind::MethodCall(recv, _, args)
+            | ExprKind::TemplatedMethodCall(recv, _, _, args) => {
+                walk_expr(recv).or_else(|| args.iter().find_map(walk_expr))
+            }
+            ExprKind::Cast(_, x) | ExprKind::Member(x, _) | ExprKind::Unary(_, x) => walk_expr(x),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+                walk_expr(a).or_else(|| walk_expr(b))
+            }
+            ExprKind::Ternary(c, t, f) => walk_expr(c)
+                .or_else(|| walk_expr(t))
+                .or_else(|| walk_expr(f)),
+            _ => None,
+        }
+    }
+    fn walk_stmt(s: &Stmt) -> Option<String> {
+        match s {
+            Stmt::Block(v) => v.iter().find_map(walk_stmt),
+            Stmt::VarDecl { items, .. } => items
+                .iter()
+                .filter_map(|i| i.init.as_ref())
+                .find_map(walk_expr),
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => walk_expr(e),
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => walk_expr(cond)
+                .or_else(|| walk_stmt(then_br))
+                .or_else(|| else_br.as_deref().and_then(walk_stmt)),
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                let init_hit = match init {
+                    ForInit::VarDecl { items, .. } => items
+                        .iter()
+                        .filter_map(|i| i.init.as_ref())
+                        .find_map(walk_expr),
+                    ForInit::Expr(e) => walk_expr(e),
+                    ForInit::Empty => None,
+                };
+                init_hit
+                    .or_else(|| cond.as_ref().and_then(walk_expr))
+                    .or_else(|| step.as_ref().and_then(walk_expr))
+                    .or_else(|| walk_stmt(body))
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                walk_expr(cond).or_else(|| walk_stmt(body))
+            }
+            Stmt::Switch { expr, cases, .. } => walk_expr(expr).or_else(|| {
+                cases
+                    .iter()
+                    .flat_map(|(_, st)| st.iter())
+                    .find_map(walk_stmt)
+            }),
+            _ => None,
+        }
+    }
+    stmts.iter().find_map(walk_stmt)
+}
+
+fn vec_elem_ty(ty: &Ty) -> Option<(ScalarTy, u8)> {
+    match ty {
+        Ty::Scalar(s) => Some((*s, 1)),
+        Ty::Vec(s, n) => Some((*s, *n)),
+        _ => None,
+    }
+}
+
+fn make_vec_ty(s: ScalarTy, n: u8) -> Ty {
+    if n <= 1 {
+        Ty::Scalar(s)
+    } else {
+        Ty::Vec(s, n)
+    }
+}
+
+fn common_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
+    match (a, b) {
+        (ScalarTy::Double, _) | (_, ScalarTy::Double) => ScalarTy::Double,
+        (ScalarTy::Float, _) | (_, ScalarTy::Float) => ScalarTy::Float,
+        (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
+        (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
+        (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
+        _ => ScalarTy::Float,
+    }
+}
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+pub(crate) struct Dx12uCompileOutput {
+    pub stage: ShaderStage,
+    pub bindings: Vec<DxbcSpirvBinding>,
+    pub workgroup_size: [u32; 3],
+    pub spirv: SpirvCompileResult,
+}
+
+pub(crate) fn compile_dx12u_hlsl_to_spirv(
+    tu: TranslationUnit,
+    source_name: &str,
+    entry_point: &str,
+    target: ShaderTarget,
+) -> Result<Dx12uCompileOutput, HlslCompileError> {
+    let mut structs: BTreeMap<String, StructInfo> = BTreeMap::new();
+    let mut functions: BTreeMap<String, FunctionDecl> = BTreeMap::new();
+    let mut globals: BTreeMap<String, GlobalVarDecl> = BTreeMap::new();
+    let mut cbuffers: Vec<CBufferDecl> = Vec::new();
+    let mut res_decls: Vec<ResourceDecl> = Vec::new();
+    let mut const_eval_ints: BTreeMap<String, i64> = BTreeMap::new();
+
+    for decl in tu.decls {
+        match decl {
+            TopDecl::Struct(s) => {
+                let mut fields = Vec::new();
+                if let Some(ref parent_name) = s.parent {
+                    if let Some(parent) = structs.get(parent_name) {
+                        fields.extend(parent.fields.clone());
+                    }
+                }
+                for f in s.fields {
+                    let f_ty = if let Some(n) = f.array_len {
+                        Ty::Array(Box::new(f.ty), n)
+                    } else {
+                        f.ty
+                    };
+                    fields.push(StructFieldInfo {
+                        ty: f_ty,
+                        name: f.name,
+                        semantic: f.semantic,
+                    });
+                }
+                structs.insert(s.name.clone(), StructInfo { fields });
+            }
+            TopDecl::CBuffer(cb) => cbuffers.push(cb),
+            TopDecl::Resource(r) => res_decls.push(r),
+            TopDecl::GlobalVar(g) => {
+                if g.is_const && g.array_len.is_none() {
+                    if let Some(ref ie) = g.init {
+                        if let Some(v) = eval_const_i64_expr(ie, &const_eval_ints) {
+                            const_eval_ints.insert(g.name.clone(), v);
+                        }
+                    }
+                }
+                globals.insert(g.name.clone(), g);
+            }
+            TopDecl::Function(f) => {
+                functions.insert(f.name.clone(), f);
+            }
+        }
+    }
+
+    // Seed built-in DXR structs when not user-defined.
+    structs
+        .entry("RayDesc".to_owned())
+        .or_insert_with(|| StructInfo {
+            fields: vec![
+                StructFieldInfo {
+                    ty: Ty::Vec(ScalarTy::Float, 3),
+                    name: "Origin".to_owned(),
+                    semantic: None,
+                },
+                StructFieldInfo {
+                    ty: Ty::Scalar(ScalarTy::Float),
+                    name: "TMin".to_owned(),
+                    semantic: None,
+                },
+                StructFieldInfo {
+                    ty: Ty::Vec(ScalarTy::Float, 3),
+                    name: "Direction".to_owned(),
+                    semantic: None,
+                },
+                StructFieldInfo {
+                    ty: Ty::Scalar(ScalarTy::Float),
+                    name: "TMax".to_owned(),
+                    semantic: None,
+                },
+            ],
+        });
+    structs
+        .entry("BuiltInTriangleIntersectionAttributes".to_owned())
+        .or_insert_with(|| StructInfo {
+            fields: vec![StructFieldInfo {
+                ty: Ty::Vec(ScalarTy::Float, 2),
+                name: "barycentrics".to_owned(),
+                semantic: None,
+            }],
+        });
+
+    let entry = functions.get(entry_point).cloned().ok_or_else(|| {
+        err(
+            source_name,
+            Span::new(1, 1),
+            "X3501",
+            format!("entrypoint `{entry_point}` not found"),
+        )
+    })?;
+
+    let (stage, exec_model) = match target.stage {
+        ShaderStageKind::Mesh => (ShaderStage::Mesh, EXEC_MODEL_MESH_EXT),
+        ShaderStageKind::Amplification => (ShaderStage::Amplification, EXEC_MODEL_TASK_EXT),
+        ShaderStageKind::Library => {
+            let shader_attr = entry
+                .attrs
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("shader"))
+                .and_then(|a| a.str_args.first())
+                .map(|s| s.to_ascii_lowercase())
+                .ok_or_else(|| {
+                    err(
+                        source_name,
+                        entry.span,
+                        "X3500",
+                        format!(
+                            "DXR library entrypoint `{entry_point}` requires [shader(\"raygeneration\"|\"closesthit\"|\"miss\"|\"anyhit\")] attribute"
+                        ),
+                    )
+                })?;
+            match shader_attr.as_str() {
+                "raygeneration" => (ShaderStage::RayGeneration, EXEC_MODEL_RAY_GENERATION_KHR),
+                "closesthit" => (ShaderStage::ClosestHit, EXEC_MODEL_CLOSEST_HIT_KHR),
+                "miss" => (ShaderStage::Miss, EXEC_MODEL_MISS_KHR),
+                "anyhit" => (ShaderStage::AnyHit, EXEC_MODEL_ANY_HIT_KHR),
+                other => {
+                    return Err(err(
+                        source_name,
+                        entry.span,
+                        "X3500",
+                        format!("unsupported [shader(\"{other}\")] stage in lib_6_x"),
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Err(err(
+                source_name,
+                Span::new(1, 1),
+                "X3500",
+                "internal error: non-DX12U stage routed to dx12u_spirv",
+            ));
+        }
+    };
+
+    let mut spv = SpvBuilder::new();
+    match stage {
+        ShaderStage::Mesh | ShaderStage::Amplification => {
+            spv.caps.insert(CAP_MESH_SHADING_EXT);
+            spv.exts.insert("SPV_EXT_mesh_shader".to_owned());
+        }
+        ShaderStage::RayGeneration
+        | ShaderStage::ClosestHit
+        | ShaderStage::Miss
+        | ShaderStage::AnyHit => {
+            spv.caps.insert(CAP_RAY_TRACING_KHR);
+            spv.exts.insert("SPV_KHR_ray_tracing".to_owned());
+        }
+        _ => {}
+    }
+
+    let mut c = Compiler {
+        source_name,
+        stage,
+        exec_model,
+        spv,
+        structs,
+        functions,
+        globals,
+        const_eval_ints,
+        resources: BTreeMap::new(),
+        cbuffer_field_map: BTreeMap::new(),
+        groupshared_vars: BTreeMap::new(),
+        bindings: Vec::new(),
+        interface_vars: BTreeSet::new(),
+        workgroup_size: [1, 1, 1],
+        mesh_topo: MeshTopo::Triangle,
+        mesh_max_verts: 0,
+        mesh_max_prims: 0,
+        mesh_vert_fields: Vec::new(),
+        mesh_prim_fields: Vec::new(),
+        mesh_indices_var: None,
+        mesh_payload_param: None,
+        task_payload_var: None,
+        incoming_payload_var: None,
+        hit_attr_var: None,
+        ray_payload_globals: BTreeMap::new(),
+        builtin_vars: BTreeMap::new(),
+        fn_vars: Vec::new(),
+        fn_body: Vec::new(),
+        terminated: false,
+        scopes: vec![BTreeMap::new()],
+        loop_stack: Vec::new(),
+        switch_break_stack: Vec::new(),
+        inline_ret_slot: None,
+        inline_depth: 0,
+    };
+
+    // Emit declared cbuffers and resources.
+    c.emit_cbuffers(&cbuffers)?;
+    c.emit_resources(&res_decls)?;
+
+    // Determine task payload variable (for `as_6_5` / `as_6_6`).
+    let task_payload_name = if stage == ShaderStage::Amplification {
+        find_dispatch_mesh_payload_name(&entry.body).or_else(|| {
+            c.functions
+                .values()
+                .find_map(|f| find_dispatch_mesh_payload_name(&f.body))
+        })
+    } else {
+        None
+    };
+
+    // Emit groupshared globals (promoting the DispatchMesh payload to TaskPayloadWorkgroupEXT).
+    let gs_list: Vec<GlobalVarDecl> = c
+        .globals
+        .values()
+        .filter(|g| g.groupshared)
+        .cloned()
+        .collect();
+    for g in gs_list {
+        let full_ty = if let Some(n) = g.array_len {
+            Ty::Array(Box::new(g.ty.clone()), n)
+        } else {
+            g.ty.clone()
+        };
+        let spv_ty = c.spv_type(&full_ty, false)?;
+        let is_task_payload = task_payload_name.as_deref() == Some(g.name.as_str());
+        let sc = if is_task_payload {
+            SC_TASK_PAYLOAD_WORKGROUP_EXT
+        } else {
+            SC_WORKGROUP
+        };
+        let var_id = c.spv.global_var(sc, spv_ty);
+        c.interface_vars.insert(var_id);
+        c.groupshared_vars
+            .insert(g.name.clone(), (var_id, full_ty.clone(), sc));
+        if is_task_payload {
+            c.task_payload_var = Some((g.name, var_id, full_ty));
+        }
+    }
+
+    // Configure stage-specific execution modes & interface parameters.
+    let mut exec_modes = Vec::new();
+    match stage {
+        ShaderStage::Mesh => c.setup_mesh_entry(&entry, &mut exec_modes)?,
+        ShaderStage::Amplification => c.setup_task_entry(&entry, &mut exec_modes)?,
+        ShaderStage::RayGeneration
+        | ShaderStage::ClosestHit
+        | ShaderStage::Miss
+        | ShaderStage::AnyHit => c.setup_rt_entry(&entry)?,
+        _ => {}
+    }
+
+    // Create entry function.
+    let fn_id = c.spv.alloc();
+    let fn_ty = c.spv.t_fn(c.spv.t_void, vec![]);
+    let entry_label = c.spv.alloc();
+
+    // Emit non-const static globals as function-scoped locals with optional initializers.
+    let static_globals: Vec<GlobalVarDecl> = c
+        .globals
+        .values()
+        .filter(|g| !g.groupshared && !(g.is_const && g.array_len.is_none()))
+        .cloned()
+        .collect();
+    for g in static_globals {
+        let full_ty = if let Some(n) = g.array_len {
+            Ty::Array(Box::new(g.ty.clone()), n)
+        } else {
+            g.ty.clone()
+        };
+        let ptr_id = c.alloc_local_var(&full_ty)?;
+        if let Some(ref init) = g.init {
+            let v = c.emit_init_expr(&full_ty, init)?;
+            push_inst(&mut c.fn_body, OP_STORE, &[ptr_id, v.id]);
+        }
+        c.scopes[0].insert(
+            g.name.clone(),
+            LocalVar {
+                ptr_id,
+                ty: full_ty,
+                sc: SC_FUNCTION,
+                mesh_out_arr: None,
+            },
+        );
+    }
+
+    // Bind non-special entry parameters (system values).
+    c.bind_entry_sysval_params(&entry)?;
+
+    // Lower entry body statements.
+    for stmt in &entry.body {
+        if c.terminated {
+            break;
+        }
+        c.emit_stmt(stmt)?;
+    }
+
+    if !c.terminated {
+        push_inst(&mut c.fn_body, OP_RETURN, &[]);
+        c.terminated = true;
+    }
+
+    // Assemble function instructions.
+    push_inst(
+        &mut c.spv.functions,
+        OP_FUNCTION,
+        &[c.spv.t_void, fn_id, 0, fn_ty],
+    );
+    push_inst(&mut c.spv.functions, OP_LABEL, &[entry_label]);
+    c.spv.functions.extend_from_slice(&c.fn_vars);
+    c.spv.functions.extend_from_slice(&c.fn_body);
+    push_inst(&mut c.spv.functions, OP_FUNCTION_END, &[]);
+
+    // Emit OpEntryPoint and OpExecutionMode.
+    let mut ep = vec![c.exec_model, fn_id];
+    ep.extend(encode_str_words(entry_point));
+    for &iv in &c.interface_vars {
+        ep.push(iv);
+    }
+    c.spv.entry_points.push(ep);
+    for em in exec_modes {
+        let mut full = vec![fn_id];
+        full.extend(em);
+        c.spv.exec_modes.push(full);
+    }
+
+    let words = c.spv.finish();
+    let validation = validate_spirv(&words).map_err(|e| {
+        err(
+            source_name,
+            entry.span,
+            "X3500",
+            format!("internal SPIR-V validation failed: {e}"),
+        )
+    })?;
+
+    Ok(Dx12uCompileOutput {
+        stage: c.stage,
+        bindings: c.bindings,
+        workgroup_size: c.workgroup_size,
+        spirv: SpirvCompileResult { words, validation },
+    })
+}
+
+// ============================================================================
+// Setup: Resources, MeshEXT, TaskEXT, RayTracingKHR
+// ============================================================================
+
+impl<'a> Compiler<'a> {
+    fn emit_cbuffers(&mut self, cbuffers: &[CBufferDecl]) -> Result<(), HlslCompileError> {
+        let mut used_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for cb in cbuffers {
+            if let Some(ref reg) = cb.register {
+                if reg.kind == 'b' {
+                    used_slots.insert((reg.space, reg.slot));
+                }
+            }
+        }
+        let mut next_auto = 0u32;
+        for cb in cbuffers {
+            let (slot, space) = if let Some(ref reg) = cb.register {
+                (reg.slot, reg.space)
+            } else {
+                while used_slots.contains(&(0, next_auto)) {
+                    next_auto += 1;
+                }
+                let s = next_auto;
+                used_slots.insert((0, s));
+                (s, 0)
+            };
+
+            let struct_id = self.spv.alloc();
+            let mut member_spv = Vec::new();
+            let mut offset = 0u32;
+            let mut fields_info = Vec::new();
+            for (idx, f) in cb.fields.iter().enumerate() {
+                let f_ty = if let Some(n) = f.array_len {
+                    Ty::Array(Box::new(f.ty.clone()), n)
+                } else {
+                    f.ty.clone()
+                };
+                let (size, align) = self.std140_size_align(&f_ty);
+                offset = align_up(offset, align);
+                let m_id = self.spv_type(&f_ty, true)?;
+                member_spv.push(m_id);
+                self.spv
+                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[offset]);
+                if let Ty::Mat { row_major, .. } = &f_ty {
+                    self.spv
+                        .member_dec(struct_id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
+                    self.spv.member_dec(
+                        struct_id,
+                        idx as u32,
+                        if *row_major {
+                            DEC_ROW_MAJOR
+                        } else {
+                            DEC_COL_MAJOR
+                        },
+                        &[],
+                    );
+                }
+                offset += size;
+                fields_info.push((f.name.clone(), f_ty, idx as u32));
+            }
+            if member_spv.is_empty() {
+                member_spv.push(self.spv.t_vec(self.spv.t_f32, 4));
+                self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
+                offset = 16;
+            }
+            let mut ops = vec![struct_id];
+            ops.extend_from_slice(&member_spv);
+            push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
+            self.spv.dec(struct_id, DEC_BLOCK, &[]);
+
+            let var_id = self.spv.global_var(SC_UNIFORM, struct_id);
+            let spv_bind = spirv_binding_for_cbv(slot);
+            self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+            self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+            self.interface_vars.insert(var_id);
+
+            for (fname, fty, midx) in &fields_info {
+                self.cbuffer_field_map
+                    .insert(fname.clone(), (var_id, *midx, fty.clone()));
+            }
+            self.resources.insert(
+                cb.name.clone(),
+                ResourceBindingInfo::CBuffer {
+                    var_id,
+                    fields: fields_info,
+                },
+            );
+            self.bindings.push(DxbcSpirvBinding {
+                kind: DxbcBindingKind::ConstantBuffer,
+                register: slot,
+                space,
+                spirv_binding: spv_bind,
+                vec4_count_or_stride: align_up(offset, 16) / 16,
+            });
+        }
+        Ok(())
+    }
+
+    fn emit_resources(&mut self, res_decls: &[ResourceDecl]) -> Result<(), HlslCompileError> {
+        let mut used_t: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut used_u: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut used_s: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for r in res_decls {
+            if let Some(ref reg) = r.register {
+                match reg.kind {
+                    't' => {
+                        used_t.insert((reg.space, reg.slot));
+                    }
+                    'u' => {
+                        used_u.insert((reg.space, reg.slot));
+                    }
+                    's' => {
+                        used_s.insert((reg.space, reg.slot));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let alloc_slot =
+            |used: &mut BTreeSet<(u32, u32)>, reg: &Option<RegisterBind>| -> (u32, u32) {
+                if let Some(r) = reg {
+                    (r.slot, r.space)
+                } else {
+                    let mut s = 0u32;
+                    while used.contains(&(0, s)) {
+                        s += 1;
+                    }
+                    used.insert((0, s));
+                    (s, 0)
+                }
+            };
+
+        for r in res_decls {
+            match &r.ty {
+                Ty::RaytracingAccelerationStructure => {
+                    let (slot, space) = alloc_slot(&mut used_t, &r.register);
+                    let accel_ty = self.spv.t_accel();
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, accel_ty);
+                    let spv_bind = spirv_binding_for_srv(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources
+                        .insert(r.name.clone(), ResourceBindingInfo::AccelStruct { var_id });
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::AccelerationStructure,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) => {
+                    let rw = matches!(r.ty, Ty::RwStructuredBuffer(_));
+                    let (slot, space) = if rw {
+                        alloc_slot(&mut used_u, &r.register)
+                    } else {
+                        alloc_slot(&mut used_t, &r.register)
+                    };
+                    let elem_spv = self.spv_type(elem, true)?;
+                    let (stride, _) = self.std430_size_align(elem);
+                    let stride = align_up(stride.max(4), 4);
+                    let rt_arr = self.spv.t_rt_arr(elem_spv, stride);
+                    let block = self.spv.alloc();
+                    push_inst(
+                        &mut self.spv.types_globals,
+                        OP_TYPE_STRUCT,
+                        &[block, rt_arr],
+                    );
+                    self.spv.dec(block, DEC_BLOCK, &[]);
+                    self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
+                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, block);
+                    if !rw {
+                        self.spv.dec(var_id, DEC_NON_WRITABLE, &[]);
+                    }
+                    let spv_bind = if rw {
+                        spirv_binding_for_uav(slot)
+                    } else {
+                        spirv_binding_for_srv(slot)
+                    };
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::StructuredBuf {
+                            var_id,
+                            elem_ty: (**elem).clone(),
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: if rw {
+                            DxbcBindingKind::StructuredUav
+                        } else {
+                            DxbcBindingKind::StructuredSrv
+                        },
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: stride,
+                    });
+                }
+                Ty::ByteAddressBuffer { rw } => {
+                    let (slot, space) = if *rw {
+                        alloc_slot(&mut used_u, &r.register)
+                    } else {
+                        alloc_slot(&mut used_t, &r.register)
+                    };
+                    let u32_ty = self.spv.t_u32;
+                    let rt_arr = self.spv.t_rt_arr(u32_ty, 4);
+                    let block = self.spv.alloc();
+                    push_inst(
+                        &mut self.spv.types_globals,
+                        OP_TYPE_STRUCT,
+                        &[block, rt_arr],
+                    );
+                    self.spv.dec(block, DEC_BLOCK, &[]);
+                    self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
+                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, block);
+                    if !rw {
+                        self.spv.dec(var_id, DEC_NON_WRITABLE, &[]);
+                    }
+                    let spv_bind = if *rw {
+                        spirv_binding_for_uav(slot)
+                    } else {
+                        spirv_binding_for_srv(slot)
+                    };
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::ByteAddressBuf { var_id, rw: *rw },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: if *rw {
+                            DxbcBindingKind::StructuredUav
+                        } else {
+                            DxbcBindingKind::StructuredSrv
+                        },
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 4,
+                    });
+                }
+                Ty::Texture2D(elem) => {
+                    let (slot, space) = alloc_slot(&mut used_t, &r.register);
+                    let sampled_ty = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
+                    let img_ty = self
+                        .spv
+                        .t_image(sampled_ty, DIM_2D, 1, IMAGE_FORMAT_UNKNOWN);
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let spv_bind = spirv_binding_for_srv(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::Texture2D {
+                            var_id,
+                            elem_ty: (**elem).clone(),
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::TextureSrv,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::RwTexture2D(elem) => {
+                    let (slot, space) = alloc_slot(&mut used_u, &r.register);
+                    let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let sampled_ty = self.scalar_spv(sk);
+                    let fmt = match sk {
+                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                        _ => IMAGE_FORMAT_RGBA32F,
+                    };
+                    let img_ty = self.spv.t_image(sampled_ty, DIM_2D, 2, fmt);
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let spv_bind = spirv_binding_for_uav(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::RwTexture2D {
+                            var_id,
+                            elem_ty: (**elem).clone(),
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::StorageImage,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::SamplerState { .. } => {
+                    let (slot, space) = alloc_slot(&mut used_s, &r.register);
+                    let samp_ty = self.spv.t_sampler();
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, samp_ty);
+                    let spv_bind = spirv_binding_for_sampler(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources
+                        .insert(r.name.clone(), ResourceBindingInfo::Sampler { var_id });
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::Sampler,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        self.source_name,
+                        r.span,
+                        "X3500",
+                        format!(
+                            "unsupported resource declaration `{}` in DX12U HLSL stage",
+                            r.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_numthreads(&mut self, entry: &FunctionDecl) -> Result<[u32; 3], HlslCompileError> {
+        let attr = entry
+            .attrs
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("numthreads"))
+            .ok_or_else(|| {
+                err(
+                    self.source_name,
+                    entry.span,
+                    "X3502",
+                    format!(
+                        "entrypoint `{}` requires [numthreads(X, Y, Z)] attribute",
+                        entry.name
+                    ),
+                )
+            })?;
+        if attr.args.len() != 3 || attr.args.iter().any(|&v| v <= 0) {
+            return Err(err(
+                self.source_name,
+                entry.span,
+                "X3502",
+                "[numthreads] expects 3 positive integer arguments",
+            ));
+        }
+        Ok([
+            attr.args[0] as u32,
+            attr.args[1] as u32,
+            attr.args[2] as u32,
+        ])
+    }
+
+    fn setup_task_entry(
+        &mut self,
+        entry: &FunctionDecl,
+        exec_modes: &mut Vec<Vec<u32>>,
+    ) -> Result<(), HlslCompileError> {
+        let wg = self.parse_numthreads(entry)?;
+        self.workgroup_size = wg;
+        exec_modes.push(vec![EXEC_MODE_LOCAL_SIZE, wg[0], wg[1], wg[2]]);
+        Ok(())
+    }
+
+    fn setup_mesh_entry(
+        &mut self,
+        entry: &FunctionDecl,
+        exec_modes: &mut Vec<Vec<u32>>,
+    ) -> Result<(), HlslCompileError> {
+        let wg = self.parse_numthreads(entry)?;
+        self.workgroup_size = wg;
+        exec_modes.push(vec![EXEC_MODE_LOCAL_SIZE, wg[0], wg[1], wg[2]]);
+
+        let topo_str = entry
+            .attrs
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("outputtopology"))
+            .and_then(|a| a.str_args.first())
+            .map(|s| s.to_ascii_lowercase())
+            .ok_or_else(|| {
+                err(
+                    self.source_name,
+                    entry.span,
+                    "X3502",
+                    format!(
+                        "mesh shader `{}` requires [outputtopology(\"triangle\"|\"line\"|\"point\")]",
+                        entry.name
+                    ),
+                )
+            })?;
+        self.mesh_topo = match topo_str.as_str() {
+            "triangle" => MeshTopo::Triangle,
+            "line" => MeshTopo::Line,
+            "point" => MeshTopo::Point,
+            other => {
+                return Err(err(
+                    self.source_name,
+                    entry.span,
+                    "X3502",
+                    format!("unsupported mesh shader outputtopology `{other}`"),
+                ));
+            }
+        };
+
+        let mut next_vert_loc = 0u32;
+        let mut next_prim_loc = 0u32;
+
+        for p in &entry.params {
+            match p.mesh_kind {
+                MeshParamKind::Payload => {
+                    let payload_spv = self.spv_type(&p.ty, false)?;
+                    let var_id = self
+                        .spv
+                        .global_var(SC_TASK_PAYLOAD_WORKGROUP_EXT, payload_spv);
+                    self.interface_vars.insert(var_id);
+                    self.mesh_payload_param = Some((p.name.clone(), var_id, p.ty.clone()));
+                    self.scopes[0].insert(
+                        p.name.clone(),
+                        LocalVar {
+                            ptr_id: var_id,
+                            ty: p.ty.clone(),
+                            sc: SC_TASK_PAYLOAD_WORKGROUP_EXT,
+                            mesh_out_arr: None,
+                        },
+                    );
+                }
+                MeshParamKind::Vertices => {
+                    let (elem_ty, max_v) = match &p.ty {
+                        Ty::Array(inner, n) => ((**inner).clone(), (*n).max(1) as u32),
+                        other => (other.clone(), 1),
+                    };
+                    self.mesh_max_verts = max_v;
+                    let fields = match &elem_ty {
+                        Ty::Struct(sname) => self
+                            .structs
+                            .get(sname)
+                            .map(|s| s.fields.clone())
+                            .ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    p.span,
+                                    "X3000",
+                                    format!("unknown mesh vertex struct `{sname}`"),
+                                )
+                            })?,
+                        other => vec![StructFieldInfo {
+                            ty: other.clone(),
+                            name: "value".to_owned(),
+                            semantic: p.semantic.clone(),
+                        }],
+                    };
+                    for f in fields {
+                        let is_pos = f
+                            .semantic
+                            .as_ref()
+                            .is_some_and(|s| s.name.eq_ignore_ascii_case("SV_POSITION"));
+                        if is_pos {
+                            let v4 = self.spv.t_vec(self.spv.t_f32, 4);
+                            let per_vtx = self.spv.alloc();
+                            push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &[per_vtx, v4]);
+                            self.spv.dec(per_vtx, DEC_BLOCK, &[]);
+                            self.spv
+                                .member_dec(per_vtx, 0, DEC_BUILTIN, &[BUILTIN_POSITION]);
+                            let arr_ty = self.spv.t_arr(per_vtx, max_v, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv.dec(var_id, DEC_INVARIANT, &[]);
+                            self.interface_vars.insert(var_id);
+                            self.mesh_vert_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty.clone(),
+                                ty: f.ty,
+                                var_id,
+                                is_position: true,
+                            });
+                        } else {
+                            let elem_spv = self.spv_type(&f.ty, false)?;
+                            let arr_ty = self.spv.t_arr(elem_spv, max_v, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv.dec(var_id, DEC_LOCATION, &[next_vert_loc]);
+                            next_vert_loc += ty_loc_slots(&f.ty, &self.structs);
+                            if scalar_is_int_or_bool(&f.ty) {
+                                self.spv.dec(var_id, DEC_FLAT, &[]);
+                            }
+                            self.interface_vars.insert(var_id);
+                            self.mesh_vert_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty.clone(),
+                                ty: f.ty,
+                                var_id,
+                                is_position: false,
+                            });
+                        }
+                    }
+                    self.scopes[0].insert(
+                        p.name.clone(),
+                        LocalVar {
+                            ptr_id: 0,
+                            ty: p.ty.clone(),
+                            sc: SC_OUTPUT,
+                            mesh_out_arr: Some(false),
+                        },
+                    );
+                }
+                MeshParamKind::Indices => {
+                    let (idx_ty, max_p) = match &p.ty {
+                        Ty::Array(inner, n) => ((**inner).clone(), (*n).max(1) as u32),
+                        other => (other.clone(), 1),
+                    };
+                    self.mesh_max_prims = max_p;
+                    let (expected_ty, builtin_id) = match self.mesh_topo {
+                        MeshTopo::Triangle => (
+                            Ty::Vec(ScalarTy::Uint, 3),
+                            BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT,
+                        ),
+                        MeshTopo::Line => (
+                            Ty::Vec(ScalarTy::Uint, 2),
+                            BUILTIN_PRIMITIVE_LINE_INDICES_EXT,
+                        ),
+                        MeshTopo::Point => (
+                            Ty::Scalar(ScalarTy::Uint),
+                            BUILTIN_PRIMITIVE_POINT_INDICES_EXT,
+                        ),
+                    };
+                    let elem_spv = self.spv_type(&expected_ty, false)?;
+                    let arr_ty = self.spv.t_arr(elem_spv, max_p, None);
+                    let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                    self.spv.dec(var_id, DEC_BUILTIN, &[builtin_id]);
+                    self.interface_vars.insert(var_id);
+                    let _ = idx_ty;
+                    self.mesh_indices_var = Some((var_id, expected_ty.clone()));
+                    self.scopes[0].insert(
+                        p.name.clone(),
+                        LocalVar {
+                            ptr_id: var_id,
+                            ty: Ty::Array(Box::new(expected_ty), max_p as usize),
+                            sc: SC_OUTPUT,
+                            mesh_out_arr: None,
+                        },
+                    );
+                }
+                MeshParamKind::Primitives => {
+                    let (elem_ty, max_p) = match &p.ty {
+                        Ty::Array(inner, n) => ((**inner).clone(), (*n).max(1) as u32),
+                        other => (other.clone(), 1),
+                    };
+                    if self.mesh_max_prims == 0 {
+                        self.mesh_max_prims = max_p;
+                    }
+                    let fields = match &elem_ty {
+                        Ty::Struct(sname) => self
+                            .structs
+                            .get(sname)
+                            .map(|s| s.fields.clone())
+                            .ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    p.span,
+                                    "X3000",
+                                    format!("unknown mesh primitive struct `{sname}`"),
+                                )
+                            })?,
+                        other => vec![StructFieldInfo {
+                            ty: other.clone(),
+                            name: "value".to_owned(),
+                            semantic: p.semantic.clone(),
+                        }],
+                    };
+                    for f in fields {
+                        let is_cull = f
+                            .semantic
+                            .as_ref()
+                            .is_some_and(|s| s.name.eq_ignore_ascii_case("SV_CULLPRIMITIVE"));
+                        if is_cull {
+                            let arr_ty = self.spv.t_arr(self.spv.t_bool, max_p, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv
+                                .dec(var_id, DEC_BUILTIN, &[BUILTIN_CULL_PRIMITIVE_EXT]);
+                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                            self.interface_vars.insert(var_id);
+                            self.mesh_prim_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty,
+                                ty: Ty::Scalar(ScalarTy::Bool),
+                                var_id,
+                                is_position: false,
+                            });
+                        } else {
+                            let elem_spv = self.spv_type(&f.ty, false)?;
+                            let arr_ty = self.spv.t_arr(elem_spv, max_p, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv.dec(var_id, DEC_LOCATION, &[next_prim_loc]);
+                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                            next_prim_loc += ty_loc_slots(&f.ty, &self.structs);
+                            if scalar_is_int_or_bool(&f.ty) {
+                                self.spv.dec(var_id, DEC_FLAT, &[]);
+                            }
+                            self.interface_vars.insert(var_id);
+                            self.mesh_prim_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty.clone(),
+                                ty: f.ty,
+                                var_id,
+                                is_position: false,
+                            });
+                        }
+                    }
+                    self.scopes[0].insert(
+                        p.name.clone(),
+                        LocalVar {
+                            ptr_id: 0,
+                            ty: p.ty.clone(),
+                            sc: SC_OUTPUT,
+                            mesh_out_arr: Some(true),
+                        },
+                    );
+                }
+                MeshParamKind::None => {}
+            }
+        }
+
+        if self.mesh_max_verts == 0 {
+            return Err(err(
+                self.source_name,
+                entry.span,
+                "X3502",
+                "mesh shader requires an `out vertices T verts[N]` parameter",
+            ));
+        }
+        if self.mesh_max_prims == 0 {
+            return Err(err(
+                self.source_name,
+                entry.span,
+                "X3502",
+                "mesh shader requires an `out indices` or `out primitives` parameter with size M",
+            ));
+        }
+
+        let topo_mode = match self.mesh_topo {
+            MeshTopo::Triangle => EXEC_MODE_OUTPUT_TRIANGLES_EXT,
+            MeshTopo::Line => EXEC_MODE_OUTPUT_LINES_EXT,
+            MeshTopo::Point => EXEC_MODE_OUTPUT_POINTS,
+        };
+        exec_modes.push(vec![EXEC_MODE_OUTPUT_VERTICES, self.mesh_max_verts]);
+        exec_modes.push(vec![EXEC_MODE_OUTPUT_PRIMITIVES_EXT, self.mesh_max_prims]);
+        exec_modes.push(vec![topo_mode]);
+        Ok(())
+    }
+
+    fn setup_rt_entry(&mut self, entry: &FunctionDecl) -> Result<(), HlslCompileError> {
+        if matches!(
+            self.stage,
+            ShaderStage::ClosestHit | ShaderStage::Miss | ShaderStage::AnyHit
+        ) {
+            if let Some(p) = entry.params.first() {
+                let spv_ty = self.spv_type(&p.ty, false)?;
+                let var_id = self.spv.global_var(SC_INCOMING_RAY_PAYLOAD_KHR, spv_ty);
+                self.interface_vars.insert(var_id);
+                self.incoming_payload_var = Some((p.name.clone(), var_id, p.ty.clone()));
+                self.scopes[0].insert(
+                    p.name.clone(),
+                    LocalVar {
+                        ptr_id: var_id,
+                        ty: p.ty.clone(),
+                        sc: SC_INCOMING_RAY_PAYLOAD_KHR,
+                        mesh_out_arr: None,
+                    },
+                );
+            }
+            if matches!(self.stage, ShaderStage::ClosestHit | ShaderStage::AnyHit) {
+                if let Some(attr_p) = entry.params.get(1) {
+                    let spv_ty = self.spv_type(&attr_p.ty, false)?;
+                    let var_id = self.spv.global_var(SC_HIT_ATTRIBUTE_KHR, spv_ty);
+                    self.interface_vars.insert(var_id);
+                    self.hit_attr_var = Some((attr_p.name.clone(), var_id, attr_p.ty.clone()));
+                    self.scopes[0].insert(
+                        attr_p.name.clone(),
+                        LocalVar {
+                            ptr_id: var_id,
+                            ty: attr_p.ty.clone(),
+                            sc: SC_HIT_ATTRIBUTE_KHR,
+                            mesh_out_arr: None,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_builtin_input(&mut self, builtin: u32, ty: &Ty) -> Result<u32, HlslCompileError> {
+        if let Some(&v) = self.builtin_vars.get(&builtin) {
+            return Ok(v);
+        }
+        let spv_ty = self.spv_type(ty, false)?;
+        let var_id = self.spv.global_var(SC_INPUT, spv_ty);
+        self.spv.dec(var_id, DEC_BUILTIN, &[builtin]);
+        self.interface_vars.insert(var_id);
+        self.builtin_vars.insert(builtin, var_id);
+        Ok(var_id)
+    }
+
+    fn load_builtin(&mut self, builtin: u32, ty: Ty) -> Result<Val, HlslCompileError> {
+        let var_id = self.ensure_builtin_input(builtin, &ty)?;
+        let spv_ty = self.spv_type(&ty, false)?;
+        let id = self.spv.alloc();
+        push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, id, var_id]);
+        Ok(Val { id, ty })
+    }
+
+    fn bind_entry_sysval_params(&mut self, entry: &FunctionDecl) -> Result<(), HlslCompileError> {
+        for p in &entry.params {
+            if p.mesh_kind != MeshParamKind::None {
+                continue;
+            }
+            let Some(ref sem) = p.semantic else {
+                continue;
+            };
+            let up = sem.name.to_ascii_uppercase();
+            let val = match up.as_str() {
+                "SV_DISPATCHTHREADID" => {
+                    let v3 = self
+                        .load_builtin(BUILTIN_GLOBAL_INVOCATION_ID, Ty::Vec(ScalarTy::Uint, 3))?;
+                    self.coerce_val(v3, &p.ty, p.span)?
+                }
+                "SV_GROUPID" => {
+                    let v3 = self.load_builtin(BUILTIN_WORKGROUP_ID, Ty::Vec(ScalarTy::Uint, 3))?;
+                    self.coerce_val(v3, &p.ty, p.span)?
+                }
+                "SV_GROUPTHREADID" => {
+                    let v3 =
+                        self.load_builtin(BUILTIN_LOCAL_INVOCATION_ID, Ty::Vec(ScalarTy::Uint, 3))?;
+                    self.coerce_val(v3, &p.ty, p.span)?
+                }
+                "SV_GROUPINDEX" => {
+                    let u = self
+                        .load_builtin(BUILTIN_LOCAL_INVOCATION_INDEX, Ty::Scalar(ScalarTy::Uint))?;
+                    self.coerce_val(u, &p.ty, p.span)?
+                }
+                _ => continue,
+            };
+            let ptr = self.alloc_local_var(&p.ty)?;
+            push_inst(&mut self.fn_body, OP_STORE, &[ptr, val.id]);
+            self.scopes[0].insert(
+                p.name.clone(),
+                LocalVar {
+                    ptr_id: ptr,
+                    ty: p.ty.clone(),
+                    sc: SC_FUNCTION,
+                    mesh_out_arr: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Type Conversion & Memory Layout
+    // ========================================================================
+
+    fn scalar_spv(&self, s: ScalarTy) -> u32 {
+        match s {
+            ScalarTy::Void => self.spv.t_void,
+            ScalarTy::Bool => self.spv.t_bool,
+            ScalarTy::Int => self.spv.t_i32,
+            ScalarTy::Uint => self.spv.t_u32,
+            ScalarTy::Float => self.spv.t_f32,
+            ScalarTy::Double => self.spv.t_f64,
+        }
+    }
+
+    fn std140_size_align(&self, ty: &Ty) -> (u32, u32) {
+        match ty {
+            Ty::Scalar(ScalarTy::Double) => (8, 8),
+            Ty::Scalar(_) => (4, 4),
+            Ty::Vec(ScalarTy::Double, 2) => (16, 16),
+            Ty::Vec(ScalarTy::Double, 3) => (24, 32),
+            Ty::Vec(ScalarTy::Double, 4) => (32, 32),
+            Ty::Vec(_, 2) => (8, 8),
+            Ty::Vec(_, 3) => (12, 16),
+            Ty::Vec(_, 4) => (16, 16),
+            Ty::Mat { cols, .. } => ((*cols as u32) * 16, 16),
+            Ty::Array(elem, n) => {
+                let (es, ea) = self.std140_size_align(elem);
+                let stride = align_up(es, align_up(ea, 16));
+                (stride * (*n).max(1) as u32, align_up(ea, 16))
+            }
+            Ty::Struct(name) => {
+                let mut off = 0u32;
+                if let Some(s) = self.structs.get(name) {
+                    for f in &s.fields {
+                        let (fs, fa) = self.std140_size_align(&f.ty);
+                        off = align_up(off, fa) + fs;
+                    }
+                }
+                (align_up(off.max(4), 16), 16)
+            }
+            _ => (16, 16),
+        }
+    }
+
+    fn std430_size_align(&self, ty: &Ty) -> (u32, u32) {
+        match ty {
+            Ty::Scalar(ScalarTy::Double) => (8, 8),
+            Ty::Scalar(_) => (4, 4),
+            Ty::Vec(ScalarTy::Double, 2) => (16, 16),
+            Ty::Vec(ScalarTy::Double, 3) => (24, 32),
+            Ty::Vec(ScalarTy::Double, 4) => (32, 32),
+            Ty::Vec(_, 2) => (8, 8),
+            Ty::Vec(_, 3) => (12, 16),
+            Ty::Vec(_, 4) => (16, 16),
+            Ty::Mat { cols, .. } => ((*cols as u32) * 16, 16),
+            Ty::Array(elem, n) => {
+                let (es, ea) = self.std430_size_align(elem);
+                let stride = align_up(es, ea);
+                (stride * (*n).max(1) as u32, ea)
+            }
+            Ty::Struct(name) => {
+                let mut off = 0u32;
+                let mut max_a = 4u32;
+                if let Some(s) = self.structs.get(name) {
+                    for f in &s.fields {
+                        let (fs, fa) = self.std430_size_align(&f.ty);
+                        max_a = max_a.max(fa);
+                        off = align_up(off, fa) + fs;
+                    }
+                }
+                (align_up(off.max(4), max_a), max_a)
+            }
+            _ => (16, 16),
+        }
+    }
+
+    fn spv_type(&mut self, ty: &Ty, layout: bool) -> Result<u32, HlslCompileError> {
+        match ty {
+            Ty::Scalar(s) => Ok(self.scalar_spv(*s)),
+            Ty::Vec(s, n) => {
+                let sc = self.scalar_spv(*s);
+                Ok(self.spv.t_vec(sc, *n))
+            }
+            Ty::Mat {
+                elem, rows, cols, ..
+            } => {
+                let sc = self.scalar_spv(*elem);
+                let col_ty = self.spv.t_vec(sc, *rows);
+                Ok(self.spv.t_mat(col_ty, *cols))
+            }
+            Ty::Array(elem, n) => {
+                let es = self.spv_type(elem, layout)?;
+                let stride = if layout {
+                    let (sz, al) = self.std430_size_align(elem);
+                    Some(align_up(sz.max(4), al))
+                } else {
+                    None
+                };
+                Ok(self.spv.t_arr(es, *n as u32, stride))
+            }
+            Ty::Struct(name) => {
+                let key = (name.clone(), layout);
+                if let Some(&id) = self.spv.struct_types.get(&key) {
+                    return Ok(id);
+                }
+                let info = self.structs.get(name).cloned().ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        Span::new(1, 1),
+                        "X3000",
+                        format!("unknown struct type `{name}`"),
+                    )
+                })?;
+                let id = self.spv.alloc();
+                self.spv.struct_types.insert(key, id);
+                let mut members = Vec::with_capacity(info.fields.len());
+                let mut off = 0u32;
+                for (idx, f) in info.fields.iter().enumerate() {
+                    let mt = self.spv_type(&f.ty, layout)?;
+                    members.push(mt);
+                    if layout {
+                        let (sz, al) = self.std430_size_align(&f.ty);
+                        off = align_up(off, al);
+                        self.spv.member_dec(id, idx as u32, DEC_OFFSET, &[off]);
+                        if let Ty::Mat { row_major, .. } = &f.ty {
+                            self.spv
+                                .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
+                            self.spv.member_dec(
+                                id,
+                                idx as u32,
+                                if *row_major {
+                                    DEC_ROW_MAJOR
+                                } else {
+                                    DEC_COL_MAJOR
+                                },
+                                &[],
+                            );
+                        }
+                        off += sz;
+                    }
+                }
+                let mut ops = vec![id];
+                ops.extend_from_slice(&members);
+                push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
+                Ok(id)
+            }
+            Ty::RaytracingAccelerationStructure => Ok(self.spv.t_accel()),
+            other => Err(err(
+                self.source_name,
+                Span::new(1, 1),
+                "X3000",
+                format!("unsupported type `{other:?}` in DX12U HLSL compiler"),
+            )),
+        }
+    }
+
+    fn alloc_local_var(&mut self, ty: &Ty) -> Result<u32, HlslCompileError> {
+        let spv_ty = self.spv_type(ty, false)?;
+        let ptr_ty = self.spv.t_ptr(SC_FUNCTION, spv_ty);
+        let id = self.spv.alloc();
+        push_inst(&mut self.fn_vars, OP_VARIABLE, &[ptr_ty, id, SC_FUNCTION]);
+        Ok(id)
+    }
+
+    fn ensure_ray_payload_global(&mut self, ty: &Ty) -> Result<u32, HlslCompileError> {
+        let key = format!("{ty:?}");
+        if let Some(&(vid, _)) = self.ray_payload_globals.get(&key) {
+            return Ok(vid);
+        }
+        let spv_ty = self.spv_type(ty, false)?;
+        let vid = self.spv.global_var(SC_RAY_PAYLOAD_KHR, spv_ty);
+        self.interface_vars.insert(vid);
+        self.ray_payload_globals.insert(key, (vid, ty.clone()));
+        Ok(vid)
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<LocalVar> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v.clone());
+            }
+        }
+        None
+    }
+
+    fn coerce_scalar(&mut self, v: Val, target: ScalarTy) -> Result<Val, HlslCompileError> {
+        let Some((src, n)) = vec_elem_ty(&v.ty) else {
+            return Ok(v);
+        };
+        if src == target {
+            return Ok(v);
+        }
+        let dst_ty = make_vec_ty(target, n);
+        let dst_spv = self.spv_type(&dst_ty, false)?;
+        let op = match (src, target) {
+            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint) => OP_CONVERT_F_TO_U,
+            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int) => OP_CONVERT_F_TO_S,
+            (ScalarTy::Int, ScalarTy::Float | ScalarTy::Double) => OP_CONVERT_S_TO_F,
+            (ScalarTy::Uint, ScalarTy::Float | ScalarTy::Double) => OP_CONVERT_U_TO_F,
+            (ScalarTy::Int, ScalarTy::Uint) | (ScalarTy::Uint, ScalarTy::Int) => OP_BITCAST,
+            (ScalarTy::Bool, ScalarTy::Uint) => {
+                let c1 = self.splat_const_u32(1, n)?;
+                let c0 = self.splat_const_u32(0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Bool, ScalarTy::Int) => {
+                let c1 = self.splat_const_i32(1, n)?;
+                let c0 = self.splat_const_i32(0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Bool, ScalarTy::Float) => {
+                let c1 = self.splat_const_f32(1.0, n)?;
+                let c0 = self.splat_const_f32(0.0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Int, ScalarTy::Bool) | (ScalarTy::Uint, ScalarTy::Bool) => {
+                let c0 = if src == ScalarTy::Int {
+                    self.splat_const_i32(0, n)?
+                } else {
+                    self.splat_const_u32(0, n)?
+                };
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_NOT_EQUAL, &[dst_spv, id, v.id, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Float, ScalarTy::Bool) => {
+                let c0 = self.splat_const_f32(0.0, n)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_F_ORD_NOT_EQUAL,
+                    &[dst_spv, id, v.id, c0],
+                );
+                return Ok(Val { id, ty: dst_ty });
+            }
+            _ => return Ok(v),
+        };
+        let id = self.spv.alloc();
+        push_inst(&mut self.fn_body, op, &[dst_spv, id, v.id]);
+        Ok(Val { id, ty: dst_ty })
+    }
+
+    fn coerce_val(&mut self, v: Val, target: &Ty, _span: Span) -> Result<Val, HlslCompileError> {
+        if &v.ty == target {
+            return Ok(v);
+        }
+        match (vec_elem_ty(&v.ty), vec_elem_ty(target)) {
+            (Some((ss, sn)), Some((ts, tn))) => {
+                let same_width = if sn == tn {
+                    v
+                } else if sn == 1 && tn > 1 {
+                    let s_ty = make_vec_ty(ss, tn);
+                    let s_spv = self.spv_type(&s_ty, false)?;
+                    let comps = vec![v.id; tn as usize];
+                    let id = self.spv.alloc();
+                    let mut ops = vec![s_spv, id];
+                    ops.extend_from_slice(&comps);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Val { id, ty: s_ty }
+                } else if sn > tn && tn == 1 {
+                    let s_spv = self.scalar_spv(ss);
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[s_spv, id, v.id, 0],
+                    );
+                    Val {
+                        id,
+                        ty: Ty::Scalar(ss),
+                    }
+                } else if sn > tn {
+                    let s_ty = make_vec_ty(ss, tn);
+                    let s_spv = self.spv_type(&s_ty, false)?;
+                    let id = self.spv.alloc();
+                    let mut ops = vec![s_spv, id, v.id, v.id];
+                    for k in 0..tn {
+                        ops.push(k as u32);
+                    }
+                    push_inst(&mut self.fn_body, OP_VECTOR_SHUFFLE, &ops);
+                    Val { id, ty: s_ty }
+                } else {
+                    // Pad missing lanes with 0.
+                    let zero = self.scalar_zero(ss);
+                    let s_ty = make_vec_ty(ss, tn);
+                    let s_spv = self.spv_type(&s_ty, false)?;
+                    let mut ops = vec![s_spv, self.spv.alloc()];
+                    let id = ops[1];
+                    for k in 0..tn {
+                        if k < sn {
+                            if sn == 1 {
+                                ops.push(v.id);
+                            } else {
+                                let es = self.scalar_spv(ss);
+                                let cid = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[es, cid, v.id, k as u32],
+                                );
+                                ops.push(cid);
+                            }
+                        } else {
+                            ops.push(zero);
+                        }
+                    }
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Val { id, ty: s_ty }
+                };
+                self.coerce_scalar(same_width, ts)
+            }
+            _ => Ok(v),
+        }
+    }
+
+    fn scalar_zero(&mut self, s: ScalarTy) -> u32 {
+        match s {
+            ScalarTy::Bool => self.spv.const_bool(false),
+            ScalarTy::Int => self.spv.const_i32(0),
+            ScalarTy::Uint => self.spv.const_u32(0),
+            ScalarTy::Float => self.spv.const_f32(0.0),
+            _ => {
+                let st = self.scalar_spv(s);
+                self.spv.const_null(st)
+            }
+        }
+    }
+
+    fn splat_const_u32(&mut self, v: u32, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_u32(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let vt = self.spv.t_vec(self.spv.t_u32, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_i32(&mut self, v: i32, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_i32(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let vt = self.spv.t_vec(self.spv.t_i32, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_f32(&mut self, v: f32, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_f32(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let vt = self.spv.t_vec(self.spv.t_f32, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    // ========================================================================
+    // Statements & Structured Control Flow
+    // ========================================================================
+
+    fn emit_stmt(&mut self, s: &Stmt) -> Result<(), HlslCompileError> {
+        if self.terminated {
+            return Ok(());
+        }
+        match s {
+            Stmt::Empty | Stmt::Discard(_) => Ok(()),
+            Stmt::Block(list) => {
+                self.scopes.push(BTreeMap::new());
+                for st in list {
+                    if self.terminated {
+                        break;
+                    }
+                    self.emit_stmt(st)?;
+                }
+                self.scopes.pop();
+                Ok(())
+            }
+            Stmt::VarDecl { ty, items } => {
+                for item in items {
+                    let mut full_ty = ty.clone();
+                    for &d in item.inner_dims.iter().rev() {
+                        full_ty = Ty::Array(Box::new(full_ty), d);
+                    }
+                    if let Some(n) = item.array_len {
+                        full_ty = Ty::Array(Box::new(full_ty), n);
+                    }
+                    let ptr_id = self.alloc_local_var(&full_ty)?;
+                    if let Some(ref init) = item.init {
+                        let v = self.emit_init_expr(&full_ty, init)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[ptr_id, v.id]);
+                    }
+                    if let Some(top) = self.scopes.last_mut() {
+                        top.insert(
+                            item.name.clone(),
+                            LocalVar {
+                                ptr_id,
+                                ty: full_ty,
+                                sc: SC_FUNCTION,
+                                mesh_out_arr: None,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Expr(e) => {
+                let _ = self.emit_expr(e)?;
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                span,
+            } => {
+                let cv = self.emit_expr(cond)?;
+                let cb = self.coerce_val(cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                let then_lbl = self.spv.alloc();
+                let merge_lbl = self.spv.alloc();
+                if let Some(else_stmt) = else_br {
+                    let else_lbl = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cb.id, then_lbl, else_lbl],
+                    );
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
+                    self.terminated = false;
+                    self.emit_stmt(then_br)?;
+                    let then_term = self.terminated;
+                    if !then_term {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                    }
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[else_lbl]);
+                    self.terminated = false;
+                    self.emit_stmt(else_stmt)?;
+                    let else_term = self.terminated;
+                    if !else_term {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                    }
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                    self.terminated = false;
+                    if then_term && else_term {
+                        // Both branches terminated (e.g. DispatchMesh/IgnoreHit/return).
+                        // Emit return so merge block is always structurally valid in SPIR-V.
+                        push_inst(&mut self.fn_body, OP_RETURN, &[]);
+                        self.terminated = true;
+                    }
+                } else {
+                    push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cb.id, then_lbl, merge_lbl],
+                    );
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[then_lbl]);
+                    self.terminated = false;
+                    self.emit_stmt(then_br)?;
+                    if !self.terminated {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                    }
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                    self.terminated = false;
+                }
+                Ok(())
+            }
+            Stmt::For {
+                unroll: _,
+                init,
+                cond,
+                step,
+                body,
+                span,
+            } => {
+                self.scopes.push(BTreeMap::new());
+                match init {
+                    ForInit::VarDecl { ty, items } => {
+                        self.emit_stmt(&Stmt::VarDecl {
+                            ty: ty.clone(),
+                            items: items.clone(),
+                        })?;
+                    }
+                    ForInit::Expr(e) => {
+                        let _ = self.emit_expr(e)?;
+                    }
+                    ForInit::Empty => {}
+                }
+                let header_lbl = self.spv.alloc();
+                let body_lbl = self.spv.alloc();
+                let cont_lbl = self.spv.alloc();
+                let merge_lbl = self.spv.alloc();
+
+                push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+                push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
+                if let Some(c) = cond {
+                    let cv = self.emit_expr(c)?;
+                    let cb = self.coerce_val(cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                    push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cb.id, body_lbl, merge_lbl],
+                    );
+                } else {
+                    push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
+                }
+
+                self.loop_stack.push(LoopCtx {
+                    cont_label: cont_lbl,
+                    break_label: merge_lbl,
+                });
+                push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
+                self.terminated = false;
+                self.emit_stmt(body)?;
+                if !self.terminated {
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                }
+                self.loop_stack.pop();
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+                self.terminated = false;
+                if let Some(st) = step {
+                    let _ = self.emit_expr(st)?;
+                }
+                push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                self.terminated = false;
+                self.scopes.pop();
+                Ok(())
+            }
+            Stmt::While {
+                cond, body, span, ..
+            } => self.emit_stmt(&Stmt::For {
+                unroll: false,
+                init: ForInit::Empty,
+                cond: Some(cond.clone()),
+                step: None,
+                body: body.clone(),
+                span: *span,
+            }),
+            Stmt::DoWhile { body, cond, span } => {
+                let header_lbl = self.spv.alloc();
+                let body_lbl = self.spv.alloc();
+                let cont_lbl = self.spv.alloc();
+                let merge_lbl = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+                push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
+                push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
+
+                self.loop_stack.push(LoopCtx {
+                    cont_label: cont_lbl,
+                    break_label: merge_lbl,
+                });
+                push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
+                self.terminated = false;
+                self.emit_stmt(body)?;
+                if !self.terminated {
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                }
+                self.loop_stack.pop();
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+                self.terminated = false;
+                let cv = self.emit_expr(cond)?;
+                let cb = self.coerce_val(cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[cb.id, header_lbl, merge_lbl],
+                );
+                push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                self.terminated = false;
+                Ok(())
+            }
+            Stmt::Switch {
+                expr, cases, span, ..
+            } => {
+                let sv = self.emit_expr(expr)?;
+                let si = self.coerce_val(sv, &Ty::Scalar(ScalarTy::Uint), *span)?;
+                let merge_lbl = self.spv.alloc();
+                let mut case_lbls = Vec::with_capacity(cases.len());
+                let mut default_lbl = merge_lbl;
+                let mut switch_ops = vec![si.id, merge_lbl];
+                for (val_opt, _) in cases {
+                    let lbl = self.spv.alloc();
+                    case_lbls.push(lbl);
+                    if let Some(cv) = val_opt {
+                        switch_ops.push(*cv as u32);
+                        switch_ops.push(lbl);
+                    } else {
+                        default_lbl = lbl;
+                    }
+                }
+                switch_ops[1] = default_lbl;
+                push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                push_inst(&mut self.fn_body, OP_SWITCH, &switch_ops);
+
+                self.switch_break_stack.push(merge_lbl);
+                for (i, (_, stmts)) in cases.iter().enumerate() {
+                    push_inst(&mut self.fn_body, OP_LABEL, &[case_lbls[i]]);
+                    self.terminated = false;
+                    for st in stmts {
+                        if self.terminated {
+                            break;
+                        }
+                        self.emit_stmt(st)?;
+                    }
+                    if !self.terminated {
+                        let next_lbl = case_lbls.get(i + 1).copied().unwrap_or(merge_lbl);
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[next_lbl]);
+                    }
+                }
+                self.switch_break_stack.pop();
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                self.terminated = false;
+                Ok(())
+            }
+            Stmt::Break(_) => {
+                let target = self
+                    .switch_break_stack
+                    .last()
+                    .copied()
+                    .or_else(|| self.loop_stack.last().map(|l| l.break_label));
+                if let Some(lbl) = target {
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[lbl]);
+                    self.terminated = true;
+                }
+                Ok(())
+            }
+            Stmt::Continue(_) => {
+                if let Some(l) = self.loop_stack.last() {
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[l.cont_label]);
+                    self.terminated = true;
+                }
+                Ok(())
+            }
+            Stmt::Return(val_opt, span) => {
+                if let Some((ptr, ret_ty, merge_lbl)) = self.inline_ret_slot.clone() {
+                    if let Some(e) = val_opt {
+                        let v = self.emit_expr(e)?;
+                        let c = self.coerce_val(v, &ret_ty, *span)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[ptr, c.id]);
+                    }
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                    self.terminated = true;
+                } else {
+                    push_inst(&mut self.fn_body, OP_RETURN, &[]);
+                    self.terminated = true;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // ========================================================================
+    // LValues & Expressions
+    // ========================================================================
+
+    fn emit_init_expr(&mut self, target_ty: &Ty, e: &Expr) -> Result<Val, HlslCompileError> {
+        if let ExprKind::InitList(elems) = &e.kind {
+            return self.construct_from_list(target_ty, elems, e.span);
+        }
+        let v = self.emit_expr(e)?;
+        self.coerce_val(v, target_ty, e.span)
+    }
+
+    fn construct_from_list(
+        &mut self,
+        target_ty: &Ty,
+        elems: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        match target_ty {
+            Ty::Struct(sname) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .map(|s| s.fields.clone())
+                    .ok_or_else(|| {
+                        err(
+                            self.source_name,
+                            span,
+                            "X3000",
+                            format!("unknown struct `{sname}`"),
+                        )
+                    })?;
+                let spv_ty = self.spv_type(target_ty, false)?;
+                let mut flat_ids = Vec::with_capacity(fields.len());
+                let mut ei = 0usize;
+                for f in &fields {
+                    if let Some(expr) = elems.get(ei) {
+                        ei += 1;
+                        let fv = self.emit_init_expr(&f.ty, expr)?;
+                        flat_ids.push(fv.id);
+                    } else {
+                        let ft = self.spv_type(&f.ty, false)?;
+                        flat_ids.push(self.spv.const_null(ft));
+                    }
+                }
+                let id = self.spv.alloc();
+                let mut ops = vec![spv_ty, id];
+                ops.extend_from_slice(&flat_ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id,
+                    ty: target_ty.clone(),
+                })
+            }
+            Ty::Array(elem_ty, n) => {
+                let spv_ty = self.spv_type(target_ty, false)?;
+                let mut ids = Vec::with_capacity(*n);
+                for i in 0..*n {
+                    if let Some(expr) = elems.get(i) {
+                        ids.push(self.emit_init_expr(elem_ty, expr)?.id);
+                    } else {
+                        let et = self.spv_type(elem_ty, false)?;
+                        ids.push(self.spv.const_null(et));
+                    }
+                }
+                let id = self.spv.alloc();
+                let mut ops = vec![spv_ty, id];
+                ops.extend_from_slice(&ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id,
+                    ty: target_ty.clone(),
+                })
+            }
+            Ty::Vec(s, n) => {
+                let mut scalar_ids = Vec::with_capacity(*n as usize);
+                for expr in elems {
+                    let v = self.emit_expr(expr)?;
+                    if let Some((_, vn)) = vec_elem_ty(&v.ty) {
+                        let cv = self.coerce_scalar(v, *s)?;
+                        if vn == 1 {
+                            scalar_ids.push(cv.id);
+                        } else {
+                            let es = self.scalar_spv(*s);
+                            for k in 0..vn {
+                                let cid = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[es, cid, cv.id, k as u32],
+                                );
+                                scalar_ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                if scalar_ids.len() == 1 && *n > 1 {
+                    let only = scalar_ids[0];
+                    scalar_ids.resize(*n as usize, only);
+                }
+                let zero = self.scalar_zero(*s);
+                while scalar_ids.len() < *n as usize {
+                    scalar_ids.push(zero);
+                }
+                scalar_ids.truncate(*n as usize);
+                let spv_ty = self.spv_type(target_ty, false)?;
+                let id = self.spv.alloc();
+                let mut ops = vec![spv_ty, id];
+                ops.extend_from_slice(&scalar_ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id,
+                    ty: target_ty.clone(),
+                })
+            }
+            Ty::Scalar(_) => {
+                if let Some(first) = elems.first() {
+                    let v = self.emit_expr(first)?;
+                    self.coerce_val(v, target_ty, span)
+                } else {
+                    let spv_ty = self.spv_type(target_ty, false)?;
+                    Ok(Val {
+                        id: self.spv.const_null(spv_ty),
+                        ty: target_ty.clone(),
+                    })
+                }
+            }
+            _ => {
+                let spv_ty = self.spv_type(target_ty, false)?;
+                Ok(Val {
+                    id: self.spv.const_null(spv_ty),
+                    ty: target_ty.clone(),
+                })
+            }
+        }
+    }
+
+    fn emit_lvalue(&mut self, e: &Expr) -> Result<LValue, HlslCompileError> {
+        match &e.kind {
+            ExprKind::Ident(name) => {
+                if let Some(lv) = self.lookup_var(name) {
+                    if let Some(is_prim) = lv.mesh_out_arr {
+                        return Ok(LValue::MeshOutArray { is_prim });
+                    }
+                    return Ok(LValue::Ptr {
+                        id: lv.ptr_id,
+                        ty: lv.ty,
+                        sc: lv.sc,
+                    });
+                }
+                if let Some((var_id, ty, sc)) = self.groupshared_vars.get(name).cloned() {
+                    return Ok(LValue::Ptr { id: var_id, ty, sc });
+                }
+                if let Some((cb_var, midx, ty)) = self.cbuffer_field_map.get(name).cloned() {
+                    let m_id = self.spv.const_u32(midx);
+                    let pt = self.spv_type(&ty, true)?;
+                    let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                    let ac = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_ty, ac, cb_var, m_id],
+                    );
+                    return Ok(LValue::Ptr {
+                        id: ac,
+                        ty,
+                        sc: SC_UNIFORM,
+                    });
+                }
+                Err(err(
+                    self.source_name,
+                    e.span,
+                    "X3004",
+                    format!("undeclared identifier `{name}`"),
+                ))
+            }
+            ExprKind::Index(base, idx_expr) => {
+                if let ExprKind::Ident(rname) = &base.kind {
+                    if let Some(ResourceBindingInfo::RwTexture2D { var_id, elem_ty }) =
+                        self.resources.get(rname).cloned()
+                    {
+                        let c2 = self.emit_expr(idx_expr)?;
+                        let c2i = self.coerce_val(c2, &Ty::Vec(ScalarTy::Int, 2), idx_expr.span)?;
+                        return Ok(LValue::ImageElem {
+                            img_var: var_id,
+                            elem_ty,
+                            coord_id: c2i.id,
+                        });
+                    }
+                }
+                let idx_v = self.emit_expr(idx_expr)?;
+                let idx_u = self.coerce_val(idx_v, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+                if let ExprKind::Ident(rname) = &base.kind {
+                    if let Some(ResourceBindingInfo::StructuredBuf {
+                        var_id, elem_ty, ..
+                    }) = self.resources.get(rname).cloned()
+                    {
+                        let zero = self.spv.const_u32(0);
+                        let et = self.spv_type(&elem_ty, true)?;
+                        let ptr_ty = self.spv.t_ptr(SC_STORAGE_BUFFER, et);
+                        let ac = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_ty, ac, var_id, zero, idx_u.id],
+                        );
+                        return Ok(LValue::Ptr {
+                            id: ac,
+                            ty: elem_ty,
+                            sc: SC_STORAGE_BUFFER,
+                        });
+                    }
+                }
+                let base_lv = self.emit_lvalue(base)?;
+                match base_lv {
+                    LValue::MeshOutArray { is_prim } => Ok(LValue::MeshOutElem {
+                        is_prim,
+                        idx_id: idx_u.id,
+                    }),
+                    LValue::Ptr { id, ty, sc } => match ty {
+                        Ty::Array(elem, _) => {
+                            let layout = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER);
+                            let et = self.spv_type(&elem, layout)?;
+                            let ptr_ty = self.spv.t_ptr(sc, et);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, id, idx_u.id],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: *elem,
+                                sc,
+                            })
+                        }
+                        Ty::Vec(s, _) => {
+                            let es = self.scalar_spv(s);
+                            let ptr_ty = self.spv.t_ptr(sc, es);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, id, idx_u.id],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: Ty::Scalar(s),
+                                sc,
+                            })
+                        }
+                        Ty::Mat { elem, rows, .. } => {
+                            let col_ty = Ty::Vec(elem, rows);
+                            let ct = self.spv_type(&col_ty, false)?;
+                            let ptr_ty = self.spv.t_ptr(sc, ct);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, id, idx_u.id],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: col_ty,
+                                sc,
+                            })
+                        }
+                        other => Err(err(
+                            self.source_name,
+                            e.span,
+                            "X3018",
+                            format!("cannot index type `{other:?}`"),
+                        )),
+                    },
+                    other => Err(err(
+                        self.source_name,
+                        e.span,
+                        "X3018",
+                        format!("cannot index lvalue `{other:?}`"),
+                    )),
+                }
+            }
+            ExprKind::Member(base, field) => {
+                // Handle cbuffer name.field syntax.
+                if let ExprKind::Ident(bname) = &base.kind {
+                    if let Some(ResourceBindingInfo::CBuffer { var_id, fields }) =
+                        self.resources.get(bname).cloned()
+                    {
+                        if let Some((_, ty, midx)) = fields.iter().find(|(n, _, _)| n == field) {
+                            let m_id = self.spv.const_u32(*midx);
+                            let pt = self.spv_type(ty, true)?;
+                            let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, var_id, m_id],
+                            );
+                            return Ok(LValue::Ptr {
+                                id: ac,
+                                ty: ty.clone(),
+                                sc: SC_UNIFORM,
+                            });
+                        }
+                    }
+                }
+                let base_lv = self.emit_lvalue(base)?;
+                match base_lv {
+                    LValue::MeshOutElem { is_prim, idx_id } => {
+                        let list = if is_prim {
+                            self.mesh_prim_fields.clone()
+                        } else {
+                            self.mesh_vert_fields.clone()
+                        };
+                        let f = list.iter().find(|m| m.name == *field).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("unknown mesh output field `{field}`"),
+                            )
+                        })?;
+                        if f.is_position {
+                            let v4 = self.spv.t_vec(self.spv.t_f32, 4);
+                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, v4);
+                            let c0 = self.spv.const_u32(0);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, f.var_id, idx_id, c0],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: Ty::Vec(ScalarTy::Float, 4),
+                                sc: SC_OUTPUT,
+                            })
+                        } else {
+                            let et = self.spv_type(&f.ty, false)?;
+                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, f.var_id, idx_id],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: f.ty.clone(),
+                                sc: SC_OUTPUT,
+                            })
+                        }
+                    }
+                    LValue::Ptr { id, ty, sc } => match ty {
+                        Ty::Struct(sname) => {
+                            let fields = self
+                                .structs
+                                .get(&sname)
+                                .map(|s| s.fields.clone())
+                                .ok_or_else(|| {
+                                    err(
+                                        self.source_name,
+                                        e.span,
+                                        "X3000",
+                                        format!("unknown struct `{sname}`"),
+                                    )
+                                })?;
+                            let (midx, f) = fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, fi)| fi.name == *field)
+                                .ok_or_else(|| {
+                                    err(
+                                        self.source_name,
+                                        e.span,
+                                        "X3018",
+                                        format!("struct `{sname}` has no field `{field}`"),
+                                    )
+                                })?;
+                            let layout = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER);
+                            let ft = self.spv_type(&f.ty, layout)?;
+                            let ptr_ty = self.spv.t_ptr(sc, ft);
+                            let m_id = self.spv.const_u32(midx as u32);
+                            let ac = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_ty, ac, id, m_id]);
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty: f.ty.clone(),
+                                sc,
+                            })
+                        }
+                        Ty::Vec(s, n) => {
+                            let comps = parse_swizzle(field, n).ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    e.span,
+                                    "X3018",
+                                    format!("invalid swizzle `{field}`"),
+                                )
+                            })?;
+                            if comps.len() == 1 {
+                                let es = self.scalar_spv(s);
+                                let ptr_ty = self.spv.t_ptr(sc, es);
+                                let ci = self.spv.const_u32(comps[0] as u32);
+                                let ac = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_ty, ac, id, ci],
+                                );
+                                Ok(LValue::Ptr {
+                                    id: ac,
+                                    ty: Ty::Scalar(s),
+                                    sc,
+                                })
+                            } else {
+                                Ok(LValue::Swizzle {
+                                    ptr_id: id,
+                                    vec_ty: Ty::Vec(s, n),
+                                    comps,
+                                })
+                            }
+                        }
+                        other => Err(err(
+                            self.source_name,
+                            e.span,
+                            "X3018",
+                            format!("cannot access field `{field}` on `{other:?}`"),
+                        )),
+                    },
+                    other => Err(err(
+                        self.source_name,
+                        e.span,
+                        "X3018",
+                        format!("cannot access field `{field}` on `{other:?}`"),
+                    )),
+                }
+            }
+            _ => Err(err(
+                self.source_name,
+                e.span,
+                "X3025",
+                "expression is not assignable",
+            )),
+        }
+    }
+
+    fn load_lvalue(&mut self, lv: &LValue) -> Result<Val, HlslCompileError> {
+        match lv {
+            LValue::Ptr { id, ty, sc } => {
+                let layout = matches!(*sc, SC_UNIFORM | SC_STORAGE_BUFFER);
+                let spv_ty = self.spv_type(ty, layout)?;
+                let out = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, out, *id]);
+                // Normalize laid-out struct values to non-layout type when needed.
+                if layout && matches!(ty, Ty::Struct(_) | Ty::Array(_, _)) {
+                    let clean_ty = self.spv_type(ty, false)?;
+                    if clean_ty != spv_ty {
+                        let norm = self.copy_layout_to_plain(out, ty)?;
+                        return Ok(Val {
+                            id: norm,
+                            ty: ty.clone(),
+                        });
+                    }
+                }
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
+            LValue::Swizzle {
+                ptr_id,
+                vec_ty,
+                comps,
+                ..
+            } => {
+                let vt = self.spv_type(vec_ty, false)?;
+                let loaded = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[vt, loaded, *ptr_id]);
+                let (s, _) = vec_elem_ty(vec_ty).unwrap_or((ScalarTy::Float, 4));
+                self.apply_swizzle(
+                    Val {
+                        id: loaded,
+                        ty: vec_ty.clone(),
+                    },
+                    s,
+                    comps,
+                )
+            }
+            LValue::ImageElem {
+                img_var,
+                elem_ty,
+                coord_id,
+            } => {
+                let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                let v4_ty = Ty::Vec(sk, 4);
+                let v4_spv = self.spv_type(&v4_ty, false)?;
+                let img_spv = self.spv.t_image(
+                    self.scalar_spv(sk),
+                    DIM_2D,
+                    2,
+                    match sk {
+                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                        _ => IMAGE_FORMAT_RGBA32F,
+                    },
+                );
+                let img_val = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IMAGE_READ,
+                    &[v4_spv, out, img_val, *coord_id],
+                );
+                self.coerce_val(Val { id: out, ty: v4_ty }, elem_ty, Span::new(1, 1))
+            }
+            _ => Err(err(
+                self.source_name,
+                Span::new(1, 1),
+                "X3025",
+                "cannot read write-only mesh output array",
+            )),
+        }
+    }
+
+    fn copy_layout_to_plain(&mut self, val_id: u32, ty: &Ty) -> Result<u32, HlslCompileError> {
+        match ty {
+            Ty::Struct(sname) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                let mut fids = Vec::with_capacity(fields.len());
+                for (i, f) in fields.iter().enumerate() {
+                    let ft_lay = self.spv_type(&f.ty, true)?;
+                    let ex = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[ft_lay, ex, val_id, i as u32],
+                    );
+                    let plain = self.copy_layout_to_plain(ex, &f.ty)?;
+                    fids.push(plain);
+                }
+                let pt = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![pt, out];
+                ops.extend_from_slice(&fids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out)
+            }
+            Ty::Array(elem, n) => {
+                let mut eids = Vec::with_capacity(*n);
+                for i in 0..*n {
+                    let et_lay = self.spv_type(elem, true)?;
+                    let ex = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[et_lay, ex, val_id, i as u32],
+                    );
+                    eids.push(self.copy_layout_to_plain(ex, elem)?);
+                }
+                let pt = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![pt, out];
+                ops.extend_from_slice(&eids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out)
+            }
+            _ => Ok(val_id),
+        }
+    }
+
+    fn copy_plain_to_layout(&mut self, val_id: u32, ty: &Ty) -> Result<u32, HlslCompileError> {
+        match ty {
+            Ty::Struct(sname) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                let mut fids = Vec::with_capacity(fields.len());
+                for (i, f) in fields.iter().enumerate() {
+                    let ft_plain = self.spv_type(&f.ty, false)?;
+                    let ex = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[ft_plain, ex, val_id, i as u32],
+                    );
+                    fids.push(self.copy_plain_to_layout(ex, &f.ty)?);
+                }
+                let lt = self.spv_type(ty, true)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![lt, out];
+                ops.extend_from_slice(&fids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out)
+            }
+            Ty::Array(elem, n) => {
+                let mut eids = Vec::with_capacity(*n);
+                for i in 0..*n {
+                    let et_plain = self.spv_type(elem, false)?;
+                    let ex = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[et_plain, ex, val_id, i as u32],
+                    );
+                    eids.push(self.copy_plain_to_layout(ex, elem)?);
+                }
+                let lt = self.spv_type(ty, true)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![lt, out];
+                ops.extend_from_slice(&eids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out)
+            }
+            _ => Ok(val_id),
+        }
+    }
+
+    fn store_lvalue(&mut self, lv: &LValue, val: Val, span: Span) -> Result<(), HlslCompileError> {
+        match lv {
+            LValue::Ptr { id, ty, sc } => {
+                let layout = matches!(*sc, SC_UNIFORM | SC_STORAGE_BUFFER);
+                let coerced = self.coerce_val(val, ty, span)?;
+                let store_id = if layout && matches!(ty, Ty::Struct(_) | Ty::Array(_, _)) {
+                    self.copy_plain_to_layout(coerced.id, ty)?
+                } else {
+                    coerced.id
+                };
+                push_inst(&mut self.fn_body, OP_STORE, &[*id, store_id]);
+                Ok(())
+            }
+            LValue::Swizzle {
+                ptr_id,
+                vec_ty,
+                comps,
+                ..
+            } => {
+                let (s, n) = vec_elem_ty(vec_ty).unwrap_or((ScalarTy::Float, 4));
+                let target_rhs_ty = make_vec_ty(s, comps.len() as u8);
+                let rhs = self.coerce_val(val, &target_rhs_ty, span)?;
+                let vt = self.spv_type(vec_ty, false)?;
+                let mut cur = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[vt, cur, *ptr_id]);
+                let es = self.scalar_spv(s);
+                for (k, &dst_lane) in comps.iter().enumerate() {
+                    let elem = if comps.len() == 1 {
+                        rhs.id
+                    } else {
+                        let ex = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[es, ex, rhs.id, k as u32],
+                        );
+                        ex
+                    };
+                    let next = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_INSERT,
+                        &[vt, next, elem, cur, dst_lane as u32],
+                    );
+                    cur = next;
+                }
+                let _ = n;
+                push_inst(&mut self.fn_body, OP_STORE, &[*ptr_id, cur]);
+                Ok(())
+            }
+            LValue::MeshOutElem { is_prim, idx_id } => {
+                let list = if *is_prim {
+                    self.mesh_prim_fields.clone()
+                } else {
+                    self.mesh_vert_fields.clone()
+                };
+                if matches!(val.ty, Ty::Struct(_)) {
+                    for (fi, f) in list.iter().enumerate() {
+                        let src_spv = self.spv_type(&f.src_ty, false)?;
+                        let fval_id = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[src_spv, fval_id, val.id, fi as u32],
+                        );
+                        let fval = Val {
+                            id: fval_id,
+                            ty: f.src_ty.clone(),
+                        };
+                        if f.is_position {
+                            let c = self.coerce_val(fval, &Ty::Vec(ScalarTy::Float, 4), span)?;
+                            let v4 = self.spv.t_vec(self.spv.t_f32, 4);
+                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, v4);
+                            let c0 = self.spv.const_u32(0);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, f.var_id, *idx_id, c0],
+                            );
+                            push_inst(&mut self.fn_body, OP_STORE, &[ac, c.id]);
+                        } else {
+                            let c = self.coerce_val(fval, &f.ty, span)?;
+                            let et = self.spv_type(&f.ty, false)?;
+                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, f.var_id, *idx_id],
+                            );
+                            push_inst(&mut self.fn_body, OP_STORE, &[ac, c.id]);
+                        }
+                    }
+                    Ok(())
+                } else if let Some(first) = list.first() {
+                    let c = self.coerce_val(val, &first.ty, span)?;
+                    let et = self.spv_type(&first.ty, false)?;
+                    let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
+                    let ac = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_ty, ac, first.var_id, *idx_id],
+                    );
+                    push_inst(&mut self.fn_body, OP_STORE, &[ac, c.id]);
+                    Ok(())
+                } else {
+                    Ok(())
+                }
+            }
+            LValue::ImageElem {
+                img_var,
+                elem_ty,
+                coord_id,
+            } => {
+                let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                let v4_ty = Ty::Vec(sk, 4);
+                let rhs = self.coerce_val(val, &v4_ty, span)?;
+                let img_spv = self.spv.t_image(
+                    self.scalar_spv(sk),
+                    DIM_2D,
+                    2,
+                    match sk {
+                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                        _ => IMAGE_FORMAT_RGBA32F,
+                    },
+                );
+                let img_val = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IMAGE_WRITE,
+                    &[img_val, *coord_id, rhs.id],
+                );
+                Ok(())
+            }
+            LValue::MeshOutArray { .. } => Err(err(
+                self.source_name,
+                span,
+                "X3025",
+                "cannot assign directly to mesh output array",
+            )),
+        }
+    }
+
+    fn apply_swizzle(
+        &mut self,
+        base: Val,
+        s: ScalarTy,
+        comps: &[u8],
+    ) -> Result<Val, HlslCompileError> {
+        let es = self.scalar_spv(s);
+        if comps.len() == 1 {
+            let id = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_COMPOSITE_EXTRACT,
+                &[es, id, base.id, comps[0] as u32],
+            );
+            Ok(Val {
+                id,
+                ty: Ty::Scalar(s),
+            })
+        } else {
+            let out_ty = Ty::Vec(s, comps.len() as u8);
+            let out_spv = self.spv_type(&out_ty, false)?;
+            let id = self.spv.alloc();
+            let mut ops = vec![out_spv, id, base.id, base.id];
+            for &c in comps {
+                ops.push(c as u32);
+            }
+            push_inst(&mut self.fn_body, OP_VECTOR_SHUFFLE, &ops);
+            Ok(Val { id, ty: out_ty })
+        }
+    }
+
+    fn emit_expr(&mut self, e: &Expr) -> Result<Val, HlslCompileError> {
+        match &e.kind {
+            ExprKind::BoolLit(b) => Ok(Val {
+                id: self.spv.const_bool(*b),
+                ty: Ty::Scalar(ScalarTy::Bool),
+            }),
+            ExprKind::IntLit(v) => Ok(Val {
+                id: self.spv.const_i32(*v as i32),
+                ty: Ty::Scalar(ScalarTy::Int),
+            }),
+            ExprKind::UintLit(v) => Ok(Val {
+                id: self.spv.const_u32(*v as u32),
+                ty: Ty::Scalar(ScalarTy::Uint),
+            }),
+            ExprKind::FloatLit(v) => Ok(Val {
+                id: self.spv.const_f32(*v),
+                ty: Ty::Scalar(ScalarTy::Float),
+            }),
+            ExprKind::Ident(name) => {
+                if let Some(c) = dxr_builtin_const_u32(name) {
+                    return Ok(Val {
+                        id: self.spv.const_u32(c),
+                        ty: Ty::Scalar(ScalarTy::Uint),
+                    });
+                }
+                if let Some(&cv) = self.const_eval_ints.get(name) {
+                    return Ok(Val {
+                        id: self.spv.const_u32(cv as u32),
+                        ty: Ty::Scalar(ScalarTy::Uint),
+                    });
+                }
+                let lv = self.emit_lvalue(e)?;
+                self.load_lvalue(&lv)
+            }
+            ExprKind::InitList(elems) => self.construct_from_list(
+                &Ty::Vec(ScalarTy::Float, elems.len().clamp(1, 4) as u8),
+                elems,
+                e.span,
+            ),
+            ExprKind::Cast(ty, inner) => {
+                if matches!(&inner.kind, ExprKind::IntLit(0) | ExprKind::UintLit(0))
+                    && matches!(ty, Ty::Struct(_) | Ty::Array(_, _))
+                {
+                    let spv_ty = self.spv_type(ty, false)?;
+                    return Ok(Val {
+                        id: self.spv.const_null(spv_ty),
+                        ty: ty.clone(),
+                    });
+                }
+                let v = self.emit_expr(inner)?;
+                self.coerce_val(v, ty, e.span)
+            }
+            ExprKind::Construct(ty, args) => self.construct_from_list(ty, args, e.span),
+            ExprKind::Comma(exprs) => {
+                let mut last = Val {
+                    id: self.spv.const_u32(0),
+                    ty: Ty::Scalar(ScalarTy::Void),
+                };
+                for x in exprs {
+                    last = self.emit_expr(x)?;
+                }
+                Ok(last)
+            }
+            ExprKind::Member(base, field) => {
+                if let ExprKind::Ident(bname) = &base.kind {
+                    if self.resources.contains_key(bname) {
+                        let lv = self.emit_lvalue(e)?;
+                        return self.load_lvalue(&lv);
+                    }
+                }
+                let bv = self.emit_expr(base)?;
+                match &bv.ty {
+                    Ty::Vec(s, n) => {
+                        let s = *s;
+                        let comps = parse_swizzle(field, *n).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("invalid swizzle `{field}`"),
+                            )
+                        })?;
+                        self.apply_swizzle(bv, s, &comps)
+                    }
+                    Ty::Scalar(s) => {
+                        let comps = parse_swizzle(field, 1).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("invalid scalar swizzle `{field}`"),
+                            )
+                        })?;
+                        let vec_ty = Ty::Vec(*s, comps.len() as u8);
+                        if comps.len() == 1 {
+                            Ok(bv)
+                        } else {
+                            let vt = self.spv_type(&vec_ty, false)?;
+                            let id = self.spv.alloc();
+                            let mut ops = vec![vt, id];
+                            ops.resize(2 + comps.len(), bv.id);
+                            push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                            Ok(Val { id, ty: vec_ty })
+                        }
+                    }
+                    Ty::Struct(sname) => {
+                        let fields = self
+                            .structs
+                            .get(sname)
+                            .map(|s| s.fields.clone())
+                            .ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    e.span,
+                                    "X3000",
+                                    format!("unknown struct `{sname}`"),
+                                )
+                            })?;
+                        let (idx, f) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, fi)| fi.name == *field)
+                            .ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    e.span,
+                                    "X3018",
+                                    format!("struct `{sname}` has no field `{field}`"),
+                                )
+                            })?;
+                        let ft = self.spv_type(&f.ty, false)?;
+                        let id = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[ft, id, bv.id, idx as u32],
+                        );
+                        Ok(Val {
+                            id,
+                            ty: f.ty.clone(),
+                        })
+                    }
+                    other => Err(err(
+                        self.source_name,
+                        e.span,
+                        "X3018",
+                        format!("cannot read field `{field}` from `{other:?}`"),
+                    )),
+                }
+            }
+            ExprKind::Index(base, idx_expr) => {
+                if let ExprKind::Ident(rname) = &base.kind {
+                    if self.resources.contains_key(rname) {
+                        let lv = self.emit_lvalue(e)?;
+                        return self.load_lvalue(&lv);
+                    }
+                }
+                if let Ok(lv) = self.emit_lvalue(e) {
+                    if matches!(lv, LValue::Ptr { .. }) {
+                        return self.load_lvalue(&lv);
+                    }
+                }
+                let bv = self.emit_expr(base)?;
+                let iv = self.emit_expr(idx_expr)?;
+                let iu = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+                let ptr = self.alloc_local_var(&bv.ty)?;
+                push_inst(&mut self.fn_body, OP_STORE, &[ptr, bv.id]);
+                let elem_ty = match &bv.ty {
+                    Ty::Array(el, _) => (**el).clone(),
+                    Ty::Vec(s, _) => Ty::Scalar(*s),
+                    Ty::Mat { elem, rows, .. } => Ty::Vec(*elem, *rows),
+                    other => {
+                        return Err(err(
+                            self.source_name,
+                            e.span,
+                            "X3018",
+                            format!("cannot index `{other:?}`"),
+                        ))
+                    }
+                };
+                let et = self.spv_type(&elem_ty, false)?;
+                let pt = self.spv.t_ptr(SC_FUNCTION, et);
+                let ac = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[pt, ac, ptr, iu.id]);
+                let out = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[et, out, ac]);
+                Ok(Val {
+                    id: out,
+                    ty: elem_ty,
+                })
+            }
+            ExprKind::Unary(op, inner) => match op {
+                UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
+                    let lv = self.emit_lvalue(inner)?;
+                    let cur = self.load_lvalue(&lv)?;
+                    let sk = cur.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+                    let one = match sk {
+                        ScalarTy::Float => Val {
+                            id: self.spv.const_f32(1.0),
+                            ty: Ty::Scalar(ScalarTy::Float),
+                        },
+                        ScalarTy::Int => Val {
+                            id: self.spv.const_i32(1),
+                            ty: Ty::Scalar(ScalarTy::Int),
+                        },
+                        _ => Val {
+                            id: self.spv.const_u32(1),
+                            ty: Ty::Scalar(ScalarTy::Uint),
+                        },
+                    };
+                    let bop = if matches!(op, UnaryOp::PreInc | UnaryOp::PostInc) {
+                        BinaryOp::Add
+                    } else {
+                        BinaryOp::Sub
+                    };
+                    let next = self.emit_binary(bop, cur.clone(), one, e.span)?;
+                    self.store_lvalue(&lv, next.clone(), e.span)?;
+                    if matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
+                        Ok(next)
+                    } else {
+                        Ok(cur)
+                    }
+                }
+                UnaryOp::Pos => self.emit_expr(inner),
+                UnaryOp::Neg => {
+                    let v = self.emit_expr(inner)?;
+                    let spv_ty = self.spv_type(&v.ty, false)?;
+                    let out = self.spv.alloc();
+                    let opc = if v.ty.scalar_kind() == Some(ScalarTy::Float) {
+                        OP_F_NEGATE
+                    } else {
+                        OP_S_NEGATE
+                    };
+                    push_inst(&mut self.fn_body, opc, &[spv_ty, out, v.id]);
+                    Ok(Val { id: out, ty: v.ty })
+                }
+                UnaryOp::LogNot => {
+                    let v = self.emit_expr(inner)?;
+                    let vb = self.coerce_scalar(v, ScalarTy::Bool)?;
+                    let spv_ty = self.spv_type(&vb.ty, false)?;
+                    let out = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_LOGICAL_NOT, &[spv_ty, out, vb.id]);
+                    Ok(Val { id: out, ty: vb.ty })
+                }
+                UnaryOp::BitNot => {
+                    let v = self.emit_expr(inner)?;
+                    let spv_ty = self.spv_type(&v.ty, false)?;
+                    let out = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_NOT, &[spv_ty, out, v.id]);
+                    Ok(Val { id: out, ty: v.ty })
+                }
+            },
+            ExprKind::Binary(op, lhs_e, rhs_e) => {
+                let lv = self.emit_expr(lhs_e)?;
+                let rv = self.emit_expr(rhs_e)?;
+                self.emit_binary(*op, lv, rv, e.span)
+            }
+            ExprKind::Ternary(cond_e, t_e, f_e) => {
+                let cv = self.emit_expr(cond_e)?;
+                let (_, cn) = vec_elem_ty(&cv.ty).unwrap_or((ScalarTy::Bool, 1));
+                let cb = self.coerce_scalar(cv, ScalarTy::Bool)?;
+                let tv = self.emit_expr(t_e)?;
+                let fv = self.emit_expr(f_e)?;
+                let (ts, tn) = vec_elem_ty(&tv.ty).unwrap_or((ScalarTy::Float, 1));
+                let (fs, fn_) = vec_elem_ty(&fv.ty).unwrap_or((ScalarTy::Float, 1));
+                let res_s = common_scalar(ts, fs);
+                let res_n = tn.max(fn_).max(cn);
+                let res_ty = if matches!(tv.ty, Ty::Struct(_)) {
+                    tv.ty.clone()
+                } else {
+                    make_vec_ty(res_s, res_n)
+                };
+                let t2 = self.coerce_val(tv, &res_ty, t_e.span)?;
+                let f2 = self.coerce_val(fv, &res_ty, f_e.span)?;
+                let c2 = if cn == 1 && res_n > 1 {
+                    self.coerce_val(cb, &make_vec_ty(ScalarTy::Bool, res_n), cond_e.span)?
+                } else {
+                    cb
+                };
+                let spv_ty = self.spv_type(&res_ty, false)?;
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, out, c2.id, t2.id, f2.id],
+                );
+                Ok(Val {
+                    id: out,
+                    ty: res_ty,
+                })
+            }
+            ExprKind::Assign(op, lhs_e, rhs_e) => {
+                let lv = self.emit_lvalue(lhs_e)?;
+                let rv = self.emit_expr(rhs_e)?;
+                let final_v = if *op == AssignOp::Set {
+                    rv
+                } else {
+                    let cur = self.load_lvalue(&lv)?;
+                    let bop = match op {
+                        AssignOp::Add => BinaryOp::Add,
+                        AssignOp::Sub => BinaryOp::Sub,
+                        AssignOp::Mul => BinaryOp::Mul,
+                        AssignOp::Div => BinaryOp::Div,
+                        AssignOp::Rem => BinaryOp::Rem,
+                        AssignOp::And => BinaryOp::BitAnd,
+                        AssignOp::Or => BinaryOp::BitOr,
+                        AssignOp::Xor => BinaryOp::BitXor,
+                        AssignOp::Shl => BinaryOp::Shl,
+                        AssignOp::Shr => BinaryOp::Shr,
+                        AssignOp::Set => unreachable!(),
+                    };
+                    self.emit_binary(bop, cur, rv, e.span)?
+                };
+                self.store_lvalue(&lv, final_v.clone(), e.span)?;
+                Ok(final_v)
+            }
+            ExprKind::Call(name, args) => self.emit_call(name, args, e.span),
+            ExprKind::MethodCall(recv, method, args) => {
+                self.emit_method_call(recv, method, args, e.span)
+            }
+            ExprKind::TemplatedMethodCall(recv, method, _, args) => {
+                self.emit_method_call(recv, method, args, e.span)
+            }
+        }
+    }
+
+    fn emit_binary(
+        &mut self,
+        op: BinaryOp,
+        l: Val,
+        r: Val,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        // Matrix/vector multiply support.
+        if op == BinaryOp::Mul {
+            if let (
+                Ty::Mat {
+                    elem, rows, cols, ..
+                },
+                Ty::Vec(_, _),
+            ) = (&l.ty, &r.ty)
+            {
+                let rv = self.coerce_val(r, &Ty::Vec(*elem, *cols), span)?;
+                let out_ty = Ty::Vec(*elem, *rows);
+                let out_spv = self.spv_type(&out_ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_MATRIX_TIMES_VECTOR,
+                    &[out_spv, id, l.id, rv.id],
+                );
+                return Ok(Val { id, ty: out_ty });
+            }
+            if let (
+                Ty::Vec(_, _),
+                Ty::Mat {
+                    elem, rows, cols, ..
+                },
+            ) = (&l.ty, &r.ty)
+            {
+                let lv = self.coerce_val(l, &Ty::Vec(*elem, *rows), span)?;
+                let out_ty = Ty::Vec(*elem, *cols);
+                let out_spv = self.spv_type(&out_ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_VECTOR_TIMES_MATRIX,
+                    &[out_spv, id, lv.id, r.id],
+                );
+                return Ok(Val { id, ty: out_ty });
+            }
+            if let (Ty::Mat { .. }, Ty::Mat { .. }) = (&l.ty, &r.ty) {
+                let out_spv = self.spv_type(&l.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_MATRIX_TIMES_MATRIX,
+                    &[out_spv, id, l.id, r.id],
+                );
+                return Ok(Val { id, ty: l.ty });
+            }
+            if let (Ty::Mat { elem, .. }, Ty::Scalar(_)) = (&l.ty, &r.ty) {
+                let rv = self.coerce_val(r, &Ty::Scalar(*elem), span)?;
+                let out_spv = self.spv_type(&l.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_MATRIX_TIMES_SCALAR,
+                    &[out_spv, id, l.id, rv.id],
+                );
+                return Ok(Val { id, ty: l.ty });
+            }
+            if let (Ty::Vec(es, _), Ty::Scalar(_)) = (&l.ty, &r.ty) {
+                if *es == ScalarTy::Float {
+                    let rv = self.coerce_val(r, &Ty::Scalar(ScalarTy::Float), span)?;
+                    let out_spv = self.spv_type(&l.ty, false)?;
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_VECTOR_TIMES_SCALAR,
+                        &[out_spv, id, l.id, rv.id],
+                    );
+                    return Ok(Val { id, ty: l.ty });
+                }
+            }
+            if let (Ty::Scalar(_), Ty::Vec(es, _)) = (&l.ty, &r.ty) {
+                if *es == ScalarTy::Float {
+                    let lv = self.coerce_val(l, &Ty::Scalar(ScalarTy::Float), span)?;
+                    let out_spv = self.spv_type(&r.ty, false)?;
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_VECTOR_TIMES_SCALAR,
+                        &[out_spv, id, r.id, lv.id],
+                    );
+                    return Ok(Val { id, ty: r.ty });
+                }
+            }
+        }
+
+        let (ls, ln) = vec_elem_ty(&l.ty).unwrap_or((ScalarTy::Float, 1));
+        let (rs, rn) = vec_elem_ty(&r.ty).unwrap_or((ScalarTy::Float, 1));
+        let out_n = ln.max(rn);
+        let cs = common_scalar(ls, rs);
+
+        if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
+            let lb = self.coerce_val(l, &make_vec_ty(ScalarTy::Bool, out_n), span)?;
+            let rb = self.coerce_val(r, &make_vec_ty(ScalarTy::Bool, out_n), span)?;
+            let bt = self.spv_type(&lb.ty, false)?;
+            let id = self.spv.alloc();
+            let opc = if op == BinaryOp::LogAnd {
+                OP_LOGICAL_AND
+            } else {
+                OP_LOGICAL_OR
+            };
+            push_inst(&mut self.fn_body, opc, &[bt, id, lb.id, rb.id]);
+            return Ok(Val { id, ty: lb.ty });
+        }
+
+        let target_op_ty = make_vec_ty(cs, out_n);
+        let lv = self.coerce_val(l, &target_op_ty, span)?;
+        let rv = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            self.coerce_val(r, &make_vec_ty(ScalarTy::Uint, out_n), span)?
+        } else {
+            self.coerce_val(r, &target_op_ty, span)?
+        };
+
+        let is_cmp = matches!(
+            op,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne
+        );
+        let res_ty = if is_cmp {
+            make_vec_ty(ScalarTy::Bool, out_n)
+        } else {
+            target_op_ty
+        };
+        let res_spv = self.spv_type(&res_ty, false)?;
+
+        let opc = match op {
+            BinaryOp::Add => {
+                if cs == ScalarTy::Float {
+                    OP_F_ADD
+                } else {
+                    OP_I_ADD
+                }
+            }
+            BinaryOp::Sub => {
+                if cs == ScalarTy::Float {
+                    OP_F_SUB
+                } else {
+                    OP_I_SUB
+                }
+            }
+            BinaryOp::Mul => {
+                if cs == ScalarTy::Float {
+                    OP_F_MUL
+                } else {
+                    OP_I_MUL
+                }
+            }
+            BinaryOp::Div => match cs {
+                ScalarTy::Float => OP_F_DIV,
+                ScalarTy::Int => OP_S_DIV,
+                _ => OP_U_DIV,
+            },
+            BinaryOp::Rem => match cs {
+                ScalarTy::Float => OP_F_MOD,
+                ScalarTy::Int => OP_S_MOD,
+                _ => OP_U_MOD,
+            },
+            BinaryOp::Shl => OP_SHIFT_LEFT_LOGICAL,
+            BinaryOp::Shr => {
+                if cs == ScalarTy::Int {
+                    OP_SHIFT_RIGHT_ARITHMETIC
+                } else {
+                    OP_SHIFT_RIGHT_LOGICAL
+                }
+            }
+            BinaryOp::BitAnd => OP_BITWISE_AND,
+            BinaryOp::BitOr => OP_BITWISE_OR,
+            BinaryOp::BitXor => OP_BITWISE_XOR,
+            BinaryOp::Eq => match cs {
+                ScalarTy::Float => OP_F_ORD_EQUAL,
+                ScalarTy::Bool => OP_LOGICAL_EQUAL,
+                _ => OP_I_EQUAL,
+            },
+            BinaryOp::Ne => match cs {
+                ScalarTy::Float => OP_F_ORD_NOT_EQUAL,
+                ScalarTy::Bool => OP_LOGICAL_NOT_EQUAL,
+                _ => OP_I_NOT_EQUAL,
+            },
+            BinaryOp::Lt => match cs {
+                ScalarTy::Float => OP_F_ORD_LESS_THAN,
+                ScalarTy::Int => OP_S_LESS_THAN,
+                _ => OP_U_LESS_THAN,
+            },
+            BinaryOp::Le => match cs {
+                ScalarTy::Float => OP_F_ORD_LESS_THAN_EQUAL,
+                ScalarTy::Int => OP_S_LESS_THAN_EQUAL,
+                _ => OP_U_LESS_THAN_EQUAL,
+            },
+            BinaryOp::Gt => match cs {
+                ScalarTy::Float => OP_F_ORD_GREATER_THAN,
+                ScalarTy::Int => OP_S_GREATER_THAN,
+                _ => OP_U_GREATER_THAN,
+            },
+            BinaryOp::Ge => match cs {
+                ScalarTy::Float => OP_F_ORD_GREATER_THAN_EQUAL,
+                ScalarTy::Int => OP_S_GREATER_THAN_EQUAL,
+                _ => OP_U_GREATER_THAN_EQUAL,
+            },
+            BinaryOp::LogAnd | BinaryOp::LogOr => unreachable!(),
+        };
+        let id = self.spv.alloc();
+        push_inst(&mut self.fn_body, opc, &[res_spv, id, lv.id, rv.id]);
+        Ok(Val { id, ty: res_ty })
+    }
+
+    // ========================================================================
+    // Intrinsics & Helper Inlining
+    // ========================================================================
+
+    fn emit_glsl(
+        &mut self,
+        ext_op: u32,
+        ret_ty: Ty,
+        args: &[u32],
+    ) -> Result<Val, HlslCompileError> {
+        let spv_ty = self.spv_type(&ret_ty, false)?;
+        let id = self.spv.alloc();
+        let mut ops = vec![spv_ty, id, self.spv.ext_glsl, ext_op];
+        ops.extend_from_slice(args);
+        push_inst(&mut self.fn_body, OP_EXT_INST, &ops);
+        Ok(Val { id, ty: ret_ty })
+    }
+
+    fn emit_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let void_val = Val {
+            id: 0,
+            ty: Ty::Scalar(ScalarTy::Void),
+        };
+        match name {
+            // Mesh Shader intrinsic
+            "SetMeshOutputCounts" => {
+                if self.stage != ShaderStage::Mesh {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        "SetMeshOutputCounts is only valid in Mesh shaders (ms_6_5/ms_6_6)",
+                    ));
+                }
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "SetMeshOutputCounts expects 2 arguments (numVertices, numPrimitives)",
+                    ));
+                }
+                let nv = self.emit_expr(&args[0])?;
+                let np = self.emit_expr(&args[1])?;
+                let nvu = self.coerce_val(nv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let npu = self.coerce_val(np, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SET_MESH_OUTPUTS_EXT,
+                    &[nvu.id, npu.id],
+                );
+                Ok(void_val)
+            }
+            // Amplification / Task Shader intrinsic
+            "DispatchMesh" => {
+                if self.stage != ShaderStage::Amplification {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        "DispatchMesh is only valid in Amplification shaders (as_6_5/as_6_6)",
+                    ));
+                }
+                if args.len() != 3 && args.len() != 4 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "DispatchMesh expects 3 or 4 arguments (gx, gy, gz[, payload])",
+                    ));
+                }
+                let gx = self.emit_expr(&args[0])?;
+                let gy = self.emit_expr(&args[1])?;
+                let gz = self.emit_expr(&args[2])?;
+                let gxu = self.coerce_val(gx, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let gyu = self.coerce_val(gy, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+                let gzu = self.coerce_val(gz, &Ty::Scalar(ScalarTy::Uint), args[2].span)?;
+                if args.len() == 4 {
+                    let payload_var = if let Some((_, vid, _)) = self.task_payload_var.as_ref() {
+                        *vid
+                    } else if let ExprKind::Ident(pn) = &args[3].kind {
+                        if let Some((vid, _, SC_TASK_PAYLOAD_WORKGROUP_EXT)) =
+                            self.groupshared_vars.get(pn)
+                        {
+                            *vid
+                        } else {
+                            return Err(err(
+                                self.source_name,
+                                args[3].span,
+                                "X3500",
+                                format!(
+                                    "DispatchMesh payload `{pn}` must be a groupshared variable"
+                                ),
+                            ));
+                        }
+                    } else {
+                        return Err(err(
+                            self.source_name,
+                            args[3].span,
+                            "X3500",
+                            "DispatchMesh payload argument must be a groupshared variable identifier",
+                        ));
+                    };
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_EMIT_MESH_TASKS_EXT,
+                        &[gxu.id, gyu.id, gzu.id, payload_var],
+                    );
+                } else {
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_EMIT_MESH_TASKS_EXT,
+                        &[gxu.id, gyu.id, gzu.id],
+                    );
+                }
+                self.terminated = true;
+                Ok(void_val)
+            }
+            // DXR Ray Tracing intrinsics
+            "TraceRay" => {
+                if !matches!(
+                    self.stage,
+                    ShaderStage::RayGeneration | ShaderStage::ClosestHit | ShaderStage::Miss
+                ) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        "TraceRay is only valid in raygeneration, closesthit, or miss shaders",
+                    ));
+                }
+                if args.len() != 8 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "TraceRay expects 8 arguments (tlas, flags, mask, sbtOffset, sbtStride, missIndex, ray, payload)",
+                    ));
+                }
+                let tlas_var = if let ExprKind::Ident(tn) = &args[0].kind {
+                    match self.resources.get(tn) {
+                        Some(ResourceBindingInfo::AccelStruct { var_id }) => *var_id,
+                        _ => {
+                            return Err(err(
+                                self.source_name,
+                                args[0].span,
+                                "X3013",
+                                "TraceRay arg 0 must be a RaytracingAccelerationStructure",
+                            ))
+                        }
+                    }
+                } else {
+                    return Err(err(
+                        self.source_name,
+                        args[0].span,
+                        "X3013",
+                        "TraceRay arg 0 must be a RaytracingAccelerationStructure identifier",
+                    ));
+                };
+                let accel_ty = self.spv.t_accel();
+                let tlas_val = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[accel_ty, tlas_val, tlas_var]);
+
+                let flags = self.emit_expr(&args[1])?;
+                let flags_u = self.coerce_val(flags, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+                let mask = self.emit_expr(&args[2])?;
+                let mask_u = self.coerce_val(mask, &Ty::Scalar(ScalarTy::Uint), args[2].span)?;
+                let sbt_off = self.emit_expr(&args[3])?;
+                let sbt_off_u =
+                    self.coerce_val(sbt_off, &Ty::Scalar(ScalarTy::Uint), args[3].span)?;
+                let sbt_str = self.emit_expr(&args[4])?;
+                let sbt_str_u =
+                    self.coerce_val(sbt_str, &Ty::Scalar(ScalarTy::Uint), args[4].span)?;
+                let miss_idx = self.emit_expr(&args[5])?;
+                let miss_idx_u =
+                    self.coerce_val(miss_idx, &Ty::Scalar(ScalarTy::Uint), args[5].span)?;
+
+                let ray = self.emit_expr(&args[6])?;
+                let v3f = self.spv.t_vec(self.spv.t_f32, 3);
+                let f32_ty = self.spv.t_f32;
+                let ray_orig = self.spv.alloc();
+                let ray_tmin = self.spv.alloc();
+                let ray_dir = self.spv.alloc();
+                let ray_tmax = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[v3f, ray_orig, ray.id, 0],
+                );
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[f32_ty, ray_tmin, ray.id, 1],
+                );
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[v3f, ray_dir, ray.id, 2],
+                );
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[f32_ty, ray_tmax, ray.id, 3],
+                );
+
+                let payload_lv = self.emit_lvalue(&args[7])?;
+                let (payload_var, copy_back) = match &payload_lv {
+                    LValue::Ptr { id, sc, .. }
+                        if matches!(*sc, SC_RAY_PAYLOAD_KHR | SC_INCOMING_RAY_PAYLOAD_KHR) =>
+                    {
+                        (*id, None)
+                    }
+                    LValue::Ptr { ty, .. } => {
+                        let gvar = self.ensure_ray_payload_global(ty)?;
+                        let cur = self.load_lvalue(&payload_lv)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[gvar, cur.id]);
+                        (gvar, Some((ty.clone(), payload_lv.clone())))
+                    }
+                    _ => {
+                        return Err(err(
+                            self.source_name,
+                            args[7].span,
+                            "X3025",
+                            "TraceRay payload must be a variable",
+                        ))
+                    }
+                };
+                push_inst(
+                    &mut self.fn_body,
+                    OP_TRACE_RAY_KHR,
+                    &[
+                        tlas_val,
+                        flags_u.id,
+                        mask_u.id,
+                        sbt_off_u.id,
+                        sbt_str_u.id,
+                        miss_idx_u.id,
+                        ray_orig,
+                        ray_tmin,
+                        ray_dir,
+                        ray_tmax,
+                        payload_var,
+                    ],
+                );
+                if let Some((pty, dst_lv)) = copy_back {
+                    let pt = self.spv_type(&pty, false)?;
+                    let loaded = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_LOAD, &[pt, loaded, payload_var]);
+                    self.store_lvalue(
+                        &dst_lv,
+                        Val {
+                            id: loaded,
+                            ty: pty,
+                        },
+                        args[7].span,
+                    )?;
+                }
+                Ok(void_val)
+            }
+            "DispatchRaysIndex" => {
+                self.load_builtin(BUILTIN_LAUNCH_ID_KHR, Ty::Vec(ScalarTy::Uint, 3))
+            }
+            "DispatchRaysDimensions" => {
+                self.load_builtin(BUILTIN_LAUNCH_SIZE_KHR, Ty::Vec(ScalarTy::Uint, 3))
+            }
+            "WorldRayOrigin" => {
+                self.load_builtin(BUILTIN_WORLD_RAY_ORIGIN_KHR, Ty::Vec(ScalarTy::Float, 3))
+            }
+            "WorldRayDirection" => {
+                self.load_builtin(BUILTIN_WORLD_RAY_DIRECTION_KHR, Ty::Vec(ScalarTy::Float, 3))
+            }
+            "ObjectRayOrigin" => {
+                self.load_builtin(BUILTIN_OBJECT_RAY_ORIGIN_KHR, Ty::Vec(ScalarTy::Float, 3))
+            }
+            "ObjectRayDirection" => self.load_builtin(
+                BUILTIN_OBJECT_RAY_DIRECTION_KHR,
+                Ty::Vec(ScalarTy::Float, 3),
+            ),
+            "RayTMin" => self.load_builtin(BUILTIN_RAY_TMIN_KHR, Ty::Scalar(ScalarTy::Float)),
+            "RayTCurrent" => self.load_builtin(BUILTIN_RAY_TMAX_KHR, Ty::Scalar(ScalarTy::Float)),
+            "PrimitiveIndex" => self.load_builtin(BUILTIN_PRIMITIVE_ID, Ty::Scalar(ScalarTy::Uint)),
+            "InstanceID" => self.load_builtin(
+                BUILTIN_INSTANCE_CUSTOM_INDEX_KHR,
+                Ty::Scalar(ScalarTy::Uint),
+            ),
+            "InstanceIndex" => self.load_builtin(BUILTIN_INSTANCE_ID, Ty::Scalar(ScalarTy::Uint)),
+            "GeometryIndex" => {
+                self.load_builtin(BUILTIN_RAY_GEOMETRY_INDEX_KHR, Ty::Scalar(ScalarTy::Uint))
+            }
+            "HitKind" => self.load_builtin(BUILTIN_HIT_KIND_KHR, Ty::Scalar(ScalarTy::Uint)),
+            "RayFlags" => {
+                self.load_builtin(BUILTIN_INCOMING_RAY_FLAGS_KHR, Ty::Scalar(ScalarTy::Uint))
+            }
+            "IgnoreHit" => {
+                if self.stage != ShaderStage::AnyHit {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        "IgnoreHit is only valid in [shader(\"anyhit\")] shaders",
+                    ));
+                }
+                push_inst(&mut self.fn_body, OP_IGNORE_INTERSECTION_KHR, &[]);
+                self.terminated = true;
+                Ok(void_val)
+            }
+            "AcceptHitAndEndSearch" => {
+                if self.stage != ShaderStage::AnyHit {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        "AcceptHitAndEndSearch is only valid in [shader(\"anyhit\")] shaders",
+                    ));
+                }
+                push_inst(&mut self.fn_body, OP_TERMINATE_RAY_KHR, &[]);
+                self.terminated = true;
+                Ok(void_val)
+            }
+            // Barriers
+            "GroupMemoryBarrierWithGroupSync" => {
+                let wg = self.spv.const_u32(SCOPE_WORKGROUP);
+                let sem = self
+                    .spv
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
+                push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[wg, wg, sem]);
+                Ok(void_val)
+            }
+            "GroupMemoryBarrier" => {
+                let wg = self.spv.const_u32(SCOPE_WORKGROUP);
+                let sem = self
+                    .spv
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEM);
+                push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[wg, sem]);
+                Ok(void_val)
+            }
+            "AllMemoryBarrierWithGroupSync" => {
+                let wg = self.spv.const_u32(SCOPE_WORKGROUP);
+                let sem = self.spv.const_u32(
+                    MEM_SEM_ACQUIRE_RELEASE
+                        | MEM_SEM_WORKGROUP_MEM
+                        | MEM_SEM_UNIFORM_MEM
+                        | MEM_SEM_IMAGE_MEM,
+                );
+                push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[wg, wg, sem]);
+                Ok(void_val)
+            }
+            "AllMemoryBarrier" | "DeviceMemoryBarrier" => {
+                let dev = self.spv.const_u32(SCOPE_DEVICE);
+                let sem = self.spv.const_u32(
+                    MEM_SEM_ACQUIRE_RELEASE
+                        | MEM_SEM_WORKGROUP_MEM
+                        | MEM_SEM_UNIFORM_MEM
+                        | MEM_SEM_IMAGE_MEM,
+                );
+                push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[dev, sem]);
+                Ok(void_val)
+            }
+            // Atomics
+            "InterlockedAdd"
+            | "InterlockedOr"
+            | "InterlockedAnd"
+            | "InterlockedXor"
+            | "InterlockedMin"
+            | "InterlockedMax"
+            | "InterlockedExchange" => {
+                let lv = self.emit_lvalue(&args[0])?;
+                let (ptr_id, ty, sc) = match lv {
+                    LValue::Ptr { id, ty, sc } => (id, ty, sc),
+                    _ => {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3025",
+                            "atomic target must be addressable",
+                        ))
+                    }
+                };
+                let rhs = self.emit_expr(&args[1])?;
+                let rv = self.coerce_val(rhs, &ty, args[1].span)?;
+                let scope_val = if matches!(sc, SC_WORKGROUP | SC_TASK_PAYLOAD_WORKGROUP_EXT) {
+                    SCOPE_WORKGROUP
+                } else {
+                    SCOPE_DEVICE
+                };
+                let scope_id = self.spv.const_u32(scope_val);
+                let sem_id = self.spv.const_u32(0);
+                let is_signed = ty.scalar_kind() == Some(ScalarTy::Int);
+                let opc = match name {
+                    "InterlockedAdd" => OP_ATOMIC_I_ADD,
+                    "InterlockedOr" => OP_ATOMIC_OR,
+                    "InterlockedAnd" => OP_ATOMIC_AND,
+                    "InterlockedXor" => OP_ATOMIC_XOR,
+                    "InterlockedMin" => {
+                        if is_signed {
+                            OP_ATOMIC_S_MIN
+                        } else {
+                            OP_ATOMIC_U_MIN
+                        }
+                    }
+                    "InterlockedMax" => {
+                        if is_signed {
+                            OP_ATOMIC_S_MAX
+                        } else {
+                            OP_ATOMIC_U_MAX
+                        }
+                    }
+                    _ => OP_ATOMIC_EXCHANGE,
+                };
+                let rt = self.spv_type(&ty, false)?;
+                let old = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    opc,
+                    &[rt, old, ptr_id, scope_id, sem_id, rv.id],
+                );
+                if let Some(orig_e) = args.get(2) {
+                    let ol = self.emit_lvalue(orig_e)?;
+                    self.store_lvalue(&ol, Val { id: old, ty }, orig_e.span)?;
+                }
+                Ok(void_val)
+            }
+            // Common math intrinsics
+            "abs" => {
+                let x = self.emit_expr(&args[0])?;
+                let op = if x.ty.scalar_kind() == Some(ScalarTy::Float) {
+                    GLSL_F_ABS
+                } else {
+                    GLSL_S_ABS
+                };
+                self.emit_glsl(op, x.ty, &[x.id])
+            }
+            "min" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let s = common_scalar(
+                    a.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                    b.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                );
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |x| x.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |x| x.1));
+                let rt = make_vec_ty(s, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let op = match s {
+                    ScalarTy::Float => GLSL_F_MIN,
+                    ScalarTy::Int => GLSL_S_MIN,
+                    _ => GLSL_U_MIN,
+                };
+                self.emit_glsl(op, rt, &[ac.id, bc.id])
+            }
+            "max" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let s = common_scalar(
+                    a.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                    b.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                );
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |x| x.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |x| x.1));
+                let rt = make_vec_ty(s, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let op = match s {
+                    ScalarTy::Float => GLSL_F_MAX,
+                    ScalarTy::Int => GLSL_S_MAX,
+                    _ => GLSL_U_MAX,
+                };
+                self.emit_glsl(op, rt, &[ac.id, bc.id])
+            }
+            "clamp" => {
+                let x = self.emit_expr(&args[0])?;
+                let lo = self.emit_expr(&args[1])?;
+                let hi = self.emit_expr(&args[2])?;
+                let s = x.ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(s, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let lc = self.coerce_val(lo, &rt, args[1].span)?;
+                let hc = self.coerce_val(hi, &rt, args[2].span)?;
+                let op = match s {
+                    ScalarTy::Float => GLSL_F_CLAMP,
+                    ScalarTy::Int => GLSL_S_CLAMP,
+                    _ => GLSL_U_CLAMP,
+                };
+                self.emit_glsl(op, rt, &[xc.id, lc.id, hc.id])
+            }
+            "saturate" => {
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let lo = self.splat_const_f32(0.0, n)?;
+                let hi = self.splat_const_f32(1.0, n)?;
+                self.emit_glsl(GLSL_F_CLAMP, rt, &[xc.id, lo, hi])
+            }
+            "lerp" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let t = self.emit_expr(&args[2])?;
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let tc = self.coerce_val(t, &rt, args[2].span)?;
+                self.emit_glsl(GLSL_F_MIX, rt, &[ac.id, bc.id, tc.id])
+            }
+            "smoothstep" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let x = self.emit_expr(&args[2])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let xc = self.coerce_val(x, &rt, args[2].span)?;
+                self.emit_glsl(GLSL_SMOOTH_STEP, rt, &[ac.id, bc.id, xc.id])
+            }
+            "step" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                self.emit_glsl(GLSL_STEP, rt, &[ac.id, bc.id])
+            }
+            "dot" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&a.ty).map_or(1, |p| p.1);
+                if n == 1 {
+                    return self.emit_binary(BinaryOp::Mul, a, b, span);
+                }
+                let vt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &vt, args[0].span)?;
+                let bc = self.coerce_val(b, &vt, args[1].span)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_DOT,
+                    &[self.spv.t_f32, id, ac.id, bc.id],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Float),
+                })
+            }
+            "cross" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let v3 = Ty::Vec(ScalarTy::Float, 3);
+                let ac = self.coerce_val(a, &v3, args[0].span)?;
+                let bc = self.coerce_val(b, &v3, args[1].span)?;
+                self.emit_glsl(GLSL_CROSS, v3, &[ac.id, bc.id])
+            }
+            "length" => {
+                let a = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&a.ty).map_or(1, |p| p.1);
+                let ac = self.coerce_val(a, &make_vec_ty(ScalarTy::Float, n), args[0].span)?;
+                self.emit_glsl(GLSL_LENGTH, Ty::Scalar(ScalarTy::Float), &[ac.id])
+            }
+            "distance" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&a.ty).map_or(1, |p| p.1);
+                let vt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &vt, args[0].span)?;
+                let bc = self.coerce_val(b, &vt, args[1].span)?;
+                self.emit_glsl(GLSL_DISTANCE, Ty::Scalar(ScalarTy::Float), &[ac.id, bc.id])
+            }
+            "normalize" => {
+                let a = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&a.ty).map_or(1, |p| p.1);
+                let vt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &vt, args[0].span)?;
+                self.emit_glsl(GLSL_NORMALIZE, vt, &[ac.id])
+            }
+            "reflect" => {
+                let i = self.emit_expr(&args[0])?;
+                let nrm = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&i.ty).map_or(1, |p| p.1);
+                let vt = make_vec_ty(ScalarTy::Float, n);
+                let ic = self.coerce_val(i, &vt, args[0].span)?;
+                let nc = self.coerce_val(nrm, &vt, args[1].span)?;
+                self.emit_glsl(GLSL_REFLECT, vt, &[ic.id, nc.id])
+            }
+            "refract" => {
+                let i = self.emit_expr(&args[0])?;
+                let nrm = self.emit_expr(&args[1])?;
+                let eta = self.emit_expr(&args[2])?;
+                let n = vec_elem_ty(&i.ty).map_or(1, |p| p.1);
+                let vt = make_vec_ty(ScalarTy::Float, n);
+                let ic = self.coerce_val(i, &vt, args[0].span)?;
+                let nc = self.coerce_val(nrm, &vt, args[1].span)?;
+                let ec = self.coerce_val(eta, &Ty::Scalar(ScalarTy::Float), args[2].span)?;
+                self.emit_glsl(GLSL_REFRACT, vt, &[ic.id, nc.id, ec.id])
+            }
+            "rcp" => {
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let one = Val {
+                    id: self.splat_const_f32(1.0, n)?,
+                    ty: rt,
+                };
+                self.emit_binary(BinaryOp::Div, one, xc, span)
+            }
+            "mad" | "fma" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let c = self.emit_expr(&args[2])?;
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let cc = self.coerce_val(c, &rt, args[2].span)?;
+                self.emit_glsl(GLSL_FMA, rt, &[ac.id, bc.id, cc.id])
+            }
+            "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
+            | "exp2" | "log" | "log2" | "floor" | "ceil" | "round" | "trunc" | "frac" | "sign" => {
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let op = match name {
+                    "sqrt" => GLSL_SQRT,
+                    "rsqrt" => GLSL_INVERSE_SQRT,
+                    "sin" => GLSL_SIN,
+                    "cos" => GLSL_COS,
+                    "tan" => GLSL_TAN,
+                    "asin" => GLSL_ASIN,
+                    "acos" => GLSL_ACOS,
+                    "atan" => GLSL_ATAN,
+                    "exp" => GLSL_EXP,
+                    "exp2" => GLSL_EXP2,
+                    "log" => GLSL_LOG,
+                    "log2" => GLSL_LOG2,
+                    "floor" => GLSL_FLOOR,
+                    "ceil" => GLSL_CEIL,
+                    "round" => GLSL_ROUND_EVEN,
+                    "trunc" => GLSL_TRUNC,
+                    "frac" => GLSL_FRACT,
+                    "sign" => {
+                        if !args.is_empty() && xc.ty.scalar_kind() == Some(ScalarTy::Int) {
+                            GLSL_S_SIGN
+                        } else {
+                            GLSL_F_SIGN
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                self.emit_glsl(op, rt, &[xc.id])
+            }
+            "atan2" | "pow" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let ac = self.coerce_val(a, &rt, args[0].span)?;
+                let bc = self.coerce_val(b, &rt, args[1].span)?;
+                let op = if name == "pow" { GLSL_POW } else { GLSL_ATAN2 };
+                self.emit_glsl(op, rt, &[ac.id, bc.id])
+            }
+            "any" | "all" => {
+                let x = self.emit_expr(&args[0])?;
+                let xb = self.coerce_scalar(x, ScalarTy::Bool)?;
+                if matches!(xb.ty, Ty::Scalar(ScalarTy::Bool)) {
+                    return Ok(xb);
+                }
+                let id = self.spv.alloc();
+                let opc = if name == "any" { OP_ANY } else { OP_ALL };
+                push_inst(&mut self.fn_body, opc, &[self.spv.t_bool, id, xb.id]);
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Bool),
+                })
+            }
+            "select" => {
+                let c = self.emit_expr(&args[0])?;
+                let t = self.emit_expr(&args[1])?;
+                let f = self.emit_expr(&args[2])?;
+                let cb = self.coerce_scalar(c, ScalarTy::Bool)?;
+                let ft = self.coerce_val(f, &t.ty, args[2].span)?;
+                let spv_ty = self.spv_type(&t.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, id, cb.id, t.id, ft.id],
+                );
+                Ok(Val { id, ty: t.ty })
+            }
+            "asfloat" | "asuint" | "asint" => {
+                let x = self.emit_expr(&args[0])?;
+                let target_s = match name {
+                    "asfloat" => ScalarTy::Float,
+                    "asuint" => ScalarTy::Uint,
+                    _ => ScalarTy::Int,
+                };
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(target_s, n);
+                if x.ty == rt {
+                    return Ok(x);
+                }
+                let rspv = self.spv_type(&rt, false)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[rspv, id, x.id]);
+                Ok(Val { id, ty: rt })
+            }
+            "countbits" | "reversebits" => {
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Uint, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let spv_ty = self.spv_type(&rt, false)?;
+                let id = self.spv.alloc();
+                let opc = if name == "countbits" {
+                    OP_BIT_COUNT
+                } else {
+                    OP_BIT_REVERSE
+                };
+                push_inst(&mut self.fn_body, opc, &[spv_ty, id, xc.id]);
+                Ok(Val { id, ty: rt })
+            }
+            "firstbitlow" | "firstbithigh" => {
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let is_i = x.ty.scalar_kind() == Some(ScalarTy::Int);
+                let rt = make_vec_ty(if is_i { ScalarTy::Int } else { ScalarTy::Uint }, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let op = if name == "firstbitlow" {
+                    GLSL_FIND_I_LSB
+                } else if is_i {
+                    GLSL_FIND_S_MSB
+                } else {
+                    GLSL_FIND_U_MSB
+                };
+                self.emit_glsl(op, rt, &[xc.id])
+            }
+            "f16tof32" => {
+                let x = self.emit_expr(&args[0])?;
+                let xu = self.coerce_val(x, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let v2 =
+                    self.emit_glsl(GLSL_UNPACK_HALF2X16, Ty::Vec(ScalarTy::Float, 2), &[xu.id])?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[self.spv.t_f32, id, v2.id, 0],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Float),
+                })
+            }
+            "f32tof16" => {
+                let x = self.emit_expr(&args[0])?;
+                let xf = self.coerce_val(x, &Ty::Scalar(ScalarTy::Float), args[0].span)?;
+                let z = self.spv.const_f32(0.0);
+                let v2_spv = self.spv.t_vec(self.spv.t_f32, 2);
+                let v2 = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v2_spv, v2, xf.id, z],
+                );
+                self.emit_glsl(GLSL_PACK_HALF2X16, Ty::Scalar(ScalarTy::Uint), &[v2])
+            }
+            "mul" => {
+                let a = self.emit_expr(&args[0])?;
+                let b = self.emit_expr(&args[1])?;
+                self.emit_binary(BinaryOp::Mul, a, b, span)
+            }
+            _ => {
+                // User-defined helper function inlining.
+                if let Some(fdecl) = self.functions.get(name).cloned() {
+                    if self.inline_depth >= 16 {
+                        return Err(err(
+                            self.source_name,
+                            span,
+                            "X3500",
+                            format!("helper function recursion depth exceeded for `{name}`"),
+                        ));
+                    }
+                    return self.inline_call(&fdecl, args, span);
+                }
+                Err(err(
+                    self.source_name,
+                    span,
+                    "X3004",
+                    format!("unknown function or intrinsic `{name}`"),
+                ))
+            }
+        }
+    }
+
+    fn inline_call(
+        &mut self,
+        fdecl: &FunctionDecl,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut out_bindings = Vec::new();
+        for (i, p) in fdecl.params.iter().enumerate() {
+            if let Some(ae) = args.get(i) {
+                if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                    let lv = self.emit_lvalue(ae)?;
+                    let cur = if p.dir == ParamDir::InOut {
+                        Some(self.load_lvalue(&lv)?)
+                    } else {
+                        None
+                    };
+                    let ptr = self.alloc_local_var(&p.ty)?;
+                    if let Some(c) = cur {
+                        let coerced = self.coerce_val(c, &p.ty, ae.span)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[ptr, coerced.id]);
+                    }
+                    out_bindings.push((ptr, p.ty.clone(), lv, ae.span));
+                    arg_vals.push((p.name.clone(), ptr, p.ty.clone()));
+                } else {
+                    let v = self.emit_expr(ae)?;
+                    let c = self.coerce_val(v, &p.ty, ae.span)?;
+                    let ptr = self.alloc_local_var(&p.ty)?;
+                    push_inst(&mut self.fn_body, OP_STORE, &[ptr, c.id]);
+                    arg_vals.push((p.name.clone(), ptr, p.ty.clone()));
+                }
+            }
+        }
+
+        let has_ret = !fdecl.ret_ty.is_void();
+        let ret_ptr = if has_ret {
+            Some(self.alloc_local_var(&fdecl.ret_ty)?)
+        } else {
+            None
+        };
+        let merge_lbl = self.spv.alloc();
+        let prev_ret =
+            self.inline_ret_slot
+                .replace((ret_ptr.unwrap_or(0), fdecl.ret_ty.clone(), merge_lbl));
+        self.inline_depth += 1;
+        self.scopes.push(BTreeMap::new());
+        for (pname, ptr, pty) in arg_vals {
+            if let Some(top) = self.scopes.last_mut() {
+                top.insert(
+                    pname,
+                    LocalVar {
+                        ptr_id: ptr,
+                        ty: pty,
+                        sc: SC_FUNCTION,
+                        mesh_out_arr: None,
+                    },
+                );
+            }
+        }
+        let body_lbl = self.spv.alloc();
+        push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
+        push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
+        self.terminated = false;
+        for st in &fdecl.body {
+            if self.terminated {
+                break;
+            }
+            self.emit_stmt(st)?;
+        }
+        if !self.terminated {
+            push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+        }
+        push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+        self.terminated = false;
+        self.scopes.pop();
+        self.inline_depth -= 1;
+        self.inline_ret_slot = prev_ret;
+
+        for (ptr, pty, dst_lv, aspan) in out_bindings {
+            let pt = self.spv_type(&pty, false)?;
+            let loaded = self.spv.alloc();
+            push_inst(&mut self.fn_body, OP_LOAD, &[pt, loaded, ptr]);
+            self.store_lvalue(
+                &dst_lv,
+                Val {
+                    id: loaded,
+                    ty: pty,
+                },
+                aspan,
+            )?;
+        }
+        let _ = span;
+        if let Some(rp) = ret_ptr {
+            let rt = self.spv_type(&fdecl.ret_ty, false)?;
+            let out = self.spv.alloc();
+            push_inst(&mut self.fn_body, OP_LOAD, &[rt, out, rp]);
+            Ok(Val {
+                id: out,
+                ty: fdecl.ret_ty.clone(),
+            })
+        } else {
+            Ok(Val {
+                id: 0,
+                ty: Ty::Scalar(ScalarTy::Void),
+            })
+        }
+    }
+
+    fn emit_method_call(
+        &mut self,
+        recv: &Expr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let void_val = Val {
+            id: 0,
+            ty: Ty::Scalar(ScalarTy::Void),
+        };
+        if let ExprKind::Ident(rname) = &recv.kind {
+            if let Some(res) = self.resources.get(rname).cloned() {
+                match res {
+                    ResourceBindingInfo::Texture2D { var_id, elem_ty } => {
+                        let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                        let img_spv =
+                            self.spv
+                                .t_image(self.scalar_spv(sk), DIM_2D, 1, IMAGE_FORMAT_UNKNOWN);
+                        let v4_ty = Ty::Vec(sk, 4);
+                        let v4_spv = self.spv_type(&v4_ty, false)?;
+                        match method {
+                            "SampleLevel" => {
+                                let samp_name = match &args[0].kind {
+                                    ExprKind::Ident(n) => n.clone(),
+                                    _ => {
+                                        return Err(err(
+                                            self.source_name,
+                                            args[0].span,
+                                            "X3013",
+                                            "SampleLevel expects SamplerState identifier",
+                                        ))
+                                    }
+                                };
+                                let samp_var = match self.resources.get(&samp_name) {
+                                    Some(ResourceBindingInfo::Sampler { var_id: sv }) => *sv,
+                                    _ => {
+                                        return Err(err(
+                                            self.source_name,
+                                            args[0].span,
+                                            "X3013",
+                                            format!("`{samp_name}` is not a SamplerState"),
+                                        ))
+                                    }
+                                };
+                                let uv = self.emit_expr(&args[1])?;
+                                let uvc = self.coerce_val(
+                                    uv,
+                                    &Ty::Vec(ScalarTy::Float, 2),
+                                    args[1].span,
+                                )?;
+                                let lod = self.emit_expr(&args[2])?;
+                                let lodc = self.coerce_val(
+                                    lod,
+                                    &Ty::Scalar(ScalarTy::Float),
+                                    args[2].span,
+                                )?;
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let samp_ty = self.spv.t_sampler();
+                                let samp_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[samp_ty, samp_v, samp_var]);
+                                let si_ty = self.spv.t_sampled_img(img_spv);
+                                let si_v = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_SAMPLED_IMAGE,
+                                    &[si_ty, si_v, img_v, samp_v],
+                                );
+                                let out = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                    &[v4_spv, out, si_v, uvc.id, IMAGE_OPERAND_LOD, lodc.id],
+                                );
+                                return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
+                            }
+                            "Load" => {
+                                let coord3 = self.emit_expr(&args[0])?;
+                                let c3i = self.coerce_val(
+                                    coord3,
+                                    &Ty::Vec(ScalarTy::Int, 3),
+                                    args[0].span,
+                                )?;
+                                let v2i_spv = self.spv.t_vec(self.spv.t_i32, 2);
+                                let xy = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_VECTOR_SHUFFLE,
+                                    &[v2i_spv, xy, c3i.id, c3i.id, 0, 1],
+                                );
+                                let mip = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.spv.t_i32, mip, c3i.id, 2],
+                                );
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let out = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_IMAGE_FETCH,
+                                    &[v4_spv, out, img_v, xy, IMAGE_OPERAND_LOD, mip],
+                                );
+                                return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
+                            }
+                            "GetDimensions" => {
+                                self.spv.caps.insert(CAP_IMAGE_QUERY);
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
+                                let sz = self.spv.alloc();
+                                let (w_idx, h_idx, lvl_opt) = if args.len() == 4 {
+                                    let mip = self.emit_expr(&args[0])?;
+                                    let mc = self.coerce_val(
+                                        mip,
+                                        &Ty::Scalar(ScalarTy::Int),
+                                        args[0].span,
+                                    )?;
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_QUERY_SIZE_LOD,
+                                        &[v2u_spv, sz, img_v, mc.id],
+                                    );
+                                    (1, 2, Some(3))
+                                } else {
+                                    let z = self.spv.const_i32(0);
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_QUERY_SIZE_LOD,
+                                        &[v2u_spv, sz, img_v, z],
+                                    );
+                                    (0, 1, None)
+                                };
+                                let wx = self.spv.alloc();
+                                let wy = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.spv.t_u32, wx, sz, 0],
+                                );
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.spv.t_u32, wy, sz, 1],
+                                );
+                                let wl = self.emit_lvalue(&args[w_idx])?;
+                                self.store_lvalue(
+                                    &wl,
+                                    Val {
+                                        id: wx,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    },
+                                    args[w_idx].span,
+                                )?;
+                                let hl = self.emit_lvalue(&args[h_idx])?;
+                                self.store_lvalue(
+                                    &hl,
+                                    Val {
+                                        id: wy,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    },
+                                    args[h_idx].span,
+                                )?;
+                                if let Some(li) = lvl_opt {
+                                    let lv = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_QUERY_LEVELS,
+                                        &[self.spv.t_u32, lv, img_v],
+                                    );
+                                    let ll = self.emit_lvalue(&args[li])?;
+                                    self.store_lvalue(
+                                        &ll,
+                                        Val {
+                                            id: lv,
+                                            ty: Ty::Scalar(ScalarTy::Uint),
+                                        },
+                                        args[li].span,
+                                    )?;
+                                }
+                                return Ok(void_val);
+                            }
+                            _ => {}
+                        }
+                    }
+                    ResourceBindingInfo::RwTexture2D { var_id, elem_ty } => {
+                        if method == "GetDimensions" && args.len() >= 2 {
+                            self.spv.caps.insert(CAP_IMAGE_QUERY);
+                            let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                            let img_spv = self.spv.t_image(
+                                self.scalar_spv(sk),
+                                DIM_2D,
+                                2,
+                                match sk {
+                                    ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                                    ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                                    _ => IMAGE_FORMAT_RGBA32F,
+                                },
+                            );
+                            let img_v = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                            let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
+                            let sz = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_IMAGE_QUERY_SIZE,
+                                &[v2u_spv, sz, img_v],
+                            );
+                            let wx = self.spv.alloc();
+                            let wy = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[self.spv.t_u32, wx, sz, 0],
+                            );
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[self.spv.t_u32, wy, sz, 1],
+                            );
+                            let wl = self.emit_lvalue(&args[0])?;
+                            self.store_lvalue(
+                                &wl,
+                                Val {
+                                    id: wx,
+                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                },
+                                args[0].span,
+                            )?;
+                            let hl = self.emit_lvalue(&args[1])?;
+                            self.store_lvalue(
+                                &hl,
+                                Val {
+                                    id: wy,
+                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                },
+                                args[1].span,
+                            )?;
+                            return Ok(void_val);
+                        }
+                    }
+                    ResourceBindingInfo::ByteAddressBuf { var_id, rw } => {
+                        let c0 = self.spv.const_u32(0);
+                        let c4 = self.spv.const_u32(4);
+                        let pt = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+                        let load_word = |c: &mut Compiler<'a>, byte_off: u32, extra: u32| -> u32 {
+                            let base_idx = c.spv.alloc();
+                            push_inst(
+                                &mut c.fn_body,
+                                OP_U_DIV,
+                                &[c.spv.t_u32, base_idx, byte_off, c4],
+                            );
+                            let idx = if extra == 0 {
+                                base_idx
+                            } else {
+                                let eo = c.spv.const_u32(extra);
+                                let sum = c.spv.alloc();
+                                push_inst(
+                                    &mut c.fn_body,
+                                    OP_I_ADD,
+                                    &[c.spv.t_u32, sum, base_idx, eo],
+                                );
+                                sum
+                            };
+                            let ac = c.spv.alloc();
+                            push_inst(&mut c.fn_body, OP_ACCESS_CHAIN, &[pt, ac, var_id, c0, idx]);
+                            let out = c.spv.alloc();
+                            push_inst(&mut c.fn_body, OP_LOAD, &[c.spv.t_u32, out, ac]);
+                            out
+                        };
+                        match method {
+                            "Load" | "Load2" | "Load3" | "Load4" => {
+                                let n = match method {
+                                    "Load" => 1u8,
+                                    "Load2" => 2,
+                                    "Load3" => 3,
+                                    _ => 4,
+                                };
+                                let bo = self.emit_expr(&args[0])?;
+                                let bou =
+                                    self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                                if n == 1 {
+                                    let w = load_word(self, bou.id, 0);
+                                    return Ok(Val {
+                                        id: w,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    });
+                                }
+                                let mut ws = Vec::with_capacity(n as usize);
+                                for k in 0..n {
+                                    ws.push(load_word(self, bou.id, k as u32));
+                                }
+                                let vt = self.spv.t_vec(self.spv.t_u32, n);
+                                let id = self.spv.alloc();
+                                let mut ops = vec![vt, id];
+                                ops.extend_from_slice(&ws);
+                                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                                return Ok(Val {
+                                    id,
+                                    ty: Ty::Vec(ScalarTy::Uint, n),
+                                });
+                            }
+                            "Store" | "Store2" | "Store3" | "Store4" if rw => {
+                                let n = match method {
+                                    "Store" => 1u8,
+                                    "Store2" => 2,
+                                    "Store3" => 3,
+                                    _ => 4,
+                                };
+                                let bo = self.emit_expr(&args[0])?;
+                                let bou =
+                                    self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                                let val = self.emit_expr(&args[1])?;
+                                let vu = self.coerce_val(
+                                    val,
+                                    &make_vec_ty(ScalarTy::Uint, n),
+                                    args[1].span,
+                                )?;
+                                let base_idx = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_U_DIV,
+                                    &[self.spv.t_u32, base_idx, bou.id, c4],
+                                );
+                                for k in 0..n {
+                                    let idx = if k == 0 {
+                                        base_idx
+                                    } else {
+                                        let ko = self.spv.const_u32(k as u32);
+                                        let sum = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_I_ADD,
+                                            &[self.spv.t_u32, sum, base_idx, ko],
+                                        );
+                                        sum
+                                    };
+                                    let ac = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_ACCESS_CHAIN,
+                                        &[pt, ac, var_id, c0, idx],
+                                    );
+                                    let comp = if n == 1 {
+                                        vu.id
+                                    } else {
+                                        let ex = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.spv.t_u32, ex, vu.id, k as u32],
+                                        );
+                                        ex
+                                    };
+                                    push_inst(&mut self.fn_body, OP_STORE, &[ac, comp]);
+                                }
+                                return Ok(void_val);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(err(
+            self.source_name,
+            span,
+            "X3004",
+            format!("unsupported method call `.{method}(...)` in DX12U HLSL compiler"),
+        ))
+    }
+}
