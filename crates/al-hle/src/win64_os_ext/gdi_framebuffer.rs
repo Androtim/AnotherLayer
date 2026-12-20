@@ -98,11 +98,15 @@ impl GdiSurface {
     }
 }
 
+type CapturedFrame = (u32, u32, Vec<u32>);
+
 /// Thread-safe global backing store for GDI32 software window/DC framebuffers.
 #[derive(Debug, Default)]
 pub struct GdiFramebufferStore {
     surfaces: Mutex<BTreeMap<usize, GdiSurface>>,
     child_hwnds: Mutex<std::collections::BTreeSet<u64>>,
+    last_frame: Mutex<Option<CapturedFrame>>,
+    hwnd_guest_frames: Mutex<BTreeMap<u64, CapturedFrame>>,
     total_presents: AtomicU64,
 }
 
@@ -399,6 +403,97 @@ impl GdiFramebufferStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&hdc).map_or(0, |s| s.present_count)
+    }
+
+    /// Returns the most recently presented non-zero non-child GDI framebuffer, if any.
+    #[must_use]
+    pub fn last_presented_frame(&self) -> Option<(u32, u32, Vec<u32>)> {
+        self.last_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stores the most recently presented client-area frame painted by a guest window proc.
+    pub fn record_hwnd_guest_frame(&self, hwnd: u64, width: u32, height: u32, xrgb: &[u32]) {
+        if hwnd == 0 || width == 0 || height == 0 {
+            return;
+        }
+        let expected = (width as usize).saturating_mul(height as usize);
+        if xrgb.len() < expected {
+            return;
+        }
+        self.hwnd_guest_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hwnd, (width, height, xrgb[..expected].to_vec()));
+    }
+
+    /// Returns the last guest-painted client-area frame recorded for `hwnd`, if any.
+    #[must_use]
+    pub fn last_hwnd_guest_frame(&self, hwnd: u64) -> Option<(u32, u32, Vec<u32>)> {
+        if hwnd == 0 {
+            return None;
+        }
+        self.hwnd_guest_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hwnd)
+            .cloned()
+    }
+
+    /// Blits an `0x00RR_GGBB` pixel buffer directly onto `hdc` at `(x_dest, y_dest)`,
+    /// clipped to `(max_w, max_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_xrgb_clipped_to_hdc(
+        &self,
+        hdc: usize,
+        x_dest: i32,
+        y_dest: i32,
+        width: u32,
+        height: u32,
+        max_w: u32,
+        max_h: u32,
+        xrgb: &[u32],
+    ) {
+        if hdc == 0 || width == 0 || height == 0 || max_w == 0 || max_h == 0 {
+            return;
+        }
+        let expected = (width as usize).saturating_mul(height as usize);
+        if xrgb.len() < expected {
+            return;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(surf) = guard.get_mut(&hdc) else {
+            return;
+        };
+        let fw = surf.width as i32;
+        let fh = surf.height as i32;
+        let w = width.min(max_w) as i32;
+        let h = height.min(max_h) as i32;
+        let mut touched = false;
+        for row in 0..h {
+            let dy = y_dest + row;
+            if dy < 0 || dy >= fh {
+                continue;
+            }
+            let d_off = (dy as usize) * (surf.width as usize);
+            let s_off = (row as usize) * (width as usize);
+            for col in 0..w {
+                let dx = x_dest + col;
+                if dx < 0 || dx >= fw {
+                    continue;
+                }
+                surf.pixels[d_off + (dx as usize)] = xrgb[s_off + (col as usize)] & 0x00FF_FFFF;
+                touched = true;
+            }
+        }
+        if touched {
+            surf.dirty = true;
+        }
     }
 
     /// Returns total presents across all DCs.
@@ -973,6 +1068,12 @@ pub fn present_and_capture_hdc(hdc: usize) {
             .iter()
             .any(|&p| (p & 0x00FF_FFFF) != (f & 0x00FF_FFFF))
     });
+    if non_zero {
+        *store
+            .last_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((w, h, pixels.clone()));
+    }
 
     if gdi_trace_enabled() {
         eprintln!(
@@ -1399,5 +1500,29 @@ mod tests {
         assert!(store.blit_packed32_to_hdc(hdc, [3, 2], [1, 1], &rgba, false));
         assert_eq!(store.get_pixel_colorref(hdc, 3, 2), Some(0x0000_FF00));
         store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn last_presented_frame_and_guest_bg_blit() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x7FFF_0421usize;
+        let dst = 0x7FFF_0422usize;
+        store.clear_dc(hdc);
+        store.clear_dc(dst);
+        store.ensure_surface_size(hdc, 4, 4);
+        store.fill_rect(hdc, 0, 0, 4, 4, 0x0011_2233);
+        present_and_capture_hdc(hdc);
+        let (lw, lh, lpx) = store
+            .last_presented_frame()
+            .expect("last presented frame recorded");
+        assert!(lw >= 4 && lh >= 4);
+        assert!(lpx.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+        store.record_hwnd_guest_frame(0x9001, 2, 2, &[0x00FF_0000, 0x0000_FF00, 0, 0x0000_00FF]);
+        let (_, _, gpx) = store.last_hwnd_guest_frame(0x9001).expect("guest frame");
+        store.ensure_surface_size(dst, 4, 4);
+        store.blit_xrgb_clipped_to_hdc(dst, 1, 1, 2, 2, 4, 4, &gpx);
+        assert_eq!(store.get_pixel_colorref(dst, 1, 1), Some(0x0000_00FF));
+        store.clear_dc(hdc);
+        store.clear_dc(dst);
     }
 }

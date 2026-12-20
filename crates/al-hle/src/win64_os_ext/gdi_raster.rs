@@ -866,6 +866,24 @@ pub fn render_win32_toplevel_surface(
     client_h: u32,
     controls: &[DialogPaintControl],
 ) {
+    render_win32_toplevel_surface_with_bg(
+        store, hdc, title, menu_items, client_w, client_h, controls, None,
+    );
+}
+
+/// Renders a classic top-level Win32 application window, optionally blitting the
+/// guest window procedure's own painted client pixels beneath child controls.
+#[allow(clippy::too_many_arguments)]
+pub fn render_win32_toplevel_surface_with_bg(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    title: &str,
+    menu_items: &[String],
+    client_w: u32,
+    client_h: u32,
+    controls: &[DialogPaintControl],
+    guest_bg: Option<(u32, u32, &[u32])>,
+) {
     let cw = client_w.clamp(240, 2048) as i32;
     let ch = client_h.clamp(160, 2048) as i32;
     let menu_h = if menu_items.is_empty() {
@@ -981,6 +999,9 @@ pub fn render_win32_toplevel_surface(
 
     let ox = DIALOG_FRAME_BORDER;
     let oy = DIALOG_FRAME_BORDER + DIALOG_CAPTION_HEIGHT + menu_h;
+    if let Some((bg_w, bg_h, bg_px)) = guest_bg {
+        store.blit_xrgb_clipped_to_hdc(hdc, ox, oy, bg_w, bg_h, cw as u32, ch as u32, bg_px);
+    }
     // Compute any top/bottom chrome strip extents so overlapping Editor panes inset
     // cleanly instead of having line 1 covered by a TabControl/Toolbar/StatusBar.
     let mut top_inset = 0i32;
@@ -1524,46 +1545,102 @@ fn paint_single_control(
         DialogControlKind::StatusBar => {
             store.fill_rect(hdc, x0, y0, x1, y1, CLR_BTNFACE);
             draw_hline(store, hdc, x0, x1, y0, CLR_BTNSHADOW);
-            let main_right = (x1 - 160).max(x0 + 80).min(x1 - 2);
-            draw_edge(
-                store,
-                hdc,
-                x0 + 2,
-                y0 + 2,
-                main_right,
-                y1 - 2,
-                BDR_SUNKENOUTER,
-                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
-            );
-            let label = if ctrl.text.is_empty() {
-                "Ready"
+            if ctrl.text.contains('\x1f') {
+                let parts: Vec<&str> = ctrl.text.split('\x1f').collect();
+                let count = parts.len().max(1);
+                let total_w = (x1 - x0 - 4).max(1);
+                let mut cur_x = x0 + 2;
+                for (i, part_raw) in parts.iter().enumerate() {
+                    let (req_right, label) = if let Some((w_str, lbl)) = part_raw.split_once('=') {
+                        (w_str.parse::<i32>().ok(), lbl)
+                    } else {
+                        (None, *part_raw)
+                    };
+                    let lo = (cur_x + 24).min(x1 - 2);
+                    let hi = x1 - 2;
+                    let seg_right = if i + 1 == count {
+                        hi
+                    } else if let Some(rr) = req_right {
+                        if rr > 0 {
+                            (x0 + rr).clamp(lo, hi)
+                        } else {
+                            hi
+                        }
+                    } else {
+                        (x0 + 2 + total_w * ((i + 1) as i32) / (count as i32)).clamp(lo, hi)
+                    };
+                    if seg_right > cur_x + 6 {
+                        draw_edge(
+                            store,
+                            hdc,
+                            cur_x,
+                            y0 + 2,
+                            seg_right,
+                            y1 - 2,
+                            BDR_SUNKENOUTER,
+                            BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                        );
+                        draw_text_in_rect(
+                            store,
+                            hdc,
+                            label.trim_start(),
+                            cur_x + 5,
+                            y0 + 2,
+                            seg_right - 4,
+                            y1 - 2,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            CLR_WINDOWTEXT,
+                            CLR_BTNFACE,
+                            false,
+                        );
+                    }
+                    cur_x = seg_right + 3;
+                    if cur_x >= x1 - 4 {
+                        break;
+                    }
+                }
             } else {
-                ctrl.text.as_str()
-            };
-            draw_text_in_rect(
-                store,
-                hdc,
-                label,
-                x0 + 6,
-                y0 + 2,
-                main_right - 4,
-                y1 - 2,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                CLR_WINDOWTEXT,
-                CLR_BTNFACE,
-                false,
-            );
-            if main_right + 6 < x1 - 2 {
+                let main_right = (x1 - 160).max(x0 + 80).min(x1 - 2);
                 draw_edge(
                     store,
                     hdc,
-                    main_right + 4,
+                    x0 + 2,
                     y0 + 2,
-                    x1 - 2,
+                    main_right,
                     y1 - 2,
                     BDR_SUNKENOUTER,
                     BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
                 );
+                let label = if ctrl.text.is_empty() {
+                    "Ready"
+                } else {
+                    ctrl.text.as_str()
+                };
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    label,
+                    x0 + 6,
+                    y0 + 2,
+                    main_right - 4,
+                    y1 - 2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+                if main_right + 6 < x1 - 2 {
+                    draw_edge(
+                        store,
+                        hdc,
+                        main_right + 4,
+                        y0 + 2,
+                        x1 - 2,
+                        y1 - 2,
+                        BDR_SUNKENOUTER,
+                        BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                    );
+                }
             }
         }
         DialogControlKind::Editor => {
@@ -1659,7 +1736,79 @@ fn paint_single_control(
                 BDR_SUNKENOUTER | BDR_SUNKENINNER,
                 BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
             );
-            if !ctrl.text.is_empty() {
+            if ctrl.kind == DialogControlKind::ListView && ctrl.text.contains('\x1e') {
+                // Report-mode encoding: header line (`cx=title\x1f...`), then `\x1e` rows (`cell\x1f...`).
+                let mut sections = ctrl.text.split('\x1e');
+                let hdr_line = sections.next().unwrap_or("");
+                let mut col_xs: Vec<(i32, i32, &str)> = Vec::new();
+                let mut cx_cur = x0 + 2;
+                let max_x = x1 - 2;
+                if !hdr_line.is_empty() {
+                    let hdr_h = 22;
+                    let hy1 = (y0 + 2 + hdr_h).min(y1 - 2);
+                    store.fill_rect(hdc, x0 + 2, y0 + 2, max_x, hy1, CLR_BTNFACE);
+                    draw_hline(store, hdc, x0 + 2, max_x, hy1 - 1, CLR_BTNSHADOW);
+                    for col_spec in hdr_line.split('\x1f') {
+                        if cx_cur >= max_x - 4 {
+                            break;
+                        }
+                        let (cw_opt, label) = if let Some((ws, lbl)) = col_spec.split_once('=') {
+                            (ws.parse::<i32>().ok(), lbl)
+                        } else {
+                            (None, col_spec)
+                        };
+                        let col_w = cw_opt.unwrap_or(100).max(28);
+                        let cx_next = (cx_cur + col_w).min(max_x);
+                        draw_text_in_rect(
+                            store,
+                            hdc,
+                            label,
+                            cx_cur + 5,
+                            y0 + 2,
+                            cx_next - 3,
+                            hy1 - 1,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            CLR_WINDOWTEXT,
+                            CLR_BTNFACE,
+                            false,
+                        );
+                        draw_vline(store, hdc, cx_next - 1, y0 + 3, hy1 - 1, CLR_BTNSHADOW);
+                        col_xs.push((cx_cur, cx_next, label));
+                        cx_cur = cx_next;
+                    }
+                    let mut row_y = hy1;
+                    let row_h = FONT_CELL_H + 8;
+                    let alt_bg = 0x00F9_F5F2; // subtle light slate stripe (#F2F5F9 in COLORREF BGR)
+                    let grid_clr = 0x00EC_E6DF; // soft gridline (#DFE6EC in COLORREF BGR)
+                    for (r_idx, row_line) in sections.enumerate() {
+                        if row_y + row_h > y1 - 2 {
+                            break;
+                        }
+                        let row_bg = if r_idx % 2 == 1 { alt_bg } else { CLR_WINDOW };
+                        store.fill_rect(hdc, x0 + 2, row_y, max_x, row_y + row_h, row_bg);
+                        for (c_idx, cell) in row_line.split('\x1f').enumerate() {
+                            if let Some(&(cl, cr, _)) = col_xs.get(c_idx) {
+                                draw_text_in_rect(
+                                    store,
+                                    hdc,
+                                    cell,
+                                    cl + 5,
+                                    row_y + 1,
+                                    cr - 4,
+                                    row_y + row_h - 1,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                    CLR_WINDOWTEXT,
+                                    row_bg,
+                                    false,
+                                );
+                                draw_vline(store, hdc, cr - 1, row_y, row_y + row_h, grid_clr);
+                            }
+                        }
+                        draw_hline(store, hdc, x0 + 2, max_x, row_y + row_h - 1, grid_clr);
+                        row_y += row_h;
+                    }
+                }
+            } else if !ctrl.text.is_empty() {
                 draw_text_in_rect(
                     store,
                     hdc,
@@ -2756,6 +2905,46 @@ mod tests {
         let (w, h, px) = store.snapshot(hdc).expect("tab surface");
         assert!(w >= 400 && h >= 200);
         assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00FFFFFF));
+        store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn listview_report_and_multipart_statusbar_render() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x77_0092_usize;
+        store.clear_dc(hdc);
+        let controls = [
+            DialogPaintControl {
+                id: 1,
+                kind: DialogControlKind::ListView,
+                text: "120=Name\x1f80=Lang\x1eSQLite\x1fC\x1eRaylib\x1fC".to_owned(),
+                x: 8,
+                y: 8,
+                w: 300,
+                h: 120,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 2,
+                kind: DialogControlKind::StatusBar,
+                text: "120=Part A\x1f240=Part B\x1f390=Part C\x1f-1=Tail".to_owned(),
+                x: 0,
+                y: 160,
+                w: 400,
+                h: 22,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+        ];
+        render_win32_toplevel_surface(store, hdc, "DB", &[], 400, 182, &controls);
+        let (w, h, px) = store.snapshot(hdc).expect("listview surface");
+        assert!(w >= 400 && h >= 182);
+        // Header/row region contains both white window pixels and dark text pixels.
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00FFFFFF));
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x0000_0000));
         store.clear_dc(hdc);
     }
 }

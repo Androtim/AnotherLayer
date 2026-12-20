@@ -13975,11 +13975,64 @@ unsafe fn send_message_impl(
             }
             return wparam as isize;
         }
+        0x0401 | 0x040B => {
+            // SB_SETTEXTA (0x0401) / SB_SETTEXTW (0x040B)
+            let is_w = msg == 0x040B;
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("statusbar") {
+                    let part_idx = (wparam & 0xFF) as usize;
+                    let text = read_str(lparam as usize, is_w);
+                    let mut map = linux_statusbar_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = map.entry(h).or_default();
+                    if part_idx >= entry.parts.len() && part_idx < 32 {
+                        entry.parts.resize(part_idx + 1, String::new());
+                    }
+                    if part_idx < entry.parts.len() {
+                        entry.parts[part_idx] = text.clone();
+                    }
+                    let combined = entry
+                        .parts
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    drop(map);
+                    if !combined.is_empty() {
+                        al_hle::win64_os_ext::default_os_ext()
+                            .godot_user32_batch6
+                            .note_window_text(h, &combined);
+                    }
+                    return 1;
+                }
+            }
+        }
         0x0404 => {
             // RB_SETBARINFO (ReBar) / SB_SETPARTS (StatusBar)
             if let Some(st) = env.windows.window_state(h) {
                 let cl = st.class_name.to_ascii_lowercase();
-                if cl.contains("rebarwindow") || cl.contains("statusbar") {
+                if cl.contains("statusbar") {
+                    let count = (wparam as usize).min(32);
+                    let mut rights = Vec::with_capacity(count);
+                    if lparam >= 0x10000 && count > 0 {
+                        for i in 0..count {
+                            let val = ptr::read_unaligned((lparam as usize + i * 4) as *const i32);
+                            rights.push(val);
+                        }
+                    }
+                    let mut map = linux_statusbar_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let entry = map.entry(h).or_default();
+                    entry.rights = rights;
+                    if entry.parts.len() < count {
+                        entry.parts.resize(count, String::new());
+                    }
+                    return 1;
+                }
+                if cl.contains("rebarwindow") {
                     return 1;
                 }
             }
@@ -13988,6 +14041,23 @@ unsafe fn send_message_impl(
             // SB_GETPARTS
             if let Some(st) = env.windows.window_state(h) {
                 if st.class_name.to_ascii_lowercase().contains("statusbar") {
+                    let map = linux_statusbar_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(entry) = map.get(&h) {
+                        if !entry.rights.is_empty() {
+                            let n = (wparam as usize).min(entry.rights.len());
+                            if lparam >= 0x10000 {
+                                for (i, &right) in entry.rights.iter().enumerate().take(n) {
+                                    ptr::write_unaligned(
+                                        (lparam as usize + i * 4) as *mut i32,
+                                        right,
+                                    );
+                                }
+                            }
+                            return entry.rights.len() as isize;
+                        }
+                    }
                     if lparam >= 0x10000 {
                         ptr::write_unaligned(lparam as usize as *mut i32, -1);
                     }
@@ -14016,20 +14086,6 @@ unsafe fn send_message_impl(
                         lparam as usize as *mut [i32; 4],
                         [0, 0, st.width.max(120) as i32, 22],
                     );
-                    return 1;
-                }
-            }
-        }
-        0x040B => {
-            // SB_SETTEXTW (StatusBar)
-            if let Some(st) = env.windows.window_state(h) {
-                if st.class_name.to_ascii_lowercase().contains("statusbar") {
-                    let text = read_str(lparam as usize, true);
-                    if !text.is_empty() {
-                        al_hle::win64_os_ext::default_os_ext()
-                            .godot_user32_batch6
-                            .note_window_text(h, &text);
-                    }
                     return 1;
                 }
             }
@@ -14302,6 +14358,145 @@ unsafe fn send_message_impl(
             }
             return 0;
         }
+        0x1004 => {
+            // LVM_GETITEMCOUNT
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let map = linux_listview_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    return map.get(&h).map_or(0, |lv| lv.rows.len() as isize);
+                }
+            }
+        }
+        0x1007 | 0x104D => {
+            // LVM_INSERTITEMA (0x1007) / LVM_INSERTITEMW (0x104D)
+            let is_w = msg == 0x104D;
+            let raw = lparam as usize;
+            if raw >= 0x10000 {
+                // Win64 LVITEM: mask(0..4), iItem(4..8), iSubItem(8..12),
+                // state(12..16), stateMask(16..20), pad(20..24), pszText(24..32).
+                let req_item = ptr::read_unaligned((raw + 4) as *const i32);
+                let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                let text = read_str(psz_text, is_w);
+                let mut map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lv = map.entry(h).or_default();
+                let idx = if req_item < 0 || (req_item as usize) >= lv.rows.len() {
+                    lv.rows.len()
+                } else {
+                    req_item as usize
+                };
+                if lv.rows.len() < 4096 {
+                    let cols = lv.columns.len().max(1);
+                    let mut row = vec![String::new(); cols];
+                    row[0] = text;
+                    lv.rows.insert(idx, row);
+                }
+                return idx as isize;
+            }
+            return -1;
+        }
+        0x1008 => {
+            // LVM_DELETEITEM
+            let mut map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(lv) = map.get_mut(&h) {
+                let idx = wparam as usize;
+                if idx < lv.rows.len() {
+                    lv.rows.remove(idx);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        0x1009 => {
+            // LVM_DELETEALLITEMS
+            let mut map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(lv) = map.get_mut(&h) {
+                lv.rows.clear();
+            }
+            return 1;
+        }
+        0x101B | 0x1061 => {
+            // LVM_INSERTCOLUMNA (0x101B) / LVM_INSERTCOLUMNW (0x1061)
+            let is_w = msg == 0x1061;
+            let raw = lparam as usize;
+            if raw >= 0x10000 {
+                // Win64 LVCOLUMN: mask(0..4), fmt(4..8), cx(8..12), pad(12..16), pszText(16..24).
+                let mask = ptr::read_unaligned(raw as *const u32);
+                let cx = if (mask & 0x0002) != 0 {
+                    ptr::read_unaligned((raw + 8) as *const i32).clamp(24, 800)
+                } else {
+                    110
+                };
+                let psz_text = ptr::read_unaligned((raw + 16) as *const usize);
+                let title = if (mask & 0x0004) != 0 {
+                    read_str(psz_text, is_w)
+                } else {
+                    String::new()
+                };
+                let mut map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lv = map.entry(h).or_default();
+                let idx = (wparam as usize).min(lv.columns.len());
+                if lv.columns.len() < 64 {
+                    lv.columns.insert(idx, (cx, title));
+                }
+                return idx as isize;
+            }
+            return -1;
+        }
+        0x101C => {
+            // LVM_DELETECOLUMN
+            let mut map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(lv) = map.get_mut(&h) {
+                let idx = wparam as usize;
+                if idx < lv.columns.len() {
+                    lv.columns.remove(idx);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        0x102E | 0x1074 => {
+            // LVM_SETITEMTEXTA (0x102E) / LVM_SETITEMTEXTW (0x1074)
+            let is_w = msg == 0x1074;
+            let raw = lparam as usize;
+            if raw >= 0x10000 {
+                let sub = ptr::read_unaligned((raw + 8) as *const i32);
+                let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                let text = read_str(psz_text, is_w);
+                let mut map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(lv) = map.get_mut(&h) {
+                    let row_idx = wparam as usize;
+                    if let Some(row) = lv.rows.get_mut(row_idx) {
+                        if sub >= 0 && (sub as usize) < 64 {
+                            let sub_idx = sub as usize;
+                            if sub_idx >= row.len() {
+                                row.resize(sub_idx + 1, String::new());
+                            }
+                            row[sub_idx] = text;
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        0x1036 => {
+            // LVM_SETEXTENDEDLISTVIEWSTYLE
+            return 0;
+        }
         0x1100 | 0x1132 => {
             // TVM_INSERTITEMA (0x1100) / TVM_INSERTITEMW (0x1132)
             let is_w = msg == 0x1132;
@@ -14310,17 +14505,30 @@ unsafe fn send_message_impl(
                 // On Win64 TVINSERTSTRUCT: hParent(0..8), hInsertAfter(8..16),
                 // TVITEMEX.mask(16..20), pad(20..24), hItem(24..32),
                 // state(32..36), stateMask(36..40), pszText(40..48).
+                let h_parent = ptr::read_unaligned(raw as *const usize);
                 let psz_text = ptr::read_unaligned((raw + 40) as *const usize);
                 let text = read_str(psz_text, is_w);
                 if !text.is_empty() {
+                    let handle = {
+                        let mut map = linux_treeview_states()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let tv = map.entry(h).or_default();
+                        let next = tv.next_handle;
+                        tv.next_handle = tv.next_handle.saturating_add(1);
+                        if tv.items.len() < 1024 {
+                            tv.items.push((next, h_parent, text.clone()));
+                        }
+                        next
+                    };
                     if let Some((parent, id)) = parent_and_id {
-                        let idx = al_hle::win64_os_ext::human_cpp_batch1::push_dlg_list_item(
+                        let _ = al_hle::win64_os_ext::human_cpp_batch1::push_dlg_list_item(
                             parent as usize,
                             id as i32,
                             text,
                         );
-                        return (0x5456_0001usize + idx) as isize;
                     }
+                    return handle as isize;
                 }
             }
             return 0x5456_0001isize;
@@ -15339,6 +15547,72 @@ fn linux_updown_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxU
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+#[derive(Default)]
+struct LinuxListViewState {
+    columns: Vec<(i32, String)>,
+    rows: Vec<Vec<String>>,
+}
+
+struct LinuxTreeViewState {
+    items: Vec<(usize, usize, String)>,
+    next_handle: usize,
+}
+
+impl Default for LinuxTreeViewState {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_handle: 0x5456_0001,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LinuxStatusBarState {
+    rights: Vec<i32>,
+    parts: Vec<String>,
+}
+
+fn linux_listview_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxListViewState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxListViewState>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_treeview_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxTreeViewState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxTreeViewState>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_statusbar_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxStatusBarState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxStatusBarState>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn format_treeview_lines(items: &[(usize, usize, String)]) -> String {
+    let mut lines = Vec::with_capacity(items.len());
+    for &(handle, parent, ref text) in items {
+        let mut depth = 0usize;
+        let mut cur_parent = parent;
+        while cur_parent != 0 && cur_parent != 0xFFFF_0000 && depth < 8 {
+            if cur_parent == handle {
+                break;
+            }
+            if let Some(&(_, next_p, _)) = items.iter().find(|it| it.0 == cur_parent) {
+                depth += 1;
+                cur_parent = next_p;
+            } else {
+                break;
+            }
+        }
+        let indent = "  ".repeat(depth);
+        lines.push(format!("{indent}{text}"));
+    }
+    lines.join("\n")
+}
+
 fn linux_datetime_states() -> &'static Mutex<std::collections::HashMap<u64, [u16; 8]>> {
     static MAP: OnceLock<Mutex<std::collections::HashMap<u64, [u16; 8]>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -15566,6 +15840,72 @@ fn collect_toplevel_controls_recursive(
                     format!("{sel}\x1f{}", s.items.join("\x1f"))
                 })
                 .unwrap_or_else(|| c.default_text.clone())
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::TreeView {
+            linux_treeview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .filter(|tv| !tv.items.is_empty())
+                .map(|tv| format_treeview_lines(&tv.items))
+                .or_else(|| {
+                    let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                        root as usize,
+                        c.id as i32,
+                    );
+                    (!items.is_empty()).then(|| items.join("\n"))
+                })
+                .unwrap_or_else(|| c.default_text.clone())
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListView {
+            linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .filter(|lv| !lv.columns.is_empty())
+                .map(|lv| {
+                    let hdr = lv
+                        .columns
+                        .iter()
+                        .map(|(cx, title)| format!("{cx}={title}"))
+                        .collect::<Vec<_>>()
+                        .join("\x1f");
+                    let mut out = String::from(hdr.as_str());
+                    for row in &lv.rows {
+                        out.push('\x1e');
+                        out.push_str(&row.join("\x1f"));
+                    }
+                    out
+                })
+                .unwrap_or_else(|| {
+                    os_ext
+                        .godot_user32_batch6
+                        .window_title(c.hwnd)
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| c.default_text.clone())
+                })
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::StatusBar {
+            linux_statusbar_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .filter(|sb| sb.parts.len() > 1 && sb.parts.iter().any(|s| !s.is_empty()))
+                .map(|sb| {
+                    sb.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, label)| {
+                            let right = sb.rights.get(i).copied().unwrap_or(-1);
+                            format!("{right}={label}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\x1f")
+                })
+                .unwrap_or_else(|| {
+                    os_ext
+                        .godot_user32_batch6
+                        .window_title(c.hwnd)
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| c.default_text.clone())
+                })
         } else if cls_lower.contains("sysdatetimepick") {
             os_ext
                 .godot_user32_batch6
@@ -15785,7 +16125,8 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         );
     }
     al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(hdc, hwnd);
-    al_hle::win64_os_ext::gdi_raster::render_win32_toplevel_surface(
+    let guest_bg = store.last_hwnd_guest_frame(hwnd);
+    al_hle::win64_os_ext::gdi_raster::render_win32_toplevel_surface_with_bg(
         store,
         hdc,
         &live_title,
@@ -15793,6 +16134,9 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         win_st.width,
         win_st.height,
         &controls,
+        guest_bg
+            .as_ref()
+            .map(|(bw, bh, bpx)| (*bw, *bh, bpx.as_slice())),
     );
     // Give visible custom-wndproc leaf child windows (e.g. Direct2D canvases) a chance
     // to paint and composite their published ID2D1HwndRenderTarget surfaces.
@@ -15900,6 +16244,18 @@ impl Drop for LinuxDialogHooksGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         linux_datetime_states()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_listview_states()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_treeview_states()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_statusbar_states()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -16158,9 +16514,23 @@ unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut
     hdc
 }
 
-unsafe extern "win64" fn hle_end_paint(_hwnd: *mut c_void, ps: *const u8) -> i32 {
+unsafe extern "win64" fn hle_end_paint(hwnd: *mut c_void, ps: *const u8) -> i32 {
     if !ps.is_null() {
         let hdc = ptr::read_unaligned(ps.cast::<usize>());
+        let hwnd_u64 = hwnd as usize as u64;
+        if hwnd_u64 != 0 {
+            let store = al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
+            if let Some((w, h, pixels)) = store.snapshot(hdc) {
+                let non_uniform = pixels.first().is_some_and(|&f| {
+                    pixels
+                        .iter()
+                        .any(|&p| (p & 0x00FF_FFFF) != (f & 0x00FF_FFFF))
+                });
+                if non_uniform {
+                    store.record_hwnd_guest_frame(hwnd_u64, w, h, &pixels);
+                }
+            }
+        }
         al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc);
         let _ = al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
@@ -23851,6 +24221,28 @@ pub(super) fn run_native_linux64(
                     .ok()
                     .map(|bytes| al_core::sha256_hex(&bytes));
                 Ok((Some((frame.width, frame.height)), non_black, sha))
+            } else if let Some((gw, gh, gxrgb)) =
+                al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global()
+                    .last_presented_frame()
+            {
+                let non_black = gxrgb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+                al_hle::win64_os_ext::gdi_framebuffer::write_capture_atomic(
+                    png_path, gw, gh, &gxrgb,
+                )
+                .map_err(|err| {
+                    al_core::AlError::new(
+                        al_core::ErrorKind::Io,
+                        "runtime::linux64_exec",
+                        format!(
+                            "failed writing GDI32 capture PNG `{}`: {err}",
+                            png_path.display()
+                        ),
+                    )
+                })?;
+                let sha = std::fs::read(png_path)
+                    .ok()
+                    .map(|bytes| al_core::sha256_hex(&bytes));
+                Ok((Some((gw, gh)), non_black, sha))
             } else {
                 capture_present_png(&env.d3d12_com, png_path)
             }
