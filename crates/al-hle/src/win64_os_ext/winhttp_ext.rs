@@ -6,6 +6,13 @@
 //! Synchronous WebSocket calls use the codec's [frame](crate::websocket::MAX_FRAME_LEN)
 //! and [message](crate::websocket::MAX_MESSAGE_LEN) size limits.
 //!
+//! `WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT` limits the wait for the peer's
+//! WebSocket Close frame. After the WebSocket close handshake, a WSS Close can
+//! wait up to 100 ms for the peer's TLS `close_notify`. This also
+//! applies at a zero WebSocket close timeout if the peer's Close frame was
+//! already processed. Close accepts a missing peer TLS alert. Sending the
+//! client's `close_notify` uses a separate send timeout.
+//!
 //! While a write is in progress, automatic control replies such as Pong and TLS
 //! KeyUpdate wait in a per-connection transport queue. The queue holds at most
 //! 16 waiting writes and 16 KiB of queued wire bytes in total, including TLS
