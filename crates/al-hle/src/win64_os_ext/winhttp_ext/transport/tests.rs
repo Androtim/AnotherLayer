@@ -114,7 +114,7 @@ fn staged_tls_transport(
         send_timeout: Some(TLS_TEST_TIMEOUT),
         secure: true,
         websocket_upgrade: true,
-        shutdown: AtomicBool::new(false),
+        shutdown: Arc::default(),
         expire_poll_before_tls_reply,
     };
     transport
@@ -450,7 +450,7 @@ fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
         send_timeout: Some(timeout),
         secure: true,
         websocket_upgrade: true,
-        shutdown: AtomicBool::new(false),
+        shutdown: Arc::default(),
         expire_poll_before_tls_reply: None,
     };
     let mut reader = BufReader::new(&transport);
@@ -506,7 +506,7 @@ fn round3_loopback_transport(
             send_timeout: Some(timeout),
             secure,
             websocket_upgrade: true,
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::default(),
             expire_poll_before_tls_reply: None,
         },
         peer,
@@ -608,6 +608,106 @@ fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_trans
                 }
             }
         });
+    }
+}
+
+#[test]
+fn winhttp_pending_read_observes_termination_without_socket_shutdown() {
+    let timeout = Duration::from_secs(3);
+    for (secure, unlimited) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut transport, peer, _) = round3_loopback_transport(secure, timeout);
+        if unlimited {
+            transport.receive_timeout = None;
+        }
+        let transport = &transport;
+        std::thread::scope(move |scope| {
+            // Keep the peer open until the check finishes, even if it fails.
+            let _peer = peer;
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = send.send(transport.read(&mut [0]));
+            });
+            wait_for_socket_read(transport, timeout);
+            assert!(matches!(
+                receive.recv_timeout(READ_CANCEL_INTERVAL * 3),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            // Model a shutdown that leaves recv pending by publishing only its state.
+            transport.shutdown.store(true, Ordering::Release);
+            let error = receive
+                .recv_timeout(Duration::from_secs(1))
+                .expect("reader did not observe termination")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        });
+    }
+}
+
+#[test]
+fn winhttp_pending_read_waits_for_delayed_data_across_socket_timeouts() {
+    let timeout = Duration::from_secs(3);
+    for secure in [false, true] {
+        let (transport, peer, tls) = round3_loopback_transport(secure, timeout);
+        let transport = &transport;
+        std::thread::scope(move |scope| {
+            let mut peer = peer;
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut received = [0; FIRST_FRAME.len()];
+                let mut stream = transport;
+                let result = stream.read_exact(&mut received).map(|()| received);
+                let _ = send.send(result);
+            });
+            wait_for_socket_read(transport, timeout);
+            assert!(matches!(
+                receive.recv_timeout(READ_CANCEL_INTERVAL * 3),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            if let Some(mut tls) = tls {
+                peer.write_all(&tls.send_app_data(FIRST_FRAME)).unwrap();
+            } else {
+                peer.write_all(FIRST_FRAME).unwrap();
+            }
+            let received = receive.recv_timeout(timeout).unwrap().unwrap();
+            assert_eq!(&received, FIRST_FRAME);
+        });
+    }
+}
+
+fn wait_for_socket_read(transport: &Transport, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !transport.is_read_pending() {
+        assert!(Instant::now() < deadline, "reader did not start");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn winhttp_pending_read_respects_receive_timeout_and_explicit_deadline() {
+    let limit = READ_CANCEL_INTERVAL * 4;
+    let timeout = Duration::from_secs(3);
+    for secure in [false, true] {
+        for explicit in [false, true] {
+            let (mut transport, peer, _) = round3_loopback_transport(secure, timeout);
+            if !explicit {
+                transport.receive_timeout = Some(limit);
+            }
+            let transport = &transport;
+            std::thread::scope(move |scope| {
+                let _peer = peer;
+                let (send, receive) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let start = Instant::now();
+                    let deadline = explicit.then_some(start + limit);
+                    let result = transport.read_data(&mut [0], deadline, deadline);
+                    let _ = send.send((result, start.elapsed()));
+                });
+                let (result, elapsed) = receive.recv_timeout(timeout).expect("read did not expire");
+                let error = result.unwrap_err();
+                assert!(is_socket_timeout(&error), "{error:?}");
+                assert!(elapsed >= limit);
+            });
+        }
     }
 }
 

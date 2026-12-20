@@ -6,12 +6,13 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PENDING_CONTROL_WRITES: usize = 16;
 const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -46,7 +47,10 @@ enum TlsReadEnd {
 enum UpgradeSocket {
     #[default]
     Pending,
-    Connected(TcpStream),
+    Connected {
+        socket: TcpStream,
+        shutdown: Arc<AtomicBool>,
+    },
     Cancelled,
 }
 
@@ -65,7 +69,7 @@ impl UpgradeCancellation {
         Ok(())
     }
 
-    fn register(&self, socket: &TcpStream) -> io::Result<()> {
+    fn register(&self, socket: &TcpStream, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
             .lock()
@@ -74,7 +78,10 @@ impl UpgradeCancellation {
             return Err(io::Error::other("upgrade request closed"));
         }
         debug_assert!(matches!(*state, UpgradeSocket::Pending));
-        *state = UpgradeSocket::Connected(socket.try_clone()?);
+        *state = UpgradeSocket::Connected {
+            socket: socket.try_clone()?,
+            shutdown,
+        };
         Ok(())
     }
 
@@ -86,7 +93,8 @@ impl UpgradeCancellation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::replace(&mut *state, UpgradeSocket::Cancelled)
         };
-        if let UpgradeSocket::Connected(socket) = previous {
+        if let UpgradeSocket::Connected { socket, shutdown } = previous {
+            shutdown.store(true, Ordering::Release);
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
@@ -110,7 +118,7 @@ pub(super) struct Transport {
     send_timeout: Option<Duration>,
     secure: bool,
     websocket_upgrade: bool,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
     #[cfg(test)]
     expire_poll_before_tls_reply: Option<Arc<AtomicBool>>,
 }
@@ -194,6 +202,79 @@ pub(super) fn lock_until<T>(
     }
 }
 
+#[cfg(windows)]
+fn socket_readable(socket: &TcpStream, wait: Duration) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winsock2/ns-winsock2-wsapollfd
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsapoll
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fds: *mut WsaPollFd, count: u32, timeout_ms: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    let mut fd = WsaPollFd {
+        fd: socket.as_raw_socket() as usize,
+        events: 0x0100, // POLLRDNORM
+        revents: 0,
+    };
+    // A positive fractional millisecond needs a blocking wait. The caller
+    // bounds wait by READ_CANCEL_INTERVAL, so the rounded value fits in i32.
+    let timeout_ms = wait.as_nanos().div_ceil(1_000_000) as i32;
+    // SAFETY: fd is a writable WSAPOLLFD, and socket remains open for the call.
+    let result = unsafe { WSAPoll(&mut fd, 1, timeout_ms) };
+    if result < 0 {
+        // SAFETY: This reads the calling thread's error from the failed WSAPoll.
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    // A hangup or socket error also makes recv ready to report EOF or failure.
+    Ok(result != 0)
+}
+
+fn read_cancellable(
+    mut socket: &TcpStream,
+    dst: &mut [u8],
+    deadline: Option<Instant>,
+    shutdown: &AtomicBool,
+) -> io::Result<usize> {
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let wait = deadline
+            .map(remaining)
+            .transpose()?
+            .map_or(READ_CANCEL_INTERVAL, |wait| wait.min(READ_CANCEL_INTERVAL));
+
+        #[cfg(windows)]
+        {
+            // A blocking recv may miss a shutdown wakeup, and a timed-out recv
+            // can leave the Windows socket in an indeterminate state.
+            if socket_readable(socket, wait)? && !shutdown.load(Ordering::Acquire) {
+                return socket.read(dst);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            socket.set_read_timeout(Some(wait))?;
+            match socket.read(dst) {
+                // SO_RCVTIMEO expires with WouldBlock. TimedOut can indicate
+                // that TCP has lost the connection and must reach the caller.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 impl Transport {
     fn connect(
         host: &str,
@@ -203,9 +284,11 @@ impl Transport {
         cancellation: Option<&UpgradeCancellation>,
     ) -> io::Result<Self> {
         let socket = connect_loopback_stream(host, port, timeouts, cancellation)?;
+        let shutdown = Arc::new(AtomicBool::new(false));
         if let Some(cancel) = cancellation {
-            cancel.register(&socket)?;
+            cancel.register(&socket, Arc::clone(&shutdown))?;
         }
+        let receive_timeout = socket.read_timeout()?;
         let mut reader = ReadState::default();
         let tls = if let Some(trust_store) = trust {
             let mut cfg = Tls13ClientConfig::new(host);
@@ -215,7 +298,12 @@ impl Transport {
             (&socket).write_all(&tls.build_client_hello().map_err(tls_error)?)?;
             let mut buf = [0; 8192];
             while tls.state() != Tls13ClientState::Connected {
-                let n = (&socket).read(&mut buf)?;
+                let n = if cancellation.is_some() {
+                    let deadline = receive_timeout.map(|wait| Instant::now() + wait);
+                    read_cancellable(&socket, &mut buf, deadline, &shutdown)?
+                } else {
+                    (&socket).read(&mut buf)?
+                };
                 if n == 0 {
                     return Err(tls_error(Tls13Error::DecodeError(
                         "EOF during TLS handshake",
@@ -235,11 +323,11 @@ impl Transport {
             None
         };
         Ok(Self {
-            receive_timeout: socket.read_timeout()?,
+            receive_timeout,
             send_timeout: socket.write_timeout()?,
             secure: tls.is_some(),
             websocket_upgrade: cancellation.is_some(),
-            shutdown: AtomicBool::new(false),
+            shutdown,
             #[cfg(test)]
             expire_poll_before_tls_reply: None,
             socket,
@@ -278,18 +366,16 @@ impl Transport {
             if n > 0 || reader.tls_end.is_some() {
                 return Ok(n);
             }
-            let timeout = match poll_deadline {
-                Some(deadline) => Some(remaining(deadline)?),
-                None => self.receive_timeout,
-            };
+            if let Some(deadline) = poll_deadline {
+                remaining(deadline)?;
+            }
             if reader.encrypted.is_empty() {
-                self.socket.set_read_timeout(timeout)?;
                 // The socket read holds neither the TLS nor the writer lock.
                 if !self.secure {
-                    return (&self.socket).read(dst);
+                    return self.read_socket(dst, poll_deadline);
                 }
                 let mut buf = [0; 8192];
-                let n = (&self.socket).read(&mut buf)?;
+                let n = self.read_socket(&mut buf, poll_deadline)?;
                 if n == 0 {
                     reader.tls_end = Some(TlsReadEnd::SocketEof);
                     return Ok(0);
@@ -333,6 +419,20 @@ impl Transport {
             }
             reader.pending = Cursor::new(out.app_data);
         }
+    }
+
+    fn read_socket(&self, dst: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
+        if !self.websocket_upgrade {
+            let timeout = match deadline {
+                Some(deadline) => Some(remaining(deadline)?),
+                None => self.receive_timeout,
+            };
+            self.socket.set_read_timeout(timeout)?;
+            return (&self.socket).read(dst);
+        }
+
+        let deadline = deadline.or_else(|| self.receive_timeout.map(|wait| Instant::now() + wait));
+        read_cancellable(&self.socket, dst, deadline, &self.shutdown)
     }
 
     pub(super) fn write_all(&self, data: &[u8]) -> io::Result<()> {
