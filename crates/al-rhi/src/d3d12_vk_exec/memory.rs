@@ -674,6 +674,7 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
 pub(super) struct PendingResourceDestroy {
     pub retire_seqs: [u64; 3],
     pub blocked_by_deferred: bool,
+    pub dedicated_bytes: u64,
     pub buffer: Option<VkBuffer>,
     pub buffer_views: Vec<super::ffi::VkBufferView>,
     pub buffer_dedicated_mem: Option<(VkDeviceMemory, usize)>,
@@ -681,6 +682,39 @@ pub(super) struct PendingResourceDestroy {
     pub image_views: Vec<VkImageView>,
     pub image_dedicated_mem: Option<VkDeviceMemory>,
     pub accel_structs: Vec<u64>,
+}
+
+/// Closed-loop policy deciding whether pending dedicated resource destructions should be drained
+/// before issuing a new dedicated `vkAllocateMemory`.
+///
+/// Scales smoothly from live `VK_EXT_memory_budget` headroom and relative self-churn rather than
+/// fixed GPU-specific byte cliffs.
+#[must_use]
+pub(super) fn should_proactively_drain_pending_dedicated(
+    pending_bytes: u64,
+    live_bytes: u64,
+    alloc_bytes: u64,
+    budget: Option<&crate::MemoryBudgetSnapshot>,
+) -> bool {
+    if pending_bytes == 0 {
+        return false;
+    }
+    if let Some(snap) = budget.filter(|s| s.is_valid()) {
+        if snap.is_oversubscribed() {
+            return true;
+        }
+        let headroom = snap.headroom_bytes();
+        if pending_bytes.saturating_add(alloc_bytes) >= headroom / 4 {
+            return true;
+        }
+        if pending_bytes >= snap.budget_bytes / 16 {
+            return true;
+        }
+    }
+    // Relative churn bound: when already-destroyed dedicated memory outweighs live tracked
+    // allocations and exceeds 2x the incoming allocation (e.g. rapid resolution-switch storms
+    // on a cold or busy GPU), retire the oldest in-flight frame to keep VRAM bounded.
+    pending_bytes > live_bytes && pending_bytes >= alloc_bytes.saturating_mul(2)
 }
 
 pub(super) struct SparseImageState {
@@ -1757,6 +1791,38 @@ impl D3d12VkExecutor {
         Ok((mem, off, owns, 0))
     }
 
+    fn pending_dedicated_destroy_bytes(&self) -> u64 {
+        self.pending_res_destroys
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.dedicated_bytes))
+    }
+
+    fn wait_oldest_pending_destroy_submission(&mut self) -> Result<bool, AlError> {
+        let target_seqs = self
+            .pending_res_destroys
+            .iter()
+            .filter(|e| e.dedicated_bytes > 0 && !e.blocked_by_deferred)
+            .min_by_key(|e| e.retire_seqs.iter().copied().sum::<u64>())
+            .map(|e| e.retire_seqs);
+        let Some(seqs) = target_seqs else {
+            return Ok(false);
+        };
+        for (slot, target) in seqs.into_iter().enumerate() {
+            if target > 0 && target <= self.exec_tracker_seqs[slot] {
+                let completed = self
+                    .vk_dev
+                    .timeline_semaphore_value(self.exec_tracker_sems[slot])
+                    .unwrap_or(0);
+                if target > completed {
+                    self.vk_dev
+                        .wait_timeline_semaphore(self.exec_tracker_sems[slot], target)?;
+                }
+            }
+        }
+        self.retire_completed_submissions();
+        Ok(true)
+    }
+
     fn alloc_dedicated_memory(
         &mut self,
         res_id: u64,
@@ -1769,6 +1835,33 @@ impl D3d12VkExecutor {
         // before allocating new large dedicated memory (e.g. across resolution switches).
         if !self.pending_res_destroys.is_empty() || self.slab_pool.pending_retire_count() > 0 {
             self.retire_completed_submissions();
+        }
+        // Closed-loop proactive drain guard: if rapid resolution-switch churn leaves large
+        // unreleased dedicated memory queued behind older in-flight fences, retire the oldest
+        // unblocked submission before piling up another dedicated allocation.
+        let max_drain_iters = self.pending_res_destroys.len();
+        for _ in 0..max_drain_iters {
+            let pending_bytes = self.pending_dedicated_destroy_bytes();
+            if pending_bytes == 0 {
+                break;
+            }
+            let live_bytes = self
+                .res_allocated_bytes
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
+            let budget = crate::GraphicsDevice::query_memory_budget(&self.vk_dev).ok();
+            if !should_proactively_drain_pending_dedicated(
+                pending_bytes,
+                live_bytes,
+                size,
+                budget.as_ref(),
+            ) {
+                break;
+            }
+            if !self.wait_oldest_pending_destroy_submission()? {
+                break;
+            }
         }
         let mut memory: VkDeviceMemory = 0;
         let mut res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
@@ -2490,7 +2583,12 @@ impl D3d12VkExecutor {
             }
         }
 
-        self.res_allocated_bytes.remove(&res_id);
+        let removed_bytes = self.res_allocated_bytes.remove(&res_id).unwrap_or(0);
+        let dedicated_bytes = if buffer_dedicated_mem.is_some() || image_dedicated_mem.is_some() {
+            removed_bytes
+        } else {
+            0
+        };
         self.sparse_images.remove(&res_id);
         self.slab_pool
             .retire_after_fence(res_id, retire_seqs, blocked_by_deferred);
@@ -2506,6 +2604,7 @@ impl D3d12VkExecutor {
             self.pending_res_destroys.push(PendingResourceDestroy {
                 retire_seqs,
                 blocked_by_deferred,
+                dedicated_bytes,
                 buffer,
                 buffer_views,
                 buffer_dedicated_mem,
@@ -4728,6 +4827,10 @@ mod tests {
                     }
                 }
             }
+            // Synchronize the per-cycle Direct queue fence cleanly so cold/idle GPU P-states
+            // cannot accumulate unreleased dedicated targets across full resolution cycles.
+            exec.wait_queue_submissions(0)
+                .expect("wait resolution-switch cycle fence");
         }
 
         for old_id in prev_ids.drain(..) {
@@ -4759,5 +4862,81 @@ mod tests {
                 "residual VRAM after full teardown exceeded tolerance: {residual} bytes"
             );
         }
+    }
+
+    #[test]
+    fn proactive_drain_policy_scales_with_live_headroom_and_churn() {
+        use crate::MemoryBudgetSnapshot;
+
+        let mib = 1024 * 1024u64;
+        let healthy = MemoryBudgetSnapshot {
+            used_bytes: 2 * 1024 * mib,
+            budget_bytes: 8 * 1024 * mib,
+            external_process_bytes: 0,
+            timestamp_ns: 1,
+        };
+        assert!(!should_proactively_drain_pending_dedicated(
+            0,
+            512 * mib,
+            64 * mib,
+            Some(&healthy)
+        ));
+        assert!(!should_proactively_drain_pending_dedicated(
+            128 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            Some(&healthy)
+        ));
+
+        // Oversubscribed always drains.
+        let oversub = MemoryBudgetSnapshot {
+            used_bytes: 9 * 1024 * mib,
+            budget_bytes: 8 * 1024 * mib,
+            external_process_bytes: 0,
+            timestamp_ns: 2,
+        };
+        assert!(should_proactively_drain_pending_dedicated(
+            16 * mib,
+            2 * 1024 * mib,
+            8 * mib,
+            Some(&oversub)
+        ));
+
+        // Pending + incoming >= 25% of remaining headroom drains.
+        let tight = MemoryBudgetSnapshot {
+            used_bytes: 7 * 1024 * mib,
+            budget_bytes: 8 * 1024 * mib,
+            external_process_bytes: 0,
+            timestamp_ns: 3,
+        };
+        assert!(should_proactively_drain_pending_dedicated(
+            200 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            Some(&tight)
+        ));
+
+        // Pending >= 1/16 of total budget (512 MiB on 8 GiB) drains.
+        assert!(should_proactively_drain_pending_dedicated(
+            512 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            Some(&healthy)
+        ));
+
+        // Resolution-switch churn storm (pending > live and pending >= 2x incoming) drains
+        // even when overall device headroom is still generous.
+        assert!(should_proactively_drain_pending_dedicated(
+            160 * mib,
+            0,
+            64 * mib,
+            Some(&healthy)
+        ));
+        assert!(should_proactively_drain_pending_dedicated(
+            160 * mib,
+            64 * mib,
+            64 * mib,
+            None
+        ));
     }
 }

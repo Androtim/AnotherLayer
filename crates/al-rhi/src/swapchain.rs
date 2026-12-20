@@ -276,6 +276,252 @@ pub fn probe_display_capabilities(vk_dev: Option<&VulkanDevice>) -> DisplayProbe
     }
 }
 
+/// Maximum ST.2084 HDR10 luminance supported by SMPTE ST 2084 / `VK_EXT_hdr_metadata` (nits).
+pub const HDR10_MAX_LUMINANCE_NITS: f32 = 10_000.0;
+/// Fallback peak HDR luminance used when a caller supplies NaN, Inf, or non-positive values.
+pub const DEFAULT_HDR10_MAX_LUMINANCE_NITS: f32 = 1_000.0;
+/// Standard SDR reference luminance in nits.
+pub const DEFAULT_SDR_MAX_LUMINANCE_NITS: f32 = 80.0;
+/// `VK_STRUCTURE_TYPE_HDR_METADATA_EXT` (1000105000).
+pub const VK_STRUCTURE_TYPE_HDR_METADATA_EXT: u32 = 1_000_105_000;
+
+/// CIE 1931 xy chromaticity coordinate matching Khronos `VkXYColorEXT`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VkXYColorEXT {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Vulkan `VK_EXT_hdr_metadata` payload matching Khronos `VkHdrMetadataEXT`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VkHdrMetadataEXT {
+    pub s_type: u32,
+    pub p_next: *const core::ffi::c_void,
+    pub display_primary_red: VkXYColorEXT,
+    pub display_primary_green: VkXYColorEXT,
+    pub display_primary_blue: VkXYColorEXT,
+    pub white_point: VkXYColorEXT,
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    pub max_content_light_level: f32,
+    pub max_frame_average_light_level: f32,
+}
+
+/// Sanitizes an HDR `(max_luminance_nits, min_luminance_nits)` pair against NaN, Inf,
+/// negative luminance, values exceeding ST.2084 (10,000 nits), and inverted `min > max`.
+#[must_use]
+pub fn sanitize_hdr_luminance_nits(max_nits: f32, min_nits: f32) -> (f32, f32) {
+    let max_clean = if max_nits.is_finite() && max_nits >= 0.0 {
+        max_nits.min(HDR10_MAX_LUMINANCE_NITS)
+    } else {
+        DEFAULT_HDR10_MAX_LUMINANCE_NITS
+    };
+    let min_clean = if min_nits.is_finite() && min_nits >= 0.0 {
+        min_nits.min(max_clean)
+    } else {
+        0.0
+    };
+    (max_clean, min_clean)
+}
+
+/// Safe, validated HDR static mastering display and content light-level metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrMetadata {
+    pub display_primary_red: VkXYColorEXT,
+    pub display_primary_green: VkXYColorEXT,
+    pub display_primary_blue: VkXYColorEXT,
+    pub white_point: VkXYColorEXT,
+    pub max_luminance: f32,
+    pub min_luminance: f32,
+    pub max_content_light_level: f32,
+    pub max_frame_average_light_level: f32,
+}
+
+impl HdrMetadata {
+    /// Standard BT.2020 / D65 mastering metadata for HDR10 ST.2084 output.
+    #[must_use]
+    pub fn hdr10_bt2020_default(max_luminance_nits: f32) -> Self {
+        let (max_lum, _) = sanitize_hdr_luminance_nits(max_luminance_nits, 0.0);
+        let eff_max = if max_lum > 0.0 {
+            max_lum
+        } else {
+            DEFAULT_HDR10_MAX_LUMINANCE_NITS
+        };
+        Self {
+            display_primary_red: VkXYColorEXT { x: 0.708, y: 0.292 },
+            display_primary_green: VkXYColorEXT { x: 0.170, y: 0.797 },
+            display_primary_blue: VkXYColorEXT { x: 0.131, y: 0.046 },
+            white_point: VkXYColorEXT {
+                x: 0.3127,
+                y: 0.3290,
+            },
+            max_luminance: eff_max,
+            min_luminance: 0.001,
+            max_content_light_level: eff_max,
+            max_frame_average_light_level: eff_max * 0.4,
+        }
+    }
+
+    /// Standard BT.709 / sRGB mastering metadata for SDR output.
+    #[must_use]
+    pub const fn sdr_bt709_default() -> Self {
+        Self {
+            display_primary_red: VkXYColorEXT { x: 0.640, y: 0.330 },
+            display_primary_green: VkXYColorEXT { x: 0.300, y: 0.600 },
+            display_primary_blue: VkXYColorEXT { x: 0.150, y: 0.060 },
+            white_point: VkXYColorEXT {
+                x: 0.3127,
+                y: 0.3290,
+            },
+            max_luminance: DEFAULT_SDR_MAX_LUMINANCE_NITS,
+            min_luminance: 0.0,
+            max_content_light_level: DEFAULT_SDR_MAX_LUMINANCE_NITS,
+            max_frame_average_light_level: DEFAULT_SDR_MAX_LUMINANCE_NITS,
+        }
+    }
+
+    /// Returns a sanitized copy with NaN, Inf, negative, out-of-gamut chromaticity,
+    /// inverted min/max luminance, and Fall > CLL anomalies clamped cleanly to valid ranges.
+    #[must_use]
+    pub fn sanitize(self) -> Self {
+        let fallback = Self::hdr10_bt2020_default(DEFAULT_HDR10_MAX_LUMINANCE_NITS);
+        let clean_xy = |c: VkXYColorEXT, fb: VkXYColorEXT| VkXYColorEXT {
+            x: if c.x.is_finite() && (0.0..=1.0).contains(&c.x) {
+                c.x
+            } else {
+                fb.x
+            },
+            y: if c.y.is_finite() && (0.0..=1.0).contains(&c.y) {
+                c.y
+            } else {
+                fb.y
+            },
+        };
+        let (max_luminance, min_luminance) =
+            sanitize_hdr_luminance_nits(self.max_luminance, self.min_luminance);
+        let max_content_light_level =
+            if self.max_content_light_level.is_finite() && self.max_content_light_level >= 0.0 {
+                self.max_content_light_level.min(max_luminance)
+            } else {
+                max_luminance
+            };
+        let max_frame_average_light_level = if self.max_frame_average_light_level.is_finite()
+            && self.max_frame_average_light_level >= 0.0
+        {
+            self.max_frame_average_light_level
+                .min(max_content_light_level)
+        } else {
+            0.0
+        };
+        Self {
+            display_primary_red: clean_xy(self.display_primary_red, fallback.display_primary_red),
+            display_primary_green: clean_xy(
+                self.display_primary_green,
+                fallback.display_primary_green,
+            ),
+            display_primary_blue: clean_xy(
+                self.display_primary_blue,
+                fallback.display_primary_blue,
+            ),
+            white_point: clean_xy(self.white_point, fallback.white_point),
+            max_luminance,
+            min_luminance,
+            max_content_light_level,
+            max_frame_average_light_level,
+        }
+    }
+
+    /// Rejects non-finite, negative, out-of-range, or inverted `VK_EXT_hdr_metadata` fields.
+    pub fn validate(self) -> Result<Self, AlError> {
+        let check_xy = |name: &str, c: VkXYColorEXT| -> Result<(), AlError> {
+            if !c.x.is_finite()
+                || !c.y.is_finite()
+                || !(0.0..=1.0).contains(&c.x)
+                || !(0.0..=1.0).contains(&c.y)
+            {
+                return Err(AlError::invalid_input(
+                    "rhi::swapchain",
+                    format!("invalid {name} chromaticity ({}, {})", c.x, c.y),
+                ));
+            }
+            Ok(())
+        };
+        check_xy("display_primary_red", self.display_primary_red)?;
+        check_xy("display_primary_green", self.display_primary_green)?;
+        check_xy("display_primary_blue", self.display_primary_blue)?;
+        check_xy("white_point", self.white_point)?;
+        if !self.max_luminance.is_finite()
+            || self.max_luminance < 0.0
+            || self.max_luminance > HDR10_MAX_LUMINANCE_NITS
+        {
+            return Err(AlError::invalid_input(
+                "rhi::swapchain",
+                format!("invalid max_luminance: {}", self.max_luminance),
+            ));
+        }
+        if !self.min_luminance.is_finite() || self.min_luminance < 0.0 {
+            return Err(AlError::invalid_input(
+                "rhi::swapchain",
+                format!("invalid min_luminance: {}", self.min_luminance),
+            ));
+        }
+        if self.min_luminance > self.max_luminance {
+            return Err(AlError::invalid_input(
+                "rhi::swapchain",
+                format!(
+                    "inverted luminance range: min={} > max={}",
+                    self.min_luminance, self.max_luminance
+                ),
+            ));
+        }
+        if !self.max_content_light_level.is_finite()
+            || self.max_content_light_level < 0.0
+            || self.max_content_light_level > self.max_luminance
+        {
+            return Err(AlError::invalid_input(
+                "rhi::swapchain",
+                format!(
+                    "invalid max_content_light_level: {} (max={})",
+                    self.max_content_light_level, self.max_luminance
+                ),
+            ));
+        }
+        if !self.max_frame_average_light_level.is_finite()
+            || self.max_frame_average_light_level < 0.0
+            || self.max_frame_average_light_level > self.max_content_light_level
+        {
+            return Err(AlError::invalid_input(
+                "rhi::swapchain",
+                format!(
+                    "invalid max_frame_average_light_level: {} (cll={})",
+                    self.max_frame_average_light_level, self.max_content_light_level
+                ),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Converts this metadata into a sanitized `VkHdrMetadataEXT` ready for `vkSetHdrMetadataEXT`.
+    #[must_use]
+    pub fn to_vk_hdr_metadata_ext(self) -> VkHdrMetadataEXT {
+        let s = self.sanitize();
+        VkHdrMetadataEXT {
+            s_type: VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
+            p_next: core::ptr::null(),
+            display_primary_red: s.display_primary_red,
+            display_primary_green: s.display_primary_green,
+            display_primary_blue: s.display_primary_blue,
+            white_point: s.white_point,
+            max_luminance: s.max_luminance,
+            min_luminance: s.min_luminance,
+            max_content_light_level: s.max_content_light_level,
+            max_frame_average_light_level: s.max_frame_average_light_level,
+        }
+    }
+}
+
 /// Swapchain configuration parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwapchainConfig {
@@ -363,9 +609,21 @@ impl SwapchainBridge {
 
         let active_format = capabilities.select_color_format(config.preferred_format);
         let active_present_mode = capabilities.select_present_mode(config.preferred_present_mode);
+        let mut sanitized_config = config;
+        sanitized_config.hdr_max_luminance_nits = if active_format.is_hdr()
+            && (!config.hdr_max_luminance_nits.is_finite() || config.hdr_max_luminance_nits <= 0.0)
+        {
+            DEFAULT_HDR10_MAX_LUMINANCE_NITS
+        } else if !active_format.is_hdr()
+            && (!config.hdr_max_luminance_nits.is_finite() || config.hdr_max_luminance_nits < 0.0)
+        {
+            0.0
+        } else {
+            config.hdr_max_luminance_nits.min(HDR10_MAX_LUMINANCE_NITS)
+        };
 
         let mut bridge = Self {
-            config,
+            config: sanitized_config,
             capabilities,
             active_format,
             active_present_mode,
@@ -484,6 +742,20 @@ impl SwapchainBridge {
     #[must_use]
     pub const fn dimensions(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    #[must_use]
+    pub const fn hdr_max_luminance_nits(&self) -> f32 {
+        self.config.hdr_max_luminance_nits
+    }
+
+    #[must_use]
+    pub fn sanitized_hdr_metadata(&self) -> HdrMetadata {
+        if self.active_format.is_hdr() {
+            HdrMetadata::hdr10_bt2020_default(self.config.hdr_max_luminance_nits).sanitize()
+        } else {
+            HdrMetadata::sdr_bt709_default().sanitize()
+        }
     }
 
     #[must_use]
@@ -909,5 +1181,108 @@ mod tests {
         assert_eq!(sc.live_handle_count(), 3);
         sc.destroy(Ok).unwrap();
         assert_eq!(sc.live_handle_count(), 0);
+    }
+
+    #[test]
+    fn hdr_metadata_sanitizes_and_rejects_invalid_luminance_and_chromaticity() {
+        // Valid BT.2020 HDR10 default passes strict validation.
+        let valid = HdrMetadata::hdr10_bt2020_default(1000.0)
+            .validate()
+            .expect("valid HDR10 metadata");
+        let vk = valid.to_vk_hdr_metadata_ext();
+        assert_eq!(vk.s_type, VK_STRUCTURE_TYPE_HDR_METADATA_EXT);
+        assert!(vk.p_next.is_null());
+        assert!((vk.max_luminance - 1000.0).abs() < 1e-3);
+
+        // NaN, Inf, negative luminance, inverted min/max, and out-of-range primaries are rejected.
+        let nan_meta = HdrMetadata {
+            max_luminance: f32::NAN,
+            ..valid
+        };
+        assert!(nan_meta.validate().is_err());
+        let san_nan = nan_meta.sanitize();
+        assert_eq!(san_nan.max_luminance, DEFAULT_HDR10_MAX_LUMINANCE_NITS);
+        assert!(san_nan.validate().is_ok());
+
+        let inf_meta = HdrMetadata {
+            max_luminance: f32::INFINITY,
+            min_luminance: f32::NEG_INFINITY,
+            max_content_light_level: f32::INFINITY,
+            max_frame_average_light_level: f32::NAN,
+            display_primary_red: VkXYColorEXT {
+                x: 2.5,
+                y: f32::NAN,
+            },
+            ..valid
+        };
+        assert!(inf_meta.validate().is_err());
+        let san_inf = inf_meta.sanitize();
+        assert_eq!(san_inf.max_luminance, DEFAULT_HDR10_MAX_LUMINANCE_NITS);
+        assert_eq!(san_inf.min_luminance, 0.0);
+        assert!(san_inf.validate().is_ok());
+
+        let inverted = HdrMetadata {
+            max_luminance: 400.0,
+            min_luminance: 900.0,
+            max_content_light_level: 1200.0,
+            max_frame_average_light_level: 1500.0,
+            ..valid
+        };
+        assert!(inverted.validate().is_err());
+        let san_inv = inverted.sanitize();
+        assert_eq!(san_inv.max_luminance, 400.0);
+        assert_eq!(san_inv.min_luminance, 400.0);
+        assert_eq!(san_inv.max_content_light_level, 400.0);
+        assert_eq!(san_inv.max_frame_average_light_level, 400.0);
+        assert!(san_inv.validate().is_ok());
+
+        // Over-range luminance (> 10,000 nits ST.2084 ceiling) is clamped.
+        let (max_clamped, min_clamped) = sanitize_hdr_luminance_nits(50_000.0, -5.0);
+        assert_eq!(max_clamped, HDR10_MAX_LUMINANCE_NITS);
+        assert_eq!(min_clamped, 0.0);
+
+        // SwapchainBridge sanitizes NaN / negative HDR luminance on construction.
+        let hdr_caps = SwapchainCapabilities {
+            supported_formats: vec![
+                SwapchainColorFormat::SdrSrgb,
+                SwapchainColorFormat::Hdr10St2084,
+            ],
+            supported_present_modes: vec![PresentMode::Fifo],
+            dxgi_allow_tearing: false,
+            vk_khr_surface: true,
+            vk_khr_swapchain: true,
+            vk_ext_swapchain_colorspace: true,
+            vk_ext_hdr_metadata: true,
+        };
+        let sc = SwapchainBridge::new(
+            SwapchainConfig {
+                width: 1920,
+                height: 1080,
+                image_count: 3,
+                preferred_format: SwapchainColorFormat::Hdr10St2084,
+                preferred_present_mode: PresentMode::Fifo,
+                hdr_max_luminance_nits: f32::NAN,
+            },
+            hdr_caps,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sc.hdr_max_luminance_nits(),
+            DEFAULT_HDR10_MAX_LUMINANCE_NITS
+        );
+        assert!(sc.sanitized_hdr_metadata().validate().is_ok());
+
+        // Empty supported_formats falls back cleanly to SDR sRGB.
+        let empty_caps = SwapchainCapabilities {
+            supported_formats: Vec::new(),
+            vk_khr_swapchain: true,
+            vk_ext_swapchain_colorspace: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            empty_caps.select_color_format(SwapchainColorFormat::Hdr10St2084),
+            SwapchainColorFormat::SdrSrgb
+        );
     }
 }

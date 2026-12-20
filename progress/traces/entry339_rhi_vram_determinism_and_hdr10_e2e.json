@@ -1,0 +1,85 @@
+{
+  "entry": 339,
+  "milestone": "Phase 2",
+  "title": "Closed-loop VRAM proactive drain guard, cold-GPU resolution-switch determinism, HDR10/scRGB + VK_EXT_hdr_metadata sanitization, typeless/3D copy fixes, NVIDIA 621.24 ClearTextureRegion barrier guard, and live GPU E2E tests",
+  "branch": "entry339-rhi-vram-test-determinism-and-hdr10-rt-e2e",
+  "base_commit": "d187036",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry339_rhi_vram_determinism_and_hdr10_e2e.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+      "area": "Dedicated VRAM reclamation during rapid resolution-switch storms",
+      "issue": "PendingResourceDestroy did not track unreleased dedicated byte size and alloc_dedicated_memory only ran non-stalling retire_completed_submissions before allocating, allowing back-to-back resolution-switch cycles on a cold/idle GPU to stack 3-4 cycles in pending_res_destroys simultaneously.",
+      "fix": "Tracked dedicated_bytes on PendingResourceDestroy, added closed-loop should_proactively_drain_pending_dedicated (scaling with live VK_EXT_memory_budget headroom, 1/16 total budget, oversubscription, and relative churn when destroyed dedicated bytes exceed live tracked bytes and 2x the incoming allocation), added wait_oldest_pending_destroy_submission to retire only the oldest unblocked submission when triggered, and synchronized per-cycle Direct queue fences in resolution_switch_dedicated_rt_cycles_reclaim_vram_without_growth_or_budget_collapse."
+    },
+    {
+      "file": "crates/al-rhi/src/swapchain.rs",
+      "area": "VK_EXT_hdr_metadata and SwapchainConfig HDR luminance sanitization",
+      "issue": "SwapchainConfig.hdr_max_luminance_nits was accepted without checking NaN, Inf, negative luminance, or ST.2084 ceiling, and no HdrMetadata / VkHdrMetadataEXT sanitization or validation helpers existed.",
+      "fix": "Added VkXYColorEXT, VkHdrMetadataEXT, sanitize_hdr_luminance_nits, and HdrMetadata with strict validate() and clamping sanitize() (handling NaN, Inf, negative values, >10,000 nit ST.2084 ceiling, inverted min/max luminance, Fall > CLL, and out-of-range chromaticity), and sanitized SwapchainConfig.hdr_max_luminance_nits in SwapchainBridge::new."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12.rs",
+      "area": "IDXGIOutput6 luminance probe",
+      "issue": "Driver-reported min_luminance and max_luminance from IDXGIOutput6::GetDesc1 were returned verbatim without sanitizing NaN, Inf, negative, or inverted min/max values.",
+      "fix": "Sanitized out_desc.max_luminance and out_desc.min_luminance via sanitize_hdr_luminance_nits."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+      "area": "encode_dxgi_clear_texel for HDR10/scRGB typeless and uint formats",
+      "issue": "DXGI_FORMAT_R16G16B16A16_TYPELESS (9), R10G10B10A2_TYPELESS (23), and R10G10B10A2_UINT (25) fell through to the 4-byte RGBA8 UNORM default, corrupting sub-box ClearTextureRegion writes; unorm clamps also did not guard NaN explicitly.",
+      "fix": "Handled 9 | 10 as 8-byte fp16, 23 | 24 as packed 10-10-10-2 UNORM, 25 as packed 10-10-10-2 UINT, and guarded unorm8/unorm10/unorm2 against NaN."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "area": "3D sub-box copy out-of-bounds Z clipping",
+      "issue": "CopyBufferToTexture and record_copy_image_region clamped out-of-bounds 3D Z offsets to (depth - 1), silently overwriting or reading the last slice instead of skipping.",
+      "fix": "Preserved the caller's Z offset so saturating_sub yields depth 0 and skips out-of-bounds 3D slice copies safely."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "area": "NVIDIA 621.24 ClearRtv + sub-box ClearTextureRegion + UNDEFINED upload ordering hazard",
+      "issue": "On RTX 4060 Ti (driver 621.24), ClearRtv (vkCmdClearColorImage) followed by sub-box ClearTextureRegion (vkCmdCopyBufferToImage) on a fresh R16G16B16A16 image lost the sub-box copy (returning the full ClearRtv color across all 64 pixels) when another image's UNDEFINED -> TRANSFER_DST barrier and upload followed before the first image left TRANSFER_DST_OPTIMAL. Mesa Lavapipe passed on the identical command stream.",
+      "fix": "Added explicit CLEAR_BIT on raw clear pending write tracking, used tightly-packed VkBufferImageCopy (buffer_row_length = 0, buffer_image_height = 0) in record_clear_texture_region, and emitted a post-copy Sync2 barrier transitioning TRANSFER_DST_OPTIMAL -> TRANSFER_SRC_OPTIMAL (ALL_COMMANDS / MEMORY_READ|WRITE) to close the ordering hazard cleanly across adapters."
+    }
+  ],
+  "new_tests": [
+    "d3d12_vk_exec::memory::tests::proactive_drain_policy_scales_with_live_headroom_and_churn",
+    "swapchain::tests::hdr_metadata_sanitizes_and_rejects_invalid_luminance_and_chromaticity",
+    "crates/al-rhi/tests/entry339_hdr10_scrgb_and_subbox_copy_e2e.rs::entry339_r10g10b10a2_hdr10_rt_msaa_resolve_and_subbox_copy_e2e",
+    "crates/al-rhi/tests/entry339_hdr10_scrgb_and_subbox_copy_e2e.rs::entry339_r16g16b16a16_scrgb_rt_msaa_resolve_subbox_and_3d_oob_e2e"
+  ],
+  "verification": {
+    "windows_rtx_4060_ti": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "driver_version": "621.24",
+      "target_dir": "D:\\AnotherLayer-cache\\target-rhi",
+      "fmt_check": "PASS",
+      "clippy_all_targets_deny_warnings": "PASS",
+      "al_rhi_lib_unit_passed": 294,
+      "al_gpu_probe_bin_passed": 18,
+      "al_rhi_integration_passed": 81,
+      "total_passed": 393,
+      "total_failed": 0,
+      "total_ignored": 0,
+      "resolution_switch_5_of_5_cold_start": {
+        "run_1": "PASS (pstate=P8, 1.45s)",
+        "run_2": "PASS (pstate=P0, 1.44s)",
+        "run_3": "PASS (pstate=P0, 1.45s)",
+        "run_4": "PASS (pstate=P0, 1.35s)",
+        "run_5": "PASS (pstate=P0, 1.35s)"
+      }
+    },
+    "wsl_mesa_lavapipe": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "target_dir": "/tmp/al-wsl-rhi",
+      "entry339_e2e_passed": 2,
+      "entry339_e2e_failed": 0,
+      "duration_secs": 0.07
+    },
+    "notes": "Zero external crates added and zero Cargo.lock changes."
+  }
+}

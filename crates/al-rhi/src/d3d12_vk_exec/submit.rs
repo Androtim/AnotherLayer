@@ -972,7 +972,8 @@ impl D3d12VkExecutor {
             );
         }
         if let Some(img) = self.images.get_mut(&resource_id) {
-            img.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
+            img.pending_write_stage2 =
+                (VkPipelineStageFlags2::TRANSFER_BIT | VkPipelineStageFlags2::CLEAR_BIT).0;
             img.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
         }
         *wrote_gpu_work = true;
@@ -1066,7 +1067,8 @@ impl D3d12VkExecutor {
             );
         }
         if let Some(img) = self.images.get_mut(&resource_id) {
-            img.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
+            img.pending_write_stage2 =
+                (VkPipelineStageFlags2::TRANSFER_BIT | VkPipelineStageFlags2::CLEAR_BIT).0;
             img.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
         }
         *wrote_gpu_work = true;
@@ -2792,11 +2794,7 @@ impl D3d12VkExecutor {
                         let md = if is_3d { (idepth >> mip).max(1) } else { 1 };
                         let cw = (*width).max(1).min(mw.saturating_sub(*dst_x));
                         let ch = (*height).max(1).min(mh.saturating_sub(*dst_y));
-                        let dz = if is_3d {
-                            (*dst_z).min(md.saturating_sub(1))
-                        } else {
-                            0
-                        };
+                        let dz = if is_3d { *dst_z } else { 0 };
                         let cd = if is_3d {
                             (*depth).max(1).min(md.saturating_sub(dz))
                         } else {
@@ -6285,11 +6283,7 @@ impl D3d12VkExecutor {
         };
         let max_sw = (src_meta.1 >> sm).max(1).saturating_sub(src_offset[0]);
         let max_sh = (src_meta.2 >> sm).max(1).saturating_sub(src_offset[1]);
-        let src_z = if src_is_3d {
-            src_offset[2].min((src_meta.3 >> sm).max(1).saturating_sub(1))
-        } else {
-            0
-        };
+        let src_z = if src_is_3d { src_offset[2] } else { 0 };
         let max_sd = if src_is_3d {
             (src_meta.3 >> sm).max(1).saturating_sub(src_z)
         } else {
@@ -6297,11 +6291,7 @@ impl D3d12VkExecutor {
         };
         let max_dw = (dst_meta.1 >> dm).max(1).saturating_sub(dst_offset[0]);
         let max_dh = (dst_meta.2 >> dm).max(1).saturating_sub(dst_offset[1]);
-        let dst_z = if dst_is_3d {
-            dst_offset[2].min((dst_meta.3 >> dm).max(1).saturating_sub(1))
-        } else {
-            0
-        };
+        let dst_z = if dst_is_3d { dst_offset[2] } else { 0 };
         let max_dd = if dst_is_3d {
             (dst_meta.3 >> dm).max(1).saturating_sub(dst_z)
         } else {
@@ -6524,7 +6514,11 @@ impl D3d12VkExecutor {
             pending_qfots,
             dst_id,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            Some(VkPipelineStageFlags2::TRANSFER_BIT),
+            Some(
+                VkPipelineStageFlags2::TRANSFER_BIT
+                    | VkPipelineStageFlags2::COPY_BIT
+                    | VkPipelineStageFlags2::CLEAR_BIT,
+            ),
             Some(VkAccessFlags2::TRANSFER_WRITE_BIT),
             queue_kind,
         );
@@ -6585,8 +6579,8 @@ impl D3d12VkExecutor {
             };
             let bic = crate::vulkan::VkBufferImageCopy {
                 buffer_offset: 0,
-                buffer_row_length: cw,
-                buffer_image_height: ch,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
                 image_subresource: VkImageSubresourceLayers {
                     aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                     mip_level: base,
@@ -6605,6 +6599,59 @@ impl D3d12VkExecutor {
                     1,
                     &bic,
                 );
+            }
+            // Guard against NVIDIA driver ordering hazard (observed on RTX 4060 Ti 621.24)
+            // where vkCmdClearColorImage + sub-box vkCmdCopyBufferToImage in TRANSFER_DST_OPTIMAL
+            // can lose the sub-box copy when another image's UNDEFINED -> TRANSFER_DST barrier
+            // and copy follow before the target leaves TRANSFER_DST_OPTIMAL.
+            if let Some(cmd_pb2) = self.vk_dev.device_fns().cmd_pipeline_barrier2 {
+                let ib = crate::enhanced_barriers::VkImageMemoryBarrier2 {
+                    s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    p_next: std::ptr::null(),
+                    src_stage_mask: VkPipelineStageFlags2::TRANSFER_BIT
+                        | VkPipelineStageFlags2::COPY_BIT
+                        | VkPipelineStageFlags2::CLEAR_BIT,
+                    src_access_mask: VkAccessFlags2::TRANSFER_WRITE_BIT,
+                    dst_stage_mask: VkPipelineStageFlags2::ALL_COMMANDS_BIT,
+                    dst_access_mask: VkAccessFlags2::MEMORY_READ_BIT
+                        | VkAccessFlags2::MEMORY_WRITE_BIT,
+                    old_layout: crate::enhanced_barriers::VkImageLayout(
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    ),
+                    new_layout: crate::enhanced_barriers::VkImageLayout(
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    ),
+                    src_queue_family_index: crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                    image: img_handle,
+                    subresource_range: crate::enhanced_barriers::VkImageSubresourceRange {
+                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                        base_mip_level: 0,
+                        level_count: imips.max(1),
+                        base_array_layer: 0,
+                        layer_count: if is_3d { 1 } else { ilayers.max(1) },
+                    },
+                };
+                let dep = crate::enhanced_barriers::VkDependencyInfo {
+                    s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                    p_next: std::ptr::null(),
+                    dependency_flags: 0,
+                    memory_barrier_count: 0,
+                    p_memory_barriers: std::ptr::null(),
+                    buffer_memory_barrier_count: 0,
+                    p_buffer_memory_barriers: std::ptr::null(),
+                    image_memory_barrier_count: 1,
+                    p_image_memory_barriers: &ib,
+                };
+                unsafe { cmd_pb2(vk_cmd, &dep) };
+                if let Some(d) = self.images.get_mut(&dst_id) {
+                    d.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    d.pending_write_stage2 = 0;
+                    d.pending_write_access2 = 0;
+                }
+                *vk_barriers += 1;
+                *wrote_gpu_work = true;
+                return Ok(());
             }
         }
         if let Some(d) = self.images.get_mut(&dst_id) {

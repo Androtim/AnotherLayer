@@ -802,8 +802,12 @@ mod imp {
                     if unsafe { get_desc1(output6, &mut out_desc) } == S_OK {
                         bits_per_color = out_desc.bits_per_color;
                         color_space = out_desc.color_space;
-                        max_luminance_nits = out_desc.max_luminance;
-                        min_luminance_nits = out_desc.min_luminance;
+                        let (clean_max, clean_min) = crate::swapchain::sanitize_hdr_luminance_nits(
+                            out_desc.max_luminance,
+                            out_desc.min_luminance,
+                        );
+                        max_luminance_nits = clean_max;
+                        min_luminance_nits = clean_min;
                         hdr_output_active =
                             out_desc.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
                     }

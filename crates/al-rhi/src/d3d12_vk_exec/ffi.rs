@@ -1050,7 +1050,18 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
         f32::from_bits(color_bits[2]),
         f32::from_bits(color_bits[3]),
     ];
-    let unorm8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    let unorm8 = |v: f32| -> u8 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        (s * 255.0).round() as u8
+    };
+    let unorm10 = |v: f32| -> u32 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        (s * 1023.0).round() as u32
+    };
+    let unorm2 = |v: f32| -> u32 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        (s * 3.0).round() as u32
+    };
     let snorm8 = |v: f32| -> u8 { ((v.clamp(-1.0, 1.0) * 127.0).round() as i8) as u8 };
     let unorm16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 };
     let snorm16 = |v: f32| -> u16 { ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16 };
@@ -1060,7 +1071,7 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect(),
-        10 => f
+        9 | 10 => f
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect(),
@@ -1074,11 +1085,20 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect(),
-        24 => {
-            let r = (f[0].clamp(0.0, 1.0) * 1023.0).round() as u32;
-            let g = (f[1].clamp(0.0, 1.0) * 1023.0).round() as u32;
-            let b = (f[2].clamp(0.0, 1.0) * 1023.0).round() as u32;
-            let a = (f[3].clamp(0.0, 1.0) * 3.0).round() as u32;
+        23 | 24 => {
+            let r = unorm10(f[0]);
+            let g = unorm10(f[1]);
+            let b = unorm10(f[2]);
+            let a = unorm2(f[3]);
+            (r | (g << 10) | (b << 20) | (a << 30))
+                .to_le_bytes()
+                .to_vec()
+        }
+        25 => {
+            let r = color_bits[0] & 0x3ff;
+            let g = color_bits[1] & 0x3ff;
+            let b = color_bits[2] & 0x3ff;
+            let a = color_bits[3] & 0x3;
             (r | (g << 10) | (b << 20) | (a << 30))
                 .to_le_bytes()
                 .to_vec()
