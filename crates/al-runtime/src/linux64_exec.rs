@@ -12640,6 +12640,12 @@ fn post_keyboard(env: &LinuxExecEnv, hwnd: u64, key: al_rhi::wsi_presenter::Host
     );
 }
 
+fn pump_virtual_hwnd_events_hook() {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        pump_virtual_hwnd_events(&env);
+    }
+}
+
 fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
         return;
@@ -22472,6 +22478,9 @@ pub(super) fn run_native_linux64(
         .attach_linux_guest(Arc::clone(&env.audio_input_com), env.recorder.clone());
     al_hle::xaudio2_com::set_live_pump_host(spawn_xaudio2_pump);
     os_ext.attach_last_error_setter(Some(set_last_error));
+    os_ext
+        .engine_ui
+        .attach_pump_host_events_hook(Some(pump_virtual_hwnd_events_hook));
     os_ext
         .cli_batch_ext
         .attach_runtime_hooks(LINUX_CLI_BATCH_EXT_HOOKS);

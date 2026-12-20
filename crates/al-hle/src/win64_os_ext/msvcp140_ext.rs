@@ -1136,6 +1136,34 @@ msvcp_abi_fn!(pub hle_streambuf_init(this: *mut c_void) {
     unsafe { init_msvc_streambuf_layout(this) };
 });
 
+msvcp_abi_fn!(pub hle_streambuf_init_ptrs(
+    this: *mut c_void,
+    g_begin: *mut *mut u8,
+    g_next: *mut *mut u8,
+    g_count: *mut i32,
+    p_begin: *mut *mut u8,
+    p_next: *mut *mut u8,
+    p_count: *mut i32,
+) {
+    let st = &default_os_ext().msvcp140_ext;
+    st.record_call(
+        "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(this) {
+        return;
+    }
+    let base = this.cast::<u8>();
+    unsafe {
+        ptr::write_unaligned(base.add(0x18).cast::<usize>(), g_begin as usize);
+        ptr::write_unaligned(base.add(0x20).cast::<usize>(), p_begin as usize);
+        ptr::write_unaligned(base.add(0x38).cast::<usize>(), g_next as usize);
+        ptr::write_unaligned(base.add(0x40).cast::<usize>(), p_next as usize);
+        ptr::write_unaligned(base.add(0x50).cast::<usize>(), g_count as usize);
+        ptr::write_unaligned(base.add(0x58).cast::<usize>(), p_count as usize);
+    }
+});
+
 msvcp_abi_fn!(pub hle_streambuf_lock(this: *mut c_void) {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
@@ -1623,6 +1651,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ" => {
             hle_streambuf_init as *const () as usize
+        }
+        "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z" => {
+            hle_streambuf_init_ptrs as *const () as usize
         }
         "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ" => {
             hle_streambuf_lock as *const () as usize

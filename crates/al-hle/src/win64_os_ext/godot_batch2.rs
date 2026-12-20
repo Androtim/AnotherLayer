@@ -1018,6 +1018,60 @@ win64_abi_fn!(hle_sym_load_module_64(
     base_of_dll
 });
 
+win64_abi_fn!(hle_sym_load_module_ex(
+    h_process: *mut c_void,
+    h_file: *mut c_void,
+    image_name: *const u8,
+    module_name: *const u8,
+    base_of_dll: u64,
+    dll_size: u32,
+    _data: *mut c_void,
+    _flags: u32,
+) -> u64 {
+    let st = &default_os_ext().godot_batch2;
+    st.record_call(DBGHELP_DLL, "SymLoadModuleEx", HleCallDisposition::Handled);
+    unsafe {
+        hle_sym_load_module_64(
+            h_process,
+            h_file,
+            image_name,
+            module_name,
+            base_of_dll,
+            dll_size,
+        )
+    }
+});
+
+win64_abi_fn!(hle_sym_unload_module_64(h_process: *mut c_void, base_of_dll: u64) -> i32 {
+    let st = &default_os_ext().godot_batch2;
+    st.record_call(
+        DBGHELP_DLL,
+        "SymUnloadModule64",
+        HleCallDisposition::Handled,
+    );
+    if h_process.is_null() {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut procs = st
+        .sym_processes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mods) = procs.get_mut(&(h_process as usize)) else {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let before = mods.len();
+    mods.retain(|m| m.base != base_of_dll);
+    if mods.len() < before {
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        0
+    }
+});
+
 fn write_fixed_cstr(dst: *mut u8, cap: usize, text: &str) {
     if cap == 0 {
         return;
@@ -2077,6 +2131,8 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (DBGHELP_DLL, "SymGetOptions") => hle_sym_get_options as *const () as usize,
         (DBGHELP_DLL, "SymSetOptions") => hle_sym_set_options as *const () as usize,
         (DBGHELP_DLL, "SymLoadModule64") => hle_sym_load_module_64 as *const () as usize,
+        (DBGHELP_DLL, "SymLoadModuleEx") => hle_sym_load_module_ex as *const () as usize,
+        (DBGHELP_DLL, "SymUnloadModule64") => hle_sym_unload_module_64 as *const () as usize,
         (DBGHELP_DLL, "SymGetModuleInfo64") => hle_sym_get_module_info_64 as *const () as usize,
         (DBGHELP_DLL, "SymFromAddr") => hle_sym_from_addr as *const () as usize,
         (DBGHELP_DLL, "SymGetLineFromAddr64") => {

@@ -177,6 +177,18 @@ fn active_hooks() -> Option<&'static GodotUser32FinalAMRuntimeHooks> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(crate) fn is_dirty_paint_via_hook(hwnd: u64) -> bool {
+    active_hooks().is_some_and(|hk| (hk.is_dirty_paint)(hwnd))
+}
+
+pub(crate) fn any_dirty_paint_via_hook() -> bool {
+    active_hooks().is_some_and(|hk| {
+        (hk.tracked_hwnds)()
+            .into_iter()
+            .any(|hwnd| (hk.is_dirty_paint)(hwnd))
+    })
+}
+
 #[inline]
 fn is_valid_guest_ptr<T>(ptr: *const T) -> bool {
     !ptr.is_null() && (ptr as usize) >= 0x10000

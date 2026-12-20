@@ -207,6 +207,106 @@ fn expand_hlsl_includes(
     out
 }
 
+/// Rewrites standalone legacy HLSL `sampler <ident>` declarations to `SamplerState <ident>`
+/// while leaving comments, string literals, member accesses, and `sampler1D`/`2D`/`3D`/`CUBE`
+/// untouched.
+fn normalize_legacy_hlsl_sampler_keyword(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains("sampler") {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut modified = false;
+    let mut i = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        // Line comment
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Block comment
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // String or char literal
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                let done = bytes[i] == quote;
+                i += 1;
+                if done {
+                    break;
+                }
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Whole-word `sampler` not preceded by `.` and followed by whitespace + ident + (`:`|`;`|`[`|`=`).
+        if source[i..].starts_with("sampler") {
+            let prev_ok = i == 0 || (!is_ident(bytes[i - 1]) && bytes[i - 1] != b'.');
+            let after = i + 7;
+            let next_ok = after < len && bytes[after].is_ascii_whitespace();
+            if prev_ok && next_ok {
+                let mut j = after;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let id_start = j;
+                if j < len && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    j += 1;
+                    while j < len && is_ident(bytes[j]) {
+                        j += 1;
+                    }
+                    let id_end = j;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let punct_ok = id_end > id_start
+                        && j < len
+                        && matches!(bytes[j], b';' | b':' | b'[' | b'=');
+                    if punct_ok {
+                        out.push_str("SamplerState");
+                        i = after;
+                        modified = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if modified {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
 struct CompileHlslArgs<'a> {
     source: &'a str,
     source_name: &'a str,
@@ -254,9 +354,12 @@ unsafe fn compile_hlsl_core(args: CompileHlslArgs<'_>) -> i32 {
         return E_INVALIDARG;
     };
     let defines = unsafe { read_defines(p_defines) };
+    // Normalize legacy HLSL `sampler <name>` declarations (used by SM4/DX11 code such as
+    // official Dear ImGui `imgui_impl_dx11.cpp`) into `SamplerState <name>` before compiling.
+    let normalized_source = normalize_legacy_hlsl_sampler_keyword(source);
 
     let res = compile_hlsl_to_dxbc(
-        source,
+        normalized_source.as_ref(),
         &HlslCompileOptions {
             source_name,
             entry_point: &entry_point,
@@ -859,5 +962,26 @@ float4 PS_Main(float4 p : SV_Position) : SV_Target { return COL; }\n\0";
         assert!(expanded.contains("K_A"));
         assert!(expanded.contains("K_B"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_legacy_hlsl_sampler_keyword_preserves_comments_and_strings() {
+        let src = "\
+// sampler commented;
+/* sampler block : register(s0); */
+sampler sampler0;
+sampler s1 : register(s1);
+SamplerState s2;
+sampler2D s2d;
+float4 main() : SV_Target { return tex.Sample(sampler0, uv); }
+";
+        let out = normalize_legacy_hlsl_sampler_keyword(src);
+        assert!(out.contains("SamplerState sampler0;"));
+        assert!(out.contains("SamplerState s1 : register(s1);"));
+        assert!(out.contains("// sampler commented;"));
+        assert!(out.contains("/* sampler block : register(s0); */"));
+        assert!(out.contains("SamplerState s2;"));
+        assert!(out.contains("sampler2D s2d;"));
+        assert!(out.contains("tex.Sample(sampler0, uv)"));
     }
 }

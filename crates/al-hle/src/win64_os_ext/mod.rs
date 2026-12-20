@@ -938,6 +938,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "SymGetOptions"
             | "SymSetOptions"
             | "SymLoadModule64"
+            | "SymLoadModuleEx"
+            | "SymUnloadModule64"
             | "SymGetModuleInfo64",
         ) => Some(ImportResolution::HleImplemented),
         (
@@ -1077,6 +1079,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "SetClipboardData"
             | "LoadCursorW"
             | "SetCursor"
+            | "GetCursor"
             | "ShowCursor"
             | "ClipCursor"
             | "GetKeyNameTextW"

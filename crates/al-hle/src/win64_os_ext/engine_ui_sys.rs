@@ -233,6 +233,7 @@ pub struct EngineUiSysState {
     attached_windows: RwLock<Option<Arc<WindowRuntime>>>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
     last_error_hook: RwLock<Option<fn(u32)>>,
+    pump_host_events_hook: RwLock<Option<fn()>>,
     last_error_fallback: AtomicU32,
     fallback_threading: Arc<ThreadingRuntime>,
     fallback_recorder: FlightRecorder,
@@ -291,6 +292,7 @@ impl EngineUiSysState {
             attached_windows: RwLock::new(None),
             attached_recorder: RwLock::new(None),
             last_error_hook: RwLock::new(None),
+            pump_host_events_hook: RwLock::new(None),
             last_error_fallback: AtomicU32::new(0),
             fallback_threading: Arc::new(ThreadingRuntime::new(next_handle)),
             fallback_recorder,
@@ -348,6 +350,14 @@ impl EngineUiSysState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = setter;
     }
 
+    /// Attaches an optional host event pump callback invoked from `MsgWaitForMultipleObjects`.
+    pub fn attach_pump_host_events_hook(&self, hook: Option<fn()>) {
+        *self
+            .pump_host_events_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
     /// Detaches any runtime-scoped threading, window, recorder, and error hooks.
     pub fn detach_runtime_hooks(&self) {
         *self
@@ -361,6 +371,10 @@ impl EngineUiSysState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .last_error_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .pump_host_events_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
@@ -521,6 +535,13 @@ impl EngineUiSysState {
                 }
             }
         }
+        let pump_hook = *self
+            .pump_host_events_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pump) = pump_hook {
+            pump();
+        }
         let wins = self.active_windows();
         let mut message_ready = !fired_hwnds.is_empty();
         if let Some(ref w) = wins {
@@ -534,7 +555,11 @@ impl EngineUiSysState {
                 }
             }
             let fg = self.foreground_hwnd();
-            if fg != 0 && w.window_state(fg).is_some_and(|st| st.pending_messages > 0) {
+            if (fg != 0
+                && (w.window_state(fg).is_some_and(|st| st.pending_messages > 0)
+                    || super::godot_user32_final_a_m::is_dirty_paint_via_hook(fg)))
+                || super::godot_user32_final_a_m::any_dirty_paint_via_hook()
+            {
                 message_ready = true;
             }
         }
@@ -1340,6 +1365,29 @@ win64_abi_fn!(hle_msg_wait_for_multiple_objects(
         }
         if ui.poll_due_timers_and_messages() {
             return WAIT_OBJECT_0 + n_count;
+        }
+        if dw_milliseconds == 0 {
+            return WAIT_TIMEOUT;
+        }
+        let start = Instant::now();
+        loop {
+            let slice_ms = if dw_milliseconds == INFINITE {
+                16
+            } else {
+                let elapsed_ms = start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+                let rem = dw_milliseconds.saturating_sub(elapsed_ms);
+                if rem == 0 {
+                    return WAIT_TIMEOUT;
+                }
+                rem.min(16)
+            };
+            let res = thr.wait_for_multiple_objects(&handles, false, slice_ms, &rec);
+            if res != WAIT_TIMEOUT {
+                return res;
+            }
+            if ui.poll_due_timers_and_messages() {
+                return WAIT_OBJECT_0 + n_count;
+            }
         }
     }
     thr.wait_for_multiple_objects(&handles, f_wait_all != 0, dw_milliseconds, &rec)

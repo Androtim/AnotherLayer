@@ -1757,6 +1757,12 @@ impl GodotBatch3State {
             .swap(h_cursor as usize, Ordering::AcqRel) as *mut c_void
     }
 
+    /// `GetCursor` returning the handle most recently passed to `SetCursor`.
+    pub fn get_cursor(&self) -> *mut c_void {
+        self.record_call(USER32_DLL, "GetCursor", HleCallDisposition::Handled);
+        self.current_cursor.load(Ordering::Acquire) as *mut c_void
+    }
+
     /// `ShowCursor` updating and returning the Win32 cursor display counter (`0` initially).
     pub fn show_cursor(&self, b_show: i32) -> i32 {
         self.record_call(USER32_DLL, "ShowCursor", HleCallDisposition::Handled);
@@ -3586,6 +3592,10 @@ win64_abi_fn!(hle_set_cursor(h_cursor: *mut c_void) -> *mut c_void {
     default_os_ext().godot_batch3.set_cursor(h_cursor)
 });
 
+win64_abi_fn!(hle_get_cursor() -> *mut c_void {
+    default_os_ext().godot_batch3.get_cursor()
+});
+
 win64_abi_fn!(hle_show_cursor(b_show: i32) -> i32 {
     default_os_ext().godot_batch3.show_cursor(b_show)
 });
@@ -3741,6 +3751,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (USER32_DLL, "SetClipboardData") => hle_set_clipboard_data as *const () as usize,
         (USER32_DLL, "LoadCursorW") => hle_load_cursor_w as *const () as usize,
         (USER32_DLL, "SetCursor") => hle_set_cursor as *const () as usize,
+        (USER32_DLL, "GetCursor") => hle_get_cursor as *const () as usize,
         (USER32_DLL, "ShowCursor") => hle_show_cursor as *const () as usize,
         (USER32_DLL, "ClipCursor") => hle_clip_cursor as *const () as usize,
         (USER32_DLL, "GetKeyNameTextW") => hle_get_key_name_text_w as *const () as usize,

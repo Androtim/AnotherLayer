@@ -5255,4 +5255,9 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "DdeConnect"),
     ("user32.dll", "DdeDisconnect"),
     ("user32.dll", "DdeClientTransaction"),
+    // Entry #394: Sokol C / Tracy Update Wave 6 exports.
+    ("user32.dll", "GetCursor"),
+    ("dbghelp.dll", "SymLoadModuleEx"),
+    ("dbghelp.dll", "SymUnloadModule64"),
+    ("msvcp140.dll", "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z"),
 ];
