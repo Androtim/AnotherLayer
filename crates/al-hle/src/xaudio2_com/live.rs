@@ -5,7 +5,9 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/xaudio2/xaudio2-callbacks
 
 use super::{lookup_engine, render_frames, EngineInner, VoiceKind};
-use crate::audio_wasapi::{open_default_audio_sink, AudioSink, WASAPI_SAMPLE_RATE_HZ};
+use crate::audio_wasapi::{
+    is_headless_audio_sink, open_default_audio_sink, AudioSink, WASAPI_SAMPLE_RATE_HZ,
+};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -27,15 +29,14 @@ pub struct LivePump {
     sink: Box<dyn AudioSink>,
 }
 
-/// Hands a new engine to the host. Without an audio device the engine stays pull-only.
+/// Hands a new engine to the host. When no live OS audio device exists, the pump
+/// still runs on the capture ring sink paced at 10 ms wall-clock quanta so guest
+/// buffers retire and voice callbacks fire at normal rate.
 pub(super) fn start(engine: &Arc<EngineInner>, key: usize) {
     let Some(host) = HOST.get() else {
         return;
     };
     let sink = open_default_audio_sink();
-    if sink.backend_name() == "capture_ring" {
-        return;
-    }
     host(LivePump {
         engine: Arc::downgrade(engine),
         key,
@@ -44,8 +45,10 @@ pub(super) fn start(engine: &Arc<EngineInner>, key: usize) {
 }
 
 impl LivePump {
-    /// Plays until the engine is released or `stop` returns true. The sink sets the pace.
+    /// Runs until the engine is released or `stop` returns true.
+    /// Live sinks set the pace; the headless capture ring paces at 10 ms quanta.
     pub fn run(mut self, stop: &dyn Fn() -> bool) {
+        let headless = is_headless_audio_sink(self.sink.as_ref());
         let mut mix = Vec::new();
         let mut out = Vec::new();
         while !stop() {
@@ -59,7 +62,7 @@ impl LivePump {
                     let _ = render_frames(self.key as *mut c_void, &mut mix);
                     to_stereo_48k(&mix, channels, rate, &mut out);
                 }
-                // No mastering voice yet: play silence.
+                // No mastering voice yet: push silence.
                 None => {
                     out.clear();
                     out.resize((WASAPI_SAMPLE_RATE_HZ / 100) as usize * 2, 0.0);
@@ -76,6 +79,9 @@ impl LivePump {
                         break;
                     }
                 }
+            }
+            if headless && !stop() {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     }

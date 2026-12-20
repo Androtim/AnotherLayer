@@ -2434,6 +2434,22 @@ pub mod winmm_waveout {
 
     const _: () = assert!(std::mem::size_of::<WaveOutCapsW>() == 84);
 
+    /// Win32 `WAVEOUTCAPSA` layout (52 bytes).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct WaveOutCapsA {
+        pub w_mid: u16,
+        pub w_pid: u16,
+        pub v_driver_version: u32,
+        pub sz_pname: [u8; 32],
+        pub dw_formats: u32,
+        pub w_channels: u16,
+        pub w_reserved1: u16,
+        pub dw_support: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<WaveOutCapsA>() == 52);
+
     type WaveOutCallbackFn = unsafe extern "win64" fn(*mut c_void, u32, usize, usize, usize);
 
     struct WaveOutQueue {
@@ -2469,6 +2485,8 @@ pub mod winmm_waveout {
                         param2,
                     );
                 }
+            } else if self.callback_kind == CALLBACK_EVENT && self.callback != 0 {
+                crate::win64_os_ext::default_os_ext().signal_guest_event(self.callback as u64);
             }
         }
 
@@ -2583,6 +2601,48 @@ pub mod winmm_waveout {
     #[must_use]
     pub fn wave_out_get_num_devs() -> u32 {
         1
+    }
+
+    /// Populates `WAVEOUTCAPSA` for device `0` (or `WAVE_MAPPER`).
+    ///
+    /// # Safety
+    /// If `pwoc` is non-null, it must be writable for `cbwoc` bytes.
+    pub unsafe fn wave_out_get_dev_caps_a(device_id: usize, pwoc: *mut c_void, cbwoc: u32) -> u32 {
+        if device_id != 0 && device_id != WAVE_MAPPER as usize {
+            return MMSYSERR_BADDEVICEID;
+        }
+        if !valid_mut_ptr(pwoc) || (cbwoc as usize) < std::mem::size_of::<WaveOutCapsA>() {
+            return MMSYSERR_INVALPARAM;
+        }
+        let mut name = [0u8; 32];
+        let src = b"AnotherLayer Audio Out";
+        let n = src.len().min(31);
+        name[..n].copy_from_slice(&src[..n]);
+        let caps = WaveOutCapsA {
+            w_mid: 1,
+            w_pid: 1,
+            v_driver_version: 0x0100,
+            sz_pname: name,
+            dw_formats: WAVE_FORMAT_1M08
+                | WAVE_FORMAT_1S08
+                | WAVE_FORMAT_1M16
+                | WAVE_FORMAT_1S16
+                | WAVE_FORMAT_2M08
+                | WAVE_FORMAT_2S08
+                | WAVE_FORMAT_2M16
+                | WAVE_FORMAT_2S16
+                | WAVE_FORMAT_4M08
+                | WAVE_FORMAT_4S08
+                | WAVE_FORMAT_4M16
+                | WAVE_FORMAT_4S16
+                | WAVE_FORMAT_48M16
+                | WAVE_FORMAT_48S16,
+            w_channels: 2,
+            w_reserved1: 0,
+            dw_support: WAVECAPS_VOLUME | WAVECAPS_LRVOLUME,
+        };
+        ptr::write_unaligned(pwoc.cast::<WaveOutCapsA>(), caps);
+        MMSYSERR_NOERROR
     }
 
     /// Populates `WAVEOUTCAPSW` for device `0` (or `WAVE_MAPPER`).
@@ -2859,6 +2919,8 @@ pub mod winmm_waveout {
             // SAFETY: caller supplied a valid Win64 `waveOutProc` callback pointer.
             let cb: WaveOutCallbackFn = std::mem::transmute(cb_fn);
             cb(handle as *mut c_void, WOM_DONE, cb_inst, pwh as usize, 0);
+        } else if cb_kind == CALLBACK_EVENT && cb_fn != 0 {
+            crate::win64_os_ext::default_os_ext().signal_guest_event(cb_fn as u64);
         }
         MMSYSERR_NOERROR
     }
@@ -3439,5 +3501,39 @@ mod tests {
             assert_eq!(d_rel(dev_ptr), 0);
             assert_eq!(e_rel(enum_ptr), 0);
         }
+    }
+
+    #[test]
+    fn waveout_caps_a_layout_and_query() {
+        let mut caps = winmm_waveout::WaveOutCapsA {
+            w_mid: 0,
+            w_pid: 0,
+            v_driver_version: 0,
+            sz_pname: [0u8; 32],
+            dw_formats: 0,
+            w_channels: 0,
+            w_reserved1: 0,
+            dw_support: 0,
+        };
+        let rc = unsafe {
+            winmm_waveout::wave_out_get_dev_caps_a(
+                winmm_waveout::WAVE_MAPPER as usize,
+                (&mut caps as *mut winmm_waveout::WaveOutCapsA).cast(),
+                std::mem::size_of::<winmm_waveout::WaveOutCapsA>() as u32,
+            )
+        };
+        assert_eq!(rc, winmm_waveout::MMSYSERR_NOERROR);
+        assert_eq!(caps.w_channels, 2);
+        assert!(caps.sz_pname.starts_with(b"AnotherLayer"));
+        assert_eq!(
+            unsafe {
+                winmm_waveout::wave_out_get_dev_caps_a(
+                    9,
+                    (&mut caps as *mut winmm_waveout::WaveOutCapsA).cast(),
+                    std::mem::size_of::<winmm_waveout::WaveOutCapsA>() as u32,
+                )
+            },
+            winmm_waveout::MMSYSERR_BADDEVICEID
+        );
     }
 }

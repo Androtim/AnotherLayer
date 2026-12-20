@@ -4107,7 +4107,22 @@ impl MfSourceReaderState {
                     cw.populate_native_media_type(&store)
                 }
             }
-            ParsedMediaSource::Y4m(y4m) => y4m.populate_media_type(&store),
+            ParsedMediaSource::Y4m(y4m) => {
+                let hr = y4m.populate_media_type(&store);
+                if hr == S_OK && use_current {
+                    if let Some(fmt) = current_h264_fmt {
+                        if fmt != crate::mfplat_h264::H264OutputFormat::I420 {
+                            let _ = store.set_guid(MF_MT_SUBTYPE, fmt.subtype_guid());
+                            let stride = fmt.default_stride(y4m.width);
+                            let _ = store.set_u32(MF_MT_DEFAULT_STRIDE, stride);
+                            if let Some(sz) = fmt.frame_byte_size(y4m.width, y4m.height) {
+                                let _ = store.set_u32(MF_MT_SAMPLE_SIZE, sz as u32);
+                            }
+                        }
+                    }
+                }
+                hr
+            }
             ParsedMediaSource::Mp4(mp4) => {
                 let st = &mp4.streams[stream_idx];
                 match *st {
@@ -4593,9 +4608,18 @@ impl MfSourceReaderState {
                         return MF_E_INVALIDMEDIATYPE;
                     }
                 }
+                let mut selected_fmt = crate::mfplat_h264::H264OutputFormat::I420;
                 if let Ok(subtype) = store.get_guid(MF_MT_SUBTYPE) {
-                    if subtype != MF_VIDEO_FORMAT_I420 {
-                        return MF_E_TOPO_CODEC_NOT_FOUND;
+                    match crate::mfplat_h264::H264OutputFormat::from_subtype(subtype) {
+                        Some(
+                            fmt @ (crate::mfplat_h264::H264OutputFormat::I420
+                            | crate::mfplat_h264::H264OutputFormat::Nv12
+                            | crate::mfplat_h264::H264OutputFormat::Rgb32
+                            | crate::mfplat_h264::H264OutputFormat::Argb32),
+                        ) => {
+                            selected_fmt = fmt;
+                        }
+                        _ => return MF_E_TOPO_CODEC_NOT_FOUND,
                     }
                 }
                 if let Ok(sz) = store.get_u64(MF_MT_FRAME_SIZE) {
@@ -4604,6 +4628,11 @@ impl MfSourceReaderState {
                         return MF_E_INVALIDMEDIATYPE;
                     }
                 }
+                self.inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .streams[stream_idx]
+                    .h264_fmt = Some(selected_fmt);
                 S_OK
             }
             ParsedMediaSource::Mp4(mp4) => {
@@ -7520,13 +7549,43 @@ unsafe fn mf_sr_read_sample_impl(
             let offset = y4m.frame_offsets[cursor];
             let ts = y4m.frame_timestamp_100ns(cursor);
             let dur = y4m.frame_duration_100ns();
-            (
-                std::borrow::Cow::Borrowed(&y4m.data[offset..offset + y4m.frame_bytes]),
-                ts,
-                dur,
-                Some(true),
-                cursor + 1,
-            )
+            let raw = &y4m.data[offset..offset + y4m.frame_bytes];
+            let out_fmt = guard.streams[stream_idx].h264_fmt;
+            let payload = match out_fmt {
+                Some(
+                    fmt @ (crate::mfplat_h264::H264OutputFormat::Nv12
+                    | crate::mfplat_h264::H264OutputFormat::Rgb32
+                    | crate::mfplat_h264::H264OutputFormat::Argb32),
+                ) => {
+                    let y_len = (y4m.width as usize).saturating_mul(y4m.height as usize);
+                    let uv_len =
+                        ((y4m.width as usize) / 2).saturating_mul((y4m.height as usize) / 2);
+                    if raw.len() >= y_len + uv_len * 2 {
+                        let frame = crate::mfplat_h264::DecodedVideoFrame {
+                            width: y4m.width,
+                            height: y4m.height,
+                            y: raw[..y_len].to_vec(),
+                            u: raw[y_len..y_len + uv_len].to_vec(),
+                            v: raw[y_len + uv_len..y_len + uv_len * 2].to_vec(),
+                            full_range: false,
+                            matrix_coefficients: 6,
+                            bit_depth: 8,
+                            y16: None,
+                            u16: None,
+                            v16: None,
+                        };
+                        let bytes = match fmt {
+                            crate::mfplat_h264::H264OutputFormat::Nv12 => frame.to_nv12(),
+                            _ => frame.to_bgra32(),
+                        };
+                        std::borrow::Cow::Owned(bytes)
+                    } else {
+                        std::borrow::Cow::Borrowed(raw)
+                    }
+                }
+                _ => std::borrow::Cow::Borrowed(raw),
+            };
+            (payload, ts, dur, Some(true), cursor + 1)
         }
         ParsedMediaSource::Mp4(mp4) => {
             let stream = &mp4.streams[stream_idx];
@@ -8593,7 +8652,13 @@ unsafe fn mf_sr_read_sample_impl(
         let buf_obj = if let Some(mgr) = sr.d3d_manager.as_ref() {
             let st = &guard.streams[stream_idx];
             let video_layout: Option<(u32, u32, i32)> = match &sr.source {
-                ParsedMediaSource::Y4m(y4m) => Some((y4m.width, y4m.height, y4m.width as i32)),
+                ParsedMediaSource::Y4m(y4m) => {
+                    let pitch = st
+                        .h264_fmt
+                        .map_or(y4m.width as i32, |f| f.default_stride(y4m.width) as i32)
+                        .max(1);
+                    Some((y4m.width, y4m.height, pitch))
+                }
                 ParsedMediaSource::Mp4(mp4) => {
                     let s = &mp4.streams[stream_idx];
                     if s.is_video() {
@@ -9676,7 +9741,20 @@ pub unsafe fn create_source_reader_from_url_with_platform(
     let Some(vfs_router) = vfs else {
         return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     };
-    let Ok((_, host_path)) = vfs_router.resolve_guest_path(guest_path) else {
+    let resolved = vfs_router.resolve_guest_path(guest_path).or_else(|e| {
+        let norm = guest_path.replace('/', "\\");
+        let bytes = norm.as_bytes();
+        let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let is_rooted = norm.starts_with('\\');
+        let has_parent = norm.split('\\').any(|seg| seg == "..");
+        if has_drive || is_rooted || has_parent || norm.is_empty() {
+            return Err(e);
+        }
+        vfs_router
+            .resolve_guest_path(&format!("D:\\{norm}"))
+            .or_else(|_| vfs_router.resolve_guest_path(&format!("T:\\{norm}")))
+    });
+    let Ok((_, host_path)) = resolved else {
         return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     };
     let Ok(meta) = std::fs::metadata(&host_path) else {

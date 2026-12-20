@@ -229,6 +229,7 @@ pub struct Win64OsExtContext {
     pub uv_ext: uv_ext::UvExtState,
     pub wgl_linux_bridge: wgl_linux_bridge::WglBridgeState,
     recorder: RwLock<Option<Arc<FlightRecorder>>>,
+    threading: RwLock<Option<Arc<crate::threading::ThreadingRuntime>>>,
 }
 
 impl Default for Win64OsExtContext {
@@ -309,6 +310,7 @@ impl Win64OsExtContext {
             uv_ext: uv_ext::UvExtState::new(),
             wgl_linux_bridge: wgl_linux_bridge::WglBridgeState::new(),
             recorder: RwLock::new(None),
+            threading: RwLock::new(None),
         }
     }
 
@@ -424,12 +426,49 @@ impl Win64OsExtContext {
 
     /// Attaches a [`crate::threading::ThreadingRuntime`] for `CreateEventExA` / `MsgWaitForMultipleObjects`.
     pub fn attach_threading(&self, threading: Arc<crate::threading::ThreadingRuntime>) {
+        *self
+            .threading
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&threading));
         self.engine_ui.attach_threading(Arc::clone(&threading));
         self.cli_batch5_ext.attach_threading(Arc::clone(&threading));
         self.cli_batch6_ext.attach_threading(Arc::clone(&threading));
         self.cli_batch7_ext.attach_threading(Arc::clone(&threading));
         self.cli_batch8_ext.attach_threading(Arc::clone(&threading));
         self.godot_kernel32_final.attach_threading(threading);
+    }
+
+    /// Signals a guest Win32 event handle through the attached [`crate::threading::ThreadingRuntime`].
+    pub fn signal_guest_event(&self, handle: u64) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let thr = self
+            .threading
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(thr) = thr else {
+            return false;
+        };
+        let rec = self
+            .recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(rec) = rec {
+            thr.set_event(handle, &rec)
+        } else {
+            let dummy = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+                "os-ext-event-signal",
+                "AnotherLayer",
+                "dev",
+                al_core::HostCpuFeatures::default(),
+                false,
+                al_core::RunKind::SyntheticUnitHarness,
+            ));
+            thr.set_event(handle, &dummy)
+        }
     }
 
     /// Attaches a [`crate::window::WindowRuntime`] for monitor/focus/DWM/timer integration.

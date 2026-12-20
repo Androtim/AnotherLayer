@@ -1661,6 +1661,20 @@ gui_abi_fn!(pub hle_wave_in_get_num_devs() -> u32 {
     0
 });
 
+gui_abi_fn!(pub hle_wave_out_get_dev_caps_a(id: usize, pwoc: *mut c_void, cb: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveOutGetDevCapsA", HleCallDisposition::Handled);
+    unsafe { crate::audio_wasapi::winmm_waveout::wave_out_get_dev_caps_a(id, pwoc, cb) }
+});
+
+gui_abi_fn!(pub hle_wave_in_get_dev_caps_a(_id: usize, _pwic: *mut c_void, _cb: u32) -> u32 {
+    default_os_ext()
+        .gui_apps_ext
+        .record_call(WINMM_DLL, "waveInGetDevCapsA", HleCallDisposition::Handled);
+    MMSYSERR_BADDEVICEID
+});
+
 gui_abi_fn!(pub hle_wave_out_get_dev_caps_w(id: usize, pwoc: *mut c_void, cb: u32) -> u32 {
     default_os_ext()
         .gui_apps_ext
@@ -2503,7 +2517,9 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             WINMM_DLL,
             "waveOutGetNumDevs"
             | "waveInGetNumDevs"
+            | "waveOutGetDevCapsA"
             | "waveOutGetDevCapsW"
+            | "waveInGetDevCapsA"
             | "waveInGetDevCapsW"
             | "waveOutGetErrorTextW"
             | "waveOutOpen"
@@ -2627,6 +2643,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (WINMM_DLL, "waveOutGetNumDevs") => hle_wave_out_get_num_devs as *const () as usize,
         (WINMM_DLL, "waveInGetNumDevs") => hle_wave_in_get_num_devs as *const () as usize,
+        (WINMM_DLL, "waveOutGetDevCapsA") => hle_wave_out_get_dev_caps_a as *const () as usize,
+        (WINMM_DLL, "waveInGetDevCapsA") => hle_wave_in_get_dev_caps_a as *const () as usize,
         (WINMM_DLL, "waveOutGetDevCapsW") => hle_wave_out_get_dev_caps_w as *const () as usize,
         (WINMM_DLL, "waveInGetDevCapsW") => hle_wave_in_get_dev_caps_w as *const () as usize,
         (WINMM_DLL, "waveOutGetErrorTextW") => hle_wave_out_get_error_text_w as *const () as usize,
@@ -3101,7 +3119,9 @@ mod tests {
             ("setupapi.dll", "SetupDiGetDeviceRegistryPropertyA"),
             ("winmm.dll", "waveOutGetNumDevs"),
             ("winmm.dll", "waveInGetNumDevs"),
+            ("winmm.dll", "waveOutGetDevCapsA"),
             ("winmm.dll", "waveOutGetDevCapsW"),
+            ("winmm.dll", "waveInGetDevCapsA"),
             ("winmm.dll", "waveInGetDevCapsW"),
             ("winmm.dll", "waveOutGetErrorTextW"),
             ("winmm.dll", "waveOutOpen"),
@@ -3141,7 +3161,7 @@ mod tests {
             ("user32.dll", "GetWindowDC"),
             ("user32.dll", "MapWindowPoints"),
         ];
-        assert_eq!(all.len(), 75);
+        assert_eq!(all.len(), 77);
         for (dll, sym) in all {
             assert_eq!(
                 classify_export(dll, sym),

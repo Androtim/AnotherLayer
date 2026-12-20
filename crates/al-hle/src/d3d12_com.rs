@@ -2232,6 +2232,8 @@ struct PipelineStateEntry {
     desc_hash: u64,
     root_signature_id: u64,
     vs_spirv: Option<Vec<u32>>,
+    hs_spirv: Option<Vec<u32>>,
+    ds_spirv: Option<Vec<u32>>,
     gs_spirv: Option<Vec<u32>>,
     as_spirv: Option<Vec<u32>>,
     ms_spirv: Option<Vec<u32>>,
@@ -6206,6 +6208,10 @@ fn build_bound_slots_for_bindings(
                 let matches_vis = |vis: u32| -> bool {
                     if is_compute_or_rt || !has_shifted_stages {
                         vis == 0 || vis == 1 || vis == 4 || vis == 5 || vis == 6 || vis == 7
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 3
+                    } else if stage_rem >= al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET {
+                        vis == 0 || vis == 2
                     } else if stage_rem >= al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET {
                         vis == 0 || vis == 6
                     } else if stage_rem >= al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET {
@@ -11278,6 +11284,14 @@ fn shift_as_spirv_words(as_words: Option<Vec<u32>>) -> Option<Vec<u32>> {
     shift_stage_spirv_words(as_words, al_rhi::d3d12_vk_exec::AS_SPIRV_BINDING_OFFSET)
 }
 
+fn shift_hs_spirv_words(hs_words: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    shift_stage_spirv_words(hs_words, al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET)
+}
+
+fn shift_ds_spirv_words(ds_words: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    shift_stage_spirv_words(ds_words, al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET)
+}
+
 /// Parses `D3D12_INPUT_ELEMENT_DESC` array (32 bytes per entry on Win64) into executor descriptors.
 unsafe fn parse_d3d12_input_elements(
     base_ptr: u64,
@@ -11504,6 +11518,8 @@ fn payload_to_pso_entry(rs_id: u64, p: CachedPsoPayload) -> PipelineStateEntry {
         desc_hash: p.desc_hash,
         root_signature_id: rs_id,
         vs_spirv: p.vs_spirv,
+        hs_spirv: None,
+        ds_spirv: None,
         gs_spirv: p.gs_spirv,
         as_spirv: p.as_spirv,
         ms_spirv: p.ms_spirv,
@@ -11809,6 +11825,18 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 desc.vs.p_shader_bytecode,
                 desc.vs.bytecode_length,
             );
+            let hs_info = decode_shader_bytecode_or_dxbc(
+                &obj.bridge,
+                "d3d12_com_hs_dxbc",
+                desc.hs.p_shader_bytecode,
+                desc.hs.bytecode_length,
+            );
+            let ds_info = decode_shader_bytecode_or_dxbc(
+                &obj.bridge,
+                "d3d12_com_ds_dxbc",
+                desc.ds.p_shader_bytecode,
+                desc.ds.bytecode_length,
+            );
             let gs_info = decode_shader_bytecode_or_dxbc(
                 &obj.bridge,
                 "d3d12_com_gs_dxbc",
@@ -11839,11 +11867,21 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
             );
 
             let vs_bindings = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
+            let hs_bindings = hs_info.as_ref().map_or(&[][..], |h| h.bindings.as_slice());
+            let ds_bindings = ds_info.as_ref().map_or(&[][..], |d| d.bindings.as_slice());
             let gs_bindings = gs_info.as_ref().map_or(&[][..], |g| g.bindings.as_slice());
             let ps_bindings = ps_info.as_ref().map_or(&[][..], |p| p.bindings.as_slice());
-            let bindings = collect_dedup_exec_bindings([vs_bindings, ps_bindings, gs_bindings]);
+            let bindings = collect_dedup_stage_bindings(&[
+                (vs_bindings, 0),
+                (ps_bindings, al_rhi::d3d12_vk_exec::PS_SPIRV_BINDING_OFFSET),
+                (gs_bindings, al_rhi::d3d12_vk_exec::GS_SPIRV_BINDING_OFFSET),
+                (hs_bindings, al_rhi::d3d12_vk_exec::HS_SPIRV_BINDING_OFFSET),
+                (ds_bindings, al_rhi::d3d12_vk_exec::DS_SPIRV_BINDING_OFFSET),
+            ]);
             let vs_inputs = vs_info.as_ref().map_or_else(Vec::new, |v| v.inputs.clone());
             let vs_spirv = vs_info.map(|v| v.words);
+            let hs_spirv = shift_hs_spirv_words(hs_info.map(|h| h.words));
+            let ds_spirv = shift_ds_spirv_words(ds_info.map(|d| d.words));
             let gs_spirv = shift_gs_spirv_words(gs_info.map(|g| g.words));
             let ps_spirv = shift_ps_spirv_words(ps_info.map(|p| p.words));
 
@@ -11875,6 +11913,8 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv,
+                hs_spirv,
+                ds_spirv,
                 gs_spirv,
                 as_spirv: None,
                 ms_spirv: None,
@@ -11922,8 +11962,20 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = st.next_id;
     st.next_id += 1;
+    let tess_pair = entry.hs_spirv.clone().zip(entry.ds_spirv.clone());
     st.psos.insert(id, entry);
     drop(st);
+    if let Some((hs_spv, ds_spv)) = tess_pair {
+        if let Some(exec) = obj
+            .bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            exec.0.set_graphics_pso_tessellation(id, hs_spv, ds_spv, 0);
+        }
+    }
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
         "ID3D12Device::CreateGraphicsPipelineState",
@@ -11984,6 +12036,8 @@ unsafe fn d3d12_dev_create_compute_pso_impl(
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv: None,
+                hs_spirv: None,
+                ds_spirv: None,
                 gs_spirv: None,
                 as_spirv: None,
                 ms_spirv: None,
@@ -12462,6 +12516,8 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 desc_hash,
                 root_signature_id: rs_id,
                 vs_spirv,
+                hs_spirv: None,
+                ds_spirv: None,
                 gs_spirv,
                 as_spirv,
                 ms_spirv,
