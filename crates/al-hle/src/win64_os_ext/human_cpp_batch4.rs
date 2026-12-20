@@ -1068,8 +1068,11 @@ hcb4_abi_fn!(pub hle_set_di_bits(
     c_lines as i32
 });
 
-hcb4_abi_fn!(pub hle_select_clip_rgn(_hdc: *mut c_void, hrgn: *mut c_void) -> i32 {
+hcb4_abi_fn!(pub hle_select_clip_rgn(hdc: *mut c_void, hrgn: *mut c_void) -> i32 {
     if hrgn.is_null() {
+        if !hdc.is_null() {
+            super::godot_batch4::set_dc_clip_rect(hdc as usize, None);
+        }
         NULLREGION
     } else {
         SIMPLEREGION

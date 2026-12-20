@@ -817,16 +817,20 @@ b7_abi_fn!(pub hle_line_to(hdc: usize, x: i32, y: i32) -> i32 {
         return 0;
     }
     let (x0, y0) = super::godot_batch4::move_dc_cursor(hdc, x, y);
-    let (fg, _, _) = super::godot_batch4::lookup_dc_text_attrs(hdc);
-    super::gdi_raster::draw_line(
-        super::gdi_framebuffer::GdiFramebufferStore::global(),
-        hdc,
-        x0,
-        y0,
-        x,
-        y,
-        fg,
-    );
+    if let Some((fg, w)) = super::godot_batch4::resolve_dc_pen(hdc) {
+        let clip = super::godot_batch4::lookup_dc_clip_rect(hdc);
+        super::gdi_raster::draw_line_thick(
+            super::gdi_framebuffer::GdiFramebufferStore::global(),
+            hdc,
+            x0,
+            y0,
+            x,
+            y,
+            fg,
+            w,
+            clip,
+        );
+    }
     1
 });
 
@@ -870,12 +874,29 @@ b7_abi_fn!(pub hle_set_icm_mode(_hdc: usize, _mode: i32) -> i32 {
 });
 
 b7_abi_fn!(pub hle_ellipse(
-    _hdc: usize,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 ) -> i32 {
+    if hdc == 0 {
+        return 0;
+    }
+    let brush = super::godot_batch4::resolve_dc_brush(hdc);
+    let pen = super::godot_batch4::resolve_dc_pen(hdc);
+    let clip = super::godot_batch4::lookup_dc_clip_rect(hdc);
+    super::gdi_raster::draw_ellipse(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        hdc,
+        left,
+        top,
+        right,
+        bottom,
+        brush,
+        pen,
+        clip,
+    );
     1
 });
 

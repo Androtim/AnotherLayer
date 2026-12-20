@@ -2306,14 +2306,34 @@ b2_abi_fn!(pub hle_system_parameters_info_for_dpi(
 
 b2_abi_fn!(pub hle_round_rect(
     hdc: *mut c_void,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
-    _width: i32,
-    _height: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    width: i32,
+    height: i32,
 ) -> i32 {
-    i32::from(is_valid_mut_ptr(hdc))
+    if !is_valid_mut_ptr(hdc) {
+        return 0;
+    }
+    let key = hdc as usize;
+    let brush = super::godot_batch4::resolve_dc_brush(key);
+    let pen = super::godot_batch4::resolve_dc_pen(key);
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    super::gdi_raster::draw_round_rect(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        key,
+        left,
+        top,
+        right,
+        bottom,
+        width,
+        height,
+        brush,
+        pen,
+        clip,
+    );
+    1
 });
 
 b2_abi_fn!(pub hle_co_create_instance_ex(
@@ -2527,9 +2547,26 @@ b2_abi_fn!(pub hle_stretch_blt(
     rop: u32,
 ) -> i32 {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-stretchblt
-    let _ = (x_dest, y_dest, w_dest, h_dest, x_src, y_src, w_src, h_src, rop);
+    const SRCCOPY: u32 = 0x00CC_0020;
     if hdc_dest.is_null() || hdc_src.is_null() {
         return 0;
+    }
+    if rop == SRCCOPY && w_dest != 0 && h_dest != 0 && w_src != 0 && h_src != 0 {
+        let store = super::gdi_framebuffer::GdiFramebufferStore::global();
+        if store.blit_hdc_to_hdc_scaled(
+            hdc_dest as usize,
+            x_dest,
+            y_dest,
+            w_dest,
+            h_dest,
+            hdc_src as usize,
+            x_src,
+            y_src,
+            w_src,
+            h_src,
+        ) {
+            super::gdi_framebuffer::present_and_capture_hdc(hdc_dest as usize);
+        }
     }
     1
 });

@@ -102,6 +102,7 @@ impl GdiSurface {
 #[derive(Debug, Default)]
 pub struct GdiFramebufferStore {
     surfaces: Mutex<BTreeMap<usize, GdiSurface>>,
+    child_hwnds: Mutex<std::collections::BTreeSet<u64>>,
     total_presents: AtomicU64,
 }
 
@@ -494,6 +495,101 @@ impl GdiFramebufferStore {
         }
         wrote
     }
+
+    /// Returns true if `hdc` already has a software framebuffer surface allocated.
+    #[must_use]
+    pub fn has_surface(&self, hdc: usize) -> bool {
+        if hdc == 0 {
+            return false;
+        }
+        self.surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&hdc)
+    }
+
+    /// Copies and nearest-neighbor scales a rectangular region from `src_hdc` to `dst_hdc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_hdc_to_hdc_scaled(
+        &self,
+        dst_hdc: usize,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        src_hdc: usize,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+    ) -> bool {
+        if dst_hdc == 0 || src_hdc == 0 || dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let Some((sw, sh, src_pixels)) = self.snapshot(src_hdc) else {
+            return false;
+        };
+        let dw_abs = dst_w.unsigned_abs();
+        let dh_abs = dst_h.unsigned_abs();
+        let sw_abs = src_w.unsigned_abs().max(1);
+        let sh_abs = src_h.unsigned_abs().max(1);
+        let flip_x = (dst_w < 0) ^ (src_w < 0);
+        let flip_y = (dst_h < 0) ^ (src_h < 0);
+        let target_w = ((dst_x.max(0) as u32).saturating_add(dw_abs)).min(MAX_FB_DIM);
+        let target_h = ((dst_y.max(0) as u32).saturating_add(dh_abs)).min(MAX_FB_DIM);
+        if target_w == 0 || target_h == 0 {
+            return false;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dst = guard
+            .entry(dst_hdc)
+            .or_insert_with(|| GdiSurface::new(target_w, target_h));
+        dst.ensure_size(target_w, target_h);
+        let fb_w = dst.width as i32;
+        let fb_h = dst.height as i32;
+        let mut wrote = false;
+        for row in 0..dh_abs {
+            let dy = dst_y + row as i32;
+            if dy < 0 || dy >= fb_h {
+                continue;
+            }
+            let sy_rel = if flip_y {
+                (u64::from(dh_abs - 1 - row) * u64::from(sh_abs)) / u64::from(dh_abs)
+            } else {
+                (u64::from(row) * u64::from(sh_abs)) / u64::from(dh_abs)
+            };
+            let sy = src_y + sy_rel as i32;
+            if sy < 0 || sy >= sh as i32 {
+                continue;
+            }
+            let s_row = (sy as usize) * (sw as usize);
+            let d_row = (dy as usize) * (dst.width as usize);
+            for col in 0..dw_abs {
+                let dx = dst_x + col as i32;
+                if dx < 0 || dx >= fb_w {
+                    continue;
+                }
+                let sx_rel = if flip_x {
+                    (u64::from(dw_abs - 1 - col) * u64::from(sw_abs)) / u64::from(dw_abs)
+                } else {
+                    (u64::from(col) * u64::from(sw_abs)) / u64::from(dw_abs)
+                };
+                let sx = src_x + sx_rel as i32;
+                if sx < 0 || sx >= sw as i32 {
+                    continue;
+                }
+                dst.pixels[d_row + dx as usize] = src_pixels[s_row + sx as usize];
+                wrote = true;
+            }
+        }
+        if wrote {
+            dst.dirty = true;
+        }
+        wrote
+    }
 }
 
 /// Returns whether `AL_GDI_TRACE=1` diagnostics are enabled.
@@ -728,12 +824,48 @@ fn read_dib_pixel_xrgb(
     }
 }
 
+/// Marks whether `hwnd` is a Win32 `WS_CHILD` window so its private DC paint
+/// does not spawn a separate top-level Wayland surface or overwrite top-level captures.
+pub fn set_child_hwnd(hwnd: u64, is_child: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut set = GdiFramebufferStore::global()
+        .child_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if is_child {
+        set.insert(hwnd);
+    } else {
+        set.remove(&hwnd);
+    }
+}
+
+/// Returns whether `hwnd` is currently recorded as a Win32 child window.
+#[must_use]
+pub fn is_child_hwnd(hwnd: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    GdiFramebufferStore::global()
+        .child_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&hwnd)
+}
+
 /// Presents a dirty GDI32 software framebuffer for `hdc` to a live X11 window
 /// (when available and not headless) and writes a PNG or PPM snapshot when
 /// `AL_GDI_CAPTURE_PATH` is set.
 pub fn present_and_capture_hdc(hdc: usize) {
     if hdc == 0 {
         return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(hwnd) = super::wgl_linux_bridge::hwnd_for_dc(hdc) {
+        if is_child_hwnd(hwnd) {
+            return;
+        }
     }
     let store = GdiFramebufferStore::global();
     let frame_info = {

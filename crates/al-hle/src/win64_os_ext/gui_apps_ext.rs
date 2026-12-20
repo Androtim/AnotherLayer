@@ -1077,6 +1077,7 @@ gui_abi_fn!(pub hle_create_pen(i_style: i32, c_width: i32, color: u32) -> *mut c
                 color,
             },
         );
+    super::godot_batch4::register_pen_object(h, i_style as u32, c_width, color);
     h as *mut c_void
 });
 
@@ -1093,12 +1094,14 @@ gui_abi_fn!(pub hle_rectangle(
         return 0;
     }
     st.draw_rect_calls.fetch_add(1, Ordering::Relaxed);
+    let key = hdc as usize;
     let store = super::gdi_framebuffer::GdiFramebufferStore::global();
-    let (fg, bg, _) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
-    if right > left + 1 && bottom > top + 1 {
-        store.fill_rect(hdc as usize, left + 1, top + 1, right - 1, bottom - 1, bg);
-    }
-    super::gdi_raster::draw_rect_outline(store, hdc as usize, left, top, right, bottom, fg);
+    let brush = super::godot_batch4::resolve_dc_brush(key);
+    let pen = super::godot_batch4::resolve_dc_pen(key);
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    super::gdi_raster::draw_rect_with_brush_pen(
+        store, key, left, top, right, bottom, brush, pen, clip,
+    );
     1
 });
 
@@ -1120,8 +1123,10 @@ gui_abi_fn!(pub hle_ext_text_out_w(
     st.ext_text_out_calls.fetch_add(1, Ordering::Relaxed);
     const ETO_OPAQUE: u32 = 0x0002;
     const ETO_CLIPPED: u32 = 0x0004;
+    let key = hdc as usize;
     let store = super::gdi_framebuffer::GdiFramebufferStore::global();
-    let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+    let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(key);
+    let dc_clip = super::godot_batch4::lookup_dc_clip_rect(key);
     let rect = if is_valid_ptr(lprect) {
         let r = unsafe { ptr::read_unaligned(lprect) };
         Some([r.left, r.top, r.right, r.bottom])
@@ -1130,27 +1135,28 @@ gui_abi_fn!(pub hle_ext_text_out_w(
     };
     if (options & ETO_OPAQUE) != 0 {
         if let Some([l, t, r, b]) = rect {
-            store.fill_rect(hdc as usize, l, t, r, b, bg);
+            super::gdi_raster::fill_rect_clipped(store, key, l, t, r, b, bg, dc_clip);
         }
     }
     if c > 0 {
         let count = (c as usize).min(4096);
         let units = unsafe { std::slice::from_raw_parts(lp_string, count) };
         let text = String::from_utf16_lossy(units);
-        let clip = if (options & ETO_CLIPPED) != 0 {
+        let opt_clip = if (options & ETO_CLIPPED) != 0 {
             rect
         } else {
             None
         };
+        let clip = super::gdi_raster::intersect_clip_rects(dc_clip, opt_clip);
         super::gdi_raster::draw_text_at(
             store,
-            hdc as usize,
+            key,
             x,
             y,
             &text,
             fg,
             bg,
-            bk_opaque || (options & ETO_OPAQUE) != 0,
+            bk_opaque,
             None,
             clip,
         );

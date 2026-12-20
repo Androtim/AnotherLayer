@@ -15349,11 +15349,24 @@ unsafe extern "win64" fn hle_system_parameters_info_w(
     }
 }
 
+fn is_linux_child_window(hwnd: u64) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return false;
+    };
+    env.windows
+        .window_state(hwnd)
+        .is_some_and(|w| (w.style & 0x4000_0000) != 0)
+}
+
 unsafe extern "win64" fn hle_get_dc(hwnd: *mut c_void) -> *mut c_void {
     let h = hwnd as usize as u64;
     if h == 0 {
         return 0x0002_0001usize as *mut c_void;
     }
+    al_hle::win64_os_ext::gdi_framebuffer::set_child_hwnd(h, is_linux_child_window(h));
     let hdc = al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
         .acquire_window_dc(h);
@@ -15381,6 +15394,7 @@ unsafe extern "win64" fn hle_begin_paint(hwnd: *mut c_void, ps: *mut u8) -> *mut
     let hdc = if h == 0 {
         0x0002_0001usize as *mut c_void
     } else {
+        al_hle::win64_os_ext::gdi_framebuffer::set_child_hwnd(h, is_linux_child_window(h));
         let dc = al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
             .acquire_window_dc(h);

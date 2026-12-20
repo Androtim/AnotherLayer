@@ -251,6 +251,12 @@ struct GdiDcAttributes {
     bk_mode: i32,
     text_color: u32,
     bk_color: u32,
+    dc_brush_color: u32,
+    dc_pen_color: u32,
+    selected_brush: usize,
+    selected_pen: usize,
+    selected_font: usize,
+    clip_rect: Option<[i32; 4]>,
     cur_x: i32,
     cur_y: i32,
 }
@@ -261,6 +267,12 @@ impl Default for GdiDcAttributes {
             bk_mode: GDI_OPAQUE,
             text_color: 0,
             bk_color: 0x00FF_FFFF,
+            dc_brush_color: 0x00FF_FFFF,
+            dc_pen_color: 0x0000_0000,
+            selected_brush: STOCK_OBJECT_HANDLE_BASE + STOCK_WHITE_BRUSH as usize,
+            selected_pen: STOCK_OBJECT_HANDLE_BASE + STOCK_BLACK_PEN as usize,
+            selected_font: STOCK_OBJECT_HANDLE_BASE + STOCK_SYSTEM_FONT as usize,
+            clip_rect: None,
             cur_x: 0,
             cur_y: 0,
         }
@@ -277,6 +289,7 @@ pub struct GodotBatch4State {
     gdi_objects: Mutex<BTreeMap<usize, GdiTrackedObject>>,
     next_gdi_handle: AtomicUsize,
     gdi_dc_attrs: Mutex<BTreeMap<usize, GdiDcAttributes>>,
+    gdi_dc_stacks: Mutex<BTreeMap<usize, Vec<GdiDcAttributes>>>,
     drag_drop_targets: Mutex<BTreeMap<usize, usize>>,
     test_file_meta: Mutex<BTreeMap<u64, OpenFileBasicMeta>>,
     attached_recorder: RwLock<Option<Arc<FlightRecorder>>>,
@@ -302,6 +315,7 @@ impl GodotBatch4State {
             gdi_objects: Mutex::new(BTreeMap::new()),
             next_gdi_handle: AtomicUsize::new(GDI_BATCH4_DYNAMIC_HANDLE_BASE),
             gdi_dc_attrs: Mutex::new(BTreeMap::new()),
+            gdi_dc_stacks: Mutex::new(BTreeMap::new()),
             drag_drop_targets: Mutex::new(BTreeMap::new()),
             test_file_meta: Mutex::new(BTreeMap::new()),
             attached_recorder: RwLock::new(None),
@@ -1550,13 +1564,28 @@ batch4_abi_fn!(pub hle_gdi32_get_device_caps(_hdc: *mut c_void, index: i32) -> i
     }
 });
 
-/// Resolves the solid Win32 `COLORREF` (`0x00BB_GGRR`) of a tracked or stock `HBRUSH`.
+/// Resolves the solid Win32 `COLORREF` (`0x00BB_GGRR`) of a tracked, stock, or system `HBRUSH`.
 #[must_use]
 pub fn lookup_brush_colorref(hbr: *mut c_void) -> Option<u32> {
     if hbr.is_null() {
         return None;
     }
     let key = hbr as usize;
+    // Standard Win32 `(HBRUSH)(COLOR_* + 1)` tokens (1..=31).
+    if (1..=31).contains(&key) {
+        return Some(unsafe { super::gui_apps_batch2::hle_get_sys_color((key - 1) as i32) });
+    }
+    // `gui_apps_batch10::hle_get_sys_color_brush` synthetic tokens.
+    const SYNTHETIC_SYS_BRUSH_BASE: usize = 0x5B00_0001;
+    if key >= SYNTHETIC_SYS_BRUSH_BASE {
+        let off = key - SYNTHETIC_SYS_BRUSH_BASE;
+        if off % 0x10 == 0 {
+            let idx = off / 0x10;
+            if idx <= 30 {
+                return Some(unsafe { super::gui_apps_batch2::hle_get_sys_color(idx as i32) });
+            }
+        }
+    }
     let obj = if (STOCK_OBJECT_HANDLE_BASE..STOCK_OBJECT_HANDLE_BASE + 32).contains(&key) {
         stock_object_definition((key - STOCK_OBJECT_HANDLE_BASE) as i32)
     } else {
@@ -1801,6 +1830,249 @@ pub fn move_dc_cursor(hdc: usize, x: i32, y: i32) -> (i32, i32) {
     entry.cur_x = x;
     entry.cur_y = y;
     prev
+}
+
+/// Registers a pen created by another GDI32 module so `SelectObject` and drawing
+/// primitives resolve its color, style, and width consistently.
+pub fn register_pen_object(handle: usize, style: u32, width: i32, color: u32) {
+    if handle == 0 {
+        return;
+    }
+    default_os_ext()
+        .godot_batch4
+        .gdi_objects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            handle,
+            GdiTrackedObject::Pen(LogPen {
+                lopn_style: style,
+                lopn_width: [width, 0],
+                lopn_color: color & 0x00FF_FFFF,
+            }),
+        );
+}
+
+/// Updates the `DC_BRUSH` color for `hdc` and returns the previous color (`COLORREF`).
+pub fn set_dc_brush_color(hdc: usize, color: u32) -> u32 {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    let prev = entry.dc_brush_color;
+    entry.dc_brush_color = color & 0x00FF_FFFF;
+    prev
+}
+
+/// Updates the `DC_PEN` color for `hdc` and returns the previous color (`COLORREF`).
+pub fn set_dc_pen_color(hdc: usize, color: u32) -> u32 {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    let prev = entry.dc_pen_color;
+    entry.dc_pen_color = color & 0x00FF_FFFF;
+    prev
+}
+
+/// Selects a brush, pen, or font handle into the matching typed slot on `hdc`.
+/// Returns `Some(previous_handle)` when `handle` is a recognized brush, pen, or font.
+#[must_use]
+pub fn select_dc_object(hdc: usize, handle: usize) -> Option<usize> {
+    let st = &default_os_ext().godot_batch4;
+    let obj = if (STOCK_OBJECT_HANDLE_BASE..STOCK_OBJECT_HANDLE_BASE + 32).contains(&handle) {
+        stock_object_definition((handle - STOCK_OBJECT_HANDLE_BASE) as i32)
+    } else {
+        st.gdi_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .copied()
+    };
+    let mut attrs = st
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    match obj {
+        Some(GdiTrackedObject::Brush(_)) => {
+            let prev = entry.selected_brush;
+            entry.selected_brush = handle;
+            Some(prev)
+        }
+        Some(GdiTrackedObject::Pen(_)) => {
+            let prev = entry.selected_pen;
+            entry.selected_pen = handle;
+            Some(prev)
+        }
+        Some(GdiTrackedObject::Font(_)) => {
+            let prev = entry.selected_font;
+            entry.selected_font = handle;
+            Some(prev)
+        }
+        Some(GdiTrackedObject::Palette(_)) => Some(handle),
+        None if (0x464E_0001..0x464F_0000).contains(&handle) => {
+            // Fonts created via `gui_apps_ext::hle_create_font_a/w`.
+            let prev = entry.selected_font;
+            entry.selected_font = handle;
+            Some(prev)
+        }
+        None if (0x4252_0001..0x4253_0000).contains(&handle) => {
+            let prev = entry.selected_brush;
+            entry.selected_brush = handle;
+            Some(prev)
+        }
+        None => None,
+    }
+}
+
+/// Resolves the active fill brush `COLORREF` for `hdc` (`None` for `NULL_BRUSH`).
+#[must_use]
+pub fn resolve_dc_brush(hdc: usize) -> Option<u32> {
+    let st = &default_os_ext().godot_batch4;
+    let (hbr, dc_color) = {
+        let attrs = st
+            .gdi_dc_attrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = attrs.get(&hdc).copied().unwrap_or_default();
+        (a.selected_brush, a.dc_brush_color)
+    };
+    if hbr == STOCK_OBJECT_HANDLE_BASE + STOCK_DC_BRUSH as usize {
+        return Some(dc_color & 0x00FF_FFFF);
+    }
+    if hbr == STOCK_OBJECT_HANDLE_BASE + STOCK_NULL_BRUSH as usize {
+        return None;
+    }
+    lookup_brush_colorref(hbr as *mut c_void)
+}
+
+/// Resolves the active pen `(COLORREF, width_px)` for `hdc` (`None` for `NULL_PEN`).
+#[must_use]
+pub fn resolve_dc_pen(hdc: usize) -> Option<(u32, i32)> {
+    let st = &default_os_ext().godot_batch4;
+    let (hpen, dc_color) = {
+        let attrs = st
+            .gdi_dc_attrs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let a = attrs.get(&hdc).copied().unwrap_or_default();
+        (a.selected_pen, a.dc_pen_color)
+    };
+    if hpen == STOCK_OBJECT_HANDLE_BASE + STOCK_DC_PEN as usize {
+        return Some((dc_color & 0x00FF_FFFF, 1));
+    }
+    if hpen == STOCK_OBJECT_HANDLE_BASE + STOCK_NULL_PEN as usize {
+        return None;
+    }
+    let obj = if (STOCK_OBJECT_HANDLE_BASE..STOCK_OBJECT_HANDLE_BASE + 32).contains(&hpen) {
+        stock_object_definition((hpen - STOCK_OBJECT_HANDLE_BASE) as i32)
+    } else {
+        st.gdi_objects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hpen)
+            .copied()
+    }?;
+    match obj {
+        GdiTrackedObject::Pen(lp) if (lp.lopn_style & 0x000F) == PS_NULL => None,
+        GdiTrackedObject::Pen(lp) => Some((lp.lopn_color & 0x00FF_FFFF, lp.lopn_width[0].max(1))),
+        _ => None,
+    }
+}
+
+/// Returns the current clipping rectangle for `hdc`, if any.
+#[must_use]
+pub fn lookup_dc_clip_rect(hdc: usize) -> Option<[i32; 4]> {
+    default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hdc)
+        .and_then(|a| a.clip_rect)
+}
+
+/// Replaces the clipping rectangle for `hdc` (`None` clears clipping).
+pub fn set_dc_clip_rect(hdc: usize, clip: Option<[i32; 4]>) {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    attrs.entry(hdc).or_default().clip_rect = clip;
+}
+
+/// Intersects the clipping rectangle for `hdc` with `[left, top, right, bottom)`.
+pub fn intersect_dc_clip_rect(hdc: usize, left: i32, top: i32, right: i32, bottom: i32) {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    entry.clip_rect =
+        super::gdi_raster::intersect_clip_rects(entry.clip_rect, Some([left, top, right, bottom]));
+}
+
+/// Pushes a snapshot of `hdc`'s drawing attributes and returns the 1-based stack depth.
+pub fn save_dc_state(hdc: usize) -> i32 {
+    let st = &default_os_ext().godot_batch4;
+    let cur = st
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hdc)
+        .copied()
+        .unwrap_or_default();
+    let mut stacks = st
+        .gdi_dc_stacks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stack = stacks.entry(hdc).or_default();
+    stack.push(cur);
+    stack.len() as i32
+}
+
+/// Restores a previously saved DC attribute snapshot (`n_saved < 0` is relative).
+pub fn restore_dc_state(hdc: usize, n_saved: i32) -> bool {
+    let st = &default_os_ext().godot_batch4;
+    let restored = {
+        let mut stacks = st
+            .gdi_dc_stacks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(stack) = stacks.get_mut(&hdc) else {
+            return false;
+        };
+        let target_len = if n_saved < 0 {
+            let pop_count = n_saved.unsigned_abs() as usize;
+            if pop_count == 0 || pop_count > stack.len() {
+                return false;
+            }
+            stack.len() - pop_count
+        } else if n_saved > 0 {
+            let idx = (n_saved as usize) - 1;
+            if idx >= stack.len() {
+                return false;
+            }
+            idx
+        } else {
+            return false;
+        };
+        let snap = stack[target_len];
+        stack.truncate(target_len);
+        snap
+    };
+    st.gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hdc, restored);
+    true
 }
 
 // ---- 3. ws2_32.dll Helpers (Pure Rust IPv4/IPv6 + Loopback-Only Sandbox) ----

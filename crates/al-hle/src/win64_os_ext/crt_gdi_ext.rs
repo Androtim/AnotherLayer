@@ -1586,6 +1586,18 @@ crt_abi_fn!(pub hle_gdi32_select_object(hdc: *mut c_void, h: *mut c_void) -> *mu
         "SelectObject",
         HleCallDisposition::Handled,
     );
+    let handle = h as usize;
+    let is_bitmap = ctx
+        .crt_gdi
+        .gdi_bitmaps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&handle);
+    if !is_bitmap {
+        if let Some(prev) = super::godot_batch4::select_dc_object(hdc as usize, handle) {
+            return prev as *mut c_void;
+        }
+    }
     let mut dcs = ctx
         .crt_gdi
         .gdi_dcs
@@ -1593,7 +1605,7 @@ crt_abi_fn!(pub hle_gdi32_select_object(hdc: *mut c_void, h: *mut c_void) -> *mu
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(dc) = dcs.get_mut(&(hdc as usize)) {
         let prev = dc.selected_obj.unwrap_or(STOCK_DEFAULT_OBJ);
-        dc.selected_obj = Some(h as usize);
+        dc.selected_obj = Some(handle);
         return prev as *mut c_void;
     }
     h
@@ -1633,11 +1645,28 @@ crt_abi_fn!(pub hle_gdi32_bit_blt(
         let src = dcs.get(&(hdc_src as usize)).and_then(|d| d.selected_obj);
         (dst, src)
     };
+    let fb_store = super::gdi_framebuffer::GdiFramebufferStore::global();
+    // If the guest drew onto `hdc_src` via GDI raster primitives (ExtTextOutW,
+    // RoundRect, Polygon, LineTo, Ellipse, etc.), copy that rendered surface directly
+    // so drawing onto a memory DC with a selected compatible bitmap is preserved.
+    if dst_bmp_id.is_none() && fb_store.has_surface(hdc_src as usize) {
+        if fb_store.blit_hdc_to_hdc(
+            hdc_dest as usize,
+            x,
+            y,
+            cx,
+            cy,
+            hdc_src as usize,
+            x1,
+            y1,
+        ) {
+            super::gdi_framebuffer::present_and_capture_hdc(hdc_dest as usize);
+        }
+        return 1;
+    }
     let Some(src_id) = src_bmp_id else {
-        // Fallback: if the guest drew onto `hdc_src` via GDI raster ops without
-        // selecting a DIB bitmap, copy from the software framebuffer surface directly.
         if dst_bmp_id.is_none()
-            && super::gdi_framebuffer::GdiFramebufferStore::global().blit_hdc_to_hdc(
+            && fb_store.blit_hdc_to_hdc(
                 hdc_dest as usize,
                 x,
                 y,

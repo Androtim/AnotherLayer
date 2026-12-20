@@ -1823,6 +1823,587 @@ fn paint_single_control(
     }
 }
 
+#[inline]
+fn point_in_clip(x: i32, y: i32, clip: Option<[i32; 4]>) -> bool {
+    match clip {
+        Some([cl, ct, cr, cb]) => x >= cl && x < cr && y >= ct && y < cb,
+        None => true,
+    }
+}
+
+/// Writes a single pixel if inside `clip` (`[left, top, right, bottom)`).
+#[inline]
+pub fn set_pixel_clipped(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    x: i32,
+    y: i32,
+    colorref: u32,
+    clip: Option<[i32; 4]>,
+) {
+    if point_in_clip(x, y, clip) {
+        store.set_pixel_colorref(hdc, x, y, colorref);
+    }
+}
+
+/// Fills `[left..right, top..bottom)` intersected with `clip`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rect_clipped(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    colorref: u32,
+    clip: Option<[i32; 4]>,
+) {
+    let (l, t, r, b) = match clip {
+        Some([cl, ct, cr, cb]) => (left.max(cl), top.max(ct), right.min(cr), bottom.min(cb)),
+        None => (left, top, right, bottom),
+    };
+    if r > l && b > t {
+        store.fill_rect(hdc, l, t, r, b, colorref);
+    }
+}
+
+/// Intersects two optional clip rectangles.
+#[must_use]
+pub fn intersect_clip_rects(a: Option<[i32; 4]>, b: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some([
+            x[0].max(y[0]),
+            x[1].max(y[1]),
+            x[2].min(y[2]),
+            x[3].min(y[3]),
+        ]),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Bresenham line rasterizer honoring pen thickness and optional clip rectangle.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_line_thick(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    colorref: u32,
+    thickness: i32,
+    clip: Option<[i32; 4]>,
+) {
+    let w = thickness.clamp(1, 32);
+    let r_neg = (w - 1) / 2;
+    let r_pos = w / 2;
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut steps = 0usize;
+    let max_steps = 8192usize;
+    loop {
+        if w == 1 {
+            set_pixel_clipped(store, hdc, x0, y0, colorref, clip);
+        } else {
+            fill_rect_clipped(
+                store,
+                hdc,
+                x0 - r_neg,
+                y0 - r_neg,
+                x0 + r_pos + 1,
+                y0 + r_pos + 1,
+                colorref,
+                clip,
+            );
+        }
+        if (x0 == x1 && y0 == y1) || steps >= max_steps {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+        steps += 1;
+    }
+}
+
+/// Draws a rectangular outline honoring pen thickness and optional clip rectangle.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rect_with_brush_pen(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    brush_color: Option<u32>,
+    pen: Option<(u32, i32)>,
+    clip: Option<[i32; 4]>,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    if let Some(bg) = brush_color {
+        fill_rect_clipped(store, hdc, left, top, right, bottom, bg, clip);
+    }
+    if let Some((fg, width)) = pen {
+        let w = width.clamp(1, 32);
+        let x1 = right - 1;
+        let y1 = bottom - 1;
+        draw_line_thick(store, hdc, left, top, x1, top, fg, w, clip);
+        draw_line_thick(store, hdc, left, y1, x1, y1, fg, w, clip);
+        draw_line_thick(store, hdc, left, top, left, y1, fg, w, clip);
+        draw_line_thick(store, hdc, x1, top, x1, y1, fg, w, clip);
+    }
+}
+
+/// Draws a rounded rectangle (fill + stroke) honoring brush, pen, and clip rect.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_round_rect(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    ellipse_w: i32,
+    ellipse_h: i32,
+    brush_color: Option<u32>,
+    pen: Option<(u32, i32)>,
+    clip: Option<[i32; 4]>,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let rect_w = right - left;
+    let rect_h = bottom - top;
+    let rx = (ellipse_w.max(0) / 2).min(rect_w / 2);
+    let ry = (ellipse_h.max(0) / 2).min(rect_h / 2);
+    if rx <= 0 || ry <= 0 {
+        draw_rect_with_brush_pen(store, hdc, left, top, right, bottom, brush_color, pen, clip);
+        return;
+    }
+    let inside_round = |px: i32, py: i32, inset: i32| -> bool {
+        let il = left + inset;
+        let it = top + inset;
+        let ir = right - 1 - inset;
+        let ib = bottom - 1 - inset;
+        if px < il || px > ir || py < it || py > ib {
+            return false;
+        }
+        let crx = (rx - inset).max(0) as f32;
+        let cry = (ry - inset).max(0) as f32;
+        if crx <= 0.5 || cry <= 0.5 {
+            return true;
+        }
+        let dx = if (px as f32) < il as f32 + crx {
+            (il as f32 + crx) - px as f32
+        } else if (px as f32) > ir as f32 - crx {
+            px as f32 - (ir as f32 - crx)
+        } else {
+            0.0
+        };
+        let dy = if (py as f32) < it as f32 + cry {
+            (it as f32 + cry) - py as f32
+        } else if (py as f32) > ib as f32 - cry {
+            py as f32 - (ib as f32 - cry)
+        } else {
+            0.0
+        };
+        (dx * dx) / (crx * crx) + (dy * dy) / (cry * cry) <= 1.0
+    };
+    let y0 = clip.map_or(top, |c| top.max(c[1]));
+    let y1 = clip.map_or(bottom, |c| bottom.min(c[3]));
+    let x0 = clip.map_or(left, |c| left.max(c[0]));
+    let x1 = clip.map_or(right, |c| right.min(c[2]));
+    let pen_w = pen.map_or(0, |(_, w)| w.clamp(1, 32));
+    for py in y0..y1 {
+        for px in x0..x1 {
+            if !inside_round(px, py, 0) {
+                continue;
+            }
+            let is_border = pen.is_some() && !inside_round(px, py, pen_w);
+            if is_border {
+                if let Some((fg, _)) = pen {
+                    store.set_pixel_colorref(hdc, px, py, fg);
+                }
+            } else if let Some(bg) = brush_color {
+                store.set_pixel_colorref(hdc, px, py, bg);
+            }
+        }
+    }
+}
+
+/// Draws a filled and/or stroked ellipse inside `[left..right, top..bottom)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ellipse(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    brush_color: Option<u32>,
+    pen: Option<(u32, i32)>,
+    clip: Option<[i32; 4]>,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let rx = (right - left) as f32 * 0.5;
+    let ry = (bottom - top) as f32 * 0.5;
+    let cx = left as f32 + rx - 0.5;
+    let cy = top as f32 + ry - 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let pen_w = pen.map_or(0.0, |(_, w)| w.clamp(1, 32) as f32);
+    let irx = (rx - pen_w).max(0.0);
+    let iry = (ry - pen_w).max(0.0);
+    let y0 = clip.map_or(top, |c| top.max(c[1]));
+    let y1 = clip.map_or(bottom, |c| bottom.min(c[3]));
+    let x0 = clip.map_or(left, |c| left.max(c[0]));
+    let x1 = clip.map_or(right, |c| right.min(c[2]));
+    for py in y0..y1 {
+        let dy = py as f32 - cy;
+        for px in x0..x1 {
+            let dx = px as f32 - cx;
+            let outer = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+            if outer > 1.0 {
+                continue;
+            }
+            let inner = if pen.is_some() && irx > 0.25 && iry > 0.25 {
+                (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry)
+            } else if pen.is_some() {
+                2.0
+            } else {
+                0.0
+            };
+            if pen.is_some() && inner > 1.0 {
+                if let Some((fg, _)) = pen {
+                    store.set_pixel_colorref(hdc, px, py, fg);
+                }
+            } else if let Some(bg) = brush_color {
+                store.set_pixel_colorref(hdc, px, py, bg);
+            }
+        }
+    }
+}
+
+/// Draws a polyline (connected line segments) with pen thickness and clip rectangle.
+pub fn draw_polyline(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    pts: &[(i32, i32)],
+    pen: (u32, i32),
+    clip: Option<[i32; 4]>,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let (fg, w) = pen;
+    for pair in pts.windows(2) {
+        draw_line_thick(
+            store, hdc, pair[0].0, pair[0].1, pair[1].0, pair[1].1, fg, w, clip,
+        );
+    }
+}
+
+/// Draws a filled (even-odd scanline) and/or stroked polygon.
+pub fn draw_polygon(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    pts: &[(i32, i32)],
+    brush_color: Option<u32>,
+    pen: Option<(u32, i32)>,
+    clip: Option<[i32; 4]>,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    if let Some(bg) = brush_color {
+        if pts.len() >= 3 {
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for &(_, y) in pts {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            if let Some([_, ct, _, cb]) = clip {
+                min_y = min_y.max(ct);
+                max_y = max_y.min(cb - 1);
+            }
+            let mut nodes = Vec::with_capacity(pts.len());
+            let n = pts.len();
+            for y in min_y..=max_y {
+                nodes.clear();
+                let yf = y as f32 + 0.5;
+                let mut j = n - 1;
+                for i in 0..n {
+                    let (xi, yi) = (pts[i].0 as f32, pts[i].1 as f32);
+                    let (xj, yj) = (pts[j].0 as f32, pts[j].1 as f32);
+                    if (yi < yf && yj >= yf) || (yj < yf && yi >= yf) {
+                        let x_int = xi + (yf - yi) / (yj - yi) * (xj - xi);
+                        nodes.push(x_int);
+                    }
+                    j = i;
+                }
+                nodes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let mut idx = 0;
+                while idx + 1 < nodes.len() {
+                    let sx0 = nodes[idx].floor() as i32;
+                    let sx1 = nodes[idx + 1].ceil() as i32 + 1;
+                    fill_rect_clipped(store, hdc, sx0, y, sx1, y + 1, bg, clip);
+                    idx += 2;
+                }
+            }
+        }
+    }
+    if let Some((fg, w)) = pen {
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            draw_line_thick(store, hdc, a.0, a.1, b.0, b.1, fg, w, clip);
+        }
+    }
+}
+
+/// Draws a filled and/or stroked elliptical pie wedge (`SetArcDirection` CCW/CW aware).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pie(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    xr1: i32,
+    yr1: i32,
+    xr2: i32,
+    yr2: i32,
+    brush_color: Option<u32>,
+    pen: Option<(u32, i32)>,
+    clip: Option<[i32; 4]>,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let rx = (right - left) as f32 * 0.5;
+    let ry = (bottom - top) as f32 * 0.5;
+    let cx = left as f32 + rx;
+    let cy = top as f32 + ry;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let tau = std::f32::consts::TAU;
+    let norm_ang = |a: f32| -> f32 {
+        let mut r = a % tau;
+        if r < 0.0 {
+            r += tau;
+        }
+        r
+    };
+    let a1 = norm_ang((yr1 as f32 - cy).atan2(xr1 as f32 - cx));
+    let a2 = norm_ang((yr2 as f32 - cy).atan2(xr2 as f32 - cx));
+    let span = norm_ang(a1 - a2);
+    let in_sector = |ang: f32| -> bool {
+        if span <= 0.001 {
+            true
+        } else {
+            norm_ang(a1 - ang) <= span
+        }
+    };
+    let pen_w = pen.map_or(0.0, |(_, w)| w.clamp(1, 32) as f32);
+    let irx = (rx - pen_w).max(0.0);
+    let iry = (ry - pen_w).max(0.0);
+    let y0 = clip.map_or(top, |c| top.max(c[1]));
+    let y1 = clip.map_or(bottom, |c| bottom.min(c[3]));
+    let x0 = clip.map_or(left, |c| left.max(c[0]));
+    let x1 = clip.map_or(right, |c| right.min(c[2]));
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let outer = (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry);
+            if outer > 1.0 {
+                continue;
+            }
+            let ang = norm_ang(dy.atan2(dx));
+            if !in_sector(ang) {
+                continue;
+            }
+            let inner = if pen.is_some() && irx > 0.25 && iry > 0.25 {
+                (dx * dx) / (irx * irx) + (dy * dy) / (iry * iry)
+            } else if pen.is_some() {
+                2.0
+            } else {
+                0.0
+            };
+            if pen.is_some() && inner > 1.0 {
+                if let Some((fg, _)) = pen {
+                    store.set_pixel_colorref(hdc, px, py, fg);
+                }
+            } else if let Some(bg) = brush_color {
+                store.set_pixel_colorref(hdc, px, py, bg);
+            }
+        }
+    }
+    if let (Some((fg, w)), Some(_)) = (pen, brush_color) {
+        let p1x = (cx + rx * a1.cos()).round() as i32;
+        let p1y = (cy + ry * a1.sin()).round() as i32;
+        let p2x = (cx + rx * a2.cos()).round() as i32;
+        let p2y = (cy + ry * a2.sin()).round() as i32;
+        draw_line_thick(store, hdc, cx as i32, cy as i32, p1x, p1y, fg, w, clip);
+        draw_line_thick(store, hdc, cx as i32, cy as i32, p2x, p2y, fg, w, clip);
+    }
+}
+
+/// Flattens and strokes one or more cubic Bezier segments (`cpt = 1 + 3*n`).
+pub fn draw_poly_bezier(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    pts: &[(i32, i32)],
+    pen: (u32, i32),
+    clip: Option<[i32; 4]>,
+) {
+    if pts.len() < 4 || (pts.len() - 1) % 3 != 0 {
+        return;
+    }
+    let (fg, w) = pen;
+    let steps = 16usize;
+    let mut i = 0;
+    while i + 3 < pts.len() {
+        let (x0, y0) = (pts[i].0 as f32, pts[i].1 as f32);
+        let (x1, y1) = (pts[i + 1].0 as f32, pts[i + 1].1 as f32);
+        let (x2, y2) = (pts[i + 2].0 as f32, pts[i + 2].1 as f32);
+        let (x3, y3) = (pts[i + 3].0 as f32, pts[i + 3].1 as f32);
+        let mut prev_x = pts[i].0;
+        let mut prev_y = pts[i].1;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let u = 1.0 - t;
+            let b0 = u * u * u;
+            let b1 = 3.0 * u * u * t;
+            let b2 = 3.0 * u * t * t;
+            let b3 = t * t * t;
+            let nx = (b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3).round() as i32;
+            let ny = (b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3).round() as i32;
+            draw_line_thick(store, hdc, prev_x, prev_y, nx, ny, fg, w, clip);
+            prev_x = nx;
+            prev_y = ny;
+        }
+        i += 3;
+    }
+}
+
+/// Vertex color entry matching Win32 `TRIVERTEX` (8-bit channels).
+#[derive(Debug, Clone, Copy)]
+pub struct GradientVertex {
+    pub x: i32,
+    pub y: i32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Fills a Gouraud-shaded gradient triangle honoring optional clip rectangle.
+pub fn fill_gradient_triangle(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    v0: GradientVertex,
+    v1: GradientVertex,
+    v2: GradientVertex,
+    clip: Option<[i32; 4]>,
+) {
+    let min_x = v0.x.min(v1.x).min(v2.x);
+    let max_x = v0.x.max(v1.x).max(v2.x);
+    let min_y = v0.y.min(v1.y).min(v2.y);
+    let max_y = v0.y.max(v1.y).max(v2.y);
+    let (x0, y0, x1, y1) = match clip {
+        Some([cl, ct, cr, cb]) => (
+            min_x.max(cl),
+            min_y.max(ct),
+            max_x.min(cr - 1),
+            max_y.min(cb - 1),
+        ),
+        None => (min_x, min_y, max_x, max_y),
+    };
+    let denom = ((v1.y - v2.y) * (v0.x - v2.x) + (v2.x - v1.x) * (v0.y - v2.y)) as f32;
+    if denom.abs() < 1e-5 {
+        return;
+    }
+    let inv = 1.0 / denom;
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let w0 = ((v1.y - v2.y) * (px - v2.x) + (v2.x - v1.x) * (py - v2.y)) as f32 * inv;
+            let w1 = ((v2.y - v0.y) * (px - v2.x) + (v0.x - v2.x) * (py - v2.y)) as f32 * inv;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
+                let r = (w0 * v0.r as f32 + w1 * v1.r as f32 + w2 * v2.r as f32).clamp(0.0, 255.0)
+                    as u32;
+                let g = (w0 * v0.g as f32 + w1 * v1.g as f32 + w2 * v2.g as f32).clamp(0.0, 255.0)
+                    as u32;
+                let b = (w0 * v0.b as f32 + w1 * v1.b as f32 + w2 * v2.b as f32).clamp(0.0, 255.0)
+                    as u32;
+                let colorref = r | (g << 8) | (b << 16);
+                store.set_pixel_colorref(hdc, px, py, colorref);
+            }
+        }
+    }
+}
+
+/// Fills an axis-aligned linear gradient rectangle (`horizontal` = `GRADIENT_FILL_RECT_H`).
+pub fn fill_gradient_rect(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    v0: GradientVertex,
+    v1: GradientVertex,
+    horizontal: bool,
+    clip: Option<[i32; 4]>,
+) {
+    let left = v0.x.min(v1.x);
+    let right = v0.x.max(v1.x);
+    let top = v0.y.min(v1.y);
+    let bottom = v0.y.max(v1.y);
+    let (x0, y0, x1, y1) = match clip {
+        Some([cl, ct, cr, cb]) => (left.max(cl), top.max(ct), right.min(cr), bottom.min(cb)),
+        None => (left, top, right, bottom),
+    };
+    let span = if horizontal {
+        (right - left).max(1) as f32
+    } else {
+        (bottom - top).max(1) as f32
+    };
+    for py in y0..y1 {
+        let ty = if horizontal {
+            0.0
+        } else {
+            (py - top) as f32 / span
+        };
+        for px in x0..x1 {
+            let t = if horizontal {
+                (px - left) as f32 / span
+            } else {
+                ty
+            };
+            let r = (v0.r as f32 + (v1.r as f32 - v0.r as f32) * t).clamp(0.0, 255.0) as u32;
+            let g = (v0.g as f32 + (v1.g as f32 - v0.g as f32) * t).clamp(0.0, 255.0) as u32;
+            let b = (v0.b as f32 + (v1.b as f32 - v0.b as f32) * t).clamp(0.0, 255.0) as u32;
+            store.set_pixel_colorref(hdc, px, py, r | (g << 8) | (b << 16));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1991,5 +2572,104 @@ mod tests {
             "expected editor text pixels above overlapping sibling, got {dark_px}"
         );
         store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn gdi_primitives_and_dc_state_roundtrip_render_clipped_pixels() {
+        let store = GdiFramebufferStore::global();
+        let mem_dc = 0x7777_0416usize;
+        let win_dc = 0x7777_0417usize;
+        store.clear_dc(mem_dc);
+        store.clear_dc(win_dc);
+
+        // Save/restore DC clip and brush/pen colors.
+        crate::win64_os_ext::godot_batch4::set_dc_clip_rect(mem_dc, None);
+        crate::win64_os_ext::godot_batch4::set_dc_brush_color(mem_dc, 0x0010_80E0);
+        crate::win64_os_ext::godot_batch4::set_dc_pen_color(mem_dc, 0x00FF_FFFF);
+        let depth = crate::win64_os_ext::godot_batch4::save_dc_state(mem_dc);
+        assert!(depth >= 1);
+        crate::win64_os_ext::godot_batch4::intersect_dc_clip_rect(mem_dc, 0, 0, 64, 64);
+        assert_eq!(
+            crate::win64_os_ext::godot_batch4::lookup_dc_clip_rect(mem_dc),
+            Some([0, 0, 64, 64])
+        );
+        assert!(crate::win64_os_ext::godot_batch4::restore_dc_state(
+            mem_dc, depth
+        ));
+        assert_eq!(
+            crate::win64_os_ext::godot_batch4::lookup_dc_clip_rect(mem_dc),
+            None
+        );
+
+        let clip = Some([4, 4, 120, 120]);
+        draw_round_rect(
+            store,
+            mem_dc,
+            10,
+            10,
+            70,
+            50,
+            12,
+            12,
+            Some(0x0020_8040),
+            Some((0x00FF_FFFF, 2)),
+            clip,
+        );
+        draw_ellipse(
+            store,
+            mem_dc,
+            40,
+            40,
+            90,
+            90,
+            Some(0x00E0_6020),
+            Some((0x00FF_FFFF, 1)),
+            clip,
+        );
+        draw_polygon(
+            store,
+            mem_dc,
+            &[(15, 70), (50, 70), (32, 105)],
+            Some(0x0030_50D0),
+            Some((0x00FF_FFFF, 1)),
+            clip,
+        );
+        draw_poly_bezier(
+            store,
+            mem_dc,
+            &[(10, 110), (40, 80), (80, 120), (110, 95)],
+            (0x0000_FF00, 2),
+            clip,
+        );
+        fill_gradient_rect(
+            store,
+            mem_dc,
+            GradientVertex {
+                x: 80,
+                y: 10,
+                r: 255,
+                g: 0,
+                b: 0,
+            },
+            GradientVertex {
+                x: 118,
+                y: 36,
+                r: 0,
+                g: 0,
+                b: 255,
+            },
+            true,
+            clip,
+        );
+        assert!(store.blit_hdc_to_hdc(win_dc, 0, 0, 128, 128, mem_dc, 0, 0));
+        let (_, _, px) = store.snapshot(win_dc).expect("window surface exists");
+        assert!(
+            px.iter().any(|&p| (p & 0x00FF_FFFF) != 0),
+            "expected non-zero blitted pixels"
+        );
+        // Clip excluded (0, 0).
+        assert_eq!(px[0] & 0x00FF_FFFF, 0);
+        store.clear_dc(mem_dc);
+        store.clear_dc(win_dc);
     }
 }

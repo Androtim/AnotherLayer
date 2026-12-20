@@ -1273,20 +1273,38 @@ hcb1_abi_fn!(pub hle_get_text_extent_ex_point_a(
 
 hcb1_abi_fn!(pub hle_intersect_clip_rect(
     hdc: *mut c_void,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 ) -> i32 {
     if hdc.is_null() {
         return ERROR_RGN;
     }
+    super::godot_batch4::intersect_dc_clip_rect(hdc as usize, left, top, right, bottom);
     SIMPLEREGION
 });
 
 hcb1_abi_fn!(pub hle_polyline(hdc: *mut c_void, apt: *const WinPoint, cpt: i32) -> i32 {
     if hdc.is_null() || cpt < 2 || !is_valid_ptr(apt) {
         return 0;
+    }
+    let key = hdc as usize;
+    if let Some(pen) = super::godot_batch4::resolve_dc_pen(key) {
+        let count = (cpt as usize).min(4096);
+        let mut pts = Vec::with_capacity(count);
+        for i in 0..count {
+            let p = unsafe { ptr::read_unaligned(apt.add(i)) };
+            pts.push((p.x, p.y));
+        }
+        let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+        super::gdi_raster::draw_polyline(
+            super::gdi_framebuffer::GdiFramebufferStore::global(),
+            key,
+            &pts,
+            pen,
+            clip,
+        );
     }
     1
 });
@@ -1295,6 +1313,24 @@ hcb1_abi_fn!(pub hle_polygon(hdc: *mut c_void, apt: *const WinPoint, cpt: i32) -
     if hdc.is_null() || cpt < 2 || !is_valid_ptr(apt) {
         return 0;
     }
+    let key = hdc as usize;
+    let brush = super::godot_batch4::resolve_dc_brush(key);
+    let pen = super::godot_batch4::resolve_dc_pen(key);
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    let count = (cpt as usize).min(4096);
+    let mut pts = Vec::with_capacity(count);
+    for i in 0..count {
+        let p = unsafe { ptr::read_unaligned(apt.add(i)) };
+        pts.push((p.x, p.y));
+    }
+    super::gdi_raster::draw_polygon(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        key,
+        &pts,
+        brush,
+        pen,
+        clip,
+    );
     1
 });
 
@@ -1385,8 +1421,8 @@ hcb1_abi_fn!(pub hle_create_pattern_brush(hbm: *mut c_void) -> *mut c_void {
 });
 
 hcb1_abi_fn!(pub hle_ext_create_pen(
-    _i_pen_style: u32,
-    _c_width: u32,
+    i_pen_style: u32,
+    c_width: u32,
     plbrush: *const c_void,
     _c_style: u32,
     _pstyle: *const u32,
@@ -1394,7 +1430,10 @@ hcb1_abi_fn!(pub hle_ext_create_pen(
     if !is_valid_ptr(plbrush) {
         return ptr::null_mut();
     }
-    NEXT_PEN_HANDLE.fetch_add(1, Ordering::Relaxed) as *mut c_void
+    let lb_color = unsafe { ptr::read_unaligned(plbrush.cast::<u8>().add(4).cast::<u32>()) };
+    let h = NEXT_PEN_HANDLE.fetch_add(1, Ordering::Relaxed);
+    super::godot_batch4::register_pen_object(h, i_pen_style & 0x000F, c_width as i32, lb_color);
+    h as *mut c_void
 });
 
 hcb1_abi_fn!(pub hle_gdi_alpha_blend(

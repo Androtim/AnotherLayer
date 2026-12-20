@@ -208,28 +208,28 @@ b15_abi_fn!(pub hle_save_dc(hdc: *mut c_void) -> i32 {
     if hdc.is_null() {
         return 0;
     }
-    1
+    super::godot_batch4::save_dc_state(hdc as usize)
 });
 
-b15_abi_fn!(pub hle_restore_dc(hdc: *mut c_void, _n_saved_dc: i32) -> i32 {
+b15_abi_fn!(pub hle_restore_dc(hdc: *mut c_void, n_saved_dc: i32) -> i32 {
     if hdc.is_null() {
         return 0;
     }
-    1
+    i32::from(super::godot_batch4::restore_dc_state(hdc as usize, n_saved_dc))
 });
 
-b15_abi_fn!(pub hle_set_dc_brush_color(hdc: *mut c_void, _color: u32) -> u32 {
+b15_abi_fn!(pub hle_set_dc_brush_color(hdc: *mut c_void, color: u32) -> u32 {
     if hdc.is_null() {
         return CLR_INVALID;
     }
-    0x00FF_FFFF
+    super::godot_batch4::set_dc_brush_color(hdc as usize, color)
 });
 
-b15_abi_fn!(pub hle_set_dc_pen_color(hdc: *mut c_void, _color: u32) -> u32 {
+b15_abi_fn!(pub hle_set_dc_pen_color(hdc: *mut c_void, color: u32) -> u32 {
     if hdc.is_null() {
         return CLR_INVALID;
     }
-    0x0000_0000
+    super::godot_batch4::set_dc_pen_color(hdc as usize, color)
 });
 
 b15_abi_fn!(pub hle_set_arc_direction(hdc: *mut c_void, dir: i32) -> i32 {
@@ -242,24 +242,62 @@ b15_abi_fn!(pub hle_set_arc_direction(hdc: *mut c_void, dir: i32) -> i32 {
 
 b15_abi_fn!(pub hle_pie(
     hdc: *mut c_void,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
-    _xr1: i32,
-    _yr1: i32,
-    _xr2: i32,
-    _yr2: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    xr1: i32,
+    yr1: i32,
+    xr2: i32,
+    yr2: i32,
 ) -> i32 {
     if hdc.is_null() {
         return 0;
     }
+    let key = hdc as usize;
+    let brush = super::godot_batch4::resolve_dc_brush(key);
+    let pen = super::godot_batch4::resolve_dc_pen(key);
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    super::gdi_raster::draw_pie(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        key,
+        left,
+        top,
+        right,
+        bottom,
+        xr1,
+        yr1,
+        xr2,
+        yr2,
+        brush,
+        pen,
+        clip,
+    );
     1
 });
 
 b15_abi_fn!(pub hle_poly_bezier(hdc: *mut c_void, apt: *const c_void, cpt: u32) -> i32 {
-    if hdc.is_null() || apt.is_null() || cpt < 4 || (cpt - 1) % 3 != 0 {
+    if hdc.is_null() || !is_valid_ptr(apt) || cpt < 4 || (cpt - 1) % 3 != 0 {
         return 0;
+    }
+    let key = hdc as usize;
+    if let Some(pen) = super::godot_batch4::resolve_dc_pen(key) {
+        let count = (cpt as usize).min(1024);
+        let raw = apt.cast::<i32>();
+        let mut pts = Vec::with_capacity(count);
+        for i in 0..count {
+            let px = unsafe { ptr::read_unaligned(raw.add(i * 2)) };
+            let py = unsafe { ptr::read_unaligned(raw.add(i * 2 + 1)) };
+            pts.push((px, py));
+        }
+        let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+        super::gdi_raster::draw_poly_bezier(
+            super::gdi_framebuffer::GdiFramebufferStore::global(),
+            key,
+            &pts,
+            pen,
+            clip,
+        );
     }
     1
 });
@@ -270,10 +308,69 @@ b15_abi_fn!(pub hle_gdi_gradient_fill(
     n_vertex: u32,
     p_mesh: *const c_void,
     n_mesh: u32,
-    _ul_mode: u32,
+    ul_mode: u32,
 ) -> i32 {
-    if hdc.is_null() || p_vertex.is_null() || p_mesh.is_null() || n_vertex == 0 || n_mesh == 0 {
+    if hdc.is_null()
+        || !is_valid_ptr(p_vertex)
+        || !is_valid_ptr(p_mesh)
+        || n_vertex == 0
+        || n_mesh == 0
+    {
         return 0;
+    }
+    let key = hdc as usize;
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    let store = super::gdi_framebuffer::GdiFramebufferStore::global();
+    let vcount = (n_vertex as usize).min(4096);
+    let vbase = p_vertex.cast::<u8>();
+    let mut verts = Vec::with_capacity(vcount);
+    for i in 0..vcount {
+        let off = unsafe { vbase.add(i * 16) };
+        let x = unsafe { ptr::read_unaligned(off.cast::<i32>()) };
+        let y = unsafe { ptr::read_unaligned(off.add(4).cast::<i32>()) };
+        let r = (unsafe { ptr::read_unaligned(off.add(8).cast::<u16>()) } >> 8) as u8;
+        let g = (unsafe { ptr::read_unaligned(off.add(10).cast::<u16>()) } >> 8) as u8;
+        let b = (unsafe { ptr::read_unaligned(off.add(12).cast::<u16>()) } >> 8) as u8;
+        verts.push(super::gdi_raster::GradientVertex { x, y, r, g, b });
+    }
+    let mcount = (n_mesh as usize).min(4096);
+    let mbase = p_mesh.cast::<u8>();
+    if ul_mode == 2 {
+        // GRADIENT_FILL_TRIANGLE
+        for i in 0..mcount {
+            let off = unsafe { mbase.add(i * 12) };
+            let i0 = unsafe { ptr::read_unaligned(off.cast::<u32>()) } as usize;
+            let i1 = unsafe { ptr::read_unaligned(off.add(4).cast::<u32>()) } as usize;
+            let i2 = unsafe { ptr::read_unaligned(off.add(8).cast::<u32>()) } as usize;
+            if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+                super::gdi_raster::fill_gradient_triangle(
+                    store,
+                    key,
+                    verts[i0],
+                    verts[i1],
+                    verts[i2],
+                    clip,
+                );
+            }
+        }
+    } else {
+        // GRADIENT_FILL_RECT_H (0) / GRADIENT_FILL_RECT_V (1)
+        let horizontal = ul_mode == 0;
+        for i in 0..mcount {
+            let off = unsafe { mbase.add(i * 8) };
+            let i0 = unsafe { ptr::read_unaligned(off.cast::<u32>()) } as usize;
+            let i1 = unsafe { ptr::read_unaligned(off.add(4).cast::<u32>()) } as usize;
+            if i0 < verts.len() && i1 < verts.len() {
+                super::gdi_raster::fill_gradient_rect(
+                    store,
+                    key,
+                    verts[i0],
+                    verts[i1],
+                    horizontal,
+                    clip,
+                );
+            }
+        }
     }
     1
 });
