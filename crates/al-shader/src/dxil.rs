@@ -6811,31 +6811,118 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut gep_roots: BTreeMap<usize, usize> = BTreeMap::new();
         for blk in &func.blocks {
             for inst in blk {
-                if let IrInstruction::ExtractVal { agg, indices, .. } = inst {
-                    if indices.first() == Some(&4) {
-                        sparse_status_calls.insert(*agg);
+                match inst {
+                    IrInstruction::ExtractVal { agg, indices, .. } => {
+                        if indices.first() == Some(&4) {
+                            sparse_status_calls.insert(*agg);
+                        }
+                    }
+                    IrInstruction::Gep { res_id, base, .. } => {
+                        gep_roots.insert(*res_id, *base);
+                    }
+                    IrInstruction::Cast {
+                        res_id,
+                        op: 11 | 12,
+                        val,
+                        ..
+                    } => {
+                        gep_roots.insert(*res_id, *val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Fixed-point handle propagation so out-of-order or chained dx.op.annotateHandle
+        // calls still resolve handles (e.g. for atomic_uav_imgs detection).
+        for _ in 0..8 {
+            let mut changed = false;
+            for blk in &func.blocks {
+                for inst in blk {
+                    if let IrInstruction::Load { res_id, ptr, .. } = inst {
+                        if let Some(res) = self
+                            .module
+                            .resources
+                            .iter()
+                            .find(|r| r.global_val_id == Some(*ptr))
+                        {
+                            let val = (res.class, res.space, res.reg);
+                            if scan_handles.insert(*res_id, val) != Some(val) {
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if let IrInstruction::Call {
+                        res_id: Some(rid),
+                        callee_name,
+                        args,
+                        ..
+                    } = inst
+                    {
+                        let op_scan = args
+                            .first()
+                            .and_then(|&id| self.resolve_const_u32(id, &func.values))
+                            .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+                        if matches!(
+                            op_scan,
+                            DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING
+                        ) {
+                            if let Ok(DxilLoweredVal::Handle { class, space, reg }) =
+                                decode_register_handle(
+                                    op_scan,
+                                    args,
+                                    &func.values,
+                                    &self.module.resources,
+                                )
+                            {
+                                let val = (class, space, reg);
+                                if scan_handles.insert(*rid, val) != Some(val) {
+                                    changed = true;
+                                }
+                            }
+                        } else if op_scan == DXOP_ANNOTATE_HANDLE {
+                            if let Some(&src) = args.get(1) {
+                                if let Some(&h) = scan_handles.get(&src) {
+                                    if scan_handles.insert(*rid, h) != Some(h) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let IrInstruction::Select {
+                        res_id,
+                        t_val,
+                        f_val,
+                        ..
+                    } = inst
+                    {
+                        if let Some(&h) =
+                            scan_handles.get(t_val).or_else(|| scan_handles.get(f_val))
+                        {
+                            if scan_handles.insert(*res_id, h) != Some(h) {
+                                changed = true;
+                            }
+                        }
+                    } else if let IrInstruction::Phi {
+                        res_id, incoming, ..
+                    } = inst
+                    {
+                        if let Some(&h) = incoming.iter().find_map(|(v, _)| scan_handles.get(v)) {
+                            if scan_handles.insert(*res_id, h) != Some(h) {
+                                changed = true;
+                            }
+                        }
                     }
                 }
-                if let IrInstruction::Gep { res_id, base, .. } = inst {
-                    gep_roots.insert(*res_id, *base);
-                }
+            }
+            if !changed {
+                break;
             }
         }
         for blk in &func.blocks {
             for inst in blk {
-                if let IrInstruction::Load { res_id, ptr, .. } = inst {
-                    if let Some(res) = self
-                        .module
-                        .resources
-                        .iter()
-                        .find(|r| r.global_val_id == Some(*ptr))
-                    {
-                        scan_handles.insert(*res_id, (res.class, res.space, res.reg));
-                    }
-                    continue;
-                }
                 if let IrInstruction::Call {
-                    res_id,
+                    res_id: _,
                     callee_name,
                     args,
                     ret_ty,
@@ -6846,29 +6933,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .first()
                         .and_then(|&id| self.resolve_const_u32(id, &func.values))
                         .unwrap_or_else(|| infer_dxop_from_name(callee_name));
-                    if matches!(
-                        op_scan,
-                        DXOP_CREATE_HANDLE | DXOP_CREATE_HANDLE_FROM_BINDING
-                    ) {
-                        if let Some(rid) = res_id {
-                            if let Ok(DxilLoweredVal::Handle { class, space, reg }) =
-                                decode_register_handle(
-                                    op_scan,
-                                    args,
-                                    &func.values,
-                                    &self.module.resources,
-                                )
-                            {
-                                scan_handles.insert(*rid, (class, space, reg));
-                            }
-                        }
-                    } else if op_scan == DXOP_ANNOTATE_HANDLE {
-                        if let (Some(rid), Some(&src)) = (res_id, args.get(1)) {
-                            if let Some(&h) = scan_handles.get(&src) {
-                                scan_handles.insert(*rid, h);
-                            }
-                        }
-                    } else if matches!(op_scan, DXOP_ATOMIC_BINOP | DXOP_ATOMIC_CMP_XCHG) {
+                    if matches!(op_scan, DXOP_ATOMIC_BINOP | DXOP_ATOMIC_CMP_XCHG) {
                         if let Some(&(DxilResClass::Uav, space, reg)) =
                             args.get(1).and_then(|id| scan_handles.get(id))
                         {
@@ -8992,6 +9057,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     IrInstruction::Alloca {
                         res_id, elem_ty, ..
                     } if !payload_alloca_ids.contains(res_id)
+                        && !callable_data_alloca_ids.contains(res_id)
                         && !promoted_task_allocas.contains(res_id) =>
                     {
                         let spv_ty = self.materialize_spv_type(*elem_ty);
@@ -13600,16 +13666,19 @@ impl<'a> DxilSpirvCtx<'a> {
                 let cmp_val_arg = args[5];
                 let new_val_arg = args[6];
                 let is_i64_atomic = self.is_int64_llvm_ty(ret_ty);
-                let elem_atom_ty = if is_i64_atomic {
-                    self.spv.cap(CAP_INT64_ATOMICS);
-                    self.ensure_u64_type()
-                } else {
-                    self.t_u32
-                };
                 let scope = self.const_u32(SCOPE_DEVICE);
                 let sem = self.const_u32(0);
                 // Spec: OpAtomicCompareExchange operand order is (pointer, scope, equalSem, unequalSem, value, comparator).
                 let res_pair: Option<(u32, u32)> = match self.lookup_val(handle_val, func_values) {
+                    Some(DxilLoweredVal::BindlessHandle {
+                        res_kind: BindlessHeapResKind::StorageImage,
+                        ..
+                    }) => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "atomicCompareExchange on bindless storage image requires typed integer image binding",
+                        ));
+                    }
                     Some(DxilLoweredVal::BindlessHandle {
                         is_sampler_heap: false,
                         index_val_id,
@@ -13617,6 +13686,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         struct_stride_bytes,
                         ..
                     }) => {
+                        let elem_atom_ty = if is_i64_atomic {
+                            self.spv.cap(CAP_INT64_ATOMICS);
+                            self.ensure_u64_type()
+                        } else {
+                            self.t_u32
+                        };
                         let buf_var = if is_i64_atomic {
                             self.ensure_bindless_buf_u64_var()
                         } else {
@@ -13675,6 +13750,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.uav_buf_vars.get(&(space, reg)).copied()
                         };
                         if let Some((buf_var, stride_words, shape)) = buf_info {
+                            let elem_atom_ty = if is_i64_atomic {
+                                self.spv.cap(CAP_INT64_ATOMICS);
+                                self.ensure_u64_type()
+                            } else {
+                                self.t_u32
+                            };
                             let (c0_u, _) =
                                 self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
                             let (c1_u, _) =
@@ -13795,17 +13876,20 @@ impl<'a> DxilSpirvCtx<'a> {
                     _ => OP_ATOMIC_EXCHANGE,
                 };
                 let is_i64_atomic = self.is_int64_llvm_ty(ret_ty);
-                let elem_atom_ty = if is_i64_atomic {
-                    self.spv.cap(CAP_INT64_ATOMICS);
-                    self.ensure_u64_type()
-                } else {
-                    self.t_u32
-                };
                 let scope = self.const_u32(SCOPE_DEVICE);
                 let sem = self.const_u32(0);
                 let new_val_arg = args.get(6).copied().unwrap_or(0);
                 let mut res_pair: Option<(u32, u32)> = None;
                 match self.lookup_val(handle_val, func_values) {
+                    Some(DxilLoweredVal::BindlessHandle {
+                        res_kind: BindlessHeapResKind::StorageImage,
+                        ..
+                    }) => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "atomicBinOp on bindless storage image requires typed integer image binding",
+                        ));
+                    }
                     Some(DxilLoweredVal::BindlessHandle {
                         is_sampler_heap: false,
                         index_val_id,
@@ -13819,6 +13903,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bindless_buf_var
                         };
                         if let Some(buf_var) = buf_var {
+                            let elem_atom_ty = if is_i64_atomic {
+                                self.spv.cap(CAP_INT64_ATOMICS);
+                                self.ensure_u64_type()
+                            } else {
+                                self.t_u32
+                            };
                             let is_raw = struct_stride_bytes == 0;
                             let stride_words = (struct_stride_bytes / 4).max(1);
                             let (c0_u, _) = self.resolve_val_scalar(
@@ -13877,6 +13967,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.uav_buf_vars.get(&(space, reg)).copied()
                         };
                         if let Some((buf_var, stride_words, shape)) = buf_info {
+                            let elem_atom_ty = if is_i64_atomic {
+                                self.spv.cap(CAP_INT64_ATOMICS);
+                                self.ensure_u64_type()
+                            } else {
+                                self.t_u32
+                            };
                             let (c0_u, _) = self.resolve_val_scalar(
                                 args.get(3).copied().unwrap_or(0),
                                 func_values,
@@ -16354,22 +16450,42 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.block_terminated = true;
             }
             DXOP_CALL_SHADER => {
+                if !matches!(
+                    self.module.stage,
+                    ShaderStage::RayGeneration
+                        | ShaderStage::ClosestHit
+                        | ShaderStage::Miss
+                        | ShaderStage::Callable
+                ) {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("callShader is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 let (sbt_idx, _) = self.resolve_val_scalar(
                     args.get(1).copied().unwrap_or(0),
                     func_values,
                     Some(self.t_u32),
                 );
                 let data_arg = args.get(2).copied().unwrap_or(0);
-                if let Some((data_var, _, _)) = self.resolve_ptr_val(data_arg, func_values) {
-                    SpvEmitter::inst(
-                        &mut self.spv.body,
-                        OP_EXECUTE_CALLABLE_KHR,
-                        &[sbt_idx, data_var],
-                    );
-                    self.body_ops += 1;
+                if let Some((data_var, _, sc)) = self.resolve_ptr_val(data_arg, func_values) {
+                    if matches!(sc, SC_CALLABLE_DATA_KHR | SC_INCOMING_CALLABLE_DATA_KHR) {
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_EXECUTE_CALLABLE_KHR,
+                            &[sbt_idx, data_var],
+                        );
+                        self.body_ops += 1;
+                    }
                 }
             }
             DXOP_REPORT_HIT => {
+                if self.module.stage != ShaderStage::Intersection {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("reportHit is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 let (t_hit, _) = self.resolve_val_scalar(
                     args.get(1).copied().unwrap_or(0),
                     func_values,
@@ -16385,18 +16501,15 @@ impl<'a> DxilSpirvCtx<'a> {
                     if let Some((src_var, src_elem_ty, _)) =
                         self.resolve_ptr_val(attr_arg, func_values)
                     {
-                        let loaded = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_LOAD,
-                            &[src_elem_ty, loaded, src_var],
-                        );
-                        let val_to_store = if src_elem_ty != attr_spv_ty {
-                            self.bitcast_to(attr_spv_ty, loaded, src_elem_ty)
-                        } else {
-                            loaded
-                        };
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[attr_var, val_to_store]);
+                        if src_elem_ty == attr_spv_ty {
+                            let loaded = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[src_elem_ty, loaded, src_var],
+                            );
+                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[attr_var, loaded]);
+                        }
                     }
                 }
                 let hit_b = self.spv.alloc();
@@ -16511,27 +16624,29 @@ impl<'a> DxilSpirvCtx<'a> {
                             Some(self.t_f32),
                         );
                         let payload_arg = args.get(15).copied().unwrap_or(0);
-                        if let Some((payload_var, _, _)) =
+                        if let Some((payload_var, _, sc)) =
                             self.resolve_ptr_val(payload_arg, func_values)
                         {
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_TRACE_RAY_KHR,
-                                &[
-                                    as_id,
-                                    ray_flags,
-                                    cull_mask,
-                                    sbt_off,
-                                    sbt_stride,
-                                    miss_idx,
-                                    orig,
-                                    tmin,
-                                    dir,
-                                    tmax,
-                                    payload_var,
-                                ],
-                            );
-                            self.body_ops += 1;
+                            if matches!(sc, SC_RAY_PAYLOAD_KHR | SC_INCOMING_RAY_PAYLOAD_KHR) {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_TRACE_RAY_KHR,
+                                    &[
+                                        as_id,
+                                        ray_flags,
+                                        cull_mask,
+                                        sbt_off,
+                                        sbt_stride,
+                                        miss_idx,
+                                        orig,
+                                        tmin,
+                                        dir,
+                                        tmax,
+                                        payload_var,
+                                    ],
+                                );
+                                self.body_ops += 1;
+                            }
                         }
                     }
                 }
@@ -16992,14 +17107,25 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_VOTE);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let op_kind = args
                         .get(6)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
+                    if op_kind > 4 {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!(
+                                "invalid dx.op.waveMultiPrefixOp kind {op_kind} (expected 0..=4)"
+                            ),
+                        ));
+                    }
                     let is_float = spv_ty == self.t_f32 || Some(spv_ty) == self.t_f16;
+                    let is_i64 = !is_float && self.type_bit_width(spv_ty) == 64;
                     let op_ty = if is_float && matches!(op_kind, 0 | 4) {
                         self.t_f32
+                    } else if is_i64 {
+                        self.ensure_u64_type()
                     } else {
                         self.t_u32
                     };
@@ -17019,12 +17145,23 @@ impl<'a> DxilSpirvCtx<'a> {
                             .0;
                     }
                     // Identity element for DXIL::WaveMultiPrefixOpKind (0=Sum, 1=And, 2=Or, 3=Xor, 4=Product).
-                    let init_id = match (op_kind, op_ty == self.t_f32) {
-                        (4, true) => self.const_f32_global(1.0f32.to_bits()),
-                        (4, false) => self.const_u32(1),
-                        (1, false) => self.const_u32(u32::MAX),
-                        (_, true) => self.const_f32_global(0.0f32.to_bits()),
-                        _ => self.const_u32(0),
+                    let init_id = if op_ty == self.t_f32 {
+                        match op_kind {
+                            4 => self.const_f32_global(1.0f32.to_bits()),
+                            _ => self.const_f32_global(0.0f32.to_bits()),
+                        }
+                    } else if Some(op_ty) == self.t_u64 {
+                        match op_kind {
+                            4 => self.const_u64_global(1),
+                            1 => self.const_u64_global(u64::MAX),
+                            _ => self.const_u64_global(0),
+                        }
+                    } else {
+                        match op_kind {
+                            4 => self.const_u32(1),
+                            1 => self.const_u32(u32::MAX),
+                            _ => self.const_u32(0),
+                        }
                     };
                     let ptr_fn_op = self.ptr_type(SC_FUNCTION, op_ty);
                     let acc_var = self.spv.alloc();
@@ -17086,6 +17223,15 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_SET_MESH_OUTPUT_COUNTS => {
+                if self.module.stage != ShaderStage::Mesh {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "setMeshOutputCounts is invalid in stage {:?}",
+                            self.module.stage
+                        ),
+                    ));
+                }
                 let (vcnt, _) = self.resolve_val_scalar(
                     args.get(1).copied().unwrap_or(0),
                     func_values,
@@ -17759,6 +17905,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_DISPATCH_MESH => {
+                if self.module.stage != ShaderStage::Amplification {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("dispatchMesh is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 let (gx, _) = self.resolve_val_scalar(
                     args.get(1).copied().unwrap_or(0),
                     func_values,
