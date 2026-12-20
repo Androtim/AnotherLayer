@@ -1295,6 +1295,7 @@ enum RetryRead {
     UntilZero,
     Exact,
     Empty204,
+    TransferEncoding(&'static str),
 }
 
 fn read_http_body(state: &WinHttpState, request: usize, body: &mut [u8]) -> u32 {
@@ -1348,11 +1349,18 @@ fn retry_upgrade_after_response(read: RetryRead) {
             request_accept(&head);
             let first_key = header_values(&head, "Sec-WebSocket-Key")[0];
             // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-            first.send(if empty {
-                b"HTTP/1.1 204 No Content\r\nX-Refusal: first\r\nConnection: close\r\n\r\n"
-            } else {
-                b"HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\nConnection: close\r\nContent-Length: 3\r\n\r\nno!"
-            });
+            match read {
+                RetryRead::Empty204 => first.send(
+                    b"HTTP/1.1 204 No Content\r\nX-Refusal: first\r\nConnection: close\r\n\r\n",
+                ),
+                RetryRead::TransferEncoding(fields) => first.send(
+                    format!("HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\n{fields}\r\n3\r\nno!\r\n0\r\n\r\n")
+                        .as_bytes(),
+                ),
+                _ => first.send(
+                    b"HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\nConnection: close\r\nContent-Length: 3\r\n\r\nno!",
+                ),
+            }
             first.expect_eof();
             let Some(mut second) = accept_retry_connection(&listener) else {
                 return false;
@@ -1394,7 +1402,7 @@ fn retry_upgrade_after_response(read: RetryRead) {
         assert_query_header(&state, request, "X-Refusal", "first");
         let mut body = [0; 3];
         match read {
-            RetryRead::UntilZero => {
+            RetryRead::UntilZero | RetryRead::TransferEncoding(_) => {
                 assert_eq!(read_http_body(&state, request, &mut body), 3);
                 assert_eq!(&body, b"no!");
                 assert_eq!(read_http_body(&state, request, &mut body), 0);
@@ -1456,6 +1464,21 @@ fn retry_upgrade_after_response(read: RetryRead) {
 #[test]
 fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
     retry_upgrade_after_response(RetryRead::UntilZero);
+}
+
+#[test]
+fn winhttp_round3_f2_retries_after_chunked_refusal_with_trailing_comma() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2
+    retry_upgrade_after_response(RetryRead::TransferEncoding(
+        "Transfer-Encoding: chunked,\r\n",
+    ));
+}
+
+#[test]
+fn winhttp_round3_f2_retries_after_chunked_refusal_with_trailing_empty_field() {
+    retry_upgrade_after_response(RetryRead::TransferEncoding(
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: \t\r\n",
+    ));
 }
 
 #[test]
@@ -1593,6 +1616,27 @@ fn round1_refusal(
     reply: Vec<u8>,
     eof_after_reply: bool,
 ) -> Result<(u32, String, Vec<u8>), u32> {
+    let end = if eof_after_reply {
+        RefusalEnd::Clean
+    } else {
+        RefusalEnd::Open
+    };
+    observe_refusal(secure, reply, end)
+}
+
+#[derive(Clone, Copy)]
+enum RefusalEnd {
+    Open,
+    Clean,
+    BareFin,
+    PartialTlsRecord,
+}
+
+fn observe_refusal(
+    secure: bool,
+    reply: Vec<u8>,
+    end: RefusalEnd,
+) -> Result<(u32, String, Vec<u8>), u32> {
     let state = WinHttpState::new();
     let tls = secure.then(|| {
         let (trust, server) = tls_peer();
@@ -1604,10 +1648,19 @@ fn round1_refusal(
         assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
         request_accept(&head);
         io.send(&reply);
-        if eof_after_reply {
-            if let Some(tls) = &mut io.tls {
-                io.socket.write_all(&tls.send_close_notify()).unwrap();
+        match end {
+            RefusalEnd::Clean => {
+                if let Some(tls) = &mut io.tls {
+                    io.socket.write_all(&tls.send_close_notify()).unwrap();
+                }
             }
+            RefusalEnd::PartialTlsRecord => {
+                let record = io.tls.as_mut().unwrap().send_app_data(b"o!");
+                io.socket.write_all(&record[..record.len() - 1]).unwrap();
+            }
+            _ => {}
+        }
+        if !matches!(end, RefusalEnd::Open) {
             io.socket.shutdown(std::net::Shutdown::Write).unwrap();
         }
         io.expect_eof();
@@ -1644,6 +1697,37 @@ fn round1_refusal(
     }
     peer.finish();
     result
+}
+
+#[test]
+fn winhttp_round3_f1_close_delimited_wss_refusal_requires_close_notify() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-9.8
+    let complete = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\nno!";
+    let clean = observe_refusal(true, complete.to_vec(), RefusalEnd::Clean);
+    let bare = observe_refusal(true, complete.to_vec(), RefusalEnd::BareFin);
+    let partial = observe_refusal(
+        true,
+        complete[..complete.len() - 2].to_vec(),
+        RefusalEnd::PartialTlsRecord,
+    );
+    assert_eq!(clean, Ok((403, "3".to_owned(), b"no!".to_vec())));
+    assert!(
+        bare.is_err() && partial.is_err(),
+        "bare FIN: {bare:?}, partial record: {partial:?}"
+    );
+}
+
+#[test]
+fn winhttp_round3_f1_wss_self_delimited_refusal_and_upgrade_leave_peer_open() {
+    assert_eq!(
+        observe_refusal(
+            true,
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\n\r\nno!".to_vec(),
+            RefusalEnd::Open,
+        ),
+        Ok((403, "3".to_owned(), b"no!".to_vec())),
+    );
+    exchange(true, FirstFrame::Coalesced);
 }
 
 #[test]
@@ -1941,6 +2025,101 @@ fn winhttp_round2_f2_enumerates_content_lengths_to_exhaustion() {
         mismatches.is_empty(),
         "status, declared count, observed and expected (start, result, error, next, value): {mismatches:?}"
     );
+}
+
+#[test]
+fn winhttp_round3_f3_numeric_combined_length_advances_once_and_preserves_raw() {
+    let peer = Peer::start(None, |mut io| {
+        request_accept(&io.read_request());
+        io.send(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 3, 3\r\n\r\nno!");
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 403);
+    let mut index = 0;
+    let [first, exhausted] = [(), ()].map(|()| {
+        let mut number = u32::MAX;
+        let mut size = size_of_val(&number) as u32;
+        // SAFETY: Each output points to a writable DWORD.
+        let result = unsafe {
+            state.query_headers(
+                request,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                ptr::null(),
+                (&raw mut number).cast(),
+                &mut size,
+                &mut index,
+            )
+        };
+        (result, state.last_error(), index, number)
+    });
+    assert_eq!(
+        query_header(&state, request, WINHTTP_QUERY_CONTENT_LENGTH, None).as_deref(),
+        Some("3, 3")
+    );
+    let mut body = [0; 3];
+    assert_eq!(read_http_body(&state, request, &mut body), 3);
+    assert_eq!(&body, b"no!");
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
+    assert_eq!(first, (1, ERROR_SUCCESS, 1, 3));
+    assert_eq!(exhausted, (0, ERROR_WINHTTP_HEADER_NOT_FOUND, 1, u32::MAX));
+}
+
+#[test]
+fn winhttp_round3_f4_accepted_header_operations_keep_rollback_and_removal() {
+    let peer = Peer::start(None, |mut io| {
+        let head = io.read_request();
+        let accept = request_accept(&head);
+        assert_eq!(header_values(&head, "X-One"), ["fresh"]);
+        assert_eq!(header_values(&head, "X-Two"), ["original"]);
+        assert_eq!(header_values(&head, "X-Third"), ["after rollback"]);
+        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    for field in ["X-One: original\r\n", "X-Two: original\r\n"] {
+        assert_eq!(
+            add_fields(&state, request, field, WINHTTP_ADDREQ_FLAG_ADD_IF_NEW),
+            1
+        );
+    }
+    let before = state.request_headers(request);
+    assert_eq!(
+        add_fields(
+            &state,
+            request,
+            "X-Third: rolled back\r\nx-two: conflict\r\n",
+            WINHTTP_ADDREQ_FLAG_ADD_IF_NEW
+        ),
+        0
+    );
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+    assert_eq!(state.request_headers(request), before);
+    for (fields, flags) in [
+        ("x-one:\r\n", WINHTTP_ADDREQ_FLAG_REPLACE),
+        (
+            "X-One: fresh\r\nX-Third: after rollback\r\n",
+            WINHTTP_ADDREQ_FLAG_ADD_IF_NEW,
+        ),
+    ] {
+        assert_eq!(add_fields(&state, request, fields, flags), 1);
+    }
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    drop(state.take_upgrade(request).unwrap());
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
 }
 
 #[test]

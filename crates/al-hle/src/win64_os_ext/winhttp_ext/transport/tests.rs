@@ -155,6 +155,99 @@ fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
     assert!(server.close_notify_received);
 }
 
+fn round3_loopback_transport(
+    secure: bool,
+    timeout: Duration,
+) -> (Transport, TcpStream, Option<LoopbackTlsServer>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect_timeout(&listener.local_addr().unwrap(), timeout).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(timeout)).unwrap();
+    peer.set_write_timeout(Some(timeout)).unwrap();
+    let (client, server) = if secure {
+        let (client, server) = connected_tls_pair();
+        (Some(Box::new(client)), Some(server))
+    } else {
+        (None, None)
+    };
+    (
+        Transport {
+            socket,
+            reader: Mutex::new(ReadState::default()),
+            writer: Mutex::new(client),
+            receive_timeout: Some(timeout),
+            send_timeout: Some(timeout),
+            secure,
+            websocket_upgrade: true,
+        },
+        peer,
+        server,
+    )
+}
+
+#[test]
+fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_transport_live() {
+    for secure in [false, true] {
+        let timeout = Duration::from_secs(3);
+        let (broken, _open_peer, _) = round3_loopback_transport(secure, timeout);
+        let (healthy, mut peer, mut tls) = round3_loopback_transport(secure, timeout);
+        let deadline = Instant::now() + timeout;
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| broken.read_until(&mut [0], Some(deadline)));
+            while !broken.is_read_pending() {
+                assert!(
+                    Instant::now() < deadline,
+                    "reader did not start, TLS={secure}"
+                );
+                std::thread::yield_now();
+            }
+            broken.socket.shutdown(Shutdown::Write).unwrap();
+            assert!(
+                broken.is_read_pending(),
+                "write half-close ended the read, TLS={secure}"
+            );
+
+            // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
+            let sent = b"\x82\x81\x12\x34\x56\x78\x33";
+            let write_error = broken.write_all(sent).unwrap_err();
+            assert!(
+                !is_socket_timeout(&write_error),
+                "{write_error:?}, TLS={secure}"
+            );
+
+            healthy.write_all(sent).unwrap();
+            if let Some(tls) = &mut tls {
+                // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2
+                let mut header = [0; 5];
+                peer.read_exact(&mut header).unwrap();
+                let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                let mut record = header.to_vec();
+                record.resize(5 + length, 0);
+                peer.read_exact(&mut record[5..]).unwrap();
+                let (out, app) = tls.process_client_bytes(&record);
+                assert!(out.is_empty());
+                assert_eq!(app, sent);
+                peer.write_all(&tls.send_app_data(FIRST_FRAME)).unwrap();
+            } else {
+                let mut received = [0; 7];
+                peer.read_exact(&mut received).unwrap();
+                assert_eq!(&received, sent);
+                peer.write_all(FIRST_FRAME).unwrap();
+            }
+            let mut received = [0; 4];
+            (&healthy).read_exact(&mut received).unwrap();
+            assert_eq!(&received, FIRST_FRAME);
+            match read.join().unwrap() {
+                Ok(0) => {}
+                Err(error) if !is_socket_timeout(&error) => {}
+                result => {
+                    panic!("write failure did not end the pending read, TLS={secure}: {result:?}")
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn winhttp_https_oversized_content_length_is_rejected() {
     let count = MAX_BODY_BYTES as u64 + 1;
