@@ -378,6 +378,8 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
     match name {
         "void" => Some(Ty::Scalar(ScalarTy::Void)),
         "bool" => Some(Ty::Scalar(ScalarTy::Bool)),
+        "int16_t" => Some(Ty::Scalar(ScalarTy::Int16)),
+        "uint16_t" => Some(Ty::Scalar(ScalarTy::Uint16)),
         "int" | "min16int" | "min12int" => Some(Ty::Scalar(ScalarTy::Int)),
         "uint" | "dword" | "min16uint" => Some(Ty::Scalar(ScalarTy::Uint)),
         "int64_t" => Some(Ty::Scalar(ScalarTy::Int64)),
@@ -398,6 +400,8 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
                 ("bool", ScalarTy::Bool),
                 ("int64_t", ScalarTy::Int64),
                 ("uint64_t", ScalarTy::Uint64),
+                ("int16_t", ScalarTy::Int16),
+                ("uint16_t", ScalarTy::Uint16),
                 ("int", ScalarTy::Int),
                 ("min16int", ScalarTy::Int),
                 ("min12int", ScalarTy::Int),

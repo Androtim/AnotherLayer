@@ -25,6 +25,7 @@ const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_INT16: u32 = 22;
 const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
@@ -419,6 +420,8 @@ struct SpvBuilder {
     t_bool: u32,
     t_i32: u32,
     t_u32: u32,
+    t_i16: u32,
+    t_u16: u32,
     t_f32: u32,
     t_f64: u32,
     t_i64: u32,
@@ -438,6 +441,8 @@ struct SpvBuilder {
     c_false: Option<u32>,
     c_u32: BTreeMap<u32, u32>,
     c_i32: BTreeMap<i32, u32>,
+    c_u16: BTreeMap<u16, u32>,
+    c_i16: BTreeMap<i16, u32>,
     c_u64: BTreeMap<u64, u32>,
     c_i64: BTreeMap<i64, u32>,
     c_f32: BTreeMap<u32, u32>,
@@ -479,6 +484,8 @@ impl SpvBuilder {
             t_bool: 0,
             t_i32: 0,
             t_u32: 0,
+            t_i16: 0,
+            t_u16: 0,
             t_f32: 0,
             t_f64: 0,
             t_i64: 0,
@@ -498,6 +505,8 @@ impl SpvBuilder {
             c_false: None,
             c_u32: BTreeMap::new(),
             c_i32: BTreeMap::new(),
+            c_u16: BTreeMap::new(),
+            c_i16: BTreeMap::new(),
             c_u64: BTreeMap::new(),
             c_i64: BTreeMap::new(),
             c_f32: BTreeMap::new(),
@@ -775,6 +784,54 @@ impl SpvBuilder {
         id
     }
 
+    fn ensure_u16(&mut self) -> u32 {
+        if self.t_u16 != 0 {
+            return self.t_u16;
+        }
+        self.caps.insert(CAP_INT16);
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_INT, &[id, 16, 0]);
+        self.t_u16 = id;
+        id
+    }
+
+    fn ensure_i16(&mut self) -> u32 {
+        if self.t_i16 != 0 {
+            return self.t_i16;
+        }
+        self.caps.insert(CAP_INT16);
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_INT, &[id, 16, 1]);
+        self.t_i16 = id;
+        id
+    }
+
+    fn const_u16(&mut self, v: u16) -> u32 {
+        if let Some(&id) = self.c_u16.get(&v) {
+            return id;
+        }
+        let t = self.ensure_u16();
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_CONSTANT, &[t, id, u32::from(v)]);
+        self.c_u16.insert(v, id);
+        id
+    }
+
+    fn const_i16(&mut self, v: i16) -> u32 {
+        if let Some(&id) = self.c_i16.get(&v) {
+            return id;
+        }
+        let t = self.ensure_i16();
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_CONSTANT,
+            &[t, id, u32::from(v as u16)],
+        );
+        self.c_i16.insert(v, id);
+        id
+    }
+
     fn const_u64(&mut self, v: u64) -> u32 {
         if let Some(&id) = self.c_u64.get(&v) {
             return id;
@@ -930,6 +987,13 @@ struct StructFieldInfo {
     ty: Ty,
     name: String,
     semantic: Option<Semantic>,
+    packoffset: Option<(u32, u8)>,
+}
+
+#[derive(Debug, Clone)]
+enum UniformMemberLayout {
+    Direct(u32),
+    UnpackedScalars { first: u32, count: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -981,7 +1045,7 @@ fn tex_grad_offset_comps(dim: u32) -> (u8, u8) {
 enum ResourceBindingInfo {
     CBuffer {
         var_id: u32,
-        fields: Vec<(String, Ty, u32)>,
+        fields: Vec<(String, Ty, UniformMemberLayout)>,
         single_value: bool,
     },
     StructuredBuf {
@@ -1076,6 +1140,13 @@ enum LValue {
         row_id: u32,
         mask: Option<Vec<u8>>,
     },
+    UniformUnpacked {
+        base_ptr: u32,
+        first_member: u32,
+        count: u32,
+        ty: Ty,
+        mask: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1092,10 +1163,27 @@ struct LocalVar {
     mesh_out_arr: Option<bool>, // Some(false) = vertices, Some(true) = primitives
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CfCtx {
+    Loop { cont_label: u32, break_label: u32 },
+    Switch { break_label: u32 },
+}
+
+impl CfCtx {
+    const fn break_label(self) -> u32 {
+        match self {
+            Self::Loop { break_label, .. } | Self::Switch { break_label } => break_label,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct LoopCtx {
-    cont_label: u32,
-    break_label: u32,
+struct InlineRetCtx {
+    ret_ptr: u32,
+    ret_ty: Ty,
+    ret_flag: u32,
+    needs_flag: bool,
+    merge_lbl: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,8 +1203,9 @@ struct Compiler<'a> {
     globals: BTreeMap<String, GlobalVarDecl>,
     const_eval_ints: BTreeMap<String, i64>,
     resources: BTreeMap<String, ResourceBindingInfo>,
-    cbuffer_field_map: BTreeMap<String, (u32, u32, Ty)>, // field_name -> (cb_var_id, member_idx, ty)
-    groupshared_vars: BTreeMap<String, (u32, Ty, u32)>,  // name -> (var_id, ty, storage_class)
+    cbuffer_field_map: BTreeMap<String, (u32, UniformMemberLayout, Ty)>, // field_name -> (cb_var_id, layout, ty)
+    uniform_struct_fields: BTreeMap<String, Vec<UniformMemberLayout>>,
+    groupshared_vars: BTreeMap<String, (u32, Ty, u32)>, // name -> (var_id, ty, storage_class)
     bindings: Vec<DxbcSpirvBinding>,
     interface_vars: BTreeSet<u32>,
     // Mesh/Task state
@@ -1136,6 +1225,8 @@ struct Compiler<'a> {
     ray_payload_globals: BTreeMap<String, (u32, Ty)>, // struct type key -> (global var id, ty)
     callable_data_globals: BTreeMap<String, (u32, Ty)>, // struct type key -> (global var id, ty)
     uav_buf_u64_vars: BTreeMap<u32, u32>,             // var_id -> aliased u64 SSBO var_id
+    uav_buf_u32_vars: BTreeMap<u32, u32>,             // var_id -> aliased u32 SSBO var_id
+    storage_buf_bindings: BTreeMap<u32, (u32, u32)>,  // var_id -> (space, spv_bind)
     builtin_vars: BTreeMap<u32, u32>,                 // builtin_id -> var_id
     // Current function emission buffers
     fn_vars: Vec<u32>,
@@ -1143,9 +1234,11 @@ struct Compiler<'a> {
     terminated: bool,
     scopes: Vec<BTreeMap<String, LocalVar>>,
     res_alias_scopes: Vec<BTreeMap<String, ResourceBindingInfo>>,
-    loop_stack: Vec<LoopCtx>,
-    switch_break_stack: Vec<u32>,
-    inline_ret_slot: Option<(u32, Ty, u32)>, // (ptr, ty, merge_label)
+    cf_stack: Vec<CfCtx>,
+    inline_unwind_stack: Vec<u32>,
+    sel_merge_reached: bool,
+    cur_sel_merge_lbl: u32,
+    inline_ret_slot: Option<InlineRetCtx>,
     inline_depth: usize,
 }
 
@@ -1664,9 +1757,41 @@ fn common_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
         (ScalarTy::Int64, _) | (_, ScalarTy::Int64) => ScalarTy::Int64,
         (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
         (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
+        (ScalarTy::Uint16, _) | (_, ScalarTy::Uint16) => ScalarTy::Uint16,
+        (ScalarTy::Int16, _) | (_, ScalarTy::Int16) => ScalarTy::Int16,
         (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
         _ => ScalarTy::Float,
     }
+}
+
+fn stmt_contains_return(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(_, _) => true,
+        Stmt::Block(v) => v.iter().any(stmt_contains_return),
+        Stmt::If {
+            then_br, else_br, ..
+        } => stmt_contains_return(then_br) || else_br.as_deref().is_some_and(stmt_contains_return),
+        Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            stmt_contains_return(body)
+        }
+        Stmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|(_, v)| v.iter().any(stmt_contains_return)),
+        _ => false,
+    }
+}
+
+fn fn_needs_return_flag(body: &[Stmt]) -> bool {
+    for (i, s) in body.iter().enumerate() {
+        let is_last = i + 1 == body.len();
+        match s {
+            Stmt::Return(_, _) if !is_last => return true,
+            Stmt::Return(_, _) => {}
+            other if stmt_contains_return(other) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 // ============================================================================
@@ -1712,6 +1837,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
                         ty: f_ty,
                         name: f.name,
                         semantic: f.semantic,
+                        packoffset: f.packoffset,
                     });
                 }
                 structs.insert(s.name.clone(), StructInfo { fields });
@@ -1743,21 +1869,25 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
                     ty: Ty::Vec(ScalarTy::Float, 3),
                     name: "Origin".to_owned(),
                     semantic: None,
+                    packoffset: None,
                 },
                 StructFieldInfo {
                     ty: Ty::Scalar(ScalarTy::Float),
                     name: "TMin".to_owned(),
                     semantic: None,
+                    packoffset: None,
                 },
                 StructFieldInfo {
                     ty: Ty::Vec(ScalarTy::Float, 3),
                     name: "Direction".to_owned(),
                     semantic: None,
+                    packoffset: None,
                 },
                 StructFieldInfo {
                     ty: Ty::Scalar(ScalarTy::Float),
                     name: "TMax".to_owned(),
                     semantic: None,
+                    packoffset: None,
                 },
             ],
         });
@@ -1768,6 +1898,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
                 ty: Ty::Vec(ScalarTy::Float, 2),
                 name: "barycentrics".to_owned(),
                 semantic: None,
+                packoffset: None,
             }],
         });
 
@@ -1856,6 +1987,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         const_eval_ints,
         resources: BTreeMap::new(),
         cbuffer_field_map: BTreeMap::new(),
+        uniform_struct_fields: BTreeMap::new(),
         groupshared_vars: BTreeMap::new(),
         bindings: Vec::new(),
         interface_vars: BTreeSet::new(),
@@ -1874,14 +2006,18 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         ray_payload_globals: BTreeMap::new(),
         callable_data_globals: BTreeMap::new(),
         uav_buf_u64_vars: BTreeMap::new(),
+        uav_buf_u32_vars: BTreeMap::new(),
+        storage_buf_bindings: BTreeMap::new(),
         builtin_vars: BTreeMap::new(),
         fn_vars: Vec::new(),
         fn_body: Vec::new(),
         terminated: false,
         scopes: vec![BTreeMap::new()],
         res_alias_scopes: Vec::new(),
-        loop_stack: Vec::new(),
-        switch_break_stack: Vec::new(),
+        cf_stack: Vec::new(),
+        inline_unwind_stack: Vec::new(),
+        sel_merge_reached: false,
+        cur_sel_merge_lbl: 0,
         inline_ret_slot: None,
         inline_depth: 0,
     };
@@ -2083,46 +2219,33 @@ impl<'a> Compiler<'a> {
 
             let struct_id = self.spv.alloc();
             let mut member_spv = Vec::new();
-            let mut offset = 0u32;
+            let mut vec4_idx = 0u32;
+            let mut comp = 0u8;
+            let mut max_vec4 = 0u32;
             let mut fields_info = Vec::new();
-            for (idx, f) in cb.fields.iter().enumerate() {
+            for f in &cb.fields {
                 let f_ty = if let Some(n) = f.array_len {
                     Ty::Array(Box::new(f.ty.clone()), n)
                 } else {
                     f.ty.clone()
                 };
-                let (size, align) = self.std140_size_align(&f_ty);
-                let m_off = if let Some((pv, pc)) = f.packoffset {
-                    pv * 16 + u32::from(pc) * 4
-                } else {
-                    align_up(offset, align)
-                };
-                let m_id = self.spv_type_layout(&f_ty, StructLayout::Uniform)?;
-                member_spv.push(m_id);
-                self.spv
-                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[m_off]);
-                if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f_ty) {
-                    self.spv
-                        .member_dec(struct_id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
-                    self.spv.member_dec(
-                        struct_id,
-                        idx as u32,
-                        if *row_major {
-                            DEC_ROW_MAJOR
-                        } else {
-                            DEC_COL_MAJOR
-                        },
-                        &[],
-                    );
-                }
-                offset = offset.max(m_off + size);
-                fields_info.push((f.name.clone(), f_ty, idx as u32));
+                let (start_v, start_c) = f.packoffset.unwrap_or((vec4_idx, comp));
+                let (fv, fc, next_v, next_c) = self.hlsl_cbuffer_pack_ty(&f_ty, start_v, start_c);
+                let m_off = fv * 16 + u32::from(fc) * 4;
+                let layout_info =
+                    self.emit_uniform_struct_field(struct_id, &mut member_spv, &f_ty, m_off)?;
+                vec4_idx = next_v;
+                comp = next_c;
+                let end_v = if next_c > 0 { next_v + 1 } else { next_v };
+                max_vec4 = max_vec4.max(end_v);
+                fields_info.push((f.name.clone(), f_ty, layout_info));
             }
             if member_spv.is_empty() {
                 member_spv.push(self.spv.t_vec(self.spv.t_f32, 4));
                 self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
-                offset = 16;
+                max_vec4 = 1;
             }
+            let _offset = max_vec4.max(1) * 16;
             let mut ops = vec![struct_id];
             ops.extend_from_slice(&member_spv);
             push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
@@ -2134,9 +2257,9 @@ impl<'a> Compiler<'a> {
             self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
             self.interface_vars.insert(var_id);
 
-            for (fname, fty, midx) in &fields_info {
+            for (fname, fty, mlay) in &fields_info {
                 self.cbuffer_field_map
-                    .insert(fname.clone(), (var_id, *midx, fty.clone()));
+                    .insert(fname.clone(), (var_id, mlay.clone(), fty.clone()));
             }
             self.resources.insert(
                 cb.name.clone(),
@@ -2151,7 +2274,7 @@ impl<'a> Compiler<'a> {
                 register: slot,
                 space,
                 spirv_binding: spv_bind,
-                vec4_count_or_stride: align_up(offset, 16) / 16,
+                vec4_count_or_stride: max_vec4.max(1),
             });
         }
         Ok(())
@@ -2283,6 +2406,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         None
                     };
+                    self.storage_buf_bindings.insert(var_id, (space, spv_bind));
                     self.resources.insert(
                         r.name.clone(),
                         ResourceBindingInfo::StructuredBuf {
@@ -2535,7 +2659,9 @@ impl<'a> Compiler<'a> {
                     let struct_id = self.spv.alloc();
                     let mut member_spv = Vec::new();
                     let mut fields_info = Vec::new();
-                    let mut offset = 0u32;
+                    let mut vec4_idx = 0u32;
+                    let mut comp = 0u8;
+                    let mut max_vec4 = 0u32;
                     let single_value = match elem.as_ref() {
                         Ty::Struct(sname) => {
                             let sfields = self
@@ -2550,64 +2676,44 @@ impl<'a> Compiler<'a> {
                                         format!("unknown struct `{sname}` in ConstantBuffer"),
                                     )
                                 })?;
-                            for (idx, sf) in sfields.iter().enumerate() {
-                                let (size, align) = self.std140_size_align(&sf.ty);
-                                offset = align_up(offset, align);
-                                let m_id = self.spv_type_layout(&sf.ty, StructLayout::Uniform)?;
-                                member_spv.push(m_id);
-                                self.spv
-                                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[offset]);
-                                if let Ty::Mat { row_major, .. } = unwrap_array_ty(&sf.ty) {
-                                    self.spv.member_dec(
-                                        struct_id,
-                                        idx as u32,
-                                        DEC_MATRIX_STRIDE,
-                                        &[16],
-                                    );
-                                    self.spv.member_dec(
-                                        struct_id,
-                                        idx as u32,
-                                        if *row_major {
-                                            DEC_ROW_MAJOR
-                                        } else {
-                                            DEC_COL_MAJOR
-                                        },
-                                        &[],
-                                    );
-                                }
-                                offset += size;
-                                fields_info.push((sf.name.clone(), sf.ty.clone(), idx as u32));
+                            for sf in &sfields {
+                                let (sv, sc) = sf.packoffset.unwrap_or((vec4_idx, comp));
+                                let (fv, fc, next_v, next_c) =
+                                    self.hlsl_cbuffer_pack_ty(&sf.ty, sv, sc);
+                                let m_off = fv * 16 + u32::from(fc) * 4;
+                                let mlay = self.emit_uniform_struct_field(
+                                    struct_id,
+                                    &mut member_spv,
+                                    &sf.ty,
+                                    m_off,
+                                )?;
+                                vec4_idx = next_v;
+                                comp = next_c;
+                                let end_v = if next_c > 0 { next_v + 1 } else { next_v };
+                                max_vec4 = max_vec4.max(end_v);
+                                fields_info.push((sf.name.clone(), sf.ty.clone(), mlay));
                             }
                             if member_spv.is_empty() {
                                 member_spv.push(self.spv.t_vec(self.spv.t_f32, 4));
                                 self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
-                                offset = 16;
+                                max_vec4 = 1;
                             }
                             false
                         }
                         other => {
-                            let (size, _) = self.std140_size_align(other);
-                            let m_id = self.spv_type_layout(other, StructLayout::Uniform)?;
-                            member_spv.push(m_id);
-                            self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
-                            if let Ty::Mat { row_major, .. } = unwrap_array_ty(other) {
-                                self.spv.member_dec(struct_id, 0, DEC_MATRIX_STRIDE, &[16]);
-                                self.spv.member_dec(
-                                    struct_id,
-                                    0,
-                                    if *row_major {
-                                        DEC_ROW_MAJOR
-                                    } else {
-                                        DEC_COL_MAJOR
-                                    },
-                                    &[],
-                                );
-                            }
-                            offset = size.max(16);
-                            fields_info.push((String::new(), other.clone(), 0));
+                            let (_, _, next_v, next_c) = self.hlsl_cbuffer_pack_ty(other, 0, 0);
+                            let mlay = self.emit_uniform_struct_field(
+                                struct_id,
+                                &mut member_spv,
+                                other,
+                                0,
+                            )?;
+                            max_vec4 = if next_c > 0 { next_v + 1 } else { next_v }.max(1);
+                            fields_info.push((String::new(), other.clone(), mlay));
                             true
                         }
                     };
+                    let offset = max_vec4.max(1) * 16;
                     let mut ops = vec![struct_id];
                     ops.extend_from_slice(&member_spv);
                     push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
@@ -3319,6 +3425,8 @@ impl<'a> Compiler<'a> {
         match s {
             ScalarTy::Void => self.spv.t_void,
             ScalarTy::Bool => self.spv.t_bool,
+            ScalarTy::Int16 => self.spv.ensure_i16(),
+            ScalarTy::Uint16 => self.spv.ensure_u16(),
             ScalarTy::Int => self.spv.t_i32,
             ScalarTy::Uint => self.spv.t_u32,
             ScalarTy::Int64 => self.spv.ensure_i64(),
@@ -3328,13 +3436,106 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn std140_size_align(&self, ty: &Ty) -> (u32, u32) {
+    /// HLSL 16-byte register packing matching `lower.rs::pack_cbuffer_ty`.
+    /// Returns `(field_vec4, field_comp, next_vec4, next_comp)`.
+    fn hlsl_cbuffer_pack_ty(&self, ty: &Ty, mut v: u32, mut c: u8) -> (u32, u8, u32, u8) {
+        match ty {
+            Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => {
+                if c + 2 > 4 {
+                    v += 1;
+                    c = 0;
+                }
+                (v, c, v, c + 2)
+            }
+            Ty::Scalar(_) => {
+                if c > 3 {
+                    v += 1;
+                    c = 0;
+                }
+                (v, c, v, c + 1)
+            }
+            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => {
+                let w = (*n).saturating_mul(2);
+                if c > 0 {
+                    v += 1;
+                    c = 0;
+                }
+                let next_v = v + u32::from(w / 4);
+                let next_c = w % 4;
+                (v, c, next_v, next_c)
+            }
+            Ty::Vec(_, n) => {
+                if c + *n > 4 {
+                    v += 1;
+                    c = 0;
+                }
+                (v, c, v, c + *n)
+            }
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                if c > 0 {
+                    v += 1;
+                }
+                let slots = if *row_major {
+                    u32::from(*rows)
+                } else {
+                    u32::from(*cols)
+                };
+                (v, 0, v + slots, 0)
+            }
+            Ty::Array(elem, len) => {
+                if c > 0 {
+                    v += 1;
+                }
+                let start_v = v;
+                let mut cur_v = v;
+                for _ in 0..*len {
+                    let (_, _, nv, nc) = self.hlsl_cbuffer_pack_ty(elem, cur_v, 0);
+                    cur_v = if nc > 0 { nv + 1 } else { nv };
+                }
+                (start_v, 0, cur_v, 0)
+            }
+            Ty::Struct(sname) => {
+                if c > 0 {
+                    v += 1;
+                }
+                let base_v = v;
+                if let Some(st) = self.structs.get(sname) {
+                    let mut cur_v = base_v;
+                    let mut cur_c = 0u8;
+                    let mut max_end = base_v;
+                    for f in &st.fields {
+                        let (sv, sc) = f
+                            .packoffset
+                            .map_or((cur_v, cur_c), |(rv, rc)| (base_v + rv, rc));
+                        let (_, _, nv, nc) = self.hlsl_cbuffer_pack_ty(&f.ty, sv, sc);
+                        cur_v = nv;
+                        cur_c = nc;
+                        let end_v = if nc > 0 { nv + 1 } else { nv };
+                        max_end = max_end.max(end_v);
+                    }
+                    let next_v = max_end.max(base_v + 1);
+                    (base_v, 0, next_v, 0)
+                } else {
+                    (base_v, 0, base_v + 1, 0)
+                }
+            }
+            _ => (v, c, v + 1, 0),
+        }
+    }
+
+    fn hlsl_cbuffer_size_align(&self, ty: &Ty) -> (u32, u32) {
         match ty {
             Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => (8, 8),
             Ty::Scalar(_) => (4, 4),
-            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 2) => (16, 16),
-            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 3) => (24, 32),
-            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 4) => (32, 32),
+            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => {
+                let w = u32::from(*n) * 8;
+                (w, if *n == 2 { 16 } else { 32 })
+            }
             Ty::Vec(_, 2) => (8, 8),
             Ty::Vec(_, 3) => (12, 16),
             Ty::Vec(_, 4) => (16, 16),
@@ -3348,22 +3549,103 @@ impl<'a> Compiler<'a> {
                 ((vecs as u32) * 16, 16)
             }
             Ty::Array(elem, n) => {
-                let (es, ea) = self.std140_size_align(elem);
-                let stride = align_up(es, align_up(ea, 16));
-                (stride * (*n).max(1) as u32, align_up(ea, 16))
+                let (_, _, nv, nc) = self.hlsl_cbuffer_pack_ty(elem, 0, 0);
+                let elem_v = if nc > 0 { nv + 1 } else { nv }.max(1);
+                let stride = elem_v * 16;
+                (stride * (*n).max(1) as u32, 16)
             }
-            Ty::Struct(name) => {
-                let mut off = 0u32;
-                if let Some(s) = self.structs.get(name) {
-                    for f in &s.fields {
-                        let (fs, fa) = self.std140_size_align(&f.ty);
-                        off = align_up(off, fa) + fs;
-                    }
-                }
-                (align_up(off.max(4), 16), 16)
+            Ty::Struct(_) => {
+                let (_, _, nv, nc) = self.hlsl_cbuffer_pack_ty(ty, 0, 0);
+                let vecs = if nc > 0 { nv + 1 } else { nv }.max(1);
+                (vecs * 16, 16)
             }
             _ => (16, 16),
         }
+    }
+
+    fn is_std140_member_ok(ty: &Ty, offset: u32) -> bool {
+        match ty {
+            Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => offset % 8 == 0,
+            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16) => false,
+            Ty::Scalar(_) => offset % 4 == 0,
+            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 2) => offset % 16 == 0,
+            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, _) => offset % 32 == 0,
+            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16, _) => false,
+            Ty::Vec(_, 2) => offset % 8 == 0,
+            Ty::Vec(_, _) => offset % 16 == 0,
+            Ty::Mat { .. } | Ty::Array(_, _) | Ty::Struct(_) => offset % 16 == 0,
+            _ => offset % 16 == 0,
+        }
+    }
+
+    /// Emit one HLSL-packed field inside a `Uniform` `OpTypeStruct`.
+    /// When the HLSL offset is not aligned to Vulkan std140 (e.g. `float3` at `+4` inside
+    /// `struct Inner { float a; float3 b; }`), emit consecutive 4-byte-aligned scalar members
+    /// so both `validate_spirv` and Vulkan drivers without `VK_EXT_scalar_block_layout`
+    /// accept the block cleanly while preserving exact HLSL byte offsets.
+    fn emit_uniform_struct_field(
+        &mut self,
+        struct_id: u32,
+        member_spv: &mut Vec<u32>,
+        ty: &Ty,
+        m_off: u32,
+    ) -> Result<UniformMemberLayout, HlslCompileError> {
+        if Self::is_std140_member_ok(ty, m_off) {
+            let midx = member_spv.len() as u32;
+            let m_id = self.spv_type_layout(ty, StructLayout::Uniform)?;
+            member_spv.push(m_id);
+            self.spv.member_dec(struct_id, midx, DEC_OFFSET, &[m_off]);
+            if let Ty::Mat { row_major, .. } = unwrap_array_ty(ty) {
+                self.spv
+                    .member_dec(struct_id, midx, DEC_MATRIX_STRIDE, &[16]);
+                self.spv.member_dec(
+                    struct_id,
+                    midx,
+                    if *row_major {
+                        DEC_ROW_MAJOR
+                    } else {
+                        DEC_COL_MAJOR
+                    },
+                    &[],
+                );
+            }
+            return Ok(UniformMemberLayout::Direct(midx));
+        }
+
+        let first = member_spv.len() as u32;
+        let (scalar_spv, word_count) = match ty {
+            Ty::Vec(s @ (ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint), n) => {
+                (self.scalar_spv(*s), u32::from(*n))
+            }
+            Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => {
+                (self.spv.t_u32, 2)
+            }
+            Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => {
+                (self.spv.t_u32, u32::from(*n) * 2)
+            }
+            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16) => (self.spv.t_u32, 1),
+            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16, n) => {
+                (self.spv.t_u32, u32::from(*n))
+            }
+            other => {
+                let (sz, _) = self.hlsl_cbuffer_size_align(other);
+                (self.spv.t_u32, (sz / 4).max(1))
+            }
+        };
+        for j in 0..word_count {
+            let midx = first + j;
+            member_spv.push(scalar_spv);
+            self.spv
+                .member_dec(struct_id, midx, DEC_OFFSET, &[m_off + j * 4]);
+        }
+        Ok(UniformMemberLayout::UnpackedScalars {
+            first,
+            count: word_count,
+        })
+    }
+
+    fn std140_size_align(&self, ty: &Ty) -> (u32, u32) {
+        self.hlsl_cbuffer_size_align(ty)
     }
 
     fn std430_size_align(&self, ty: &Ty) -> (u32, u32) {
@@ -3462,33 +3744,47 @@ impl<'a> Compiler<'a> {
                 let id = self.spv.alloc();
                 self.spv.struct_types.insert(key, id);
                 let mut members = Vec::with_capacity(info.fields.len());
-                let mut off = 0u32;
-                for (idx, f) in info.fields.iter().enumerate() {
-                    let mt = self.spv_type_layout(&f.ty, layout)?;
-                    members.push(mt);
-                    if layout != StructLayout::None {
-                        let (sz, al) = match layout {
-                            StructLayout::Uniform => self.std140_size_align(&f.ty),
-                            StructLayout::Storage => self.std430_size_align(&f.ty),
-                            StructLayout::None => unreachable!(),
-                        };
-                        off = align_up(off, al);
-                        self.spv.member_dec(id, idx as u32, DEC_OFFSET, &[off]);
-                        if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f.ty) {
-                            self.spv
-                                .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
-                            self.spv.member_dec(
-                                id,
-                                idx as u32,
-                                if *row_major {
-                                    DEC_ROW_MAJOR
-                                } else {
-                                    DEC_COL_MAJOR
-                                },
-                                &[],
-                            );
+                if layout == StructLayout::Uniform {
+                    let mut vec4_idx = 0u32;
+                    let mut comp = 0u8;
+                    let mut field_layouts = Vec::with_capacity(info.fields.len());
+                    for f in &info.fields {
+                        let (sv, sc) = f.packoffset.unwrap_or((vec4_idx, comp));
+                        let (fv, fc, next_v, next_c) = self.hlsl_cbuffer_pack_ty(&f.ty, sv, sc);
+                        let m_off = fv * 16 + u32::from(fc) * 4;
+                        let mlay =
+                            self.emit_uniform_struct_field(id, &mut members, &f.ty, m_off)?;
+                        vec4_idx = next_v;
+                        comp = next_c;
+                        field_layouts.push(mlay);
+                    }
+                    self.uniform_struct_fields
+                        .insert(name.clone(), field_layouts);
+                } else {
+                    let mut off = 0u32;
+                    for (idx, f) in info.fields.iter().enumerate() {
+                        let mt = self.spv_type_layout(&f.ty, layout)?;
+                        members.push(mt);
+                        if layout == StructLayout::Storage {
+                            let (sz, al) = self.std430_size_align(&f.ty);
+                            off = align_up(off, al);
+                            self.spv.member_dec(id, idx as u32, DEC_OFFSET, &[off]);
+                            if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f.ty) {
+                                self.spv
+                                    .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
+                                self.spv.member_dec(
+                                    id,
+                                    idx as u32,
+                                    if *row_major {
+                                        DEC_ROW_MAJOR
+                                    } else {
+                                        DEC_COL_MAJOR
+                                    },
+                                    &[],
+                                );
+                            }
+                            off += sz;
                         }
-                        off += sz;
                     }
                 }
                 let mut ops = vec![id];
@@ -3581,6 +3877,203 @@ impl<'a> Compiler<'a> {
         v64
     }
 
+    fn ensure_uav_buf_u32_var(&mut self, var_id: u32, space: u32, spv_bind: u32) -> u32 {
+        if let Some(&v32) = self.uav_buf_u32_vars.get(&var_id) {
+            return v32;
+        }
+        let t_u32 = self.spv.t_u32;
+        let rt_arr = self.spv.t_rt_arr(t_u32, 4);
+        let block = self.spv.alloc();
+        push_inst(
+            &mut self.spv.types_globals,
+            OP_TYPE_STRUCT,
+            &[block, rt_arr],
+        );
+        self.spv.dec(block, DEC_BLOCK, &[]);
+        self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
+        let v32 = self.spv.global_var(SC_STORAGE_BUFFER, block);
+        self.spv.dec(v32, DEC_DESCRIPTOR_SET, &[space]);
+        self.spv.dec(v32, DEC_BINDING, &[spv_bind]);
+        self.interface_vars.insert(v32);
+        self.uav_buf_u32_vars.insert(var_id, v32);
+        v32
+    }
+
+    /// Resolve an `RWStructuredBuffer<T>` scalar/struct-field/vector-component expression to a
+    /// `Pointer<StorageBuffer, u32>` using an aliased `u32` SSBO view (matching `std430_size_align`
+    /// offsets). Used for float `InterlockedExchange` / `InterlockedCompareExchange` /
+    /// `InterlockedCompareStore` in Logical SPIR-V where pointer bitcasts are disallowed.
+    fn emit_struct_buf_word_ptr(&mut self, expr: &Expr) -> Result<Option<u32>, HlslCompileError> {
+        enum Step<'e> {
+            Field(String),
+            Index(&'e Expr),
+        }
+        let mut steps = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::Member(base, field) => {
+                    steps.push(Step::Field(field.clone()));
+                    cur = base;
+                }
+                ExprKind::Index(base, idx) => {
+                    steps.push(Step::Index(idx));
+                    cur = base;
+                }
+                ExprKind::Ident(rname) => {
+                    let Some(ResourceBindingInfo::StructuredBuf {
+                        var_id,
+                        elem_ty,
+                        stride,
+                        rw: true,
+                        ..
+                    }) = self.lookup_resource(rname)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(&(space, spv_bind)) = self.storage_buf_bindings.get(&var_id) else {
+                        return Ok(None);
+                    };
+                    steps.reverse();
+                    let Some(Step::Index(elem_idx_expr)) = steps.first() else {
+                        return Ok(None);
+                    };
+                    let elem_idx_v = self.emit_expr(elem_idx_expr)?;
+                    let elem_idx_u = self.coerce_val(
+                        elem_idx_v,
+                        &Ty::Scalar(ScalarTy::Uint),
+                        elem_idx_expr.span,
+                    )?;
+                    let stride_words = (stride / 4).max(1);
+                    let mut word_idx = if stride_words == 1 {
+                        elem_idx_u.id
+                    } else {
+                        let cs = self.spv.const_u32(stride_words);
+                        let mul = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_I_MUL,
+                            &[self.spv.t_u32, mul, elem_idx_u.id, cs],
+                        );
+                        mul
+                    };
+                    let mut cur_ty = elem_ty;
+                    for step in &steps[1..] {
+                        match step {
+                            Step::Field(field) => match cur_ty.clone() {
+                                Ty::Struct(sname) => {
+                                    let Some(info) = self.structs.get(&sname).cloned() else {
+                                        return Ok(None);
+                                    };
+                                    let mut off = 0u32;
+                                    let mut found = None;
+                                    for f in &info.fields {
+                                        let (fs, fa) = self.std430_size_align(&f.ty);
+                                        off = align_up(off, fa);
+                                        if f.name == *field {
+                                            found = Some((off, f.ty.clone()));
+                                            break;
+                                        }
+                                        off += fs;
+                                    }
+                                    let Some((foff, fty)) = found else {
+                                        return Ok(None);
+                                    };
+                                    let fw = foff / 4;
+                                    if fw != 0 {
+                                        let cw = self.spv.const_u32(fw);
+                                        let add = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_I_ADD,
+                                            &[self.spv.t_u32, add, word_idx, cw],
+                                        );
+                                        word_idx = add;
+                                    }
+                                    cur_ty = fty;
+                                }
+                                Ty::Vec(s, n) => {
+                                    let Some(comps) = parse_swizzle(field, n) else {
+                                        return Ok(None);
+                                    };
+                                    if comps.len() != 1 {
+                                        return Ok(None);
+                                    }
+                                    let fw = u32::from(comps[0]);
+                                    if fw != 0 {
+                                        let cw = self.spv.const_u32(fw);
+                                        let add = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_I_ADD,
+                                            &[self.spv.t_u32, add, word_idx, cw],
+                                        );
+                                        word_idx = add;
+                                    }
+                                    cur_ty = Ty::Scalar(s);
+                                }
+                                _ => return Ok(None),
+                            },
+                            Step::Index(ie) => {
+                                let iv = self.emit_expr(ie)?;
+                                let iu =
+                                    self.coerce_val(iv, &Ty::Scalar(ScalarTy::Uint), ie.span)?;
+                                match cur_ty.clone() {
+                                    Ty::Array(sub, _) => {
+                                        let (es, ea) = self.std430_size_align(&sub);
+                                        let arr_stride_w = (align_up(es, ea) / 4).max(1);
+                                        let delta = if arr_stride_w == 1 {
+                                            iu.id
+                                        } else {
+                                            let cs = self.spv.const_u32(arr_stride_w);
+                                            let mul = self.spv.alloc();
+                                            push_inst(
+                                                &mut self.fn_body,
+                                                OP_I_MUL,
+                                                &[self.spv.t_u32, mul, iu.id, cs],
+                                            );
+                                            mul
+                                        };
+                                        let add = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_I_ADD,
+                                            &[self.spv.t_u32, add, word_idx, delta],
+                                        );
+                                        word_idx = add;
+                                        cur_ty = *sub;
+                                    }
+                                    Ty::Vec(s, _) => {
+                                        let add = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_I_ADD,
+                                            &[self.spv.t_u32, add, word_idx, iu.id],
+                                        );
+                                        word_idx = add;
+                                        cur_ty = Ty::Scalar(s);
+                                    }
+                                    _ => return Ok(None),
+                                }
+                            }
+                        }
+                    }
+                    let u32_var = self.ensure_uav_buf_u32_var(var_id, space, spv_bind);
+                    let c0 = self.spv.const_u32(0);
+                    let ptr_ty = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+                    let ac = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_ty, ac, u32_var, c0, word_idx],
+                    );
+                    return Ok(Some(ac));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     fn lookup_var(&self, name: &str) -> Option<LocalVar> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
@@ -3616,63 +4109,89 @@ impl<'a> Compiler<'a> {
             (ScalarTy::Float, ScalarTy::Double) | (ScalarTy::Double, ScalarTy::Float) => {
                 OP_F_CONVERT
             }
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint) => OP_CONVERT_F_TO_U,
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int) => OP_CONVERT_F_TO_S,
+            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint | ScalarTy::Uint16) => {
+                OP_CONVERT_F_TO_U
+            }
+            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int | ScalarTy::Int16) => {
+                OP_CONVERT_F_TO_S
+            }
             (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint64) => OP_CONVERT_F_TO_U,
             (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int64) => OP_CONVERT_F_TO_S,
-            (ScalarTy::Int | ScalarTy::Int64, ScalarTy::Float | ScalarTy::Double) => {
-                OP_CONVERT_S_TO_F
-            }
-            (ScalarTy::Uint | ScalarTy::Uint64, ScalarTy::Float | ScalarTy::Double) => {
-                OP_CONVERT_U_TO_F
-            }
-            (ScalarTy::Int, ScalarTy::Uint)
+            (
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64,
+                ScalarTy::Float | ScalarTy::Double,
+            ) => OP_CONVERT_S_TO_F,
+            (
+                ScalarTy::Uint16 | ScalarTy::Uint | ScalarTy::Uint64,
+                ScalarTy::Float | ScalarTy::Double,
+            ) => OP_CONVERT_U_TO_F,
+            (ScalarTy::Int16, ScalarTy::Uint16)
+            | (ScalarTy::Uint16, ScalarTy::Int16)
+            | (ScalarTy::Int, ScalarTy::Uint)
             | (ScalarTy::Uint, ScalarTy::Int)
             | (ScalarTy::Int64, ScalarTy::Uint64)
             | (ScalarTy::Uint64, ScalarTy::Int64) => OP_BITCAST,
-            (ScalarTy::Uint, ScalarTy::Uint64)
-            | (ScalarTy::Uint64, ScalarTy::Uint)
-            | (ScalarTy::Uint, ScalarTy::Int64)
-            | (ScalarTy::Uint64, ScalarTy::Int) => {
-                if src == ScalarTy::Uint && target == ScalarTy::Int64 {
-                    let u64_ty = self.spv_type(&make_vec_ty(ScalarTy::Uint64, n), false)?;
-                    let tmp = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_U_CONVERT, &[u64_ty, tmp, v.id]);
-                    let id = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
-                    return Ok(Val { id, ty: dst_ty });
-                }
-                if src == ScalarTy::Uint64 && target == ScalarTy::Int {
-                    let u32_ty = self.spv_type(&make_vec_ty(ScalarTy::Uint, n), false)?;
-                    let tmp = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_U_CONVERT, &[u32_ty, tmp, v.id]);
-                    let id = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
-                    return Ok(Val { id, ty: dst_ty });
-                }
-                OP_U_CONVERT
+            (ScalarTy::Uint16, ScalarTy::Uint | ScalarTy::Uint64)
+            | (ScalarTy::Uint, ScalarTy::Uint16 | ScalarTy::Uint64)
+            | (ScalarTy::Uint64, ScalarTy::Uint16 | ScalarTy::Uint) => OP_U_CONVERT,
+            (ScalarTy::Int16, ScalarTy::Int | ScalarTy::Int64)
+            | (ScalarTy::Int, ScalarTy::Int16 | ScalarTy::Int64)
+            | (ScalarTy::Int64, ScalarTy::Int16 | ScalarTy::Int) => OP_S_CONVERT,
+            (
+                ScalarTy::Uint16 | ScalarTy::Uint | ScalarTy::Uint64,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64,
+            ) => {
+                let same_u = match target {
+                    ScalarTy::Int16 => ScalarTy::Uint16,
+                    ScalarTy::Int => ScalarTy::Uint,
+                    _ => ScalarTy::Uint64,
+                };
+                let tmp_ty = self.spv_type(&make_vec_ty(same_u, n), false)?;
+                let tmp = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_U_CONVERT, &[tmp_ty, tmp, v.id]);
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
+                return Ok(Val { id, ty: dst_ty });
             }
-            (ScalarTy::Int, ScalarTy::Int64)
-            | (ScalarTy::Int64, ScalarTy::Int)
-            | (ScalarTy::Int, ScalarTy::Uint64)
-            | (ScalarTy::Int64, ScalarTy::Uint) => {
-                if src == ScalarTy::Int && target == ScalarTy::Uint64 {
-                    let i64_ty = self.spv_type(&make_vec_ty(ScalarTy::Int64, n), false)?;
-                    let tmp = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_S_CONVERT, &[i64_ty, tmp, v.id]);
-                    let id = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
-                    return Ok(Val { id, ty: dst_ty });
-                }
-                if src == ScalarTy::Int64 && target == ScalarTy::Uint {
-                    let i32_ty = self.spv_type(&make_vec_ty(ScalarTy::Int, n), false)?;
-                    let tmp = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_S_CONVERT, &[i32_ty, tmp, v.id]);
-                    let id = self.spv.alloc();
-                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
-                    return Ok(Val { id, ty: dst_ty });
-                }
-                OP_S_CONVERT
+            (
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64,
+                ScalarTy::Uint16 | ScalarTy::Uint | ScalarTy::Uint64,
+            ) => {
+                let same_i = match target {
+                    ScalarTy::Uint16 => ScalarTy::Int16,
+                    ScalarTy::Uint => ScalarTy::Int,
+                    _ => ScalarTy::Int64,
+                };
+                let tmp_ty = self.spv_type(&make_vec_ty(same_i, n), false)?;
+                let tmp = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_S_CONVERT, &[tmp_ty, tmp, v.id]);
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Bool, ScalarTy::Uint16) => {
+                let c1 = self.splat_const_u16(1, n)?;
+                let c0 = self.splat_const_u16(0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Bool, ScalarTy::Int16) => {
+                let c1 = self.splat_const_i16(1, n)?;
+                let c0 = self.splat_const_i16(0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Int16 | ScalarTy::Uint16, ScalarTy::Bool) => {
+                let c0 = if src == ScalarTy::Int16 {
+                    self.splat_const_i16(0, n)?
+                } else {
+                    self.splat_const_u16(0, n)?
+                };
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_NOT_EQUAL, &[dst_spv, id, v.id, c0]);
+                return Ok(Val { id, ty: dst_ty });
             }
             (ScalarTy::Bool, ScalarTy::Uint64) => {
                 let c1 = self.splat_const_u64(1, n)?;
@@ -3930,9 +4449,123 @@ impl<'a> Compiler<'a> {
         Ok(id)
     }
 
+    fn splat_const_u16(&mut self, v: u16, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_u16(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_u16 = self.spv.ensure_u16();
+        let vt = self.spv.t_vec(t_u16, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_i16(&mut self, v: i16, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_i16(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_i16 = self.spv.ensure_i16();
+        let vt = self.spv.t_vec(t_i16, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
     // ========================================================================
     // Statements & Structured Control Flow
     // ========================================================================
+
+    fn inline_needs_ret_flag(&self) -> bool {
+        self.inline_ret_slot.as_ref().is_some_and(|r| r.needs_flag)
+    }
+
+    fn inline_unwind_target(&self) -> Option<u32> {
+        let ret = self.inline_ret_slot.as_ref()?;
+        Some(
+            self.inline_unwind_stack
+                .last()
+                .copied()
+                .unwrap_or(ret.merge_lbl),
+        )
+    }
+
+    fn emit_inline_ret_unwind(&mut self) {
+        if let Some(target) = self.inline_unwind_target() {
+            if target == self.cur_sel_merge_lbl {
+                self.sel_merge_reached = true;
+            }
+            push_inst(&mut self.fn_body, OP_BRANCH, &[target]);
+            self.terminated = true;
+        }
+    }
+
+    fn load_inline_ret_flag(&mut self) -> Option<u32> {
+        let flag_ptr = self
+            .inline_ret_slot
+            .as_ref()
+            .filter(|r| r.needs_flag)?
+            .ret_flag;
+        let out = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_LOAD,
+            &[self.spv.t_bool, out, flag_ptr],
+        );
+        Some(out)
+    }
+
+    fn emit_stmt_list(&mut self, stmts: &[Stmt]) -> Result<(), HlslCompileError> {
+        let needs_flag = self.inline_needs_ret_flag();
+        for (i, st) in stmts.iter().enumerate() {
+            if self.terminated {
+                break;
+            }
+            self.emit_stmt(st)?;
+            if !self.terminated && needs_flag && i + 1 < stmts.len() && stmt_contains_return(st) {
+                if let Some(flag_val) = self.load_inline_ret_flag() {
+                    let cont_lbl = self.spv.alloc();
+                    let unwind_lbl = self.spv.alloc();
+                    let guard_merge = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[guard_merge, 0]);
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[flag_val, unwind_lbl, cont_lbl],
+                    );
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[unwind_lbl]);
+                    self.terminated = false;
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[guard_merge]);
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+                    self.terminated = false;
+                    let prev_sel = self.cur_sel_merge_lbl;
+                    let prev_reached = self.sel_merge_reached;
+                    self.cur_sel_merge_lbl = guard_merge;
+                    self.sel_merge_reached = false;
+                    self.inline_unwind_stack.push(guard_merge);
+                    self.emit_stmt_list(&stmts[i + 1..])?;
+                    self.inline_unwind_stack.pop();
+                    if !self.terminated {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[guard_merge]);
+                    }
+                    self.cur_sel_merge_lbl = prev_sel;
+                    self.sel_merge_reached = prev_reached;
+
+                    push_inst(&mut self.fn_body, OP_LABEL, &[guard_merge]);
+                    self.terminated = false;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn emit_stmt(&mut self, s: &Stmt) -> Result<(), HlslCompileError> {
         if self.terminated {
@@ -3942,12 +4575,7 @@ impl<'a> Compiler<'a> {
             Stmt::Empty | Stmt::Discard(_) => Ok(()),
             Stmt::Block(list) => {
                 self.scopes.push(BTreeMap::new());
-                for st in list {
-                    if self.terminated {
-                        break;
-                    }
-                    self.emit_stmt(st)?;
-                }
+                self.emit_stmt_list(list)?;
                 self.scopes.pop();
                 Ok(())
             }
@@ -3993,6 +4621,14 @@ impl<'a> Compiler<'a> {
                 let cb = self.coerce_val(cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
                 let then_lbl = self.spv.alloc();
                 let merge_lbl = self.spv.alloc();
+                let has_inline = self.inline_ret_slot.is_some();
+                let prev_sel = self.cur_sel_merge_lbl;
+                let prev_reached = self.sel_merge_reached;
+                self.cur_sel_merge_lbl = merge_lbl;
+                self.sel_merge_reached = false;
+                if has_inline {
+                    self.inline_unwind_stack.push(merge_lbl);
+                }
                 if let Some(else_stmt) = else_br {
                     let else_lbl = self.spv.alloc();
                     push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
@@ -4008,6 +4644,7 @@ impl<'a> Compiler<'a> {
                     let then_term = self.terminated;
                     if !then_term {
                         push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                        self.sel_merge_reached = true;
                     }
 
                     push_inst(&mut self.fn_body, OP_LABEL, &[else_lbl]);
@@ -4016,13 +4653,25 @@ impl<'a> Compiler<'a> {
                     let else_term = self.terminated;
                     if !else_term {
                         push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                        self.sel_merge_reached = true;
                     }
 
+                    if has_inline {
+                        self.inline_unwind_stack.pop();
+                    }
+                    let merge_reached = self.sel_merge_reached;
+                    self.cur_sel_merge_lbl = prev_sel;
+                    self.sel_merge_reached = prev_reached;
+
                     push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
-                    self.terminated = false;
-                    if then_term && else_term {
-                        // Both branches terminated (e.g. DispatchMesh/IgnoreHit/return).
-                        // Emit return so merge block is always structurally valid in SPIR-V.
+                    if merge_reached {
+                        self.terminated = false;
+                    } else if let Some(cf) = self.cf_stack.last().copied() {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[cf.break_label()]);
+                        self.terminated = true;
+                    } else if has_inline {
+                        self.emit_inline_ret_unwind();
+                    } else {
                         push_inst(&mut self.fn_body, OP_RETURN, &[]);
                         self.terminated = true;
                     }
@@ -4040,6 +4689,12 @@ impl<'a> Compiler<'a> {
                     if !self.terminated {
                         push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
                     }
+
+                    if has_inline {
+                        self.inline_unwind_stack.pop();
+                    }
+                    self.cur_sel_merge_lbl = prev_sel;
+                    self.sel_merge_reached = prev_reached;
 
                     push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
                     self.terminated = false;
@@ -4071,6 +4726,8 @@ impl<'a> Compiler<'a> {
                 let body_lbl = self.spv.alloc();
                 let cont_lbl = self.spv.alloc();
                 let merge_lbl = self.spv.alloc();
+                let has_inline = self.inline_ret_slot.is_some();
+                let body_can_ret = self.inline_needs_ret_flag() && stmt_contains_return(body);
 
                 push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
                 push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
@@ -4088,17 +4745,35 @@ impl<'a> Compiler<'a> {
                     push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
                 }
 
-                self.loop_stack.push(LoopCtx {
+                self.cf_stack.push(CfCtx::Loop {
                     cont_label: cont_lbl,
                     break_label: merge_lbl,
                 });
+                if has_inline {
+                    self.inline_unwind_stack.push(merge_lbl);
+                }
                 push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
                 self.terminated = false;
                 self.emit_stmt(body)?;
                 if !self.terminated {
-                    push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                    if body_can_ret {
+                        if let Some(flag_val) = self.load_inline_ret_flag() {
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_BRANCH_CONDITIONAL,
+                                &[flag_val, merge_lbl, cont_lbl],
+                            );
+                        } else {
+                            push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                        }
+                    } else {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                    }
                 }
-                self.loop_stack.pop();
+                if has_inline {
+                    self.inline_unwind_stack.pop();
+                }
+                self.cf_stack.pop();
 
                 push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
                 self.terminated = false;
@@ -4127,22 +4802,42 @@ impl<'a> Compiler<'a> {
                 let body_lbl = self.spv.alloc();
                 let cont_lbl = self.spv.alloc();
                 let merge_lbl = self.spv.alloc();
+                let has_inline = self.inline_ret_slot.is_some();
+                let body_can_ret = self.inline_needs_ret_flag() && stmt_contains_return(body);
                 push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
                 push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
                 push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
                 push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
 
-                self.loop_stack.push(LoopCtx {
+                self.cf_stack.push(CfCtx::Loop {
                     cont_label: cont_lbl,
                     break_label: merge_lbl,
                 });
+                if has_inline {
+                    self.inline_unwind_stack.push(merge_lbl);
+                }
                 push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
                 self.terminated = false;
                 self.emit_stmt(body)?;
                 if !self.terminated {
-                    push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                    if body_can_ret {
+                        if let Some(flag_val) = self.load_inline_ret_flag() {
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_BRANCH_CONDITIONAL,
+                                &[flag_val, merge_lbl, cont_lbl],
+                            );
+                        } else {
+                            push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                        }
+                    } else {
+                        push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+                    }
                 }
-                self.loop_stack.pop();
+                if has_inline {
+                    self.inline_unwind_stack.pop();
+                }
+                self.cf_stack.pop();
 
                 push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
                 self.terminated = false;
@@ -4180,55 +4875,81 @@ impl<'a> Compiler<'a> {
                 push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
                 push_inst(&mut self.fn_body, OP_SWITCH, &switch_ops);
 
-                self.switch_break_stack.push(merge_lbl);
+                let has_inline = self.inline_ret_slot.is_some();
+                let needs_flag = self.inline_needs_ret_flag();
+                self.cf_stack.push(CfCtx::Switch {
+                    break_label: merge_lbl,
+                });
+                if has_inline {
+                    self.inline_unwind_stack.push(merge_lbl);
+                }
                 for (i, (_, stmts)) in cases.iter().enumerate() {
+                    let case_can_ret = needs_flag && stmts.iter().any(stmt_contains_return);
                     push_inst(&mut self.fn_body, OP_LABEL, &[case_lbls[i]]);
                     self.terminated = false;
-                    for st in stmts {
-                        if self.terminated {
-                            break;
-                        }
-                        self.emit_stmt(st)?;
-                    }
+                    self.emit_stmt_list(stmts)?;
                     if !self.terminated {
-                        let next_lbl = case_lbls.get(i + 1).copied().unwrap_or(merge_lbl);
-                        push_inst(&mut self.fn_body, OP_BRANCH, &[next_lbl]);
+                        if let Some(&next_lbl) = case_lbls.get(i + 1) {
+                            if case_can_ret {
+                                if let Some(flag_val) = self.load_inline_ret_flag() {
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_BRANCH_CONDITIONAL,
+                                        &[flag_val, merge_lbl, next_lbl],
+                                    );
+                                } else {
+                                    push_inst(&mut self.fn_body, OP_BRANCH, &[next_lbl]);
+                                }
+                            } else {
+                                push_inst(&mut self.fn_body, OP_BRANCH, &[next_lbl]);
+                            }
+                        } else {
+                            push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+                        }
                     }
                 }
-                self.switch_break_stack.pop();
+                if has_inline {
+                    self.inline_unwind_stack.pop();
+                }
+                self.cf_stack.pop();
 
                 push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
                 self.terminated = false;
                 Ok(())
             }
             Stmt::Break(_) => {
-                let target = self
-                    .switch_break_stack
-                    .last()
-                    .copied()
-                    .or_else(|| self.loop_stack.last().map(|l| l.break_label));
-                if let Some(lbl) = target {
-                    push_inst(&mut self.fn_body, OP_BRANCH, &[lbl]);
+                if let Some(cf) = self.cf_stack.last().copied() {
+                    let target = cf.break_label();
+                    if target == self.cur_sel_merge_lbl {
+                        self.sel_merge_reached = true;
+                    }
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[target]);
                     self.terminated = true;
                 }
                 Ok(())
             }
             Stmt::Continue(_) => {
-                if let Some(l) = self.loop_stack.last() {
-                    push_inst(&mut self.fn_body, OP_BRANCH, &[l.cont_label]);
+                if let Some(cont_lbl) = self.cf_stack.iter().rev().find_map(|c| match *c {
+                    CfCtx::Loop { cont_label, .. } => Some(cont_label),
+                    CfCtx::Switch { .. } => None,
+                }) {
+                    push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
                     self.terminated = true;
                 }
                 Ok(())
             }
             Stmt::Return(val_opt, span) => {
-                if let Some((ptr, ret_ty, merge_lbl)) = self.inline_ret_slot.clone() {
+                if let Some(ret) = self.inline_ret_slot.clone() {
                     if let Some(e) = val_opt {
                         let v = self.emit_expr(e)?;
-                        let c = self.coerce_val(v, &ret_ty, *span)?;
-                        push_inst(&mut self.fn_body, OP_STORE, &[ptr, c.id]);
+                        let c = self.coerce_val(v, &ret.ret_ty, *span)?;
+                        push_inst(&mut self.fn_body, OP_STORE, &[ret.ret_ptr, c.id]);
                     }
-                    push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
-                    self.terminated = true;
+                    if ret.needs_flag {
+                        let c_true = self.spv.const_bool(true);
+                        push_inst(&mut self.fn_body, OP_STORE, &[ret.ret_flag, c_true]);
+                    }
+                    self.emit_inline_ret_unwind();
                 } else {
                     push_inst(&mut self.fn_body, OP_RETURN, &[]);
                     self.terminated = true;
@@ -4821,21 +5542,34 @@ impl<'a> Compiler<'a> {
                 if let Some((var_id, ty, sc)) = self.groupshared_vars.get(name).cloned() {
                     return Ok(LValue::Ptr { id: var_id, ty, sc });
                 }
-                if let Some((cb_var, midx, ty)) = self.cbuffer_field_map.get(name).cloned() {
-                    let m_id = self.spv.const_u32(midx);
-                    let pt = self.spv_type_layout(&ty, StructLayout::Uniform)?;
-                    let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
-                    let ac = self.spv.alloc();
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_ACCESS_CHAIN,
-                        &[ptr_ty, ac, cb_var, m_id],
-                    );
-                    return Ok(LValue::Ptr {
-                        id: ac,
-                        ty,
-                        sc: SC_UNIFORM,
-                    });
+                if let Some((cb_var, mlay, ty)) = self.cbuffer_field_map.get(name).cloned() {
+                    return match mlay {
+                        UniformMemberLayout::Direct(midx) => {
+                            let m_id = self.spv.const_u32(midx);
+                            let pt = self.spv_type_layout(&ty, StructLayout::Uniform)?;
+                            let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, cb_var, m_id],
+                            );
+                            Ok(LValue::Ptr {
+                                id: ac,
+                                ty,
+                                sc: SC_UNIFORM,
+                            })
+                        }
+                        UniformMemberLayout::UnpackedScalars { first, count } => {
+                            Ok(LValue::UniformUnpacked {
+                                base_ptr: cb_var,
+                                first_member: first,
+                                count,
+                                ty,
+                                mask: None,
+                            })
+                        }
+                    };
                 }
                 if let Some(ResourceBindingInfo::CBuffer {
                     var_id,
@@ -4843,21 +5577,34 @@ impl<'a> Compiler<'a> {
                     single_value: true,
                 }) = self.lookup_resource(name)
                 {
-                    if let Some((_, ty, midx)) = fields.first() {
-                        let m_id = self.spv.const_u32(*midx);
-                        let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
-                        let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
-                        let ac = self.spv.alloc();
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_ty, ac, var_id, m_id],
-                        );
-                        return Ok(LValue::Ptr {
-                            id: ac,
-                            ty: ty.clone(),
-                            sc: SC_UNIFORM,
-                        });
+                    if let Some((_, ty, mlay)) = fields.first() {
+                        return match mlay {
+                            UniformMemberLayout::Direct(midx) => {
+                                let m_id = self.spv.const_u32(*midx);
+                                let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
+                                let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                                let ac = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_ty, ac, var_id, m_id],
+                                );
+                                Ok(LValue::Ptr {
+                                    id: ac,
+                                    ty: ty.clone(),
+                                    sc: SC_UNIFORM,
+                                })
+                            }
+                            UniformMemberLayout::UnpackedScalars { first, count } => {
+                                Ok(LValue::UniformUnpacked {
+                                    base_ptr: var_id,
+                                    first_member: *first,
+                                    count: *count,
+                                    ty: ty.clone(),
+                                    mask: None,
+                                })
+                            }
+                        };
                     }
                 }
                 Err(err(
@@ -5032,21 +5779,34 @@ impl<'a> Compiler<'a> {
                         single_value: false,
                     }) = self.lookup_resource(bname)
                     {
-                        if let Some((_, ty, midx)) = fields.iter().find(|(n, _, _)| n == field) {
-                            let m_id = self.spv.const_u32(*midx);
-                            let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
-                            let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
-                            let ac = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_ty, ac, var_id, m_id],
-                            );
-                            return Ok(LValue::Ptr {
-                                id: ac,
-                                ty: ty.clone(),
-                                sc: SC_UNIFORM,
-                            });
+                        if let Some((_, ty, mlay)) = fields.iter().find(|(n, _, _)| n == field) {
+                            return match mlay {
+                                UniformMemberLayout::Direct(midx) => {
+                                    let m_id = self.spv.const_u32(*midx);
+                                    let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
+                                    let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                                    let ac = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_ty, ac, var_id, m_id],
+                                    );
+                                    Ok(LValue::Ptr {
+                                        id: ac,
+                                        ty: ty.clone(),
+                                        sc: SC_UNIFORM,
+                                    })
+                                }
+                                UniformMemberLayout::UnpackedScalars { first, count } => {
+                                    Ok(LValue::UniformUnpacked {
+                                        base_ptr: var_id,
+                                        first_member: *first,
+                                        count: *count,
+                                        ty: ty.clone(),
+                                        mask: None,
+                                    })
+                                }
+                            };
                         }
                     }
                 }
@@ -5177,11 +5937,43 @@ impl<'a> Compiler<'a> {
                             mask: Some(comps),
                         })
                     }
+                    LValue::UniformUnpacked {
+                        base_ptr,
+                        first_member,
+                        count,
+                        ty,
+                        mask: None,
+                    } => {
+                        let (s, n) = vec_elem_ty(&ty).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("cannot swizzle unpacked uniform type `{ty:?}`"),
+                            )
+                        })?;
+                        let comps = parse_swizzle(field, n).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("invalid swizzle `.{field}` on uniform value"),
+                            )
+                        })?;
+                        let _ = s;
+                        Ok(LValue::UniformUnpacked {
+                            base_ptr,
+                            first_member,
+                            count,
+                            ty,
+                            mask: Some(comps),
+                        })
+                    }
                     LValue::Ptr { id, ty, sc } => match ty {
-                        Ty::Struct(sname) => {
+                        Ty::Struct(ref sname) => {
                             let fields = self
                                 .structs
-                                .get(&sname)
+                                .get(sname)
                                 .map(|s| s.fields.clone())
                                 .ok_or_else(|| {
                                     err(
@@ -5204,16 +5996,42 @@ impl<'a> Compiler<'a> {
                                     )
                                 })?;
                             let layout = StructLayout::for_sc(sc);
-                            let ft = self.spv_type_layout(&f.ty, layout)?;
-                            let ptr_ty = self.spv.t_ptr(sc, ft);
-                            let m_id = self.spv.const_u32(midx as u32);
-                            let ac = self.spv.alloc();
-                            push_inst(&mut self.fn_body, OP_ACCESS_CHAIN, &[ptr_ty, ac, id, m_id]);
-                            Ok(LValue::Ptr {
-                                id: ac,
-                                ty: f.ty.clone(),
-                                sc,
-                            })
+                            let mlay = if layout == StructLayout::Uniform {
+                                let _ = self.spv_type_layout(&ty, StructLayout::Uniform)?;
+                                self.uniform_struct_fields
+                                    .get(sname)
+                                    .and_then(|v| v.get(midx).cloned())
+                                    .unwrap_or(UniformMemberLayout::Direct(midx as u32))
+                            } else {
+                                UniformMemberLayout::Direct(midx as u32)
+                            };
+                            match mlay {
+                                UniformMemberLayout::Direct(spv_midx) => {
+                                    let ft = self.spv_type_layout(&f.ty, layout)?;
+                                    let ptr_ty = self.spv.t_ptr(sc, ft);
+                                    let m_id = self.spv.const_u32(spv_midx);
+                                    let ac = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_ty, ac, id, m_id],
+                                    );
+                                    Ok(LValue::Ptr {
+                                        id: ac,
+                                        ty: f.ty.clone(),
+                                        sc,
+                                    })
+                                }
+                                UniformMemberLayout::UnpackedScalars { first, count } => {
+                                    Ok(LValue::UniformUnpacked {
+                                        base_ptr: id,
+                                        first_member: first,
+                                        count,
+                                        ty: f.ty.clone(),
+                                        mask: None,
+                                    })
+                                }
+                            }
                         }
                         Ty::Vec(s, n) => {
                             let comps = parse_swizzle(field, n).ok_or_else(|| {
@@ -5393,12 +6211,151 @@ impl<'a> Compiler<'a> {
                     Ok(base_val)
                 }
             }
+            LValue::UniformUnpacked {
+                base_ptr,
+                first_member,
+                count,
+                ty,
+                mask,
+            } => {
+                let raw = self.load_uniform_unpacked(*base_ptr, *first_member, *count, ty)?;
+                if let Some(comps) = mask {
+                    let s = raw.ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                    self.apply_swizzle(raw, s, comps)
+                } else {
+                    Ok(raw)
+                }
+            }
             _ => Err(err(
                 self.source_name,
                 Span::new(1, 1),
                 "X3025",
                 "cannot read write-only mesh output array",
             )),
+        }
+    }
+
+    fn load_uniform_unpacked(
+        &mut self,
+        base_ptr: u32,
+        first_member: u32,
+        count: u32,
+        ty: &Ty,
+    ) -> Result<Val, HlslCompileError> {
+        let load_word = |this: &mut Self, idx: u32, scalar_spv: u32| -> u32 {
+            let ptr_ty = this.spv.t_ptr(SC_UNIFORM, scalar_spv);
+            let m_id = this.spv.const_u32(idx);
+            let ac = this.spv.alloc();
+            push_inst(
+                &mut this.fn_body,
+                OP_ACCESS_CHAIN,
+                &[ptr_ty, ac, base_ptr, m_id],
+            );
+            let val = this.spv.alloc();
+            push_inst(&mut this.fn_body, OP_LOAD, &[scalar_spv, val, ac]);
+            val
+        };
+        match ty {
+            Ty::Vec(s @ (ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint), n) => {
+                let es = self.scalar_spv(*s);
+                let mut comps = Vec::with_capacity(usize::from(*n));
+                for j in 0..u32::from(*n) {
+                    comps.push(load_word(self, first_member + j, es));
+                }
+                let vt = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![vt, out];
+                ops.extend_from_slice(&comps);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
+            Ty::Scalar(s @ (ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)) => {
+                let lo = load_word(self, first_member, self.spv.t_u32);
+                let hi = load_word(self, first_member + 1, self.spv.t_u32);
+                let v2u = self.spv.t_vec(self.spv.t_u32, 2);
+                let packed = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v2u, packed, lo, hi],
+                );
+                let dst = self.scalar_spv(*s);
+                let out = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[dst, out, packed]);
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
+            Ty::Vec(s @ (ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64), n) => {
+                let v2u = self.spv.t_vec(self.spv.t_u32, 2);
+                let dst_s = self.scalar_spv(*s);
+                let mut elems = Vec::with_capacity(usize::from(*n));
+                for j in 0..u32::from(*n) {
+                    let lo = load_word(self, first_member + j * 2, self.spv.t_u32);
+                    let hi = load_word(self, first_member + j * 2 + 1, self.spv.t_u32);
+                    let packed = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[v2u, packed, lo, hi],
+                    );
+                    let e = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst_s, e, packed]);
+                    elems.push(e);
+                }
+                let vt = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![vt, out];
+                ops.extend_from_slice(&elems);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
+            Ty::Scalar(s @ (ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16)) => {
+                let w = load_word(self, first_member, self.spv.t_u32);
+                let uval = Val {
+                    id: w,
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                };
+                self.coerce_scalar(uval, *s)
+            }
+            Ty::Vec(s @ (ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16), n) => {
+                let mut elems = Vec::with_capacity(usize::from(*n));
+                for j in 0..u32::from(*n) {
+                    let w = load_word(self, first_member + j, self.spv.t_u32);
+                    let uval = Val {
+                        id: w,
+                        ty: Ty::Scalar(ScalarTy::Uint),
+                    };
+                    elems.push(self.coerce_scalar(uval, *s)?.id);
+                }
+                let vt = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                let mut ops = vec![vt, out];
+                ops.extend_from_slice(&elems);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
+            _ => {
+                let _ = count;
+                let w = load_word(self, first_member, self.spv.t_u32);
+                let dst = self.spv_type(ty, false)?;
+                let out = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[dst, out, w]);
+                Ok(Val {
+                    id: out,
+                    ty: ty.clone(),
+                })
+            }
         }
     }
 
@@ -5415,17 +6372,141 @@ impl<'a> Compiler<'a> {
                     .get(sname)
                     .map(|s| s.fields.clone())
                     .unwrap_or_default();
+                let u_layouts = if layout == StructLayout::Uniform {
+                    self.uniform_struct_fields.get(sname).cloned()
+                } else {
+                    None
+                };
                 let mut fids = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
-                    let ft_lay = self.spv_type_layout(&f.ty, layout)?;
-                    let ex = self.spv.alloc();
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_COMPOSITE_EXTRACT,
-                        &[ft_lay, ex, val_id, i as u32],
-                    );
-                    let plain = self.copy_layout_to_plain(ex, &f.ty, layout)?;
-                    fids.push(plain);
+                    let mlay = u_layouts
+                        .as_ref()
+                        .and_then(|v| v.get(i).cloned())
+                        .unwrap_or(UniformMemberLayout::Direct(i as u32));
+                    match mlay {
+                        UniformMemberLayout::Direct(spv_midx) => {
+                            let ft_lay = self.spv_type_layout(&f.ty, layout)?;
+                            let ex = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[ft_lay, ex, val_id, spv_midx],
+                            );
+                            let plain = self.copy_layout_to_plain(ex, &f.ty, layout)?;
+                            fids.push(plain);
+                        }
+                        UniformMemberLayout::UnpackedScalars { first, count } => {
+                            let mut words = Vec::with_capacity(count as usize);
+                            let es = match &f.ty {
+                                Ty::Vec(
+                                    s @ (ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint),
+                                    _,
+                                ) => self.scalar_spv(*s),
+                                _ => self.spv.t_u32,
+                            };
+                            for j in 0..count {
+                                let w = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[es, w, val_id, first + j],
+                                );
+                                words.push(w);
+                            }
+                            let reconstructed = match &f.ty {
+                                Ty::Vec(ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint, _) => {
+                                    let vt = self.spv_type(&f.ty, false)?;
+                                    let out = self.spv.alloc();
+                                    let mut ops = vec![vt, out];
+                                    ops.extend_from_slice(&words);
+                                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                                    out
+                                }
+                                Ty::Scalar(
+                                    s @ (ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64),
+                                ) => {
+                                    let v2u = self.spv.t_vec(self.spv.t_u32, 2);
+                                    let packed = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_COMPOSITE_CONSTRUCT,
+                                        &[v2u, packed, words[0], words[1]],
+                                    );
+                                    let dst = self.scalar_spv(*s);
+                                    let out = self.spv.alloc();
+                                    push_inst(&mut self.fn_body, OP_BITCAST, &[dst, out, packed]);
+                                    out
+                                }
+                                Ty::Vec(
+                                    s @ (ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64),
+                                    n,
+                                ) => {
+                                    let v2u = self.spv.t_vec(self.spv.t_u32, 2);
+                                    let dst_s = self.scalar_spv(*s);
+                                    let mut elems = Vec::with_capacity(usize::from(*n));
+                                    for j in 0..usize::from(*n) {
+                                        let packed = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_COMPOSITE_CONSTRUCT,
+                                            &[v2u, packed, words[j * 2], words[j * 2 + 1]],
+                                        );
+                                        let e = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_BITCAST,
+                                            &[dst_s, e, packed],
+                                        );
+                                        elems.push(e);
+                                    }
+                                    let vt = self.spv_type(&f.ty, false)?;
+                                    let out = self.spv.alloc();
+                                    let mut ops = vec![vt, out];
+                                    ops.extend_from_slice(&elems);
+                                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                                    out
+                                }
+                                Ty::Scalar(
+                                    s @ (ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16),
+                                ) => {
+                                    self.coerce_scalar(
+                                        Val {
+                                            id: words[0],
+                                            ty: Ty::Scalar(ScalarTy::Uint),
+                                        },
+                                        *s,
+                                    )?
+                                    .id
+                                }
+                                Ty::Vec(
+                                    s @ (ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16),
+                                    n,
+                                ) => {
+                                    let mut elems = Vec::with_capacity(usize::from(*n));
+                                    for &w in &words {
+                                        elems.push(
+                                            self.coerce_scalar(
+                                                Val {
+                                                    id: w,
+                                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                                },
+                                                *s,
+                                            )?
+                                            .id,
+                                        );
+                                    }
+                                    let vt = self.spv_type(&f.ty, false)?;
+                                    let out = self.spv.alloc();
+                                    let mut ops = vec![vt, out];
+                                    ops.extend_from_slice(&elems);
+                                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                                    out
+                                }
+                                _ => words[0],
+                            };
+                            fids.push(reconstructed);
+                        }
+                    }
                 }
                 let pt = self.spv_type_layout(ty, StructLayout::None)?;
                 let out = self.spv.alloc();
@@ -5770,11 +6851,11 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(())
             }
-            LValue::MeshOutArray { .. } => Err(err(
+            LValue::MeshOutArray { .. } | LValue::UniformUnpacked { .. } => Err(err(
                 self.source_name,
                 span,
                 "X3025",
-                "cannot assign directly to mesh output array",
+                "cannot assign directly to read-only uniform or mesh output array",
             )),
         }
     }
@@ -6045,7 +7126,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 if let Ok(lv) = self.emit_lvalue(e) {
-                    if matches!(lv, LValue::Ptr { .. } | LValue::MatRow { .. }) {
+                    if matches!(
+                        lv,
+                        LValue::Ptr { .. } | LValue::MatRow { .. } | LValue::UniformUnpacked { .. }
+                    ) {
                         return self.load_lvalue(&lv);
                     }
                 }
@@ -6105,6 +7189,14 @@ impl<'a> Compiler<'a> {
                         ScalarTy::Double => Val {
                             id: self.spv.const_f64_bits(1.0f64.to_bits()),
                             ty: Ty::Scalar(ScalarTy::Double),
+                        },
+                        ScalarTy::Int16 => Val {
+                            id: self.spv.const_i16(1),
+                            ty: Ty::Scalar(ScalarTy::Int16),
+                        },
+                        ScalarTy::Uint16 => Val {
+                            id: self.spv.const_u16(1),
+                            ty: Ty::Scalar(ScalarTy::Uint16),
                         },
                         ScalarTy::Int => Val {
                             id: self.spv.const_i32(1),
@@ -6396,17 +7488,17 @@ impl<'a> Compiler<'a> {
             }
             BinaryOp::Div => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_DIV,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_DIV,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_DIV,
                 _ => OP_U_DIV,
             },
             BinaryOp::Rem => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_MOD,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_MOD,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_MOD,
                 _ => OP_U_MOD,
             },
             BinaryOp::Shl => OP_SHIFT_LEFT_LOGICAL,
             BinaryOp::Shr => {
-                if matches!(cs, ScalarTy::Int | ScalarTy::Int64) {
+                if matches!(cs, ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64) {
                     OP_SHIFT_RIGHT_ARITHMETIC
                 } else {
                     OP_SHIFT_RIGHT_LOGICAL
@@ -6428,22 +7520,22 @@ impl<'a> Compiler<'a> {
             },
             BinaryOp::Lt => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN,
                 _ => OP_U_LESS_THAN,
             },
             BinaryOp::Le => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN_EQUAL,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN_EQUAL,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN_EQUAL,
                 _ => OP_U_LESS_THAN_EQUAL,
             },
             BinaryOp::Gt => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN,
                 _ => OP_U_GREATER_THAN,
             },
             BinaryOp::Ge => match cs {
                 ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN_EQUAL,
-                ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN_EQUAL,
+                ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN_EQUAL,
                 _ => OP_U_GREATER_THAN_EQUAL,
             },
             BinaryOp::LogAnd | BinaryOp::LogOr => unreachable!(),
@@ -7675,8 +8767,40 @@ impl<'a> Compiler<'a> {
                     self.spv.caps.insert(CAP_INT64);
                     self.spv.caps.insert(CAP_INT64_ATOMICS);
                 }
+                let is_float = ty.scalar_kind() == Some(ScalarTy::Float) && !is_64;
+                let (eff_ptr_id, eff_ty, eff_rt) = if is_float {
+                    if sc != SC_STORAGE_BUFFER {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3025",
+                            format!("`{name}` on float target requires RWStructuredBuffer element/field"),
+                        ));
+                    }
+                    let u32_ptr = self.emit_struct_buf_word_ptr(&args[0])?.ok_or_else(|| {
+                        err(
+                            self.source_name,
+                            args[0].span,
+                            "X3025",
+                            format!("`{name}` on float target must address a RWStructuredBuffer element or field"),
+                        )
+                    })?;
+                    (u32_ptr, Ty::Scalar(ScalarTy::Uint), self.spv.t_u32)
+                } else {
+                    (ptr_id, ty.clone(), self.spv_type(&ty, false)?)
+                };
                 let rhs = self.emit_expr(&args[1])?;
-                let rv = self.coerce_val(rhs, &ty, args[1].span)?;
+                let rv = if is_float {
+                    let rf = self.coerce_val(rhs, &Ty::Scalar(ScalarTy::Float), args[1].span)?;
+                    let ru = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, ru, rf.id]);
+                    Val {
+                        id: ru,
+                        ty: Ty::Scalar(ScalarTy::Uint),
+                    }
+                } else {
+                    self.coerce_val(rhs, &eff_ty, args[1].span)?
+                };
                 let scope_val = if matches!(sc, SC_WORKGROUP | SC_TASK_PAYLOAD_WORKGROUP_EXT) {
                     SCOPE_WORKGROUP
                 } else {
@@ -7684,21 +8808,47 @@ impl<'a> Compiler<'a> {
                 };
                 let scope_id = self.spv.const_u32(scope_val);
                 let sem_id = self.spv.const_u32(0);
-                let is_signed = matches!(ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Int64));
-                let rt = self.spv_type(&ty, false)?;
+                let is_signed = matches!(
+                    eff_ty.scalar_kind(),
+                    Some(ScalarTy::Int | ScalarTy::Int64 | ScalarTy::Int16)
+                );
                 let old = self.spv.alloc();
                 if is_cmp_store || is_cmp_exch {
                     let nv_raw = self.emit_expr(&args[2])?;
-                    let nv = self.coerce_val(nv_raw, &ty, args[2].span)?;
+                    let nv = if is_float {
+                        let nf =
+                            self.coerce_val(nv_raw, &Ty::Scalar(ScalarTy::Float), args[2].span)?;
+                        let nu = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, nu, nf.id]);
+                        Val {
+                            id: nu,
+                            ty: Ty::Scalar(ScalarTy::Uint),
+                        }
+                    } else {
+                        self.coerce_val(nv_raw, &eff_ty, args[2].span)?
+                    };
                     push_inst(
                         &mut self.fn_body,
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        &[rt, old, ptr_id, scope_id, sem_id, sem_id, nv.id, rv.id],
+                        &[
+                            eff_rt, old, eff_ptr_id, scope_id, sem_id, sem_id, nv.id, rv.id,
+                        ],
                     );
                     if is_cmp_exch {
                         if let Some(orig_e) = args.get(3) {
+                            let old_val = if is_float {
+                                let old_f = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_BITCAST,
+                                    &[self.spv.t_f32, old_f, old],
+                                );
+                                Val { id: old_f, ty }
+                            } else {
+                                Val { id: old, ty }
+                            };
                             let ol = self.emit_lvalue(orig_e)?;
-                            self.store_lvalue(&ol, Val { id: old, ty }, orig_e.span)?;
+                            self.store_lvalue(&ol, old_val, orig_e.span)?;
                         }
                     }
                 } else {
@@ -7726,11 +8876,18 @@ impl<'a> Compiler<'a> {
                     push_inst(
                         &mut self.fn_body,
                         opc,
-                        &[rt, old, ptr_id, scope_id, sem_id, rv.id],
+                        &[eff_rt, old, eff_ptr_id, scope_id, sem_id, rv.id],
                     );
                     if let Some(orig_e) = args.get(2) {
+                        let old_val = if is_float {
+                            let old_f = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_f32, old_f, old]);
+                            Val { id: old_f, ty }
+                        } else {
+                            Val { id: old, ty }
+                        };
                         let ol = self.emit_lvalue(orig_e)?;
-                        self.store_lvalue(&ol, Val { id: old, ty }, orig_e.span)?;
+                        self.store_lvalue(&ol, old_val, orig_e.span)?;
                     }
                 }
                 Ok(void_val)
@@ -8532,10 +9689,29 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
+        let needs_flag = fn_needs_return_flag(&fdecl.body);
+        let ret_flag = if needs_flag {
+            let fp = self.alloc_local_var(&Ty::Scalar(ScalarTy::Bool))?;
+            let c_false = self.spv.const_bool(false);
+            push_inst(&mut self.fn_body, OP_STORE, &[fp, c_false]);
+            fp
+        } else {
+            0
+        };
         let merge_lbl = self.spv.alloc();
-        let prev_ret =
-            self.inline_ret_slot
-                .replace((ret_ptr.unwrap_or(0), fdecl.ret_ty.clone(), merge_lbl));
+        let prev_ret = self.inline_ret_slot.replace(InlineRetCtx {
+            ret_ptr: ret_ptr.unwrap_or(0),
+            ret_ty: fdecl.ret_ty.clone(),
+            ret_flag,
+            needs_flag,
+            merge_lbl,
+        });
+        let saved_cf = std::mem::take(&mut self.cf_stack);
+        let saved_unwind = std::mem::take(&mut self.inline_unwind_stack);
+        let saved_sel = self.cur_sel_merge_lbl;
+        let saved_reached = self.sel_merge_reached;
+        self.cur_sel_merge_lbl = 0;
+        self.sel_merge_reached = false;
         self.inline_depth += 1;
         self.scopes.push(BTreeMap::new());
         self.res_alias_scopes.push(res_aliases);
@@ -8556,12 +9732,7 @@ impl<'a> Compiler<'a> {
         push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
         push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
         self.terminated = false;
-        for st in &fdecl.body {
-            if self.terminated {
-                break;
-            }
-            self.emit_stmt(st)?;
-        }
+        self.emit_stmt_list(&fdecl.body)?;
         if !self.terminated {
             push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
         }
@@ -8570,6 +9741,10 @@ impl<'a> Compiler<'a> {
         self.res_alias_scopes.pop();
         self.scopes.pop();
         self.inline_depth -= 1;
+        self.sel_merge_reached = saved_reached;
+        self.cur_sel_merge_lbl = saved_sel;
+        self.inline_unwind_stack = saved_unwind;
+        self.cf_stack = saved_cf;
         self.inline_ret_slot = prev_ret;
 
         for (ptr, pty, dst_lv, aspan) in out_bindings {
@@ -8642,6 +9817,12 @@ impl<'a> Compiler<'a> {
             (ScalarTy::Uint64, 4) => self.spv.const_u64(1),
             (ScalarTy::Uint64, 1) => self.spv.const_u64(u64::MAX),
             (ScalarTy::Uint64, _) => self.spv.const_u64(0),
+            (ScalarTy::Int16, 4) => self.spv.const_i16(1),
+            (ScalarTy::Int16, 1) => self.spv.const_i16(-1),
+            (ScalarTy::Int16, _) => self.spv.const_i16(0),
+            (ScalarTy::Uint16, 4) => self.spv.const_u16(1),
+            (ScalarTy::Uint16, 1) => self.spv.const_u16(u16::MAX),
+            (ScalarTy::Uint16, _) => self.spv.const_u16(0),
             (ScalarTy::Int, 4) => self.spv.const_i32(1),
             (ScalarTy::Int, 1) => self.spv.const_i32(-1),
             (ScalarTy::Int, _) => self.spv.const_i32(0),

@@ -16,6 +16,8 @@ impl Span {
 pub(crate) enum ScalarTy {
     Void,
     Bool,
+    Int16,
+    Uint16,
     Int,
     Uint,
     Int64,

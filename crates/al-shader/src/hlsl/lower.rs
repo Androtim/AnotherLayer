@@ -166,8 +166,8 @@ pub(crate) fn sm5_res_ret_info(elem_ty: &Ty, norm: NormKind) -> (u32, u32) {
     let code = match (norm, elem_ty.scalar_kind().unwrap_or(ScalarTy::Float)) {
         (NormKind::Unorm, ScalarTy::Float) => 1u32, // D3D10_RETURN_TYPE_UNORM
         (NormKind::Snorm, ScalarTy::Float) => 2u32, // D3D10_RETURN_TYPE_SNORM
-        (_, ScalarTy::Int) => 3u32,
-        (_, ScalarTy::Uint) => 4u32,
+        (_, ScalarTy::Int | ScalarTy::Int16) => 3u32,
+        (_, ScalarTy::Uint | ScalarTy::Uint16) => 4u32,
         _ => 5u32,
     };
     let word = code | (code << 4) | (code << 8) | (code << 12);
@@ -285,8 +285,12 @@ pub(crate) fn f64_reg_mask(ty: &Ty, reg_idx: usize) -> u8 {
 
 pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
     match s {
-        ScalarTy::Uint | ScalarTy::Bool | ScalarTy::Double | ScalarTy::Uint64 => 1,
-        ScalarTy::Int | ScalarTy::Int64 => 2,
+        ScalarTy::Uint
+        | ScalarTy::Uint16
+        | ScalarTy::Bool
+        | ScalarTy::Double
+        | ScalarTy::Uint64 => 1,
+        ScalarTy::Int | ScalarTy::Int16 | ScalarTy::Int64 => 2,
         ScalarTy::Float | ScalarTy::Void => 3,
     }
 }
@@ -359,8 +363,8 @@ pub(crate) fn peel_typed_descriptor_heap(expr: &Expr) -> Option<(&Ty, &'static s
 fn bindless_ty_suffix(ty: &Ty) -> String {
     match ty {
         Ty::Scalar(ScalarTy::Float) => "f".to_owned(),
-        Ty::Scalar(ScalarTy::Int) => "i".to_owned(),
-        Ty::Scalar(ScalarTy::Uint) => "u".to_owned(),
+        Ty::Scalar(ScalarTy::Int | ScalarTy::Int16) => "i".to_owned(),
+        Ty::Scalar(ScalarTy::Uint | ScalarTy::Uint16) => "u".to_owned(),
         Ty::Scalar(ScalarTy::Bool) => "b".to_owned(),
         Ty::Scalar(ScalarTy::Double) => "d".to_owned(),
         Ty::Scalar(ScalarTy::Void) => "v".to_owned(),
@@ -3126,7 +3130,17 @@ impl<'a> Lowerer<'a> {
             );
         };
 
-        match (from_s, to_s) {
+        let eff_from = match from_s {
+            ScalarTy::Int16 => ScalarTy::Int,
+            ScalarTy::Uint16 => ScalarTy::Uint,
+            other => other,
+        };
+        let eff_to = match to_s {
+            ScalarTy::Int16 => ScalarTy::Int,
+            ScalarTy::Uint16 => ScalarTy::Uint,
+            other => other,
+        };
+        match (eff_from, eff_to) {
             // 64-bit integer <-> 64-bit integer (same width bit-preserving)
             (ScalarTy::Int64, ScalarTy::Uint64) | (ScalarTy::Uint64, ScalarTy::Int64) => {
                 emit_u2(&mut self.sm5, OP_MOV, d_tmp, 0x3, s_tmp);
@@ -3290,6 +3304,39 @@ impl<'a> Lowerer<'a> {
                 &[Op::dst_r(dst_r, dst_mask), Op::src_r(d_tmp, swz)],
             );
         } else {
+            if to_s == ScalarTy::Uint16 {
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d_tmp, 0x1),
+                        Op::src_r(d_tmp, [0; 4]),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+            } else if to_s == ScalarTy::Int16 {
+                self.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d_tmp, 0x1),
+                        Op::src_r(d_tmp, [0; 4]),
+                        Op::imm1(16),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d_tmp, 0x1),
+                        Op::src_r(d_tmp, [0; 4]),
+                        Op::imm1(16),
+                    ],
+                );
+            }
             self.sm5.emit_body(
                 OP_MOV,
                 false,
@@ -3320,7 +3367,17 @@ impl<'a> Lowerer<'a> {
             );
             return Ok(());
         }
-        match (from_s, to_s) {
+        let eff_from = match from_s {
+            ScalarTy::Int16 => ScalarTy::Int,
+            ScalarTy::Uint16 => ScalarTy::Uint,
+            other => other,
+        };
+        let eff_to = match to_s {
+            ScalarTy::Int16 => ScalarTy::Int,
+            ScalarTy::Uint16 => ScalarTy::Uint,
+            other => other,
+        };
+        match (eff_from, eff_to) {
             (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Int | ScalarTy::Uint) => {
                 self.sm5.emit_body(
                     OP_MOV,
@@ -3419,6 +3476,40 @@ impl<'a> Lowerer<'a> {
                 ));
             }
         }
+        // Apply exact 16-bit wrap/sign-extension in 32-bit SM5 registers.
+        if to_s == ScalarTy::Uint16 {
+            self.sm5.emit_body(
+                OP_AND,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst_r, mask),
+                    Op::src_r(dst_r, [0, 1, 2, 3]),
+                    Op::imm1(0xFFFF),
+                ],
+            );
+        } else if to_s == ScalarTy::Int16 {
+            self.sm5.emit_body(
+                OP_ISHL,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst_r, mask),
+                    Op::src_r(dst_r, [0, 1, 2, 3]),
+                    Op::imm1(16),
+                ],
+            );
+            self.sm5.emit_body(
+                OP_ISHR,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst_r, mask),
+                    Op::src_r(dst_r, [0, 1, 2, 3]),
+                    Op::imm1(16),
+                ],
+            );
+        }
         Ok(())
     }
 
@@ -3436,6 +3527,8 @@ impl<'a> Lowerer<'a> {
             (ScalarTy::Int64, _) | (_, ScalarTy::Int64) => ScalarTy::Int64,
             (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
             (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
+            (ScalarTy::Uint16, _) | (_, ScalarTy::Uint16) => ScalarTy::Uint16,
+            (ScalarTy::Int16, _) | (_, ScalarTy::Int16) => ScalarTy::Int16,
             (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
             _ => ScalarTy::Float,
         };
@@ -8937,7 +9030,7 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Mul, ScalarTy::Float) => {
                     self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Mul, ScalarTy::Int) => {
+                (BinaryOp::Mul, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5
                         .emit_body(OP_IMUL, false, false, &[Op::null(), dst, sa, sb]);
                 }
@@ -8948,15 +9041,15 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Div, ScalarTy::Float) => {
                     self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Div, ScalarTy::Uint) => {
+                (BinaryOp::Div, ScalarTy::Uint | ScalarTy::Uint16) => {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[dst, Op::null(), sa, sb]);
                 }
-                (BinaryOp::Rem, ScalarTy::Uint) => {
+                (BinaryOp::Rem, ScalarTy::Uint | ScalarTy::Uint16) => {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
                 }
-                (BinaryOp::Div | BinaryOp::Rem, ScalarTy::Int) => {
+                (BinaryOp::Div | BinaryOp::Rem, ScalarTy::Int | ScalarTy::Int16) => {
                     self.emit_signed_idiv_irem(op == BinaryOp::Div, mask, d, ra, rb);
                 }
                 (BinaryOp::Rem, ScalarTy::Float) => {
@@ -8979,7 +9072,7 @@ impl<'a> Lowerer<'a> {
                     self.free_regs(&[q]);
                 }
                 (BinaryOp::Shl, _) => self.sm5.emit_body(OP_ISHL, false, false, &[dst, sa, sb]),
-                (BinaryOp::Shr, ScalarTy::Int) => {
+                (BinaryOp::Shr, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_ISHR, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Shr, _) => self.sm5.emit_body(OP_USHR, false, false, &[dst, sa, sb]),
@@ -9004,16 +9097,16 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Ne, ScalarTy::Float) => {
                     self.sm5.emit_body(OP_NE, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Lt, ScalarTy::Int) => {
+                (BinaryOp::Lt, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_ILT, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Gt, ScalarTy::Int) => {
+                (BinaryOp::Gt, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_ILT, false, false, &[dst, sb, sa])
                 }
-                (BinaryOp::Ge, ScalarTy::Int) => {
+                (BinaryOp::Ge, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_IGE, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Le, ScalarTy::Int) => {
+                (BinaryOp::Le, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_IGE, false, false, &[dst, sb, sa])
                 }
                 (BinaryOp::Lt, _) => self.sm5.emit_body(OP_ULT, false, false, &[dst, sa, sb]),
@@ -10446,7 +10539,7 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Mul, ScalarTy::Float) => {
                     self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Mul, ScalarTy::Int) => {
+                (BinaryOp::Mul, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5
                         .emit_body(OP_IMUL, false, false, &[Op::null(), dst, sa, sb]);
                 }
@@ -10457,11 +10550,11 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Div, ScalarTy::Float) => {
                     self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Div, ScalarTy::Uint) => {
+                (BinaryOp::Div, ScalarTy::Uint | ScalarTy::Uint16) => {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[dst, Op::null(), sa, sb]);
                 }
-                (BinaryOp::Rem, ScalarTy::Uint) => {
+                (BinaryOp::Rem, ScalarTy::Uint | ScalarTy::Uint16) => {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
                 }
@@ -10488,7 +10581,7 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::BitOr, _) => self.sm5.emit_body(OP_OR, false, false, &[dst, sa, sb]),
                 (BinaryOp::BitXor, _) => self.sm5.emit_body(OP_XOR, false, false, &[dst, sa, sb]),
                 (BinaryOp::Shl, _) => self.sm5.emit_body(OP_ISHL, false, false, &[dst, sa, sb]),
-                (BinaryOp::Shr, ScalarTy::Int) => {
+                (BinaryOp::Shr, ScalarTy::Int | ScalarTy::Int16) => {
                     self.sm5.emit_body(OP_ISHR, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Shr, _) => self.sm5.emit_body(OP_USHR, false, false, &[dst, sa, sb]),

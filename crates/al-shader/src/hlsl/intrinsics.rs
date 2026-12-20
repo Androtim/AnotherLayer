@@ -1948,7 +1948,7 @@ pub(crate) fn eval_builtin_call(
                             ],
                         );
                     }
-                    ScalarTy::Int => {
+                    ScalarTy::Int | ScalarTy::Int16 => {
                         let nr = l.alloc_temp();
                         l.sm5.emit_body(
                             OP_INEG,
@@ -2481,7 +2481,7 @@ pub(crate) fn eval_builtin_call(
                         ],
                     );
                 }
-                ScalarTy::Int => {
+                ScalarTy::Int | ScalarTy::Int16 => {
                     l.sm5.emit_body(
                         OP_ILT,
                         false,
@@ -2503,7 +2503,7 @@ pub(crate) fn eval_builtin_call(
                         ],
                     );
                 }
-                ScalarTy::Uint | ScalarTy::Bool => {
+                ScalarTy::Uint | ScalarTy::Uint16 | ScalarTy::Bool => {
                     l.sm5.emit_body(
                         OP_INE,
                         false,
@@ -5519,7 +5519,11 @@ fn emit_interlocked_op(
         args.len() == 2
     };
 
-    let is_signed = matches!(elem_ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Int64));
+    let is_float = elem_ty.scalar_kind() == Some(ScalarTy::Float);
+    let is_signed = matches!(
+        elem_ty.scalar_kind(),
+        Some(ScalarTy::Int | ScalarTy::Int64 | ScalarTy::Int16)
+    );
     let val_ty = if is_64 {
         if is_signed {
             Ty::Scalar(ScalarTy::Int64)
@@ -5533,14 +5537,27 @@ fn emit_interlocked_op(
     };
     let val_mask = if is_64 { 0x3 } else { 0x1 };
     let val_swiz = if is_64 { [0, 1, 0, 1] } else { [0, 0, 0, 0] };
+    // For float targets in HLSL Interlocked* ops, reinterpret float bits as uint (asuint/asfloat)
+    // rather than performing a numeric float-to-uint conversion.
+    let coerce_ty = if is_float && !is_64 {
+        Ty::Scalar(ScalarTy::Float)
+    } else {
+        val_ty.clone()
+    };
     let v0_raw = l.eval_expr(&args[0])?;
-    let v0 = l.cast_val(&v0_raw, &val_ty, args[0].span)?;
+    let mut v0 = l.cast_val(&v0_raw, &coerce_ty, args[0].span)?;
     l.free_val(&v0_raw);
+    if is_float && !is_64 {
+        v0.ty = val_ty.clone();
+    }
 
     let v1_opt = if is_cmp_store || is_cmp_exch {
         let v1_raw = l.eval_expr(&args[1])?;
-        let v1 = l.cast_val(&v1_raw, &val_ty, args[1].span)?;
+        let mut v1 = l.cast_val(&v1_raw, &coerce_ty, args[1].span)?;
         l.free_val(&v1_raw);
+        if is_float && !is_64 {
+            v1.ty = val_ty.clone();
+        }
         Some(v1)
     } else {
         None
@@ -5606,7 +5623,11 @@ fn emit_interlocked_op(
         let orig_idx = if is_cmp_exch { 2 } else { 1 };
         let orig_lv = l.resolve_lvalue(&args[orig_idx])?;
         let orig_val = Val {
-            ty: val_ty,
+            ty: if is_float && !is_64 {
+                Ty::Scalar(ScalarTy::Float)
+            } else {
+                val_ty
+            },
             regs: vec![orig_tmp],
         };
         l.write_lvalue(orig_lv, &orig_val, args[orig_idx].span)?;
