@@ -223,6 +223,18 @@ pub struct GodotBatch3RuntimeHooks {
     pub sync_pointer_lock: fn(),
 }
 
+/// Optional callback resolving a window's cumulative screen-space client origin `(x, y)`.
+pub type ScreenOriginHookFn = fn(u64) -> Option<(i32, i32)>;
+
+static ACTIVE_SCREEN_ORIGIN_HOOK: RwLock<Option<ScreenOriginHookFn>> = RwLock::new(None);
+
+/// Installs or clears the optional screen-origin lookup hook for child window hierarchies.
+pub fn set_screen_origin_hook(hook: Option<ScreenOriginHookFn>) {
+    *ACTIVE_SCREEN_ORIGIN_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
 static ACTIVE_RUNTIME_HOOKS: RwLock<Option<&'static GodotBatch3RuntimeHooks>> = RwLock::new(None);
 
 /// Installs or clears active runtime hooks for `godot_batch3`.
@@ -2105,6 +2117,20 @@ impl GodotBatch3State {
         1
     }
 
+    /// Returns the cumulative screen-space client origin `(x, y)` for `hwnd`, if known.
+    #[must_use]
+    pub fn window_screen_origin(&self, hwnd: u64) -> Option<(i32, i32)> {
+        let hook = *ACTIVE_SCREEN_ORIGIN_HOOK
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(f) = hook {
+            if let Some(origin) = f(hwnd) {
+                return Some(origin);
+            }
+        }
+        self.window_rect_for(hwnd).map(|r| (r[0], r[1]))
+    }
+
     /// `ScreenToClient` converting screen coordinates in `*lp_point` relative to `hwnd`'s origin.
     ///
     /// # Safety
@@ -2116,13 +2142,13 @@ impl GodotBatch3State {
             return 0;
         }
         let h = hwnd as usize as u64;
-        let Some(rect) = self.window_rect_for(h) else {
+        let Some((ox, oy)) = self.window_screen_origin(h) else {
             self.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         };
         let mut pt = unsafe { ptr::read_unaligned(lp_point) };
-        pt[0] = pt[0].saturating_sub(rect[0]);
-        pt[1] = pt[1].saturating_sub(rect[1]);
+        pt[0] = pt[0].saturating_sub(ox);
+        pt[1] = pt[1].saturating_sub(oy);
         unsafe { ptr::write_unaligned(lp_point, pt) };
         self.set_last_error(0);
         1

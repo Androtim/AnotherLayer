@@ -13630,6 +13630,33 @@ unsafe extern "win64" fn hle_def_window_proc_w(
             al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(hwnd as u64, w, h);
         }
     }
+    if msg == 0x0047 && lparam != 0 {
+        // WM_WINDOWPOSCHANGED: per Win32 DefWindowProc contract, emit WM_MOVE / WM_SIZE.
+        let wp = ptr::read_unaligned(lparam as usize as *const Win64WindowPos);
+        let h = hwnd as usize as u64;
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let wndproc = env
+                .hwnd_procs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .copied()
+                .unwrap_or(0);
+            if wndproc != 0 {
+                let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+                    std::mem::transmute(wndproc);
+                if (wp.flags & 0x0002) == 0 {
+                    let pos_lp = (((wp.y as u16 as u32) << 16) | (wp.x as u16 as u32)) as i64;
+                    let _ = proc_fn(h, 0x0003, 0, pos_lp); // WM_MOVE
+                }
+                if (wp.flags & 0x0001) == 0 && wp.cx >= 0 && wp.cy >= 0 {
+                    let sz_lp = (((wp.cy as u16 as u32) << 16) | (wp.cx as u16 as u32)) as i64;
+                    let _ = proc_fn(h, WM_SIZE, 0, sz_lp);
+                }
+            }
+        }
+        return 0;
+    }
     if msg == WM_CLOSE {
         let _ = hle_destroy_window(hwnd);
         return 0;
@@ -13781,6 +13808,10 @@ unsafe fn send_message_impl(
         .get(&h)
         .copied()
         .unwrap_or(0);
+    let os_comctl = &al_hle::win64_os_ext::default_os_ext().comctl_comdlg_imm;
+    if os_comctl.has_subclass(h) && !os_comctl.in_subclass_dispatch(h) {
+        return os_comctl.def_subclass_proc(hwnd, msg, wparam as usize, lparam as isize);
+    }
     if wndproc != 0 {
         let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
             std::mem::transmute(wndproc);
@@ -13812,6 +13843,92 @@ unsafe fn send_message_impl(
                     text,
                 );
             }
+            return 1;
+        }
+        0x000D => {
+            // WM_GETTEXT
+            let cap = wparam as usize;
+            let dst = lparam as usize;
+            if cap == 0 || dst < 0x10000 {
+                return 0;
+            }
+            let text = al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .window_title(h)
+                .or_else(|| env.windows.window_state(h).map(|s| s.title))
+                .unwrap_or_default();
+            if wide {
+                let u16s: Vec<u16> = text.encode_utf16().collect();
+                let n = u16s.len().min(cap.saturating_sub(1));
+                let out = dst as *mut u16;
+                for (i, ch) in u16s.iter().take(n).enumerate() {
+                    ptr::write_unaligned(out.add(i), *ch);
+                }
+                ptr::write_unaligned(out.add(n), 0);
+                return n as isize;
+            } else {
+                let bytes = text.as_bytes();
+                let n = bytes.len().min(cap.saturating_sub(1));
+                let out = dst as *mut u8;
+                ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+                ptr::write_unaligned(out.add(n), 0);
+                return n as isize;
+            }
+        }
+        0x000E => {
+            // WM_GETTEXTLENGTH
+            let text = al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .window_title(h)
+                .or_else(|| env.windows.window_state(h).map(|s| s.title))
+                .unwrap_or_default();
+            return if wide {
+                text.encode_utf16().count() as isize
+            } else {
+                text.len() as isize
+            };
+        }
+        0x1001 => {
+            // DTM_GETSYSTEMTIME (returns GDT_VALID = 0)
+            let dst = lparam as usize;
+            if dst >= 0x10000 {
+                if let Some(st_bytes) = linux_datetime_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&h)
+                    .copied()
+                {
+                    ptr::write_unaligned(dst as *mut [u16; 8], st_bytes);
+                } else {
+                    ptr::write_unaligned(dst as *mut [u16; 8], [2026, 12, 0, 20, 12, 0, 0, 0]);
+                }
+            }
+            return 0;
+        }
+        0x1002 => {
+            // DTM_SETSYSTEMTIME (GDT_VALID = 0)
+            let src = lparam as usize;
+            if wparam == 0 && src >= 0x10000 {
+                let st_vals = ptr::read_unaligned(src as *const [u16; 8]);
+                linux_datetime_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(h, st_vals);
+                let style = env.windows.window_state(h).map_or(0u32, |s| s.style);
+                let is_time = (style & 0x000F) == 0x0009; // DTS_TIMEFORMAT
+                let text = if is_time {
+                    format!("{:02}:{:02}:{:02}", st_vals[4], st_vals[5], st_vals[6])
+                } else {
+                    format!("{:04}-{:02}-{:02}", st_vals[0], st_vals[1], st_vals[3])
+                };
+                al_hle::win64_os_ext::default_os_ext()
+                    .godot_user32_batch6
+                    .note_window_text(h, &text);
+            }
+            return 1;
+        }
+        0x1005 | 0x1032 => {
+            // DTM_SETFORMATA / DTM_SETFORMATW
             return 1;
         }
         0x00F0 => {
@@ -14277,16 +14394,17 @@ unsafe extern "win64" fn hle_get_window_rect(hwnd: *mut c_void, rect: *mut [i32;
     if hle_get_client_rect(hwnd, rect) == 0 {
         return 0;
     }
-    if let Some(tracked) = al_hle::win64_os_ext::default_os_ext()
+    let h = hwnd as usize as u64;
+    if let Some((ox, oy)) = al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
-        .window_rect_for(hwnd as usize as u64)
+        .window_screen_origin(h)
     {
         let client = *rect;
         *rect = [
-            tracked[0],
-            tracked[1],
-            tracked[0].saturating_add(client[2]),
-            tracked[1].saturating_add(client[3]),
+            ox,
+            oy,
+            ox.saturating_add(client[2]),
+            oy.saturating_add(client[3]),
         ];
     }
     1
@@ -14409,9 +14527,21 @@ unsafe extern "win64" fn hle_get_window_long_ptr_w(hwnd: *mut c_void, index: i32
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Win64WindowPos {
+    hwnd: u64,
+    hwnd_insert_after: u64,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
 unsafe extern "win64" fn hle_set_window_pos(
     hwnd: *mut c_void,
-    _after: *mut c_void,
+    after: *mut c_void,
     x: i32,
     y: i32,
     cx: i32,
@@ -14435,6 +14565,24 @@ unsafe extern "win64" fn hle_set_window_pos(
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_n_z
         .note_window_pos(h, x, y, cx, cy, flags);
+    if h != 0 && ((flags & 0x0001) == 0 || (flags & 0x0002) == 0) {
+        let mut map = linux_child_windows()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for list in map.values_mut() {
+            if let Some(entry) = list.iter_mut().find(|c| c.hwnd == h) {
+                if (flags & 0x0002) == 0 {
+                    entry.x = x;
+                    entry.y = y;
+                }
+                if (flags & 0x0001) == 0 && cx >= 0 && cy >= 0 {
+                    entry.w = cx;
+                    entry.h = cy;
+                }
+                break;
+            }
+        }
+    }
     if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
         if let Some(env) = LinuxExecEnv::get_env() {
             if env
@@ -14445,6 +14593,43 @@ unsafe extern "win64" fn hle_set_window_pos(
                 al_hle::win64_os_ext::wgl_linux_bridge::notify_window_resized(
                     h, cx as u32, cy as u32,
                 );
+            }
+        }
+    }
+    if h != 0 && ((flags & 0x0001) == 0 || (flags & 0x0002) == 0) {
+        let should_dispatch = LinuxExecEnv::get_env().is_some_and(|env| {
+            env.windows.window_state(h).is_some_and(|s| !s.destroyed)
+                && (env
+                    .hwnd_procs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&h)
+                    .copied()
+                    .unwrap_or(0)
+                    != 0
+                    || al_hle::win64_os_ext::default_os_ext()
+                        .comctl_comdlg_imm
+                        .has_subclass(h))
+        });
+        if should_dispatch {
+            thread_local! {
+                static SWP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let depth = SWP_DEPTH.with(|d| d.get());
+            if depth < 16 {
+                let wp = Win64WindowPos {
+                    hwnd: h,
+                    hwnd_insert_after: after as usize as u64,
+                    x,
+                    y,
+                    cx,
+                    cy,
+                    flags,
+                };
+                SWP_DEPTH.with(|d| d.set(depth + 1));
+                let _ =
+                    send_message_impl(hwnd, 0x0047, 0, &wp as *const Win64WindowPos as i64, true);
+                SWP_DEPTH.with(|d| d.set(depth));
             }
         }
     }
@@ -15154,6 +15339,53 @@ fn linux_updown_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxU
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn linux_datetime_states() -> &'static Mutex<std::collections::HashMap<u64, [u16; 8]>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, [u16; 8]>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_screen_origin(hwnd: u64) -> Option<(i32, i32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    let map = linux_child_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cur = hwnd;
+    let mut sx = 0i32;
+    let mut sy = 0i32;
+    let mut found_any = false;
+    for _ in 0..16 {
+        let mut parent_hit: Option<(u64, i32, i32)> = None;
+        for (&parent_k, list) in map.iter() {
+            if let Some(c) = list.iter().find(|entry| entry.hwnd == cur) {
+                parent_hit = Some((parent_k, c.x, c.y));
+                break;
+            }
+        }
+        let (dx, dy) = if let Some([l, t, _, _]) = os_ext.godot_batch3.window_rect_for(cur) {
+            found_any = true;
+            (l, t)
+        } else if let Some((_, cx, cy)) = parent_hit {
+            found_any = true;
+            (cx, cy)
+        } else {
+            break;
+        };
+        sx = sx.saturating_add(dx);
+        sy = sy.saturating_add(dy);
+        let Some((parent_k, _, _)) = parent_hit else {
+            break;
+        };
+        if parent_k == 0 || parent_k == cur {
+            break;
+        }
+        cur = parent_k;
+    }
+    found_any.then_some((sx, sy))
+}
+
 fn linux_child_windows() -> &'static Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>
 {
     static MAP: OnceLock<Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>> =
@@ -15323,6 +15555,29 @@ fn collect_toplevel_controls_recursive(
                         .filter(|t| !t.is_empty())
                 })
                 .unwrap_or_else(|| c.default_text.clone())
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::TabControl {
+            linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .filter(|s| !s.items.is_empty())
+                .map(|s| {
+                    let sel = s.cur_sel.clamp(0, (s.items.len() - 1) as i32);
+                    format!("{sel}\x1f{}", s.items.join("\x1f"))
+                })
+                .unwrap_or_else(|| c.default_text.clone())
+        } else if cls_lower.contains("sysdatetimepick") {
+            os_ext
+                .godot_user32_batch6
+                .window_title(c.hwnd)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| {
+                    if (c.style & 0x000F) == 0x0009 {
+                        "12:00:00".to_owned()
+                    } else {
+                        "2026-12-20".to_owned()
+                    }
+                })
         } else {
             os_ext
                 .godot_user32_batch6
@@ -15623,6 +15878,7 @@ impl Drop for LinuxDialogHooksGuard {
         al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(None);
         al_hle::win64_os_ext::human_cpp_batch4::set_create_dialog_indirect_hook(None);
         al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(None);
+        al_hle::win64_os_ext::godot_batch3::set_screen_origin_hook(None);
         linux_dialogs()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -15640,6 +15896,10 @@ impl Drop for LinuxDialogHooksGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         linux_updown_states()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_datetime_states()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -23202,6 +23462,7 @@ pub(super) fn run_native_linux64(
     al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(Some(
         linux_apply_defer_window_pos,
     ));
+    al_hle::win64_os_ext::godot_batch3::set_screen_origin_hook(Some(linux_screen_origin));
     let _dialog_hooks_guard = LinuxDialogHooksGuard;
     let _kuser_shared_guard = map_kuser_shared_data();
     let _extended_peb_guard = unsafe { install_extended_peb_params(&peb, &env) };

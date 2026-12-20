@@ -1639,10 +1639,10 @@ win64_abi_fn!(hle_client_to_screen(hwnd: *mut c_void, lp_point: *mut [i32; 2]) -
         return 0;
     }
     let h = hwnd as usize as u64;
-    if let Some(rect) = ctx.godot_batch3.window_rect_for(h) {
+    if let Some((ox, oy)) = ctx.godot_batch3.window_screen_origin(h) {
         let mut pt = unsafe { std::ptr::read_unaligned(lp_point) };
-        pt[0] = pt[0].saturating_add(rect[0]);
-        pt[1] = pt[1].saturating_add(rect[1]);
+        pt[0] = pt[0].saturating_add(ox);
+        pt[1] = pt[1].saturating_add(oy);
         unsafe { std::ptr::write_unaligned(lp_point, pt) };
         ctx.engine_ui.set_last_error(0);
         return 1;

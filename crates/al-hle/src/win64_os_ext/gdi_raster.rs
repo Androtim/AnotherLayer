@@ -809,7 +809,7 @@ impl DialogControlKind {
             }
         } else if lower == "listbox" {
             Self::ListBox
-        } else if lower == "combobox" {
+        } else if lower == "combobox" || lower.contains("sysdatetimepick") {
             Self::ComboBox
         } else if lower == "scrollbar" {
             Self::ScrollBar
@@ -1676,53 +1676,102 @@ fn paint_single_control(
             }
         }
         DialogControlKind::TabControl => {
-            store.fill_rect(hdc, x0, y0 + 20, x1, y1, CLR_BTNFACE);
+            store.fill_rect(hdc, x0, y0 + 22, x1, y1, CLR_BTNFACE);
             draw_edge(
                 store,
                 hdc,
                 x0,
-                y0 + 20,
+                y0 + 22,
                 x1,
                 y1,
                 BDR_RAISEDOUTER | BDR_RAISEDINNER,
                 BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
             );
-            let tab_w = 80.min(w);
-            store.fill_rect(hdc, x0, y0, x0 + tab_w, y0 + 21, CLR_WINDOW);
-            draw_edge(
-                store,
-                hdc,
-                x0,
-                y0,
-                x0 + tab_w,
-                y0 + 21,
-                BDR_RAISEDOUTER | BDR_RAISEDINNER,
-                BF_LEFT | BF_TOP | BF_RIGHT,
-            );
-            if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+            if ctrl.text.contains('\x1f') {
+                let mut parts = ctrl.text.split('\x1f');
+                let cur_sel = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let labels: Vec<&str> = parts.collect();
+                let mut tx = x0 + 2;
+                for (idx, label) in labels.iter().enumerate() {
+                    if tx >= x1 - 4 {
+                        break;
+                    }
+                    let tw = ((label.len() as i32) * 7 + 18).max(48).min(x1 - tx);
+                    let active = idx == cur_sel;
+                    let (ty0, bg) = if active {
+                        (y0, CLR_WINDOW)
+                    } else {
+                        (y0 + 2, CLR_TAB_INACTIVE)
+                    };
+                    store.fill_rect(hdc, tx, ty0, tx + tw, y0 + 23, bg);
+                    draw_edge(
+                        store,
+                        hdc,
+                        tx,
+                        ty0,
+                        tx + tw,
+                        y0 + 23,
+                        BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                        BF_LEFT | BF_TOP | BF_RIGHT,
+                    );
+                    if !label.is_empty() {
+                        draw_text_in_rect(
+                            store,
+                            hdc,
+                            label,
+                            tx + 4,
+                            ty0 + 2,
+                            tx + tw - 4,
+                            y0 + 22,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            CLR_WINDOWTEXT,
+                            bg,
+                            false,
+                        );
+                    }
+                    tx += tw + 2;
+                }
+            } else {
+                let tab_w = 80.min(w);
+                store.fill_rect(hdc, x0, y0, x0 + tab_w, y0 + 23, CLR_WINDOW);
+                draw_edge(
                     store,
                     hdc,
-                    &ctrl.text,
-                    x0 + 4,
-                    y0 + 2,
-                    x0 + tab_w - 4,
-                    y0 + 20,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    CLR_WINDOWTEXT,
-                    CLR_WINDOW,
-                    false,
+                    x0,
+                    y0,
+                    x0 + tab_w,
+                    y0 + 23,
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT,
                 );
-            }
-            if x0 + tab_w + 4 < x1 {
-                store.fill_rect(
-                    hdc,
-                    x0 + tab_w + 2,
-                    y0 + 2,
-                    (x0 + tab_w + 70).min(x1),
-                    y0 + 20,
-                    CLR_TAB_INACTIVE,
-                );
+                if !ctrl.text.is_empty() {
+                    draw_text_in_rect(
+                        store,
+                        hdc,
+                        &ctrl.text,
+                        x0 + 4,
+                        y0 + 2,
+                        x0 + tab_w - 4,
+                        y0 + 22,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        CLR_WINDOWTEXT,
+                        CLR_WINDOW,
+                        false,
+                    );
+                }
+                if x0 + tab_w + 4 < x1 {
+                    store.fill_rect(
+                        hdc,
+                        x0 + tab_w + 2,
+                        y0 + 2,
+                        (x0 + tab_w + 70).min(x1),
+                        y0 + 22,
+                        CLR_TAB_INACTIVE,
+                    );
+                }
             }
         }
         DialogControlKind::ScrollBar => {
@@ -2680,5 +2729,33 @@ mod tests {
         assert_eq!(px[0] & 0x00FF_FFFF, 0);
         store.clear_dc(mem_dc);
         store.clear_dc(win_dc);
+    }
+
+    #[test]
+    fn datetime_picker_and_multi_tab_strip_render() {
+        assert_eq!(
+            DialogControlKind::classify("SysDateTimePick32", 0),
+            DialogControlKind::ComboBox
+        );
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x77_0091_usize;
+        store.clear_dc(hdc);
+        let controls = [DialogPaintControl {
+            id: 1,
+            kind: DialogControlKind::TabControl,
+            text: "0\x1fBasic Controls\x1fNumbers and Lists\x1fData Choosers".to_owned(),
+            x: 8,
+            y: 8,
+            w: 380,
+            h: 160,
+            checked: false,
+            visible: true,
+            multiline: false,
+        }];
+        render_win32_toplevel_surface(store, hdc, "Tabs", &[], 400, 200, &controls);
+        let (w, h, px) = store.snapshot(hdc).expect("tab surface");
+        assert!(w >= 400 && h >= 200);
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00FFFFFF));
+        store.clear_dc(hdc);
     }
 }

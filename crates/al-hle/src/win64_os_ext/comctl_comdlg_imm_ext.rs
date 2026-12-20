@@ -650,6 +650,24 @@ impl ComctlComdlgImmState {
         1
     }
 
+    /// Returns `true` if `hwnd` currently has at least one `SetWindowSubclass` handler registered.
+    pub fn has_subclass(&self, hwnd: u64) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        self.subclasses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(hwnd as usize))
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Returns `true` if the current thread is already inside a subclass dispatch for `hwnd`.
+    pub fn in_subclass_dispatch(&self, hwnd: u64) -> bool {
+        let key = hwnd as usize;
+        SUBCLASS_STACK_FRAMES.with(|frames| frames.borrow().iter().any(|f| f.hwnd == key))
+    }
+
     /// Dispatches a message to the next subclass procedure on `hwnd`.
     ///
     /// # Safety
@@ -3431,5 +3449,18 @@ mod tests {
                 "missing export for {dll}!{sym}"
             );
         }
+    }
+
+    #[test]
+    fn has_subclass_tracks_registration_and_removal() {
+        let st = ComctlComdlgImmState::new();
+        let hwnd = 0x1234_usize as *mut c_void;
+        assert!(!st.has_subclass(0));
+        assert!(!st.has_subclass(hwnd as u64));
+        assert!(!st.in_subclass_dispatch(hwnd as u64));
+        assert_eq!(st.set_window_subclass(hwnd, 0xDEAD_BEEF, 1, 42), 1);
+        assert!(st.has_subclass(hwnd as u64));
+        assert_eq!(st.remove_window_subclass(hwnd, 0xDEAD_BEEF, 1), 1);
+        assert!(!st.has_subclass(hwnd as u64));
     }
 }
