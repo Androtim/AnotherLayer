@@ -1,10 +1,13 @@
 use super::super::{lock_global_os_ext_for_test, lookup_win64_os_export};
 use super::upgrade_tests::{
-    request_accept, switching_protocols, tls_peer, wide, Peer, PeerIo, SERVER_TIMEOUT,
+    accept_retry_connection, header_values, request_accept, switching_protocols, tls_peer, wide,
+    Peer, PeerIo, SERVER_TIMEOUT,
 };
 use super::*;
+use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
 use al_core::{HostCpuFeatures, ProvenanceMetadata, RunKind};
 use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::sync::{mpsc, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,9 +74,11 @@ exports! { Http {
     set_timeouts: (usize, i32, i32, i32, i32) -> i32 = "WinHttpSetTimeouts";
     set_option: (usize, u32, *const c_void, u32) -> i32 = "WinHttpSetOption";
     query_option: (usize, u32, *mut c_void, *mut u32) -> i32 = "WinHttpQueryOption";
+    add_request_headers: (usize, *const u16, u32, u32) -> i32 = "WinHttpAddRequestHeaders";
     send_request: (usize, *const u16, u32, *const c_void, u32, u32, usize) -> i32 = "WinHttpSendRequest";
     receive_response: (usize, *mut c_void) -> i32 = "WinHttpReceiveResponse";
     query_headers: (usize, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32 = "WinHttpQueryHeaders";
+    read_data: (usize, *mut c_void, u32, *mut u32) -> i32 = "WinHttpReadData";
     close_handle: (usize) -> i32 = "WinHttpCloseHandle";
 } }
 
@@ -170,16 +175,35 @@ impl Http {
     }
 
     fn exchange(self, request: usize) {
+        assert_eq!(
+            self.send(request, None),
+            1,
+            "send request: {}",
+            state().last_error()
+        );
+        assert_eq!(self.receive_status(request), 101);
+    }
+
+    fn add_headers(self, request: usize, headers: &str, flags: u32) -> i32 {
+        let headers = wide(headers);
+        // SAFETY: The header block is readable and NUL-terminated.
+        unsafe { (self.add_request_headers)(request, headers.as_ptr(), u32::MAX, flags) }
+    }
+
+    fn send(self, request: usize, headers: Option<&str>) -> i32 {
+        let headers = headers.map(wide);
+        let (header_ptr, len) = headers.as_ref().map_or((ptr::null(), 0), |header| {
+            (header.as_ptr(), header.len() as u32 - 1)
+        });
+        // SAFETY: The optional headers are readable and there is no request body.
+        unsafe { (self.send_request)(request, header_ptr, len, ptr::null(), 0, 0, 0) }
+    }
+
+    fn receive_status(self, request: usize) -> u32 {
         let mut status = 0u32;
         let mut size = 4;
-        // SAFETY: The optional headers and body are absent, and both status outputs are writable.
+        // SAFETY: The reserved pointer is NULL and both status outputs are writable.
         unsafe {
-            assert_eq!(
-                (self.send_request)(request, ptr::null(), 0, ptr::null(), 0, 0, 0),
-                1,
-                "send request: {}",
-                state().last_error()
-            );
             assert_eq!((self.receive_response)(request, ptr::null_mut()), 1);
             assert_eq!(
                 (self.query_headers)(
@@ -193,7 +217,42 @@ impl Http {
                 1
             );
         }
-        assert_eq!((status, size), (101, 4));
+        assert_eq!(size, 4);
+        status
+    }
+
+    fn response_header(self, request: usize, name: &str) -> String {
+        let name = wide(name);
+        let mut value = [0u16; 16];
+        let mut size = size_of_val(&value) as u32;
+        // SAFETY: The name is NUL-terminated and the value and size outputs are writable.
+        let result = unsafe {
+            (self.query_headers)(
+                request,
+                WINHTTP_QUERY_CUSTOM,
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 1, "query response header: {}", state().last_error());
+        String::from_utf16(&value[..size as usize / size_of::<u16>()]).unwrap()
+    }
+
+    fn read_body(self, request: usize, data: &mut [u8]) -> u32 {
+        let mut read = SENTINEL;
+        // SAFETY: The data slice and byte-count output are writable.
+        let result = unsafe {
+            (self.read_data)(
+                request,
+                data.as_mut_ptr().cast(),
+                data.len() as u32,
+                &mut read,
+            )
+        };
+        assert_eq!(result, 1, "read response body: {}", state().last_error());
+        read
     }
 
     fn release(self, handle: usize) {
@@ -354,6 +413,205 @@ fn upgrade(http: Http, ws: Ws, port: u16, secure: bool) -> usize {
     let handle = ws.upgrade(request.request);
     http.release_parent_handles(request);
     handle
+}
+
+#[test]
+fn aeg_f1_win64_add_if_new_preserves_the_only_offer() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        for selected in ["one", "two"] {
+            let tls = secure.then(|| {
+                let (trust, server) = tls_peer();
+                state().enable_loopback_tls(trust);
+                server
+            });
+            let server = Peer::start(tls, move |mut io| {
+                let request = io.read_request();
+                assert_eq!(header_values(&request, "Sec-WebSocket-Protocol"), ["one"]);
+                let mut reply = format!(
+                    "{}Sec-WebSocket-Protocol: {selected}\r\n\r\n",
+                    switching_protocols(&request_accept(&request)),
+                )
+                .into_bytes();
+                if selected == "one" {
+                    reply.extend_from_slice(HI);
+                }
+                io.send(&reply);
+                io.expect_eof();
+            });
+            let request = http.request(server.address.port(), secure);
+            let handle = request.request;
+            assert_eq!(
+                http.add_headers(
+                    handle,
+                    "Sec-WebSocket-Protocol: one\r\n",
+                    WINHTTP_ADDREQ_FLAG_ADD
+                ),
+                1
+            );
+            let duplicate = http.add_headers(
+                handle,
+                "sec-websocket-protocol: two\r\n",
+                WINHTTP_ADDREQ_FLAG_ADD_IF_NEW,
+            );
+            // The mapping to 87 is the local WinHTTP compatibility assumption.
+            assert_eq!(
+                (duplicate, state().last_error()),
+                (0, ERROR_INVALID_PARAMETER)
+            );
+            http.exchange(handle);
+            if selected == "one" {
+                let socket = ws.upgrade(handle);
+                ws.expect(socket, 2, TEXT, b"Hi");
+                http.release(socket);
+            } else {
+                // SAFETY: CompleteUpgrade takes opaque integer values.
+                let socket = unsafe { (ws.complete)(handle, CONTEXT) };
+                assert_eq!(
+                    (socket, state().last_error()),
+                    (0, ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+                );
+                assert_win64_retry_blocked(http, handle, ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+            }
+            http.release_parent_handles(request);
+            server.finish();
+            assert_eq!(state().open_handle_count(), 0);
+        }
+    }
+}
+
+fn assert_win64_retry_blocked(http: Http, request: usize, error: u32) {
+    let result = http.send(request, Some("X-Attempt: forbidden\r\n"));
+    assert_eq!((result, state().last_error()), (0, error));
+}
+
+#[derive(Clone, Copy)]
+enum Win64RetryRead {
+    UntilZero,
+    Exact,
+    Empty204,
+}
+
+#[test]
+fn aeg_f2_win64_retries_same_request_after_refusal() {
+    let _global = Global::acquire();
+    for secure in [false, true] {
+        for read in [
+            Win64RetryRead::UntilZero,
+            Win64RetryRead::Exact,
+            Win64RetryRead::Empty204,
+        ] {
+            check_win64_retry(secure, read);
+        }
+    }
+}
+
+fn check_win64_retry(secure: bool, read: Win64RetryRead) {
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (first_tls, second_tls) = if secure {
+        let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x67);
+        let first = LoopbackTlsServer::new(
+            chain.leaf_priv,
+            chain.leaf_cert.clone(),
+            vec![chain.root_cert.clone()],
+        );
+        let second =
+            LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, vec![chain.root_cert]);
+        state().enable_loopback_tls(chain.trust_store);
+        (Some(first), Some(second))
+    } else {
+        (None, None)
+    };
+    let request = http.request(listener.local_addr().unwrap().port(), secure);
+    let handle = request.request;
+    assert_eq!(
+        http.add_headers(handle, "X-Keep: stays\r\n", WINHTTP_ADDREQ_FLAG_ADD),
+        1
+    );
+    let empty = matches!(read, Win64RetryRead::Empty204);
+    let incorrect = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    thread::scope(|scope| {
+        let (seen, first_request) = mpsc::channel();
+        let (release, respond) = mpsc::channel();
+        let server = scope.spawn(move || {
+            let mut first = accept_retry_connection(&listener).expect("first Win64 request");
+            first.tls = first_tls;
+            let first_head = first.read_request();
+            request_accept(&first_head);
+            assert!(first_head.starts_with("GET /websocket HTTP/1.1\r\n"));
+            assert_eq!(header_values(&first_head, "X-Keep"), ["stays"]);
+            assert_eq!(header_values(&first_head, "X-Attempt"), ["first"]);
+            assert_eq!(header_values(&first_head, "X-First-Only"), ["yes"]);
+            seen.send(()).unwrap();
+            respond.recv_timeout(SERVER_TIMEOUT).unwrap();
+            // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+            if empty {
+                first.send(b"HTTP/1.1 204 No Content\r\nX-Reply: first\r\n\r\n");
+            } else {
+                first.send(
+                    b"HTTP/1.1 403 Forbidden\r\nX-Reply: first\r\nContent-Length: 3\r\n\r\nno!",
+                );
+            }
+            first.expect_eof();
+
+            let mut second = accept_retry_connection(&listener).expect("second Win64 request");
+            second.tls = second_tls;
+            let second_head = second.read_request();
+            let accept = request_accept(&second_head);
+            assert!(second_head.starts_with("GET /websocket HTTP/1.1\r\n"));
+            assert_ne!(
+                header_values(&first_head, "Sec-WebSocket-Key"),
+                header_values(&second_head, "Sec-WebSocket-Key")
+            );
+            assert_eq!(header_values(&second_head, "X-Keep"), ["stays"]);
+            assert_eq!(header_values(&second_head, "X-Attempt"), ["second"]);
+            assert!(header_values(&second_head, "X-First-Only").is_empty());
+            let mut response =
+                format!("{}X-Reply: second\r\n\r\n", switching_protocols(&accept)).into_bytes();
+            response.extend_from_slice(HI);
+            second.send(&response);
+            second.expect_eof();
+        });
+
+        let send =
+            scope.spawn(|| http.send(handle, Some("X-Attempt: first\r\nX-First-Only: yes\r\n")));
+        first_request.recv_timeout(SERVER_TIMEOUT).unwrap();
+        assert_win64_retry_blocked(http, handle, incorrect);
+        release.send(()).unwrap();
+        assert_eq!(send.join().unwrap(), 1);
+        assert_win64_retry_blocked(http, handle, incorrect);
+        assert_eq!(http.receive_status(handle), if empty { 204 } else { 403 });
+        assert_eq!(http.response_header(handle, "X-Reply"), "first");
+        if !empty {
+            let mut body = [0; 3];
+            assert_eq!(http.read_body(handle, &mut body[..1]), 1);
+            assert_win64_retry_blocked(http, handle, incorrect);
+            assert_eq!(http.read_body(handle, &mut body[1..]), 2);
+            assert_eq!(&body, b"no!");
+            if matches!(read, Win64RetryRead::UntilZero) {
+                assert_eq!(http.read_body(handle, &mut body), 0);
+            }
+        }
+
+        let retry = http.send(handle, Some("X-Attempt: second\r\n"));
+        assert_eq!((retry, state().last_error()), (1, ERROR_SUCCESS));
+        assert_eq!(http.receive_status(handle), 101);
+        assert_eq!(http.response_header(handle, "X-Reply"), "second");
+        assert_win64_retry_blocked(http, handle, incorrect);
+        let socket = ws.upgrade(handle);
+        // SAFETY: CompleteUpgrade takes opaque integer values.
+        let repeated = unsafe { (ws.complete)(handle, CONTEXT) };
+        assert_eq!((repeated, state().last_error()), (0, incorrect));
+        http.release_parent_handles(request);
+        assert_win64_retry_blocked(http, handle, ERROR_INVALID_HANDLE);
+        ws.expect(socket, 2, TEXT, b"Hi");
+        http.release(socket);
+        server.join().unwrap();
+    });
+    assert_eq!(state().open_handle_count(), 0);
 }
 
 #[test]

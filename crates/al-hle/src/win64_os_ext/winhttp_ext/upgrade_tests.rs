@@ -69,7 +69,7 @@ impl Drop for Peer {
 
 pub(super) struct PeerIo {
     socket: TcpStream,
-    tls: Option<LoopbackTlsServer>,
+    pub(super) tls: Option<LoopbackTlsServer>,
 }
 
 impl PeerIo {
@@ -350,7 +350,7 @@ fn winhttp_round7_f1_custom_query_does_not_match_a_truncated_field_name() {
     );
 }
 
-fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
+pub(super) fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
     head.lines()
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| name.eq_ignore_ascii_case(field))
@@ -1385,7 +1385,7 @@ fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
     );
 }
 
-fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
+pub(super) fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
     accept_test_connection(listener, || false)
 }
 
