@@ -438,7 +438,7 @@ fn format_http11_request(
         format!("{server_name}:{server_port}")
     };
 
-    let mut header_lines = request_header_fields(&req.headers, send_headers, req.upgrade)?;
+    let mut header_lines = request_header_fields(&req.headers, send_headers)?;
     let upgrade = if req.upgrade {
         // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-3
         if server_name.trim() != server_name
@@ -718,16 +718,19 @@ pub(super) fn check_new_request_headers(
     raw: &str,
 ) -> Result<(), (u32, String)> {
     if flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW == 0 {
-        return Ok(());
+        return validate_request_headers(raw);
     }
-    let mut fields = request_header_fields(stored, None, false)?;
-    apply_request_header_block(&mut fields, flags, raw, false, true)
+    let mut fields = request_header_fields(stored, None)?;
+    apply_request_header_block(&mut fields, flags, raw, true)
+}
+
+pub(super) fn validate_request_headers(raw: &str) -> Result<(), (u32, String)> {
+    request_header_lines(raw).try_for_each(|field| field.map(|_| ()))
 }
 
 fn request_header_fields(
     stored: &[(u32, String)],
     send: Option<&str>,
-    upgrade: bool,
 ) -> Result<Vec<(String, String)>, (u32, String)> {
     let mut fields = Vec::new();
     for (flags, raw) in stored
@@ -736,43 +739,40 @@ fn request_header_fields(
         .chain(send.map(|raw| (0, raw)))
     {
         // Stored ADD_IF_NEW blocks have already passed the duplicate check.
-        apply_request_header_block(&mut fields, flags, raw, upgrade, false)?;
+        apply_request_header_block(&mut fields, flags, raw, false)?;
     }
     Ok(fields)
+}
+
+fn request_header_lines(raw: &str) -> impl Iterator<Item = Result<(&str, &str), (u32, String)>> {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.1
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
+    raw.lines().filter(|line| !line.is_empty()).map(|line| {
+        let invalid = || {
+            (
+                ERROR_INVALID_PARAMETER,
+                "invalid request header field".into(),
+            )
+        };
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        let value = trim_ows(value);
+        if !is_token(name) || !valid_field_value(value) {
+            return Err(invalid());
+        }
+        Ok((name, value))
+    })
 }
 
 fn apply_request_header_block(
     fields: &mut Vec<(String, String)>,
     flags: u32,
     raw: &str,
-    upgrade: bool,
     check_new: bool,
 ) -> Result<(), (u32, String)> {
-    let apply = |line: &str| {
-        if line.is_empty() {
-            return Ok(());
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            if upgrade {
-                return Err(invalid_upgrade_request());
-            }
-            return Ok(());
-        };
-        let name = if upgrade {
-            if !is_token(name) {
-                return Err(invalid_upgrade_request());
-            }
-            name
-        } else {
-            trim_ows(name)
-        };
-        apply_request_header(fields, flags, name, trim_ows(value), check_new)
-    };
-    if upgrade {
-        raw.lines().try_for_each(apply)
-    } else {
-        raw.split(['\r', '\n']).map(trim_ows).try_for_each(apply)
-    }
+    request_header_lines(raw).try_for_each(|field| {
+        let (name, value) = field?;
+        apply_request_header(fields, flags, name, value, check_new)
+    })
 }
 
 fn apply_request_header(

@@ -1477,11 +1477,16 @@ impl WinHttpState {
                         "upgrade requires GET HTTP/1.1 with no body".into(),
                     ));
                 }
-                if req.metadata.upgrade && !complete {
-                    return Err((
-                        ERROR_INVALID_PARAMETER,
-                        "incomplete WebSocket request headers".into(),
-                    ));
+                if !complete {
+                    let detail = if req.metadata.upgrade {
+                        "incomplete WebSocket request headers"
+                    } else {
+                        "incomplete request headers"
+                    };
+                    return Err((ERROR_INVALID_PARAMETER, detail.into()));
+                }
+                if let Some(headers) = send_headers.as_deref() {
+                    transport::validate_request_headers(headers)?;
                 }
                 let request = RequestExchange::from_table(&table, &req.metadata)?;
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
