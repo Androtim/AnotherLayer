@@ -165,6 +165,23 @@ fn winhttp_https_oversized_content_length_is_rejected() {
 }
 
 #[test]
+fn winhttp_round1_f1_rejects_malformed_and_ambiguous_framing() {
+    for fields in [
+        "Content-Length: 3, 0\r\n",
+        "Content-Length: 3,\r\n",
+        "Content-Length: +3\r\n",
+        "Content-Length: 3\u{00a0}\r\n",
+        "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n",
+    ] {
+        let wire = format!("HTTP/1.1 403 Forbidden\r\n{fields}\r\n3\r\nno!\r\n0\r\n\r\n");
+        assert!(
+            parse_http11_response(&mut Cursor::new(wire.as_bytes()), None, false).is_err(),
+            "accepted framing {fields:?}"
+        );
+    }
+}
+
+#[test]
 fn winhttp_interim_100_exposes_only_final_200() {
     let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
     let response = parse_http11_response(&mut Cursor::new(wire), None, false).unwrap();

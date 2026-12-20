@@ -505,26 +505,30 @@ fn parse_http11_response<R: BufRead>(
     }
 
     let remaining = response_budget.map(|budget| budget - (head_budget - heads.limit()));
-    let chunked = response.headers.iter().any(|(name, val)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-    });
-    let length = response
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+    let transfer_encoding = response
         .headers
         .iter()
         .rev()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, val)| val.parse::<usize>());
-    let length = match length {
-        Some(Ok(len)) => Some(len),
-        Some(Err(_)) if remaining.is_some() && !chunked => {
+        .find(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"));
+    let length = if transfer_encoding.is_some() {
+        if response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid response content length",
+                "response combines transfer encoding and content length",
             ));
         }
-        _ => None,
+        None
+    } else {
+        agreed_content_length(&response.headers)?
     };
+    let chunked = transfer_encoding
+        .and_then(|(_, value)| value.rsplit(',').next())
+        .is_some_and(|coding| trim_ows(coding).eq_ignore_ascii_case("chunked"));
     response.body = if chunked {
         read_chunked_body(reader, remaining)?
     } else if let Some(len) = length {
@@ -546,13 +550,47 @@ fn parse_http11_response<R: BufRead>(
     Ok(response)
 }
 
+fn agreed_content_length(headers: &[(String, String)]) -> io::Result<Option<usize>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid response content length",
+        )
+    };
+    let mut length = None;
+    for value in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(trim_ows)
+    {
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let parsed = value.parse::<usize>().map_err(|_| invalid())?;
+        if length
+            .replace(parsed)
+            .is_some_and(|previous| previous != parsed)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting response content lengths",
+            ));
+        }
+    }
+    Ok(length)
+}
+
 fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpResponseData> {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-8
     let mut status_line = Vec::new();
     head.read_until(b'\n', &mut status_line)?;
     let trimmed_status = status_line
         .strip_suffix(b"\r\n")
         .or_else(|| status_line.strip_suffix(b"\n"))
-        .unwrap_or(&status_line);
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "unterminated HTTP status line")
+        })?;
     let mut parts = trimmed_status.splitn(3, |&byte| byte == b' ');
     let version = response_utf8(parts.next().unwrap_or(b"HTTP/1.1"))?.to_owned();
     let status_code = parts
@@ -567,31 +605,28 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = head.read_until(b'\n', &mut line)?;
+        head.read_until(b'\n', &mut line)?;
         if head.limit() == 0 && !matches!(line.as_slice(), b"\r\n" | b"\n") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP response head too large",
             ));
         }
-        if switching && !line.ends_with(b"\r\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unterminated upgrade head",
-            ));
-        }
-        if n == 0 {
-            break;
-        }
-        let trimmed = if switching {
-            line.strip_suffix(b"\r\n").expect("checked CRLF")
-        } else {
-            let end = line
-                .iter()
-                .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-                .map_or(0, |end| end + 1);
-            &line[..end]
-        };
+        let trimmed = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| {
+                if switching {
+                    None
+                } else {
+                    line.strip_suffix(b"\n")
+                }
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unterminated HTTP response head",
+                )
+            })?;
         if trimmed.is_empty() {
             break;
         }
@@ -610,7 +645,11 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
                 ));
             }
             let key = k.trim().to_owned();
-            let val = if switching || matches!(v, Cow::Owned(_)) {
+            let val = if switching
+                || matches!(v, Cow::Owned(_))
+                || key.eq_ignore_ascii_case("content-length")
+                || key.eq_ignore_ascii_case("transfer-encoding")
+            {
                 trim_ows(&v)
             } else {
                 v.trim()
@@ -712,20 +751,20 @@ fn apply_request_header_block(
             }
             return Ok(());
         };
-        let (name, value) = if upgrade {
+        let name = if upgrade {
             if !is_token(name) {
                 return Err(invalid_upgrade_request());
             }
-            (name, trim_ows(value))
+            name
         } else {
-            (name.trim(), value.trim())
+            trim_ows(name)
         };
-        apply_request_header(fields, flags, name, value)
+        apply_request_header(fields, flags, name, trim_ows(value))
     };
     if upgrade {
         raw.lines().try_for_each(apply)
     } else {
-        raw.split(['\r', '\n']).map(str::trim).try_for_each(apply)
+        raw.split(['\r', '\n']).map(trim_ows).try_for_each(apply)
     }
 }
 
@@ -942,6 +981,7 @@ fn invalid_upgrade_request() -> (u32, String) {
     )
 }
 
+// Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.3
 fn trim_ows(value: &str) -> &str {
     value.trim_matches([' ', '\t'])
 }
