@@ -5115,20 +5115,36 @@ impl D3D12ComBridge {
                                     );
                                     match terminal {
                                         D3d12IndirectArgKind::Dispatch => {
-                                            let stride = u64::from(sig.byte_stride.max(12));
-                                            for idx in 0..u64::from((*max_count).max(1)) {
+                                            if count_res_id.is_some_and(|id| id != 0) {
                                                 exec_commands.push(
-                                                    D3d12ExecCommand::DispatchIndirect {
+                                                    D3d12ExecCommand::DispatchIndirectCounted {
                                                         pso_id: pid,
-                                                        bindings: bindings.clone(),
+                                                        bindings,
                                                         arg_buf_id: *arg_res_id,
                                                         arg_offset: arg_offset
-                                                            .saturating_add(
-                                                                idx.saturating_mul(stride),
-                                                            )
                                                             .saturating_add(action_offset),
+                                                        count_buf_id: *count_res_id,
+                                                        count_offset: *count_offset,
+                                                        max_count: *max_count,
+                                                        stride: sig.byte_stride.max(12),
                                                     },
                                                 );
+                                            } else {
+                                                let stride = u64::from(sig.byte_stride.max(12));
+                                                for idx in 0..u64::from((*max_count).max(1)) {
+                                                    exec_commands.push(
+                                                        D3d12ExecCommand::DispatchIndirect {
+                                                            pso_id: pid,
+                                                            bindings: bindings.clone(),
+                                                            arg_buf_id: *arg_res_id,
+                                                            arg_offset: arg_offset
+                                                                .saturating_add(
+                                                                    idx.saturating_mul(stride),
+                                                                )
+                                                                .saturating_add(action_offset),
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
                                         D3d12IndirectArgKind::Draw => {

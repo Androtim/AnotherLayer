@@ -13817,10 +13817,198 @@ unsafe fn send_message_impl(
             std::mem::transmute(wndproc);
         return proc_fn(h, msg, wparam, lparam);
     }
+    dispatch_builtin_control_message(&env, hwnd, msg, wparam, lparam, wide)
+}
+
+fn is_builtin_control_class(class_name: &str) -> bool {
+    let cl = class_name.to_ascii_lowercase();
+    cl.contains("syslistview")
+        || cl.contains("systreeview")
+        || cl.contains("statusbar")
+        || cl.contains("toolbarwindow")
+        || cl.contains("rebarwindow")
+        || cl.contains("comboboxex")
+        || cl.contains("combobox")
+        || cl.contains("listbox")
+        || cl.contains("systabcontrol")
+        || cl.contains("tabctrl")
+        || cl.contains("msctls_updown")
+        || cl.contains("sysdatetimepick")
+        || cl.contains("msctls_progress")
+        || cl.contains("sysheader")
+        || cl == "edit"
+        || cl == "button"
+        || cl == "static"
+        || cl == "scrollbar"
+}
+
+unsafe extern "win64" fn builtin_control_wndproc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    dispatch_builtin_control_message(&env, hwnd, msg, wparam, lparam, true)
+}
+
+fn sanitize_lv_cell(raw: String) -> String {
+    raw.chars()
+        .map(|ch| {
+            if ch == '\x1e' || ch == '\x1f' || ch == '\r' || ch == '\n' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Queries a `SysListView32` parent window via `WM_NOTIFY` `LVN_GETDISPINFOW` (or
+/// `LVN_GETDISPINFOA` fallback) to populate a virtual (`LVS_OWNERDATA`) or
+/// `LPSTR_TEXTCALLBACK` cell on demand.
+#[allow(clippy::too_many_arguments)]
+unsafe fn query_listview_dispinfo_text(
+    env: &LinuxExecEnv,
+    lv_hwnd: u64,
+    parent_hwnd: u64,
+    ctrl_id: u32,
+    row_idx: i32,
+    sub_idx: i32,
+    item_param: isize,
+    prefer_wide: bool,
+) -> Option<String> {
+    const WM_NOTIFY: u32 = 0x004E;
+    const LVN_GETDISPINFOA: u32 = (-150i32) as u32;
+    const LVN_GETDISPINFOW: u32 = (-177i32) as u32;
+    const LVIF_TEXT: u32 = 0x0001;
+    const LVIF_PARAM: u32 = 0x0004;
+    const MAX_CHARS: usize = 512;
+
+    if parent_hwnd == 0 {
+        return None;
+    }
+    let parent_proc = env
+        .hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&parent_hwnd)
+        .copied()
+        .unwrap_or(0);
+    if parent_proc == 0 || parent_proc == builtin_control_wndproc as *const () as usize {
+        return None;
+    }
+
+    thread_local! {
+        static IN_LV_DISPINFO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if IN_LV_DISPINFO.with(|f| f.get()) {
+        return None;
+    }
+    struct ReentryGuard;
+    impl Drop for ReentryGuard {
+        fn drop(&mut self) {
+            IN_LV_DISPINFO.with(|f| f.set(false));
+        }
+    }
+    IN_LV_DISPINFO.with(|f| f.set(true));
+    let _guard = ReentryGuard;
+
+    let try_query = |use_wide: bool| -> Option<String> {
+        let mut nm = [0u8; 128];
+        let mut wbuf = vec![0u16; MAX_CHARS];
+        let mut abuf = vec![0u8; MAX_CHARS];
+        let text_ptr = if use_wide {
+            wbuf.as_mut_ptr() as usize
+        } else {
+            abuf.as_mut_ptr() as usize
+        };
+        let code = if use_wide {
+            LVN_GETDISPINFOW
+        } else {
+            LVN_GETDISPINFOA
+        };
+        let base = nm.as_mut_ptr();
+        // Win64 NMHDR (24 bytes): hwndFrom(0..8), idFrom(8..16), code(16..20), pad(20..24)
+        ptr::write_unaligned(base as *mut u64, lv_hwnd);
+        ptr::write_unaligned(base.add(8) as *mut usize, ctrl_id as usize);
+        ptr::write_unaligned(base.add(16) as *mut u32, code);
+        // Win64 LVITEM (at offset 24): mask(24..28), iItem(28..32), iSubItem(32..36),
+        // state(36..40), stateMask(40..44), pad(44..48), pszText(48..56), cchTextMax(56..60),
+        // iImage(60..64), lParam(64..72).
+        ptr::write_unaligned(base.add(24) as *mut u32, LVIF_TEXT | LVIF_PARAM);
+        ptr::write_unaligned(base.add(28) as *mut i32, row_idx);
+        ptr::write_unaligned(base.add(32) as *mut i32, sub_idx);
+        ptr::write_unaligned(base.add(48) as *mut usize, text_ptr);
+        ptr::write_unaligned(base.add(56) as *mut i32, MAX_CHARS as i32);
+        ptr::write_unaligned(base.add(64) as *mut isize, item_param);
+
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(parent_proc);
+        let _ = proc_fn(parent_hwnd, WM_NOTIFY, ctrl_id as u64, base as usize as i64);
+
+        let out_ptr = ptr::read_unaligned(base.add(48) as *const usize);
+        if out_ptr < 0x10000 || out_ptr == usize::MAX || out_ptr > 0x0000_7FFF_FFFF_FFFF {
+            return None;
+        }
+        let s = if use_wide {
+            read_wstr(out_ptr as *const u16).unwrap_or_default()
+        } else {
+            read_cstr(out_ptr as *const u8).unwrap_or_default()
+        };
+        if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+            eprintln!(
+                "[lv-disp] lv=0x{lv_hwnd:x} parent=0x{parent_hwnd:x} r={row_idx} c={sub_idx} lp=0x{:x} -> {s:?}",
+                item_param as u64
+            );
+        }
+        if s.is_empty() {
+            None
+        } else {
+            Some(sanitize_lv_cell(s))
+        }
+    };
+
+    try_query(prefer_wide)
+}
+
+unsafe fn write_guest_lv_text(dst: usize, cap: i32, text: &str, is_w: bool) {
+    if dst < 0x10000 || dst == usize::MAX || dst > 0x0000_7FFF_FFFF_FFFF || cap <= 0 {
+        return;
+    }
+    let max_n = (cap as usize).saturating_sub(1);
+    if is_w {
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let n = u16s.len().min(max_n);
+        let out = dst as *mut u16;
+        for (i, ch) in u16s.iter().take(n).enumerate() {
+            ptr::write_unaligned(out.add(i), *ch);
+        }
+        ptr::write_unaligned(out.add(n), 0);
+    } else {
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(max_n);
+        let out = dst as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+        ptr::write_unaligned(out.add(n), 0);
+    }
+}
+
+unsafe fn dispatch_builtin_control_message(
+    env: &LinuxExecEnv,
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+    wide: bool,
+) -> isize {
+    let h = hwnd as usize as u64;
     // Built-in Win32 child control message handling (for dialogs & standard controls).
     let parent_and_id = linux_control_parent_and_id(h);
     let read_str = |ptr_raw: usize, is_w: bool| -> String {
-        if ptr_raw < 0x10000 {
+        if ptr_raw < 0x10000 || ptr_raw == usize::MAX || ptr_raw > 0x0000_7FFF_FFFF_FFFF {
             return String::new();
         }
         if is_w {
@@ -13829,6 +14017,20 @@ unsafe fn send_message_impl(
             read_cstr(ptr_raw as *const u8).unwrap_or_default()
         }
     };
+    if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() && (0x1000..0x10C0).contains(&msg)
+    {
+        let cls = env
+            .windows
+            .window_state(h)
+            .map(|s| s.class_name)
+            .unwrap_or_default();
+        if cls.to_ascii_lowercase().contains("syslistview") {
+            eprintln!(
+                "[lv-msg] hwnd=0x{h:x} msg=0x{msg:04x} wp=0x{wparam:x} lp=0x{:x}",
+                lparam as u64
+            );
+        }
+    }
     match msg {
         0x000C => {
             // WM_SETTEXT
@@ -13928,6 +14130,111 @@ unsafe fn send_message_impl(
             return 1;
         }
         0x1005 | 0x1032 => {
+            // Shared message numbers between DTM_FIRST (0x1000) and LVM_FIRST (0x1000):
+            // 0x1005: DTM_SETFORMATA / LVM_GETITEMA
+            // 0x1032: DTM_SETFORMATW / LVM_GETSELECTEDCOUNT
+            if let Some(st) = env.windows.window_state(h) {
+                let cl = st.class_name.to_ascii_lowercase();
+                if cl.contains("syslistview") {
+                    if msg == 0x1032 {
+                        let map = linux_listview_states()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let sel = map.get(&h).map_or(0, |lv| {
+                            lv.item_states
+                                .values()
+                                .filter(|&&s| (s & 0x0002) != 0)
+                                .count()
+                        });
+                        return sel as isize;
+                    }
+                    let raw = lparam as usize;
+                    if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                        let mask = ptr::read_unaligned(raw as *const u32);
+                        let item_idx = ptr::read_unaligned((raw + 4) as *const i32);
+                        let sub_idx = ptr::read_unaligned((raw + 8) as *const i32);
+                        let state_mask = ptr::read_unaligned((raw + 16) as *const u32);
+                        let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                        let cch_max = ptr::read_unaligned((raw + 32) as *const i32);
+                        if item_idx >= 0 && sub_idx >= 0 {
+                            let is_owner_data = (st.style & 0x0000_1000) != 0;
+                            let (item_state, item_lparam, stored_text, need_cb, valid) = {
+                                let map = linux_listview_states()
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(lv) = map.get(&h) {
+                                    let idx = item_idx as usize;
+                                    let use_virt = is_owner_data
+                                        || lv.owner_data
+                                        || (lv.virtual_count > 0 && lv.rows.is_empty());
+                                    if use_virt {
+                                        let st_val = lv.item_states.get(&idx).copied().unwrap_or(0);
+                                        (st_val, 0isize, None, true, idx < lv.virtual_count)
+                                    } else if let Some(row) = lv.rows.get(idx) {
+                                        let st_val = lv.item_states.get(&idx).copied().unwrap_or(0);
+                                        let lp_val = lv.item_params.get(idx).copied().unwrap_or(0);
+                                        let cell = row.get(sub_idx as usize).cloned();
+                                        let is_cb = cell.is_none()
+                                            || matches!(row.first(), None | Some(None));
+                                        (
+                                            st_val,
+                                            lp_val,
+                                            cell.flatten(),
+                                            is_cb
+                                                && lv
+                                                    .item_cb_flags
+                                                    .get(idx)
+                                                    .copied()
+                                                    .unwrap_or(false),
+                                            true,
+                                        )
+                                    } else {
+                                        (0, 0, None, false, false)
+                                    }
+                                } else {
+                                    (0, 0, None, false, false)
+                                }
+                            };
+                            if valid {
+                                if (mask & 0x0008) != 0 {
+                                    ptr::write_unaligned(
+                                        (raw + 12) as *mut u32,
+                                        item_state & state_mask,
+                                    );
+                                }
+                                if (mask & 0x0004) != 0 {
+                                    ptr::write_unaligned((raw + 40) as *mut isize, item_lparam);
+                                }
+                                if (mask & 0x0001) != 0 && psz_text >= 0x10000 && cch_max > 0 {
+                                    let text = if let Some(t) = stored_text {
+                                        t
+                                    } else if need_cb {
+                                        parent_and_id
+                                            .and_then(|(parent, id)| {
+                                                query_listview_dispinfo_text(
+                                                    env,
+                                                    h,
+                                                    parent,
+                                                    id,
+                                                    item_idx,
+                                                    sub_idx,
+                                                    item_lparam,
+                                                    false,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    write_guest_lv_text(psz_text, cch_max, &text, false);
+                                }
+                                return 1;
+                            }
+                        }
+                    }
+                    return 0;
+                }
+            }
             // DTM_SETFORMATA / DTM_SETFORMATW
             return 1;
         }
@@ -14358,14 +14665,180 @@ unsafe fn send_message_impl(
             }
             return 0;
         }
+        0x0055 => {
+            // WM_NOTIFYFORMAT: declare Unicode notifications (NFR_UNICODE = 2) for built-in controls.
+            if let Some(st) = env.windows.window_state(h) {
+                if is_builtin_control_class(&st.class_name) {
+                    return 2;
+                }
+            }
+        }
         0x1004 => {
             // LVM_GETITEMCOUNT
             if let Some(st) = env.windows.window_state(h) {
                 if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let is_owner_data = (st.style & 0x0000_1000) != 0;
                     let map = linux_listview_states()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    return map.get(&h).map_or(0, |lv| lv.rows.len() as isize);
+                    return map.get(&h).map_or(0, |lv| {
+                        if is_owner_data
+                            || lv.owner_data
+                            || (lv.virtual_count > 0 && lv.rows.is_empty())
+                        {
+                            lv.virtual_count as isize
+                        } else {
+                            lv.rows.len() as isize
+                        }
+                    });
+                }
+            }
+        }
+        0x104B => {
+            // LVM_GETITEMW (0x104B)
+            let is_w = true;
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let raw = lparam as usize;
+                    if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                        let mask = ptr::read_unaligned(raw as *const u32);
+                        let item_idx = ptr::read_unaligned((raw + 4) as *const i32);
+                        let sub_idx = ptr::read_unaligned((raw + 8) as *const i32);
+                        let state_mask = ptr::read_unaligned((raw + 16) as *const u32);
+                        let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                        let cch_max = ptr::read_unaligned((raw + 32) as *const i32);
+                        if item_idx >= 0 && sub_idx >= 0 {
+                            let is_owner_data = (st.style & 0x0000_1000) != 0;
+                            let (item_state, item_lparam, stored_text, need_cb, valid) = {
+                                let map = linux_listview_states()
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(lv) = map.get(&h) {
+                                    let idx = item_idx as usize;
+                                    let use_virt = is_owner_data
+                                        || lv.owner_data
+                                        || (lv.virtual_count > 0 && lv.rows.is_empty());
+                                    if use_virt {
+                                        let st_val = lv.item_states.get(&idx).copied().unwrap_or(0);
+                                        (st_val, 0isize, None, true, idx < lv.virtual_count)
+                                    } else if let Some(row) = lv.rows.get(idx) {
+                                        let st_val = lv.item_states.get(&idx).copied().unwrap_or(0);
+                                        let lp_val = lv.item_params.get(idx).copied().unwrap_or(0);
+                                        let cell = row.get(sub_idx as usize).cloned();
+                                        let is_cb = cell.is_none()
+                                            || matches!(row.first(), None | Some(None));
+                                        (
+                                            st_val,
+                                            lp_val,
+                                            cell.flatten(),
+                                            is_cb
+                                                && lv
+                                                    .item_cb_flags
+                                                    .get(idx)
+                                                    .copied()
+                                                    .unwrap_or(false),
+                                            true,
+                                        )
+                                    } else {
+                                        (0, 0, None, false, false)
+                                    }
+                                } else {
+                                    (0, 0, None, false, false)
+                                }
+                            };
+                            if valid {
+                                if (mask & 0x0008) != 0 {
+                                    // LVIF_STATE
+                                    ptr::write_unaligned(
+                                        (raw + 12) as *mut u32,
+                                        item_state & state_mask,
+                                    );
+                                }
+                                if (mask & 0x0004) != 0 {
+                                    // LVIF_PARAM
+                                    ptr::write_unaligned((raw + 40) as *mut isize, item_lparam);
+                                }
+                                if (mask & 0x0001) != 0 && psz_text >= 0x10000 && cch_max > 0 {
+                                    let text = if let Some(t) = stored_text {
+                                        t
+                                    } else if need_cb {
+                                        parent_and_id
+                                            .and_then(|(parent, id)| {
+                                                query_listview_dispinfo_text(
+                                                    env,
+                                                    h,
+                                                    parent,
+                                                    id,
+                                                    item_idx,
+                                                    sub_idx,
+                                                    item_lparam,
+                                                    is_w,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    write_guest_lv_text(psz_text, cch_max, &text, is_w);
+                                }
+                                return 1;
+                            }
+                        }
+                    }
+                    return 0;
+                }
+            }
+        }
+        0x1006 | 0x104C => {
+            // LVM_SETITEMA (0x1006) / LVM_SETITEMW (0x104C)
+            let is_w = msg == 0x104C;
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let raw = lparam as usize;
+                    if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                        let mask = ptr::read_unaligned(raw as *const u32);
+                        let item_idx = ptr::read_unaligned((raw + 4) as *const i32);
+                        let sub_idx = ptr::read_unaligned((raw + 8) as *const i32);
+                        let state = ptr::read_unaligned((raw + 12) as *const u32);
+                        let state_mask = ptr::read_unaligned((raw + 16) as *const u32);
+                        let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
+                        let item_param = ptr::read_unaligned((raw + 40) as *const isize);
+                        if item_idx >= 0 {
+                            let idx = item_idx as usize;
+                            let mut map = linux_listview_states()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let lv = map.entry(h).or_default();
+                            if (mask & 0x0008) != 0 {
+                                let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
+                                lv.item_states
+                                    .insert(idx, (cur & !state_mask) | (state & state_mask));
+                            }
+                            if (mask & 0x0004) != 0 && idx < lv.item_params.len() {
+                                lv.item_params[idx] = item_param;
+                            }
+                            if (mask & 0x0001) != 0 && sub_idx >= 0 && (sub_idx as usize) < 64 {
+                                let is_cb = psz_text == usize::MAX;
+                                let text = if is_cb {
+                                    None
+                                } else {
+                                    Some(sanitize_lv_cell(read_str(psz_text, is_w)))
+                                };
+                                if let Some(row) = lv.rows.get_mut(idx) {
+                                    let s = sub_idx as usize;
+                                    if s >= row.len() {
+                                        row.resize(s + 1, None);
+                                    }
+                                    row[s] = text;
+                                    if is_cb && idx < lv.item_cb_flags.len() {
+                                        lv.item_cb_flags[idx] = true;
+                                    }
+                                }
+                            }
+                            return 1;
+                        }
+                    }
+                    return 0;
                 }
             }
         }
@@ -14373,12 +14846,26 @@ unsafe fn send_message_impl(
             // LVM_INSERTITEMA (0x1007) / LVM_INSERTITEMW (0x104D)
             let is_w = msg == 0x104D;
             let raw = lparam as usize;
-            if raw >= 0x10000 {
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
                 // Win64 LVITEM: mask(0..4), iItem(4..8), iSubItem(8..12),
-                // state(12..16), stateMask(16..20), pad(20..24), pszText(24..32).
+                // state(12..16), stateMask(16..20), pad(20..24), pszText(24..32),
+                // cchTextMax(32..36), iImage(36..40), lParam(40..48).
+                let mask = ptr::read_unaligned(raw as *const u32);
                 let req_item = ptr::read_unaligned((raw + 4) as *const i32);
                 let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
-                let text = read_str(psz_text, is_w);
+                let item_param = ptr::read_unaligned((raw + 40) as *const isize);
+                let is_text_cb = (mask & 0x0001) != 0 && psz_text == usize::MAX;
+                let text = if is_text_cb {
+                    None
+                } else {
+                    Some(sanitize_lv_cell(read_str(psz_text, is_w)))
+                };
+                if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+                    eprintln!(
+                        "[lv-ins-item] hwnd=0x{h:x} mask=0x{mask:x} req={req_item} psz=0x{psz_text:x} lp=0x{:x} text={text:?}",
+                        item_param as u64
+                    );
+                }
                 let mut map = linux_listview_states()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -14390,9 +14877,19 @@ unsafe fn send_message_impl(
                 };
                 if lv.rows.len() < 4096 {
                     let cols = lv.columns.len().max(1);
-                    let mut row = vec![String::new(); cols];
+                    let mut row = vec![
+                        if is_text_cb {
+                            None
+                        } else {
+                            Some(String::new())
+                        };
+                        cols
+                    ];
                     row[0] = text;
                     lv.rows.insert(idx, row);
+                    lv.item_params
+                        .insert(idx, if (mask & 0x0004) != 0 { item_param } else { 0 });
+                    lv.item_cb_flags.insert(idx, is_text_cb);
                 }
                 return idx as isize;
             }
@@ -14407,6 +14904,13 @@ unsafe fn send_message_impl(
                 let idx = wparam as usize;
                 if idx < lv.rows.len() {
                     lv.rows.remove(idx);
+                    if idx < lv.item_params.len() {
+                        lv.item_params.remove(idx);
+                    }
+                    if idx < lv.item_cb_flags.len() {
+                        lv.item_cb_flags.remove(idx);
+                    }
+                    lv.item_states.remove(&idx);
                     return 1;
                 }
             }
@@ -14419,14 +14923,98 @@ unsafe fn send_message_impl(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(lv) = map.get_mut(&h) {
                 lv.rows.clear();
+                lv.item_params.clear();
+                lv.item_cb_flags.clear();
+                lv.item_states.clear();
+                lv.virtual_count = 0;
             }
             return 1;
+        }
+        0x100C => {
+            // LVM_GETNEXTITEM
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let start = (wparam as i32).saturating_add(1).max(0) as usize;
+                    let flags = lparam as u32;
+                    let map = linux_listview_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(lv) = map.get(&h) {
+                        let count = if (st.style & 0x0000_1000) != 0 || lv.owner_data {
+                            lv.virtual_count
+                        } else {
+                            lv.rows.len()
+                        };
+                        let want_state = flags & 0x0003;
+                        if want_state == 0 {
+                            return if start < count { start as isize } else { -1 };
+                        }
+                        for idx in start..count {
+                            let s = lv.item_states.get(&idx).copied().unwrap_or(0);
+                            if (s & want_state) == want_state {
+                                return idx as isize;
+                            }
+                        }
+                    }
+                    return -1;
+                }
+            }
+        }
+        0x1019 | 0x105F => {
+            // LVM_GETCOLUMNA (0x1019) / LVM_GETCOLUMNW (0x105F)
+            let is_w = msg == 0x105F;
+            let raw = lparam as usize;
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                let mask = ptr::read_unaligned(raw as *const u32);
+                let map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((cx, title)) =
+                    map.get(&h).and_then(|lv| lv.columns.get(wparam as usize))
+                {
+                    if (mask & 0x0002) != 0 {
+                        ptr::write_unaligned((raw + 8) as *mut i32, *cx);
+                    }
+                    if (mask & 0x0004) != 0 {
+                        let psz_text = ptr::read_unaligned((raw + 16) as *const usize);
+                        let cch_max = ptr::read_unaligned((raw + 24) as *const i32);
+                        write_guest_lv_text(psz_text, cch_max, title, is_w);
+                    }
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        0x101D => {
+            // LVM_GETCOLUMNWIDTH
+            let map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cx, _)) = map.get(&h).and_then(|lv| lv.columns.get(wparam as usize)) {
+                return *cx as isize;
+            }
+            return 0;
+        }
+        0x101E => {
+            // LVM_SETCOLUMNWIDTH
+            let new_cx = (lparam as i32).clamp(24, 800);
+            let mut map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(col) = map
+                .get_mut(&h)
+                .and_then(|lv| lv.columns.get_mut(wparam as usize))
+            {
+                col.0 = new_cx;
+                return 1;
+            }
+            return 0;
         }
         0x101B | 0x1061 => {
             // LVM_INSERTCOLUMNA (0x101B) / LVM_INSERTCOLUMNW (0x1061)
             let is_w = msg == 0x1061;
             let raw = lparam as usize;
-            if raw >= 0x10000 {
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
                 // Win64 LVCOLUMN: mask(0..4), fmt(4..8), cx(8..12), pad(12..16), pszText(16..24).
                 let mask = ptr::read_unaligned(raw as *const u32);
                 let cx = if (mask & 0x0002) != 0 {
@@ -14436,10 +15024,15 @@ unsafe fn send_message_impl(
                 };
                 let psz_text = ptr::read_unaligned((raw + 16) as *const usize);
                 let title = if (mask & 0x0004) != 0 {
-                    read_str(psz_text, is_w)
+                    sanitize_lv_cell(read_str(psz_text, is_w))
                 } else {
                     String::new()
                 };
+                if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+                    eprintln!(
+                        "[lv-ins-col] hwnd=0x{h:x} idx={wparam} mask=0x{mask:x} cx={cx} psz=0x{psz_text:x} title={title:?}"
+                    );
+                }
                 let mut map = linux_listview_states()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -14466,14 +15059,76 @@ unsafe fn send_message_impl(
             }
             return 0;
         }
+        0x1027 => {
+            // LVM_GETTOPINDEX
+            return 0;
+        }
+        0x1028 => {
+            // LVM_GETCOUNTPERPAGE
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    return ((st.height as i32 - 24).max(20) / 20).max(1) as isize;
+                }
+            }
+        }
+        0x102B => {
+            // LVM_SETITEMSTATE
+            let raw = lparam as usize;
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                let state = ptr::read_unaligned((raw + 12) as *const u32);
+                let state_mask = ptr::read_unaligned((raw + 16) as *const u32);
+                let target = wparam as i32;
+                let mut map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lv = map.entry(h).or_default();
+                if target < 0 {
+                    let count = if lv.owner_data {
+                        lv.virtual_count
+                    } else {
+                        lv.rows.len()
+                    }
+                    .min(4096);
+                    for idx in 0..count {
+                        let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
+                        lv.item_states
+                            .insert(idx, (cur & !state_mask) | (state & state_mask));
+                    }
+                } else {
+                    let idx = target as usize;
+                    let cur = lv.item_states.get(&idx).copied().unwrap_or(0);
+                    lv.item_states
+                        .insert(idx, (cur & !state_mask) | (state & state_mask));
+                }
+                return 1;
+            }
+            return 0;
+        }
+        0x102C => {
+            // LVM_GETITEMSTATE
+            let map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = map
+                .get(&h)
+                .and_then(|lv| lv.item_states.get(&(wparam as usize)))
+                .copied()
+                .unwrap_or(0);
+            return (cur & (lparam as u32)) as isize;
+        }
         0x102E | 0x1074 => {
             // LVM_SETITEMTEXTA (0x102E) / LVM_SETITEMTEXTW (0x1074)
             let is_w = msg == 0x1074;
             let raw = lparam as usize;
-            if raw >= 0x10000 {
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
                 let sub = ptr::read_unaligned((raw + 8) as *const i32);
                 let psz_text = ptr::read_unaligned((raw + 24) as *const usize);
-                let text = read_str(psz_text, is_w);
+                let is_cb = psz_text == usize::MAX;
+                let text = if is_cb {
+                    None
+                } else {
+                    Some(sanitize_lv_cell(read_str(psz_text, is_w)))
+                };
                 let mut map = linux_listview_states()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -14483,9 +15138,12 @@ unsafe fn send_message_impl(
                         if sub >= 0 && (sub as usize) < 64 {
                             let sub_idx = sub as usize;
                             if sub_idx >= row.len() {
-                                row.resize(sub_idx + 1, String::new());
+                                row.resize(sub_idx + 1, None);
                             }
                             row[sub_idx] = text;
+                            if is_cb && row_idx < lv.item_cb_flags.len() {
+                                lv.item_cb_flags[row_idx] = true;
+                            }
                             return 1;
                         }
                     }
@@ -14493,9 +15151,87 @@ unsafe fn send_message_impl(
             }
             return 0;
         }
+        0x102F => {
+            // LVM_SETITEMCOUNT (virtual LVS_OWNERDATA or capacity hint)
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("syslistview") {
+                    let count = (wparam as i32).clamp(0, 1_000_000) as usize;
+                    let is_owner_data = (st.style & 0x0000_1000) != 0;
+                    {
+                        let mut map = linux_listview_states()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let lv = map.entry(h).or_default();
+                        if is_owner_data {
+                            lv.owner_data = true;
+                        }
+                        lv.virtual_count = count;
+                    }
+                    if let Some((parent, _)) = parent_and_id {
+                        env.dirty_paint_hwnds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(parent);
+                    }
+                    return 1;
+                }
+            }
+        }
         0x1036 => {
-            // LVM_SETEXTENDEDLISTVIEWSTYLE
+            // LVM_SETEXTENDEDLISTVIEWSTYLE (wParam=mask, lParam=style)
+            let mask = wparam as u32;
+            let new_style = lparam as u32;
+            let mut map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lv = map.entry(h).or_default();
+            let old = lv.ex_style;
+            lv.ex_style = if mask == 0 {
+                new_style
+            } else {
+                (old & !mask) | (new_style & mask)
+            };
+            return old as isize;
+        }
+        0x1037 => {
+            // LVM_GETEXTENDEDLISTVIEWSTYLE
+            let map = linux_listview_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return map.get(&h).map_or(0, |lv| lv.ex_style as isize);
+        }
+        0x101A | 0x1060 => {
+            // LVM_SETCOLUMNA (0x101A) / LVM_SETCOLUMNW (0x1060)
+            let is_w = msg == 0x1060;
+            let raw = lparam as usize;
+            if raw >= 0x10000 && raw != usize::MAX && raw <= 0x0000_7FFF_FFFF_FFFF {
+                let mask = ptr::read_unaligned(raw as *const u32);
+                let mut map = linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(col) = map
+                    .get_mut(&h)
+                    .and_then(|lv| lv.columns.get_mut(wparam as usize))
+                {
+                    if (mask & 0x0002) != 0 {
+                        col.0 = ptr::read_unaligned((raw + 8) as *const i32).clamp(24, 800);
+                    }
+                    if (mask & 0x0004) != 0 {
+                        let psz_text = ptr::read_unaligned((raw + 16) as *const usize);
+                        col.1 = sanitize_lv_cell(read_str(psz_text, is_w));
+                    }
+                    return 1;
+                }
+            }
             return 0;
+        }
+        0x1013 | 0x1015 | 0x102A => {
+            // LVM_ENSUREVISIBLE / LVM_REDRAWITEMS / LVM_UPDATE
+            return 1;
+        }
+        0x1014 => {
+            // LVM_SETBKCOLOR / LVM_SETTEXTCOLOR handled cleanly
+            return 1;
         }
         0x1100 | 0x1132 => {
             // TVM_INSERTITEMA (0x1100) / TVM_INSERTITEMW (0x1132)
@@ -14687,11 +15423,28 @@ unsafe extern "win64" fn hle_set_window_long_ptr_w(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = map.insert((h, index), new_val).unwrap_or(0);
-    if index == -4 && new_val != 0 {
-        env.hwnd_procs
+    if index == -4 {
+        let builtin_fn = builtin_control_wndproc as *const () as usize;
+        let is_builtin = env
+            .windows
+            .window_state(h)
+            .is_some_and(|s| is_builtin_control_class(&s.class_name));
+        let mut procs = env
+            .hwnd_procs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(h, new_val as usize);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_proc = procs.get(&h).copied().unwrap_or(0);
+        if new_val as usize == builtin_fn {
+            procs.remove(&h);
+        } else if new_val != 0 {
+            procs.insert(h, new_val as usize);
+        }
+        drop(procs);
+        set_last_error(0);
+        if prev == 0 && prev_proc == 0 && is_builtin {
+            return builtin_fn as isize;
+        }
+        return if prev != 0 { prev } else { prev_proc as isize };
     }
     set_last_error(0);
     prev
@@ -14721,13 +15474,20 @@ unsafe extern "win64" fn hle_get_window_long_ptr_w(hwnd: *mut c_void, index: i32
     }
     set_last_error(0);
     match index {
-        -4 => env
-            .hwnd_procs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&h)
-            .copied()
-            .unwrap_or(0) as isize, // GWLP_WNDPROC
+        -4 => {
+            let p = env
+                .hwnd_procs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .copied()
+                .unwrap_or(0);
+            if p == 0 && is_builtin_control_class(&win_st.class_name) {
+                builtin_control_wndproc as *const () as isize
+            } else {
+                p as isize
+            }
+        } // GWLP_WNDPROC
         -6 => env.guest_base as usize as isize, // GWLP_HINSTANCE
         -16 => win_st.style as isize,           // GWL_STYLE
         -20 => win_st.ex_style as isize,        // GWL_EXSTYLE
@@ -14986,11 +15746,23 @@ fn is_linux_dialog(hwnd: u64) -> bool {
 }
 
 fn linux_control_parent_and_id(child_hwnd: u64) -> Option<(u64, u32)> {
-    let map = linux_dialogs()
+    {
+        let map = linux_dialogs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (&parent, rec) in map.iter() {
+            for c in &rec.controls {
+                if c.hwnd == child_hwnd {
+                    return Some((parent, c.id));
+                }
+            }
+        }
+    }
+    let children = linux_child_windows()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (&parent, rec) in map.iter() {
-        for c in &rec.controls {
+    for (&parent, list) in children.iter() {
+        for c in list {
             if c.hwnd == child_hwnd {
                 return Some((parent, c.id));
             }
@@ -15550,7 +16322,13 @@ fn linux_updown_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxU
 #[derive(Default)]
 struct LinuxListViewState {
     columns: Vec<(i32, String)>,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Option<String>>>,
+    item_params: Vec<isize>,
+    item_cb_flags: Vec<bool>,
+    item_states: std::collections::HashMap<usize, u32>,
+    owner_data: bool,
+    virtual_count: usize,
+    ex_style: u32,
 }
 
 struct LinuxTreeViewState {
@@ -15786,6 +16564,7 @@ fn collect_toplevel_controls_recursive(
             rw = parent_w;
             rh = 22;
         } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::Toolbar
+            && parent == root
             && rh <= 4
             && parent_w >= 80
             && parent_h >= 60
@@ -15856,32 +16635,86 @@ fn collect_toplevel_controls_recursive(
                 })
                 .unwrap_or_else(|| c.default_text.clone())
         } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListView {
-            linux_listview_states()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&c.hwnd)
-                .filter(|lv| !lv.columns.is_empty())
-                .map(|lv| {
-                    let hdr = lv
-                        .columns
-                        .iter()
-                        .map(|(cx, title)| format!("{cx}={title}"))
-                        .collect::<Vec<_>>()
-                        .join("\x1f");
-                    let mut out = String::from(hdr.as_str());
-                    for row in &lv.rows {
-                        out.push('\x1e');
-                        out.push_str(&row.join("\x1f"));
+            let lv_snapshot = {
+                linux_listview_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&c.hwnd)
+                    .filter(|lv| !lv.columns.is_empty())
+                    .map(|lv| {
+                        let is_owner_data = (c.style & 0x0000_1000) != 0
+                            || lv.owner_data
+                            || (lv.virtual_count > 0 && lv.rows.is_empty());
+                        let row_count = if is_owner_data {
+                            lv.virtual_count
+                        } else {
+                            lv.rows.len()
+                        };
+                        (
+                            lv.columns.clone(),
+                            lv.rows.clone(),
+                            lv.item_params.clone(),
+                            lv.item_cb_flags.clone(),
+                            is_owner_data,
+                            row_count,
+                        )
+                    })
+            };
+            if let Some((columns, rows, item_params, cb_flags, is_owner_data, row_count)) =
+                lv_snapshot
+            {
+                let hdr = columns
+                    .iter()
+                    .map(|(cx, title)| format!("{cx}={title}"))
+                    .collect::<Vec<_>>()
+                    .join("\x1f");
+                let mut out = String::from(hdr.as_str());
+                let max_vis = ((rh - 22).max(20) / 20 + 2).clamp(1, 64) as usize;
+                let render_rows = row_count.min(max_vis);
+                let col_count = columns.len();
+                for r_idx in 0..render_rows {
+                    let row_cb = is_owner_data || cb_flags.get(r_idx).copied().unwrap_or(false);
+                    let row_lp = item_params.get(r_idx).copied().unwrap_or(0);
+                    let mut cells = Vec::with_capacity(col_count);
+                    for c_idx in 0..col_count {
+                        let stored = rows
+                            .get(r_idx)
+                            .and_then(|r| r.get(c_idx))
+                            .and_then(|v| v.clone());
+                        let cell_text = if let Some(t) = stored {
+                            t
+                        } else if row_cb {
+                            // SAFETY: Queries the parent window's registered Win64 WNDPROC
+                            // using a valid stack-allocated NMLVDISPINFOW buffer.
+                            unsafe {
+                                query_listview_dispinfo_text(
+                                    &env,
+                                    c.hwnd,
+                                    parent,
+                                    c.id,
+                                    r_idx as i32,
+                                    c_idx as i32,
+                                    row_lp,
+                                    true,
+                                )
+                            }
+                            .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        cells.push(cell_text);
                     }
-                    out
-                })
-                .unwrap_or_else(|| {
-                    os_ext
-                        .godot_user32_batch6
-                        .window_title(c.hwnd)
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| c.default_text.clone())
-                })
+                    out.push('\x1e');
+                    out.push_str(&cells.join("\x1f"));
+                }
+                out
+            } else {
+                os_ext
+                    .godot_user32_batch6
+                    .window_title(c.hwnd)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| c.default_text.clone())
+            }
         } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::StatusBar {
             linux_statusbar_states()
                 .lock()
