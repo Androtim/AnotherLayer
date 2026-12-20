@@ -1,0 +1,66 @@
+{
+  "entry": 345,
+  "milestone": "Phase 2",
+  "title": "Fix HLSL non-declaration brace initializer lists (CactusViewer X3000), groupshared/array parameter conversion (PaintFE Naga X3017), signed firstbithigh, and add 2,600 deterministic fuzz cases",
+  "branch": "entry345-shader-hlsl-initlist-expr-groupshared-wgpu",
+  "base_commit": "3c74eb5",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry345_shader_hlsl_initlist_groupshared_wgpu.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs, lower.rs",
+      "area": "Non-Declaration Brace Initializer Lists (CactusViewer error X3000)",
+      "issue": "Entry #341 surfaced CactusViewer.exe failing with error X3000: initializer list only valid in variable declaration. parse_var_init_expr only parsed brace lists in variable declarations, rejecting return { ... };, assignments (out = { ... };, s.f = { ... };, v.xy = { ... };, arr[i] = { ... };), typed compound literals ((MyStruct){ ... }, (float4){ ... }, (float4[N]){ ... }), function call brace args, and ternary brace branches; lower.rs also returned X3000 from eval_expr(InitList) without forwarding the expected target type into eval_init.",
+      "fix": "Extracted parse_init_list and parse_postfix_from in parser.rs and enabled brace initializer lists in return statements, assignment RHS, typed compound literal casts (with postfix chaining such as .field/.swiz/[i]), function call arguments, and ternary branches. Added entry_ret_ty tracking on Lowerer, lvalue_target_ty (including swizzle masks on StructBuf/UavTyped), and eval_ternary_typed so return { ... }; (helper and entry point scalar/vec/struct), assignments, compound literal casts, call args, and short-circuiting/vector ternaries all lower through InitCursor in eval_init. Standalone untyped brace lists (for example { 1.0, 2.0 } + x) continue to fail cleanly with X3000."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs, lower.rs, intrinsics.rs",
+      "area": "groupshared Arrays and Function Array Parameters (PaintFE Naga blur_compute_shader error X3017)",
+      "issue": "Entry #341 surfaced PaintFE.exe (WGPU_BACKEND=dx12) failing with blur_compute_shader(32,9): error X3017: cannot convert Array(Vec(Float, 4), 512) to Vec(Float, 4). Three compiler defects caused this mismatch: (1) parse_function_tail discarded array dimensions on parameters (let _arr = self.parse_optional_array_dim()?), turning float4 arr[512] into Vec(Float, 4); (2) resolve_lvalue and eval_expr(Ident) treated multi-element groupshared arrays (tg.count > 1) as a single element StructBuf/load of tg.elem_ty (Vec(Float, 4)) at index 0, so whole-array assignments like cache = (float4[512])0; failed with X3017; (3) load_from_structured/store_to_structured and resolve_lvalue rejected Ty::Array fields inside structured buffers and groupshared structs.",
+      "fix": "Preserved full (including multi-dimensional) array dimensions on function parameters via parse_optional_array_dims + wrap_array_dims. Added LValue::TgsmArray for whole-array access on multi-element groupshared variables (preserving LValue::StructBuf for scalar groupshared and indexed elements so Interlocked* atomics are unaffected). Added emit_tgsm_zero_loop in eval_assign so cache = (float4[512])0; and cache = {}; emit a compact SM5 loop using only a few temporary registers instead of allocating 512 temps or unrolling 512 stores. Added read_lvalue/write_lvalue/eval_expr(Ident) whole-array support for TgsmArray, Ty::Array recursion in load_from_structured/store_to_structured, and constant-index lvalue lowering on StructBuf array fields."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/sm5_emit.rs, intrinsics.rs",
+      "area": "Naga / SPIRV-Cross Compute Idioms (signed firstbithigh)",
+      "issue": "firstbithigh always emitted OP_FIRSTBIT_HI (unsigned MSB), even for signed int and intN inputs where HLSL specifies OP_FIRSTBIT_SHI semantics (highest bit differing from the sign bit). Audited asfloat/asuint/asint on vectors, countbits, reversebits, firstbitlow, [unroll]/[loop]/[branch]/[flatten]/[fastopt]/[forcecase] attributes, memory barriers, and Interlocked* atomics on groupshared scalars and array elements.",
+      "fix": "Added OP_FIRSTBIT_SHI (0x89) in sm5_emit.rs and updated firstbithigh in intrinsics.rs to emit OP_FIRSTBIT_SHI for signed int/intN inputs while returning uint/uintN matching HLSL semantics. Verified all other audited Naga/SPIRV-Cross idioms compile cleanly through sm5 -> spirv -> validate_spirv -> spv_opt -> validate_spirv."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "breakdown": {
+      "non_decl_initlist_return_assign_compound_ternary_call": 700,
+      "groupshared_arrays_zero_init_dynamic_index_and_barriers": 700,
+      "helper_array_params_in_out_inout_and_groupshared_pass": 600,
+      "naga_spirv_cross_bitops_ascasts_atomics_and_attrs": 600
+    },
+    "targeted_new_tests": [
+      "cactusviewer_initlist_return_assign_compound_literals",
+      "initlist_short_circuit_ternary_and_empty_brace_and_reject_untyped",
+      "paintfe_naga_groupshared_512_zero_init_loop_and_blur",
+      "array_params_groupshared_passing_and_struct_array_fields",
+      "naga_and_spirv_cross_compute_idioms_and_atomics",
+      "entry345_fuzz_2600_cases"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 285,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "total_passed": 322,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

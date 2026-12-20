@@ -1142,7 +1142,8 @@ impl<'a> Parser<'a> {
                 } else {
                     self.expect_ident("parameter name")?
                 };
-                let _arr = self.parse_optional_array_dim()?;
+                let arr_dims = self.parse_optional_array_dims()?;
+                let p_ty = Self::wrap_array_dims(p_ty, &arr_dims);
                 let semantic = self.parse_optional_semantic()?;
                 params.push(ParamDecl {
                     dir,
@@ -1291,24 +1292,28 @@ impl<'a> Parser<'a> {
         Ok((ty, items))
     }
 
+    fn parse_init_list(&mut self) -> Result<Expr, HlslCompileError> {
+        let span = self.cur().span;
+        self.enter_depth(span)?;
+        self.pos += 1; // `{`
+        let res = (|| {
+            let mut elems = Vec::new();
+            while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+                elems.push(self.parse_var_init_expr()?);
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokKind::RBrace, "`}`")?;
+            Ok(Expr::new(ExprKind::InitList(elems), span))
+        })();
+        self.leave_depth();
+        res
+    }
+
     fn parse_var_init_expr(&mut self) -> Result<Expr, HlslCompileError> {
         if matches!(self.cur().kind, TokKind::LBrace) {
-            let span = self.cur().span;
-            self.enter_depth(span)?;
-            self.pos += 1;
-            let res = (|| {
-                let mut elems = Vec::new();
-                while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
-                    elems.push(self.parse_var_init_expr()?);
-                    if !self.eat(&TokKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&TokKind::RBrace, "`}`")?;
-                Ok(Expr::new(ExprKind::InitList(elems), span))
-            })();
-            self.leave_depth();
-            res
+            self.parse_init_list()
         } else {
             self.parse_assign()
         }
@@ -1494,7 +1499,11 @@ impl<'a> Parser<'a> {
                 let expr = if self.eat(&TokKind::Semi) {
                     None
                 } else {
-                    let e = self.parse_expr()?;
+                    let e = if matches!(self.cur().kind, TokKind::LBrace) {
+                        self.parse_init_list()?
+                    } else {
+                        self.parse_expr()?
+                    };
                     self.expect(&TokKind::Semi, "`;`")?;
                     Some(e)
                 };
@@ -1553,7 +1562,11 @@ impl<'a> Parser<'a> {
         if let Some(op) = op {
             let span = lhs.span;
             self.pos += 1;
-            let rhs = self.parse_assign()?;
+            let rhs = if matches!(self.cur().kind, TokKind::LBrace) {
+                self.parse_init_list()?
+            } else {
+                self.parse_assign()?
+            };
             Ok(Expr::new(
                 ExprKind::Assign(op, Box::new(lhs), Box::new(rhs)),
                 span,
@@ -1567,9 +1580,17 @@ impl<'a> Parser<'a> {
         let cond = self.parse_log_or()?;
         if self.eat(&TokKind::Question) {
             let span = cond.span;
-            let t = self.parse_expr()?;
+            let t = if matches!(self.cur().kind, TokKind::LBrace) {
+                self.parse_init_list()?
+            } else {
+                self.parse_expr()?
+            };
             self.expect(&TokKind::Colon, "`:`")?;
-            let f = self.parse_ternary()?;
+            let f = if matches!(self.cur().kind, TokKind::LBrace) {
+                self.parse_init_list()?
+            } else {
+                self.parse_ternary()?
+            };
             Ok(Expr::new(
                 ExprKind::Ternary(Box::new(cond), Box::new(t), Box::new(f)),
                 span,
@@ -1759,6 +1780,11 @@ impl<'a> Parser<'a> {
             }
             if dims_ok && self.eat(&TokKind::RParen) {
                 let ty = Self::wrap_array_dims(base_ty, &dims);
+                if matches!(self.cur().kind, TokKind::LBrace) {
+                    let expr = self.parse_init_list()?;
+                    let cast = Expr::new(ExprKind::Cast(ty, Box::new(expr)), span);
+                    return self.parse_postfix_from(cast).map(Some);
+                }
                 let expr = self.parse_unary()?;
                 return Ok(Some(Expr::new(ExprKind::Cast(ty, Box::new(expr)), span)));
             }
@@ -1797,7 +1823,7 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if !matches!(self.cur().kind, TokKind::RParen) {
             loop {
-                args.push(self.parse_assign()?);
+                args.push(self.parse_var_init_expr()?);
                 if !self.eat(&TokKind::Comma) {
                     break;
                 }
@@ -1808,7 +1834,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, HlslCompileError> {
-        let mut expr = self.parse_primary()?;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_from(expr)
+    }
+
+    fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, HlslCompileError> {
         loop {
             let span = self.cur().span;
             if self.eat(&TokKind::Dot) {

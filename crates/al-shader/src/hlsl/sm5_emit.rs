@@ -699,6 +699,7 @@ pub(crate) const OP_RCP: u16 = 0x81;
 pub(crate) const OP_COUNTBITS: u16 = 0x86;
 pub(crate) const OP_FIRSTBIT_HI: u16 = 0x87;
 pub(crate) const OP_FIRSTBIT_LO: u16 = 0x88;
+pub(crate) const OP_FIRSTBIT_SHI: u16 = 0x89;
 #[allow(dead_code)]
 pub(crate) const OP_UBFE: u16 = 0x8A;
 #[allow(dead_code)]

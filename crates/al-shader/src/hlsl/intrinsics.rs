@@ -1037,8 +1037,12 @@ fn emit_frexp_ieee(
         super::lower::LValue::Regs { ty, .. }
         | super::lower::LValue::StructBuf { ty, .. }
         | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
-        super::lower::LValue::UavTyped { .. } => {
-            return Err(l.err(span, "X3025", "frexp output cannot be a UAV texel"));
+        super::lower::LValue::UavTyped { .. } | super::lower::LValue::TgsmArray { .. } => {
+            return Err(l.err(
+                span,
+                "X3025",
+                "frexp output cannot be a UAV texel or groupshared array",
+            ));
         }
     };
     let mask = ty_mask(&ft);
@@ -3047,16 +3051,30 @@ pub(crate) fn eval_builtin_call(
         "firstbithigh" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
+            let is_signed = v.ty.scalar_kind() == Some(ScalarTy::Int);
+            let input_ty = matching_scalar_ty(
+                &v,
+                if is_signed {
+                    ScalarTy::Int
+                } else {
+                    ScalarTy::Uint
+                },
+            );
             let ut = matching_scalar_ty(&v, ScalarTy::Uint);
-            let cv = l.cast_val(&v, &ut, span)?;
+            let cv = l.cast_val(&v, &input_ty, span)?;
             l.free_val(&v);
             let mask = ty_mask(&ut);
             let raw = l.alloc_temp();
             let is_none = l.alloc_temp();
             let sub = l.alloc_temp();
             let dst = l.alloc_temp();
+            let op = if is_signed {
+                OP_FIRSTBIT_SHI
+            } else {
+                OP_FIRSTBIT_HI
+            };
             l.sm5.emit_body(
-                OP_FIRSTBIT_HI,
+                op,
                 false,
                 false,
                 &[Op::dst_r(raw, mask), Op::src_r(cv.regs[0], [0, 1, 2, 3])],
@@ -3131,9 +3149,13 @@ pub(crate) fn eval_builtin_call(
                 super::lower::LValue::Regs { ty, .. }
                 | super::lower::LValue::StructBuf { ty, .. }
                 | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
-                super::lower::LValue::UavTyped { .. } => {
+                super::lower::LValue::UavTyped { .. } | super::lower::LValue::TgsmArray { .. } => {
                     l.free_regs(&[ip_r, frac_r]);
-                    return Err(l.err(span, "X3025", "modf output cannot be a UAV texel"));
+                    return Err(l.err(
+                        span,
+                        "X3025",
+                        "modf output cannot be a UAV texel or groupshared array",
+                    ));
                 }
             };
             let ip_val = Val {
@@ -3525,6 +3547,9 @@ fn write_u32_out_arg(
         | super::lower::LValue::StructBuf { ty, .. }
         | super::lower::LValue::DynArray { elem_ty: ty, .. }
         | super::lower::LValue::UavTyped { elem_ty: ty, .. } => ty.clone(),
+        super::lower::LValue::TgsmArray { .. } => {
+            return Err(l.err(span, "X3025", "output cannot be a groupshared array"));
+        }
     };
     let tmp = l.alloc_temp();
     l.sm5.emit_body(
