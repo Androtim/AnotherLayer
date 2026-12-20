@@ -247,6 +247,10 @@ fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_trans
             let sent = b"\x82\x81\x12\x34\x56\x78\x33";
             let write_error = broken.write_all(sent).unwrap_err();
             assert!(
+                broken.terminated.load(Ordering::Acquire),
+                "write failure did not mark the transport terminated, TLS={secure}"
+            );
+            assert!(
                 !is_socket_timeout(&write_error),
                 "{write_error:?}, TLS={secure}"
             );
