@@ -48,6 +48,8 @@ fn accept_value(key: &str) -> String {
 
 /// Validates the HTTP/1.1 response and returns the selected subprotocol, if any.
 /// The caller supplies the key it sent and preserves repeated response fields.
+/// The client offers no extensions because the codec does not support them.
+/// Any `Sec-WebSocket-Extensions` response field fails validation, even if empty.
 pub fn validate_upgrade<'a>(
     status: u32,
     headers: &'a [(String, String)],
