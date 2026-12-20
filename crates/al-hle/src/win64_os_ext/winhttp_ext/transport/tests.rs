@@ -777,7 +777,7 @@ fn winhttp_https_budget_includes_headers_and_chunk_metadata() {
 
 #[test]
 fn winhttp_chunk_metadata_streams_with_small_buffers() {
-    let prefix = b" +0003;note=\"";
+    let prefix = b"0003;note=\"";
     let suffix = b"Andr\xe9\"\r\nhey\r\n0\r\nX-Name: Andr\xe9\r\n\r\n";
     let extension_len = 128 * 1024;
     let wire_len = prefix.len() as u64 + extension_len + suffix.len() as u64;
@@ -799,6 +799,34 @@ fn winhttp_chunk_metadata_streams_with_small_buffers() {
         for malformed in ["Q\r\n", &format!("{:x}0\r\n", usize::MAX)] {
             let mut reader = BufReader::with_capacity(capacity, malformed.as_bytes());
             let error = read_chunked_body(&mut reader, Some(malformed.len() as u64)).unwrap_err();
+            assert_eq!(error.to_string(), "bad chunk size");
+        }
+    }
+}
+
+#[test]
+fn winhttp_chunk_size_rejects_leading_plus() {
+    for (wire, expected) in [
+        (b"3\r\nhey\r\n0\r\n\r\n".as_slice(), b"hey".as_slice()),
+        (b"0\r\n\r\n", b""),
+        (b" 3;note=a+b\r\nhey\r\n0\r\n\r\n", b"hey"),
+    ] {
+        for budget in [None, Some(wire.len() as u64)] {
+            let mut reader = BufReader::with_capacity(1, wire);
+            assert_eq!(read_chunked_body(&mut reader, budget).unwrap(), expected);
+        }
+    }
+
+    for wire in [
+        b"+3\r\nhey\r\n0\r\n\r\n".as_slice(),
+        b"+0\r\n\r\n",
+        b" +3\r\nhey\r\n0\r\n\r\n",
+    ] {
+        for budget in [None, Some(wire.len() as u64)] {
+            let mut reader = BufReader::with_capacity(1, wire);
+            let result = read_chunked_body(&mut reader, budget);
+            let error = result.expect_err("accepted a chunk size with a leading plus");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(error.to_string(), "bad chunk size");
         }
     }
