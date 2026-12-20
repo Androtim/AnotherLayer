@@ -9,21 +9,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const CLIENT_TIMEOUT_MS: i32 = 1500;
-const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
 const HI: &[u8] = b"\x81\x02Hi";
 const NEXT: &[u8] = b"\x82\x03\x00\x01\x00";
 // Test-only masked binary frame. The first mask byte transforms 0x21 into 0x33.
 const CLIENT_FRAME: &[u8] = b"\x82\x81\x12\x34\x56\x78\x33";
 
-struct Peer {
-    address: SocketAddr,
+pub(super) struct Peer {
+    pub(super) address: SocketAddr,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Peer {
-    fn start(tls: Option<LoopbackTlsServer>, serve: impl FnOnce(PeerIo) + Send + 'static) -> Self {
+    pub(super) fn start(
+        tls: Option<LoopbackTlsServer>,
+        serve: impl FnOnce(PeerIo) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (done_sender, done) = mpsc::channel();
@@ -42,7 +45,7 @@ impl Peer {
         }
     }
 
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         assert_eq!(
             self.done.recv_timeout(SERVER_TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected),
@@ -64,13 +67,13 @@ impl Drop for Peer {
     }
 }
 
-struct PeerIo {
+pub(super) struct PeerIo {
     socket: TcpStream,
-    tls: Option<LoopbackTlsServer>,
+    pub(super) tls: Option<LoopbackTlsServer>,
 }
 
 impl PeerIo {
-    fn read_app(&mut self, deadline: Instant) -> Vec<u8> {
+    pub(super) fn read_app(&mut self, deadline: Instant) -> Vec<u8> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "loopback peer read timed out");
@@ -92,7 +95,7 @@ impl PeerIo {
         }
     }
 
-    fn read_request(&mut self) -> String {
+    pub(super) fn read_request(&mut self) -> String {
         let deadline = Instant::now() + SERVER_TIMEOUT;
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -104,12 +107,32 @@ impl PeerIo {
         String::from_utf8(bytes).unwrap()
     }
 
-    fn send(&mut self, data: &[u8]) {
+    pub(super) fn send(&mut self, data: &[u8]) {
         if let Some(tls) = &mut self.tls {
             self.socket.write_all(&tls.send_app_data(data)).unwrap();
         } else {
             self.socket.write_all(data).unwrap();
         }
+    }
+
+    pub(super) fn encode_tls_shutdown(&mut self, app: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let tls = self.tls.as_mut().expect("TLS loopback peer");
+        (tls.send_app_data(app), tls.send_close_notify())
+    }
+
+    pub(super) fn send_wire(&mut self, records: &[u8]) {
+        self.socket.write_all(records).unwrap();
+    }
+
+    pub(super) fn shutdown_write(&self) {
+        self.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+
+    pub(super) fn tls_close_notify_received(&self) -> bool {
+        self.tls
+            .as_ref()
+            .expect("TLS loopback peer")
+            .close_notify_received
     }
 
     fn expect_bytes(&mut self, expected: &[u8]) {
@@ -123,18 +146,18 @@ impl PeerIo {
         assert_eq!(bytes, expected);
     }
 
-    fn expect_eof(&mut self) {
+    pub(super) fn expect_eof(&mut self) {
         assert!(self.read_app(Instant::now() + SERVER_TIMEOUT).is_empty());
     }
 }
 
-fn tls_peer() -> (Tls13TrustStore, LoopbackTlsServer) {
+pub(super) fn tls_peer() -> (Tls13TrustStore, LoopbackTlsServer) {
     let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x67);
     let server = LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, vec![chain.root_cert]);
     (chain.trust_store, server)
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
@@ -331,7 +354,7 @@ fn winhttp_round7_f1_custom_query_does_not_match_a_truncated_field_name() {
     );
 }
 
-fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
+pub(super) fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
     head.lines()
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| name.eq_ignore_ascii_case(field))
@@ -339,7 +362,7 @@ fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn request_accept(head: &str) -> String {
+pub(super) fn request_accept(head: &str) -> String {
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
     assert!(head.starts_with("GET "));
     let upgrade = header_values(head, "Upgrade");
@@ -360,7 +383,7 @@ fn request_accept(head: &str) -> String {
     crypt32_ext::encode_base64_bytes(&sha1.finalize())
 }
 
-fn switching_protocols(accept: &str) -> String {
+pub(super) fn switching_protocols(accept: &str) -> String {
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.2
     format!(
         "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrAdE\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: {accept}\r\n"
@@ -1366,7 +1389,7 @@ fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
     );
 }
 
-fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
+pub(super) fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
     accept_test_connection(listener, || false)
 }
 

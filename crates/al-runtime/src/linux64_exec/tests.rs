@@ -3397,13 +3397,16 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
     let _serial = EXEC_SERIAL_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    struct ActiveEnvGuard;
+    struct ActiveEnvGuard(u32);
     impl Drop for ActiveEnvGuard {
         fn drop(&mut self) {
-            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            al_hle::win64_os_ext::default_os_ext()
+                .winhttp_ext
+                .detach_runtime_hooks();
             *ACTIVE_ENV
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            set_last_error(self.0);
         }
     }
 
@@ -3418,13 +3421,25 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         "WinHttpQueryOption",
         "WinHttpAddRequestHeaders",
         "WinHttpSendRequest",
+        "WinHttpWriteData",
         "WinHttpReceiveResponse",
         "WinHttpQueryHeaders",
         "WinHttpQueryDataAvailable",
         "WinHttpReadData",
         "WinHttpCrackUrl",
+        "WinHttpCreateUrl",
         "WinHttpGetIEProxyConfigForCurrentUser",
         "WinHttpGetDefaultProxyConfiguration",
+        "WinHttpSetCredentials",
+        "WinHttpQueryAuthSchemes",
+        "WinHttpSetStatusCallback",
+        "WinHttpGetProxyForUrl",
+        "WinHttpWebSocketCompleteUpgrade",
+        "WinHttpWebSocketSend",
+        "WinHttpWebSocketReceive",
+        "WinHttpWebSocketShutdown",
+        "WinHttpWebSocketClose",
+        "WinHttpWebSocketQueryCloseStatus",
     ];
 
     // 1. Verify PRE_EMIT_HLE_CATALOG has zero duplicates and resolves all winhttp.dll exports.
@@ -3440,12 +3455,25 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
             seen.contains(&("winhttp.dll", sym)),
             "missing (winhttp.dll, {sym}) in PRE_EMIT_HLE_CATALOG"
         );
+        assert_eq!(
+            al_hle::win64_os_ext::classify_win64_os_symbol("winhttp.dll", sym),
+            Some(al_hle::resolver::ImportResolution::HleImplemented),
+            "expected HLE classification for winhttp.dll!{sym}"
+        );
         assert_ne!(
             hle_target_addr_for_symbol("winhttp.dll", sym).unwrap_or(0),
             0,
             "expected non-null target for winhttp.dll!{sym}"
         );
     }
+
+    assert_eq!(
+        seen.iter()
+            .filter(|&&(dll, _)| dll == "winhttp.dll")
+            .count(),
+        winhttp_syms.len(),
+        "update the list when adding WinHTTP exports"
+    );
 
     let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
     assert!(
@@ -3636,26 +3664,39 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
             thunks.insert((dll.to_owned(), sym.to_owned()), addr);
         }
     }
-    arena.finalize_rx().expect("finalize RX");
+
+    // Runtime execution and the synthetic guests in these tests hold EXEC_SERIAL_LOCK
+    // through hook teardown. Check that the previous guest has exited before attaching ours.
+    let active_guard = {
+        let mut active = ACTIVE_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(active.is_none(), "previous guest still active");
+        *active = Some(Arc::clone(&env));
+        ActiveEnvGuard(get_last_error())
+    };
 
     let os_ext = al_hle::win64_os_ext::default_os_ext();
     os_ext.winhttp_ext.reset();
-    os_ext.attach_vfs(Arc::clone(&env.vfs));
-    os_ext.attach_recorder(Arc::new(env.recorder.clone()));
-    os_ext.attach_threading(Arc::clone(&env.threading));
-    os_ext.attach_windows(Arc::clone(&env.windows));
-    os_ext.attach_input(Arc::clone(&env.input_runtime));
-    os_ext.attach_last_error_setter(Some(set_last_error));
+    os_ext
+        .winhttp_ext
+        .attach_last_error_setter(Some(set_last_error));
 
-    *ACTIVE_ENV
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
-    let active_guard = ActiveEnvGuard;
-
-    // 2. Verify resolve_runtime_export resolves every winhttp.dll export to a non-null RX thunk.
+    // 2. Resolve through the loader's static import path before finalizing the RX arena.
+    let mut static_procs = BTreeMap::new();
     let hle_lookup = LinuxHleLookup { env: &env };
     let guests = env.snapshot_guest_export_records();
     for sym in winhttp_syms {
+        let (address, is_data) =
+            resolve_import_address_for_linux(&env, "winhttp.dll", sym, &mut arena, false)
+                .unwrap_or_else(|e| panic!("resolving static winhttp.dll!{sym} failed: {e}"));
+        assert!(!is_data, "expected a function for winhttp.dll!{sym}");
+        assert_ne!(address, 0);
+        assert_eq!(
+            Some(address),
+            env.hle_thunk_exact_for("winhttp.dll", sym),
+            "winhttp.dll!{sym} should resolve to a pre-emitted thunk"
+        );
         let resolved = resolve_runtime_export(
             ExportLookupStart::SyntheticHle("winhttp.dll"),
             &ForwardedSymbol::Name(sym.to_owned()),
@@ -3663,15 +3704,16 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
             synthetic_hle_forwarders(),
             &hle_lookup,
         )
-        .unwrap_or_else(|e| panic!("resolve_runtime_export(winhttp.dll!{sym}) failed: {e:?}"));
-        assert_eq!(resolved.hops(), 0);
-        assert_ne!(resolved.address(), 0);
+        .unwrap_or_else(|e| panic!("resolving export winhttp.dll!{sym} failed: {e:?}"));
         assert_eq!(
-            Some(resolved.address()),
-            env.hle_thunk_exact_for("winhttp.dll", sym),
-            "winhttp.dll!{sym} should resolve to pre-emitted RX thunk"
+            resolved.hops(),
+            0,
+            "unexpected forwarder for winhttp.dll!{sym}"
         );
+        assert_eq!(resolved.address(), address);
+        static_procs.insert(sym, address as usize);
     }
+    arena.finalize_rx().expect("finalize RX");
 
     // 3. LoadLibrary/GetModuleHandle/GetProcAddress and invoke WinHTTP lifecycle through thunks.
     unsafe {
@@ -3680,6 +3722,7 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         assert!(!h_mod_load.is_null());
         assert_eq!(h_mod_load, h_mod_get);
 
+        let mut dynamic_procs = BTreeMap::new();
         for sym in winhttp_syms {
             let sym_c = std::ffi::CString::new(sym).expect("CString");
             let proc_ptr = hle_get_proc_address(h_mod_load, sym_c.as_ptr().cast());
@@ -3687,18 +3730,16 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
                 !proc_ptr.is_null(),
                 "GetProcAddress(winhttp.dll, {sym}) returned null"
             );
-            assert_eq!(
-                Some(proc_ptr as usize as u64),
-                env.hle_thunk_exact_for("winhttp.dll", sym)
-            );
+            assert_eq!(proc_ptr as usize, static_procs[sym]);
+            dynamic_procs.insert(sym, proc_ptr as usize);
         }
 
-        let p_check = hle_get_proc_address(h_mod_load, c"WinHttpCheckPlatform".as_ptr().cast());
-        let p_open = hle_get_proc_address(h_mod_load, c"WinHttpOpen".as_ptr().cast());
-        let p_connect = hle_get_proc_address(h_mod_load, c"WinHttpConnect".as_ptr().cast());
-        let p_open_req = hle_get_proc_address(h_mod_load, c"WinHttpOpenRequest".as_ptr().cast());
-        let p_send_req = hle_get_proc_address(h_mod_load, c"WinHttpSendRequest".as_ptr().cast());
-        let p_close = hle_get_proc_address(h_mod_load, c"WinHttpCloseHandle".as_ptr().cast());
+        let p_check = dynamic_procs["WinHttpCheckPlatform"];
+        let p_open = dynamic_procs["WinHttpOpen"];
+        let p_connect = dynamic_procs["WinHttpConnect"];
+        let p_open_req = dynamic_procs["WinHttpOpenRequest"];
+        let p_send_req = dynamic_procs["WinHttpSendRequest"];
+        let p_close = dynamic_procs["WinHttpCloseHandle"];
 
         let f_check: unsafe extern "win64" fn() -> i32 = std::mem::transmute(p_check);
         let f_open: unsafe extern "win64" fn(
@@ -3752,6 +3793,10 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
         );
         assert_ne!(h_request, 0);
 
+        // Both maps hold the verified RX thunk addresses for these WinHTTP exports.
+        assert_winhttp_websocket_thunk_errors(&static_procs, h_request, "static import");
+        assert_winhttp_websocket_thunk_errors(&dynamic_procs, h_request, "GetProcAddress");
+
         assert_eq!(
             f_send_req(h_request, ptr::null(), 0, ptr::null(), 0, 0, 0),
             0
@@ -3786,9 +3831,125 @@ fn linux64_winhttp_resolves_thunks_and_invokes_offline_lifecycle() {
     assert_eq!(count_for("WinHttpSendRequest"), 1);
     assert_eq!(count_for("WinHttpCloseHandle"), 3);
 
+    for sym in winhttp_syms
+        .iter()
+        .filter(|sym| sym.starts_with("WinHttpWebSocket"))
+    {
+        assert_eq!(
+            count_for(sym),
+            2,
+            "expected both resolver paths to call {sym}"
+        );
+    }
+
     drop(active_guard);
     assert_eq!(os_ext.winhttp_ext.open_handle_count(), 0);
     assert_eq!(os_ext.winhttp_ext.last_error(), 0);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn assert_winhttp_websocket_thunk_errors(
+    procs: &BTreeMap<&str, usize>,
+    request: usize,
+    resolver: &str,
+) {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/error-messages
+    const WRONG_HANDLE_TYPE: u32 = 12018;
+    const WRONG_HANDLE_STATE: u32 = 12019;
+
+    // SAFETY: Each address resolves to an executable thunk for the matching Win64
+    // export. The request is live and each output buffer is valid for its length.
+    unsafe {
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketcompleteupgrade
+        let complete: unsafe extern "win64" fn(usize, usize) -> usize =
+            std::mem::transmute(procs["WinHttpWebSocketCompleteUpgrade"]);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketsend
+        let send: unsafe extern "win64" fn(usize, u32, *const c_void, u32) -> u32 =
+            std::mem::transmute(procs["WinHttpWebSocketSend"]);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketreceive
+        let receive: unsafe extern "win64" fn(usize, *mut c_void, u32, *mut u32, *mut u32) -> u32 =
+            std::mem::transmute(procs["WinHttpWebSocketReceive"]);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketshutdown
+        let shutdown: unsafe extern "win64" fn(usize, u16, *const c_void, u32) -> u32 =
+            std::mem::transmute(procs["WinHttpWebSocketShutdown"]);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketclose
+        let close: unsafe extern "win64" fn(usize, u16, *const c_void, u32) -> u32 =
+            std::mem::transmute(procs["WinHttpWebSocketClose"]);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketqueryclosestatus
+        let query_close: unsafe extern "win64" fn(
+            usize,
+            *mut u16,
+            *mut c_void,
+            u32,
+            *mut u32,
+        ) -> u32 = std::mem::transmute(procs["WinHttpWebSocketQueryCloseStatus"]);
+
+        set_last_error(0);
+        assert_eq!(
+            complete(request, 0x1_0000_0001),
+            0,
+            "{resolver} CompleteUpgrade"
+        );
+        assert_eq!(
+            hle_get_last_error(),
+            WRONG_HANDLE_STATE,
+            "{resolver} LastError"
+        );
+
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/ne-winhttp-winhttp_web_socket_buffer_type
+        const BINARY_MESSAGE: u32 = 0;
+        let payload = b"X";
+        assert_eq!(
+            send(request, BINARY_MESSAGE, payload.as_ptr().cast(), 1),
+            WRONG_HANDLE_TYPE,
+            "{resolver} Send"
+        );
+        let mut buffer = [0xA5u8];
+        let mut received = u32::MAX;
+        let mut buffer_type = u32::MAX;
+        assert_eq!(
+            receive(
+                request,
+                buffer.as_mut_ptr().cast(),
+                1,
+                &mut received,
+                &mut buffer_type
+            ),
+            WRONG_HANDLE_TYPE,
+            "{resolver} Receive"
+        );
+        assert_eq!(
+            (buffer, received, buffer_type),
+            ([0xA5], u32::MAX, u32::MAX)
+        );
+
+        // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1
+        const NORMAL_CLOSURE: u16 = 1000;
+        assert_eq!(
+            shutdown(request, NORMAL_CLOSURE, ptr::null(), 0),
+            WRONG_HANDLE_TYPE,
+            "{resolver} Shutdown"
+        );
+        assert_eq!(
+            close(request, NORMAL_CLOSURE, ptr::null(), 0),
+            WRONG_HANDLE_TYPE,
+            "{resolver} Close"
+        );
+        let mut status = u16::MAX;
+        let mut reason_len = u32::MAX;
+        assert_eq!(
+            query_close(
+                request,
+                &mut status,
+                buffer.as_mut_ptr().cast(),
+                1,
+                &mut reason_len
+            ),
+            WRONG_HANDLE_TYPE,
+            "{resolver} QueryCloseStatus"
+        );
+        assert_eq!((buffer, status, reason_len), ([0xA5], u16::MAX, u32::MAX));
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -3,6 +3,7 @@ use crate::tls13::{
     Tls13Client, Tls13ClientConfig, Tls13ClientOutput, Tls13ClientState, Tls13Error,
 };
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,36 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
+const WEBSOCKET_TLS_CLOSE_GRACE: Duration = Duration::from_millis(100);
+const MAX_PENDING_CONTROL_WRITES: usize = 16;
+const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+type BeforeSocketRead = Box<dyn FnOnce() -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_WIRE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_SOCKET_READ: std::cell::RefCell<Option<BeforeSocketRead>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn before_next_wire_write_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_WIRE_WRITE.with_borrow_mut(|previous| {
+        assert!(previous.is_none());
+        *previous = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(super) fn before_next_socket_read_for_test(hook: impl FnOnce() -> io::Result<()> + 'static) {
+    BEFORE_SOCKET_READ.with_borrow_mut(|previous| {
+        assert!(previous.is_none());
+        *previous = Some(Box::new(hook));
+    });
+}
 
 #[derive(Debug, Default)]
 struct ReadState {
@@ -32,7 +63,7 @@ enum UpgradeSocket {
     Pending,
     Connected {
         socket: TcpStream,
-        terminated: Arc<AtomicBool>,
+        shutdown: Arc<AtomicBool>,
     },
     Cancelled,
 }
@@ -52,7 +83,7 @@ impl UpgradeCancellation {
         Ok(())
     }
 
-    fn register(&self, socket: &TcpStream, terminated: Arc<AtomicBool>) -> io::Result<()> {
+    fn register(&self, socket: &TcpStream, shutdown: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
             .lock()
@@ -63,7 +94,7 @@ impl UpgradeCancellation {
         debug_assert!(matches!(*state, UpgradeSocket::Pending));
         *state = UpgradeSocket::Connected {
             socket: socket.try_clone()?,
-            terminated,
+            shutdown,
         };
         Ok(())
     }
@@ -76,25 +107,46 @@ impl UpgradeCancellation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::replace(&mut *state, UpgradeSocket::Cancelled)
         };
-        if let UpgradeSocket::Connected { socket, terminated } = previous {
-            terminated.store(true, Ordering::Release);
+        if let UpgradeSocket::Connected { socket, shutdown } = previous {
+            shutdown.store(true, Ordering::Release);
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
 
 #[derive(Debug)]
+struct ControlWrite {
+    wire: Vec<u8>,
+    deadline: Instant,
+}
+
+#[derive(Debug)]
 pub(super) struct Transport {
     socket: TcpStream,
     reader: Mutex<ReadState>,
-    // Serialize TLS state transitions and their writes with application writes.
-    writer: Mutex<Option<Box<Tls13Client>>>,
-    terminated: Arc<AtomicBool>,
+    // Keep TLS locked until encoded records acquire the writer or join its queue.
+    tls: Mutex<Option<Box<Tls13Client>>>,
+    writer: Mutex<()>,
+    pending_control: Mutex<VecDeque<ControlWrite>>,
     receive_timeout: Option<Duration>,
     send_timeout: Option<Duration>,
     secure: bool,
     websocket_upgrade: bool,
+    shutdown: Arc<AtomicBool>,
+    #[cfg(test)]
+    expire_poll_before_tls_reply: Option<Arc<AtomicBool>>,
 }
+
+#[derive(Debug)]
+pub(super) struct ControlQueueFull;
+
+impl std::fmt::Display for ControlQueueFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WinHTTP control output queue full")
+    }
+}
+
+impl std::error::Error for ControlQueueFull {}
 
 #[derive(Debug)]
 struct TlsFailure(Tls13Error);
@@ -142,7 +194,14 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(time)
 }
 
-fn lock_until<T>(lock: &Mutex<T>, deadline: Option<Instant>) -> io::Result<MutexGuard<'_, T>> {
+pub(super) fn is_deadline_expiry(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut && error.raw_os_error().is_none()
+}
+
+pub(super) fn lock_until<T>(
+    lock: &Mutex<T>,
+    deadline: Option<Instant>,
+) -> io::Result<MutexGuard<'_, T>> {
     let Some(deadline) = deadline else {
         return Ok(lock
             .lock()
@@ -202,10 +261,10 @@ fn read_cancellable(
     mut socket: &TcpStream,
     dst: &mut [u8],
     deadline: Option<Instant>,
-    terminated: &AtomicBool,
+    shutdown: &AtomicBool,
 ) -> io::Result<usize> {
     loop {
-        if terminated.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire) {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         let wait = deadline
@@ -217,7 +276,7 @@ fn read_cancellable(
         {
             // A blocking recv may miss a shutdown wakeup, and a timed-out recv
             // can leave the Windows socket in an indeterminate state.
-            if socket_readable(socket, wait)? && !terminated.load(Ordering::Acquire) {
+            if socket_readable(socket, wait)? && !shutdown.load(Ordering::Acquire) {
                 return socket.read(dst);
             }
         }
@@ -243,9 +302,9 @@ impl Transport {
         cancellation: Option<&UpgradeCancellation>,
     ) -> io::Result<Self> {
         let socket = connect_loopback_stream(host, port, timeouts, cancellation)?;
-        let terminated = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
         if let Some(cancel) = cancellation {
-            cancel.register(&socket, Arc::clone(&terminated))?;
+            cancel.register(&socket, Arc::clone(&shutdown))?;
         }
         let receive_timeout = socket.read_timeout()?;
         let mut reader = ReadState::default();
@@ -259,7 +318,7 @@ impl Transport {
             while tls.state() != Tls13ClientState::Connected {
                 let n = if cancellation.is_some() {
                     let deadline = receive_timeout.map(|wait| Instant::now() + wait);
-                    read_cancellable(&socket, &mut buf, deadline, &terminated)?
+                    read_cancellable(&socket, &mut buf, deadline, &shutdown)?
                 } else {
                     (&socket).read(&mut buf)?
                 };
@@ -286,49 +345,69 @@ impl Transport {
             send_timeout: socket.write_timeout()?,
             secure: tls.is_some(),
             websocket_upgrade: cancellation.is_some(),
+            shutdown,
+            #[cfg(test)]
+            expire_poll_before_tls_reply: None,
             socket,
             reader: Mutex::new(reader),
-            writer: Mutex::new(tls),
-            terminated,
+            tls: Mutex::new(tls),
+            writer: Mutex::new(()),
+            pending_control: Mutex::default(),
         })
     }
 
     pub(super) fn read(&self, dst: &mut [u8]) -> io::Result<usize> {
-        self.read_until(dst, None)
+        self.read_data(Some(dst), None, None)
     }
 
-    pub(super) fn read_until(
+    pub(super) fn poll_websocket_read(
         &self,
         dst: &mut [u8],
-        deadline: Option<Instant>,
+        poll: Instant,
+        operation: Option<Instant>,
     ) -> io::Result<usize> {
-        if dst.is_empty() {
+        self.read_data(Some(dst), Some(poll), operation)
+    }
+
+    fn read_data(
+        &self,
+        mut dst: Option<&mut [u8]>,
+        poll_deadline: Option<Instant>,
+        reply_deadline: Option<Instant>,
+    ) -> io::Result<usize> {
+        if dst.as_ref().is_some_and(|dst| dst.is_empty()) {
             return Ok(0);
         }
-        let mut reader = lock_until(&self.reader, deadline)?;
+        let mut reader = lock_until(&self.reader, poll_deadline)?;
         loop {
-            if let Some(deadline) = deadline {
+            if let Some(dst) = dst.as_deref_mut() {
+                let n = reader.pending.read(dst)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+            }
+            if reader.tls_end.is_some() {
+                return Ok(0);
+            }
+            if let Some(deadline) = poll_deadline {
                 remaining(deadline)?;
             }
-            let n = reader.pending.read(dst)?;
-            if n > 0 || reader.tls_end.is_some() {
-                return Ok(n);
-            }
             if reader.encrypted.is_empty() {
-                // No writer lock is held during the blocking socket read.
+                // The socket read holds neither the TLS nor the writer lock.
                 if !self.secure {
-                    return self.read_socket(dst, deadline);
+                    return self
+                        .read_socket(dst.expect("plain read needs a buffer"), poll_deadline);
                 }
                 let mut buf = [0; 8192];
-                let n = self.read_socket(&mut buf, deadline)?;
+                let n = self.read_socket(&mut buf, poll_deadline)?;
                 if n == 0 {
                     reader.tls_end = Some(TlsReadEnd::SocketEof);
                     return Ok(0);
                 }
                 reader.encrypted.extend_from_slice(&buf[..n]);
             }
-            let mut writer = lock_until(&self.writer, deadline)?;
-            let tls = writer
+            let mut tls_state = lock_until(&self.tls, poll_deadline)?;
+            let tls = tls_state
                 .as_mut()
                 .expect("secure transport owns its TLS client");
             // The first HTTP response read may also contain WebSocket frames
@@ -338,22 +417,33 @@ impl Transport {
             } else {
                 tls.process_incoming_bytes(&reader.encrypted)
             };
-            let output = output.map_err(tls_error).and_then(|out| {
-                self.write_wire(&out.outbound_records, deadline)?;
-                Ok(out)
-            });
-            match output {
-                Ok(out) => {
-                    reader.encrypted.clear();
-                    if out.close_notify_received {
-                        reader.tls_end = Some(TlsReadEnd::CloseNotify);
-                    }
-                    reader.pending = Cursor::new(out.app_data);
-                }
+            let out = match output {
+                Ok(out) => out,
                 Err(error) => {
                     let _ = self.shutdown();
-                    return Err(error);
+                    return Err(tls_error(error));
                 }
+            };
+            #[cfg(test)]
+            if !out.outbound_records.is_empty() {
+                if let Some(expired) = &self.expire_poll_before_tls_reply {
+                    let poll = poll_deadline.expect("test must use a read poll");
+                    while let Ok(wait) = remaining(poll) {
+                        std::thread::park_timeout(wait);
+                    }
+                    expired.store(true, Ordering::Relaxed);
+                }
+            }
+            // A committed TLS reply can outlive the poll slice. Use the receive
+            // operation budget to start handling it.
+            self.write_control_ordered(tls_state, out.outbound_records, reply_deadline)?;
+            reader.encrypted.clear();
+            if out.close_notify_received {
+                reader.tls_end = Some(TlsReadEnd::CloseNotify);
+            }
+            // A close-only drain leaves previously buffered plaintext in place.
+            if dst.is_some() {
+                reader.pending = Cursor::new(out.app_data);
             }
         }
     }
@@ -369,7 +459,11 @@ impl Transport {
         }
 
         let deadline = deadline.or_else(|| self.receive_timeout.map(|wait| Instant::now() + wait));
-        read_cancellable(&self.socket, dst, deadline, &self.terminated)
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_SOCKET_READ.with_borrow_mut(Option::take) {
+            hook()?;
+        }
+        read_cancellable(&self.socket, dst, deadline, &self.shutdown)
     }
 
     pub(super) fn write_all(&self, data: &[u8]) -> io::Result<()> {
@@ -377,24 +471,127 @@ impl Transport {
     }
 
     pub(super) fn write_until(&self, data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        let mut writer = lock_until(&self.writer, deadline)?;
+        let mut tls_state = lock_until(&self.tls, deadline)?;
         let encoded;
-        let wire = if let Some(tls) = writer.as_mut() {
+        let wire = if let Some(tls) = tls_state.as_mut() {
             encoded = tls.encrypt_app_data(data).map_err(tls_error)?;
             &encoded
         } else {
             data
         };
-        let result = self.write_wire(wire, deadline);
-        if result.is_err() {
-            let _ = self.shutdown();
+        self.write_ordered(tls_state, wire, deadline)
+    }
+
+    pub(super) fn write_control(&self, data: Vec<u8>, deadline: Option<Instant>) -> io::Result<()> {
+        let mut tls_state = lock_until(&self.tls, deadline)?;
+        let wire = match tls_state.as_mut() {
+            Some(tls) => tls.encrypt_app_data(&data).map_err(tls_error)?,
+            None => data,
+        };
+        self.write_control_ordered(tls_state, wire, deadline)
+    }
+
+    fn write_control_ordered(
+        &self,
+        tls_state: MutexGuard<'_, Option<Box<Tls13Client>>>,
+        wire: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        if wire.is_empty() {
+            return Ok(());
         }
-        result
+        let mut pending = self
+            .pending_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_shutdown() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            let _ = self.shutdown();
+            pending.clear();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let writer = match self.writer.try_lock() {
+            Ok(writer) => writer,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let pending_bytes: usize = pending.iter().map(|reply| reply.wire.len()).sum();
+                if pending.len() == MAX_PENDING_CONTROL_WRITES
+                    || wire.len() > MAX_PENDING_CONTROL_BYTES - pending_bytes
+                {
+                    let _ = self.shutdown();
+                    pending.clear();
+                    return Err(io::Error::other(ControlQueueFull));
+                }
+                // A deferred reply can outlive the read that queued it, so start
+                // its own send budget at enqueue time.
+                pending.push_back(ControlWrite {
+                    wire,
+                    deadline: self.bounded_send_deadline(),
+                });
+                return Ok(());
+            }
+        };
+        drop(pending);
+        drop(tls_state);
+        self.write_and_drain(writer, &wire, deadline)
+    }
+
+    fn write_ordered(
+        &self,
+        tls_state: MutexGuard<'_, Option<Box<Tls13Client>>>,
+        wire: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        if wire.is_empty() {
+            return Ok(());
+        }
+        // Acquire the wire before unlocking TLS so committed records stay in order.
+        // Release TLS before writing so an independent read can decrypt data.
+        let writer = lock_until(&self.writer, deadline).inspect_err(|_| {
+            let _ = self.shutdown();
+        })?;
+        drop(tls_state);
+        self.write_and_drain(writer, wire, deadline)
+    }
+
+    fn write_and_drain(
+        &self,
+        writer: MutexGuard<'_, ()>,
+        wire: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let mut result = self.write_wire(wire, deadline);
+        loop {
+            let mut pending = self
+                .pending_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if result.is_err() {
+                let _ = self.shutdown();
+                pending.clear();
+            }
+            let Some(reply) = pending.pop_front() else {
+                // A producer must hold the queue lock while testing the writer.
+                // Release the writer before unlocking the queue so no reply is stranded.
+                drop(writer);
+                return result;
+            };
+            drop(pending);
+            let reply_deadline =
+                deadline.map_or(reply.deadline, |writer| writer.min(reply.deadline));
+            result = self.write_wire(&reply.wire, Some(reply_deadline));
+        }
     }
 
     fn write_wire(&self, mut wire: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        if wire.is_empty() {
-            return Ok(());
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_WIRE_WRITE.with_borrow_mut(Option::take) {
+            hook();
+        }
+        if self.is_shutdown() {
+            return Err(io::ErrorKind::BrokenPipe.into());
         }
         let Some(deadline) = deadline else {
             self.socket.set_write_timeout(self.send_timeout)?;
@@ -413,21 +610,93 @@ impl Transport {
     }
 
     pub(super) fn shutdown(&self) -> io::Result<()> {
-        self.terminated.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::Release);
         self.socket.shutdown(Shutdown::Both)
     }
 
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(super) fn receive_timeout(&self) -> Option<Duration> {
+        self.receive_timeout
+    }
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
+    pub(super) fn bounded_send_deadline(&self) -> Instant {
+        // Use the default request send timeout for bounded writes on an unlimited request.
+        let timeout = self
+            .send_timeout
+            .unwrap_or_else(|| Duration::from_millis(WinHttpTimeouts::default().send_ms as u64));
+        Instant::now() + timeout
+    }
+
     pub(super) fn finish_tls(&self) -> io::Result<()> {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tls) = writer.as_mut() {
+        self.finish_tls_until(None)
+    }
+
+    pub(super) fn finish_websocket_tls(&self) -> io::Result<()> {
+        if !self.secure {
+            return Ok(());
+        }
+        // Decode the peer's alert while the TLS client can still accept records.
+        // Peers can omit the alert after the WebSocket close handshake.
+        let deadline = Some(Instant::now() + WEBSOCKET_TLS_CLOSE_GRACE);
+        loop {
+            match self.read_data(None, deadline, deadline) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && !self.is_shutdown() => {
+                    continue;
+                }
+                Err(error) if is_deadline_expiry(&error) && !self.is_shutdown() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        self.finish_tls_until(Some(self.bounded_send_deadline()))
+    }
+
+    pub(super) fn finish_tls_until(&self, deadline: Option<Instant>) -> io::Result<()> {
+        let mut tls_state = lock_until(&self.tls, deadline)?;
+        if let Some(tls) = tls_state.as_mut() {
             if tls.state() == Tls13ClientState::Connected {
-                self.write_wire(&tls.build_close_notify().map_err(tls_error)?, None)?;
+                let wire = tls.build_close_notify().map_err(tls_error)?;
+                return self.write_ordered(tls_state, &wire, deadline);
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn tls_close_notify_received_for_test(&self) -> bool {
+        let reader = lock_until(&self.reader, None).expect("no reader deadline");
+        matches!(reader.tls_end, Some(TlsReadEnd::CloseNotify))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tls_socket_eof_received_for_test(&self) -> bool {
+        let reader = lock_until(&self.reader, None).expect("no reader deadline");
+        matches!(reader.tls_end, Some(TlsReadEnd::SocketEof))
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer_tls_records_for_test(
+        &self,
+        count: usize,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        assert!(self.secure);
+        let mut reader = lock_until(&self.reader, None)?;
+        assert!(reader.encrypted.is_empty());
+        let mut records = vec![0; count];
+        self.socket.set_read_timeout(Some(timeout))?;
+        (&self.socket).read_exact(&mut records)?;
+        reader.encrypted = records;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_writer_for_test(&self) -> impl Drop + '_ {
+        lock_until(&self.writer, None).expect("no writer deadline")
     }
 
     fn preserve_prefix(&mut self, mut pending: Vec<u8>) {

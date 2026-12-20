@@ -88,6 +88,327 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
     assert!(out.close_notify_received);
 }
 
+const TLS_TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn staged_tls_transport(
+    client: Tls13Client,
+    records: &[u8],
+    expire_poll_before_tls_reply: Option<Arc<AtomicBool>>,
+) -> (Transport, TcpStream) {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(TLS_TEST_TIMEOUT)).unwrap();
+    peer.set_write_timeout(Some(TLS_TEST_TIMEOUT)).unwrap();
+
+    peer.write_all(records).unwrap();
+    let transport = Transport {
+        socket,
+        reader: Mutex::default(),
+        tls: Mutex::new(Some(Box::new(client))),
+        writer: Mutex::new(()),
+        pending_control: Mutex::default(),
+        receive_timeout: Some(TLS_TEST_TIMEOUT),
+        send_timeout: Some(TLS_TEST_TIMEOUT),
+        secure: true,
+        websocket_upgrade: true,
+        shutdown: Arc::default(),
+        expire_poll_before_tls_reply,
+    };
+    transport
+        .buffer_tls_records_for_test(records.len(), TLS_TEST_TIMEOUT)
+        .unwrap();
+    (transport, peer)
+}
+
+#[test]
+fn winhttp_websocket_tls_alert_in_initial_upgrade_read() {
+    for trailing in [b"".as_slice(), b"\xFF\x03\x03\x00\x00"] {
+        let (client, mut server) = connected_tls_pair();
+        let data = [UPGRADE_HEAD, b"\x89\x01p", FIRST_FRAME, b"\x88\x02\x03\xE8"].concat();
+        let mut records = server.send_app_data(&data);
+        records.extend_from_slice(&server.send_close_notify());
+        records.extend_from_slice(trailing);
+        let (mut transport, mut peer) = staged_tls_transport(client, &records, None);
+
+        let mut reader = BufReader::new(&transport);
+        let response = parse_http11_response(&mut reader, Some(records.len() as u64), false)
+            .expect("HTTP upgrade head before peer TLS alert");
+        assert_eq!(response.status_code, 101);
+        assert!(response.body.is_empty());
+        let prefix = reader.buffer().to_vec();
+        assert_eq!(prefix, &data[UPGRADE_HEAD.len()..]);
+        transport.preserve_prefix(prefix);
+        assert_eq!(
+            WebSocket::receive_from_transport_for_test(transport, true),
+            Ok((b"Hi".to_vec(), 2)),
+            "pending Ping, Hi and Close after the HTTP 101",
+        );
+
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).unwrap();
+        let (out, app) = server.process_client_bytes(&reply);
+        assert!(out.is_empty());
+        assert_eq!(app.len(), 15);
+        assert_eq!(&app[..2], &[0x8A, 0x81]);
+        assert_eq!(app[6] ^ app[2], b'p');
+        assert_eq!(&app[7..9], &[0x88, 0x82]);
+        assert_eq!([app[13] ^ app[9], app[14] ^ app[10]], [0x03, 0xE8]);
+        assert!(server.close_notify_received);
+    }
+}
+
+#[test]
+fn winhttp_websocket_tls_key_update_reply_outlives_read_poll() {
+    let (client, mut server) = connected_tls_pair();
+    let mut records = server.request_key_update();
+    records.extend_from_slice(&server.send_app_data(FIRST_FRAME));
+    let poll_expired = Arc::new(AtomicBool::new(false));
+    let (transport, mut peer) =
+        staged_tls_transport(client, &records, Some(Arc::clone(&poll_expired)));
+    let guest_deadline = Instant::now() + TLS_TEST_TIMEOUT;
+    let result = WebSocket::receive_from_transport_for_test(transport, false);
+    assert!(
+        poll_expired.load(Ordering::Relaxed),
+        "TLS reply must cross the polling deadline"
+    );
+    assert_eq!(
+        result,
+        Ok((b"Hi".to_vec(), 2)),
+        "TLS reply must outlive the poll"
+    );
+    assert!(
+        Instant::now() < guest_deadline,
+        "guest receive deadline should have time left"
+    );
+
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).unwrap();
+    let (out, app) = server.process_client_bytes(&reply);
+    assert!(out.is_empty() && app.is_empty());
+    assert_eq!(server.key_update_replies, 1);
+}
+
+#[test]
+fn winhttp_tls_coalesced_control_during_write() {
+    tls_control_during_write(false);
+}
+
+#[test]
+fn winhttp_tls_split_control_during_write() {
+    tls_control_during_write(true);
+}
+
+fn tls_control_during_write(split: bool) {
+    use std::sync::mpsc;
+    use std::thread;
+
+    const OBSERVATION: Duration = Duration::from_millis(500);
+    let (client, mut server) = connected_tls_pair();
+    let mut initial = server.send_app_data(b"Hi");
+    let mut following = server.request_key_update();
+    if split {
+        following.extend(server.send_app_data(b"ok"));
+    } else {
+        initial.append(&mut following);
+    }
+    let (transport, mut peer) = staged_tls_transport(client, &initial, None);
+    let (entered, wait_for_writer) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    let (received, wait_for_receive) = mpsc::channel();
+
+    let (writer_ready, before_release, split_write, released, sent) = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            before_next_wire_write_for_test(move || {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(TLS_TEST_TIMEOUT).unwrap();
+            });
+            transport.write_all(b"first")
+        });
+        let writer_ready = wait_for_writer.recv_timeout(TLS_TEST_TIMEOUT);
+        let mut reader = &transport;
+        scope.spawn(move || {
+            let count = if split { 2 } else { 1 };
+            for _ in 0..count {
+                let mut data = [0xA5; 2];
+                let result = reader.read_exact(&mut data).map_err(|error| error.kind());
+                received.send((result, data)).unwrap();
+            }
+        });
+
+        let mut before_release = vec![wait_for_receive.recv_timeout(OBSERVATION)];
+        let split_write = if split {
+            // The first result proves Hi was read without the later TLS records.
+            let write = peer.write_all(&following);
+            before_release.push(wait_for_receive.recv_timeout(OBSERVATION));
+            write
+        } else {
+            Ok(())
+        };
+        let released = release.send(());
+        (
+            writer_ready,
+            before_release,
+            split_write,
+            released,
+            writer.join(),
+        )
+    });
+
+    // The test peer decrypts both application writes using the intervening key
+    // update. It verifies wire order and counts the exact valid reply.
+    let later = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    assert!(out.is_empty());
+    assert_eq!(app, b"firstnext");
+    assert_eq!(server.key_update_replies, 1);
+    assert_eq!(writer_ready, Ok(()));
+    split_write.unwrap();
+    released.unwrap();
+    sent.unwrap().unwrap();
+    later.unwrap();
+
+    let mut expected = vec![Ok((Ok(()), *b"Hi"))];
+    if split {
+        expected.push(Ok((Ok(()), *b"ok")));
+    }
+    assert_eq!(
+        before_release, expected,
+        "read TLS application data while the earlier write is stalled"
+    );
+}
+
+fn with_paused_tls_write<T>(
+    transport: &Transport,
+    action: impl FnOnce() -> T,
+) -> (T, io::Result<()>) {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let (entered, wait_for_writer) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            before_next_wire_write_for_test(move || {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(TLS_TEST_TIMEOUT).unwrap();
+            });
+            transport.write_all(b"first")
+        });
+        let ready = wait_for_writer.recv_timeout(TLS_TEST_TIMEOUT);
+        let result = action();
+        let released = release.send(());
+        let sent = writer.join();
+        ready.unwrap();
+        released.unwrap();
+        (result, sent.unwrap())
+    })
+}
+
+#[test]
+fn pr3_review1_f1_queued_tls_key_update_outlives_receive() {
+    let (client, mut server) = connected_tls_pair();
+    // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-4.6.3
+    let mut records = server.request_key_update();
+    records.extend_from_slice(&server.send_app_data(b"Hi"));
+    let (transport, mut peer) = staged_tls_transport(client, &records, None);
+    let mut data = [0; 2];
+    let (read, first) = with_paused_tls_write(&transport, || {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let read = transport.poll_websocket_read(&mut data, deadline, Some(deadline));
+        // The socket writer remains parked after this completed read's deadline.
+        let release_after = deadline + Duration::from_millis(50);
+        while let Ok(wait) = remaining(release_after) {
+            std::thread::park_timeout(wait);
+        }
+        read
+    });
+    let next = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    eprintln!(
+        "queued KeyUpdate: read={read:?} first={first:?} next={next:?} \
+         plaintext={app:02x?} key_update_replies={}",
+        server.key_update_replies
+    );
+    assert_eq!(read.unwrap(), data.len());
+    assert_eq!(&data, b"Hi");
+    assert!(out.is_empty());
+    assert_eq!(
+        (app.as_slice(), server.key_update_replies),
+        (&b"firstnext"[..], 1)
+    );
+    first.unwrap();
+    next.unwrap();
+}
+
+#[test]
+fn winhttp_tls_control_during_write_drains_fifo() {
+    let (client, mut server) = connected_tls_pair();
+    let (transport, mut peer) = staged_tls_transport(client, b"", None);
+    let (queued, first) = with_paused_tls_write(&transport, || {
+        transport.write_control(b"A".to_vec(), None)?;
+        transport.write_control(b"B".to_vec(), None)
+    });
+    let next = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    assert!(out.is_empty());
+    assert_eq!(app, b"firstABnext");
+    queued.unwrap();
+    first.unwrap();
+    next.unwrap();
+}
+
+#[test]
+fn winhttp_tls_control_during_write_overflow_closes_transport() {
+    assert_control_overflow(16, 1, |transport, size| {
+        transport.write_control(vec![b'p'; size], None)
+    });
+}
+
+#[test]
+fn winhttp_tls_control_during_write_wire_byte_overflow_closes_transport() {
+    // Use the encoded-wire enqueue path to exercise the exact byte boundary.
+    // These synthetic bytes are discarded on overflow before reaching the peer.
+    assert_control_overflow(1, 16_384, |transport, size| {
+        let tls_state = lock_until(&transport.tls, None)?;
+        transport.write_control_ordered(tls_state, vec![b'p'; size], None)
+    });
+}
+
+fn assert_control_overflow(
+    count: usize,
+    size: usize,
+    enqueue: impl Fn(&Transport, usize) -> io::Result<()>,
+) {
+    let (client, _) = connected_tls_pair();
+    let (transport, mut peer) = staged_tls_transport(client, b"", None);
+    let ((accepted, overflow), result) = with_paused_tls_write(&transport, || {
+        let accepted = (0..count).try_for_each(|_| enqueue(&transport, size));
+        let overflow = enqueue(&transport, 1);
+        (accepted, overflow)
+    });
+    let shutdown_after_overflow = transport.is_shutdown();
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    assert!(wire.is_empty(), "queued replies were sent after overflow");
+    accepted.expect("documented control queue capacity");
+    assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::Other);
+    assert!(shutdown_after_overflow);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+}
+
 #[test]
 fn winhttp_upgrade_tls_peer_close_keeps_local_reply_open() {
     assert_tls_peer_close_keeps_local_reply_open(&[]);
@@ -122,12 +443,15 @@ fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
             encrypted,
             ..ReadState::default()
         }),
-        writer: Mutex::new(Some(Box::new(client))),
-        terminated: Arc::default(),
+        tls: Mutex::new(Some(Box::new(client))),
+        writer: Mutex::new(()),
+        pending_control: Mutex::default(),
         receive_timeout: Some(timeout),
         send_timeout: Some(timeout),
         secure: true,
         websocket_upgrade: true,
+        shutdown: Arc::default(),
+        expire_poll_before_tls_reply: None,
     };
     let mut reader = BufReader::new(&transport);
     let response = parse_http11_response(&mut reader, None, false).unwrap();
@@ -175,12 +499,15 @@ fn round3_loopback_transport(
         Transport {
             socket,
             reader: Mutex::new(ReadState::default()),
-            writer: Mutex::new(client),
-            terminated: Arc::default(),
+            tls: Mutex::new(client),
+            writer: Mutex::new(()),
+            pending_control: Mutex::default(),
             receive_timeout: Some(timeout),
             send_timeout: Some(timeout),
             secure,
             websocket_upgrade: true,
+            shutdown: Arc::default(),
+            expire_poll_before_tls_reply: None,
         },
         peer,
         server,
@@ -229,7 +556,8 @@ fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_trans
         let (healthy, mut peer, mut tls) = round3_loopback_transport(secure, timeout);
         let deadline = Instant::now() + timeout;
         std::thread::scope(|scope| {
-            let read = scope.spawn(|| broken.read_until(&mut [0], Some(deadline)));
+            let read =
+                scope.spawn(|| broken.poll_websocket_read(&mut [0], deadline, Some(deadline)));
             while !broken.is_read_pending() {
                 assert!(
                     Instant::now() < deadline,
@@ -247,7 +575,7 @@ fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_trans
             let sent = b"\x82\x81\x12\x34\x56\x78\x33";
             let write_error = broken.write_all(sent).unwrap_err();
             assert!(
-                broken.terminated.load(Ordering::Acquire),
+                broken.is_shutdown(),
                 "write failure did not mark the transport terminated, TLS={secure}"
             );
             assert!(
@@ -310,7 +638,7 @@ fn winhttp_pending_read_observes_termination_without_socket_shutdown() {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ));
             // Model a shutdown that leaves recv pending by publishing only its state.
-            transport.terminated.store(true, Ordering::Release);
+            transport.shutdown.store(true, Ordering::Release);
             let error = receive
                 .recv_timeout(Duration::from_secs(1))
                 .expect("reader did not observe termination")
@@ -376,7 +704,7 @@ fn winhttp_pending_read_respects_receive_timeout_and_explicit_deadline() {
                 scope.spawn(move || {
                     let start = Instant::now();
                     let deadline = explicit.then_some(start + limit);
-                    let result = transport.read_until(&mut [0], deadline);
+                    let result = transport.read_data(Some(&mut [0]), deadline, deadline);
                     let _ = send.send((result, start.elapsed()));
                 });
                 let (result, elapsed) = receive.recv_timeout(timeout).expect("read did not expire");

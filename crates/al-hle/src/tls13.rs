@@ -5152,6 +5152,7 @@ pub(crate) mod test_support {
         client_hs_secret: Vec<u8>,
         pub(crate) connected: bool,
         pub(crate) close_notify_received: bool,
+        pub(crate) key_update_replies: usize,
     }
 
     impl LoopbackTlsServer {
@@ -5174,6 +5175,7 @@ pub(crate) mod test_support {
                 client_hs_secret: Vec::new(),
                 connected: false,
                 close_notify_received: false,
+                key_update_replies: 0,
             }
         }
 
@@ -5352,6 +5354,9 @@ pub(crate) mod test_support {
                             self.close_notify_received = true;
                         }
                         ContentType::Handshake if payload[0] == HandshakeType::KeyUpdate as u8 => {
+                            if payload == [HandshakeType::KeyUpdate as u8, 0, 0, 1, 0] {
+                                self.key_update_replies += 1;
+                            }
                             c_ap.rekey().unwrap();
                         }
                         other => panic!("unexpected inner ct: {other:?}"),
@@ -5372,6 +5377,16 @@ pub(crate) mod test_support {
                 );
             }
             out
+        }
+
+        pub(crate) fn request_key_update(&mut self) -> Vec<u8> {
+            let cipher = self.server_app_cipher.as_mut().unwrap();
+            let message = wrap_handshake(HandshakeType::KeyUpdate, &[1]);
+            let record = cipher
+                .encrypt_record(ContentType::Handshake, &message, 0)
+                .unwrap();
+            cipher.rekey().unwrap();
+            record
         }
 
         pub(crate) fn send_close_notify(&mut self) -> Vec<u8> {
