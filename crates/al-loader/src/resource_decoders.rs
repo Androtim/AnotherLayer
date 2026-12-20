@@ -22,11 +22,13 @@
 
 use crate::resources::{
     find_resource_data, find_resource_data_in_pe, list_resources_of_type,
-    list_resources_of_type_in_pe, parse_vs_fixed_file_info, VsFixedFileInfo, LANG_NEUTRAL,
+    list_resources_of_type_in_pe, parse_vs_fixed_file_info, DpiAwareness, VsFixedFileInfo,
+    LANG_NEUTRAL, MAX_MANIFEST_BYTES, MAX_MANIFEST_XML_DEPTH, MAX_MANIFEST_XML_TAGS, RT_MANIFEST,
     RT_STRING, RT_VERSION, VS_FIXEDFILEINFO_SIZE,
 };
 use crate::Pe64Image;
 use al_core::AlError;
+use std::fmt;
 
 // ---------------------------------------------------------------------------
 // Shared limits & constants
@@ -94,6 +96,41 @@ pub const MAX_MENU_DEPTH: usize = 32;
 pub const MAX_MENU_ITEMS: usize = 4096;
 /// Safety cap on UTF-16 code units in any single menu item label.
 pub const MAX_MENU_STRING_UNITS: usize = 4096;
+
+/// Maximum number of `<supportedOS>` GUIDs retained from a decoded `RT_MANIFEST`.
+pub const MAX_MANIFEST_SUPPORTED_OS: usize = 64;
+
+/// Byte size of `BITMAPV4HEADER` (108 bytes).
+pub const BITMAPV4HEADER_SIZE: usize = 108;
+/// Byte size of `BITMAPV5HEADER` (124 bytes).
+pub const BITMAPV5HEADER_SIZE: usize = 124;
+/// Uncompressed RGB DIB encoding (`BI_RGB`).
+pub const BI_RGB: u32 = 0;
+/// Bitfield-masked RGB(A) DIB encoding (`BI_BITFIELDS`).
+pub const BI_BITFIELDS: u32 = 3;
+/// Safety cap on decoded DIB width in pixels.
+pub const MAX_BITMAP_WIDTH: u32 = 16_384;
+/// Safety cap on decoded DIB height in pixels.
+pub const MAX_BITMAP_HEIGHT: u32 = 16_384;
+/// Safety cap on total decoded DIB pixel count (`16M` pixels = 64 MiB RGBA8 max).
+pub const MAX_BITMAP_PIXELS: usize = 16 * 1024 * 1024;
+
+/// Byte size of a padded Win32 `ACCELTABLEENTRY` record in `RT_ACCELERATOR` (8 bytes).
+pub const ACCELTABLEENTRY_SIZE: usize = 8;
+/// `RT_ACCELERATOR` flag: `wAnsi` holds a virtual-key code rather than a character code.
+pub const FVIRTKEY: u16 = 0x0001;
+/// `RT_ACCELERATOR` flag: do not highlight the top-level menu item on match.
+pub const FNOINVERT: u16 = 0x0002;
+/// `RT_ACCELERATOR` flag: Shift modifier required.
+pub const FSHIFT: u16 = 0x0004;
+/// `RT_ACCELERATOR` flag: Ctrl modifier required.
+pub const FCONTROL: u16 = 0x0008;
+/// `RT_ACCELERATOR` flag: Alt modifier required.
+pub const FALT: u16 = 0x0010;
+/// `RT_ACCELERATOR` flag: final entry in the accelerator table.
+pub const FEND: u16 = 0x0080;
+/// Safety cap on the number of entries decoded from an `RT_ACCELERATOR` table.
+pub const MAX_ACCELERATOR_ENTRIES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // RT_DIALOG (type 5): DLGTEMPLATE / DLGTEMPLATEEX
@@ -1475,6 +1512,1280 @@ fn close_finished_menu_frames(root_items: &mut Vec<MenuItem>, stack: &mut Vec<Me
         }
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// RT_MANIFEST (type 24): UTF-8 / UTF-16LE Side-by-Side XML manifest decoder
+// ---------------------------------------------------------------------------
+
+/// Requested UAC execution level declared in an `RT_MANIFEST` `<requestedExecutionLevel>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedExecutionLevel {
+    /// Run with the caller's existing token (`asInvoker`).
+    AsInvoker,
+    /// Run with the highest privileges available to the user (`highestAvailable`).
+    HighestAvailable,
+    /// Require administrator elevation (`requireAdministrator`).
+    RequireAdministrator,
+}
+
+impl RequestedExecutionLevel {
+    /// Returns the canonical Win32 manifest string for this execution level.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AsInvoker => "asInvoker",
+            Self::HighestAvailable => "highestAvailable",
+            Self::RequireAdministrator => "requireAdministrator",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("asInvoker") {
+            Some(Self::AsInvoker)
+        } else if trimmed.eq_ignore_ascii_case("highestAvailable") {
+            Some(Self::HighestAvailable)
+        } else if trimmed.eq_ignore_ascii_case("requireAdministrator") {
+            Some(Self::RequireAdministrator)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for RequestedExecutionLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Decoded metadata from a Win32 `RT_MANIFEST` (`24`) Side-by-Side XML resource.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DecodedManifest {
+    /// Parsed boolean from legacy `<dpiAware>` (`true`, `true/pm`, `per monitor`, `false`).
+    pub dpi_aware: Option<bool>,
+    /// Effective DPI-awareness mode (`<dpiAwareness>` takes precedence over `<dpiAware>`).
+    pub dpi_awareness: DpiAwareness,
+    /// Raw trimmed inner text of `<dpiAwareness>`, if present.
+    pub dpi_awareness_raw: Option<String>,
+    /// Raw trimmed inner text of `<dpiAware>`, if present.
+    pub dpi_aware_raw: Option<String>,
+    /// `true` when a dependency on `Microsoft.Windows.Common-Controls` version `6.*` is declared.
+    pub common_controls_v6: bool,
+    /// Parsed UAC `<requestedExecutionLevel level="..."/>`, if recognized.
+    pub requested_execution_level: Option<RequestedExecutionLevel>,
+    /// Parsed `<longPathAware>` boolean flag, if present and recognized.
+    pub long_path_aware: Option<bool>,
+    /// Trimmed `<activeCodePage>` value (for example `"UTF-8"`), if present.
+    pub active_code_page: Option<String>,
+    /// Deduplicated `<supportedOS Id="..."/>` GUIDs declared under `<compatibility>`.
+    pub supported_os_guids: Vec<String>,
+    /// `true` when a root `<assembly>` element was observed.
+    pub has_assembly_root: bool,
+}
+
+/// Decodes raw `RT_MANIFEST` bytes into a validated UTF-8 XML string, supporting UTF-8
+/// (with or without BOM) and UTF-16LE (with or without BOM).
+pub fn decode_manifest_text(data: &[u8]) -> Result<String, AlError> {
+    if data.is_empty() {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            "empty RT_MANIFEST payload",
+        ));
+    }
+    if data.len() > MAX_MANIFEST_BYTES {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            format!(
+                "RT_MANIFEST byte length {} exceeds {MAX_MANIFEST_BYTES}-byte safety limit",
+                data.len()
+            ),
+        ));
+    }
+
+    let text = if let Some(rest) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        std::str::from_utf8(rest)
+            .map(str::to_owned)
+            .map_err(|err| {
+                AlError::parse(
+                    "pe64::manifest",
+                    format!("invalid UTF-8 BOM manifest: {err}"),
+                )
+            })?
+    } else if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16le_exact(rest, "pe64::manifest")?
+    } else if looks_like_utf16le_manifest(data) {
+        decode_utf16le_exact(data, "pe64::manifest")?
+    } else {
+        std::str::from_utf8(data)
+            .map(str::to_owned)
+            .map_err(|err| {
+                AlError::parse("pe64::manifest", format!("invalid UTF-8 manifest: {err}"))
+            })?
+    };
+
+    if text.as_bytes().contains(&0) {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            "manifest XML contains interior NUL byte",
+        ));
+    }
+    Ok(text)
+}
+
+/// Decodes a raw `RT_MANIFEST` (`24`) byte slice (UTF-8 or UTF-16LE, with or without BOM)
+/// into structured [`DecodedManifest`] metadata.
+pub fn decode_manifest(data: &[u8]) -> Result<DecodedManifest, AlError> {
+    let xml = decode_manifest_text(data)?;
+    decode_manifest_xml(&xml)
+}
+
+/// Parses an already-decoded `RT_MANIFEST` XML string into structured [`DecodedManifest`]
+/// metadata using an iterative, quote-aware, comment-stripping scanner.
+pub fn decode_manifest_xml(xml: &str) -> Result<DecodedManifest, AlError> {
+    if xml.len() > MAX_MANIFEST_BYTES {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            format!(
+                "manifest XML length {} exceeds {MAX_MANIFEST_BYTES}-byte safety limit",
+                xml.len()
+            ),
+        ));
+    }
+    if xml.as_bytes().contains(&0) {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            "manifest XML contains interior NUL byte",
+        ));
+    }
+
+    let clean = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+    let bytes = clean.as_bytes();
+    let mut cursor = 0usize;
+    let mut depth = 0usize;
+    let mut dependency_depth = 0usize;
+    let mut tag_count = 0usize;
+    let mut has_assembly_root = false;
+    let mut common_controls_v6 = false;
+    let mut requested_execution_level: Option<RequestedExecutionLevel> = None;
+    let mut supported_os_guids: Vec<String> = Vec::new();
+
+    let mut active_tag: Option<(ManifestTextTag, usize)> = None;
+    let mut dpi_awareness_raw: Option<String> = None;
+    let mut dpi_aware_raw: Option<String> = None;
+    let mut long_path_aware_raw: Option<String> = None;
+    let mut active_code_page: Option<String> = None;
+
+    while cursor < bytes.len() {
+        let Some(rel_lt) = bytes[cursor..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = cursor + rel_lt;
+        let rest = &bytes[lt..];
+
+        if rest.starts_with(b"<!--") {
+            let body_start = lt + 4;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"-->") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML comment in RT_MANIFEST",
+                ));
+            };
+            cursor = body_start + rel_end + 3;
+            continue;
+        }
+
+        if rest.starts_with(b"<![CDATA[") {
+            let body_start = lt + 9;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"]]>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated CDATA section in RT_MANIFEST",
+                ));
+            };
+            cursor = body_start + rel_end + 3;
+            continue;
+        }
+
+        if rest.starts_with(b"<?") {
+            let body_start = lt + 2;
+            let Some(rel_end) = bytes[body_start..].windows(2).position(|w| w == b"?>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML processing instruction in RT_MANIFEST",
+                ));
+            };
+            cursor = body_start + rel_end + 2;
+            continue;
+        }
+
+        if rest.starts_with(b"<!") {
+            let gt = find_xml_tag_close_quoted(bytes, lt + 2)?;
+            cursor = gt + 1;
+            continue;
+        }
+
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > MAX_MANIFEST_XML_TAGS {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
+            ));
+        }
+
+        let gt = find_xml_tag_close_quoted(bytes, lt + 1)?;
+        let inside = clean[lt + 1..gt].trim();
+        if inside.is_empty() {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                "empty XML tag <> in RT_MANIFEST",
+            ));
+        }
+
+        if let Some(end_body) = inside.strip_prefix('/') {
+            let raw_name = end_body
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            let local = manifest_xml_local_name(raw_name);
+            if local.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "empty closing XML tag name in RT_MANIFEST",
+                ));
+            }
+            if depth == 0 {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    format!("unexpected closing XML tag </{local}> at depth 0"),
+                ));
+            }
+            if let Some((tag_kind, text_start)) = active_tag.take() {
+                if tag_kind.matches_local_name(local) {
+                    let inner = strip_manifest_comments_and_cdata(&clean[text_start..lt])?;
+                    let decoded = decode_xml_entities(inner.trim());
+                    if !decoded.is_empty() {
+                        match tag_kind {
+                            ManifestTextTag::DpiAwareness => {
+                                if dpi_awareness_raw.is_none() {
+                                    dpi_awareness_raw = Some(decoded);
+                                }
+                            }
+                            ManifestTextTag::DpiAware => {
+                                if dpi_aware_raw.is_none() {
+                                    dpi_aware_raw = Some(decoded);
+                                }
+                            }
+                            ManifestTextTag::LongPathAware => {
+                                if long_path_aware_raw.is_none() {
+                                    long_path_aware_raw = Some(decoded);
+                                }
+                            }
+                            ManifestTextTag::ActiveCodePage => {
+                                if active_code_page.is_none() {
+                                    active_code_page = Some(decoded);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if local.eq_ignore_ascii_case("dependentAssembly")
+                || local.eq_ignore_ascii_case("dependency")
+            {
+                dependency_depth = dependency_depth.saturating_sub(1);
+            }
+            depth = depth.saturating_sub(1);
+        } else {
+            let self_closing = inside.ends_with('/');
+            let body = if self_closing {
+                inside[..inside.len() - 1].trim_end()
+            } else {
+                inside
+            };
+            let split_idx = body
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(body.len());
+            let raw_name = &body[..split_idx];
+            let attrs = &body[split_idx..];
+            let local = manifest_xml_local_name(raw_name);
+            if local.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "empty opening XML tag name in RT_MANIFEST",
+                ));
+            }
+
+            if local.eq_ignore_ascii_case("assembly") {
+                has_assembly_root = true;
+            } else if local.eq_ignore_ascii_case("assemblyIdentity") && dependency_depth > 0 {
+                if let (Some(name), Some(version)) = (
+                    find_xml_attr(attrs, "name"),
+                    find_xml_attr(attrs, "version"),
+                ) {
+                    if name.eq_ignore_ascii_case("Microsoft.Windows.Common-Controls")
+                        && version_is_v6(&version)
+                    {
+                        common_controls_v6 = true;
+                    }
+                }
+            } else if local.eq_ignore_ascii_case("requestedExecutionLevel") {
+                if requested_execution_level.is_none() {
+                    if let Some(level) = find_xml_attr(attrs, "level") {
+                        requested_execution_level = RequestedExecutionLevel::parse(&level);
+                    }
+                }
+            } else if local.eq_ignore_ascii_case("supportedOS")
+                && supported_os_guids.len() < MAX_MANIFEST_SUPPORTED_OS
+            {
+                if let Some(id_val) = find_xml_attr(attrs, "Id") {
+                    let trimmed = id_val.trim();
+                    if !trimmed.is_empty()
+                        && !supported_os_guids
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    {
+                        supported_os_guids.push(trimmed.to_owned());
+                    }
+                }
+            }
+
+            if !self_closing {
+                depth = depth.saturating_add(1);
+                if depth > MAX_MANIFEST_XML_DEPTH {
+                    return Err(AlError::parse(
+                        "pe64::manifest",
+                        format!(
+                            "manifest XML nesting depth exceeds safety cap ({MAX_MANIFEST_XML_DEPTH})"
+                        ),
+                    ));
+                }
+                if local.eq_ignore_ascii_case("dependentAssembly")
+                    || local.eq_ignore_ascii_case("dependency")
+                {
+                    dependency_depth = dependency_depth.saturating_add(1);
+                }
+                if let Some(kind) = ManifestTextTag::from_local_name(local) {
+                    active_tag = Some((kind, gt + 1));
+                }
+            }
+        }
+
+        cursor = gt + 1;
+    }
+
+    if depth != 0 {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            format!("unclosed XML element(s) in RT_MANIFEST (remaining depth {depth})"),
+        ));
+    }
+
+    let dpi_aware = dpi_aware_raw
+        .as_deref()
+        .and_then(parse_manifest_dpi_aware_bool);
+    let dpi_awareness =
+        resolve_manifest_dpi_awareness(dpi_awareness_raw.as_deref(), dpi_aware_raw.as_deref());
+    let long_path_aware = long_path_aware_raw
+        .as_deref()
+        .and_then(parse_manifest_bool_value);
+
+    Ok(DecodedManifest {
+        dpi_aware,
+        dpi_awareness,
+        dpi_awareness_raw,
+        dpi_aware_raw,
+        common_controls_v6,
+        requested_execution_level,
+        long_path_aware,
+        active_code_page,
+        supported_os_guids,
+        has_assembly_root,
+    })
+}
+
+/// Extracts and decodes `RT_MANIFEST` (`24`) from a flat mapped PE64 buffer.
+pub fn extract_decoded_manifest(
+    image_bytes: &[u8],
+    rsrc_rva: u32,
+    rsrc_size: u32,
+) -> Result<Option<DecodedManifest>, AlError> {
+    let entries = list_resources_of_type(image_bytes, rsrc_rva, rsrc_size, RT_MANIFEST)?;
+    let Some(entry) = select_preferred_manifest_entry(&entries) else {
+        return Ok(None);
+    };
+    let Some((_, data)) = find_resource_data(
+        image_bytes,
+        rsrc_rva,
+        rsrc_size,
+        entry.res_type.clone(),
+        entry.res_name.clone(),
+        entry.data.language,
+    )?
+    else {
+        return Ok(None);
+    };
+    decode_manifest(data).map(Some)
+}
+
+/// Extracts and decodes `RT_MANIFEST` (`24`) from raw on-disk PE64 bytes.
+pub fn extract_decoded_manifest_in_pe(
+    bytes: &[u8],
+    pe: &Pe64Image,
+) -> Result<Option<DecodedManifest>, AlError> {
+    let entries = list_resources_of_type_in_pe(bytes, pe, RT_MANIFEST)?;
+    let Some(entry) = select_preferred_manifest_entry(&entries) else {
+        return Ok(None);
+    };
+    let Some((_, data)) = find_resource_data_in_pe(
+        bytes,
+        pe,
+        entry.res_type.clone(),
+        entry.res_name.clone(),
+        entry.data.language,
+    )?
+    else {
+        return Ok(None);
+    };
+    decode_manifest(data).map(Some)
+}
+
+fn select_preferred_manifest_entry(
+    entries: &[crate::resources::ResourceEntry],
+) -> Option<&crate::resources::ResourceEntry> {
+    use crate::resources::{
+        ResourceId, CREATEPROCESS_MANIFEST_RESOURCE_ID, ISOLATIONAWARE_MANIFEST_RESOURCE_ID,
+        ISOLATIONAWARE_NOSTATICIMPORT_MANIFEST_RESOURCE_ID,
+    };
+    for preferred in [
+        CREATEPROCESS_MANIFEST_RESOURCE_ID,
+        ISOLATIONAWARE_MANIFEST_RESOURCE_ID,
+        ISOLATIONAWARE_NOSTATICIMPORT_MANIFEST_RESOURCE_ID,
+    ] {
+        if let Some(found) = entries
+            .iter()
+            .find(|e| matches!(e.res_name, ResourceId::Id(id) if id == preferred))
+        {
+            return Some(found);
+        }
+    }
+    entries.first()
+}
+
+fn looks_like_utf16le_manifest(data: &[u8]) -> bool {
+    if data.len() < 2 || data.len() % 2 != 0 {
+        return false;
+    }
+    if data.len() >= 4 {
+        data[0] != 0 && data[1] == 0 && data[2] != 0 && data[3] == 0
+    } else {
+        data[0] != 0 && data[1] == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestTextTag {
+    DpiAwareness,
+    DpiAware,
+    LongPathAware,
+    ActiveCodePage,
+}
+
+impl ManifestTextTag {
+    fn from_local_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("dpiAwareness") {
+            Some(Self::DpiAwareness)
+        } else if name.eq_ignore_ascii_case("dpiAware") {
+            Some(Self::DpiAware)
+        } else if name.eq_ignore_ascii_case("longPathAware") {
+            Some(Self::LongPathAware)
+        } else if name.eq_ignore_ascii_case("activeCodePage") {
+            Some(Self::ActiveCodePage)
+        } else {
+            None
+        }
+    }
+
+    fn matches_local_name(self, name: &str) -> bool {
+        Self::from_local_name(name) == Some(self)
+    }
+}
+
+fn manifest_xml_local_name(raw_name: &str) -> &str {
+    match raw_name.rsplit_once(':') {
+        Some((_, local)) => local,
+        None => raw_name,
+    }
+}
+
+fn find_xml_tag_close_quoted(bytes: &[u8], start: usize) -> Result<usize, AlError> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Ok(i),
+                b'<' => {
+                    return Err(AlError::parse(
+                        "pe64::manifest",
+                        "unexpected '<' inside XML tag in RT_MANIFEST",
+                    ));
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    Err(AlError::parse(
+        "pe64::manifest",
+        "unterminated XML tag in RT_MANIFEST",
+    ))
+}
+
+fn strip_manifest_comments_and_cdata(raw: &str) -> Result<String, AlError> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"<!--") {
+            let body_start = i + 4;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"-->") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML comment inside manifest element text",
+                ));
+            };
+            i = body_start + rel_end + 3;
+        } else if rest.starts_with(b"<![CDATA[") {
+            let body_start = i + 9;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"]]>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated CDATA section inside manifest element text",
+                ));
+            };
+            out.push_str(&raw[body_start..body_start + rel_end]);
+            i = body_start + rel_end + 3;
+        } else {
+            let next_lt = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&raw[i..next_lt]);
+            if next_lt == i {
+                out.push('<');
+                i += 1;
+            } else {
+                i = next_lt;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_xml_attr(attrs: &str, target_name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = &attrs[val_start..i];
+        i += 1;
+        if manifest_xml_local_name(name).eq_ignore_ascii_case(target_name) {
+            return Some(decode_xml_entities(val));
+        }
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after_amp[semi + 1..];
+        } else {
+            out.push('&');
+            out.push_str(after_amp);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn version_is_v6(version: &str) -> bool {
+    let trimmed = version.trim();
+    if trimmed == "6" {
+        return true;
+    }
+    trimmed.starts_with("6.")
+}
+
+fn parse_manifest_bool_value(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_manifest_dpi_aware_bool(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("true/pm")
+        || trimmed.eq_ignore_ascii_case("per monitor")
+        || trimmed.eq_ignore_ascii_case("permonitor")
+        || trimmed.eq_ignore_ascii_case("true/pmv2")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn resolve_manifest_dpi_awareness(
+    dpi_awareness_raw: Option<&str>,
+    dpi_aware_raw: Option<&str>,
+) -> DpiAwareness {
+    if let Some(raw) = dpi_awareness_raw {
+        for token in raw.split(',') {
+            let clean = token.trim();
+            if clean.eq_ignore_ascii_case("PerMonitorV2") {
+                return DpiAwareness::PerMonitorV2;
+            } else if clean.eq_ignore_ascii_case("PerMonitor") {
+                return DpiAwareness::PerMonitor;
+            } else if clean.eq_ignore_ascii_case("System") {
+                return DpiAwareness::System;
+            } else if clean.eq_ignore_ascii_case("Unaware") {
+                return DpiAwareness::Unaware;
+            }
+        }
+    }
+    if let Some(raw) = dpi_aware_raw {
+        let clean = raw.trim();
+        if clean.eq_ignore_ascii_case("true/pmv2") {
+            return DpiAwareness::PerMonitorV2;
+        } else if clean.eq_ignore_ascii_case("true/pm")
+            || clean.eq_ignore_ascii_case("per monitor")
+            || clean.eq_ignore_ascii_case("permonitor")
+        {
+            return DpiAwareness::PerMonitor;
+        } else if clean.eq_ignore_ascii_case("true") {
+            return DpiAwareness::System;
+        } else if clean.eq_ignore_ascii_case("false") {
+            return DpiAwareness::Unaware;
+        }
+    }
+    DpiAwareness::Unknown
+}
+
+// ---------------------------------------------------------------------------
+// RT_BITMAP (type 2): DIB decoder (1/4/8/24/32-bpp BI_RGB & BI_BITFIELDS)
+// ---------------------------------------------------------------------------
+
+/// Decoded Win32 `RT_BITMAP` (`2`) Device-Independent Bitmap converted to RGBA8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedBitmap {
+    /// Image width in pixels (`1..=MAX_BITMAP_WIDTH`).
+    pub width: u32,
+    /// Image height in pixels (`1..=MAX_BITMAP_HEIGHT`).
+    pub height: u32,
+    /// `true` when `biHeight < 0` (top-down row order in source DIB).
+    pub top_down: bool,
+    /// Source bits per pixel (`1`, `4`, `8`, `24`, or `32`).
+    pub bit_count: u16,
+    /// Source compression code (`BI_RGB` = 0 or `BI_BITFIELDS` = 3).
+    pub compression: u32,
+    /// Source DIB header size (`40`, `108`, or `124` bytes).
+    pub header_size: u32,
+    /// Number of color palette entries parsed from the DIB header.
+    pub colors_used: u32,
+    /// Red channel bit mask when `compression == BI_BITFIELDS` (0 for `BI_RGB`).
+    pub red_mask: u32,
+    /// Green channel bit mask when `compression == BI_BITFIELDS` (0 for `BI_RGB`).
+    pub green_mask: u32,
+    /// Blue channel bit mask when `compression == BI_BITFIELDS` (0 for `BI_RGB`).
+    pub blue_mask: u32,
+    /// Alpha channel bit mask for V4/V5 `BI_BITFIELDS` (0 otherwise).
+    pub alpha_mask: u32,
+    /// Validated top-down RGBA8 pixel buffer of length `width * height * 4`.
+    pub pixels_rgba8: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct BitfieldChannel {
+    mask: u32,
+    shift: u32,
+    max_val: u32,
+}
+
+impl BitfieldChannel {
+    fn from_mask(mask: u32, label: &str) -> Result<Self, AlError> {
+        if mask == 0 {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!("BI_BITFIELDS {label} mask must be non-zero"),
+            ));
+        }
+        let shift = mask.trailing_zeros();
+        let shifted = mask >> shift;
+        let ones = shifted.count_ones();
+        if ones == 0 || ones > 32 {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!("BI_BITFIELDS {label} mask bit width out of range"),
+            ));
+        }
+        let expected = ((1u64 << ones) - 1) as u32;
+        if shifted != expected {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!("BI_BITFIELDS {label} mask 0x{mask:08x} is non-contiguous"),
+            ));
+        }
+        Ok(Self {
+            mask,
+            shift,
+            max_val: expected,
+        })
+    }
+
+    fn extract_u8(self, pixel: u32) -> u8 {
+        let raw = (pixel & self.mask) >> self.shift;
+        if self.max_val == 255 {
+            raw as u8
+        } else {
+            ((u64::from(raw) * 255 + u64::from(self.max_val) / 2) / u64::from(self.max_val)) as u8
+        }
+    }
+}
+
+/// Decodes a Win32 `RT_BITMAP` (`2`) DIB resource (`BITMAPINFOHEADER` 40B, `BITMAPV4HEADER`
+/// 108B, or `BITMAPV5HEADER` 124B) for 1/4/8/24/32-bpp `BI_RGB` and `BI_BITFIELDS` formats
+/// into a validated top-down RGBA8 buffer.
+///
+/// For 32-bpp `BI_RGB` DIBs, output alpha is set to `255` because the fourth byte is reserved
+/// (`rgbReserved`) in the Win32 DIB specification. For `BI_BITFIELDS`, output alpha is decoded
+/// from `alpha_mask` when non-zero (V4/V5 headers) and set to `255` when `alpha_mask == 0`.
+pub fn decode_bitmap(data: &[u8]) -> Result<DecodedBitmap, AlError> {
+    if data.len() < BITMAPINFOHEADER_SIZE {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!(
+                "RT_BITMAP length {} smaller than {BITMAPINFOHEADER_SIZE}-byte BITMAPINFOHEADER",
+                data.len()
+            ),
+        ));
+    }
+
+    let header_size = read_u32_le(data, 0)?;
+    let header_len = match header_size as usize {
+        BITMAPINFOHEADER_SIZE => BITMAPINFOHEADER_SIZE,
+        BITMAPV4HEADER_SIZE => BITMAPV4HEADER_SIZE,
+        BITMAPV5HEADER_SIZE => BITMAPV5HEADER_SIZE,
+        other => {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!("unsupported DIB header size {other} (expected 40, 108, or 124)"),
+            ));
+        }
+    };
+    if header_len > data.len() {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!(
+                "DIB header size {header_len} exceeds payload length {}",
+                data.len()
+            ),
+        ));
+    }
+
+    let raw_width = read_i32_le(data, 4)?;
+    let raw_height = read_i32_le(data, 8)?;
+    let planes = read_u16_le(data, 12)?;
+    let bit_count = read_u16_le(data, 14)?;
+    let compression = read_u32_le(data, 16)?;
+    let raw_clr_used = read_u32_le(data, 32)?;
+
+    if raw_width <= 0 {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB width {raw_width} must be positive"),
+        ));
+    }
+    let width = raw_width as u32;
+    if width > MAX_BITMAP_WIDTH {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB width {width} exceeds safety cap ({MAX_BITMAP_WIDTH})"),
+        ));
+    }
+    if raw_height == 0 || raw_height == i32::MIN {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("invalid DIB height {raw_height}"),
+        ));
+    }
+    let top_down = raw_height < 0;
+    let height = raw_height.unsigned_abs();
+    if height > MAX_BITMAP_HEIGHT {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB height {height} exceeds safety cap ({MAX_BITMAP_HEIGHT})"),
+        ));
+    }
+    if planes != 1 {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("invalid DIB plane count {planes} (expected 1)"),
+        ));
+    }
+    if !matches!(bit_count, 1 | 4 | 8 | 24 | 32) {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("unsupported DIB bit count {bit_count} (expected 1, 4, 8, 24, or 32)"),
+        ));
+    }
+
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB pixel count overflow"))?;
+    if pixel_count > MAX_BITMAP_PIXELS {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB pixel count {pixel_count} exceeds safety cap ({MAX_BITMAP_PIXELS})"),
+        ));
+    }
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB RGBA8 buffer size overflow"))?;
+
+    let mut cursor = header_len;
+    let (red_mask, green_mask, blue_mask, alpha_mask, bitfields) = match compression {
+        BI_RGB => (0, 0, 0, 0, None),
+        BI_BITFIELDS => {
+            if bit_count != 32 {
+                return Err(AlError::parse(
+                    "pe64::bitmap",
+                    format!("BI_BITFIELDS unsupported for {bit_count}-bpp DIB (expected 32-bpp)"),
+                ));
+            }
+            let (r_mask, g_mask, b_mask, a_mask) = if header_len >= BITMAPV4HEADER_SIZE {
+                (
+                    read_u32_le(data, 40)?,
+                    read_u32_le(data, 44)?,
+                    read_u32_le(data, 48)?,
+                    read_u32_le(data, 52)?,
+                )
+            } else {
+                let r = read_u32_advance(data, &mut cursor, "pe64::bitmap")?;
+                let g = read_u32_advance(data, &mut cursor, "pe64::bitmap")?;
+                let b = read_u32_advance(data, &mut cursor, "pe64::bitmap")?;
+                (r, g, b, 0)
+            };
+            let r_ch = BitfieldChannel::from_mask(r_mask, "red")?;
+            let g_ch = BitfieldChannel::from_mask(g_mask, "green")?;
+            let b_ch = BitfieldChannel::from_mask(b_mask, "blue")?;
+            if (r_mask & g_mask) != 0 || (r_mask & b_mask) != 0 || (g_mask & b_mask) != 0 {
+                return Err(AlError::parse(
+                    "pe64::bitmap",
+                    "BI_BITFIELDS RGB channel masks overlap",
+                ));
+            }
+            let a_ch = if a_mask != 0 {
+                if (a_mask & (r_mask | g_mask | b_mask)) != 0 {
+                    return Err(AlError::parse(
+                        "pe64::bitmap",
+                        "BI_BITFIELDS alpha mask overlaps RGB channel masks",
+                    ));
+                }
+                Some(BitfieldChannel::from_mask(a_mask, "alpha")?)
+            } else {
+                None
+            };
+            (
+                r_mask,
+                g_mask,
+                b_mask,
+                a_mask,
+                Some((r_ch, g_ch, b_ch, a_ch)),
+            )
+        }
+        other => {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!("unsupported DIB compression {other} (expected BI_RGB or BI_BITFIELDS)"),
+            ));
+        }
+    };
+
+    let palette_entries = if bit_count <= 8 {
+        let max_entries = 1u32 << u32::from(bit_count);
+        if raw_clr_used == 0 {
+            max_entries
+        } else if raw_clr_used <= max_entries {
+            raw_clr_used
+        } else {
+            return Err(AlError::parse(
+                "pe64::bitmap",
+                format!(
+                    "DIB palette count {raw_clr_used} exceeds maximum {max_entries} for {bit_count}-bpp"
+                ),
+            ));
+        }
+    } else if raw_clr_used <= 256 {
+        raw_clr_used
+    } else {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB optional palette count {raw_clr_used} exceeds safety cap (256)"),
+        ));
+    };
+
+    let palette_bytes = (palette_entries as usize)
+        .checked_mul(4)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB palette byte size overflow"))?;
+    let palette_end = cursor
+        .checked_add(palette_bytes)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB palette offset overflow"))?;
+    let palette_slice = data.get(cursor..palette_end).ok_or_else(|| {
+        AlError::parse(
+            "pe64::bitmap",
+            format!(
+                "DIB palette ({palette_bytes} bytes) exceeds payload length {}",
+                data.len()
+            ),
+        )
+    })?;
+    cursor = palette_end;
+
+    let row_bits = u64::from(width)
+        .checked_mul(u64::from(bit_count))
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB row bit width overflow"))?;
+    let stride_u64 = row_bits
+        .checked_add(31)
+        .map(|v| (v / 32) * 4)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB row stride overflow"))?;
+    let stride = usize::try_from(stride_u64)
+        .map_err(|_| AlError::parse("pe64::bitmap", "DIB row stride overflows usize"))?;
+    let total_pixel_bytes = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB pixel data size overflow"))?;
+    let pixels_end = cursor
+        .checked_add(total_pixel_bytes)
+        .ok_or_else(|| AlError::parse("pe64::bitmap", "DIB pixel data offset overflow"))?;
+    let src_pixels = data.get(cursor..pixels_end).ok_or_else(|| {
+        AlError::parse(
+            "pe64::bitmap",
+            format!(
+                "DIB pixel array ({total_pixel_bytes} bytes) exceeds payload length {}",
+                data.len()
+            ),
+        )
+    })?;
+
+    let mut out = vec![0u8; rgba_len];
+    let w = width as usize;
+    let h = height as usize;
+
+    for src_y in 0..h {
+        let dst_y = if top_down { src_y } else { h - 1 - src_y };
+        let src_row = &src_pixels[src_y * stride..(src_y + 1) * stride];
+        let dst_row = &mut out[dst_y * w * 4..(dst_y + 1) * w * 4];
+
+        match bit_count {
+            1 => {
+                for x in 0..w {
+                    let idx = usize::from((src_row[x >> 3] >> (7 - (x & 7))) & 0x01);
+                    write_palette_rgba(
+                        palette_slice,
+                        idx,
+                        palette_entries as usize,
+                        &mut dst_row[x * 4..x * 4 + 4],
+                    )?;
+                }
+            }
+            4 => {
+                for x in 0..w {
+                    let byte = src_row[x >> 1];
+                    let idx = if (x & 1) == 0 {
+                        usize::from((byte >> 4) & 0x0F)
+                    } else {
+                        usize::from(byte & 0x0F)
+                    };
+                    write_palette_rgba(
+                        palette_slice,
+                        idx,
+                        palette_entries as usize,
+                        &mut dst_row[x * 4..x * 4 + 4],
+                    )?;
+                }
+            }
+            8 => {
+                for x in 0..w {
+                    let idx = usize::from(src_row[x]);
+                    write_palette_rgba(
+                        palette_slice,
+                        idx,
+                        palette_entries as usize,
+                        &mut dst_row[x * 4..x * 4 + 4],
+                    )?;
+                }
+            }
+            24 => {
+                for x in 0..w {
+                    let src_off = x * 3;
+                    let dst_off = x * 4;
+                    dst_row[dst_off] = src_row[src_off + 2];
+                    dst_row[dst_off + 1] = src_row[src_off + 1];
+                    dst_row[dst_off + 2] = src_row[src_off];
+                    dst_row[dst_off + 3] = 255;
+                }
+            }
+            32 => {
+                if let Some((r_ch, g_ch, b_ch, a_ch)) = bitfields {
+                    for x in 0..w {
+                        let src_off = x * 4;
+                        let pixel = u32::from_le_bytes([
+                            src_row[src_off],
+                            src_row[src_off + 1],
+                            src_row[src_off + 2],
+                            src_row[src_off + 3],
+                        ]);
+                        dst_row[src_off] = r_ch.extract_u8(pixel);
+                        dst_row[src_off + 1] = g_ch.extract_u8(pixel);
+                        dst_row[src_off + 2] = b_ch.extract_u8(pixel);
+                        dst_row[src_off + 3] = a_ch.map_or(255, |ch| ch.extract_u8(pixel));
+                    }
+                } else {
+                    for x in 0..w {
+                        let src_off = x * 4;
+                        dst_row[src_off] = src_row[src_off + 2];
+                        dst_row[src_off + 1] = src_row[src_off + 1];
+                        dst_row[src_off + 2] = src_row[src_off];
+                        dst_row[src_off + 3] = 255;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    Ok(DecodedBitmap {
+        width,
+        height,
+        top_down,
+        bit_count,
+        compression,
+        header_size,
+        colors_used: palette_entries,
+        red_mask,
+        green_mask,
+        blue_mask,
+        alpha_mask,
+        pixels_rgba8: out,
+    })
+}
+
+fn write_palette_rgba(
+    palette_slice: &[u8],
+    index: usize,
+    palette_len: usize,
+    dst: &mut [u8],
+) -> Result<(), AlError> {
+    if index >= palette_len {
+        return Err(AlError::parse(
+            "pe64::bitmap",
+            format!("DIB palette index {index} out of bounds for {palette_len}-entry palette"),
+        ));
+    }
+    let off = index * 4;
+    dst[0] = palette_slice[off + 2];
+    dst[1] = palette_slice[off + 1];
+    dst[2] = palette_slice[off];
+    dst[3] = 255;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RT_ACCELERATOR (type 9): ACCELTABLEENTRY table decoder
+// ---------------------------------------------------------------------------
+
+/// A single decoded Win32 `ACCELTABLEENTRY` record from an `RT_ACCELERATOR` (`9`) resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedAccelerator {
+    /// Raw modifier and sentinel flags (`fFlags`).
+    pub flags: u16,
+    /// ASCII character code or virtual-key code (`wAnsi`).
+    pub key: u16,
+    /// Command identifier sent when the accelerator is triggered (`wId`).
+    pub id: u16,
+    /// Trailing 16-bit alignment padding field (`padding`).
+    pub padding: u16,
+}
+
+impl DecodedAccelerator {
+    /// Returns `true` when `FVIRTKEY` is set.
+    #[must_use]
+    pub const fn is_virt_key(self) -> bool {
+        (self.flags & FVIRTKEY) != 0
+    }
+
+    /// Returns `true` when `FNOINVERT` is set.
+    #[must_use]
+    pub const fn is_no_invert(self) -> bool {
+        (self.flags & FNOINVERT) != 0
+    }
+
+    /// Returns `true` when `FSHIFT` is set.
+    #[must_use]
+    pub const fn is_shift(self) -> bool {
+        (self.flags & FSHIFT) != 0
+    }
+
+    /// Returns `true` when `FCONTROL` is set.
+    #[must_use]
+    pub const fn is_control(self) -> bool {
+        (self.flags & FCONTROL) != 0
+    }
+
+    /// Returns `true` when `FALT` is set.
+    #[must_use]
+    pub const fn is_alt(self) -> bool {
+        (self.flags & FALT) != 0
+    }
+
+    /// Returns `true` when `FEND` is set (last entry in table).
+    #[must_use]
+    pub const fn is_end(self) -> bool {
+        (self.flags & FEND) != 0
+    }
+}
+
+/// Decodes a Win32 `RT_ACCELERATOR` (`9`) resource table of 8-byte `ACCELTABLEENTRY` records,
+/// stopping at the first entry with `FEND` set and rejecting empty, unaligned, unterminated,
+/// or oversized tables.
+pub fn decode_accelerator_table(data: &[u8]) -> Result<Vec<DecodedAccelerator>, AlError> {
+    if data.is_empty() {
+        return Err(AlError::parse(
+            "pe64::accelerator",
+            "empty RT_ACCELERATOR payload",
+        ));
+    }
+    if data.len() % ACCELTABLEENTRY_SIZE != 0 {
+        return Err(AlError::parse(
+            "pe64::accelerator",
+            format!(
+                "RT_ACCELERATOR length {} is not a multiple of {ACCELTABLEENTRY_SIZE} bytes",
+                data.len()
+            ),
+        ));
+    }
+
+    let total_records = data.len() / ACCELTABLEENTRY_SIZE;
+    if total_records > MAX_ACCELERATOR_ENTRIES {
+        return Err(AlError::parse(
+            "pe64::accelerator",
+            format!(
+                "RT_ACCELERATOR record count {total_records} exceeds safety cap ({MAX_ACCELERATOR_ENTRIES})"
+            ),
+        ));
+    }
+
+    let mut entries = Vec::with_capacity(total_records.min(64));
+    let mut cursor = 0usize;
+    let mut terminated = false;
+
+    for _ in 0..total_records {
+        let flags = read_u16_advance(data, &mut cursor, "pe64::accelerator")?;
+        let key = read_u16_advance(data, &mut cursor, "pe64::accelerator")?;
+        let id = read_u16_advance(data, &mut cursor, "pe64::accelerator")?;
+        let padding = read_u16_advance(data, &mut cursor, "pe64::accelerator")?;
+        let entry = DecodedAccelerator {
+            flags,
+            key,
+            id,
+            padding,
+        };
+        entries.push(entry);
+        if entry.is_end() {
+            terminated = true;
+            break;
+        }
+    }
+
+    if !terminated {
+        return Err(AlError::parse(
+            "pe64::accelerator",
+            "RT_ACCELERATOR table ended without FEND terminator",
+        ));
+    }
+
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------

@@ -47,16 +47,22 @@ pub use reloc::{
     BaseRelocationEntry, BaseRelocationTable, RelocationApplyReport, RelocationType,
 };
 pub use resource_decoders::{
+    decode_accelerator_table, decode_bitmap, decode_manifest, decode_manifest_text,
+    decode_manifest_xml, extract_decoded_manifest, extract_decoded_manifest_in_pe,
     extract_string_resource, extract_string_resource_in_pe, extract_version_info_full,
     extract_version_info_full_in_pe, parse_dialog_template, parse_group_icon,
     parse_icon_image_info, parse_menu_template, parse_string_table_block, parse_string_table_entry,
-    parse_version_info, string_table_location, DialogFont, DialogItemTemplate, DialogOrOrd,
-    DialogTemplate, GroupIconDirectory, GroupIconEntry, IconImageFormat, IconImageInfo, MenuItem,
-    MenuTemplate, StringTableBlock, VersionInfo, VersionStringEntry, VersionStringTable,
-    BITMAPINFOHEADER_SIZE, DLGTEMPLATEEX_SIGNATURE, DLGTEMPLATEEX_VERSION, DLG_CTRL_BUTTON,
+    parse_version_info, string_table_location, DecodedAccelerator, DecodedBitmap, DecodedManifest,
+    DialogFont, DialogItemTemplate, DialogOrOrd, DialogTemplate, GroupIconDirectory,
+    GroupIconEntry, IconImageFormat, IconImageInfo, MenuItem, MenuTemplate,
+    RequestedExecutionLevel, StringTableBlock, VersionInfo, VersionStringEntry, VersionStringTable,
+    ACCELTABLEENTRY_SIZE, BITMAPINFOHEADER_SIZE, BITMAPV4HEADER_SIZE, BITMAPV5HEADER_SIZE,
+    BI_BITFIELDS, BI_RGB, DLGTEMPLATEEX_SIGNATURE, DLGTEMPLATEEX_VERSION, DLG_CTRL_BUTTON,
     DLG_CTRL_COMBOBOX, DLG_CTRL_EDIT, DLG_CTRL_LISTBOX, DLG_CTRL_SCROLLBAR, DLG_CTRL_STATIC,
-    DS_FIXEDSYS, DS_SETFONT, DS_SHELLFONT, ICON_TYPE_CURSOR, ICON_TYPE_ICON, MAX_DIALOG_ITEMS,
-    MAX_DIALOG_STRING_UNITS, MAX_GROUP_ICON_ENTRIES, MAX_MENU_DEPTH, MAX_MENU_ITEMS,
+    DS_FIXEDSYS, DS_SETFONT, DS_SHELLFONT, FALT, FCONTROL, FEND, FNOINVERT, FSHIFT, FVIRTKEY,
+    ICON_TYPE_CURSOR, ICON_TYPE_ICON, MAX_ACCELERATOR_ENTRIES, MAX_BITMAP_HEIGHT,
+    MAX_BITMAP_PIXELS, MAX_BITMAP_WIDTH, MAX_DIALOG_ITEMS, MAX_DIALOG_STRING_UNITS,
+    MAX_GROUP_ICON_ENTRIES, MAX_MANIFEST_SUPPORTED_OS, MAX_MENU_DEPTH, MAX_MENU_ITEMS,
     MAX_MENU_STRING_UNITS, MAX_VERSION_NODES, MAX_VERSION_STRING_UNITS, MENUEX_RESINFO_END,
     MENUEX_RESINFO_POPUP, MFT_SEPARATOR, MF_END, MF_POPUP, MF_SEPARATOR, PNG_SIGNATURE,
     STRING_TABLE_BLOCK_SIZE,
@@ -80,7 +86,8 @@ pub use security::{
     WIN_CERT_TYPE_TS_STACK_SIGNED, WIN_CERT_TYPE_X509,
 };
 pub use tls::{
-    parse_static_tls, parse_static_tls_from_mapped, ImageTlsDirectory64, StaticTlsPlan,
+    parse_static_tls, parse_static_tls_from_mapped, parse_tls_directory,
+    parse_tls_directory_from_mapped, DecodedTlsDirectory, ImageTlsDirectory64, StaticTlsPlan,
     TlsSlotManager,
 };
 

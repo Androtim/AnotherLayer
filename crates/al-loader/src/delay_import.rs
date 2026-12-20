@@ -11,7 +11,7 @@ use al_core::AlError;
 
 use crate::{
     apiset::canonical_module_name, parse_thunk_table64, read_c_string, read_u32, rva_raw_remaining,
-    rva_to_offset, DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
+    DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
     IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_ORDINAL_FLAG64, IMPORT_ORDINAL_RESERVED_MASK64,
 };
 
@@ -195,13 +195,13 @@ pub fn parse_delay_imports(
         let bound_iat_rva = field_to_rva(uses_rva, raw_bound_iat, optional.image_base)?;
         let unload_iat_rva = field_to_rva(uses_rva, raw_unload_iat, optional.image_base)?;
 
-        let dll_name_off = rva_to_offset(sections, name_rva).ok_or_else(|| {
-            AlError::parse(
+        if name_rva == 0 {
+            return Err(AlError::parse(
                 "pe64.delay_import",
-                format!("delay-import DLL name RVA 0x{name_rva:08x} unmapped"),
-            )
-        })?;
-        let dll_name = read_c_string(bytes, dll_name_off)?;
+                "delay-import DLL name RVA resolved to 0",
+            ));
+        }
+        let dll_name = read_section_c_string(bytes, sections, name_rva, "DLL name")?;
         let canonical_dll_name = canonical_module_name(&dll_name);
 
         // Spec: Delay-load `pIAT` holds helper-thunk VAs, never Hint/Name RVAs, so only
@@ -313,20 +313,34 @@ fn parse_delay_int_table64(
                     "legacy delay-import hint/name RVA resolved to 0",
                 ));
             }
-            let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
+            let (hint_name_off, sec_rem) =
+                rva_raw_remaining(sections, hint_name_rva).ok_or_else(|| {
+                    AlError::parse(
+                        "pe64.delay_import",
+                        format!("delay-import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
+                    )
+                })?;
+            if sec_rem < 2 {
+                return Err(AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import hint/name entry extends past section bounds",
+                ));
+            }
+            let hint_end = hint_name_off.checked_add(sec_rem).ok_or_else(|| {
                 AlError::parse(
                     "pe64.delay_import",
-                    format!("delay-import hint/name RVA 0x{hint_name_rva:08x} unmapped"),
+                    "delay-import hint/name offset overflow",
                 )
             })?;
-            let hint = crate::read_u16(bytes, hint_name_off)?;
+            let bounded_end = hint_end.min(bytes.len());
+            let hint = crate::read_u16(&bytes[..bounded_end], hint_name_off)?;
             let name_off = hint_name_off.checked_add(2).ok_or_else(|| {
                 AlError::parse(
                     "pe64.delay_import",
                     "delay-import hint/name offset overflow",
                 )
             })?;
-            let name = read_c_string(bytes, name_off)?;
+            let name = read_c_string(&bytes[..bounded_end], name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
         thunk_off = thunk_end;
@@ -441,6 +455,28 @@ pub fn patch_delay_slot_in_image(
         module_handle,
         resolved_address,
     })
+}
+
+fn read_section_c_string(
+    bytes: &[u8],
+    sections: &[SectionHeader],
+    rva: u32,
+    what: &str,
+) -> Result<String, AlError> {
+    let (off, sec_rem) = rva_raw_remaining(sections, rva).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            format!("delay-import {what} RVA 0x{rva:08x} unmapped"),
+        )
+    })?;
+    let end = off.checked_add(sec_rem).ok_or_else(|| {
+        AlError::parse(
+            "pe64.delay_import",
+            format!("delay-import {what} offset overflow"),
+        )
+    })?;
+    let bounded_end = end.min(bytes.len());
+    read_c_string(&bytes[..bounded_end], off)
 }
 
 fn field_to_rva(uses_rva: bool, raw_field: u32, preferred_image_base: u64) -> Result<u32, AlError> {
