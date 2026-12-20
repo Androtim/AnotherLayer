@@ -742,7 +742,7 @@ fn execute_rtl_unwind_core<M, P, F>(
     mem: &M,
     mut pin_entry: P,
     target_frame: u64,
-    target_ip: u64,
+    mut target_ip: u64,
     exception_record_addr: u64,
     return_value: u64,
     mut ctx_backing: UnwindContextBacking,
@@ -1105,6 +1105,12 @@ where
             };
             handlers_invoked += 1;
             let _ = sync_exception_flags(mem, exception_record_addr, &exc_rec);
+            // MSVC x64 `__CxxFrameHandler3` updates `DispatcherContext->TargetIp` during
+            // `EXCEPTION_TARGET_UNWIND` to the `catch` continuation address returned by the
+            // catch funclet. Honor that updated `target_ip` before transferring control.
+            if is_target && dispatcher.target_ip != 0 {
+                target_ip = dispatcher.target_ip;
+            }
 
             match disp {
                 ExceptionDisposition::ExceptionContinueSearch => {}

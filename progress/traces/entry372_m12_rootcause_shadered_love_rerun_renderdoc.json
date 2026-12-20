@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "entry": 372,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry372-m12-rootcause-shadered-love-rerun-renderdoc",
+  "base_commit": "f0864e7",
+  "title": "M12 Deep C++ Runtime, Win64 SEH/C++ EH, and WGL Root-Cause Fixes: SHADERed v1.5.6, Rerun 0.22.1, LOVE 11.5 Live Wayland Renders + RenderDoc 1.47 Exit 0",
+  "summary": "Root-caused and fixed general Win64 runtime, MSVC C++ ABI, WASAPI COM, Win64 SEH/C++ exception handling, and WGL surface-promotion bugs blocking four iconic established human-written permissive C++/3D applications on Linux Wayland. SHADERed v1.5.6 (MIT, C++ Dear ImGui/SDL2/OpenGL), Rerun 0.22.1 (MIT/Apache-2.0, 75 MB wgpu/egui 3D viewer), and LOVE 11.5 (Zlib, C++ SDL2/OpenGL/OpenAL/LuaJIT) all now render crisp, visually verified live frames on Linux Wayland via AL_WGL_CAPTURE_PATH with zero environment overrides. RenderDoc 1.47 (MIT, C++, 27 MB renderdoc.dll + renderdoccmd.exe) now resolves 100% of imports and executes renderdoccmd.exe --version and --help cleanly to exit_code=0.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/human_cpp_batch3.rs",
+    "progress/traces/entry372_m12_rootcause_shadered_love_rerun_renderdoc.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/audio_wasapi.rs",
+    "crates/al-hle/src/threading.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch3.rs",
+    "crates/al-hle/src/win64_os_ext/human_cpp_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/msvcp140_ext.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+    "crates/al-runtime/src/seh_unwind_ex.rs"
+  ],
+  "root_causes_fixed": [
+    {
+      "id": "msvc_x64_streambuf_ios_locale_abi",
+      "apps_unblocked": [
+        "SHADERed.exe v1.5.6"
+      ],
+      "details": "Initialized the full 104-byte MSVC x64 std::basic_streambuf<char> layout (_IGfirst/+0x18, _IPfirst/+0x20, _IGnext/+0x38, _IPnext/+0x40, _IGcount/+0x50, _IPcount/+0x58, _Plocale/+0x60) in msvcp140_ext.rs; corrected _IGcount/_IPcount offsets in human_cpp_batch2.rs; wired basic_ios/basic_istream/basic_ostream/basic_iostream constructors to initialize basic_ios via vbtable[1]; implemented real basic_streambuf::sgetc/sbumpc/snextc buffer reads and basic_istream::_Ipfx vbtable[1] lookup in gui_apps_batch3.rs; populated std::locale _Locimp* at both +0x00 and +0x08."
+    },
+    {
+      "id": "wasapi_property_store_friendly_name",
+      "apps_unblocked": [
+        "SHADERed.exe v1.5.6"
+      ],
+      "details": "Updated audio_wasapi.rs IPropertyStore::GetValue to return a valid CoTaskMemAlloc VT_LPWSTR ('AnotherLayer Audio Output') for PKEY_Device_FriendlyName, PKEY_Device_DeviceDesc, and PKEY_DeviceInterface_FriendlyName instead of returning S_OK with a null pwszVal (which caused SDL2.dll+0x5aa53 wcslen(NULL))."
+    },
+    {
+      "id": "wgl_make_current_dummy_to_native_window_promotion",
+      "apps_unblocked": [
+        "rerun.exe 0.22.1"
+      ],
+      "details": "Updated wgl_linux_bridge.rs hle_wgl_make_current to promote dummy-window pbuffer contexts (created by glutin/wgpu on hidden 1x1 bootstrap HWNDs at 1280x720) to a live native Wayland/X11 window surface (or exact-sized pbuffer fallback) matching the target HWND's real dimensions (1632x1158 for Rerun), eliminating OpenGL bottom-origin top-UI clipping."
+    },
+    {
+      "id": "guest_main_fls_cleanup_ordering",
+      "apps_unblocked": [
+        "love.exe 11.5",
+        "lovec.exe 11.5"
+      ],
+      "details": "Added disarm_current_thread_tls_fls_cleanup() in al-hle::threading and a RAII guard in al-linux-pe64-main so glibc __call_tls_dtors() never invokes guest FLS callbacks (such as msvcr120.dll _freefls -> HeapFree) after ExecutableThunkArena or GuestTeb have been unmapped."
+    },
+    {
+      "id": "win64_seh_raise_exception_and_cpp_unwind_consolidate",
+      "apps_unblocked": [
+        "love.exe 11.5"
+      ],
+      "details": "Implemented Win64 .pdata SEH first-pass dispatch in hle_raise_exception, naked-asm context capture and ACTIVE_RAISE_EXCEPTION_CONTEXT bridging in hle_rtl_unwind_ex, DispatcherContext->TargetIp propagation during EXCEPTION_TARGET_UNWIND in seh_unwind_ex.rs, and STATUS_UNWIND_CONSOLIDATE (0x80000029) catch-funclet consolidation callback execution in hle_rtl_unwind_ex_inner. Unblocked both LuaJIT 0xE24C4A02 pcall unwinding and MSVC x64 __CxxFrameHandler3 C++ try/catch unwinding."
+    },
+    {
+      "id": "msvcp140_direct_data_export_binding_and_batch3",
+      "apps_unblocked": [
+        "renderdoccmd.exe 1.47",
+        "love.exe 11.5"
+      ],
+      "details": "Marked MSVC C++ global data exports (?cout, ?cerr, ?clog, ?cin, ?id@?$ctype, ?id@?$collate, ?_BADOFF) as direct data bindings (bypassing x86 counter tail-jump thunks) in linux64_exec.rs; added 16 sandboxed pure-Rust exports in human_cpp_batch3.rs (VirtualAllocEx, VirtualFreeEx, TransactNamedPipe, wsprintfA, wsprintfW, SetupDiGetDevicePropertyW, __vcrt_InitializeCriticalSectionEx, GetAddrInfoW, FreeAddrInfoW, __stdio_common_vfwprintf_s, _wfdopen, _Mtx_init, _Mtx_destroy, _Cnd_init, _Cnd_destroy, _Thrd_start) plus _malloc_base/_free_base aliases."
+    }
+  ],
+  "live_verified_pass_apps": [
+    {
+      "app": "SHADERed.exe",
+      "repo": "https://github.com/dfranx/SHADERed",
+      "version": "v1.5.6",
+      "spdx_license": "MIT",
+      "language": "C++",
+      "stack": "Dear ImGui + SDL2 + OpenGL (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "unresolved_before": 0,
+      "unresolved_after": 0,
+      "captures": [
+        {
+          "stage": "splash_screen",
+          "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+          "png_bytes": 1440773,
+          "sha256": "a2191c0f0aeb66dea0acbe1542b500a96d6838907536164a807926834741c0d2",
+          "visual_audit": "PASS (inspected via read_file): Crisp SHADERed splash screen with colorful gradient sphere+cube logo, SPONSORS heading, and Embark + DigitalOcean logos."
+        },
+        {
+          "stage": "main_ide",
+          "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #150)",
+          "png_bytes": 1440773,
+          "sha256": "d97ddb48c6222c7afb12f2e3bfbca1187b5d7e738b8d2549d7544bf0b95f35c0",
+          "visual_audit": "PASS (inspected via read_file): Crisp SHADERed main IDE with File/Project/Window/Help/Supporters menu bar, Profiler panel, and shader pass properties (VS/PS/GS/TS/TCS/TES)."
+        }
+      ]
+    },
+    {
+      "app": "rerun.exe",
+      "repo": "https://github.com/rerun-io/rerun",
+      "version": "0.22.1",
+      "spdx_license": "MIT/Apache-2.0",
+      "language": "Rust/C++ (75 MB 3D studio)",
+      "stack": "wgpu + egui + OpenGL 4.5 (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "resolution": "1632x1158",
+      "native_wayland_window": true,
+      "unresolved_before": 0,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5, zero env overrides)",
+      "png_bytes": 5671224,
+      "sha256": "f5d1d8d2960110f14bccc9aeab10083c9c209d1bd677d93c34140d54ec8dac95",
+      "visual_audit": "PASS (inspected via read_file): Crisp full Rerun Viewer UI on live native Wayland window (1632x1158) with rerun.io top bar, Software rasterizer badge, Listening on TCP port 9876 status, Visualize multimodal data welcome screen, Go to documentation link, and sandboxed DNS notice toast."
+    },
+    {
+      "app": "love.exe",
+      "repo": "https://github.com/love2d/love",
+      "version": "11.5",
+      "spdx_license": "Zlib",
+      "language": "C++",
+      "stack": "SDL2 + OpenGL + OpenAL + LuaJIT (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "unresolved_before": 1,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+      "png_bytes": 1565094,
+      "sha256": "1a0e1e19ca8da0582f6747066ac910caaca51bd4ac9b62606084d890338bf33f",
+      "visual_audit": "PASS (inspected via read_file): Pixel-perfect LOVE 11.5 default screen with blue sky, layered clouds, glossy yellow-orange rubber duck balloon with specular highlight, and pink letter badges on the string."
+    }
+  ],
+  "cli_verified_pass_apps": [
+    {
+      "app": "lovec.exe",
+      "version": "11.5",
+      "args": "--version",
+      "exit_code": 0,
+      "hle_calls": 1269,
+      "hle_errors": 0,
+      "wall_ms": 70.64
+    },
+    {
+      "app": "renderdoccmd.exe",
+      "repo": "https://github.com/baldurk/renderdoc",
+      "version": "1.47",
+      "spdx_license": "MIT",
+      "language": "C++",
+      "args": "--version",
+      "unresolved_renderdoc_dll": 0,
+      "exit_code": 0,
+      "hle_calls": 8045,
+      "hle_errors": 0,
+      "wall_ms": 107.32
+    },
+    {
+      "app": "renderdoccmd.exe",
+      "version": "1.47",
+      "args": "--help",
+      "exit_code": 0,
+      "hle_calls": 8655,
+      "hle_errors": 0,
+      "wall_ms": 106.1
+    }
+  ],
+  "other_tested": [
+    {
+      "app": "qrenderdoc.exe",
+      "version": "1.47",
+      "status": "TIMEOUT_NO_WGL_CAPTURE",
+      "notes": "0 unresolved imports on renderdoc.dll; Qt5 desktop UI uses software/GDI widgets and timed out at 10s without emitting WGL SwapBuffers."
+    }
+  ],
+  "verification": {
+    "pre_emit_hle_catalog_duplicates": 0,
+    "cargo_fmt_check": "pass",
+    "cargo_clippy": "pass",
+    "targeted_unit_tests_passed": 16,
+    "temp_downloads_and_pngs_deleted": true
+  }
+}

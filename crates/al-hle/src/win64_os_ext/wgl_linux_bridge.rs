@@ -837,6 +837,68 @@ mod linux_egl {
             Some((surf, self.pbuffer_config, width, height))
         }
 
+        fn create_pbuffer_surface_sized(&self, width: i32, height: i32) -> Option<usize> {
+            let w = width.clamp(1, super::MAX_WGL_FB_DIM);
+            let h = height.clamp(1, super::MAX_WGL_FB_DIM);
+            let surf_attribs: [i32; 5] = [EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE];
+            let surf = unsafe {
+                (self.egl_create_pbuffer_surface)(
+                    self.display as *mut c_void,
+                    self.pbuffer_config as *mut c_void,
+                    surf_attribs.as_ptr(),
+                )
+            };
+            if surf.is_null() {
+                None
+            } else {
+                Some(surf as usize)
+            }
+        }
+
+        /// Promotes a dummy pbuffer surface (created for a hidden 1x1 WGL probe window
+        /// such as `glutin`/`wgpu`'s bootstrap context) to either a live native Wayland/X11
+        /// window surface or an exact-sized pbuffer matching the target `HWND` dimensions.
+        pub fn promote_surface_for_window(
+            &self,
+            egl_context: usize,
+            hwnd: u64,
+            title: &str,
+            width: u32,
+            height: u32,
+        ) -> Option<(usize, i32, i32, Option<NativeWindowHandle>)> {
+            let w = (width as i32).clamp(16, super::MAX_WGL_FB_DIM);
+            let h = (height as i32).clamp(16, super::MAX_WGL_FB_DIM);
+            if let (Some(wsi), Some(create_win_surf)) =
+                (self.native_wsi.as_ref(), self.egl_create_window_surface)
+            {
+                if let Some(handle) = wsi.create_window(hwnd, title, w as u32, h as u32) {
+                    let ws = unsafe {
+                        create_win_surf(
+                            self.display as *mut c_void,
+                            self.window_config as *mut c_void,
+                            handle.egl_native_window_ptr(),
+                            ptr::null(),
+                        )
+                    };
+                    if !ws.is_null() {
+                        if self.make_current(ws as usize, egl_context) {
+                            return Some((ws as usize, w, h, Some(handle)));
+                        }
+                        self.destroy_surface_and_native(ws as usize, Some(handle));
+                    } else {
+                        wsi.destroy_window(handle);
+                    }
+                }
+            }
+            let pb = self.create_pbuffer_surface_sized(w, h)?;
+            if self.make_current(pb, egl_context) {
+                Some((pb, w, h, None))
+            } else {
+                self.destroy_surface_and_native(pb, None);
+                None
+            }
+        }
+
         pub fn resize_native_window(&self, handle: NativeWindowHandle, width: u32, height: u32) {
             if let Some(wsi) = self.native_wsi.as_ref() {
                 wsi.resize_window(handle, width, height);
@@ -1878,10 +1940,71 @@ wgl_abi_fn!(pub hle_wgl_make_current(hdc: *mut c_void, hglrc: *mut c_void) -> i3
             set_last_error(ERROR_NOT_SUPPORTED);
             return 0;
         };
-        if !egl
-            .backend_for(rec.use_surfaceless_backend)
-            .make_current(rec.egl_surface, rec.egl_context)
-        {
+        let active_egl = egl.backend_for(rec.use_surfaceless_backend);
+        let mut cur_surface = rec.egl_surface;
+        let mut promoted = false;
+        if rec.native_win.is_none() {
+            let target_hwnd = st
+                .dc_to_hwnd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(hdc as usize))
+                .copied()
+                .unwrap_or(0);
+            if target_hwnd != 0 {
+                let target_meta = st
+                    .windows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&target_hwnd)
+                    .cloned();
+                if let Some(meta) = target_meta {
+                    let needs_promote = meta.width >= 16
+                        && meta.height >= 16
+                        && (target_hwnd != rec.hwnd
+                            || meta.width as i32 != rec.surface_w
+                            || meta.height as i32 != rec.surface_h);
+                    if needs_promote {
+                        if let Some((new_surf, new_w, new_h, new_nw)) = active_egl
+                            .promote_surface_for_window(
+                                rec.egl_context,
+                                target_hwnd,
+                                &meta.title,
+                                meta.width,
+                                meta.height,
+                            )
+                        {
+                            let old_surf = cur_surface;
+                            cur_surface = new_surf;
+                            promoted = true;
+                            {
+                                let mut ctxs = st
+                                    .contexts
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if let Some(entry) = ctxs.get_mut(&key) {
+                                    entry.hwnd = target_hwnd;
+                                    entry.egl_surface = new_surf;
+                                    entry.surface_w = new_w;
+                                    entry.surface_h = new_h;
+                                    entry.native_win = new_nw;
+                                }
+                            }
+                            if old_surf != 0 && old_surf != new_surf {
+                                active_egl.destroy_surface_and_native(old_surf, None);
+                            }
+                            if wgl_trace_enabled() {
+                                eprintln!(
+                                    "[wgl] make_current promoted hglrc=0x{key:x} to hwnd=0x{target_hwnd:x} native_win={} size={new_w}x{new_h}",
+                                    new_nw.is_some()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !promoted && !active_egl.make_current(cur_surface, rec.egl_context) {
             set_last_error(ERROR_INVALID_HANDLE);
             return 0;
         }

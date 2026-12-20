@@ -2154,6 +2154,23 @@ unsafe extern "win64" fn hle_resolve_delay_loaded_api(
     }
 }
 
+/// Returns `true` when `(canonical_dll, sym_name)` is an MSVC C++ DLL data export
+/// (global objects like `std::cout`/`std::cerr`, `locale::id`, `_BADOFF`) that MUST
+/// be bound directly into the guest IAT without an x86 counter tail-jump thunk.
+fn is_msvcp_data_export(canonical_dll: &str, sym_name: &str) -> bool {
+    canonical_dll == "msvcp140.dll"
+        && matches!(
+            sym_name,
+            "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+                | "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+                | "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"
+                | "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A"
+                | "?id@?$ctype@D@std@@2V0locale@2@A"
+                | "?id@?$collate@D@std@@2V0locale@2@A"
+                | "?_BADOFF@std@@3_JB"
+        )
+}
+
 fn resolve_import_address_for_linux_staged(
     env: &LinuxExecEnv,
     desc_dll_name: &str,
@@ -2165,6 +2182,11 @@ fn resolve_import_address_for_linux_staged(
     let canonical = canonical_module_name(desc_dll_name);
     if is_known_crt_data_export(&canonical, sym_name) {
         if let Some(data_addr) = hle_crt_data_addr_for(env, sym_name) {
+            return Ok((data_addr, true));
+        }
+    }
+    if is_msvcp_data_export(&canonical, sym_name) {
+        if let Some(data_addr) = hle_target_addr_for(env, &canonical, sym_name) {
             return Ok((data_addr, true));
         }
     }
@@ -11647,22 +11669,88 @@ unsafe extern "win64" fn hle_rtl_unwind(
     );
 }
 
-unsafe extern "win64" fn hle_rtl_unwind_ex(
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn restore_win64_context_and_jump(
+    _ctx: *const u8,
+    _target_ip: u64,
+    _return_value: u64,
+) -> ! {
+    // Win64 `CONTEXT` offsets: RBX=0x90, RSP=0x98, RBP=0xA0, RSI=0xA8, RDI=0xB0,
+    // R12=0xD8, R13=0xE0, R14=0xE8, R15=0xF0, XMM6..XMM15=0x200..0x290.
+    core::arch::naked_asm!(
+        "mov rbx, [rcx + 0x90]",
+        "mov rsp, [rcx + 0x98]",
+        "mov rbp, [rcx + 0xA0]",
+        "mov rsi, [rcx + 0xA8]",
+        "mov rdi, [rcx + 0xB0]",
+        "mov r12, [rcx + 0xD8]",
+        "mov r13, [rcx + 0xE0]",
+        "mov r14, [rcx + 0xE8]",
+        "mov r15, [rcx + 0xF0]",
+        "movdqu xmm6,  [rcx + 0x200]",
+        "movdqu xmm7,  [rcx + 0x210]",
+        "movdqu xmm8,  [rcx + 0x220]",
+        "movdqu xmm9,  [rcx + 0x230]",
+        "movdqu xmm10, [rcx + 0x240]",
+        "movdqu xmm11, [rcx + 0x250]",
+        "movdqu xmm12, [rcx + 0x260]",
+        "movdqu xmm13, [rcx + 0x270]",
+        "movdqu xmm14, [rcx + 0x280]",
+        "movdqu xmm15, [rcx + 0x290]",
+        "mov rax, r8",
+        "jmp rdx",
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn restore_win64_context_and_jump(
+    _ctx: *const u8,
+    _target_ip: u64,
+    return_value: u64,
+) -> ! {
+    exit_current_guest_thread(return_value as u32)
+}
+
+thread_local! {
+    /// Holds the captured guest `CONTEXT` of an in-flight `RaiseException` call so that
+    /// `RtlUnwindEx` invoked from a language-specific SEH handler (e.g. LuaJIT's
+    /// `lj_err_unwind_win`) begins unwinding from the guest caller of `RaiseException`
+    /// rather than stalling on our host Rust `hle_raise_exception_inner` ELF frame.
+    static ACTIVE_RAISE_EXCEPTION_CONTEXT: std::cell::RefCell<Option<[u8; WIN64_CONTEXT_SIZE]>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
     target_frame: u64,
     target_ip: u64,
     exception_record: *mut u8,
     return_value: u64,
     context_record: *mut u8,
     history_table: *mut u8,
+    regs: *const CapturedRegisters,
 ) {
     if let Some(env) = LinuxExecEnv::get_env() {
         env.recorder
             .record_hle_call("ntdll.dll", "RtlUnwindEx", HleCallDisposition::Handled);
     }
-    let longjmp_target = {
+    let (longjmp_target, resume_ip) = {
         let mem = LinuxExecMem::new();
+        let mut final_ip = target_ip;
         if let Some(disp) = active_seh_dispatcher() {
-            let _ = disp.rtl_unwind_ex(
+            // If `RtlUnwindEx` was invoked by an SEH handler during `RaiseException` dispatch,
+            // seed `context_record` from the guest exception site so unwinding walks guest
+            // `.pdata` frames cleanly across our Rust `hle_raise_exception_inner` frame.
+            let active_exc_ctx = ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| c.borrow_mut().take());
+            if let Some(exc_ctx) = active_exc_ctx {
+                if !context_record.is_null() {
+                    let _ = mem.write_bytes(context_record as usize as u64, &exc_ctx);
+                }
+            } else if !regs.is_null() && !context_record.is_null() {
+                let snap = (*regs).to_snapshot();
+                let _ = disp.rtl_capture_context(&mem, context_record as usize as u64, &snap);
+            }
+            let report = disp.rtl_unwind_ex(
                 &mem,
                 target_frame,
                 target_ip,
@@ -11672,8 +11760,44 @@ unsafe extern "win64" fn hle_rtl_unwind_ex(
                 history_table as usize as u64,
                 |inv| invoke_unwind_language_handler(&mem, inv),
             );
+            if report.target_reached && report.final_context.rip != 0 {
+                final_ip = report.final_context.rip;
+            }
+            // Per Win64 `ntdll!RtlUnwindEx`, MSVC x64 `__CxxFrameHandler3` uses
+            // `STATUS_UNWIND_CONSOLIDATE` (`0x80000029`) with `ExceptionInformation[0]`
+            // pointing to a consolidation callback (`_CxxCallCatchBlock`) that runs
+            // the `catch` funclet and returns the real continuation IP in `rax`.
+            const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+            if !exception_record.is_null() {
+                if let Some(exc) =
+                    Win64ExceptionRecord::read_from_guest(&mem, exception_record as usize as u64)
+                {
+                    if exc.exception_code == STATUS_UNWIND_CONSOLIDATE && exc.number_parameters >= 1
+                    {
+                        let cb_va = exc.exception_information[0];
+                        if cb_va != 0 && mem.is_executable(cb_va) {
+                            let cb: unsafe extern "win64" fn(*mut u8) -> u64 =
+                                std::mem::transmute(cb_va as usize);
+                            let cont_ip = cb(exception_record);
+                            if cont_ip != 0 && mem.is_executable(cont_ip) {
+                                final_ip = cont_ip;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        extract_longjmp_target(&mem, exception_record)
+        let lj = extract_longjmp_target(&mem, exception_record);
+        let resume = if final_ip != 0
+            && !context_record.is_null()
+            && mem.is_executable(final_ip)
+            && mem.can_write(context_record as usize as u64, WIN64_CONTEXT_SIZE)
+        {
+            Some(final_ip)
+        } else {
+            None
+        };
+        (lj, resume)
     };
     if let Some(jmp_buf) = longjmp_target {
         let val = if return_value == 0 {
@@ -11683,6 +11807,107 @@ unsafe extern "win64" fn hle_rtl_unwind_ex(
         };
         hle_crt_longjmp(jmp_buf, val);
     }
+    if let Some(final_ip) = resume_ip {
+        restore_win64_context_and_jump(context_record, final_ip, return_value);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_rtl_unwind_ex(
+    _target_frame: u64,
+    _target_ip: u64,
+    _exception_record: *mut u8,
+    _return_value: u64,
+    _context_record: *mut u8,
+    _history_table: *mut u8,
+) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1F0",
+        "mov [rsp + 0x40], rax",
+        "mov [rsp + 0x48], rcx",
+        "mov [rsp + 0x50], rdx",
+        "mov [rsp + 0x58], rbx",
+        "lea rax, [rsp + 0x200]",
+        "mov [rsp + 0x60], rax",
+        "mov [rsp + 0x68], rbp",
+        "mov [rsp + 0x70], rsi",
+        "mov [rsp + 0x78], rdi",
+        "mov [rsp + 0x80], r8",
+        "mov [rsp + 0x88], r9",
+        "mov [rsp + 0x90], r10",
+        "mov [rsp + 0x98], r11",
+        "mov [rsp + 0xA0], r12",
+        "mov [rsp + 0xA8], r13",
+        "mov [rsp + 0xB0], r14",
+        "mov [rsp + 0xB8], r15",
+        "mov rax, [rsp + 0x1F8]",
+        "mov [rsp + 0xC0], rax",
+        "mov eax, dword ptr [rsp + 0x1F0]",
+        "mov dword ptr [rsp + 0xC8], eax",
+        "stmxcsr dword ptr [rsp + 0xCC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xD0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xD2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xD4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xD6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xD8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xDA], ax",
+        "mov dword ptr [rsp + 0xDC], 0",
+        "movdqu [rsp + 0xE0], xmm0",
+        "movdqu [rsp + 0xF0], xmm1",
+        "movdqu [rsp + 0x100], xmm2",
+        "movdqu [rsp + 0x110], xmm3",
+        "movdqu [rsp + 0x120], xmm4",
+        "movdqu [rsp + 0x130], xmm5",
+        "movdqu [rsp + 0x140], xmm6",
+        "movdqu [rsp + 0x150], xmm7",
+        "movdqu [rsp + 0x160], xmm8",
+        "movdqu [rsp + 0x170], xmm9",
+        "movdqu [rsp + 0x180], xmm10",
+        "movdqu [rsp + 0x190], xmm11",
+        "movdqu [rsp + 0x1A0], xmm12",
+        "movdqu [rsp + 0x1B0], xmm13",
+        "movdqu [rsp + 0x1C0], xmm14",
+        "movdqu [rsp + 0x1D0], xmm15",
+        "mov rax, [rsp + 0x220]",
+        "mov [rsp + 0x20], rax",
+        "mov rax, [rsp + 0x228]",
+        "mov [rsp + 0x28], rax",
+        "lea rax, [rsp + 0x40]",
+        "mov [rsp + 0x30], rax",
+        "call {inner}",
+        "add rsp, 0x1F0",
+        "popfq",
+        "ret",
+        inner = sym hle_rtl_unwind_ex_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_rtl_unwind_ex(
+    target_frame: u64,
+    target_ip: u64,
+    exception_record: *mut u8,
+    return_value: u64,
+    context_record: *mut u8,
+    history_table: *mut u8,
+) {
+    hle_rtl_unwind_ex_inner(
+        target_frame,
+        target_ip,
+        exception_record,
+        return_value,
+        context_record,
+        history_table,
+        ptr::null(),
+    );
 }
 
 unsafe extern "win64" fn hle_c_specific_handler(
@@ -11989,11 +12214,12 @@ fn is_continuable_debug_exception(code: u32, flags: u32) -> bool {
         )
 }
 
-unsafe extern "win64" fn hle_raise_exception(
+unsafe extern "win64" fn hle_raise_exception_inner(
     code: u32,
     flags: u32,
-    _num_args: u32,
-    _args: *const usize,
+    num_args: u32,
+    args: *const usize,
+    regs: *const CapturedRegisters,
 ) {
     // Continuable thread-naming / debug-print exceptions (for example SDL3
     // SetThreadName raising MS_VC_EXCEPTION inside __try/__except) return
@@ -12008,10 +12234,215 @@ unsafe extern "win64" fn hle_raise_exception(
         }
         return;
     }
+
+    // Attempt Win64 `.pdata` SEH first-pass dispatch (used by LuaJIT `0xE24C4A02`,
+    // MSVC `__try`/`__except`, and Win64 structured exception handlers).
+    if !regs.is_null() {
+        if let Some(disp) = active_seh_dispatcher() {
+            let mem = LinuxExecMem::new();
+            let snap = (*regs).to_snapshot();
+            let clamped = (num_args as usize).min(15);
+            let mut exc_rec = Win64ExceptionRecord {
+                exception_code: code,
+                exception_flags: flags,
+                exception_address: (*regs).rip,
+                number_parameters: clamped as u32,
+                ..Default::default()
+            };
+            if clamped > 0 && (args as usize) >= 0x10000 {
+                for (i, slot) in exc_rec
+                    .exception_information
+                    .iter_mut()
+                    .enumerate()
+                    .take(clamped)
+                {
+                    *slot = ptr::read_unaligned(args.add(i)) as u64;
+                }
+            }
+            let mut exc_bytes = exc_rec.to_bytes();
+            let mut ctx_bytes = [0u8; WIN64_CONTEXT_SIZE];
+            let _ = disp.rtl_capture_context(&mem, ctx_bytes.as_mut_ptr() as usize as u64, &snap);
+            let mut walk_ctx_bytes = ctx_bytes;
+            let mut history_table = [0u8; 256];
+
+            for _ in 0..64 {
+                let rip = u64::from_le_bytes([
+                    walk_ctx_bytes[0xF8],
+                    walk_ctx_bytes[0xF9],
+                    walk_ctx_bytes[0xFA],
+                    walk_ctx_bytes[0xFB],
+                    walk_ctx_bytes[0xFC],
+                    walk_ctx_bytes[0xFD],
+                    walk_ctx_bytes[0xFE],
+                    walk_ctx_bytes[0xFF],
+                ]);
+                if rip == 0 {
+                    break;
+                }
+                let mut image_base = 0u64;
+                let rf_ptr =
+                    disp.rtl_lookup_function_entry(&mem, rip, &raw mut image_base as usize as u64);
+                let rf_addr = rf_ptr as usize as u64;
+                if rf_addr == 0 {
+                    // Leaf frame: pop return address from RSP.
+                    let rsp = u64::from_le_bytes([
+                        walk_ctx_bytes[0x98],
+                        walk_ctx_bytes[0x99],
+                        walk_ctx_bytes[0x9A],
+                        walk_ctx_bytes[0x9B],
+                        walk_ctx_bytes[0x9C],
+                        walk_ctx_bytes[0x9D],
+                        walk_ctx_bytes[0x9E],
+                        walk_ctx_bytes[0x9F],
+                    ]);
+                    let mut ret_bytes = [0u8; 8];
+                    if !mem.read_bytes(rsp, &mut ret_bytes) {
+                        break;
+                    }
+                    let next_rip = u64::from_le_bytes(ret_bytes);
+                    let next_rsp = rsp.wrapping_add(8);
+                    walk_ctx_bytes[0xF8..0x100].copy_from_slice(&next_rip.to_le_bytes());
+                    walk_ctx_bytes[0x98..0xA0].copy_from_slice(&next_rsp.to_le_bytes());
+                    continue;
+                }
+                let mut handler_data = 0u64;
+                let mut establisher_frame = 0u64;
+                let lang_handler = disp.rtl_virtual_unwind(
+                    &mem,
+                    1, // UNW_FLAG_EHANDLER
+                    image_base,
+                    rip,
+                    rf_addr,
+                    walk_ctx_bytes.as_mut_ptr() as usize as u64,
+                    &raw mut handler_data as usize as u64,
+                    &raw mut establisher_frame as usize as u64,
+                );
+                if lang_handler != 0 && mem.is_executable(lang_handler) {
+                    let dc = Win64DispatcherContext {
+                        control_pc: rip,
+                        image_base,
+                        function_entry: None,
+                        function_entry_addr: rf_addr,
+                        establisher_frame,
+                        target_ip: 0,
+                        context_record_addr: ctx_bytes.as_mut_ptr() as usize as u64,
+                        language_handler: lang_handler,
+                        handler_data,
+                        history_table: history_table.as_mut_ptr() as usize as u64,
+                        scope_index: 0,
+                    };
+                    let mut dc_bytes = dc.to_bytes();
+                    let handler_fn: unsafe extern "win64" fn(
+                        *mut u8,
+                        u64,
+                        *mut u8,
+                        *mut u8,
+                    ) -> i32 = std::mem::transmute(lang_handler as usize);
+                    let prev_ctx =
+                        ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| c.borrow_mut().replace(ctx_bytes));
+                    let disp_res = handler_fn(
+                        exc_bytes.as_mut_ptr(),
+                        establisher_frame,
+                        ctx_bytes.as_mut_ptr(),
+                        dc_bytes.as_mut_ptr(),
+                    );
+                    ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| {
+                        *c.borrow_mut() = prev_ctx;
+                    });
+                    if disp_res == ExceptionDisposition::ExceptionContinueExecution as i32 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(env) = LinuxExecEnv::get_env() {
         LinuxExecEnv::record_exit_and_clean_env(env, code, "RaiseException");
     }
     exit_current_guest_thread(code)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "win64" fn hle_raise_exception(
+    _code: u32,
+    _flags: u32,
+    _num_args: u32,
+    _args: *const usize,
+) {
+    core::arch::naked_asm!(
+        "pushfq",
+        "sub rsp, 0x1E0",
+        "mov [rsp + 0x30], rax",
+        "mov [rsp + 0x38], rcx",
+        "mov [rsp + 0x40], rdx",
+        "mov [rsp + 0x48], rbx",
+        "lea rax, [rsp + 0x1F0]",
+        "mov [rsp + 0x50], rax",
+        "mov [rsp + 0x58], rbp",
+        "mov [rsp + 0x60], rsi",
+        "mov [rsp + 0x68], rdi",
+        "mov [rsp + 0x70], r8",
+        "mov [rsp + 0x78], r9",
+        "mov [rsp + 0x80], r10",
+        "mov [rsp + 0x88], r11",
+        "mov [rsp + 0x90], r12",
+        "mov [rsp + 0x98], r13",
+        "mov [rsp + 0xA0], r14",
+        "mov [rsp + 0xA8], r15",
+        "mov rax, [rsp + 0x1E8]",
+        "mov [rsp + 0xB0], rax",
+        "mov eax, dword ptr [rsp + 0x1E0]",
+        "mov dword ptr [rsp + 0xB8], eax",
+        "stmxcsr dword ptr [rsp + 0xBC]",
+        "mov eax, cs",
+        "mov word ptr [rsp + 0xC0], ax",
+        "mov eax, ds",
+        "mov word ptr [rsp + 0xC2], ax",
+        "mov eax, es",
+        "mov word ptr [rsp + 0xC4], ax",
+        "mov eax, fs",
+        "mov word ptr [rsp + 0xC6], ax",
+        "mov eax, gs",
+        "mov word ptr [rsp + 0xC8], ax",
+        "mov eax, ss",
+        "mov word ptr [rsp + 0xCA], ax",
+        "mov dword ptr [rsp + 0xCC], 0",
+        "movdqu [rsp + 0xD0], xmm0",
+        "movdqu [rsp + 0xE0], xmm1",
+        "movdqu [rsp + 0xF0], xmm2",
+        "movdqu [rsp + 0x100], xmm3",
+        "movdqu [rsp + 0x110], xmm4",
+        "movdqu [rsp + 0x120], xmm5",
+        "movdqu [rsp + 0x130], xmm6",
+        "movdqu [rsp + 0x140], xmm7",
+        "movdqu [rsp + 0x150], xmm8",
+        "movdqu [rsp + 0x160], xmm9",
+        "movdqu [rsp + 0x170], xmm10",
+        "movdqu [rsp + 0x180], xmm11",
+        "movdqu [rsp + 0x190], xmm12",
+        "movdqu [rsp + 0x1A0], xmm13",
+        "movdqu [rsp + 0x1B0], xmm14",
+        "movdqu [rsp + 0x1C0], xmm15",
+        "lea rax, [rsp + 0x30]",
+        "mov [rsp + 0x20], rax",
+        "call {inner}",
+        "add rsp, 0x1E0",
+        "popfq",
+        "ret",
+        inner = sym hle_raise_exception_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe extern "win64" fn hle_raise_exception(
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: *const usize,
+) {
+    hle_raise_exception_inner(code, flags, num_args, args, ptr::null());
 }
 
 unsafe extern "win64" fn hle_bcrypt_gen_random(
@@ -20692,9 +21123,14 @@ pub(super) fn run_native_linux64(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for &(dll, sym) in PRE_EMIT_HLE_CATALOG {
             if let Some(target) = hle_target_addr_for(&env, dll, sym) {
-                let ctr = env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
-                let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
-                thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+                if is_msvcp_data_export(dll, sym) {
+                    thunks.insert((dll.to_owned(), sym.to_owned()), target);
+                } else {
+                    let ctr =
+                        env.alloc_counter(dll, sym, ExternalSymbolBindingKind::HleIntercepted);
+                    let addr = emit_counter_tail_jump(&mut thunk_arena, ctr, target)?;
+                    thunks.insert((dll.to_owned(), sym.to_owned()), addr);
+                }
             }
         }
     }
@@ -20876,6 +21312,16 @@ pub(super) fn run_native_linux64(
         .spawn(move || -> Result<GuestMainSpawnOutput, AlError> {
             let _guest_thread = GuestThreadGuard::enter(&run_env.input_runtime, true);
             let _teb = GuestTeb::install_with_context(Some(run_peb), run_tls.as_ref())?;
+            // Ensure current-thread FLS destructors never fire during glibc `__call_tls_dtors()`
+            // after `_teb` or `thunk_arena` have been dropped/unmapped (e.g., `msvcr120.dll`
+            // `_freefls` calling `HeapFree` through a thunk after an early startup error or exit).
+            struct GuestMainFlsGuard;
+            impl Drop for GuestMainFlsGuard {
+                fn drop(&mut self) {
+                    al_hle::threading::disarm_current_thread_tls_fls_cleanup();
+                }
+            }
+            let _fls_guard = GuestMainFlsGuard;
 
             let mut resolved_total = 0usize;
             let mut unresolved_list = Vec::new();

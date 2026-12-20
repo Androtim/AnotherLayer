@@ -1457,10 +1457,12 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "_errno") => hle_crt_errno as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "__doserrno") => hle_crt_doserrno as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "signal") => hle_crt_signal as *const () as usize,
-        ("msvcrt.dll" | "ucrtbase.dll", "malloc") => hle_crt_malloc as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "malloc" | "_malloc_base") => {
+            hle_crt_malloc as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "calloc") => hle_crt_calloc as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "realloc") => hle_crt_realloc as *const () as usize,
-        ("msvcrt.dll" | "ucrtbase.dll", "free" | "_aligned_free") => {
+        ("msvcrt.dll" | "ucrtbase.dll", "free" | "_aligned_free" | "_free_base") => {
             hle_crt_free as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_aligned_malloc") => {
@@ -4993,4 +4995,23 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcp140.dll", "?_BADOFF@std@@3_JB"),
     ("kernel32.dll", "GetPrivateProfileStringW"),
     ("ucrtbase.dll", "_i64tow_s"),
+    // Entry #372: human_cpp_batch3 (RenderDoc 1.47 + LOVE 11.5)
+    ("kernel32.dll", "VirtualAllocEx"),
+    ("kernel32.dll", "VirtualFreeEx"),
+    ("kernel32.dll", "TransactNamedPipe"),
+    ("user32.dll", "wsprintfA"),
+    ("user32.dll", "wsprintfW"),
+    ("setupapi.dll", "SetupDiGetDevicePropertyW"),
+    ("vcruntime140.dll", "__vcrt_InitializeCriticalSectionEx"),
+    ("ws2_32.dll", "GetAddrInfoW"),
+    ("ws2_32.dll", "FreeAddrInfoW"),
+    ("ucrtbase.dll", "_malloc_base"),
+    ("ucrtbase.dll", "_free_base"),
+    ("ucrtbase.dll", "__stdio_common_vfwprintf_s"),
+    ("ucrtbase.dll", "_wfdopen"),
+    ("msvcp140.dll", "_Mtx_init"),
+    ("msvcp140.dll", "_Mtx_destroy"),
+    ("msvcp140.dll", "_Cnd_init"),
+    ("msvcp140.dll", "_Cnd_destroy"),
+    ("msvcp140.dll", "_Thrd_start"),
 ];

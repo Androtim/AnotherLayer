@@ -117,6 +117,51 @@ fn register_current_thread_cleanup(tls: &Arc<Mutex<TlsTable>>, fls: &Arc<Mutex<F
     });
 }
 
+/// Runs and drains all registered TLS/FLS cleanup entries for the current thread
+/// immediately while guest TEB, thunk arenas, and sidecar DLL mappings are still live.
+///
+/// Calling this before tearing down a guest main thread's TEB and thunk arenas prevents
+/// glibc's `__call_tls_dtors()` from invoking guest FLS destructors (such as `msvcr120.dll`
+/// `_freefls` -> `HeapFree`) after `ExecutableThunkArena` has already been unmapped.
+pub fn cleanup_current_thread_tls_fls() {
+    let reg = THREAD_EXIT_REGISTRY
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(reg) = reg {
+        drop(reg);
+    }
+}
+
+/// Drains registered TLS/FLS cleanup entries for the current thread without invoking
+/// guest FLS callbacks (used on early loader/startup error paths where guest images
+/// or thunk arenas are being torn down before normal guest execution).
+pub fn disarm_current_thread_tls_fls_cleanup() {
+    let reg = THREAD_EXIT_REGISTRY
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten();
+    if let Some(mut reg) = reg {
+        let tid = reg.tid;
+        for entry in reg.entries.drain(..) {
+            if let (Some(tls), Some(fls)) = (entry.tls.upgrade(), entry.fls.upgrade()) {
+                {
+                    let mut tbl = tls
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tbl.values.retain(|&(t, _), _| t != tid);
+                }
+                {
+                    let mut tbl = fls
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    tbl.values.retain(|&(t, _), _| t != tid);
+                }
+            }
+        }
+    }
+}
+
 fn cleanup_thread_tls_fls(tid: ThreadId, tls: &Mutex<TlsTable>, fls: &Mutex<FlsTable>) {
     {
         let mut tbl = tls

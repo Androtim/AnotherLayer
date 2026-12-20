@@ -110,6 +110,7 @@ fn ensure_locale_singletons() {
         CLASSIC_LOCIMP[0].store(vtbl_addr, Ordering::Release);
         CLASSIC_LOCIMP[1].store(1, Ordering::Release); // _Refs
         CLASSIC_LOCALE[0].store(CLASSIC_LOCIMP.as_ptr() as usize, Ordering::Release);
+        CLASSIC_LOCALE[1].store(CLASSIC_LOCIMP.as_ptr() as usize, Ordering::Release);
         CODECVT_FACET_OBJ[0].store(vtbl_addr, Ordering::Release);
         CODECVT_FACET_OBJ[1].store(1, Ordering::Release); // _Refs
     });
@@ -1067,12 +1068,54 @@ msvcp_abi_fn!(pub hle_codecvt_getcat(
 
 // ---- 6. Safe `basic_streambuf`, `basic_ios`, `basic_istream`, `basic_ostream`, `basic_iostream`, `_Fiopen` ----
 
+/// Initializes the MSVC x64 `std::basic_streambuf<char>` 104-byte (`0x68`) subobject layout:
+/// - `+0x08`: `_Gfirst` (`char*`), `+0x10`: `_Pfirst` (`char*`)
+/// - `+0x18`: `_IGfirst` (`&_Gfirst`), `+0x20`: `_IPfirst` (`&_Pfirst`)
+/// - `+0x28`: `_Gnext` (`char*`), `+0x30`: `_Pnext` (`char*`)
+/// - `+0x38`: `_IGnext` (`&_Gnext`), `+0x40`: `_IPnext` (`&_Pnext`)
+/// - `+0x48`: `_Gcount` (`i32`), `+0x4C`: `_Pcount` (`i32`)
+/// - `+0x50`: `_IGcount` (`&_Gcount`), `+0x58`: `_IPcount` (`&_Pcount`)
+/// - `+0x60`: `_Plocale` (`locale*`)
+///
+/// Leaving `_IGfirst`/`_IPfirst`/`_IGnext`/`_IPnext`/`_IGcount`/`_IPcount` null causes
+/// MSVC-inlined `basic_stringbuf::_Init` and `basic_filebuf::_Init` to null-dereference.
+unsafe fn init_msvc_streambuf_layout(this: *mut c_void) {
+    if !is_valid_guest_mut_ptr(this) {
+        return;
+    }
+    ensure_locale_singletons();
+    let base = this.cast::<u8>();
+    let gfirst_ptr = base.add(0x08) as usize;
+    let pfirst_ptr = base.add(0x10) as usize;
+    let gnext_ptr = base.add(0x28) as usize;
+    let pnext_ptr = base.add(0x30) as usize;
+    let gcount_ptr = base.add(0x48) as usize;
+    let pcount_ptr = base.add(0x4C) as usize;
+    ptr::write_unaligned(base.add(0x08).cast::<usize>(), 0);
+    ptr::write_unaligned(base.add(0x10).cast::<usize>(), 0);
+    ptr::write_unaligned(base.add(0x18).cast::<usize>(), gfirst_ptr);
+    ptr::write_unaligned(base.add(0x20).cast::<usize>(), pfirst_ptr);
+    ptr::write_unaligned(base.add(0x28).cast::<usize>(), 0);
+    ptr::write_unaligned(base.add(0x30).cast::<usize>(), 0);
+    ptr::write_unaligned(base.add(0x38).cast::<usize>(), gnext_ptr);
+    ptr::write_unaligned(base.add(0x40).cast::<usize>(), pnext_ptr);
+    ptr::write_unaligned(base.add(0x48).cast::<i32>(), 0);
+    ptr::write_unaligned(base.add(0x4C).cast::<i32>(), 0);
+    ptr::write_unaligned(base.add(0x50).cast::<usize>(), gcount_ptr);
+    ptr::write_unaligned(base.add(0x58).cast::<usize>(), pcount_ptr);
+    ptr::write_unaligned(
+        base.add(0x60).cast::<usize>(),
+        CLASSIC_LOCALE.as_ptr() as usize,
+    );
+}
+
 msvcp_abi_fn!(pub hle_streambuf_ctor(this: *mut c_void) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ",
         HleCallDisposition::Handled,
     );
+    unsafe { init_msvc_streambuf_layout(this) };
     this
 });
 
@@ -1084,12 +1127,13 @@ msvcp_abi_fn!(pub hle_streambuf_dtor(_this: *mut c_void) {
     );
 });
 
-msvcp_abi_fn!(pub hle_streambuf_init(_this: *mut c_void) {
+msvcp_abi_fn!(pub hle_streambuf_init(this: *mut c_void) {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
         HleCallDisposition::Handled,
     );
+    unsafe { init_msvc_streambuf_layout(this) };
 });
 
 msvcp_abi_fn!(pub hle_streambuf_lock(this: *mut c_void) {
@@ -1127,8 +1171,9 @@ msvcp_abi_fn!(pub hle_streambuf_getloc(
     );
     ensure_locale_singletons();
     if is_valid_guest_mut_ptr(ret_locale) {
+        let locimp = CLASSIC_LOCIMP.as_ptr() as usize;
         unsafe {
-            ptr::write_unaligned(ret_locale, [CLASSIC_LOCIMP.as_ptr() as usize, 0]);
+            ptr::write_unaligned(ret_locale, [locimp, locimp]);
         }
     }
     ret_locale
@@ -1218,12 +1263,58 @@ msvcp_abi_fn!(pub hle_streambuf_sputc(_this: *mut c_void, ch: u8) -> i32 {
     i32::from(ch)
 });
 
+/// Initializes the MSVC x64 `std::basic_ios<char>` subobject fields:
+/// - `+0x10`: `_Mystate`, `+0x14`: `_Except`, `+0x18`: `_Fmtfl`
+/// - `+0x20`: `_Prec` (6), `+0x28`: `_Wide` (0)
+/// - `+0x30`: `_Arr` (null), `+0x38`: `_Calls` (null)
+/// - `+0x40`: `_Ploc` (`&CLASSIC_LOCALE`)
+/// - `+0x48`: `_Mystrbuf` (`sb`), `+0x50`: `_Tiestr` (null), `+0x58`: `_Fillch` (`' '`)
+unsafe fn init_msvc_basic_ios_layout(ios_ptr: *mut u8, sb: *mut c_void) {
+    if !is_valid_guest_mut_ptr(ios_ptr) {
+        return;
+    }
+    ensure_locale_singletons();
+    let state = if sb.is_null() { IOS_BADBIT } else { 0 };
+    ptr::write_unaligned(ios_ptr.add(0x10).cast::<i32>(), state);
+    ptr::write_unaligned(ios_ptr.add(0x14).cast::<i32>(), 0);
+    ptr::write_unaligned(ios_ptr.add(0x18).cast::<i32>(), 0x201); // skipws | dec
+    ptr::write_unaligned(ios_ptr.add(0x20).cast::<i64>(), 6);
+    ptr::write_unaligned(ios_ptr.add(0x28).cast::<i64>(), 0);
+    ptr::write_unaligned(ios_ptr.add(0x30).cast::<usize>(), 0);
+    ptr::write_unaligned(ios_ptr.add(0x38).cast::<usize>(), 0);
+    ptr::write_unaligned(
+        ios_ptr.add(0x40).cast::<usize>(),
+        CLASSIC_LOCALE.as_ptr() as usize,
+    );
+    ptr::write_unaligned(ios_ptr.add(0x48).cast::<*mut c_void>(), sb);
+    ptr::write_unaligned(ios_ptr.add(0x50).cast::<usize>(), 0);
+    ptr::write_unaligned(ios_ptr.add(0x58), b' ');
+}
+
+/// Resolves the virtual-base `basic_ios` subobject from `this->vbtable[1]` and
+/// initializes it with `sb`.
+unsafe fn init_msvc_stream_vbase(this: *mut c_void, sb: *mut c_void) {
+    if !is_valid_guest_mut_ptr(this) {
+        return;
+    }
+    let vbtable = ptr::read_unaligned(this.cast::<*const i32>());
+    if !is_valid_guest_ptr(vbtable) {
+        return;
+    }
+    let ios_off = ptr::read_unaligned(vbtable.add(1));
+    if (0..=4096).contains(&ios_off) {
+        let ios_ptr = this.cast::<u8>().add(ios_off as usize);
+        init_msvc_basic_ios_layout(ios_ptr, sb);
+    }
+}
+
 msvcp_abi_fn!(pub hle_ios_ctor(this: *mut c_void) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
         HleCallDisposition::Handled,
     );
+    unsafe { init_msvc_basic_ios_layout(this.cast::<u8>(), ptr::null_mut()) };
     this
 });
 
@@ -1274,8 +1365,9 @@ msvcp_abi_fn!(pub hle_ios_imbue(
     );
     ensure_locale_singletons();
     if is_valid_guest_mut_ptr(ret_locale) {
+        let locimp = CLASSIC_LOCIMP.as_ptr() as usize;
         unsafe {
-            ptr::write_unaligned(ret_locale, [CLASSIC_LOCIMP.as_ptr() as usize, 0]);
+            ptr::write_unaligned(ret_locale, [locimp, locimp]);
         }
     }
     ret_locale
@@ -1283,7 +1375,7 @@ msvcp_abi_fn!(pub hle_ios_imbue(
 
 msvcp_abi_fn!(pub hle_ostream_ctor(
     this: *mut c_void,
-    _sb: *mut c_void,
+    sb: *mut c_void,
     _is_std: u8,
 ) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
@@ -1291,6 +1383,7 @@ msvcp_abi_fn!(pub hle_ostream_ctor(
         "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
         HleCallDisposition::Handled,
     );
+    unsafe { init_msvc_stream_vbase(this, sb) };
     this
 });
 
@@ -1330,7 +1423,7 @@ msvcp_abi_fn!(pub hle_ostream_ins_u32(this: *mut c_void, _val: u32) -> *mut c_vo
 
 msvcp_abi_fn!(pub hle_istream_ctor(
     this: *mut c_void,
-    _sb: *mut c_void,
+    sb: *mut c_void,
     _is_std: u8,
 ) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
@@ -1338,6 +1431,13 @@ msvcp_abi_fn!(pub hle_istream_ctor(
         "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
         HleCallDisposition::Handled,
     );
+    if is_valid_guest_mut_ptr(this) {
+        unsafe {
+            // `basic_istream::_Chcount` sits at offset +0x08.
+            ptr::write_unaligned(this.cast::<u8>().add(0x08).cast::<i64>(), 0);
+            init_msvc_stream_vbase(this, sb);
+        }
+    }
     this
 });
 
@@ -1399,12 +1499,18 @@ msvcp_abi_fn!(pub hle_istream_ext_f64(this: *mut c_void, _out: *mut f64) -> *mut
     this
 });
 
-msvcp_abi_fn!(pub hle_iostream_ctor(this: *mut c_void, _sb: *mut c_void) -> *mut c_void {
+msvcp_abi_fn!(pub hle_iostream_ctor(this: *mut c_void, sb: *mut c_void) -> *mut c_void {
     let st = &default_os_ext().msvcp140_ext;
     st.record_call(
         "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
         HleCallDisposition::Handled,
     );
+    if is_valid_guest_mut_ptr(this) {
+        unsafe {
+            ptr::write_unaligned(this.cast::<u8>().add(0x08).cast::<i64>(), 0);
+            init_msvc_stream_vbase(this, sb);
+        }
+    }
     this
 });
 
@@ -1791,6 +1897,60 @@ mod tests {
                 lookup_export(MSVCP140_DLL, sym).is_some(),
                 "missing lookup for {sym}"
             );
+        }
+    }
+
+    #[test]
+    fn streambuf_and_istream_vbase_and_locale_layouts_match_msvc_x64() {
+        let mut sb = [0xAAu8; 0x70];
+        let mut istream = [0xBBu8; 0x80];
+        let vbtable: [i32; 2] = [0, 0x10];
+        unsafe {
+            hle_streambuf_ctor(sb.as_mut_ptr().cast());
+            let sb_base = sb.as_ptr() as usize;
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x18).cast::<usize>()),
+                sb_base + 0x08
+            );
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x20).cast::<usize>()),
+                sb_base + 0x10
+            );
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x38).cast::<usize>()),
+                sb_base + 0x28
+            );
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x40).cast::<usize>()),
+                sb_base + 0x30
+            );
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x50).cast::<usize>()),
+                sb_base + 0x48
+            );
+            assert_eq!(
+                ptr::read_unaligned(sb.as_ptr().add(0x58).cast::<usize>()),
+                sb_base + 0x4C
+            );
+            assert_ne!(
+                ptr::read_unaligned(sb.as_ptr().add(0x60).cast::<usize>()),
+                0
+            );
+
+            ptr::write_unaligned(istream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
+            hle_istream_ctor(istream.as_mut_ptr().cast(), sb.as_mut_ptr().cast(), 0);
+            // `basic_ios` sits at `istream + 0x10`; `_Mystate` at +0x10, `_Mystrbuf` at +0x48.
+            let ios = istream.as_ptr().add(0x10);
+            assert_eq!(ptr::read_unaligned(ios.add(0x10).cast::<i32>()), 0);
+            assert_eq!(
+                ptr::read_unaligned(ios.add(0x48).cast::<usize>()),
+                sb.as_ptr() as usize
+            );
+
+            let mut loc = [0usize; 2];
+            hle_streambuf_getloc(sb.as_ptr().cast(), &mut loc);
+            assert_ne!(loc[0], 0);
+            assert_eq!(loc[0], loc[1]);
         }
     }
 }

@@ -746,7 +746,8 @@ hcb2_abi_fn!(pub hle_ios_base_getloc(
 ) -> *mut [usize; 2] {
     ensure_singletons();
     if is_valid_mut_ptr(ret_locale) {
-        unsafe { ptr::write_unaligned(ret_locale, [LOCIMP_SINGLETON.as_ptr() as usize, 0]) };
+        let locimp = LOCIMP_SINGLETON.as_ptr() as usize;
+        unsafe { ptr::write_unaligned(ret_locale, [locimp, locimp]) };
     }
     ret_locale
 });
@@ -795,7 +796,7 @@ hcb2_abi_fn!(pub hle_sb_gptr(this: *const c_void) -> *mut u8 {
 });
 
 hcb2_abi_fn!(pub hle_sb_egptr(this: *const c_void) -> *mut u8 {
-    unsafe { read_indirect_end_ptr(this, 0x38, 0x58) }
+    unsafe { read_indirect_end_ptr(this, 0x38, 0x50) }
 });
 
 hcb2_abi_fn!(pub hle_sb_pbase(this: *const c_void) -> *mut u8 {
@@ -807,7 +808,7 @@ hcb2_abi_fn!(pub hle_sb_pptr(this: *const c_void) -> *mut u8 {
 });
 
 hcb2_abi_fn!(pub hle_sb_epptr(this: *const c_void) -> *mut u8 {
-    unsafe { read_indirect_end_ptr(this, 0x40, 0x60) }
+    unsafe { read_indirect_end_ptr(this, 0x40, 0x58) }
 });
 
 hcb2_abi_fn!(pub hle_sb_pninc(this: *mut c_void) -> *mut u8 {
@@ -815,7 +816,7 @@ hcb2_abi_fn!(pub hle_sb_pninc(this: *mut c_void) -> *mut u8 {
         return ptr::null_mut();
     }
     let pp = unsafe { ptr::read_unaligned(this.cast::<u8>().add(0x40).cast::<*mut *mut u8>()) };
-    let pc = unsafe { ptr::read_unaligned(this.cast::<u8>().add(0x60).cast::<*mut i32>()) };
+    let pc = unsafe { ptr::read_unaligned(this.cast::<u8>().add(0x58).cast::<*mut i32>()) };
     if is_valid_mut_ptr(pp) && is_valid_mut_ptr(pc) {
         let cur = unsafe { ptr::read_unaligned(pp) };
         let cnt = unsafe { ptr::read_unaligned(pc) };
@@ -1579,7 +1580,7 @@ mod tests {
         let mut sb = [0usize; 14];
         sb[4] = (&raw mut pfirst) as usize; // 0x20 _IPfirst
         sb[8] = (&raw mut pnext) as usize; // 0x40 _IPnext
-        sb[12] = (&raw mut pcount) as usize; // 0x60 _IPcount
+        sb[11] = (&raw mut pcount) as usize; // 0x58 _IPcount
         let sb_ptr = sb.as_mut_ptr().cast::<c_void>();
         unsafe {
             assert_eq!(hle_sb_pbase(sb_ptr), backing.as_mut_ptr());

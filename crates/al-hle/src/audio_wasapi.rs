@@ -1760,15 +1760,46 @@ pub mod guest_wasapi {
         E_INVALIDARG
     }
 
-    extern "win64" fn ps_get_value(
-        _this: *mut c_void,
-        _key: *const c_void,
-        pv: *mut c_void,
-    ) -> i32 {
+    // `PKEY_Device_FriendlyName` / `PKEY_Device_DeviceDesc`: `{A45C254E-DF1C-4EFD-8020-67D146A850E0}` (pid 14 / 2)
+    // `PKEY_DeviceInterface_FriendlyName`: `{026E516E-B814-414B-83CD-856D6FEF4822}` (pid 2)
+    const PKEY_DEVICE_FMTID: Guid = Guid::new(
+        0xA45C_254E,
+        0xDF1C,
+        0x4EFD,
+        [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    );
+    const PKEY_DEV_IFACE_FMTID: Guid = Guid::new(
+        0x026E_516E,
+        0xB814,
+        0x414B,
+        [0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22],
+    );
+    const VT_LPWSTR: u16 = 31;
+
+    extern "win64" fn ps_get_value(_this: *mut c_void, key: *const c_void, pv: *mut c_void) -> i32 {
         if !valid_mut_ptr(pv) {
             return E_POINTER;
         }
         unsafe { ptr::write_bytes(pv.cast::<u8>(), 0, 24) };
+        if (key as usize) >= 0x10000 {
+            let fmtid = unsafe { ptr::read_unaligned(key.cast::<Guid>()) };
+            let pid = unsafe { ptr::read_unaligned(key.cast::<u8>().add(16).cast::<u32>()) };
+            let wants_name = (fmtid == PKEY_DEVICE_FMTID && (pid == 14 || pid == 2))
+                || (fmtid == PKEY_DEV_IFACE_FMTID && pid == 2);
+            if wants_name {
+                let wstr = crate::win64_os_ext::default_os_ext()
+                    .com
+                    .alloc_wide_string("AnotherLayer Audio Output", None);
+                if !wstr.is_null() {
+                    unsafe {
+                        let out = pv.cast::<u8>();
+                        ptr::copy_nonoverlapping(VT_LPWSTR.to_le_bytes().as_ptr(), out, 2);
+                        let ptr_bytes = (wstr as usize as u64).to_le_bytes();
+                        ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), out.add(8), 8);
+                    }
+                }
+            }
+        }
         S_OK
     }
 

@@ -341,7 +341,19 @@ b3_abi_fn!(pub hle_ios_init(this: *mut u8, sb: *mut c_void, _is_std: u8) {
 
 b3_abi_fn!(pub hle_istream_ipfx(this: *mut u8, _noskip: u8) -> u8 {
     if is_valid_mut_ptr(this) {
-        let state = unsafe { ptr::read_unaligned(this.add(16).cast::<i32>()) };
+        // `this` is a `basic_istream*` whose virtual base `basic_ios` sits at `this + vbtable[1]`.
+        let vbtable = unsafe { ptr::read_unaligned(this.cast::<*const i32>()) };
+        let ios_ptr = if is_valid_ptr(vbtable) {
+            let ios_off = unsafe { ptr::read_unaligned(vbtable.add(1)) };
+            if (0..=4096).contains(&ios_off) {
+                unsafe { this.add(ios_off as usize) }
+            } else {
+                this
+            }
+        } else {
+            this
+        };
+        let state = unsafe { ptr::read_unaligned(ios_ptr.add(16).cast::<i32>()) };
         if state == 0 {
             return 1;
         }
@@ -350,16 +362,63 @@ b3_abi_fn!(pub hle_istream_ipfx(this: *mut u8, _noskip: u8) -> u8 {
     0
 });
 
-b3_abi_fn!(pub hle_streambuf_sbumpc(_this: *mut c_void) -> i32 {
+// MSVC x64 `std::basic_streambuf<char>` get-area indirect pointers:
+// `+0x38`: `_IGnext` (`char**`), `+0x50`: `_IGcount` (`int*`).
+const SB_IGNEXT_OFF: usize = 0x38;
+const SB_IGCOUNT_OFF: usize = 0x50;
+
+unsafe fn streambuf_peek_char(this: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(this) {
+        return EOF;
+    }
+    let base = this.cast::<u8>();
+    let ig_next = ptr::read_unaligned(base.add(SB_IGNEXT_OFF).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(base.add(SB_IGCOUNT_OFF).cast::<*mut i32>());
+    if !is_valid_mut_ptr(ig_next) || !is_valid_mut_ptr(ig_count) {
+        return EOF;
+    }
+    let cnt = ptr::read_unaligned(ig_count);
+    let cur = ptr::read_unaligned(ig_next);
+    if cnt > 0 && is_valid_mut_ptr(cur) {
+        return i32::from(ptr::read_unaligned(cur));
+    }
     EOF
+}
+
+unsafe fn streambuf_bump_char(this: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(this) {
+        return EOF;
+    }
+    let base = this.cast::<u8>();
+    let ig_next = ptr::read_unaligned(base.add(SB_IGNEXT_OFF).cast::<*mut *mut u8>());
+    let ig_count = ptr::read_unaligned(base.add(SB_IGCOUNT_OFF).cast::<*mut i32>());
+    if !is_valid_mut_ptr(ig_next) || !is_valid_mut_ptr(ig_count) {
+        return EOF;
+    }
+    let cnt = ptr::read_unaligned(ig_count);
+    let cur = ptr::read_unaligned(ig_next);
+    if cnt > 0 && is_valid_mut_ptr(cur) {
+        let ch = ptr::read_unaligned(cur);
+        ptr::write_unaligned(ig_next, cur.add(1));
+        ptr::write_unaligned(ig_count, cnt - 1);
+        return i32::from(ch);
+    }
+    EOF
+}
+
+b3_abi_fn!(pub hle_streambuf_sbumpc(this: *mut c_void) -> i32 {
+    unsafe { streambuf_bump_char(this) }
 });
 
-b3_abi_fn!(pub hle_streambuf_sgetc(_this: *mut c_void) -> i32 {
-    EOF
+b3_abi_fn!(pub hle_streambuf_sgetc(this: *mut c_void) -> i32 {
+    unsafe { streambuf_peek_char(this) }
 });
 
-b3_abi_fn!(pub hle_streambuf_snextc(_this: *mut c_void) -> i32 {
-    EOF
+b3_abi_fn!(pub hle_streambuf_snextc(this: *mut c_void) -> i32 {
+    if unsafe { streambuf_bump_char(this) } == EOF {
+        return EOF;
+    }
+    unsafe { streambuf_peek_char(this) }
 });
 
 // ---- Dispatch tables ----
@@ -485,6 +544,32 @@ mod tests {
             assert_eq!(hle_streambuf_sbumpc(ptr::null_mut()), EOF);
             assert_eq!(hle_streambuf_sgetc(ptr::null_mut()), EOF);
             assert_eq!(hle_streambuf_snextc(ptr::null_mut()), EOF);
+        }
+    }
+
+    #[test]
+    fn batch3_streambuf_reads_get_area_and_ipfx_follows_vbtable() {
+        let mut payload = *b"0.86,";
+        let mut sb = [0u8; 0x70];
+        let mut istream = [0u8; 0x80];
+        let vbtable: [i32; 2] = [0, 0x10];
+        unsafe {
+            let base = sb.as_mut_ptr();
+            ptr::write_unaligned(base.add(0x28).cast::<*mut u8>(), payload.as_mut_ptr());
+            ptr::write_unaligned(base.add(0x38).cast::<*mut *mut u8>(), base.add(0x28).cast());
+            ptr::write_unaligned(base.add(0x48).cast::<i32>(), payload.len() as i32);
+            ptr::write_unaligned(base.add(0x50).cast::<*mut i32>(), base.add(0x48).cast());
+
+            assert_eq!(hle_streambuf_sgetc(base.cast()), i32::from(b'0'));
+            assert_eq!(hle_streambuf_sbumpc(base.cast()), i32::from(b'0'));
+            assert_eq!(hle_streambuf_sgetc(base.cast()), i32::from(b'.'));
+            assert_eq!(hle_streambuf_snextc(base.cast()), i32::from(b'8'));
+
+            // Place non-zero bytes at `istream + 0x10` (outside `basic_ios._Mystate` which is at `istream + 0x20`).
+            ptr::write_unaligned(istream.as_mut_ptr().cast::<*const i32>(), vbtable.as_ptr());
+            ptr::write_unaligned(istream.as_mut_ptr().add(0x10).cast::<i32>(), 0x1234);
+            ptr::write_unaligned(istream.as_mut_ptr().add(0x20).cast::<i32>(), 0);
+            assert_eq!(hle_istream_ipfx(istream.as_mut_ptr(), 1), 1);
         }
     }
 }
