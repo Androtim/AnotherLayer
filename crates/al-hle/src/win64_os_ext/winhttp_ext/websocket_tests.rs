@@ -1232,6 +1232,58 @@ fn receive_during_application_write(secure: bool, ping: bool) {
 }
 
 #[test]
+fn ws_and_wss_control_during_write_overflow_returns_connection_error() {
+    const OBSERVATION: Duration = Duration::from_secs(1);
+
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        let (writer_at_socket, wait_for_writer) = mpsc::channel();
+        let (peer_eof, wait_for_eof) = mpsc::channel();
+        let server = peer(secure, b"", move |mut wire| {
+            wait_for_writer.recv_timeout(SERVER_TIMEOUT).unwrap();
+            wire.send(&b"\x89\x01p".repeat(17));
+            wire.eof();
+            peer_eof.send(()).unwrap();
+        });
+        let socket = upgrade(http, ws, server.address.port(), secure);
+        let (release_writer, wait_for_release) = mpsc::channel();
+        let (received, wait_for_receive) = mpsc::channel();
+        let (receive, peer_closed, released, sent) = thread::scope(|scope| {
+            let send = scope.spawn(move || {
+                transport::before_next_wire_write_for_test(move || {
+                    writer_at_socket.send(()).unwrap();
+                    wait_for_release.recv_timeout(SERVER_TIMEOUT).unwrap();
+                });
+                ws.send_data(socket, BINARY, b"blocked")
+            });
+            scope.spawn(move || {
+                let mut buffer = [0xA5; 4];
+                let outputs = ws.receive_data(socket, &mut buffer);
+                received.send((outputs, buffer)).unwrap();
+            });
+
+            let receive = wait_for_receive.recv_timeout(OBSERVATION);
+            let peer_closed = wait_for_eof.recv_timeout(OBSERVATION);
+            let released = release_writer.send(());
+            (receive, peer_closed, released, send.join())
+        });
+        http.release(socket);
+        server.finish();
+        assert_eq!(state().open_handle_count(), 0);
+
+        assert_eq!(
+            receive,
+            Ok(((CONNECTION_ERROR, SENTINEL, SENTINEL), [0xA5; 4])),
+            "overflow during gated Send (TLS={secure})"
+        );
+        assert_eq!(peer_closed, Ok(()), "peer EOF before Send resumes");
+        released.unwrap();
+        assert_eq!(sent.unwrap(), CONNECTION_ERROR);
+    }
+}
+
+#[test]
 fn ws_and_wss_close_interrupts_receive() {
     let _global = Global::acquire();
     pending_receive(false, Pending::Close);

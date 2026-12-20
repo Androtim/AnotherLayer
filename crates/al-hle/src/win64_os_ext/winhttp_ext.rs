@@ -5,6 +5,13 @@
 //! HTTPS and WebSocket over TLS require explicit trust configuration.
 //! Synchronous WebSocket calls use the codec's [frame](crate::websocket::MAX_FRAME_LEN)
 //! and [message](crate::websocket::MAX_MESSAGE_LEN) size limits.
+//!
+//! While a write is in progress, automatic control replies such as Pong and TLS
+//! KeyUpdate wait in a per-connection transport queue. The queue holds at most
+//! 16 waiting writes and 16 KiB of queued wire bytes in total, including TLS
+//! overhead. Exceeding either queue limit closes the connection. In the absence
+//! of cancellation, a Receive that encounters overflow returns
+//! `ERROR_WINHTTP_CONNECTION_ERROR` (12030).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/
 
 use super::{
