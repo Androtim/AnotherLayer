@@ -44,6 +44,7 @@ use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::sync::Arc;
 
+// Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingUniformBufferUpdateAfterBind-03004
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingUniformTexelBufferUpdateAfterBind-03006
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageTexelBufferUpdateAfterBind-03007
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
@@ -54,6 +55,7 @@ fn bindless_binding_flags(
     any_bindless: bool,
     descriptor_indexing: bool,
     partially_bound: bool,
+    uniform_buffer_update_after_bind: bool,
     sampled_image_update_after_bind: bool,
     storage_buffer_update_after_bind: bool,
     storage_image_update_after_bind: bool,
@@ -69,7 +71,9 @@ fn bindless_binding_flags(
                 0
             } else {
                 let mut f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-                let allow_uab = if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
+                let allow_uab = if vk_ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER {
+                    uniform_buffer_update_after_bind
+                } else if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
                     storage_buffer_update_after_bind
                 } else if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE {
                     storage_image_update_after_bind
@@ -841,6 +845,12 @@ impl BatchDescriptorPoolBudget {
         self.set_count = self.set_count.saturating_add(1);
         for s in slots {
             match s.kind {
+                0 if matches!(s.payload, D3d12ExecResolvedBinding::DescriptorArray(_)) => {
+                    self.needs_update_after_bind = true;
+                    self.ubo_cnt = self
+                        .ubo_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
                 0 => self.ubo_cnt = self.ubo_cnt.saturating_add(1),
                 1 => self.img_cnt = self.img_cnt.saturating_add(1),
                 2 | 4 | 9 => self.ssbo_cnt = self.ssbo_cnt.saturating_add(1),
@@ -1575,6 +1585,7 @@ impl D3d12VkExecutor {
             )
             .collect();
         let caps = &self.vk_dev.adapter_info().capabilities;
+        let ubo_uab = self.vk_dev.supports_uniform_buffer_update_after_bind();
         let ssbo_uab = self.vk_dev.supports_storage_buffer_update_after_bind();
         let simg_uab = self.vk_dev.supports_storage_image_update_after_bind();
         let utb_uab = self
@@ -1590,6 +1601,7 @@ impl D3d12VkExecutor {
             any_bindless,
             allow_bindless,
             caps.partially_bound,
+            ubo_uab,
             caps.update_after_bind,
             ssbo_uab,
             simg_uab,
@@ -2123,6 +2135,19 @@ impl D3d12VkExecutor {
                 let entries: &[(u32, D3d12ExecResolvedBinding)] = items.as_slice();
                 if entries.is_empty() {
                     match vk_ty {
+                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
+                            let db = self.dummy_buf.as_ref().unwrap();
+                            infos.push((
+                                binding,
+                                0,
+                                vk_ty,
+                                InfoKind::Buf(VkDescriptorBufferInfo {
+                                    buffer: db.buffer,
+                                    offset: 0,
+                                    range: db.size_bytes,
+                                }),
+                            ));
+                        }
                         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
                             let db = self.dummy_buf.as_ref().unwrap();
                             infos.push((
@@ -2251,6 +2276,52 @@ impl D3d12VkExecutor {
                     for (arr_idx, sub) in entries {
                         let dst_idx = (*arr_idx).min(max_arr_idx);
                         match (vk_ty, sub) {
+                            (
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                D3d12ExecResolvedBinding::UniformBuffer {
+                                    resource_id,
+                                    offset,
+                                    size,
+                                },
+                            ) => {
+                                let info = if let Some(b) = self.buffers.get(resource_id) {
+                                    let off = (*offset).min(b.size_bytes.saturating_sub(16));
+                                    let rng = if *size == 0 {
+                                        b.size_bytes - off
+                                    } else {
+                                        (*size).min(b.size_bytes - off).max(16)
+                                    };
+                                    VkDescriptorBufferInfo {
+                                        buffer: b.buffer,
+                                        offset: off,
+                                        range: rng,
+                                    }
+                                } else {
+                                    let db = self.dummy_buf.as_ref().unwrap();
+                                    VkDescriptorBufferInfo {
+                                        buffer: db.buffer,
+                                        offset: 0,
+                                        range: db.size_bytes,
+                                    }
+                                };
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::Buf(info)));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                D3d12ExecResolvedBinding::InlineConstants { words },
+                            ) => {
+                                let (buf, offset, range) = self.alloc_inline_ubo_slice(words)?;
+                                infos.push((
+                                    binding,
+                                    dst_idx,
+                                    vk_ty,
+                                    InfoKind::Buf(VkDescriptorBufferInfo {
+                                        buffer: buf,
+                                        offset,
+                                        range,
+                                    }),
+                                ));
+                            }
                             (
                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                 D3d12ExecResolvedBinding::StorageBuffer {
@@ -2860,7 +2931,7 @@ mod tests {
         bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
     };
 
     #[test]
@@ -2881,6 +2952,7 @@ mod tests {
                 update,
                 update,
                 update,
+                update,
             )
         };
         assert_eq!(flags(&[1], false), [0x00]);
@@ -2889,8 +2961,9 @@ mod tests {
         assert_eq!(flags(&[n, 1, n], true), [0x05, 0x00, 0x05]);
         assert_eq!(flags(&[1, n], false), [0x00, 0x04]);
 
-        // StorageBuffer / StorageImage / TexelBuffer must not set UPDATE_AFTER_BIND_BIT when their feature bit is false.
+        // UniformBuffer / StorageBuffer / StorageImage / TexelBuffer must not set UPDATE_AFTER_BIND_BIT when their feature bit is false.
         let mixed = [
+            (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n),
             (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n),
             (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n),
             (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n),
@@ -2903,13 +2976,14 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 true,
                 false,
                 false,
                 false,
                 false,
             ),
-            [0x05, 0x04, 0x04, 0x04, 0x04]
+            [0x04, 0x05, 0x04, 0x04, 0x04, 0x04]
         );
         assert_eq!(
             bindless_binding_flags(
@@ -2918,12 +2992,13 @@ mod tests {
                 true,
                 true,
                 true,
+                true,
                 false,
                 true,
                 true,
                 false,
             ),
-            [0x05, 0x04, 0x05, 0x05, 0x04]
+            [0x05, 0x05, 0x04, 0x05, 0x05, 0x04]
         );
         assert_eq!(
             bindless_binding_flags(
@@ -2931,13 +3006,14 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 true,
                 false,
                 false,
                 false,
                 true,
             ),
-            [0x05, 0x04, 0x04, 0x04, 0x05]
+            [0x04, 0x05, 0x04, 0x04, 0x04, 0x05]
         );
     }
 
@@ -2957,6 +3033,7 @@ mod tests {
             true,
             true,
             true,
+            true,
         )
         .is_empty());
         assert!(bindless_binding_flags(
@@ -2969,11 +3046,13 @@ mod tests {
             true,
             true,
             true,
+            true,
         )
         .is_empty());
         assert!(bindless_binding_flags(
             [(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1)].into_iter(),
             false,
+            true,
             true,
             true,
             true,

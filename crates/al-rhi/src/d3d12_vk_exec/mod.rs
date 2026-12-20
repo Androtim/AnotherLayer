@@ -1267,6 +1267,7 @@ impl D3d12VkExecutor {
             flags: if budget.needs_update_after_bind
                 && self.vk_dev.adapter_info().capabilities.descriptor_indexing
                 && (self.vk_dev.adapter_info().capabilities.update_after_bind
+                    || self.vk_dev.supports_uniform_buffer_update_after_bind()
                     || self.vk_dev.supports_storage_buffer_update_after_bind()
                     || self.vk_dev.supports_storage_image_update_after_bind()
                     || self

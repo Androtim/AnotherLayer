@@ -2822,6 +2822,7 @@ pub struct VulkanDevice {
     shader_subgroup_extended_types_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
+    uniform_buffer_update_after_bind_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     uniform_texel_buffer_update_after_bind_enabled: bool,
@@ -2944,6 +2945,7 @@ struct InitializedDevice {
     shader_subgroup_extended_types_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
+    uniform_buffer_update_after_bind_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     uniform_texel_buffer_update_after_bind_enabled: bool,
@@ -3132,6 +3134,7 @@ impl VulkanDevice {
             shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
+            uniform_buffer_update_after_bind_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             uniform_texel_buffer_update_after_bind_enabled,
@@ -3241,6 +3244,7 @@ impl VulkanDevice {
             shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
+            uniform_buffer_update_after_bind_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             uniform_texel_buffer_update_after_bind_enabled,
@@ -3592,6 +3596,8 @@ impl VulkanDevice {
             vk12_avail.shader_uniform_texel_buffer_array_non_uniform_indexing;
         vk12_enable.shader_storage_texel_buffer_array_non_uniform_indexing =
             vk12_avail.shader_storage_texel_buffer_array_non_uniform_indexing;
+        vk12_enable.descriptor_binding_uniform_buffer_update_after_bind =
+            vk12_avail.descriptor_binding_uniform_buffer_update_after_bind;
         vk12_enable.descriptor_binding_sampled_image_update_after_bind =
             VkBool32::from(adapter_info.capabilities.update_after_bind);
         vk12_enable.descriptor_binding_storage_image_update_after_bind =
@@ -3709,6 +3715,8 @@ impl VulkanDevice {
             vk12_enable.shader_subgroup_extended_types != 0;
         let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
         let pipeline_statistics_query_enabled = feats2_enable.features.features[24] != 0;
+        let uniform_buffer_update_after_bind_enabled =
+            vk12_enable.descriptor_binding_uniform_buffer_update_after_bind != 0;
         let storage_buffer_update_after_bind_enabled =
             vk12_enable.descriptor_binding_storage_buffer_update_after_bind != 0;
         let storage_image_update_after_bind_enabled =
@@ -3867,6 +3875,7 @@ impl VulkanDevice {
             shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
+            uniform_buffer_update_after_bind_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             uniform_texel_buffer_update_after_bind_enabled,
@@ -4326,6 +4335,10 @@ impl VulkanDevice {
 
     pub(crate) const fn supports_occlusion_query_precise(&self) -> bool {
         self.occlusion_query_precise_enabled
+    }
+
+    pub(crate) const fn supports_uniform_buffer_update_after_bind(&self) -> bool {
+        self.uniform_buffer_update_after_bind_enabled
     }
 
     pub(crate) const fn supports_storage_buffer_update_after_bind(&self) -> bool {

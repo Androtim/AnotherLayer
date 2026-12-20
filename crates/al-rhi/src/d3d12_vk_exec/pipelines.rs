@@ -1122,7 +1122,7 @@ impl D3d12VkExecutor {
                 return Err(e);
             }
         };
-        let entry = b"main\0";
+        let entry = extract_spirv_entry_point_name(&spec.cs_spirv, Some(5));
         let ci = VkComputePipelineCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: ptr::null(),
@@ -1133,7 +1133,7 @@ impl D3d12VkExecutor {
                 flags: 0,
                 stage: VK_SHADER_STAGE_COMPUTE_BIT,
                 module: shader,
-                p_name: entry.as_ptr(),
+                p_name: entry.as_ptr().cast(),
                 p_specialization_info: ptr::null(),
             },
             layout: layout.pipe_layout,
