@@ -3691,6 +3691,32 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn resolve_sig_path_reg(&self, root_ty: &Ty, path: &[String]) -> Option<(Ty, usize)> {
+        let mut cur_ty = root_ty.clone();
+        let mut cur_reg = 0usize;
+        for seg in path {
+            match cur_ty {
+                Ty::Struct(sname) => {
+                    let ranges = self.struct_field_reg_ranges(&sname);
+                    let (fty, sr, _er) = ranges.get(seg)?;
+                    cur_reg += *sr;
+                    cur_ty = fty.clone();
+                }
+                Ty::Array(elem_ty, len) => {
+                    let ai = seg.parse::<usize>().ok()?;
+                    if ai >= len {
+                        return None;
+                    }
+                    let step = self.reg_count_for(&elem_ty);
+                    cur_reg += ai * step;
+                    cur_ty = (*elem_ty).clone();
+                }
+                _ => return None,
+            }
+        }
+        Some((cur_ty, cur_reg))
+    }
+
     pub fn emit_return_value_writes(
         &mut self,
         ev: &Val,
@@ -3710,24 +3736,12 @@ impl<'a> Lowerer<'a> {
             self.free_val(&cv);
             return Ok(());
         }
-        if let Ty::Struct(sname) = &ev.ty {
-            let offsets = self.struct_field_reg_ranges(sname);
+        if matches!(&ev.ty, Ty::Struct(_) | Ty::Array(_, _)) {
             for out_f in &outputs {
-                let Some(first) = out_f.path.first() else {
+                if out_f.path.is_empty() {
                     continue;
-                };
-                if let Some((f_ty, start_r, end_r)) = offsets.get(first) {
-                    let (elem_ty, reg_idx) =
-                        if let (Some(idx_s), Ty::Array(ae, _)) = (out_f.path.get(1), f_ty) {
-                            let ai = idx_s.parse::<usize>().unwrap_or(0);
-                            let step = self.reg_count_for(ae);
-                            (
-                                (**ae).clone(),
-                                (*start_r + ai * step).min(end_r.saturating_sub(1)),
-                            )
-                        } else {
-                            (f_ty.clone(), *start_r)
-                        };
+                }
+                if let Some((elem_ty, reg_idx)) = self.resolve_sig_path_reg(&ev.ty, &out_f.path) {
                     if reg_idx < ev.regs.len() {
                         let fval = Val {
                             ty: elem_ty,
@@ -9864,6 +9878,105 @@ impl<'a> Lowerer<'a> {
         Ok(new_val)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_compute_sysval_type(
+        &mut self,
+        ty: &Ty,
+        sem: Option<&Semantic>,
+        path: &str,
+        is_struct_field: bool,
+        span: Span,
+        declared: &mut BTreeSet<u8>,
+        regs_out: &mut Vec<u32>,
+    ) -> Result<(), HlslCompileError> {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => Ok(()),
+            Ty::Struct(sname) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .map(|s| s.fields.clone())
+                    .ok_or_else(|| self.err(span, "X3000", format!("unknown struct `{sname}`")))?;
+                for f in &fields {
+                    let fpath = if path.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{path}.{}", f.name)
+                    };
+                    let f_ty = if let Some(len) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), len)
+                    } else {
+                        f.ty.clone()
+                    };
+                    self.lower_compute_sysval_type(
+                        &f_ty,
+                        f.semantic.as_ref(),
+                        &fpath,
+                        true,
+                        f._span,
+                        declared,
+                        regs_out,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let Some(sem) = sem else {
+                    let msg = if is_struct_field {
+                        format!("compute struct field `{path}` missing semantic")
+                    } else {
+                        "compute parameter missing semantic".to_owned()
+                    };
+                    return Err(self.err(span, "X3502", msg));
+                };
+                let upper = sem.name.to_ascii_uppercase();
+                let (sys_reg, mask) = match upper.as_str() {
+                    "SV_DISPATCHTHREADID" => (Reg::ThreadId, 0x7),
+                    "SV_GROUPTHREADID" => (Reg::ThreadIdInGroup, 0x7),
+                    "SV_GROUPID" => (Reg::ThreadGroupId, 0x7),
+                    "SV_GROUPINDEX" => (Reg::ThreadIdInGroupFlattened, 0x1),
+                    _ => {
+                        let msg = if is_struct_field {
+                            format!("unsupported compute semantic `{}` on `{path}`", sem.name)
+                        } else {
+                            format!("unsupported compute semantic `{}`", sem.name)
+                        };
+                        return Err(self.err(span, "X3502", msg));
+                    }
+                };
+                if declared.insert(sys_reg as u8) {
+                    let mut dcl_op = Op::sys_compute(sys_reg, [0, 1, 2, 3]);
+                    if !matches!(sys_reg, Reg::ThreadIdInGroupFlattened) {
+                        dcl_op.sel_mode = 0;
+                        dcl_op.mask = mask;
+                    }
+                    self.sm5
+                        .emit_decl_words(u32::from(OP_DCL_INPUT), &[dcl_op], &[]);
+                }
+                let r = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(r, ty_mask(ty)),
+                        Op::sys_compute(sys_reg, [0, 1, 2, 3]),
+                    ],
+                );
+                regs_out.push(r);
+                Ok(())
+            }
+            _ => {
+                let msg = if is_struct_field {
+                    format!("unsupported compute struct field type for `{path}`")
+                } else {
+                    format!("unsupported compute parameter type for `{path}`")
+                };
+                Err(self.err(span, "X3502", msg))
+            }
+        }
+    }
+
     pub fn compile_entry(
         tu: TranslationUnit,
         source_name: &'a str,
@@ -10812,47 +10925,23 @@ impl<'a> Lowerer<'a> {
                 }
                 l.sm5
                     .emit_decl_words(u32::from(OP_DCL_THREAD_GROUP), &[], &[wg[0], wg[1], wg[2]]);
+                let mut declared_sys_regs = BTreeSet::new();
                 for p in &entry.params {
-                    let Some(sem) = &p.semantic else {
-                        return Err(l.err(p.span, "X3502", "compute parameter missing semantic"));
-                    };
-                    let upper = sem.name.to_ascii_uppercase();
-                    let (sys_reg, mask) = match upper.as_str() {
-                        "SV_DISPATCHTHREADID" => (Reg::ThreadId, 0x7),
-                        "SV_GROUPTHREADID" => (Reg::ThreadIdInGroup, 0x7),
-                        "SV_GROUPID" => (Reg::ThreadGroupId, 0x7),
-                        "SV_GROUPINDEX" => (Reg::ThreadIdInGroupFlattened, 0x1),
-                        _ => {
-                            return Err(l.err(
-                                p.span,
-                                "X3502",
-                                format!("unsupported compute semantic `{}`", sem.name),
-                            ));
-                        }
-                    };
-                    let dcl_op = Op::sys_compute(sys_reg, [0, 1, 2, 3]);
-                    let mut op_copy = dcl_op;
-                    if !matches!(sys_reg, Reg::ThreadIdInGroupFlattened) {
-                        op_copy.sel_mode = 0;
-                        op_copy.mask = mask;
-                    }
-                    l.sm5
-                        .emit_decl_words(u32::from(OP_DCL_INPUT), &[op_copy], &[]);
-                    let r = l.alloc_temp();
-                    l.sm5.emit_body(
-                        OP_MOV,
+                    let mut regs = Vec::new();
+                    l.lower_compute_sysval_type(
+                        &p.ty,
+                        p.semantic.as_ref(),
+                        &p.name,
                         false,
-                        false,
-                        &[
-                            Op::dst_r(r, ty_mask(&p.ty)),
-                            Op::sys_compute(sys_reg, [0, 1, 2, 3]),
-                        ],
-                    );
+                        p.span,
+                        &mut declared_sys_regs,
+                        &mut regs,
+                    )?;
                     l.insert_var(
                         p.name.clone(),
                         Val {
                             ty: p.ty.clone(),
-                            regs: vec![r],
+                            regs,
                         },
                     );
                 }

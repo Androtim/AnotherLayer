@@ -845,9 +845,15 @@ enum ResourceBindingInfo {
 }
 
 #[derive(Debug, Clone)]
+struct FlatMeshField {
+    path: Vec<String>,
+    ty: Ty,
+    semantic: Option<Semantic>,
+}
+
+#[derive(Debug, Clone)]
 struct MeshFieldOut {
-    name: String,
-    src_ty: Ty,
+    path: Vec<String>,
     ty: Ty,
     var_id: u32,
     is_position: bool,
@@ -871,6 +877,7 @@ enum LValue {
     MeshOutElem {
         is_prim: bool,
         idx_id: u32,
+        path: Vec<String>,
     },
     ImageElem {
         img_var: u32,
@@ -1991,25 +1998,15 @@ impl<'a> Compiler<'a> {
                         other => (other.clone(), 1),
                     };
                     self.mesh_max_verts = max_v;
-                    let fields = match &elem_ty {
-                        Ty::Struct(sname) => self
-                            .structs
-                            .get(sname)
-                            .map(|s| s.fields.clone())
-                            .ok_or_else(|| {
-                                err(
-                                    self.source_name,
-                                    p.span,
-                                    "X3000",
-                                    format!("unknown mesh vertex struct `{sname}`"),
-                                )
-                            })?,
-                        other => vec![StructFieldInfo {
-                            ty: other.clone(),
-                            name: "value".to_owned(),
-                            semantic: p.semantic.clone(),
-                        }],
-                    };
+                    let mut fields = Vec::new();
+                    self.flatten_mesh_struct_fields(
+                        &elem_ty,
+                        p.semantic.as_ref(),
+                        Vec::new(),
+                        p.span,
+                        "mesh vertex",
+                        &mut fields,
+                    )?;
                     for f in fields {
                         let is_pos = f
                             .semantic
@@ -2030,8 +2027,7 @@ impl<'a> Compiler<'a> {
                             // SV_Position occupies a register slot (v0 when first), advancing Location for subsequent fields.
                             next_vert_loc += ty_loc_slots(&f.ty, &self.structs);
                             self.mesh_vert_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty.clone(),
+                                path: f.path,
                                 ty: f.ty,
                                 var_id,
                                 is_position: true,
@@ -2047,8 +2043,7 @@ impl<'a> Compiler<'a> {
                             }
                             self.interface_vars.insert(var_id);
                             self.mesh_vert_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty.clone(),
+                                path: f.path,
                                 ty: f.ty,
                                 var_id,
                                 is_position: false,
@@ -2110,25 +2105,15 @@ impl<'a> Compiler<'a> {
                     if self.mesh_max_prims == 0 {
                         self.mesh_max_prims = max_p;
                     }
-                    let fields = match &elem_ty {
-                        Ty::Struct(sname) => self
-                            .structs
-                            .get(sname)
-                            .map(|s| s.fields.clone())
-                            .ok_or_else(|| {
-                                err(
-                                    self.source_name,
-                                    p.span,
-                                    "X3000",
-                                    format!("unknown mesh primitive struct `{sname}`"),
-                                )
-                            })?,
-                        other => vec![StructFieldInfo {
-                            ty: other.clone(),
-                            name: "value".to_owned(),
-                            semantic: p.semantic.clone(),
-                        }],
-                    };
+                    let mut fields = Vec::new();
+                    self.flatten_mesh_struct_fields(
+                        &elem_ty,
+                        p.semantic.as_ref(),
+                        Vec::new(),
+                        p.span,
+                        "mesh primitive",
+                        &mut fields,
+                    )?;
                     for f in fields {
                         let sem_upper = f.semantic.as_ref().map(|s| s.name.to_ascii_uppercase());
                         if sem_upper.as_deref() == Some("SV_CULLPRIMITIVE") {
@@ -2139,8 +2124,7 @@ impl<'a> Compiler<'a> {
                             self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
                             self.interface_vars.insert(var_id);
                             self.mesh_prim_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty,
+                                path: f.path,
                                 ty: Ty::Scalar(ScalarTy::Bool),
                                 var_id,
                                 is_position: false,
@@ -2153,8 +2137,7 @@ impl<'a> Compiler<'a> {
                             self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
                             self.interface_vars.insert(var_id);
                             self.mesh_prim_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty,
+                                path: f.path,
                                 ty: Ty::Scalar(ScalarTy::Int),
                                 var_id,
                                 is_position: false,
@@ -2167,8 +2150,7 @@ impl<'a> Compiler<'a> {
                             self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
                             self.interface_vars.insert(var_id);
                             self.mesh_prim_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty,
+                                path: f.path,
                                 ty: Ty::Scalar(ScalarTy::Int),
                                 var_id,
                                 is_position: false,
@@ -2185,8 +2167,7 @@ impl<'a> Compiler<'a> {
                             }
                             self.interface_vars.insert(var_id);
                             self.mesh_prim_fields.push(MeshFieldOut {
-                                name: f.name,
-                                src_ty: f.ty.clone(),
+                                path: f.path,
                                 ty: f.ty,
                                 var_id,
                                 is_position: false,
@@ -2312,37 +2293,231 @@ impl<'a> Compiler<'a> {
         Ok(Val { id, ty })
     }
 
+    fn flatten_mesh_struct_fields(
+        &self,
+        ty: &Ty,
+        sem: Option<&Semantic>,
+        path: Vec<String>,
+        span: Span,
+        label: &str,
+        out: &mut Vec<FlatMeshField>,
+    ) -> Result<(), HlslCompileError> {
+        match ty {
+            Ty::Struct(sname) => {
+                let sinfo = self.structs.get(sname).ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        span,
+                        "X3000",
+                        format!("unknown {label} struct `{sname}`"),
+                    )
+                })?;
+                for f in &sinfo.fields {
+                    let mut p = path.clone();
+                    p.push(f.name.clone());
+                    self.flatten_mesh_struct_fields(
+                        &f.ty,
+                        f.semantic.as_ref(),
+                        p,
+                        span,
+                        label,
+                        out,
+                    )?;
+                }
+                Ok(())
+            }
+            other => {
+                let leaf_path = if path.is_empty() {
+                    vec!["value".to_owned()]
+                } else {
+                    path
+                };
+                out.push(FlatMeshField {
+                    path: leaf_path,
+                    ty: other.clone(),
+                    semantic: sem.cloned(),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_entry_sysval_value(
+        &mut self,
+        ty: &Ty,
+        sem: Option<&Semantic>,
+        path: &str,
+        is_struct_field: bool,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        match ty {
+            Ty::Struct(sname) => {
+                let fields = self
+                    .structs
+                    .get(sname)
+                    .map(|s| s.fields.clone())
+                    .ok_or_else(|| {
+                        err(
+                            self.source_name,
+                            span,
+                            "X3000",
+                            format!("unknown struct `{sname}`"),
+                        )
+                    })?;
+                let spv_ty = self.spv_type(ty, false)?;
+                if fields.is_empty() {
+                    let null_id = self.spv.alloc();
+                    push_inst(
+                        &mut self.spv.types_globals,
+                        OP_CONSTANT_NULL,
+                        &[spv_ty, null_id],
+                    );
+                    return Ok(Val {
+                        id: null_id,
+                        ty: ty.clone(),
+                    });
+                }
+                let mut ops = Vec::with_capacity(2 + fields.len());
+                let res_id = self.spv.alloc();
+                ops.push(spv_ty);
+                ops.push(res_id);
+                for f in &fields {
+                    let fpath = if path.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{path}.{}", f.name)
+                    };
+                    let fv = self.eval_entry_sysval_value(
+                        &f.ty,
+                        f.semantic.as_ref(),
+                        &fpath,
+                        true,
+                        span,
+                    )?;
+                    ops.push(fv.id);
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(Val {
+                    id: res_id,
+                    ty: ty.clone(),
+                })
+            }
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let Some(sem) = sem else {
+                    let msg = if is_struct_field {
+                        format!("entry struct field `{path}` missing semantic")
+                    } else {
+                        format!("entry parameter `{path}` missing semantic")
+                    };
+                    return Err(err(self.source_name, span, "X3502", msg));
+                };
+                let up = sem.name.to_ascii_uppercase();
+                match up.as_str() {
+                    "SV_DISPATCHTHREADID" => {
+                        let v3 = self.load_builtin(
+                            BUILTIN_GLOBAL_INVOCATION_ID,
+                            Ty::Vec(ScalarTy::Uint, 3),
+                        )?;
+                        self.coerce_val(v3, ty, span)
+                    }
+                    "SV_GROUPID" => {
+                        let v3 =
+                            self.load_builtin(BUILTIN_WORKGROUP_ID, Ty::Vec(ScalarTy::Uint, 3))?;
+                        self.coerce_val(v3, ty, span)
+                    }
+                    "SV_GROUPTHREADID" => {
+                        let v3 = self.load_builtin(
+                            BUILTIN_LOCAL_INVOCATION_ID,
+                            Ty::Vec(ScalarTy::Uint, 3),
+                        )?;
+                        self.coerce_val(v3, ty, span)
+                    }
+                    "SV_GROUPINDEX" => {
+                        let u = self.load_builtin(
+                            BUILTIN_LOCAL_INVOCATION_INDEX,
+                            Ty::Scalar(ScalarTy::Uint),
+                        )?;
+                        self.coerce_val(u, ty, span)
+                    }
+                    _ => {
+                        let msg = if is_struct_field {
+                            format!(
+                                "unsupported system-value semantic `{}` on `{path}`",
+                                sem.name
+                            )
+                        } else {
+                            format!("unsupported system-value semantic `{}`", sem.name)
+                        };
+                        Err(err(self.source_name, span, "X3502", msg))
+                    }
+                }
+            }
+            _ => {
+                let msg = if is_struct_field {
+                    format!("unsupported system-value struct field type for `{path}`")
+                } else {
+                    format!("unsupported system-value parameter type for `{path}`")
+                };
+                Err(err(self.source_name, span, "X3502", msg))
+            }
+        }
+    }
+
     fn bind_entry_sysval_params(&mut self, entry: &FunctionDecl) -> Result<(), HlslCompileError> {
+        let is_ms_or_as = matches!(self.stage, ShaderStage::Mesh | ShaderStage::Amplification);
         for p in &entry.params {
             if p.mesh_kind != MeshParamKind::None {
                 continue;
             }
-            let Some(ref sem) = p.semantic else {
+            if !is_ms_or_as {
+                let Some(ref sem) = p.semantic else {
+                    continue;
+                };
+                let up = sem.name.to_ascii_uppercase();
+                let val = match up.as_str() {
+                    "SV_DISPATCHTHREADID" => {
+                        let v3 = self.load_builtin(
+                            BUILTIN_GLOBAL_INVOCATION_ID,
+                            Ty::Vec(ScalarTy::Uint, 3),
+                        )?;
+                        self.coerce_val(v3, &p.ty, p.span)?
+                    }
+                    "SV_GROUPID" => {
+                        let v3 =
+                            self.load_builtin(BUILTIN_WORKGROUP_ID, Ty::Vec(ScalarTy::Uint, 3))?;
+                        self.coerce_val(v3, &p.ty, p.span)?
+                    }
+                    "SV_GROUPTHREADID" => {
+                        let v3 = self.load_builtin(
+                            BUILTIN_LOCAL_INVOCATION_ID,
+                            Ty::Vec(ScalarTy::Uint, 3),
+                        )?;
+                        self.coerce_val(v3, &p.ty, p.span)?
+                    }
+                    "SV_GROUPINDEX" => {
+                        let u = self.load_builtin(
+                            BUILTIN_LOCAL_INVOCATION_INDEX,
+                            Ty::Scalar(ScalarTy::Uint),
+                        )?;
+                        self.coerce_val(u, &p.ty, p.span)?
+                    }
+                    _ => continue,
+                };
+                let ptr = self.alloc_local_var(&p.ty)?;
+                push_inst(&mut self.fn_body, OP_STORE, &[ptr, val.id]);
+                self.scopes[0].insert(
+                    p.name.clone(),
+                    LocalVar {
+                        ptr_id: ptr,
+                        ty: p.ty.clone(),
+                        sc: SC_FUNCTION,
+                        mesh_out_arr: None,
+                    },
+                );
                 continue;
-            };
-            let up = sem.name.to_ascii_uppercase();
-            let val = match up.as_str() {
-                "SV_DISPATCHTHREADID" => {
-                    let v3 = self
-                        .load_builtin(BUILTIN_GLOBAL_INVOCATION_ID, Ty::Vec(ScalarTy::Uint, 3))?;
-                    self.coerce_val(v3, &p.ty, p.span)?
-                }
-                "SV_GROUPID" => {
-                    let v3 = self.load_builtin(BUILTIN_WORKGROUP_ID, Ty::Vec(ScalarTy::Uint, 3))?;
-                    self.coerce_val(v3, &p.ty, p.span)?
-                }
-                "SV_GROUPTHREADID" => {
-                    let v3 =
-                        self.load_builtin(BUILTIN_LOCAL_INVOCATION_ID, Ty::Vec(ScalarTy::Uint, 3))?;
-                    self.coerce_val(v3, &p.ty, p.span)?
-                }
-                "SV_GROUPINDEX" => {
-                    let u = self
-                        .load_builtin(BUILTIN_LOCAL_INVOCATION_INDEX, Ty::Scalar(ScalarTy::Uint))?;
-                    self.coerce_val(u, &p.ty, p.span)?
-                }
-                _ => continue,
-            };
+            }
+            let val =
+                self.eval_entry_sysval_value(&p.ty, p.semantic.as_ref(), &p.name, false, p.span)?;
             let ptr = self.alloc_local_var(&p.ty)?;
             push_inst(&mut self.fn_body, OP_STORE, &[ptr, val.id]);
             self.scopes[0].insert(
@@ -3411,6 +3586,7 @@ impl<'a> Compiler<'a> {
                     LValue::MeshOutArray { is_prim } => Ok(LValue::MeshOutElem {
                         is_prim,
                         idx_id: idx_u.id,
+                        path: Vec::new(),
                     }),
                     LValue::Ptr { id, ty, sc } => match ty {
                         Ty::Array(elem, _) => {
@@ -3501,49 +3677,64 @@ impl<'a> Compiler<'a> {
                 }
                 let base_lv = self.emit_lvalue(base)?;
                 match base_lv {
-                    LValue::MeshOutElem { is_prim, idx_id } => {
+                    LValue::MeshOutElem {
+                        is_prim,
+                        idx_id,
+                        mut path,
+                    } => {
                         let list = if is_prim {
                             self.mesh_prim_fields.clone()
                         } else {
                             self.mesh_vert_fields.clone()
                         };
-                        let f = list.iter().find(|m| m.name == *field).ok_or_else(|| {
-                            err(
+                        path.push(field.clone());
+                        if let Some(f) = list.iter().find(|m| m.path == path) {
+                            if f.is_position {
+                                let v4 = self.spv.t_vec(self.spv.t_f32, 4);
+                                let ptr_ty = self.spv.t_ptr(SC_OUTPUT, v4);
+                                let c0 = self.spv.const_u32(0);
+                                let ac = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_ty, ac, f.var_id, idx_id, c0],
+                                );
+                                Ok(LValue::Ptr {
+                                    id: ac,
+                                    ty: Ty::Vec(ScalarTy::Float, 4),
+                                    sc: SC_OUTPUT,
+                                })
+                            } else {
+                                let et = self.spv_type(&f.ty, false)?;
+                                let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
+                                let ac = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_ty, ac, f.var_id, idx_id],
+                                );
+                                Ok(LValue::Ptr {
+                                    id: ac,
+                                    ty: f.ty.clone(),
+                                    sc: SC_OUTPUT,
+                                })
+                            }
+                        } else if list
+                            .iter()
+                            .any(|m| m.path.len() > path.len() && m.path.starts_with(&path))
+                        {
+                            Ok(LValue::MeshOutElem {
+                                is_prim,
+                                idx_id,
+                                path,
+                            })
+                        } else {
+                            Err(err(
                                 self.source_name,
                                 e.span,
                                 "X3018",
-                                format!("unknown mesh output field `{field}`"),
-                            )
-                        })?;
-                        if f.is_position {
-                            let v4 = self.spv.t_vec(self.spv.t_f32, 4);
-                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, v4);
-                            let c0 = self.spv.const_u32(0);
-                            let ac = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_ty, ac, f.var_id, idx_id, c0],
-                            );
-                            Ok(LValue::Ptr {
-                                id: ac,
-                                ty: Ty::Vec(ScalarTy::Float, 4),
-                                sc: SC_OUTPUT,
-                            })
-                        } else {
-                            let et = self.spv_type(&f.ty, false)?;
-                            let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
-                            let ac = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_ty, ac, f.var_id, idx_id],
-                            );
-                            Ok(LValue::Ptr {
-                                id: ac,
-                                ty: f.ty.clone(),
-                                sc: SC_OUTPUT,
-                            })
+                                format!("unknown mesh output field `{}`", path.join(".")),
+                            ))
                         }
                     }
                     LValue::ImageElem {
@@ -3917,24 +4108,66 @@ impl<'a> Compiler<'a> {
                 push_inst(&mut self.fn_body, OP_STORE, &[*ptr_id, cur]);
                 Ok(())
             }
-            LValue::MeshOutElem { is_prim, idx_id } => {
+            LValue::MeshOutElem {
+                is_prim,
+                idx_id,
+                path,
+            } => {
                 let list = if *is_prim {
                     self.mesh_prim_fields.clone()
                 } else {
                     self.mesh_vert_fields.clone()
                 };
                 if matches!(val.ty, Ty::Struct(_)) {
-                    for (fi, f) in list.iter().enumerate() {
-                        let src_spv = self.spv_type(&f.src_ty, false)?;
-                        let fval_id = self.spv.alloc();
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_COMPOSITE_EXTRACT,
-                            &[src_spv, fval_id, val.id, fi as u32],
-                        );
+                    for f in list
+                        .iter()
+                        .filter(|m| m.path.len() > path.len() && m.path.starts_with(path))
+                    {
+                        let mut cur_id = val.id;
+                        let mut cur_ty = val.ty.clone();
+                        for seg in &f.path[path.len()..] {
+                            let Ty::Struct(sname) = &cur_ty else {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3018",
+                                    format!(
+                                        "cannot extract mesh output field `{}`",
+                                        f.path.join(".")
+                                    ),
+                                ));
+                            };
+                            let (fi, fty) = self
+                                .structs
+                                .get(sname)
+                                .and_then(|s| {
+                                    s.fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, sf)| sf.name == *seg)
+                                        .map(|(idx, sf)| (idx as u32, sf.ty.clone()))
+                                })
+                                .ok_or_else(|| {
+                                    err(
+                                        self.source_name,
+                                        span,
+                                        "X3018",
+                                        format!("unknown mesh output field `{seg}`"),
+                                    )
+                                })?;
+                            let next_spv = self.spv_type(&fty, false)?;
+                            let next_id = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[next_spv, next_id, cur_id, fi],
+                            );
+                            cur_id = next_id;
+                            cur_ty = fty;
+                        }
                         let fval = Val {
-                            id: fval_id,
-                            ty: f.src_ty.clone(),
+                            id: cur_id,
+                            ty: cur_ty,
                         };
                         if f.is_position {
                             let c = self.coerce_val(fval, &Ty::Vec(ScalarTy::Float, 4), span)?;
@@ -3962,17 +4195,19 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     Ok(())
-                } else if let Some(first) = list.first() {
-                    let c = self.coerce_val(val, &first.ty, span)?;
-                    let et = self.spv_type(&first.ty, false)?;
-                    let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
-                    let ac = self.spv.alloc();
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_ACCESS_CHAIN,
-                        &[ptr_ty, ac, first.var_id, *idx_id],
-                    );
-                    push_inst(&mut self.fn_body, OP_STORE, &[ac, c.id]);
+                } else if path.is_empty() {
+                    if let Some(first) = list.first() {
+                        let c = self.coerce_val(val, &first.ty, span)?;
+                        let et = self.spv_type(&first.ty, false)?;
+                        let ptr_ty = self.spv.t_ptr(SC_OUTPUT, et);
+                        let ac = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_ty, ac, first.var_id, *idx_id],
+                        );
+                        push_inst(&mut self.fn_body, OP_STORE, &[ac, c.id]);
+                    }
                     Ok(())
                 } else {
                     Ok(())
