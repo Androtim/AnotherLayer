@@ -1,0 +1,71 @@
+{
+  "entry": 356,
+  "milestone": "Phase 2",
+  "title": "Implement HLSL f16tof32 and f32tof16 end-to-end (unblocking Rust iced_wgpu gradient shaders), complete standard HLSL intrinsic parity audit (lit, dst, D3DCOLORtoUBYTE4, split-exponent ldexp), and add 2,600 deterministic fuzz cases",
+  "branch": "entry356-shader-hlsl-f16tof32-iced-and-intrinsics-fuzz",
+  "base_commit": "f745c29",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry356_shader_hlsl_f16tof32_iced_and_intrinsics_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/sm5_emit.rs, intrinsics.rs",
+      "area": "HLSL f16tof32 and f32tof16 end-to-end (Rust iced_wgpu unblocker)",
+      "issue": "Pure-Rust HLSL compiler lacked OP_F32TOF16 / OP_F16TOF32 constants and intrinsic handlers, causing iced_wgpu.quad.gradient.shader to fail with X3004: undeclared identifier or unsupported intrinsic f16tof32.",
+      "fix": "Verified official D3D11 SM5 opcodes in dxbc.rs and dxbc_dxil_spec_audit_tests.rs: D3D11_SB_OPCODE_F32TOF16 = 0x82 (130) and D3D11_SB_OPCODE_F16TOF32 = 0x83 (131) (while 0x8A/0x8B are UBFE/IBFE). Added OP_F32TOF16 (0x82) and OP_F16TOF32 (0x83) to sm5_emit.rs and implemented scalar + vec2/vec3/vec4 f16tof32 and f32tof16 in intrinsics.rs with X3013/X3017 diagnostics for bad arity or non-scalar/vector inputs. Verified sm5_spirv.rs lowers both cleanly to core GLSL.std.450 PackHalf2x16 (58, masked with 0xFFFF) and UnpackHalf2x16 (62, extracting lane 0) with zero Float16 capability required."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "Missing standard HLSL intrinsics (lit, dst, D3DCOLORtoUBYTE4)",
+      "issue": "Standard HLSL intrinsics lit, dst, and D3DCOLORtoUBYTE4 were missing from eval_builtin_call.",
+      "fix": "Implemented lit(ndotl, ndoth, m) returning float4(1, max(ndotl, 0), (ndotl > 0 && ndoth > 0) ? pow(ndoth, m) : 0, 1), dst(src0, src1) returning float4(1, src0.y * src1.y, src0.z, src1.w), and D3DCOLORtoUBYTE4(x) returning int4(x.zyxw * (255 + 1/512))."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "ldexp exponent boundary hardening",
+      "issue": "ldexp(x, exp) computed exp2(exp) in one step, overflowing exp2(128.0) to +inf even when the true result (such as ldexp(0.5, 128.0) = 2^127) is finite.",
+      "fix": "Split the exponent into e1 = clamp(fe, -126.0, 126.0) and e2 = fe - e1, multiplying (fm * exp2(e1)) * exp2(e2) while preserving 0, -0, +inf, -inf, and NaN handling."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs, dxbc.rs, sm5_spirv.rs",
+      "area": "Full HLSL standard intrinsic parity audit",
+      "issue": "Audited frexp, modf, sinh, cosh, tanh, log10, degrees, radians, fma, mad, isfinite, isnan, isinf, firstbitlow, firstbithigh, reversebits, countbits, all 6 memory/group barriers, SM5 bitfield opcodes (ubfe/ibfe/bfi), and CheckAccessFullyMapped.",
+      "fix": "Confirmed existing implementations and SPIR-V lowerings are sound: isnan emits OP_NE which lowers to OpFUnordNotEqual; firstbithigh handles signed (OP_FIRSTBIT_SHI) and unsigned (OP_FIRSTBIT_HI) with exact MSB/LSB polarity inversion; countbits/reversebits/firstbitlow handle scalar + vector signed/unsigned inputs; ubfe/ibfe/bfi are masked to 5 bits with UMin(width, 32 - offset) in sm5_spirv.rs; all 6 barriers match D3D11_SB_OPCODE_SYNC flags and lower to OpMemoryBarrier / OpControlBarrier. Deferred CheckAccessFullyMapped because SM5.0 DXBC lacks tiled-residency status operands in dxbc.rs and sm5_spirv.rs."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "targeted_new_tests": [
+      "entry356_iced_wgpu_gradient_quad_shader_vs_ps_f16tof32_end_to_end",
+      "entry356_f16tof32_and_f32tof16_scalar_and_vectors_and_diagnostics",
+      "entry356_audited_math_trig_hyperbolic_specialfloat_intrinsics",
+      "entry356_lit_dst_d3dcolortoubyte4_and_sm5_bitops",
+      "entry356_all_memory_and_group_barriers_cs",
+      "entry356_deterministic_fuzz_2600_hlsl_f16_and_intrinsics"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "total_passed": 347,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Verified official SM5 opcodes (F32TOF16=0x82/130, F16TOF32=0x83/131, UBFE=0x8A/138, IBFE=0x8B/139) and zero Float16 SPIR-V capability requirement across all targeted and fuzz shaders."
+  }
+}

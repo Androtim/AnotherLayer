@@ -3155,6 +3155,224 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        "f16tof32" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let v = l.eval_expr(&args[0])?;
+            if float_or_vec_ty(&v).is_none() {
+                l.free_val(&v);
+                return Err(l.err(span, "X3017", "f16tof32 expects scalar or vector operand"));
+            }
+            let ut = matching_scalar_ty(&v, ScalarTy::Uint);
+            let ft = matching_scalar_ty(&v, ScalarTy::Float);
+            let cv = l.cast_val(&v, &ut, span)?;
+            l.free_val(&v);
+            let mask = ty_mask(&ft);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_F16TOF32,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(cv.regs[0], [0, 1, 2, 3])],
+            );
+            l.free_val(&cv);
+            Ok(Val {
+                ty: ft,
+                regs: vec![dst],
+            })
+        }
+        "f32tof16" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let v = l.eval_expr(&args[0])?;
+            let Some((ft, _)) = float_or_vec_ty(&v) else {
+                l.free_val(&v);
+                return Err(l.err(span, "X3017", "f32tof16 expects scalar or vector operand"));
+            };
+            let ut = matching_scalar_ty(&v, ScalarTy::Uint);
+            let fv = l.cast_val(&v, &ft, span)?;
+            l.free_val(&v);
+            let mask = ty_mask(&ut);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_F32TOF16,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(fv.regs[0], [0, 1, 2, 3])],
+            );
+            l.free_val(&fv);
+            Ok(Val {
+                ty: ut,
+                regs: vec![dst],
+            })
+        }
+        "lit" => {
+            expect_arg_count(l, name, args, 3, span)?;
+            let ndotl_raw = l.eval_expr(&args[0])?;
+            let ndoth_raw = l.eval_expr(&args[1])?;
+            let m_raw = l.eval_expr(&args[2])?;
+            let f1_ty = Ty::Scalar(ScalarTy::Float);
+            let ndotl = l.cast_val(&ndotl_raw, &f1_ty, span)?;
+            let ndoth = l.cast_val(&ndoth_raw, &f1_ty, span)?;
+            let m = l.cast_val(&m_raw, &f1_ty, span)?;
+            l.free_val(&ndotl_raw);
+            l.free_val(&ndoth_raw);
+            l.free_val(&m_raw);
+            let p = emit_pow_safe(l, &ndoth, &m, span)?;
+            let y = l.alloc_temp();
+            let c_l = l.alloc_temp();
+            let c_h = l.alloc_temp();
+            let c_both = l.alloc_temp();
+            let z = l.alloc_temp();
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MAX,
+                false,
+                false,
+                &[
+                    Op::dst_r(y, 0x1),
+                    Op::src_r(ndotl.regs[0], [0, 0, 0, 0]),
+                    Op::imm_f(0.0),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_LT,
+                false,
+                false,
+                &[
+                    Op::dst_r(c_l, 0x1),
+                    Op::imm_f(0.0),
+                    Op::src_r(ndotl.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_LT,
+                false,
+                false,
+                &[
+                    Op::dst_r(c_h, 0x1),
+                    Op::imm_f(0.0),
+                    Op::src_r(ndoth.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_AND,
+                false,
+                false,
+                &[
+                    Op::dst_r(c_both, 0x1),
+                    Op::src_r(c_l, [0, 0, 0, 0]),
+                    Op::src_r(c_h, [0, 0, 0, 0]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MOVC,
+                false,
+                false,
+                &[
+                    Op::dst_r(z, 0x1),
+                    Op::src_r(c_both, [0, 0, 0, 0]),
+                    Op::src_r(p.regs[0], [0, 0, 0, 0]),
+                    Op::imm_f(0.0),
+                ],
+            );
+            // float4(1.0, y, z, 1.0)
+            l.sm5
+                .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x9), Op::imm_f(1.0)]);
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x2), Op::src_r(y, [0, 0, 0, 0])],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x4), Op::src_r(z, [0, 0, 0, 0])],
+            );
+            l.free_val(&ndotl);
+            l.free_val(&ndoth);
+            l.free_val(&m);
+            l.free_val(&p);
+            l.free_regs(&[y, c_l, c_h, c_both, z]);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 4),
+                regs: vec![dst],
+            })
+        }
+        "dst" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let s0_raw = l.eval_expr(&args[0])?;
+            let s1_raw = l.eval_expr(&args[1])?;
+            let v4_ty = Ty::Vec(ScalarTy::Float, 4);
+            let s0 = l.cast_val(&s0_raw, &v4_ty, span)?;
+            let s1 = l.cast_val(&s1_raw, &v4_ty, span)?;
+            l.free_val(&s0_raw);
+            l.free_val(&s1_raw);
+            let dst = l.alloc_temp();
+            // float4(1.0, src0.y * src1.y, src0.z, src1.w)
+            l.sm5
+                .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x1), Op::imm_f(1.0)]);
+            l.sm5.emit_body(
+                OP_MUL,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0x2),
+                    Op::src_r(s0.regs[0], [1, 1, 1, 1]),
+                    Op::src_r(s1.regs[0], [1, 1, 1, 1]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x4), Op::src_r(s0.regs[0], [2, 2, 2, 2])],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x8), Op::src_r(s1.regs[0], [3, 3, 3, 3])],
+            );
+            l.free_val(&s0);
+            l.free_val(&s1);
+            Ok(Val {
+                ty: v4_ty,
+                regs: vec![dst],
+            })
+        }
+        "D3DCOLORtoUBYTE4" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let x_raw = l.eval_expr(&args[0])?;
+            let v4_ty = Ty::Vec(ScalarTy::Float, 4);
+            let fx = l.cast_val(&x_raw, &v4_ty, span)?;
+            l.free_val(&x_raw);
+            let scaled = l.alloc_temp();
+            let dst = l.alloc_temp();
+            // Spec: int4(x.zyxw * 255.001953f) (exact f32 value 255 + 1/512)
+            l.sm5.emit_body(
+                OP_MUL,
+                false,
+                false,
+                &[
+                    Op::dst_r(scaled, 0xF),
+                    Op::src_r(fx.regs[0], [2, 1, 0, 3]),
+                    Op::imm_f(255.0 + 1.0 / 512.0),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_FTOI,
+                false,
+                false,
+                &[Op::dst_r(dst, 0xF), Op::src_r(scaled, [0, 1, 2, 3])],
+            );
+            l.free_val(&fx);
+            l.free_regs(&[scaled]);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Int, 4),
+                regs: vec![dst],
+            })
+        }
         "countbits" | "reversebits" | "firstbitlow" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -3326,6 +3544,9 @@ pub(crate) fn eval_builtin_call(
             let is_z = l.alloc_temp();
             let is_nf = l.alloc_temp();
             let is_sp = l.alloc_temp();
+            let e1 = l.alloc_temp();
+            let e2 = l.alloc_temp();
+            let p1 = l.alloc_temp();
             let p2 = l.alloc_temp();
             let prod = l.alloc_temp();
             let dst = l.alloc_temp();
@@ -3370,11 +3591,50 @@ pub(crate) fn eval_builtin_call(
                     Op::src_r(is_nf, [0, 1, 2, 3]),
                 ],
             );
+            // Split exponent into e1 = clamp(fe, -126, 126) and e2 = fe - e1 so valid
+            // boundary cases like ldexp(0.5, 128) or ldexp(2^120, -140) do not overflow
+            // or underflow exp2(fe) prematurely.
+            l.sm5.emit_body(
+                OP_MAX,
+                false,
+                false,
+                &[
+                    Op::dst_r(e1, mask),
+                    Op::src_r(fe.regs[0], [0, 1, 2, 3]),
+                    Op::imm_f(-126.0),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MIN,
+                false,
+                false,
+                &[
+                    Op::dst_r(e1, mask),
+                    Op::src_r(e1, [0, 1, 2, 3]),
+                    Op::imm_f(126.0),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_ADD,
+                false,
+                false,
+                &[
+                    Op::dst_r(e2, mask),
+                    Op::src_r(fe.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(e1, [0, 1, 2, 3]).with_neg(),
+                ],
+            );
             l.sm5.emit_body(
                 OP_EXP,
                 false,
                 false,
-                &[Op::dst_r(p2, mask), Op::src_r(fe.regs[0], [0, 1, 2, 3])],
+                &[Op::dst_r(p1, mask), Op::src_r(e1, [0, 1, 2, 3])],
+            );
+            l.sm5.emit_body(
+                OP_EXP,
+                false,
+                false,
+                &[Op::dst_r(p2, mask), Op::src_r(e2, [0, 1, 2, 3])],
             );
             l.sm5.emit_body(
                 OP_MUL,
@@ -3383,6 +3643,16 @@ pub(crate) fn eval_builtin_call(
                 &[
                     Op::dst_r(prod, mask),
                     Op::src_r(fm.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(p1, [0, 1, 2, 3]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MUL,
+                false,
+                false,
+                &[
+                    Op::dst_r(prod, mask),
+                    Op::src_r(prod, [0, 1, 2, 3]),
                     Op::src_r(p2, [0, 1, 2, 3]),
                 ],
             );
@@ -3399,7 +3669,7 @@ pub(crate) fn eval_builtin_call(
             );
             l.free_val(&fm);
             l.free_val(&fe);
-            l.free_regs(&[abs_m, is_z, is_nf, is_sp, p2, prod]);
+            l.free_regs(&[abs_m, is_z, is_nf, is_sp, e1, e2, p1, p2, prod]);
             Ok(Val {
                 ty: ft,
                 regs: vec![dst],
