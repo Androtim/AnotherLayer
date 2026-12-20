@@ -1707,6 +1707,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch22_ext::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch24_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name)),
         "mfplat.dll" => mfplat::lookup_export(sym_name),
         "mfreadwrite.dll" => mfplat::lookup_mfreadwrite_export(sym_name)
@@ -1859,6 +1860,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "userenv.dll" | "netapi32.dll" | "dnsapi.dll" => {
             userenv_net_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
         }
         "wintrust.dll" | "imagehlp.dll" => wintrust_ext::lookup_export(&canonical, sym_name)
             .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),

@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "entry": 319,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry319-hle-3d-apps-seh-and-gui-165",
+  "base_commit": "8e84f7d",
+  "title": "M12: Wire 42 Sandboxed Win64 3D/GPU/CRT/Shell/DNS-SD Exports + _aligned_realloc, Add d2d1/shell32 Ordinal Maps, and Push Live Pixel-Verified Linux Wayland Win64 Desktop GUI Apps 150 -> 170",
+  "summary": "Closed Win64 import gaps surfaced by real 3D, CAD, shader, sculpting, and desktop apps on Linux Wayland: implemented _aligned_realloc in crates/al-runtime/src/linux64_exec.rs sharing the existing HeapAllocEntry shard table, added d2d1.dll (#1 -> D2D1CreateFactory) and shell32.dll (#155 -> ILFree, #190 -> ILCreateFromPathW) ordinal mappings in crates/al-hle/src/resolver.rs, chained gui_apps_batch2 into dnsapi.dll and ntdll.dll dispatch in crates/al-hle/src/win64_os_ext/mod.rs, and added 41 sandboxed pure-Rust Win64 exports in crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs (plus symbol_table.rs entries and unit tests). Brought up and visually verified (via PNG capture and visual inspection) 20 new unmodified open-source Win64 desktop GUI apps (strictly MIT / Apache-2.0, staged temporarily in /tmp and removed before commit), including ImGuizmo (3D gizmo editor), sdf-viewer (3D SDF viewer), MineRust (3D voxel sandbox), voir (wgpu + egui image editor), moon-gate (Ember 2D engine), and quad-gif (Macroquad OpenGL 3.2), pushing the live pixel-verified Linux Wayland count from 150 to 170.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_modified": [
+    "crates/al-hle/src/resolver.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-runtime/src/linux64_exec.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry319_hle_3d_apps_seh_and_gui_165.json"
+  ],
+  "ordinal_mappings_added": [
+    "d2d1.dll!#1 -> D2D1CreateFactory",
+    "shell32.dll!#155 -> ILFree",
+    "shell32.dll!#190 -> ILCreateFromPathW"
+  ],
+  "win64_exports_added": {
+    "runtime_count": 1,
+    "hle_count": 41,
+    "total_count": 42,
+    "exports": [
+      "msvcrt.dll/ucrtbase.dll!_aligned_realloc",
+      "user32.dll!ChangeDisplaySettingsA",
+      "user32.dll!ChildWindowFromPointEx",
+      "user32.dll!IsWindowUnicode",
+      "user32.dll!CharLowerBuffW",
+      "user32.dll!LoadStringW",
+      "gdi32.dll!CopyEnhMetaFileW",
+      "gdi32.dll!StretchBlt",
+      "kernel32.dll!CopyFileA",
+      "dbghelp.dll!SymFromAddrW",
+      "dnsapi.dll!DnsServiceResolve",
+      "dnsapi.dll!DnsServiceBrowse",
+      "dnsapi.dll!DnsServiceFreeInstance",
+      "dnsapi.dll!DnsServiceBrowseCancel",
+      "dnsapi.dll!DnsServiceResolveCancel",
+      "ntdll.dll!RtlDllShutdownInProgress",
+      "ucrtbase.dll!_resetstkoflw",
+      "ucrtbase.dll!_get_wide_winmain_command_line",
+      "ucrtbase.dll!__stdio_common_vsnwprintf_s",
+      "ucrtbase.dll!_wpopen",
+      "ucrtbase.dll!llrintf",
+      "ucrtbase.dll!llrint",
+      "ucrtbase.dll!lroundf",
+      "ucrtbase.dll!llroundf",
+      "ucrtbase.dll!llround",
+      "ucrtbase.dll!logbf",
+      "ucrtbase.dll!_fpclass",
+      "ucrtbase.dll!fegetround",
+      "ucrtbase.dll!fesetround",
+      "ucrtbase.dll!_clearfp",
+      "ucrtbase.dll!_atoi64",
+      "ole32.dll!CoGetMalloc",
+      "ole32.dll!CoRevokeClassObject",
+      "ole32.dll!CoAddRefServerProcess",
+      "ole32.dll!CoReleaseServerProcess",
+      "ole32.dll!CoResumeClassObjects",
+      "shell32.dll!ILCreateFromPathW",
+      "shell32.dll!SHCreateItemFromIDList",
+      "shell32.dll!SHGetPathFromIDListEx",
+      "shell32.dll!SHOpenWithDialog",
+      "shlwapi.dll!SHCreateStreamOnFileEx",
+      "propsys.dll!PSGetPropertyKeyFromName"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 150,
+  "live_rendered_gui_apps_count": 170,
+  "new_live_gui_apps": [
+    {
+      "app": "Inkforge.exe",
+      "repo": "https://github.com/Deba-constructs/Inkforge",
+      "version": "v1.6.0",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1472x978",
+      "png_bytes": 132326,
+      "sha256": "0fb7634adb8fa7905623c4cdd6908f88192a924528004fb3d6edd936302dfd24",
+      "visual_audit": "Dark-mode digital painting studio rendering toolbar, white 1920x1080 canvas, Start painting hint overlay, RGB colour picker with hue spectrum and swatches, brush presets, Size/Opacity/Hardness sliders, and bottom status bar."
+    },
+    {
+      "app": "Watershed.exe",
+      "repo": "https://github.com/edarbieto/watershed",
+      "version": "v0.2.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1368x877",
+      "png_bytes": 69987,
+      "sha256": "b7b54f652c7d64ed6161604a167f11b9605279b82405c89c04146c962c73e2ab",
+      "visual_audit": "Light-theme audio stem splitter displaying Recent songs and Output dropdowns, centered drop prompt, sandboxed virtual path C:\\Users\\AnotherLayer\\Watershed, and Change/Open Folder/Separate Song buttons."
+    },
+    {
+      "app": "GrazySAI.exe",
+      "repo": "https://github.com/grazyping/GrazySAI",
+      "version": "v1.5.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1376x939",
+      "png_bytes": 3877494,
+      "sha256": "9ed90501a7c57fadf6c18142cf9f089e8af8a99070e4866e2d97016c6e00b8fe",
+      "visual_audit": "Full PaintTool SAI-style painting and animation studio over OpenGL (WGL) with color wheel, HSV sliders, Pencil/AirBrush/Brush/Water/Marker/Eraser/Gradation tools, brush preview curve, size grid, layers panel, and NewCanvas1.sai2 76% tab."
+    },
+    {
+      "app": "example-app.exe",
+      "repo": "https://github.com/CedricGuillemet/ImGuizmo",
+      "version": "1.10",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "17a2942d461fef8ae9c196ad513f0bd531214990b6bae258174f5eb8844802a1",
+      "visual_audit": "Unblocked by Entry #319 user32.dll!ChangeDisplaySettingsA. Real 3D scene editor rendering a lit 3D cube with RGB translate gizmo over a perspective grid, secondary cube, Editor controls panel, Graph Editor overlay, and collapsible Light Rig/Sequencer panels."
+    },
+    {
+      "app": "sdf-viewer-v1.6.8-x86_64-pc-windows-msvc-8d93b6f.exe",
+      "repo": "https://github.com/yeicor/sdf-viewer",
+      "version": "v1.6.8",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "816x639",
+      "png_bytes": 1565094,
+      "sha256": "4d53f5b29c3656c4c99358f43dd035c65d6b6fd603768d306e2cb93b884882b9",
+      "visual_audit": "Unblocked by Entry #319 ucrtbase.dll!_resetstkoflw. Signed Distance Function (SDF) 3D viewer displaying App/Mesh/Server tabs, Max voxels side and Loading passes fields, Demo/Url selector, URL input, and Run button."
+    },
+    {
+      "app": "TagCraft.exe",
+      "repo": "https://github.com/BlindCraftTeam/tagcraft",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1392x958",
+      "png_bytes": 125325,
+      "sha256": "fd5ff2a6aad9325dbc17a249066b455905ebea27e5ffb206e79745307163121d",
+      "visual_audit": "Unblocked by Entry #319 kernel32.dll!CopyFileA. Light-theme PDF accessibility editor with ribbon toolbar (Rename Tags, Fix Roles, Apply Standard Tags, Delete Empty Tags, Add Note IDs, Fix Placement), Logical Structure Tree sidebar, Properties panel, and Open PDF prompt."
+    },
+    {
+      "app": "rust-image-viewer-legacy.exe",
+      "repo": "https://github.com/cosmokud/rust-image-viewer",
+      "version": "v0.5.7",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "500x500",
+      "png_bytes": 15273,
+      "sha256": "9f0816e346e3f49de1a11a7c759830fb6ff155c06d0539b94ccf2a0fef801990",
+      "visual_audit": "Unblocked by Entry #319 shell32.dll ordinals #155/#190, SHGetPathFromIDListEx, SHOpenWithDialog, gdi32.dll!StretchBlt, and propsys.dll!PSGetPropertyKeyFromName. Borderless dark-mode image and video viewer rendering centered Drag and drop prompt."
+    },
+    {
+      "app": "quad_gif.exe",
+      "repo": "https://github.com/ollej/quad-gif",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1920x1080",
+      "png_bytes": 6222418,
+      "sha256": "e36c4bf8d27b8e6bcfda1b52c578f2f32f8dd2d0c3761a42cbff163fb7022ef3",
+      "visual_audit": "Macroquad OpenGL 3.2 animated GIF viewer rendering a 64x64 multi-color diagonal test GIF89a centered on a 1920x1080 Linux Wayland surface."
+    },
+    {
+      "app": "screenit.exe",
+      "repo": "https://github.com/Busbar2297/screenit",
+      "version": "v0.2.38",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1094x302",
+      "png_bytes": 991609,
+      "sha256": "b500c2cb81abaf0aa3a58b1763566455bbbc39f0078e1e101ecd0b9dc04c0727",
+      "visual_audit": "Unblocked by Entry #319 user32.dll!ChildWindowFromPointEx. Dark-mode screenshot and recording bar with purple Capture card (PrtSc), Record/Fullscreen/Scrolling/Grab text/Paste/Library/AI tutorial/Settings/Editor tiles, video toggle chips, and Ready status bar."
+    },
+    {
+      "app": "flowgocraft.exe",
+      "repo": "https://github.com/nicsolas/FlowgoCraft",
+      "version": "v0.8.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1412x938",
+      "png_bytes": 3974674,
+      "sha256": "bdf6314d056e8f5e765d03497bd1507540084e0afae2536874be0eb39d7df8e6",
+      "visual_audit": "Light-theme flowchart editor showing menu bar, execution toolbar, purple Inizio -> Fine flowchart diagram canvas, Variabili/Traccia/Codifica/Tartaruga/Problemi sidebar, Console panel, and bottom status bar."
+    },
+    {
+      "app": "rubric.exe",
+      "repo": "https://github.com/Perchemop/rubric-desktop",
+      "version": "v0.8.7",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1312x878",
+      "png_bytes": 146717,
+      "sha256": "0f07cf7f2c3275c493c491c0ed2d9df3ae0a3b0baf91df9ceae5ce87bfcbb9b6",
+      "visual_audit": "Full light-theme PDF markup and measurement studio with Untitled Document tab, dual toolbars (Select/Pan/Zoom/Highlight/Text Box/Rectangle/Pen/Length/Area/Calibrate Scale), Pages sidebar, grid canvas, Inspector panel, and Markups List table."
+    },
+    {
+      "app": "local-keys.exe",
+      "repo": "https://github.com/Styx-Studios/Local-Keys",
+      "version": "v0.17.11",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "512x738",
+      "png_bytes": 38093,
+      "sha256": "741b13d70ecb0d43cec6c87feb2df0727a2b160c4bfa9aa8b4858283842779f6",
+      "visual_audit": "Clean light-theme offline vault manager showing Vault (.tkeys path, Master password, Quick unlock, Unlock button) and New vault sections."
+    },
+    {
+      "app": "localmindmap.exe",
+      "repo": "https://github.com/Styx-Studios/Local-Mindmap",
+      "version": "v1.6.12",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "932x678",
+      "png_bytes": 47417,
+      "sha256": "b7c89dbba8ed97f2d62910e835780920aae597c348b03c7d88ff71db4866a1fe",
+      "visual_audit": "Crisp dotted-canvas mind mapping editor with New map/Open/Save/Undo/Redo/New child/Delete node toolbar, Central idea node with add-child handles, zoom readout 200%, and bottom-right minimap."
+    },
+    {
+      "app": "minerust.exe",
+      "repo": "https://github.com/richicru/MineRust",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "406881674615390bb66917737998724d6728b7526327f9e0f7c428a6125aebb9",
+      "visual_audit": "Macroquad OpenGL 3D voxel sandbox renderer displaying menu screen (MineRust v0.5.0, nuevo mundo / mundo creativo / mundo hardcore / Mundos guardados / Multijugador / Opciones / Salir) and bottom control hints."
+    },
+    {
+      "app": "albion-companion.exe",
+      "repo": "https://github.com/VicenteAGP/albion-companion",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1132x798",
+      "png_bytes": 2711079,
+      "sha256": "b4bdaacfc394a83ce5386208160977f6d634320b4033066ba6bfd5510387dca1",
+      "visual_audit": "Light-theme desktop companion UI displaying region selector, Premium checkbox, Precios/Calculadora/PvP tabs, and expected offline DNS error message."
+    },
+    {
+      "app": "max.exe",
+      "repo": "https://github.com/krsticlazar/multi-agent-explorer",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "992x758",
+      "png_bytes": 2256804,
+      "sha256": "ecda63bd34e474e9bde4396788cc1d9bf6861a6cfdd4494568c28d06115b0f94",
+      "visual_audit": "Dark-mode Multi-Agent Explorer displaying File menu, Workspaces heading, Open folder/Add folder buttons, and sandboxed virtual path C:\\Users\\AnotherLayer\\AppData\\Roaming\\max\\workspaces.txt."
+    },
+    {
+      "app": "gallery-syncer.exe",
+      "repo": "https://github.com/dunkelherzmann/gallery-syncer",
+      "version": "v0.3.8",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1032x718",
+      "png_bytes": 69638,
+      "sha256": "0d5a89d53dab23c88066639fc24278c9ad02e4ac96d99a70335c7a43706986a0",
+      "visual_audit": "Light-theme photo and video sync utility displaying From Folder -> To Immich controls, Photos/Videos/Total size/Already there/To transfer cards, status tabs, dashed dropzone, and Start/Pause/Clear/Cancel footer."
+    },
+    {
+      "app": "voir.exe",
+      "repo": "https://github.com/sunsided/voir",
+      "version": "v0.5.1",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1232x878",
+      "png_bytes": 54886,
+      "sha256": "8ee4a91119aa9c89a55b307a8ff14931c55b7ddd252170dea8f20ce8d0586571",
+      "visual_audit": "Dark-mode wgpu + egui image viewer and editor rendering crisp green voir title, Open an image button, drag-and-drop hint, shortcut line, and v0.5.1 readout."
+    },
+    {
+      "app": "markdown-binder.exe",
+      "repo": "https://github.com/grumphus/markdown-binder",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1212x898",
+      "png_bytes": 3266339,
+      "sha256": "0ed50132a7823ba573452ef80f094c1f8b4d668e2293c857b14fec2407e9c48f",
+      "visual_audit": "Clean light-theme Markdown binder viewer with full toolbar (New/Open/Import/Save/Options/Preview/Expanded/Wrap/Formatted/Raw/Dark toggle), Import .md Files/Open .mdbd Binder buttons, and Recent Binders cards."
+    },
+    {
+      "app": "moon-gate.exe",
+      "repo": "https://github.com/ember-hq/ember-starter-kit",
+      "version": "v0.4.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "480x480",
+      "png_bytes": 691798,
+      "sha256": "f094e5f35546b308713b582254374980c0f270e7383d96af13d3a8d302da3450",
+      "visual_audit": "Ember 2D engine pixel-art scene app displaying Moon Gate title, illuminated moon halo and candle character above mountain silhouettes, Play/Levels/Sound: on/Quit menu, and star progress counter."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "OxyBrush.exe",
+      "repo": "https://github.com/crisprintsstuff/OxyBrush",
+      "version": "v5.6.0",
+      "spdx_license": "Apache-2.0",
+      "detail": "0 unresolved imports; hits al-shader FXC error on oxy viewport(441,62): error X3017: cannot convert Vec(Float, 2) to Vec(Float, 3)."
+    },
+    {
+      "app": "Grid4D.exe",
+      "repo": "https://github.com/Mitsislav/Grid4D",
+      "version": "v1.5.0",
+      "spdx_license": "Apache-2.0",
+      "detail": "0 unresolved imports; hits al-shader FXC error on grid4d.mesh.wgsl(137,20): error X3004: undeclared identifier or unsupported intrinsic determinant."
+    },
+    {
+      "app": "claydash.exe",
+      "repo": "https://github.com/antoineMoPa/claydash",
+      "spdx_license": "MIT",
+      "detail": "0 unresolved imports; hits al-shader FXC error on specialized SDF shader(6785,70): error X3017: cannot convert Array(Scalar(Uint), 12) to Scalar(Uint)."
+    },
+    {
+      "app": "openkumite.exe",
+      "repo": "https://github.com/openkumite/openkumite",
+      "version": "v0.10.0",
+      "spdx_license": "MIT",
+      "detail": "0 unresolved imports; hits al-shader FXC error on shadow picture pipeline(96,24): error X3017: cannot convert Scalar(Float) to Mat(Float, 4x4, row_major)."
+    },
+    {
+      "app": "showcase.exe (better-rsui)",
+      "repo": "https://github.com/YuanShenNiuBi1314/better-rsui",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "detail": "Unblocked to 0 unresolved imports by ntdll.dll!RtlDllShutdownInProgress; compiles 6 shaders and creates a 1392x798 LinuxWayland D3D12 swapchain before hitting SignalFault."
+    },
+    {
+      "app": "ZEngine / vk_gaussian_splatting",
+      "repo": "https://github.com/nvpro-samples/vk_gaussian_splatting",
+      "spdx_license": "Apache-2.0",
+      "detail": "0 unresolved imports; C++20 3D engines hit SIGSEGV (-11) during early runtime/WGL/Vulkan init."
+    },
+    {
+      "app": "scrcpy-mask.exe",
+      "repo": "https://github.com/AkiChase/scrcpy-mask",
+      "spdx_license": "Apache-2.0",
+      "detail": "Unblocked to 0 unresolved imports by _aligned_realloc + llrintf + llrint; completes WGL + wgpu alpha probe then exits with code 1."
+    },
+    {
+      "app": "dwrite-hlsl.x64.exe",
+      "repo": "https://github.com/lhecker/dwrite-hlsl",
+      "spdx_license": "MIT",
+      "detail": "Unblocked to 180/180 resolved imports (0 unresolved) by d2d1.dll!#1, IsWindowUnicode, __stdio_common_vsnwprintf_s, and _get_wide_winmain_command_line; throws C++ RaiseException (0xE06D7363) during init."
+    },
+    {
+      "app": "RansomGuard.exe / DirectoryFile.exe",
+      "repo": "https://github.com/kamalyes/ransom-guard",
+      "spdx_license": "MIT",
+      "detail": "Both rendered complete desktop layouts on Linux Wayland (1312x878 WGL and 932x678 WGL) but were excluded from the 170 count because CJK labels show tofu boxes without a CJK fallback font in the sandbox."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch2::tests::entry319_3d_gpu_gui_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 777,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_d3d11_lavapipe_e2e_passed": 4,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 814,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

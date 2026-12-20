@@ -134,6 +134,9 @@ pub fn resolve_ordinal_symbol(dll_name: &str, ordinal: u16) -> Option<&'static s
         ("oleaut32", 8) => Some("VariantInit"),
         ("oleaut32", 9) => Some("VariantClear"),
         ("oleaut32", 16) => Some("SafeArrayDestroy"),
+        ("d2d1", 1) => Some("D2D1CreateFactory"),
+        ("shell32", 155) => Some("ILFree"),
+        ("shell32", 190) => Some("ILCreateFromPathW"),
         _ => None,
     }
 }

@@ -14479,6 +14479,57 @@ unsafe extern "win64" fn hle_crt_aligned_malloc(size: usize, align: usize) -> *m
     raw.cast::<c_void>()
 }
 
+unsafe extern "win64" fn hle_crt_aligned_realloc(
+    memblock: *mut c_void,
+    size: usize,
+    align: usize,
+) -> *mut c_void {
+    if memblock.is_null() {
+        return hle_crt_aligned_malloc(size, align);
+    }
+    if size == 0 {
+        hle_crt_free(memblock);
+        return ptr::null_mut();
+    }
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return ptr::null_mut();
+    };
+    let Some(eff_align) = align.max(16).checked_next_power_of_two() else {
+        return ptr::null_mut();
+    };
+    let Ok(new_layout) = Layout::from_size_align(size, eff_align) else {
+        return ptr::null_mut();
+    };
+    let old_addr = memblock as usize;
+    let Some(old_requested_size) = env
+        .heap_shard(old_addr)
+        .get(&old_addr)
+        .map(|e| e.requested_size)
+    else {
+        return ptr::null_mut();
+    };
+    let new_raw = alloc(new_layout);
+    let Some(new_ptr) = NonNull::new(new_raw) else {
+        return ptr::null_mut();
+    };
+    let copy_len = old_requested_size.min(size);
+    if copy_len > 0 {
+        ptr::copy_nonoverlapping(memblock.cast::<u8>(), new_raw, copy_len);
+    }
+    env.heap_shard(new_raw as usize).insert(
+        new_raw as usize,
+        HeapAllocEntry {
+            ptr: new_ptr,
+            layout: new_layout,
+            requested_size: size,
+        },
+    );
+    if let Some(removed) = env.heap_shard(old_addr).remove(&old_addr) {
+        dealloc(removed.ptr.as_ptr(), removed.layout);
+    }
+    new_raw.cast::<c_void>()
+}
+
 unsafe extern "win64" fn hle_crt_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if len > 0 && !dst.is_null() && !src.is_null() {
         ptr::copy(src, dst, len);
