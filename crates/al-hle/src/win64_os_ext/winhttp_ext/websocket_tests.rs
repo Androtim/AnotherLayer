@@ -616,10 +616,6 @@ fn data_and_local_shutdown(secure: bool) {
     );
     assert_eq!(reason, [0xA5; 2]);
     assert_eq!(
-        ws.end(socket, NORMAL_CLOSURE, &[b'X'; 124], true),
-        ERROR_INVALID_PARAMETER
-    );
-    assert_eq!(
         ws.end(socket, NORMAL_CLOSURE, b"\xFF", false),
         ERROR_INVALID_PARAMETER
     );
@@ -658,6 +654,57 @@ fn ws_fragmented_data_shutdown_then_close() {
 #[test]
 fn wss_fragmented_data_shutdown_then_close() {
     data_and_local_shutdown(true);
+}
+
+fn check_shutdown_reason(secure: bool, reason: &[u8], shutdown: impl FnOnce(Ws, usize)) {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.1
+    let mut client_close = NORMAL_CLOSURE.to_be_bytes().to_vec();
+    client_close.extend_from_slice(reason);
+    let server = peer(secure, b"", move |mut wire| {
+        wire.expect_frame(0x88, &client_close);
+        wire.send(b"\x88\x04\x03\xE9ok");
+        wire.eof();
+    });
+    let socket = upgrade(http, ws, server.address.port(), secure);
+    assert_eq!(state().open_handle_count(), 1);
+    shutdown(ws, socket);
+    assert_eq!(state().open_handle_count(), 1);
+    ws.expect(socket, 8, CLOSE, b"");
+    let mut peer_reason = [0; 2];
+    assert_eq!(ws.query_reason(socket, &mut peer_reason), (0, 1001, 2));
+    assert_eq!(peer_reason, *b"ok");
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+    server.finish();
+    assert_eq!(state().open_handle_count(), 1);
+    http.release(socket);
+    ws.expect_receive_error(socket, ERROR_INVALID_HANDLE);
+    assert_eq!(state().open_handle_count(), 0);
+}
+
+#[test]
+fn aeg_f4_shutdown_accepts_valid_reason_boundaries() {
+    for secure in [false, true] {
+        for reason in [&[][..], &[b'X'; 123][..]] {
+            check_shutdown_reason(secure, reason, |ws, socket| {
+                assert_eq!(ws.end(socket, NORMAL_CLOSURE, reason, true), 0);
+            });
+        }
+    }
+}
+
+#[test]
+fn aeg_f4_local_invalid_shutdown_length_allows_immediate_retry() {
+    // This records AnotherLayer's local parameter validation pending a native Windows comparison.
+    let reason = [b'X'; 124];
+    for secure in [false, true] {
+        check_shutdown_reason(secure, &reason[..123], |ws, socket| {
+            let invalid = ws.end(socket, NORMAL_CLOSURE, &reason, true);
+            let retry = ws.end(socket, NORMAL_CLOSURE, &reason[..123], true);
+            assert_eq!((invalid, retry), (ERROR_INVALID_PARAMETER, 0), "TLS={secure}");
+        });
+    }
 }
 
 fn shutdown_drains_tls_alert(coalesced: bool) {
