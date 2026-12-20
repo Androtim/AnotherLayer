@@ -1674,44 +1674,12 @@ void RayGenMain() {{
         expected_mip1,
         expected_mip2,
     ];
-    // Note: crates/al-shader/src/hlsl/intrinsics.rs (lines 5912-5917, 5976-5981) currently evaluates
-    // and drops the optional `clamp`/`MinLOD` argument on DXBC-lowered SM5 stages (`cs_6_6`, `ps_6_6`),
-    // whereas `dx12u_spirv.rs` (`ms_6_5`, `lib_6_5` below) enforces `MinLOD` and passes all 9 checks.
-    // Slots 3, 7, 10, 16, 18, and 23 pin the unclamped result observed on both RTX 4060 Ti and Lavapipe;
-    // update those 6 expectations to `expected_mip2`/`expected_mip3` once `al-shader` wires DXBC MinLOD.
-    let expected_cs_current: Vec<u32> = vec![
-        expected_mip0,
-        expected_mip1,
-        expected_mip2,
-        expected_mip0,
-        expected_mip0,
-        expected_mip1,
-        expected_mip2,
-        expected_mip0,
-        expected_mip0,
-        expected_mip1,
-        expected_mip2,
-        expected_mip0,
-        expected_mip1,
-        expected_mip2,
-        expected_mip0,
-        expected_mip1,
-        expected_mip0,
-        expected_mip0,
-        expected_mip0,
-        expected_off_11,
-        expected_off_21,
-        expected_off_12,
-        expected_mip1,
-        expected_mip0,
-    ];
-    for (i, (&got, &exp)) in cs_vals.iter().zip(expected_cs_current.iter()).enumerate() {
+    for (i, (&got, &exp)) in cs_vals.iter().zip(expected_cs.iter()).enumerate() {
         assert_eq!(
             got, exp,
             "cs_6_6 slot[{i}]: got 0x{got:08x} exp 0x{exp:08x}"
         );
     }
-    let _ = expected_cs;
 
     let ps_bytes = find_rb(&out.readback_buffers, ps_rb_id);
     assert_rgba_exact(
