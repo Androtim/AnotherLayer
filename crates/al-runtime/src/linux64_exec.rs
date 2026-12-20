@@ -45,6 +45,7 @@ use crate::seh_dispatch::{
     MIN_VALID_GUEST_ADDR, WIN64_CONTEXT_SIZE, WIN64_DISPATCHER_CONTEXT_SIZE,
 };
 use crate::seh_unwind::GuestMemReader;
+use crate::seh_unwind_ex::{WIN64_EXCEPTION_RECORD_SIZE, WIN64_UNWIND_HISTORY_TABLE_SIZE};
 use al_core::{
     build_info, AlError, ErrorKind, FlightRecorder, HleCallDisposition, ProvenanceMetadata,
     RunKind, SubsystemDomain, TelemetryValue,
@@ -11721,6 +11722,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+fn has_prepopulated_win64_context(mem: &LinuxExecMem, ctx_addr: u64) -> bool {
+    let mut flags_raw = [0u8; 4];
+    let mut rsp_raw = [0u8; 8];
+    let mut rip_raw = [0u8; 8];
+    if !mem.read_bytes(ctx_addr + 0x30, &mut flags_raw)
+        || !mem.read_bytes(ctx_addr + 0x98, &mut rsp_raw)
+        || !mem.read_bytes(ctx_addr + 0xF8, &mut rip_raw)
+    {
+        return false;
+    }
+    let flags = u32::from_le_bytes(flags_raw);
+    let rsp = u64::from_le_bytes(rsp_raw);
+    let rip = u64::from_le_bytes(rip_raw);
+    const CONTEXT_CONTROL_MASK: u32 = 0x0010_0001;
+    (flags & CONTEXT_CONTROL_MASK) == CONTEXT_CONTROL_MASK
+        && rsp != 0
+        && rip != 0
+        && mem.is_executable(rip)
+}
+
 unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
     target_frame: u64,
     target_ip: u64,
@@ -11737,27 +11758,38 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
     let (longjmp_target, resume_ip) = {
         let mem = LinuxExecMem::new();
         let mut final_ip = target_ip;
+        let mut should_jump = false;
+        let ctx_addr = context_record as usize as u64;
+        let exc_addr = exception_record as usize as u64;
+        let hist_addr = history_table as usize as u64;
         if let Some(disp) = active_seh_dispatcher() {
             // If `RtlUnwindEx` was invoked by an SEH handler during `RaiseException` dispatch,
             // seed `context_record` from the guest exception site so unwinding walks guest
             // `.pdata` frames cleanly across our Rust `hle_raise_exception_inner` frame.
             let active_exc_ctx = ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| c.borrow_mut().take());
-            if let Some(exc_ctx) = active_exc_ctx {
-                if !context_record.is_null() {
-                    let _ = mem.write_bytes(context_record as usize as u64, &exc_ctx);
+            let from_raise_exception = active_exc_ctx.is_some();
+            // Validate caller buffers before mutating `context_record` so invalid-pointer
+            // calls leave caller memory untouched.
+            let valid_ptrs = ctx_addr != 0
+                && mem.can_write(ctx_addr, WIN64_CONTEXT_SIZE)
+                && (exc_addr == 0 || mem.can_write(exc_addr, WIN64_EXCEPTION_RECORD_SIZE))
+                && (hist_addr == 0 || mem.can_write(hist_addr, WIN64_UNWIND_HISTORY_TABLE_SIZE));
+            if valid_ptrs {
+                if let Some(exc_ctx) = active_exc_ctx {
+                    let _ = mem.write_bytes(ctx_addr, &exc_ctx);
+                } else if !regs.is_null() && !has_prepopulated_win64_context(&mem, ctx_addr) {
+                    let snap = (*regs).to_snapshot();
+                    let _ = disp.rtl_capture_context(&mem, ctx_addr, &snap);
                 }
-            } else if !regs.is_null() && !context_record.is_null() {
-                let snap = (*regs).to_snapshot();
-                let _ = disp.rtl_capture_context(&mem, context_record as usize as u64, &snap);
             }
             let report = disp.rtl_unwind_ex(
                 &mem,
                 target_frame,
                 target_ip,
-                exception_record as usize as u64,
+                exc_addr,
                 return_value,
-                context_record as usize as u64,
-                history_table as usize as u64,
+                ctx_addr,
+                hist_addr,
                 |inv| invoke_unwind_language_handler(&mem, inv),
             );
             if report.target_reached && report.final_context.rip != 0 {
@@ -11768,12 +11800,12 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
             // pointing to a consolidation callback (`_CxxCallCatchBlock`) that runs
             // the `catch` funclet and returns the real continuation IP in `rax`.
             const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
-            if !exception_record.is_null() {
-                if let Some(exc) =
-                    Win64ExceptionRecord::read_from_guest(&mem, exception_record as usize as u64)
-                {
+            let mut is_consolidate = false;
+            if exc_addr != 0 {
+                if let Some(exc) = Win64ExceptionRecord::read_from_guest(&mem, exc_addr) {
                     if exc.exception_code == STATUS_UNWIND_CONSOLIDATE && exc.number_parameters >= 1
                     {
+                        is_consolidate = true;
                         let cb_va = exc.exception_information[0];
                         if cb_va != 0 && mem.is_executable(cb_va) {
                             let cb: unsafe extern "win64" fn(*mut u8) -> u64 =
@@ -11786,12 +11818,14 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
                     }
                 }
             }
+            should_jump = from_raise_exception || is_consolidate;
         }
         let lj = extract_longjmp_target(&mem, exception_record);
-        let resume = if final_ip != 0
-            && !context_record.is_null()
+        let resume = if should_jump
+            && final_ip != 0
+            && ctx_addr != 0
             && mem.is_executable(final_ip)
-            && mem.can_write(context_record as usize as u64, WIN64_CONTEXT_SIZE)
+            && mem.can_write(ctx_addr, WIN64_CONTEXT_SIZE)
         {
             Some(final_ip)
         } else {
@@ -11882,6 +11916,7 @@ unsafe extern "win64" fn hle_rtl_unwind_ex(
         "mov [rsp + 0x28], rax",
         "lea rax, [rsp + 0x40]",
         "mov [rsp + 0x30], rax",
+        "cld",
         "call {inner}",
         "add rsp, 0x1F0",
         "popfq",
