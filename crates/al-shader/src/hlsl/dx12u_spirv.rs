@@ -8865,7 +8865,6 @@ impl<'a> Compiler<'a> {
             | "InterlockedExchange64"
             | "InterlockedCompareStore64"
             | "InterlockedCompareExchange64" => {
-                let is_64 = name.ends_with("64");
                 let base_name = name.strip_suffix("64").unwrap_or(name);
                 let is_cmp_store = base_name == "InterlockedCompareStore";
                 let is_cmp_exch = base_name == "InterlockedCompareExchange";
@@ -8900,6 +8899,8 @@ impl<'a> Compiler<'a> {
                         ))
                     }
                 };
+                let is_64 = name.ends_with("64")
+                    || matches!(ty.scalar_kind(), Some(ScalarTy::Int64 | ScalarTy::Uint64));
                 if is_64 {
                     self.spv.caps.insert(CAP_INT64);
                     self.spv.caps.insert(CAP_INT64_ATOMICS);
@@ -12054,14 +12055,30 @@ impl<'a> Compiler<'a> {
                             | "InterlockedCompareExchange64"
                                 if rw =>
                             {
-                                let is_64 = method.ends_with("64");
                                 let base_name = method.strip_suffix("64").unwrap_or(method);
                                 let is_cmp_store = base_name == "InterlockedCompareStore";
                                 let is_cmp_exch = base_name == "InterlockedCompareExchange";
+                                let min_args = if is_cmp_store || is_cmp_exch { 3 } else { 2 };
+                                if args.len() < min_args {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        format!(
+                                            "`RWByteAddressBuffer.{method}` expects at least {min_args} argument(s), got {}",
+                                            args.len()
+                                        ),
+                                    ));
+                                }
                                 let bo = self.emit_expr(&args[0])?;
                                 let bou =
                                     self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                                 let rhs_raw = self.emit_expr(&args[1])?;
+                                let is_64 = method.ends_with("64")
+                                    || matches!(
+                                        rhs_raw.ty.scalar_kind(),
+                                        Some(ScalarTy::Int64 | ScalarTy::Uint64)
+                                    );
                                 let is_signed = matches!(
                                     rhs_raw.ty.scalar_kind(),
                                     Some(ScalarTy::Int | ScalarTy::Int64)

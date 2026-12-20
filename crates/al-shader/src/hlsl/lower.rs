@@ -199,6 +199,7 @@ struct InlineFnCtx {
     ret_val: Option<Val>,
     did_ret_reg: Option<u32>,
     in_loop_depth: usize,
+    in_switch_depth: usize,
     this_scope_idx: Option<usize>,
     this_struct: Option<String>,
     this_is_const: bool,
@@ -755,19 +756,22 @@ impl<'a> Lowerer<'a> {
                 let mut field_order = Vec::new();
                 let mut off = 0u32;
                 let mut max_end = 0u32;
+                let mut struct_align = 4u32;
                 for f in &combined_fields {
-                    let field_off = if let Some((reg, comp)) = f.packoffset {
-                        reg * 16 + u32::from(comp) * 4
-                    } else {
-                        off
-                    };
-                    let sz = compute_byte_size(&f.ty, &struct_layouts)
-                        * (f.array_len.unwrap_or(1) as u32);
                     let field_ty = if let Some(len) = f.array_len {
                         Ty::Array(Box::new(f.ty.clone()), len)
                     } else {
                         f.ty.clone()
                     };
+                    let fa = compute_scalar_align(&field_ty, &struct_layouts);
+                    struct_align = struct_align.max(fa);
+                    let field_off = if let Some((reg, comp)) = f.packoffset {
+                        reg * 16 + u32::from(comp) * 4
+                    } else {
+                        (off + (fa - 1)) & !(fa - 1)
+                    };
+                    let sz = compute_byte_size(&f.ty, &struct_layouts)
+                        * (f.array_len.unwrap_or(1) as u32);
                     fields.insert(
                         f.name.clone(),
                         StructFieldLayout {
@@ -779,11 +783,13 @@ impl<'a> Lowerer<'a> {
                     off = field_off + sz;
                     max_end = max_end.max(off);
                 }
+                let stride_bytes =
+                    ((max_end.max(4) + (struct_align - 1)) & !(struct_align - 1)).max(4);
                 flattened_fields.insert(name.clone(), combined_fields);
                 struct_layouts.insert(
                     name,
                     StructLayout {
-                        stride_bytes: max_end.max(4),
+                        stride_bytes,
                         fields,
                         field_order,
                     },
@@ -3583,6 +3589,65 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn narrow_int16_reg(&mut self, scalar: ScalarTy, reg: u32, mask: u8) {
+        match scalar {
+            ScalarTy::Uint16 => {
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(reg, mask),
+                        Op::src_r(reg, [0, 1, 2, 3]),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+            }
+            ScalarTy::Int16 => {
+                self.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(reg, mask),
+                        Op::src_r(reg, [0, 1, 2, 3]),
+                        Op::imm1(16),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(reg, mask),
+                        Op::src_r(reg, [0, 1, 2, 3]),
+                        Op::imm1(16),
+                    ],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_inline_exit_break_if_returned(&mut self, stmt_may_return: impl FnOnce() -> bool) {
+        let Some(did_ret) = self.inline_stack.last().and_then(|ctx| {
+            if ctx.in_loop_depth > 0 || ctx.in_switch_depth > 0 {
+                ctx.did_ret_reg
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        if !stmt_may_return() {
+            return;
+        }
+        self.sm5
+            .emit_body(OP_IF, false, true, &[Op::src_r(did_ret, [0, 0, 0, 0])]);
+        self.sm5.emit_body(OP_BREAK, false, false, &[]);
+        self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+    }
+
     pub fn lower_stmt_list(&mut self, stmts: &[Stmt]) -> Result<(), HlslCompileError> {
         let mut guard_depth = 0usize;
         for (idx, s) in stmts.iter().enumerate() {
@@ -3742,9 +3807,7 @@ impl<'a> Lowerer<'a> {
                     if let Some(unrolled) = try_unroll_for(init, cond.as_ref(), step.as_ref(), body)
                     {
                         self.push_scope();
-                        for s in &unrolled {
-                            self.lower_stmt(s)?;
-                        }
+                        self.lower_stmt_list(&unrolled)?;
                         self.pop_scope();
                         return Ok(());
                     }
@@ -3803,19 +3866,8 @@ impl<'a> Lowerer<'a> {
                 self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
-                    if ctx.in_loop_depth > 0 {
-                        if let Some(did_ret) = ctx.did_ret_reg {
-                            self.sm5.emit_body(
-                                OP_IF,
-                                false,
-                                true,
-                                &[Op::src_r(did_ret, [0, 0, 0, 0])],
-                            );
-                            self.sm5.emit_body(OP_BREAK, false, false, &[]);
-                            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
-                        }
-                    }
                 }
+                self.emit_inline_exit_break_if_returned(|| stmt_contains_return(body));
                 self.pop_scope();
                 Ok(())
             }
@@ -3844,6 +3896,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
                 }
+                self.emit_inline_exit_break_if_returned(|| stmt_contains_return(body));
                 Ok(())
             }
             Stmt::DoWhile { body, cond, span } => {
@@ -3889,19 +3942,8 @@ impl<'a> Lowerer<'a> {
                 self.free_regs(&[first_iter]);
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
-                    if ctx.in_loop_depth > 0 {
-                        if let Some(did_ret) = ctx.did_ret_reg {
-                            self.sm5.emit_body(
-                                OP_IF,
-                                false,
-                                true,
-                                &[Op::src_r(did_ret, [0, 0, 0, 0])],
-                            );
-                            self.sm5.emit_body(OP_BREAK, false, false, &[]);
-                            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
-                        }
-                    }
                 }
+                self.emit_inline_exit_break_if_returned(|| stmt_contains_return(body));
                 Ok(())
             }
             Stmt::Switch { expr, cases, span } => {
@@ -3910,6 +3952,9 @@ impl<'a> Lowerer<'a> {
                 self.free_val(&sv);
                 // Emit native SM5 switch/case/default/endswitch so fallthrough and `continue`
                 // inside an enclosing loop behave accurately.
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_switch_depth += 1;
+                }
                 self.sm5.emit_body(
                     OP_SWITCH,
                     false,
@@ -3917,6 +3962,7 @@ impl<'a> Lowerer<'a> {
                     &[Op::src_r(si.regs[0], [0, 0, 0, 0])],
                 );
                 self.free_val(&si);
+                let mut switch_res = Ok(());
                 for (label, stmts) in cases {
                     if let Some(cval) = label {
                         self.sm5
@@ -3924,9 +3970,21 @@ impl<'a> Lowerer<'a> {
                     } else {
                         self.sm5.emit_body(OP_DEFAULT, false, false, &[]);
                     }
-                    self.lower_stmt_list(stmts)?;
+                    if let Err(e) = self.lower_stmt_list(stmts) {
+                        switch_res = Err(e);
+                        break;
+                    }
                 }
                 self.sm5.emit_body(OP_ENDSWITCH, false, false, &[]);
+                if let Some(ctx) = self.inline_stack.last_mut() {
+                    ctx.in_switch_depth = ctx.in_switch_depth.saturating_sub(1);
+                }
+                switch_res?;
+                self.emit_inline_exit_break_if_returned(|| {
+                    cases
+                        .iter()
+                        .any(|(_, stmts)| stmts.iter().any(stmt_contains_return))
+                });
                 Ok(())
             }
             Stmt::Break(_) => {
@@ -3957,7 +4015,7 @@ impl<'a> Lowerer<'a> {
                     let expected_ty = ctx.ret_val.as_ref().map(|v| v.ty.clone());
                     let did_ret_reg = ctx.did_ret_reg;
                     let ret_regs = ctx.ret_val.as_ref().map(|v| v.regs.clone());
-                    let in_loop = ctx.in_loop_depth > 0;
+                    let in_ctrl = ctx.in_loop_depth > 0 || ctx.in_switch_depth > 0;
                     if let (Some(e), Some(exp_ty), Some(dst_regs)) =
                         (opt_expr, expected_ty, ret_regs)
                     {
@@ -3980,7 +4038,7 @@ impl<'a> Lowerer<'a> {
                             &[Op::dst_r(dr, 0x1), Op::imm1(0xFFFF_FFFF)],
                         );
                     }
-                    if in_loop {
+                    if in_ctrl {
                         self.sm5.emit_body(OP_BREAK, false, false, &[]);
                     }
                     return Ok(());
@@ -8414,6 +8472,7 @@ impl<'a> Lowerer<'a> {
             ret_val,
             did_ret_reg,
             in_loop_depth: 0,
+            in_switch_depth: 0,
             this_scope_idx: None,
             this_struct: None,
             this_is_const: false,
@@ -8622,6 +8681,7 @@ impl<'a> Lowerer<'a> {
             ret_val,
             did_ret_reg,
             in_loop_depth: 0,
+            in_switch_depth: 0,
             this_scope_idx: if func.is_static_method {
                 None
             } else {
@@ -8758,6 +8818,7 @@ impl<'a> Lowerer<'a> {
                                     Op::imm1(delta as u32),
                                 ],
                             );
+                            self.narrow_int16_reg(s, next, mask);
                         }
                     }
                 }
@@ -8798,12 +8859,15 @@ impl<'a> Lowerer<'a> {
                             ],
                         ),
                         ScalarTy::Int64 | ScalarTy::Uint64 => self.emit_neg_i64(d, sr),
-                        _ => self.sm5.emit_body(
-                            OP_INEG,
-                            false,
-                            false,
-                            &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3])],
-                        ),
+                        _ => {
+                            self.sm5.emit_body(
+                                OP_INEG,
+                                false,
+                                false,
+                                &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3])],
+                            );
+                            self.narrow_int16_reg(s, d, mask);
+                        }
                     }
                 }
                 let ty = v.ty.clone();
@@ -8813,15 +8877,16 @@ impl<'a> Lowerer<'a> {
             UnaryOp::BitNot => {
                 let v = self.eval_expr(inner)?;
                 let dst = self.alloc_temp();
+                let mask = ty_mask(&v.ty);
                 self.sm5.emit_body(
                     OP_NOT,
                     false,
                     false,
-                    &[
-                        Op::dst_r(dst, ty_mask(&v.ty)),
-                        Op::src_r(v.regs[0], [0, 1, 2, 3]),
-                    ],
+                    &[Op::dst_r(dst, mask), Op::src_r(v.regs[0], [0, 1, 2, 3])],
                 );
+                if let Some(s) = v.ty.scalar_kind() {
+                    self.narrow_int16_reg(s, dst, mask);
+                }
                 let ty = v.ty.clone();
                 self.free_val(&v);
                 Ok(Val {
@@ -9133,6 +9198,18 @@ impl<'a> Lowerer<'a> {
                         format!("unsupported binary op {op:?} on {scalar:?}"),
                     ));
                 }
+            }
+            if matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+            ) {
+                self.narrow_int16_reg(scalar, d, mask);
             }
         }
 
@@ -10605,6 +10682,18 @@ impl<'a> Lowerer<'a> {
                         b.regs[i],
                     );
                 }
+            }
+            if matches!(
+                bin_op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr
+            ) {
+                self.narrow_int16_reg(scalar, res_reg, mask);
             }
         }
         self.free_val(&a);
@@ -12371,6 +12460,22 @@ impl Op {
         self.swizzle = [0, 0, 0, 0];
         self.sel_mode = 1;
         self
+    }
+}
+
+fn compute_scalar_align(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
+    match ty {
+        Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
+        | Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, _) => 8,
+        Ty::Struct(s) => layouts.get(s).map_or(4, |l| {
+            l.fields
+                .values()
+                .map(|f| compute_scalar_align(&f.ty, layouts))
+                .max()
+                .unwrap_or(4)
+        }),
+        Ty::Array(elem, _) => compute_scalar_align(elem, layouts),
+        _ => 4,
     }
 }
 

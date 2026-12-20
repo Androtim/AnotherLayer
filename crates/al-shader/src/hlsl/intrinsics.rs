@@ -5413,7 +5413,12 @@ fn emit_interlocked(
                 None => (byte_off, ty),
                 Some(ref lanes) if lanes.len() == 1 => {
                     let s = ty.scalar_kind().unwrap_or(ScalarTy::Uint);
-                    (byte_off + u32::from(lanes[0]) * 4, Ty::Scalar(s))
+                    let elem_bytes = if super::lower::is_64bit_scalar(s) {
+                        8u32
+                    } else {
+                        4u32
+                    };
+                    (byte_off + u32::from(lanes[0]) * elem_bytes, Ty::Scalar(s))
                 }
                 Some(_) => {
                     return Err(l.err(
@@ -5537,7 +5542,11 @@ fn emit_interlocked_op(
     args: &[Expr],
     span: Span,
 ) -> Result<Val, HlslCompileError> {
-    let is_64 = name.ends_with("64");
+    let elem_is_64 = matches!(
+        elem_ty.scalar_kind(),
+        Some(ScalarTy::Int64 | ScalarTy::Uint64)
+    );
+    let is_64 = name.ends_with("64") || elem_is_64;
     let base_name = name.strip_suffix("64").unwrap_or(name);
     let is_cmp_store = base_name == "InterlockedCompareStore";
     let is_cmp_exch = base_name == "InterlockedCompareExchange";
@@ -7748,9 +7757,16 @@ pub(crate) fn eval_method_call(
                 let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                 l.free_val(&addr);
                 let res_op = l.op_u_dst_rel(t_sym_id, t_slot, 0x1, t_rel);
-                let elem_ty = if method.ends_with("64") {
-                    args.get(1)
-                        .and_then(|a| l.infer_expr_ty(a))
+                let inferred_rhs = args.get(1).and_then(|a| l.infer_expr_ty(a));
+                let is_rhs_64 = inferred_rhs
+                    .as_ref()
+                    .and_then(|t| t.scalar_kind())
+                    .is_some_and(|s| matches!(s, ScalarTy::Int64 | ScalarTy::Uint64));
+                let elem_ty = if method.ends_with("64") || is_rhs_64 {
+                    inferred_rhs
+                        .filter(|t| {
+                            matches!(t.scalar_kind(), Some(ScalarTy::Int64 | ScalarTy::Uint64))
+                        })
                         .unwrap_or(Ty::Scalar(ScalarTy::Uint64))
                 } else {
                     Ty::Scalar(ScalarTy::Uint)
