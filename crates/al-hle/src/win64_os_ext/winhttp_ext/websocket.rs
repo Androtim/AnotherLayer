@@ -107,6 +107,8 @@ pub(super) type TestCallOutcome = (u32, Option<(&'static str, &'static str)>);
 enum CallFailure {
     Protocol(&'static str),
     ControlQueueFull,
+    SendBlocked(&'static str),
+    CloseTimeout(&'static str),
 }
 
 impl CallFailure {
@@ -117,6 +119,12 @@ impl CallFailure {
             .then_some(Self::ControlQueueFull)
     }
 
+    fn note_close_timeout(failure: &mut Option<Self>, code: u32, phase: &'static str) {
+        if code == ERROR_WINHTTP_TIMEOUT {
+            *failure = Some(Self::CloseTimeout(phase));
+        }
+    }
+
     fn field(self, code: u32) -> Option<(&'static str, &'static str)> {
         match (self, code) {
             (Self::Protocol(category), ERROR_WINHTTP_INVALID_SERVER_RESPONSE) => {
@@ -125,6 +133,8 @@ impl CallFailure {
             (Self::ControlQueueFull, ERROR_WINHTTP_CONNECTION_ERROR) => {
                 Some(("transport_failure", "control_queue_full"))
             }
+            (Self::SendBlocked(cause), ERROR_INVALID_OPERATION) => Some(("cause", cause)),
+            (Self::CloseTimeout(phase), ERROR_WINHTTP_TIMEOUT) => Some(("phase", phase)),
             _ => None,
         }
     }
@@ -241,7 +251,11 @@ impl WebSocket {
     }
 
     fn check_phase(&self, expected: u32, active: bool) -> Result<(), u32> {
-        match self.phase.load(Ordering::Acquire) {
+        Self::check_phase_value(self.phase.load(Ordering::Acquire), expected, active)
+    }
+
+    fn check_phase_value(phase: u32, expected: u32, active: bool) -> Result<(), u32> {
+        match phase {
             phase if phase == expected => Ok(()),
             CLOSING | CLOSED | RELEASED if active => Err(ERROR_WINHTTP_OPERATION_CANCELLED),
             RELEASED => Err(ERROR_INVALID_HANDLE),
@@ -275,7 +289,12 @@ impl WebSocket {
     }
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketsend
-    fn send(&self, buffer_type: u32, payload: &[u8]) -> Result<(), u32> {
+    fn send(
+        &self,
+        buffer_type: u32,
+        payload: &[u8],
+        failure: &mut Option<CallFailure>,
+    ) -> Result<(), u32> {
         let (kind, fin) = match buffer_type {
             BINARY_MESSAGE => (DataKind::Binary, true),
             BINARY_FRAGMENT => (DataKind::Binary, false),
@@ -283,9 +302,21 @@ impl WebSocket {
             UTF8_FRAGMENT => (DataKind::Text, false),
             _ => return Err(ERROR_INVALID_PARAMETER),
         };
-        let mut sender = try_direction(&self.sender)?;
-        self.check_phase(OPEN, false)?;
-        if sender.closed || lock(&self.peer_close).is_some() {
+        let mut sender = try_direction(&self.sender).inspect_err(|_| {
+            *failure = Some(CallFailure::SendBlocked("send_busy"));
+        })?;
+        let phase = self.phase.load(Ordering::Acquire);
+        Self::check_phase_value(phase, OPEN, false).inspect_err(|_| {
+            if matches!(phase, CLOSING | CLOSED) {
+                *failure = Some(CallFailure::SendBlocked("local_close"));
+            }
+        })?;
+        if sender.closed {
+            *failure = Some(CallFailure::SendBlocked("local_close"));
+            return Err(ERROR_INVALID_OPERATION);
+        }
+        if lock(&self.peer_close).is_some() {
+            *failure = Some(CallFailure::SendBlocked("peer_close"));
             return Err(ERROR_INVALID_OPERATION);
         }
         let wire = sender
@@ -490,6 +521,17 @@ impl WebSocket {
         Ok(())
     }
 
+    fn wait_for_peer_close(&self, failure: &mut Option<CallFailure>) -> Result<(), u32> {
+        // Start waiting once the Close frame has been sent. Locally,
+        // zero expires before the first attempt to acquire the receiver.
+        let deadline = Some(self.close_deadline());
+        let mut rx = lock_until(&self.receiver, deadline).map_err(|error| io_code(&error))?;
+        while lock(&self.peer_close).is_none() {
+            self.next_data(&mut rx, CLOSING, deadline, failure)?;
+        }
+        Ok(())
+    }
+
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketshutdown
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketclose
     fn end(
@@ -518,7 +560,12 @@ impl WebSocket {
 
         if !sender.closed {
             let deadline = Some(self.transport.bounded_send_deadline());
-            self.finish_write(self.transport.write_until(&wire, deadline), phase)?;
+            self.finish_write(self.transport.write_until(&wire, deadline), phase)
+                .inspect_err(|&code| {
+                    if close {
+                        CallFailure::note_close_timeout(failure, code, "close_write");
+                    }
+                })?;
             sender.closed = true;
         }
         drop(sender);
@@ -526,19 +573,17 @@ impl WebSocket {
         if close {
             let result = (|| {
                 if lock(&self.peer_close).is_none() {
-                    // Start waiting once the Close frame has been sent. Locally,
-                    // zero expires before the first attempt to acquire the receiver.
-                    let deadline = Some(self.close_deadline());
-                    let mut rx =
-                        lock_until(&self.receiver, deadline).map_err(|error| io_code(&error))?;
-                    while lock(&self.peer_close).is_none() {
-                        self.next_data(&mut rx, CLOSING, deadline, failure)?;
-                    }
+                    self.wait_for_peer_close(failure).inspect_err(|&code| {
+                        CallFailure::note_close_timeout(failure, code, "peer_wait");
+                    })?;
                 }
                 self.check_phase(CLOSING, true)?;
                 self.transport
                     .finish_tls_until(Some(self.transport.bounded_send_deadline()))
                     .map_err(|error| io_code(&error))
+                    .inspect_err(|&code| {
+                        CallFailure::note_close_timeout(failure, code, "tls_finish")
+                    })
             })();
             let cancelled = self.phase.load(Ordering::Acquire) == RELEASED;
             self.finish(CLOSING);
@@ -636,9 +681,9 @@ win64_abi_fn!(hle_complete_upgrade(request: usize, context: usize) -> usize {
 });
 
 win64_abi_fn!(hle_send(handle: usize, kind: u32, buffer: *const c_void, len: u32) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketSend", handle, |socket, _| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketSend", handle, |socket, failure| {
         // SAFETY: The guest must supply the documented readable input buffer.
-        socket.send(kind, unsafe { input_bytes(buffer, len, MAX_FRAME_LEN)? })
+        socket.send(kind, unsafe { input_bytes(buffer, len, MAX_FRAME_LEN)? }, failure)
     })
 });
 
