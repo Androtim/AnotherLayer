@@ -1466,20 +1466,7 @@ void run_gather_suite(uint base_byte, uint dyn_dx) {
         },
     ]);
 
-    let gather_dx12u_owned = if use_sparse_status {
-        GATHER_SUITE_HLSL
-            .replace(
-                "uint mapped_mask =\n        (CheckAccessFullyMapped(st0) ? 1u : 0u) |\n        (CheckAccessFullyMapped(st1) ? 2u : 0u) |\n        (CheckAccessFullyMapped(st2) ? 4u : 0u) |\n        (CheckAccessFullyMapped(st3) ? 8u : 0u) |\n        (CheckAccessFullyMapped(st4) ? 16u : 0u) |\n        (CheckAccessFullyMapped(st5) ? 32u : 0u) |\n        (CheckAccessFullyMapped(st6) ? 64u : 0u) |\n        (CheckAccessFullyMapped(st7) ? 128u : 0u);",
-                "uint mapped_mask = 0xFFu; // raw status codes captured in words[42..44] below",
-            )
-            .replace(
-                "outBuf.Store4(base_byte + 160, uint4(mapped_mask, 0x44400002u, 0u, 0u));",
-                "outBuf.Store4(base_byte + 160, uint4(mapped_mask, 0x44400002u, st0, st7));",
-            )
-    } else {
-        non_sparse_gather_body.to_owned()
-    };
-    let gather_dx12u_body = gather_dx12u_owned.as_str();
+    let gather_dx12u_body = cs_ps_body;
 
     // ms_6_5
     let run_ms = env.supports_mesh;

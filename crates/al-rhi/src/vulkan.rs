@@ -203,6 +203,9 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: u32 = 
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: u32 =
     1_000_201_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR: u32 =
+    1_000_511_000;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineTessellationStateCreateInfo.html
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO: u32 = 21;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConservativeRasterizationPropertiesEXT.html
@@ -771,6 +774,14 @@ pub(crate) struct VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR {
     pub(crate) p_next: *mut c_void,
     pub(crate) compute_derivative_group_quads: VkBool32,
     pub(crate) compute_derivative_group_linear: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) mesh_and_task_shader_derivatives: VkBool32,
 }
 
 #[repr(C)]
@@ -1922,6 +1933,7 @@ pub struct VulkanAdapterInfo {
     pub max_custom_border_color_samplers: u32,
     pub compute_shader_derivatives_quads: bool,
     pub compute_shader_derivatives_linear: bool,
+    pub mesh_and_task_shader_derivatives: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -2177,8 +2189,13 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut deriv_props: VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR =
+        unsafe { zeroed() };
+    deriv_props.s_type =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_PROPERTIES_KHR;
     let mut ds_resolve_props: VkPhysicalDeviceDepthStencilResolveProperties = unsafe { zeroed() };
     ds_resolve_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+    ds_resolve_props.p_next = (&raw mut deriv_props).cast();
     let mut cons_props: VkPhysicalDeviceConservativeRasterizationPropertiesEXT =
         unsafe { zeroed() };
     cons_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT;
@@ -2380,6 +2397,8 @@ pub(crate) fn inspect_physical_device(
         has_compute_deriv_ext && deriv_feats.compute_derivative_group_quads == VK_TRUE;
     let compute_shader_derivatives_linear =
         has_compute_deriv_ext && deriv_feats.compute_derivative_group_linear == VK_TRUE;
+    let mesh_and_task_shader_derivatives =
+        has_compute_deriv_ext && deriv_props.mesh_and_task_shader_derivatives == VK_TRUE;
 
     let depth_clamp = feats2.features.features[11] == VK_TRUE;
     let depth_clip_enable =
@@ -2622,6 +2641,7 @@ pub(crate) fn inspect_physical_device(
         max_custom_border_color_samplers,
         compute_shader_derivatives_quads,
         compute_shader_derivatives_linear,
+        mesh_and_task_shader_derivatives,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -4204,6 +4224,13 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_compute_shader_derivatives_linear(&self) -> bool {
         self.compute_shader_derivatives_linear_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_mesh_and_task_shader_derivatives(&self) -> bool {
+        (self.compute_shader_derivatives_quads_enabled
+            || self.compute_shader_derivatives_linear_enabled)
+            && self.adapter_info.mesh_and_task_shader_derivatives
     }
 
     #[must_use]
