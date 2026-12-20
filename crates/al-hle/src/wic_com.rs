@@ -163,6 +163,27 @@ pub const IID_IWIC_BITMAP_FRAME_ENCODE: Guid = Guid::new(
     0x4877,
     [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
 );
+/// `IID_ISequentialStream` (`0C733A30-2A1C-11CE-ADE5-00AA0044773D`).
+pub const IID_ISEQUENTIAL_STREAM: Guid = Guid::new(
+    0x0C73_3A30,
+    0x2A1C,
+    0x11CE,
+    [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D],
+);
+/// `IID_IStream` (`0000000C-0000-0000-C000-000000000046`).
+pub const IID_ISTREAM: Guid = Guid::new(
+    0x0000_000C,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+/// `IID_IWICStream` (`135FF860-22B7-4DDF-B0F6-218F4F299A43`).
+pub const IID_IWIC_STREAM: Guid = Guid::new(
+    0x135F_F860,
+    0x22B7,
+    0x4DDF,
+    [0xB0, 0xF6, 0x21, 0x8F, 0x4F, 0x29, 0x9A, 0x43],
+);
 
 /// `GUID_ContainerFormatBmp` (`0AF1D87E-FCFE-4188-BDEB-A7906471CBE3`).
 pub const GUID_CONTAINER_FORMAT_BMP: Guid = Guid::new(
@@ -1515,6 +1536,17 @@ struct WicFrameEncodeState {
     inner: Arc<Mutex<FrameEncodeInner>>,
 }
 
+struct WicStreamInner {
+    data: Vec<u8>,
+    pos: usize,
+    initialized: bool,
+}
+
+struct WicStreamState {
+    vfs: Option<Arc<VfsRouter>>,
+    inner: Mutex<WicStreamInner>,
+}
+
 #[derive(Clone)]
 enum WicPayload {
     Factory(Arc<WicFactoryState>),
@@ -1524,6 +1556,7 @@ enum WicPayload {
     FormatConverter(Arc<WicConverterState>),
     Encoder(Arc<WicEncoderState>),
     FrameEncode(Arc<WicFrameEncodeState>),
+    Stream(Arc<WicStreamState>),
 }
 
 /// Binary Win64 COM object wrapper for WIC interfaces (`lpVtbl` at offset 0).
@@ -1545,6 +1578,7 @@ fn vtable_for(payload: &WicPayload) -> *const *const c_void {
         WicPayload::FormatConverter(_) => converter_vtable(),
         WicPayload::Encoder(_) => encoder_vtable(),
         WicPayload::FrameEncode(_) => frame_encode_vtable(),
+        WicPayload::Stream(_) => stream_vtable(),
     }
 }
 
@@ -1625,6 +1659,9 @@ unsafe extern "win64" fn wic_query_interface(
             }
             WicPayload::Encoder(_) => iid == IID_IWIC_BITMAP_ENCODER,
             WicPayload::FrameEncode(_) => iid == IID_IWIC_BITMAP_FRAME_ENCODE,
+            WicPayload::Stream(_) => {
+                iid == IID_ISEQUENTIAL_STREAM || iid == IID_ISTREAM || iid == IID_IWIC_STREAM
+            }
         }
     };
     if supported {
@@ -2983,6 +3020,457 @@ unsafe extern "win64" fn wic_frame_encode_commit(this: *mut WicComObject) -> i32
 
 // ---- COM Vtables ----
 
+fn stream_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 18]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize, // 0 QueryInterface
+            wic_add_ref as *const () as usize,         // 1 AddRef
+            wic_release as *const () as usize,         // 2 Release
+            wic_stream_read as *const () as usize,     // 3 ISequentialStream::Read
+            wic_stream_write as *const () as usize,    // 4 ISequentialStream::Write
+            wic_stream_seek as *const () as usize,     // 5 IStream::Seek
+            wic_stream_set_size as *const () as usize, // 6 IStream::SetSize
+            wic_stream_copy_to as *const () as usize,  // 7 IStream::CopyTo
+            wic_stream_commit as *const () as usize,   // 8 IStream::Commit
+            wic_stream_revert as *const () as usize,   // 9 IStream::Revert
+            wic_stream_lock_stub as *const () as usize, // 10 IStream::LockRegion
+            wic_stream_lock_stub as *const () as usize, // 11 IStream::UnlockRegion
+            wic_stream_stat as *const () as usize,     // 12 IStream::Stat
+            wic_stream_clone as *const () as usize,    // 13 IStream::Clone
+            wic_stream_init_from_istream as *const () as usize, // 14 InitializeFromIStream
+            wic_stream_init_from_filename as *const () as usize, // 15 InitializeFromFilename
+            wic_stream_init_from_memory as *const () as usize, // 16 InitializeFromMemory
+            wic_stream_init_from_istream_region as *const () as usize, // 17 InitializeFromIStreamRegion
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+unsafe extern "win64" fn wic_factory_create_stream(
+    this: *mut WicComObject,
+    pp_stream: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_stream) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let state = Arc::new(WicStreamState {
+        vfs: fac.vfs.clone(),
+        inner: Mutex::new(WicStreamInner {
+            data: Vec::new(),
+            pos: 0,
+            initialized: false,
+        }),
+    });
+    let stream_obj = alloc_wic_com(WicPayload::Stream(state), obj.tracker.as_ref());
+    unsafe { ptr::write_unaligned(pp_stream, stream_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_read(
+    this: *mut WicComObject,
+    pv: *mut u8,
+    cb: u32,
+    pcb_read: *mut u32,
+) -> i32 {
+    if is_valid_guest_mut_ptr(pcb_read) {
+        unsafe { ptr::write_unaligned(pcb_read, 0) };
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if cb > 0 && !is_valid_guest_mut_ptr(pv) {
+        return E_POINTER;
+    }
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    let avail = inner.data.len().saturating_sub(inner.pos);
+    let to_read = (cb as usize).min(avail);
+    if to_read > 0 {
+        unsafe { ptr::copy_nonoverlapping(inner.data.as_ptr().add(inner.pos), pv, to_read) };
+        inner.pos += to_read;
+    }
+    if is_valid_guest_mut_ptr(pcb_read) {
+        unsafe { ptr::write_unaligned(pcb_read, to_read as u32) };
+    }
+    if to_read < cb as usize {
+        S_FALSE
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "win64" fn wic_stream_write(
+    this: *mut WicComObject,
+    pv: *const u8,
+    cb: u32,
+    pcb_written: *mut u32,
+) -> i32 {
+    if is_valid_guest_mut_ptr(pcb_written) {
+        unsafe { ptr::write_unaligned(pcb_written, 0) };
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if cb > 0 && !is_valid_guest_ptr(pv) {
+        return E_POINTER;
+    }
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    let end = match inner.pos.checked_add(cb as usize) {
+        Some(e) if e <= WIC_MAX_INPUT_BYTES => e,
+        _ => return E_OUTOFMEMORY,
+    };
+    if end > inner.data.len() {
+        inner.data.resize(end, 0);
+    }
+    if cb > 0 {
+        let src = unsafe { std::slice::from_raw_parts(pv, cb as usize) };
+        let pos = inner.pos;
+        inner.data[pos..end].copy_from_slice(src);
+        inner.pos = end;
+    }
+    if is_valid_guest_mut_ptr(pcb_written) {
+        unsafe { ptr::write_unaligned(pcb_written, cb) };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_seek(
+    this: *mut WicComObject,
+    dlib_move: i64,
+    dw_origin: u32,
+    plib_new_position: *mut u64,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    let base: i128 = match dw_origin {
+        0 => 0,                        // STREAM_SEEK_SET
+        1 => inner.pos as i128,        // STREAM_SEEK_CUR
+        2 => inner.data.len() as i128, // STREAM_SEEK_END
+        _ => return E_INVALIDARG,
+    };
+    let next = base + i128::from(dlib_move);
+    if next < 0 || next > WIC_MAX_INPUT_BYTES as i128 {
+        return E_INVALIDARG;
+    }
+    inner.pos = next as usize;
+    if is_valid_guest_mut_ptr(plib_new_position) {
+        unsafe { ptr::write_unaligned(plib_new_position, inner.pos as u64) };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_set_size(this: *mut WicComObject, lib_new_size: u64) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if lib_new_size > WIC_MAX_INPUT_BYTES as u64 {
+        return E_OUTOFMEMORY;
+    }
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    inner.data.resize(lib_new_size as usize, 0);
+    if inner.pos > inner.data.len() {
+        inner.pos = inner.data.len();
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_copy_to(
+    this: *mut WicComObject,
+    pstm: *mut c_void,
+    cb: u64,
+    pcb_read: *mut u64,
+    pcb_written: *mut u64,
+) -> i32 {
+    if is_valid_guest_mut_ptr(pcb_read) {
+        unsafe { ptr::write_unaligned(pcb_read, 0) };
+    }
+    if is_valid_guest_mut_ptr(pcb_written) {
+        unsafe { ptr::write_unaligned(pcb_written, 0) };
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_ptr(pstm) {
+        return E_POINTER;
+    }
+    let slice = {
+        let mut inner = st
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.initialized {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+        let avail = inner.data.len().saturating_sub(inner.pos);
+        let n = (cb.min(avail as u64)) as usize;
+        let out = inner.data[inner.pos..inner.pos + n].to_vec();
+        inner.pos += n;
+        out
+    };
+    if let Err(hr) = unsafe { write_all_to_istream(pstm, &slice) } {
+        return hr;
+    }
+    if is_valid_guest_mut_ptr(pcb_read) {
+        unsafe { ptr::write_unaligned(pcb_read, slice.len() as u64) };
+    }
+    if is_valid_guest_mut_ptr(pcb_written) {
+        unsafe { ptr::write_unaligned(pcb_written, slice.len() as u64) };
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_commit(_this: *mut WicComObject, _flags: u32) -> i32 {
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_revert(_this: *mut WicComObject) -> i32 {
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_lock_stub(
+    _this: *mut WicComObject,
+    _offset: u64,
+    _cb: u64,
+    _lock_type: u32,
+) -> i32 {
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_stat(
+    this: *mut WicComObject,
+    pstatstg: *mut u8,
+    _grf_stat_flag: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_mut_ptr(pstatstg) {
+        return E_POINTER;
+    }
+    let inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !inner.initialized {
+        return WINCODEC_ERR_WRONGSTATE;
+    }
+    // STATSTG x64 is 80 bytes: type @ 8 (STGTY_STREAM=2), cbSize @ 16 (u64).
+    unsafe {
+        ptr::write_bytes(pstatstg, 0, 80);
+        ptr::write_unaligned(pstatstg.add(8).cast::<u32>(), 2);
+        ptr::write_unaligned(pstatstg.add(16).cast::<u64>(), inner.data.len() as u64);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_clone(this: *mut WicComObject, ppstm: *mut *mut c_void) -> i32 {
+    if unsafe { init_out_ptr(ppstm) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cloned = Arc::new(WicStreamState {
+        vfs: st.vfs.clone(),
+        inner: Mutex::new(WicStreamInner {
+            data: inner.data.clone(),
+            pos: inner.pos,
+            initialized: inner.initialized,
+        }),
+    });
+    let out_obj = alloc_wic_com(WicPayload::Stream(cloned), obj.tracker.as_ref());
+    unsafe { ptr::write_unaligned(ppstm, out_obj.cast()) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_init_from_istream(
+    this: *mut WicComObject,
+    p_istream: *mut c_void,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let data = match unsafe { read_all_from_istream(p_istream) } {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.data = data;
+    inner.pos = 0;
+    inner.initialized = true;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_init_from_filename(
+    this: *mut WicComObject,
+    wz_filename: *const u16,
+    _dw_desired_access: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let Some(path) = (unsafe { read_wstr_bounded(wz_filename, 4096) }) else {
+        return E_INVALIDARG;
+    };
+    if path.is_empty() {
+        return E_INVALIDARG;
+    }
+    let Some(vfs) = st.vfs.as_deref() else {
+        return HRESULT_ACCESS_DENIED;
+    };
+    let host_path = match vfs.resolve_guest_path(&path) {
+        Ok((_, p)) => p,
+        Err(err) => {
+            return if err.kind() == ErrorKind::PolicyViolation {
+                HRESULT_ACCESS_DENIED
+            } else {
+                HRESULT_FILE_NOT_FOUND
+            };
+        }
+    };
+    let data = match std::fs::read(&host_path) {
+        Ok(d) if d.len() <= WIC_MAX_INPUT_BYTES => d,
+        Ok(_) => return E_OUTOFMEMORY,
+        Err(_) => return HRESULT_FILE_NOT_FOUND,
+    };
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.data = data;
+    inner.pos = 0;
+    inner.initialized = true;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_init_from_memory(
+    this: *mut WicComObject,
+    pb_buffer: *const u8,
+    cb_buffer_size: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if cb_buffer_size as usize > WIC_MAX_INPUT_BYTES {
+        return E_OUTOFMEMORY;
+    }
+    if cb_buffer_size > 0 && !is_valid_guest_ptr(pb_buffer) {
+        return E_INVALIDARG;
+    }
+    let data = if cb_buffer_size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(pb_buffer, cb_buffer_size as usize) }.to_vec()
+    };
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.data = data;
+    inner.pos = 0;
+    inner.initialized = true;
+    S_OK
+}
+
+unsafe extern "win64" fn wic_stream_init_from_istream_region(
+    this: *mut WicComObject,
+    p_istream: *mut c_void,
+    ul_offset: u64,
+    ul_max_size: u64,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Stream(st) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let all = match unsafe { read_all_from_istream(p_istream) } {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+    let start = (ul_offset as usize).min(all.len());
+    let end = start
+        .saturating_add(ul_max_size.min(all.len() as u64) as usize)
+        .min(all.len());
+    let mut inner = st
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.data = all[start..end].to_vec();
+    inner.pos = 0;
+    inner.initialized = true;
+    S_OK
+}
+
 fn factory_vtable() -> *const *const c_void {
     static VTABLE: OnceLock<[usize; 29]> = OnceLock::new();
     let table = VTABLE.get_or_init(|| {
@@ -3001,7 +3489,7 @@ fn factory_vtable() -> *const *const c_void {
             wic_factory_not_impl_1 as *const () as usize, // 11 CreateBitmapScaler
             wic_factory_not_impl_1 as *const () as usize, // 12 CreateBitmapClipper
             wic_factory_not_impl_1 as *const () as usize, // 13 CreateBitmapFlipRotator
-            wic_factory_not_impl_1 as *const () as usize, // 14 CreateStream
+            wic_factory_create_stream as *const () as usize, // 14 CreateStream
             wic_factory_not_impl_1 as *const () as usize, // 15 CreateColorContext
             wic_factory_not_impl_1 as *const () as usize, // 16 CreateColorTransformer
             wic_factory_create_bitmap_not_impl as *const () as usize, // 17 CreateBitmap
@@ -4657,6 +5145,82 @@ mod tests {
         for len in 0..16usize {
             let buf = vec![0xAAu8; len];
             let _ = decode_image_frames_with_dpi(&buf);
+        }
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn create_stream_initialize_from_memory_and_decode_bmp() {
+        let _global_guard = lock_global_os_ext_for_test();
+        let mut fac_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                try_co_create_wic_factory(
+                    &CLSID_WIC_IMAGING_FACTORY,
+                    ptr::null_mut(),
+                    &IID_IWIC_IMAGING_FACTORY,
+                    &mut fac_ptr,
+                )
+            },
+            Some(S_OK)
+        );
+        let fac_vtbl = unsafe { *(fac_ptr.cast::<*const *const c_void>()) };
+        let create_stream: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(14)) };
+        let mut stm_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_stream(fac_ptr, &mut stm_ptr) }, S_OK);
+        assert!(!stm_ptr.is_null());
+
+        // QI for IStream & IWICStream succeeds.
+        let stm_vtbl = unsafe { *(stm_ptr.cast::<*const *const c_void>()) };
+        let qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*stm_vtbl.add(0)) };
+        let mut s1: *mut c_void = ptr::null_mut();
+        let mut s2: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { qi(stm_ptr, &IID_ISTREAM, &mut s1) }, S_OK);
+        assert_eq!(unsafe { qi(stm_ptr, &IID_IWIC_STREAM, &mut s2) }, S_OK);
+
+        // Minimal 1x1 24-bit BMP (58 bytes).
+        let mut bmp = [0u8; 58];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..57].copy_from_slice(&[0x11, 0x22, 0x33]); // B, G, R
+
+        let init_mem: unsafe extern "win64" fn(*mut c_void, *const u8, u32) -> i32 =
+            unsafe { std::mem::transmute_copy(&*stm_vtbl.add(16)) };
+        assert_eq!(
+            unsafe { init_mem(stm_ptr, bmp.as_ptr(), bmp.len() as u32) },
+            S_OK
+        );
+
+        let create_dec: unsafe extern "win64" fn(
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            u32,
+            *mut *mut c_void,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*fac_vtbl.add(4)) };
+        let mut dec_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_dec(fac_ptr, stm_ptr, ptr::null(), 0, &mut dec_ptr) },
+            S_OK
+        );
+        assert!(!dec_ptr.is_null());
+
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute_copy(&*stm_vtbl.add(2)) };
+        unsafe {
+            release(dec_ptr);
+            release(s2);
+            release(s1);
+            release(stm_ptr);
+            release(fac_ptr);
         }
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
     }

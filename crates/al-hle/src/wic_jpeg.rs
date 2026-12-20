@@ -513,7 +513,349 @@ fn decode_scan(entropy: &[u8], spec: &ScanSpec<'_>) -> Result<(usize, Vec<u8>), 
     Ok((reader.pos, pixels))
 }
 
-/// Decodes baseline JPEG (`SOF0`) bytes into a [`DecodedImage`] (`Gray8` or `Rgb24`).
+struct ProgGrid {
+    blocks_x: usize,
+    coeffs: Vec<[i32; 64]>,
+}
+
+fn find_next_marker_pos(data: &[u8], start: usize, reader: &JpegBitReader<'_>) -> usize {
+    if reader.hit_marker.is_some() {
+        // Rewind to the 0xFF preceding the marker byte that ended this scan.
+        let mut p = reader.pos.saturating_sub(1);
+        while p > 0 && data[p - 1] == 0xFF {
+            p -= 1;
+        }
+        return start + p;
+    }
+    let mut p = reader.pos;
+    while p < data.len() && data[p] != 0xFF {
+        p += 1;
+    }
+    start + p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_progressive_scan(
+    entropy: &[u8],
+    width: u32,
+    height: u32,
+    components: &[JpegComponent],
+    scan_comp_order: &[usize],
+    dc_sel: &[usize],
+    ac_sel: &[usize],
+    dc_tables: &[Option<JpegHuffman>; 4],
+    ac_tables: &[Option<JpegHuffman>; 4],
+    restart_interval: u16,
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+    grids: &mut [ProgGrid],
+) -> Result<usize, i32> {
+    let mut reader = JpegBitReader::new(entropy);
+    let mut rst_idx = 0u8;
+    let rst_interval = usize::from(restart_interval);
+    let is_dc = ss == 0 && se == 0;
+    let mut eob_run = 0usize;
+
+    if is_dc {
+        let max_h = components
+            .iter()
+            .map(|c| usize::from(c.h_samp))
+            .max()
+            .unwrap_or(1);
+        let max_v = components
+            .iter()
+            .map(|c| usize::from(c.v_samp))
+            .max()
+            .unwrap_or(1);
+        let mut dc_pred = [0i32; 3];
+
+        if scan_comp_order.len() == 1 {
+            let ci = scan_comp_order[0];
+            let dc_tbl = dc_tables[dc_sel[0]]
+                .as_ref()
+                .ok_or(WINCODEC_ERR_BADHEADER)?;
+            let mut dc_pred = 0i32;
+            for (blk_idx, coeff) in grids[ci].coeffs.iter_mut().enumerate() {
+                if rst_interval > 0 && blk_idx > 0 && (blk_idx % rst_interval) == 0 {
+                    reader.consume_restart_marker(rst_idx)?;
+                    rst_idx = rst_idx.wrapping_add(1);
+                    dc_pred = 0;
+                }
+                if ah == 0 {
+                    let ssss = dc_tbl.decode(&mut reader)?;
+                    if ssss > 11 {
+                        return Err(WINCODEC_ERR_BADIMAGE);
+                    }
+                    let diff = reader.receive_extend(ssss)?;
+                    dc_pred = dc_pred.wrapping_add(diff);
+                    coeff[0] = dc_pred.wrapping_shl(u32::from(al));
+                } else if reader.read_bit()? != 0 {
+                    coeff[0] |= 1i32 << u32::from(al);
+                }
+            }
+        } else {
+            let mcus_x = (width as usize).div_ceil(max_h * 8);
+            let mcus_y = (height as usize).div_ceil(max_v * 8);
+            let total_mcus = mcus_x.checked_mul(mcus_y).ok_or(WINCODEC_ERR_BADIMAGE)?;
+            for mcu_idx in 0..total_mcus {
+                if rst_interval > 0 && mcu_idx > 0 && (mcu_idx % rst_interval) == 0 {
+                    reader.consume_restart_marker(rst_idx)?;
+                    rst_idx = rst_idx.wrapping_add(1);
+                    dc_pred = [0i32; 3];
+                }
+                let mx = mcu_idx % mcus_x;
+                let my = mcu_idx / mcus_x;
+                for (scan_pos, &ci) in scan_comp_order.iter().enumerate() {
+                    let comp = components[ci];
+                    let hs = usize::from(comp.h_samp);
+                    let vs = usize::from(comp.v_samp);
+                    let dc_tbl = dc_tables[dc_sel[scan_pos]]
+                        .as_ref()
+                        .ok_or(WINCODEC_ERR_BADHEADER)?;
+                    let bx_stride = grids[ci].blocks_x;
+                    for v in 0..vs {
+                        let by = my * vs + v;
+                        for h in 0..hs {
+                            let bx = mx * hs + h;
+                            let blk_idx = by * bx_stride + bx;
+                            if ah == 0 {
+                                let ssss = dc_tbl.decode(&mut reader)?;
+                                if ssss > 11 {
+                                    return Err(WINCODEC_ERR_BADIMAGE);
+                                }
+                                let diff = reader.receive_extend(ssss)?;
+                                dc_pred[ci] = dc_pred[ci].wrapping_add(diff);
+                                grids[ci].coeffs[blk_idx][0] =
+                                    dc_pred[ci].wrapping_shl(u32::from(al));
+                            } else if reader.read_bit()? != 0 {
+                                grids[ci].coeffs[blk_idx][0] |= 1i32 << u32::from(al);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if scan_comp_order.len() != 1 || ss == 0 || se < ss || se >= 64 {
+            return Err(WINCODEC_ERR_BADHEADER);
+        }
+        let ci = scan_comp_order[0];
+        let ac_tbl = ac_tables[ac_sel[0]]
+            .as_ref()
+            .ok_or(WINCODEC_ERR_BADHEADER)?;
+        let bit_val = 1i32 << u32::from(al);
+
+        for (blk_idx, block) in grids[ci].coeffs.iter_mut().enumerate() {
+            if rst_interval > 0 && blk_idx > 0 && (blk_idx % rst_interval) == 0 {
+                reader.consume_restart_marker(rst_idx)?;
+                rst_idx = rst_idx.wrapping_add(1);
+                eob_run = 0;
+            }
+            if ah == 0 {
+                if eob_run > 0 {
+                    eob_run -= 1;
+                    continue;
+                }
+                let mut k = usize::from(ss);
+                let end = usize::from(se);
+                while k <= end {
+                    let rs = ac_tbl.decode(&mut reader)?;
+                    let r = usize::from(rs >> 4);
+                    let s = rs & 0x0F;
+                    if s == 0 {
+                        if r == 15 {
+                            k += 16;
+                        } else {
+                            eob_run = 1usize << r;
+                            if r > 0 {
+                                eob_run += reader.read_bits(r as u8)? as usize;
+                            }
+                            eob_run -= 1;
+                            break;
+                        }
+                    } else {
+                        if s > 10 {
+                            return Err(WINCODEC_ERR_BADIMAGE);
+                        }
+                        k += r;
+                        if k > end {
+                            return Err(WINCODEC_ERR_BADIMAGE);
+                        }
+                        let val = reader.receive_extend(s)?;
+                        block[ZIGZAG[k]] = val.wrapping_shl(u32::from(al));
+                        k += 1;
+                    }
+                }
+            } else {
+                // ITU-T T.81 Annex G.1.2.3 AC successive approximation refinement.
+                let mut k = usize::from(ss);
+                let end = usize::from(se);
+                if eob_run > 0 {
+                    while k <= end {
+                        let zz = ZIGZAG[k];
+                        if block[zz] != 0 && reader.read_bit()? != 0 && (block[zz] & bit_val) == 0 {
+                            block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                        }
+                        k += 1;
+                    }
+                    eob_run -= 1;
+                    continue;
+                }
+                while k <= end {
+                    let rs = ac_tbl.decode(&mut reader)?;
+                    let mut r = usize::from(rs >> 4);
+                    let s = rs & 0x0F;
+                    let mut new_val = 0i32;
+                    if s == 0 {
+                        if r < 15 {
+                            eob_run = 1usize << r;
+                            if r > 0 {
+                                eob_run += reader.read_bits(r as u8)? as usize;
+                            }
+                            // Force loop to refine all remaining nonzero coefficients.
+                            while k <= end {
+                                let zz = ZIGZAG[k];
+                                if block[zz] != 0
+                                    && reader.read_bit()? != 0
+                                    && (block[zz] & bit_val) == 0
+                                {
+                                    block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                                }
+                                k += 1;
+                            }
+                            eob_run -= 1;
+                            break;
+                        }
+                    } else {
+                        if s != 1 {
+                            return Err(WINCODEC_ERR_BADIMAGE);
+                        }
+                        new_val = if reader.read_bit()? != 0 {
+                            bit_val
+                        } else {
+                            -bit_val
+                        };
+                    }
+                    while k <= end {
+                        let zz = ZIGZAG[k];
+                        if block[zz] != 0 {
+                            if reader.read_bit()? != 0 && (block[zz] & bit_val) == 0 {
+                                block[zz] += if block[zz] > 0 { bit_val } else { -bit_val };
+                            }
+                        } else {
+                            if r == 0 {
+                                break;
+                            }
+                            r -= 1;
+                        }
+                        k += 1;
+                    }
+                    if s != 0 && k <= end {
+                        block[ZIGZAG[k]] = new_val;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    Ok(find_next_marker_pos(entropy, 0, &reader))
+}
+
+fn finalize_progressive_image(
+    width: u32,
+    height: u32,
+    components: &[JpegComponent],
+    quant_tables: &[Option<[u16; 64]>; 4],
+    grids: &[ProgGrid],
+) -> Result<(WicPixelFormat, Vec<u8>), i32> {
+    let num_comp = components.len();
+    let max_h = components
+        .iter()
+        .map(|c| usize::from(c.h_samp))
+        .max()
+        .unwrap_or(1);
+    let max_v = components
+        .iter()
+        .map(|c| usize::from(c.v_samp))
+        .max()
+        .unwrap_or(1);
+
+    let mut spatial: Vec<Vec<[u8; 64]>> = Vec::with_capacity(num_comp);
+    for (ci, comp) in components.iter().enumerate() {
+        let qt = quant_tables[usize::from(comp.quant_id)]
+            .as_ref()
+            .ok_or(WINCODEC_ERR_BADHEADER)?;
+        let mut blks = Vec::with_capacity(grids[ci].coeffs.len());
+        for raw in &grids[ci].coeffs {
+            let mut deq = [0i32; 64];
+            let mut has_ac = false;
+            for k in 0..64 {
+                let zz = ZIGZAG[k];
+                let v = raw[zz].wrapping_mul(i32::from(qt[k]));
+                deq[zz] = v;
+                if k > 0 && v != 0 {
+                    has_ac = true;
+                }
+            }
+            blks.push(idct_8x8(&deq, has_ac));
+        }
+        spatial.push(blks);
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    if num_comp == 1 {
+        let bx_stride = grids[0].blocks_x;
+        let mut pixels = vec![0u8; w * h];
+        for y in 0..h {
+            let by = y >> 3;
+            let iy = y & 7;
+            let row = y * w;
+            for x in 0..w {
+                pixels[row + x] = spatial[0][by * bx_stride + (x >> 3)][iy * 8 + (x & 7)];
+            }
+        }
+        Ok((WicPixelFormat::Gray8, pixels))
+    } else {
+        let (h0, v0) = (
+            usize::from(components[0].h_samp),
+            usize::from(components[0].v_samp),
+        );
+        let (h1, v1) = (
+            usize::from(components[1].h_samp),
+            usize::from(components[1].v_samp),
+        );
+        let (h2, v2) = (
+            usize::from(components[2].h_samp),
+            usize::from(components[2].v_samp),
+        );
+        let (bx0, bx1, bx2) = (grids[0].blocks_x, grids[1].blocks_x, grids[2].blocks_x);
+        let mut pixels = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let sy0 = (y * v0) / max_v;
+            let sy1 = (y * v1) / max_v;
+            let sy2 = (y * v2) / max_v;
+            let row = y * w * 3;
+            for x in 0..w {
+                let sx0 = (x * h0) / max_h;
+                let sx1 = (x * h1) / max_h;
+                let sx2 = (x * h2) / max_h;
+                let yv = spatial[0][(sy0 >> 3) * bx0 + (sx0 >> 3)][(sy0 & 7) * 8 + (sx0 & 7)];
+                let cb = spatial[1][(sy1 >> 3) * bx1 + (sx1 >> 3)][(sy1 & 7) * 8 + (sx1 & 7)];
+                let cr = spatial[2][(sy2 >> 3) * bx2 + (sx2 >> 3)][(sy2 & 7) * 8 + (sx2 & 7)];
+                let rgb = ycbcr_to_rgb(yv, cb, cr);
+                let dst = row + x * 3;
+                pixels[dst..dst + 3].copy_from_slice(&rgb);
+            }
+        }
+        Ok((WicPixelFormat::Rgb24, pixels))
+    }
+}
+
+/// Decodes baseline (`SOF0`) and progressive (`SOF2`) JPEG bytes into a [`DecodedImage`] (`Gray8` or `Rgb24`).
 pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return Err(WINCODEC_ERR_BADHEADER);
@@ -525,6 +867,9 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
     let mut ac_tables: [Option<JpegHuffman>; 4] = [None, None, None, None];
     let mut restart_interval = 0u16;
     let mut frame_info: Option<(u32, u32, Vec<JpegComponent>)> = None;
+    let mut is_progressive = false;
+    let mut prog_grids: Vec<ProgGrid> = Vec::new();
+    let mut saw_prog_scan = false;
     let mut decoded_pixels: Option<(u32, u32, WicPixelFormat, Vec<u8>)> = None;
 
     while pos < data.len() {
@@ -567,10 +912,11 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                 }
                 restart_interval = u16::from_be_bytes([payload[0], payload[1]]);
             }
-            0xC0 => {
+            0xC0 | 0xC2 => {
                 if frame_info.is_some() || payload.len() < 6 {
                     return Err(WINCODEC_ERR_BADHEADER);
                 }
+                is_progressive = marker == 0xC2;
                 let precision = payload[0];
                 if precision != 8 {
                     return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
@@ -614,26 +960,63 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                 if total_mcu_blocks > 10 {
                     return Err(WINCODEC_ERR_BADHEADER);
                 }
+                if is_progressive {
+                    let max_h = comps
+                        .iter()
+                        .map(|c| usize::from(c.h_samp))
+                        .max()
+                        .unwrap_or(1);
+                    let max_v = comps
+                        .iter()
+                        .map(|c| usize::from(c.v_samp))
+                        .max()
+                        .unwrap_or(1);
+                    let mcus_x = (width as usize).div_ceil(max_h * 8);
+                    let mcus_y = (height as usize).div_ceil(max_v * 8);
+                    prog_grids.clear();
+                    for comp in &comps {
+                        let bx = mcus_x
+                            .checked_mul(usize::from(comp.h_samp))
+                            .ok_or(WINCODEC_ERR_BADIMAGE)?;
+                        let by = mcus_y
+                            .checked_mul(usize::from(comp.v_samp))
+                            .ok_or(WINCODEC_ERR_BADIMAGE)?;
+                        let n = bx.checked_mul(by).ok_or(WINCODEC_ERR_BADIMAGE)?;
+                        prog_grids.push(ProgGrid {
+                            blocks_x: bx,
+                            coeffs: vec![[0i32; 64]; n],
+                        });
+                    }
+                }
                 frame_info = Some((width, height, comps));
             }
-            // Progressive, extended sequential, lossless, differential, arithmetic coding:
-            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCF => {
+            // Extended sequential, lossless, differential, arithmetic coding:
+            0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCF => {
                 return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
             }
             0xDA => {
                 let Some((width, height, ref comps)) = frame_info else {
                     return Err(WINCODEC_ERR_BADHEADER);
                 };
-                if decoded_pixels.is_some() || payload.is_empty() {
+                if (!is_progressive && decoded_pixels.is_some()) || payload.is_empty() {
                     return Err(WINCODEC_ERR_BADHEADER);
                 }
                 let ns = usize::from(payload[0]);
                 if ns == 0 || ns > 4 || payload.len() != 1 + 2 * ns + 3 {
                     return Err(WINCODEC_ERR_BADHEADER);
                 }
-                if ns != comps.len() {
+                if !is_progressive && ns != comps.len() {
                     return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
                 }
+                let ss = payload[1 + 2 * ns];
+                let se = payload[2 + 2 * ns];
+                let ah_al = payload[3 + 2 * ns];
+                let ah = ah_al >> 4;
+                let al = ah_al & 0x0F;
+                if is_progressive && (ah > 13 || al > 13) {
+                    return Err(WINCODEC_ERR_BADHEADER);
+                }
+                let is_dc_scan = ss == 0 && se == 0;
                 let mut scan_comp_order = Vec::with_capacity(ns);
                 let mut dc_sel = Vec::with_capacity(ns);
                 let mut ac_sel = Vec::with_capacity(ns);
@@ -652,46 +1035,76 @@ pub(crate) fn decode_jpeg(data: &[u8]) -> Result<DecodedImage, i32> {
                     if scan_comp_order.contains(&comp_idx) {
                         return Err(WINCODEC_ERR_BADHEADER);
                     }
-                    if quant_tables[usize::from(comps[comp_idx].quant_id)].is_none()
-                        || dc_tables[td].is_none()
-                        || ac_tables[ta].is_none()
-                    {
+                    if quant_tables[usize::from(comps[comp_idx].quant_id)].is_none() {
+                        return Err(WINCODEC_ERR_BADHEADER);
+                    }
+                    if (!is_progressive || (is_dc_scan && ah == 0)) && dc_tables[td].is_none() {
+                        return Err(WINCODEC_ERR_BADHEADER);
+                    }
+                    if (!is_progressive || !is_dc_scan) && ac_tables[ta].is_none() {
                         return Err(WINCODEC_ERR_BADHEADER);
                     }
                     scan_comp_order.push(comp_idx);
                     dc_sel.push(td);
                     ac_sel.push(ta);
                 }
-                let ss = payload[1 + 2 * ns];
-                let se = payload[2 + 2 * ns];
-                let ah_al = payload[3 + 2 * ns];
-                if ss != 0 || se != 63 || ah_al != 0 {
-                    return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
-                }
 
-                let spec = ScanSpec {
-                    width,
-                    height,
-                    components: comps,
-                    scan_comp_order: &scan_comp_order,
-                    dc_sel: &dc_sel,
-                    ac_sel: &ac_sel,
-                    quant_tables: &quant_tables,
-                    dc_tables: &dc_tables,
-                    ac_tables: &ac_tables,
-                    restart_interval,
-                };
-                let (consumed, pixels) = decode_scan(&data[pos..], &spec)?;
-                pos += consumed;
-                let format = if comps.len() == 1 {
-                    WicPixelFormat::Gray8
+                if is_progressive {
+                    let consumed = decode_progressive_scan(
+                        &data[pos..],
+                        width,
+                        height,
+                        comps,
+                        &scan_comp_order,
+                        &dc_sel,
+                        &ac_sel,
+                        &dc_tables,
+                        &ac_tables,
+                        restart_interval,
+                        ss,
+                        se,
+                        ah,
+                        al,
+                        &mut prog_grids,
+                    )?;
+                    pos += consumed;
+                    saw_prog_scan = true;
                 } else {
-                    WicPixelFormat::Rgb24
-                };
-                decoded_pixels = Some((width, height, format, pixels));
+                    if ss != 0 || se != 63 || ah_al != 0 {
+                        return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+                    }
+                    let spec = ScanSpec {
+                        width,
+                        height,
+                        components: comps,
+                        scan_comp_order: &scan_comp_order,
+                        dc_sel: &dc_sel,
+                        ac_sel: &ac_sel,
+                        quant_tables: &quant_tables,
+                        dc_tables: &dc_tables,
+                        ac_tables: &ac_tables,
+                        restart_interval,
+                    };
+                    let (consumed, pixels) = decode_scan(&data[pos..], &spec)?;
+                    pos += consumed;
+                    let format = if comps.len() == 1 {
+                        WicPixelFormat::Gray8
+                    } else {
+                        WicPixelFormat::Rgb24
+                    };
+                    decoded_pixels = Some((width, height, format, pixels));
+                }
             }
             // APPn / COM / DNL / DHP / EXP: safely skip.
             _ => {}
+        }
+    }
+
+    if is_progressive && saw_prog_scan {
+        if let Some((width, height, ref comps)) = frame_info {
+            let (format, pixels) =
+                finalize_progressive_image(width, height, comps, &quant_tables, &prog_grids)?;
+            decoded_pixels = Some((width, height, format, pixels));
         }
     }
 
@@ -1014,12 +1427,16 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_rejects_unsupported_and_malformed_safely() {
-        assert_eq!(
-            decode_jpeg(JPEG_PROG_8X8),
-            Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT)
-        );
+    fn jpeg_decodes_progressive_sof2() {
+        let img = decode_jpeg(JPEG_PROG_8X8).expect("progressive SOF2 JPEG must decode");
+        assert_eq!(img.width, 8);
+        assert_eq!(img.height, 8);
+        assert_eq!(img.format, WicPixelFormat::Rgb24);
+        assert_eq!(img.pixels.len(), 8 * 8 * 3);
+    }
 
+    #[test]
+    fn jpeg_rejects_unsupported_and_malformed_safely() {
         // Arithmetic coding SOF9
         let mut arith = JPEG_GRAY_8X8.to_vec();
         let sof_pos = arith.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();

@@ -23828,6 +23828,29 @@ pub(super) fn run_native_linux64(
                     .ok()
                     .map(|bytes| al_core::sha256_hex(&bytes));
                 Ok((Some((w, h)), non_black as usize, sha))
+            } else if let Some(frame) = al_hle::d2d1_com::last_hwnd_frame() {
+                let xrgb = frame.to_xrgb();
+                let non_black = xrgb.iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+                al_hle::win64_os_ext::gdi_framebuffer::write_capture_atomic(
+                    png_path,
+                    frame.width,
+                    frame.height,
+                    &xrgb,
+                )
+                .map_err(|err| {
+                    al_core::AlError::new(
+                        al_core::ErrorKind::Io,
+                        "runtime::linux64_exec",
+                        format!(
+                            "failed writing Direct2D capture PNG `{}`: {err}",
+                            png_path.display()
+                        ),
+                    )
+                })?;
+                let sha = std::fs::read(png_path)
+                    .ok()
+                    .map(|bytes| al_core::sha256_hex(&bytes));
+                Ok((Some((frame.width, frame.height)), non_black, sha))
             } else {
                 capture_present_png(&env.d3d12_com, png_path)
             }

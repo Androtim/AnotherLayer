@@ -2447,20 +2447,66 @@ pub struct D2d1HwndFrame {
     pub pixels: Vec<u8>,
 }
 
+impl D2d1HwndFrame {
+    /// Converts packed BGRA or RGBA pixels into `0x00RR_GGBB` words for Wayland/PNG output.
+    #[must_use]
+    pub fn to_xrgb(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.pixels.len() / 4);
+        for px in self.pixels.chunks_exact(4) {
+            let (r, g, b) = if self.is_bgra {
+                (px[2], px[1], px[0])
+            } else {
+                (px[0], px[1], px[2])
+            };
+            out.push((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+        }
+        out
+    }
+}
+
 fn hwnd_frames() -> &'static Mutex<std::collections::HashMap<u64, D2d1HwndFrame>> {
     static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, D2d1HwndFrame>>> =
         std::sync::OnceLock::new();
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+fn last_hwnd_frame_slot() -> &'static Mutex<Option<D2d1HwndFrame>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<D2d1HwndFrame>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
 fn publish_hwnd_frame(hwnd: u64, frame: D2d1HwndFrame) {
     if hwnd == 0 {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let is_child = crate::win64_os_ext::gdi_framebuffer::is_child_hwnd(hwnd);
+    #[cfg(target_os = "linux")]
+    if !is_child && !crate::win64_os_ext::wgl_wsi_linux::env_prefers_headless() {
+        let xrgb = frame.to_xrgb();
+        crate::win64_os_ext::wgl_wsi_linux::imp::present_gdi_xrgb(
+            hwnd,
+            frame.width,
+            frame.height,
+            &xrgb,
+        );
+    }
+    *last_hwnd_frame_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(frame.clone());
     hwnd_frames()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(hwnd, frame);
+}
+
+/// Returns a snapshot of the most recent Direct2D `ID2D1HwndRenderTarget` frame published by any window.
+#[must_use]
+pub fn last_hwnd_frame() -> Option<D2d1HwndFrame> {
+    last_hwnd_frame_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Returns a snapshot of the most recent Direct2D `ID2D1HwndRenderTarget` frame for `hwnd`.
@@ -12405,5 +12451,34 @@ mod tests {
             release(rt);
             release(fac);
         }
+    }
+
+    #[test]
+    fn hwnd_frame_to_xrgb_and_last_frame_retained_across_destroy() {
+        let hwnd = 0xDEAD_BEEF_1234u64;
+        // BGRA pixel (B=0x11, G=0x22, R=0x33, A=0xFF)
+        let bgra_frame = D2d1HwndFrame {
+            width: 1,
+            height: 1,
+            is_bgra: true,
+            pixels: vec![0x11, 0x22, 0x33, 0xFF],
+        };
+        assert_eq!(bgra_frame.to_xrgb(), vec![0x0033_2211]);
+        publish_hwnd_frame(hwnd, bgra_frame);
+        assert!(snapshot_hwnd_frame(hwnd).is_some());
+        let last = last_hwnd_frame().expect("last_hwnd_frame must be populated");
+        assert_eq!(last.to_xrgb(), vec![0x0033_2211]);
+        // Clearing the per-HWND entry on WM_DESTROY preserves last_hwnd_frame for capture.
+        clear_hwnd_frame(hwnd);
+        assert!(snapshot_hwnd_frame(hwnd).is_none());
+        assert!(last_hwnd_frame().is_some());
+
+        let rgba_frame = D2d1HwndFrame {
+            width: 1,
+            height: 1,
+            is_bgra: false,
+            pixels: vec![0xAA, 0xBB, 0xCC, 0xFF],
+        };
+        assert_eq!(rgba_frame.to_xrgb(), vec![0x00AA_BBCC]);
     }
 }
