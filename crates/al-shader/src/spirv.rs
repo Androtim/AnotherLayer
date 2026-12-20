@@ -241,6 +241,7 @@ const CAP_GEOMETRY: u32 = 2;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_FLOAT16: u32 = 9;
+const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
@@ -3029,6 +3030,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_geometry_streams_cap = false;
     let mut has_tessellation_cap = false;
     let mut has_float16_cap = false;
+    let mut has_float64_cap = false;
     let mut has_int16_cap = false;
     let mut has_int64_cap = false;
     let mut has_int64_atomics_cap = false;
@@ -3076,7 +3078,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_ubo_ssbo_16bit_cap = false;
     let mut has_16bit_storage_ext = false;
     let mut has_f16_type = false;
+    let mut has_f64_type = false;
     let mut has_i16_type = false;
+    let mut has_i64_type = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
     let mut has_clip_distance_cap = false;
@@ -3223,6 +3227,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_tessellation_cap = true;
                     } else if cap == CAP_FLOAT16 {
                         has_float16_cap = true;
+                    } else if cap == CAP_FLOAT64 {
+                        has_float64_cap = true;
                     } else if cap == CAP_INT16 {
                         has_int16_cap = true;
                     } else if cap == CAP_INT64 {
@@ -3475,6 +3481,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     int_types.insert(ops[0], ops[1]);
                     if ops[1] == 16 {
                         has_i16_type = true;
+                    } else if ops[1] == 64 {
+                        has_i64_type = true;
                     }
                 }
             }
@@ -3483,6 +3491,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     float_types.insert(ops[0], ops[1]);
                     if ops[1] == 16 {
                         has_f16_type = true;
+                    } else if ops[1] == 64 {
+                        has_f64_type = true;
                     }
                 }
             }
@@ -4527,10 +4537,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpTypeFloat 16 requires OpCapability Float16",
         ));
     }
+    if has_f64_type && !has_float64_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeFloat 64 requires OpCapability Float64",
+        ));
+    }
     if has_i16_type && !has_int16_cap {
         return Err(AlError::parse(
             "shader::spirv",
             "OpTypeInt 16 requires OpCapability Int16",
+        ));
+    }
+    if has_i64_type && !has_int64_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeInt 64 requires OpCapability Int64",
         ));
     }
     if (has_ssbo_16bit_cap || has_ubo_ssbo_16bit_cap)

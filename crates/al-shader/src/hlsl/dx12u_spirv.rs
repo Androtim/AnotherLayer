@@ -21,6 +21,7 @@ use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSIO
 // ============================================================================
 
 const CAP_SHADER: u32 = 1;
+const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_IMAGE_QUERY: u32 = 50;
@@ -421,8 +422,6 @@ impl SpvBuilder {
         push_inst(&mut b.types_globals, OP_TYPE_INT, &[b.t_u32, 32, 0]);
         b.t_f32 = b.alloc();
         push_inst(&mut b.types_globals, OP_TYPE_FLOAT, &[b.t_f32, 32]);
-        b.t_f64 = b.alloc();
-        push_inst(&mut b.types_globals, OP_TYPE_FLOAT, &[b.t_f64, 64]);
         b
     }
 
@@ -614,6 +613,17 @@ impl SpvBuilder {
             self.c_false = Some(id);
             id
         }
+    }
+
+    fn ensure_f64(&mut self) -> u32 {
+        if self.t_f64 != 0 {
+            return self.t_f64;
+        }
+        self.caps.insert(CAP_FLOAT64);
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_FLOAT, &[id, 64]);
+        self.t_f64 = id;
+        id
     }
 
     fn ensure_u64(&mut self) -> u32 {
@@ -2299,7 +2309,7 @@ impl<'a> Compiler<'a> {
             ScalarTy::Int64 => self.spv.ensure_i64(),
             ScalarTy::Uint64 => self.spv.ensure_u64(),
             ScalarTy::Float => self.spv.t_f32,
-            ScalarTy::Double => self.spv.t_f64,
+            ScalarTy::Double => self.spv.ensure_f64(),
         }
     }
 

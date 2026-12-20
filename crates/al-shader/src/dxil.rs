@@ -597,6 +597,7 @@ const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_FLOAT16: u32 = 9;
+const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
@@ -5362,6 +5363,7 @@ struct DxilSpirvCtx<'a> {
     t_u32: u32,
     t_f32: u32,
     t_f16: Option<u32>,
+    t_f64: Option<u32>,
     t_i16: Option<u32>,
     t_u16: Option<u32>,
     t_i64: Option<u32>,
@@ -5385,6 +5387,7 @@ struct DxilSpirvCtx<'a> {
     i32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
     f16_consts: BTreeMap<u16, u32>,
+    f64_consts: BTreeMap<u64, u32>,
     i16_consts: BTreeMap<u16, u32>,
     u16_consts: BTreeMap<u16, u32>,
     i64_consts: BTreeMap<u64, u32>,
@@ -5568,17 +5571,10 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut sampled_image_types = BTreeMap::new();
         sampled_image_types.insert(t_img2d, t_sampled_img2d);
 
-        let needs_f16 = module.types.iter().any(|t| matches!(t, LlvmType::Half));
         let needs_i16 = module
             .types
             .iter()
             .any(|t| matches!(t, LlvmType::Integer(16)));
-        let t_f16 = needs_f16.then(|| {
-            spv.cap(CAP_FLOAT16);
-            let id = spv.alloc();
-            SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_FLOAT, &[id, 16]);
-            id
-        });
         let (t_i16, t_u16) = if needs_i16 {
             spv.cap(CAP_INT16);
             let ti = spv.alloc();
@@ -5602,7 +5598,8 @@ impl<'a> DxilSpirvCtx<'a> {
             t_i32,
             t_u32,
             t_f32,
-            t_f16,
+            t_f16: None,
+            t_f64: None,
             t_i16,
             t_u16,
             t_i64: None,
@@ -5626,6 +5623,7 @@ impl<'a> DxilSpirvCtx<'a> {
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
             f16_consts: BTreeMap::new(),
+            f64_consts: BTreeMap::new(),
             i16_consts: BTreeMap::new(),
             u16_consts: BTreeMap::new(),
             i64_consts: BTreeMap::new(),
@@ -5822,8 +5820,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
                 id
             }
-            Some(LlvmType::Integer(64)) => self.ensure_i64_type(),
-            _ => self.llvm_ty_to_spv(llvm_ty),
+            _ => self.ensure_llvm_ty_to_spv(llvm_ty),
         };
         self.llvm_spv_types.insert(llvm_ty, spv_ty);
         spv_ty
@@ -5860,6 +5857,14 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_i64_global(*iv)
                     } else if Some(spv_ty) == self.t_u64 {
                         self.const_u64_global(*iv)
+                    } else if Some(spv_ty) == self.t_f64 {
+                        self.const_f64_global(*iv)
+                    } else if Some(spv_ty) == self.t_i16 {
+                        self.const_i16_global(*iv as u16)
+                    } else if Some(spv_ty) == self.t_u16 {
+                        self.const_u16_global(*iv as u16)
+                    } else if Some(spv_ty) == self.t_f16 {
+                        self.const_f16_global(*iv as u16)
                     } else if spv_ty == self.t_i32 {
                         self.const_i32_global(*iv as u32)
                     } else if spv_ty == self.t_f32 {
@@ -5871,8 +5876,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 LlvmConstant::HalfBits(bits) => self.const_f16_global(*bits),
                 LlvmConstant::FloatBits(bits) => self.const_f32_global(*bits),
                 LlvmConstant::DoubleBits(bits) => {
-                    let f = f64::from_bits(*bits) as f32;
-                    self.const_f32_global(f.to_bits())
+                    if Some(spv_ty) == self.t_f64 {
+                        self.const_f64_global(*bits)
+                    } else {
+                        let f = f64::from_bits(*bits) as f32;
+                        self.const_f32_global(f.to_bits())
+                    }
                 }
                 LlvmConstant::Data(raw_ops) => {
                     let elem_ty = match self.module.types.get(eff_ty) {
@@ -5884,7 +5893,19 @@ impl<'a> DxilSpirvCtx<'a> {
                     let elems: Vec<u32> = raw_ops
                         .iter()
                         .map(|&raw| {
-                            if elem_spv == self.t_f32 {
+                            if Some(elem_spv) == self.t_f64 {
+                                self.const_f64_global(raw)
+                            } else if Some(elem_spv) == self.t_i64 {
+                                self.const_i64_global(raw)
+                            } else if Some(elem_spv) == self.t_u64 {
+                                self.const_u64_global(raw)
+                            } else if Some(elem_spv) == self.t_f16 {
+                                self.const_f16_global(raw as u16)
+                            } else if Some(elem_spv) == self.t_i16 {
+                                self.const_i16_global(raw as u16)
+                            } else if Some(elem_spv) == self.t_u16 {
+                                self.const_u16_global(raw as u16)
+                            } else if elem_spv == self.t_f32 {
                                 self.const_f32_global(raw as u32)
                             } else if elem_spv == self.t_i32 {
                                 self.const_i32_global(raw as u32)
@@ -6186,6 +6207,23 @@ impl<'a> DxilSpirvCtx<'a> {
         })
     }
 
+    fn ensure_f64_type(&mut self) -> u32 {
+        self.t_f64.unwrap_or_else(|| {
+            self.spv.cap(CAP_FLOAT64);
+            let id = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_FLOAT, &[id, 64]);
+            self.t_f64 = Some(id);
+            id
+        })
+    }
+
+    fn ensure_i16_type(&mut self) -> u32 {
+        self.t_i16.unwrap_or_else(|| {
+            let _ = self.ensure_u16_type();
+            self.t_i16.unwrap()
+        })
+    }
+
     fn ensure_u16_type(&mut self) -> u32 {
         self.t_u16.unwrap_or_else(|| {
             self.spv.cap(CAP_INT16);
@@ -6381,6 +6419,21 @@ impl<'a> DxilSpirvCtx<'a> {
         id
     }
 
+    fn const_f64_global(&mut self, bits: u64) -> u32 {
+        if let Some(&id) = self.f64_consts.get(&bits) {
+            return id;
+        }
+        let ty = self.ensure_f64_type();
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_CONSTANT,
+            &[ty, id, bits as u32, (bits >> 32) as u32],
+        );
+        self.f64_consts.insert(bits, id);
+        id
+    }
+
     fn const_i16_global(&mut self, bits: u16) -> u32 {
         if let Some(&id) = self.i16_consts.get(&bits) {
             return id;
@@ -6423,7 +6476,7 @@ impl<'a> DxilSpirvCtx<'a> {
     fn type_bit_width(&self, ty: u32) -> u32 {
         if Some(ty) == self.t_f16 || Some(ty) == self.t_i16 || Some(ty) == self.t_u16 {
             16
-        } else if Some(ty) == self.t_i64 || Some(ty) == self.t_u64 {
+        } else if Some(ty) == self.t_f64 || Some(ty) == self.t_i64 || Some(ty) == self.t_u64 {
             64
         } else if ty == self.t_bool {
             1
@@ -6433,13 +6486,14 @@ impl<'a> DxilSpirvCtx<'a> {
     }
 
     fn is_float_scalar_ty(&self, ty: u32) -> bool {
-        ty == self.t_f32 || Some(ty) == self.t_f16
+        ty == self.t_f32 || Some(ty) == self.t_f16 || Some(ty) == self.t_f64
     }
 
     fn llvm_ty_to_spv(&self, llvm_ty: usize) -> u32 {
         match self.module.types.get(llvm_ty) {
             Some(LlvmType::Half) => self.t_f16.unwrap_or(self.t_f32),
-            Some(LlvmType::Float | LlvmType::Double) => self.t_f32,
+            Some(LlvmType::Double) => self.t_f64.unwrap_or(self.t_f32),
+            Some(LlvmType::Float) => self.t_f32,
             Some(LlvmType::Integer(1)) => self.t_bool,
             Some(LlvmType::Integer(16)) => self.t_i16.unwrap_or(self.t_i32),
             Some(LlvmType::Integer(64)) => self.t_i64.unwrap_or(self.t_i32),
@@ -6461,10 +6515,8 @@ impl<'a> DxilSpirvCtx<'a> {
     fn ensure_llvm_ty_to_spv(&mut self, llvm_ty: usize) -> u32 {
         match self.module.types.get(llvm_ty) {
             Some(LlvmType::Half) => self.ensure_f16_type(),
-            Some(LlvmType::Integer(16)) => {
-                let _ = self.ensure_u16_type();
-                self.t_i16.unwrap()
-            }
+            Some(LlvmType::Double) => self.ensure_f64_type(),
+            Some(LlvmType::Integer(16)) => self.ensure_i16_type(),
             Some(LlvmType::Integer(64)) => self.ensure_i64_type(),
             _ => self.llvm_ty_to_spv(llvm_ty),
         }
@@ -6623,11 +6675,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         _ => (id, mat_ty),
                     };
                 }
-                let spv_ty = want_ty.unwrap_or_else(|| self.llvm_ty_to_spv(*ty));
+                let spv_ty = want_ty.unwrap_or_else(|| self.ensure_llvm_ty_to_spv(*ty));
                 let id = match val {
                     LlvmConstant::Null | LlvmConstant::Undef => {
                         if Some(spv_ty) == self.t_f16 {
                             self.const_f16_global(0)
+                        } else if Some(spv_ty) == self.t_f64 {
+                            self.const_f64_global(0)
                         } else if Some(spv_ty) == self.t_i16 {
                             self.const_i16_global(0)
                         } else if Some(spv_ty) == self.t_u16 {
@@ -6653,6 +6707,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         } else if Some(spv_ty) == self.t_f16 {
                             let c16 = self.const_u16_global(*iv as u16);
                             self.bitcast_to(spv_ty, c16, self.t_u16.unwrap())
+                        } else if Some(spv_ty) == self.t_f64 {
+                            let c64 = self.const_u64_global(*iv);
+                            self.bitcast_to(spv_ty, c64, self.t_u64.unwrap())
                         } else {
                             let bits32 = match (spv_ty == self.t_i32, self.module.types.get(*ty)) {
                                 (true, Some(LlvmType::Integer(bits)))
@@ -6681,9 +6738,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.bitcast_to(spv_ty, cu, self.t_u32)
                     }
                     LlvmConstant::DoubleBits(bits) => {
-                        let f = f64::from_bits(*bits) as f32;
-                        let cu = self.const_u32(f.to_bits());
-                        self.bitcast_to(spv_ty, cu, self.t_u32)
+                        let native_f64 = self.ensure_f64_type();
+                        let cf64 = self.const_f64_global(*bits);
+                        if spv_ty == native_f64 {
+                            cf64
+                        } else {
+                            self.bitcast_to(spv_ty, cf64, native_f64)
+                        }
                     }
                     _ => {
                         let cu = self.const_u32(0);
@@ -9044,7 +9105,7 @@ impl<'a> DxilSpirvCtx<'a> {
             for inst in blk {
                 match inst {
                     IrInstruction::Phi { res_id, ty, .. } => {
-                        let spv_ty = self.llvm_ty_to_spv(*ty);
+                        let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                         let ptr_ty = self.ptr_type(SC_FUNCTION, spv_ty);
                         let var_id = self.spv.alloc();
                         SpvEmitter::inst(
@@ -9926,7 +9987,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 lhs,
                 rhs,
             } => {
-                let want_spv = self.llvm_ty_to_spv(*ty);
+                let want_spv = self.ensure_llvm_ty_to_spv(*ty);
                 let is_float = self.is_float_scalar_ty(want_spv);
                 let is_bool = want_spv == self.t_bool;
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(want_spv));
@@ -9986,10 +10047,10 @@ impl<'a> DxilSpirvCtx<'a> {
                 };
                 // SPIR-V 1.5 requires unsigned integer Result Type (`Signedness = 0`) for OpUDiv/OpUMod.
                 let out = if matches!(spv_op, OP_U_DIV | OP_U_MOD) && want_spv != self.t_u32 {
-                    let u_ty = if self.type_bit_width(want_spv) == 16 {
-                        self.t_u16.unwrap_or(self.t_u32)
-                    } else {
-                        self.t_u32
+                    let u_ty = match self.type_bit_width(want_spv) {
+                        16 => self.ensure_u16_type(),
+                        64 => self.ensure_u64_type(),
+                        _ => self.t_u32,
                     };
                     if want_spv == u_ty {
                         let res = self.spv.alloc();
@@ -10022,7 +10083,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 op,
                 val,
             } => {
-                let dst_spv = self.llvm_ty_to_spv(*dst_ty);
+                let dst_spv = self.ensure_llvm_ty_to_spv(*dst_ty);
                 let (src_id, src_spv) = self.resolve_val_scalar(*val, func_values, None);
                 let src_w = self.type_bit_width(src_spv);
                 let dst_w = self.type_bit_width(dst_spv);
@@ -10085,15 +10146,15 @@ impl<'a> DxilSpirvCtx<'a> {
                         }
                     }
                     3 => {
-                        let f_ty = if src_w == 16 {
-                            self.t_f16.unwrap_or(self.t_f32)
-                        } else {
-                            self.t_f32
+                        let f_ty = match src_w {
+                            16 => self.ensure_f16_type(),
+                            64 => self.ensure_f64_type(),
+                            _ => self.t_f32,
                         };
-                        let u_ty = if dst_w == 16 {
-                            self.t_u16.unwrap_or(self.t_u32)
-                        } else {
-                            self.t_u32
+                        let u_ty = match dst_w {
+                            16 => self.ensure_u16_type(),
+                            64 => self.ensure_u64_type(),
+                            _ => self.t_u32,
                         };
                         let f = if self.is_float_scalar_ty(src_spv) {
                             src_id
@@ -10105,15 +10166,15 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.bitcast_to(dst_spv, r, u_ty)
                     }
                     4 => {
-                        let f_ty = if src_w == 16 {
-                            self.t_f16.unwrap_or(self.t_f32)
-                        } else {
-                            self.t_f32
+                        let f_ty = match src_w {
+                            16 => self.ensure_f16_type(),
+                            64 => self.ensure_f64_type(),
+                            _ => self.t_f32,
                         };
-                        let i_ty = if dst_w == 16 {
-                            self.t_i16.unwrap_or(self.t_i32)
-                        } else {
-                            self.t_i32
+                        let i_ty = match dst_w {
+                            16 => self.ensure_i16_type(),
+                            64 => self.ensure_i64_type(),
+                            _ => self.t_i32,
                         };
                         let f = if self.is_float_scalar_ty(src_spv) {
                             src_id
@@ -10125,15 +10186,15 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.bitcast_to(dst_spv, r, i_ty)
                     }
                     5 => {
-                        let u_ty = if src_w == 16 {
-                            self.t_u16.unwrap_or(self.t_u32)
-                        } else {
-                            self.t_u32
+                        let u_ty = match src_w {
+                            16 => self.ensure_u16_type(),
+                            64 => self.ensure_u64_type(),
+                            _ => self.t_u32,
                         };
-                        let f_ty = if dst_w == 16 {
-                            self.t_f16.unwrap_or(self.t_f32)
-                        } else {
-                            self.t_f32
+                        let f_ty = match dst_w {
+                            16 => self.ensure_f16_type(),
+                            64 => self.ensure_f64_type(),
+                            _ => self.t_f32,
                         };
                         let u = self.bitcast_to(u_ty, src_id, src_spv);
                         let r = self.spv.alloc();
@@ -10141,15 +10202,15 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.bitcast_to(dst_spv, r, f_ty)
                     }
                     6 => {
-                        let i_ty = if src_w == 16 {
-                            self.t_i16.unwrap_or(self.t_i32)
-                        } else {
-                            self.t_i32
+                        let i_ty = match src_w {
+                            16 => self.ensure_i16_type(),
+                            64 => self.ensure_i64_type(),
+                            _ => self.t_i32,
                         };
-                        let f_ty = if dst_w == 16 {
-                            self.t_f16.unwrap_or(self.t_f32)
-                        } else {
-                            self.t_f32
+                        let f_ty = match dst_w {
+                            16 => self.ensure_f16_type(),
+                            64 => self.ensure_f64_type(),
+                            _ => self.t_f32,
                         };
                         let i = self.bitcast_to(i_ty, src_id, src_spv);
                         let r = self.spv.alloc();
@@ -10192,26 +10253,59 @@ impl<'a> DxilSpirvCtx<'a> {
                 ..
             } => {
                 let is_int_cmp = *pred >= 32;
-                let lhs_ty_is_16 = matches!(
-                    self.lookup_val(*lhs, func_values),
-                    Some(DxilLoweredVal::Scalar { spv_ty, .. })
-                        if self.type_bit_width(spv_ty) == 16
-                ) || func_values.get(*lhs).is_some_and(|v| {
-                    matches!(
-                        self.module.types.get(v.ty),
-                        Some(LlvmType::Half | LlvmType::Integer(16))
-                    )
-                });
-                let op_ty = if is_int_cmp {
-                    if lhs_ty_is_16 {
-                        self.t_i16.unwrap_or(self.t_i32)
-                    } else {
-                        self.t_i32
+                let lhs_spv_w = match self.lookup_val(*lhs, func_values) {
+                    Some(DxilLoweredVal::Scalar { spv_ty, .. }) => {
+                        match self.type_bit_width(spv_ty) {
+                            16 => Some(16u32),
+                            64 => Some(64u32),
+                            _ => None,
+                        }
                     }
-                } else if lhs_ty_is_16 {
-                    self.t_f16.unwrap_or(self.t_f32)
+                    _ => None,
+                };
+                let rhs_spv_w = match self.lookup_val(*rhs, func_values) {
+                    Some(DxilLoweredVal::Scalar { spv_ty, .. }) => {
+                        match self.type_bit_width(spv_ty) {
+                            16 => Some(16u32),
+                            64 => Some(64u32),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let lhs_llvm_w = func_values
+                    .get(*lhs)
+                    .and_then(|v| self.module.types.get(v.ty))
+                    .and_then(|t| match t {
+                        LlvmType::Half | LlvmType::Integer(16) => Some(16u32),
+                        LlvmType::Double | LlvmType::Integer(64) => Some(64u32),
+                        _ => None,
+                    });
+                let rhs_llvm_w = func_values
+                    .get(*rhs)
+                    .and_then(|v| self.module.types.get(v.ty))
+                    .and_then(|t| match t {
+                        LlvmType::Half | LlvmType::Integer(16) => Some(16u32),
+                        LlvmType::Double | LlvmType::Integer(64) => Some(64u32),
+                        _ => None,
+                    });
+                let cmp_w = lhs_spv_w
+                    .or(lhs_llvm_w)
+                    .or(rhs_spv_w)
+                    .or(rhs_llvm_w)
+                    .unwrap_or(32);
+                let op_ty = if is_int_cmp {
+                    match cmp_w {
+                        16 => self.ensure_i16_type(),
+                        64 => self.ensure_i64_type(),
+                        _ => self.t_i32,
+                    }
                 } else {
-                    self.t_f32
+                    match cmp_w {
+                        16 => self.ensure_f16_type(),
+                        64 => self.ensure_f64_type(),
+                        _ => self.t_f32,
+                    }
                 };
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(op_ty));
                 let (r, _) = self.resolve_val_scalar(*rhs, func_values, Some(op_ty));
@@ -10259,7 +10353,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 t_val,
                 f_val,
             } => {
-                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                 let (c, _) = self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
                 let (tv, _) = self.resolve_val_scalar(*t_val, func_values, Some(spv_ty));
                 let (fv, _) = self.resolve_val_scalar(*f_val, func_values, Some(spv_ty));
@@ -10291,7 +10385,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     // Spec: DXIL `dx.op.waveActiveBallot` returns `%dx.types.fouri32` (struct of 4 i32)
                     // which real DXC accesses via `extractvalue`; extract lane from `t_v4u32` ballot.
                     Some(DxilLoweredVal::Scalar { spv_id, spv_ty }) if spv_ty == self.t_v4u32 => {
-                        let want_ty = self.llvm_ty_to_spv(*ty);
+                        let want_ty = self.ensure_llvm_ty_to_spv(*ty);
                         let lane = self.spv.alloc();
                         SpvEmitter::inst(
                             &mut self.spv.body,
@@ -10311,7 +10405,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     }
                     _ => {}
                 }
-                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                 let cu = self.const_u32(0);
                 let out = self.bitcast_to(spv_ty, cu, self.t_u32);
                 self.val_map.insert(
@@ -10328,7 +10422,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 vec,
                 idx,
             } => {
-                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                 let lane = self.resolve_const_u32(*idx, func_values).unwrap_or(0);
                 let out = match self.lookup_val(*vec, func_values) {
                     Some(DxilLoweredVal::Struct(elems)) => {
@@ -10392,7 +10486,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 elt,
                 idx,
             } => {
-                let spv_ty = self.llvm_ty_to_spv(*ty);
+                let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                 let len = match self.module.types.get(*ty) {
                     Some(LlvmType::Vector { len, .. }) => (*len as usize).clamp(2, 4),
                     _ => 4,
@@ -10477,6 +10571,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_i64_global(0)
                     } else if Some(spv_ty) == self.t_u64 {
                         self.const_u64_global(0)
+                    } else if Some(spv_ty) == self.t_f64 {
+                        self.const_f64_global(0)
+                    } else if Some(spv_ty) == self.t_f16 {
+                        self.const_f16_global(0)
                     } else {
                         let cu = self.const_u32(0);
                         self.bitcast_to(spv_ty, cu, self.t_u32)
@@ -10545,6 +10643,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_i64_global(0)
                     } else if Some(spv_elem_ty) == self.t_u64 {
                         self.const_u64_global(0)
+                    } else if Some(spv_elem_ty) == self.t_f64 {
+                        self.const_f64_global(0)
+                    } else if Some(spv_elem_ty) == self.t_f16 {
+                        self.const_f16_global(0)
                     } else {
                         let cu = self.const_u32(0);
                         self.bitcast_to(spv_elem_ty, cu, self.t_u32)
@@ -10621,6 +10723,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_i64_global(0)
                     } else if Some(spv_ty) == self.t_u64 {
                         self.const_u64_global(0)
+                    } else if Some(spv_ty) == self.t_f64 {
+                        self.const_f64_global(0)
+                    } else if Some(spv_ty) == self.t_f16 {
+                        self.const_f16_global(0)
                     } else {
                         let cu = self.const_u32(0);
                         self.bitcast_to(spv_ty, cu, self.t_u32)
@@ -10907,13 +11013,12 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
-    fn resret_elem_spv_ty(&self, ret_ty: usize) -> u32 {
-        match self.module.types.get(ret_ty) {
-            Some(LlvmType::Struct { fields, .. }) => fields
-                .first()
-                .map_or(self.t_f32, |&ft| self.llvm_ty_to_spv(ft)),
-            _ => self.t_f32,
-        }
+    fn resret_elem_spv_ty(&mut self, ret_ty: usize) -> u32 {
+        let first_ft = match self.module.types.get(ret_ty) {
+            Some(LlvmType::Struct { fields, .. }) => fields.first().copied(),
+            _ => None,
+        };
+        first_ft.map_or(self.t_f32, |ft| self.ensure_llvm_ty_to_spv(ft))
     }
 
     // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#bufferload
@@ -11367,7 +11472,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0)
                         .min(3);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
                     let is_pos = sig.is_some_and(|s| {
                         s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
@@ -11684,11 +11789,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         .map(|&a| self.resolve_val_scalar(a, func_values, Some(self.t_u32)).0)
                         .unwrap_or_else(|| self.const_u32(0));
                     let elem_spv_ty = match self.module.types.get(ret_ty) {
-                        Some(LlvmType::Struct { fields, .. }) => fields
-                            .first()
-                            .map_or(self.t_f32, |&ft| self.llvm_ty_to_spv(ft)),
-                        _ => self.t_f32,
-                    };
+                        Some(LlvmType::Struct { fields, .. }) => fields.first().copied(),
+                        _ => None,
+                    }
+                    .map_or(self.t_f32, |ft| self.ensure_llvm_ty_to_spv(ft));
                     let mut comps = Vec::with_capacity(4);
                     match args
                         .get(1)
@@ -11715,7 +11819,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                     Some(LlvmType::Struct { .. })
                                 );
                             if is_scalar_ret {
-                                let scalar_ty = self.llvm_ty_to_spv(ret_ty);
+                                let scalar_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                                 let c2 = self.const_u32(2);
                                 let word_idx = self.spv.alloc();
                                 SpvEmitter::inst(
@@ -11995,7 +12099,7 @@ impl<'a> DxilSpirvCtx<'a> {
             | DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_X | DXOP_DERIV_FINE_Y => {
                 if let Some(rid) = res_id {
                     let arg0 = args.get(1).copied().unwrap_or(0);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = match opcode {
                         DXOP_SATURATE => {
                             let (x, _) =
@@ -12279,7 +12383,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     let a = args.get(1).copied().unwrap_or(0);
                     let b = args.get(2).copied().unwrap_or(0);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = match opcode {
                         DXOP_FMAX | DXOP_FMIN => {
                             let (x, _) = self.resolve_val_scalar(a, func_values, Some(self.t_f32));
@@ -12336,7 +12440,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     let a = args.get(1).copied().unwrap_or(0);
                     let b = args.get(2).copied().unwrap_or(0);
                     let c = args.get(3).copied().unwrap_or(0);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = match opcode {
                         DXOP_FMAD => {
                             let (va, _) = self.resolve_val_scalar(a, func_values, Some(self.t_f32));
@@ -12440,7 +12544,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_BFI => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (w, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -13552,7 +13656,7 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_RENDER_TARGET_GET_SAMPLE_COUNT => {
                 if let Some(rid) = res_id {
                     let rt_sc = self.get_or_alloc_rt_sample_count_spec_const();
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, rt_sc, self.t_u32);
                     self.body_ops += 1;
                     self.val_map.insert(
@@ -13644,7 +13748,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 };
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, out_f32, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -13846,7 +13950,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     let spv_ty = if is_i64_atomic {
                         self.ensure_i64_type()
                     } else {
-                        self.llvm_ty_to_spv(ret_ty)
+                        self.ensure_llvm_ty_to_spv(ret_ty)
                     };
                     let out = self.bitcast_to(spv_ty, id, id_ty);
                     self.val_map.insert(
@@ -14053,7 +14157,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     let spv_ty = if is_i64_atomic {
                         self.ensure_i64_type()
                     } else {
-                        self.llvm_ty_to_spv(ret_ty)
+                        self.ensure_llvm_ty_to_spv(ret_ty)
                     };
                     let out = match res_pair {
                         Some((id, id_ty)) => self.bitcast_to(spv_ty, id, id_ty),
@@ -14074,7 +14178,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_SAMPLE_INDEX => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let id_u32 = if let Some(var_id) = self.in_sample_id {
                         let loaded = self.spv.alloc();
                         SpvEmitter::inst(
@@ -14108,7 +14212,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0)
                         .min(3);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
                     let loc = sig.map_or(sig_id, |s| s.start_row);
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
@@ -14229,7 +14333,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_COVERAGE => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let mask_u32 = if let Some(var_id) = self.in_sample_mask {
                         let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
                         let c0 = self.const_u32(0);
@@ -14258,7 +14362,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_LEGACY_F32_TO_F16 => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (fv, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -14292,7 +14396,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_LEGACY_F16_TO_F32 => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (uv, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -14318,7 +14422,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_VIEW_ID => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let z = self.const_i32_global(0);
                     let out = self.bitcast_to(spv_ty, z, self.t_i32);
                     self.body_ops += 1;
@@ -14338,7 +14442,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0)
                         .min(2);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let builtin_var = match opcode {
                         DXOP_THREAD_ID => self.in_global_id,
                         DXOP_GROUP_ID => self.in_group_id,
@@ -14370,7 +14474,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_FLATTENED_THREAD_ID_IN_GROUP => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let val = if let Some(var_id) = self.in_local_index {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
@@ -15113,7 +15217,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     } else {
                         old
                     };
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, out_u, self.t_u32);
                     self.val_map.insert(
                         rid,
@@ -15127,7 +15231,7 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_WAVE_IS_FIRST_LANE => {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let elect = self.spv.alloc();
                     SpvEmitter::inst(
@@ -15149,7 +15253,7 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_WAVE_GET_LANE_INDEX => {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let loaded = if let Some(var_id) = self.in_subgroup_local_id {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
@@ -15171,7 +15275,7 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_WAVE_GET_LANE_COUNT => {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let loaded = if let Some(var_id) = self.in_subgroup_size {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
@@ -15194,7 +15298,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_VOTE);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (cond, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15233,10 +15337,10 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_VOTE);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let val_ty = func_values
                         .get(args[1])
-                        .map(|v| self.llvm_ty_to_spv(v.ty))
+                        .map(|v| self.ensure_llvm_ty_to_spv(v.ty))
                         .unwrap_or(self.t_i32);
                     let (val, _) = self.resolve_val_scalar(args[1], func_values, Some(val_ty));
                     let scope = self.const_u32(SCOPE_SUBGROUP);
@@ -15346,7 +15450,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (expr, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15360,7 +15464,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .get(3)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .is_some_and(|v| v != 0);
-                    let is_float = spv_ty == self.t_f32
+                    let is_float = self.is_float_scalar_ty(spv_ty)
                         || spv_ty == self.t_v2f32
                         || spv_ty == self.t_v3f32
                         || spv_ty == self.t_v4f32;
@@ -15373,6 +15477,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         (2, false, true) => {
                             let target_ty = if spv_ty == self.t_i32 {
                                 self.t_u32
+                            } else if Some(spv_ty) == self.t_i64 {
+                                self.ensure_u64_type()
+                            } else if Some(spv_ty) == self.t_i16 {
+                                self.ensure_u16_type()
                             } else {
                                 spv_ty
                             };
@@ -15384,6 +15492,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         (3, false, true) => {
                             let target_ty = if spv_ty == self.t_i32 {
                                 self.t_u32
+                            } else if Some(spv_ty) == self.t_i64 {
+                                self.ensure_u64_type()
+                            } else if Some(spv_ty) == self.t_i16 {
+                                self.ensure_u16_type()
                             } else {
                                 spv_ty
                             };
@@ -15468,7 +15580,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (expr, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15478,10 +15590,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         .get(2)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
-                    let is_float = matches!(
-                        spv_ty,
-                        t if t == self.t_f32 || t == self.t_v2f32 || t == self.t_v3f32 || t == self.t_v4f32
-                    );
+                    let is_float = self.is_float_scalar_ty(spv_ty)
+                        || spv_ty == self.t_v2f32
+                        || spv_ty == self.t_v3f32
+                        || spv_ty == self.t_v4f32;
                     let spv_op = match (op_kind, is_float) {
                         (1, true) => OP_GROUP_NON_UNIFORM_F_MUL,
                         (1, false) => OP_GROUP_NON_UNIFORM_I_MUL,
@@ -15509,7 +15621,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (pred, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15548,7 +15660,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (val, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15590,7 +15702,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         OP_IMAGE_SPARSE_TEXELS_RESIDENT,
                         &[self.t_bool, out_b, status],
                     );
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, out_b, self.t_bool);
                     self.body_ops += 1;
                     self.val_map.insert(
@@ -15623,7 +15735,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         );
                         id
                     };
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, out_b, self.t_bool);
                     self.body_ops += 1;
                     self.val_map.insert(
@@ -15639,7 +15751,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (val, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15681,7 +15793,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (cond, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -15787,7 +15899,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_DOMAIN_LOCATION => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let comp = args
                         .get(1)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -15820,7 +15932,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_OUTPUT_CONTROL_POINT_ID | DXOP_GS_INSTANCE_ID => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let val = if let Some(v_inv) = self.in_invocation_id {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, v_inv]);
@@ -15840,7 +15952,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_PRIMITIVE_ID => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let val = if let Some(v_pid) = self.in_prim_id.or(self.in_primitive_id) {
                         let u = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, v_pid]);
@@ -15891,7 +16003,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         OP_EXT_INST,
                         &[self.t_u32, cp_idx, self.glsl_id, GLSL_U_MIN, cp_raw, max_cp],
                     );
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
                     let is_pos = sig.is_some_and(|s| {
                         s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
@@ -15985,7 +16097,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0)
                         .min(3);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let sig = self.module.prim_outputs.iter().find(|s| s.sig_id == sig_id);
                     let is_outer = sig.is_some_and(|s| {
                         s.sys_val_kind == 13
@@ -16299,7 +16411,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0)
                         .min(2);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (vec_var, vec_ty, comp_ty) = match opcode {
                         DXOP_DISPATCH_RAYS_INDEX => (self.in_launch_id, self.t_v3u32, self.t_u32),
                         DXOP_DISPATCH_RAYS_DIMENSIONS => {
@@ -16352,7 +16464,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         func_values,
                         Some(self.t_u32),
                     );
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let mat_var = if opcode == DXOP_OBJECT_TO_WORLD {
                         self.in_object_to_world
                     } else {
@@ -16385,7 +16497,7 @@ impl<'a> DxilSpirvCtx<'a> {
             }
             DXOP_RAY_TMIN | DXOP_RAY_TCURRENT => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let var_opt = if opcode == DXOP_RAY_TMIN {
                         self.in_ray_tmin
                     } else {
@@ -16412,7 +16524,7 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_PRIMITIVE_INDEX | DXOP_RAY_FLAGS | DXOP_HIT_KIND | DXOP_INSTANCE_ID
             | DXOP_INSTANCE_INDEX | DXOP_GEOMETRY_INDEX => {
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let var_opt = match opcode {
                         DXOP_PRIMITIVE_INDEX => self.in_primitive_id,
                         DXOP_RAY_FLAGS => self.in_ray_flags,
@@ -16520,7 +16632,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, hit_b, self.t_bool);
                     self.val_map.insert(
                         rid,
@@ -16687,7 +16799,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     SpvEmitter::inst(&mut self.spv.body, OP_F_ADD, &[self.t_f32, sum1, acc, px]);
                     SpvEmitter::inst(&mut self.spv.body, OP_F_ADD, &[self.t_f32, sum2, sum1, py]);
                     self.body_ops += 4;
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, sum2, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -16748,7 +16860,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         cur = next_acc;
                         self.body_ops += 4;
                     }
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, cur, lane_ty);
                     self.val_map.insert(
                         rid,
@@ -16835,7 +16947,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         };
                         self.body_ops += 1;
                     }
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, packed, self.t_u32);
                     self.val_map.insert(
                         rid,
@@ -17039,7 +17151,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     // OpGroupNonUniformBallot + mask AND + ExclusiveScan BallotBitCount.
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let (pred, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
                         func_values,
@@ -17120,7 +17232,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             ),
                         ));
                     }
-                    let is_float = spv_ty == self.t_f32 || Some(spv_ty) == self.t_f16;
+                    let is_float = self.is_float_scalar_ty(spv_ty);
                     let is_i64 = !is_float && self.type_bit_width(spv_ty) == 64;
                     let op_ty = if is_float && matches!(op_kind, 0 | 4) {
                         self.t_f32
@@ -17435,7 +17547,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, proceeded, self.t_bool);
                     self.val_map.insert(
                         rid,
@@ -17515,7 +17627,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, kind_u, self.t_u32);
                     self.val_map.insert(
                         rid,
@@ -17563,7 +17675,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 let sc = self.emit_mat3x4_elem(mat_id, args[2], args[3], func_values)?;
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, sc, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -17600,7 +17712,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, is_non_opaque, self.t_bool);
                     self.val_map.insert(
                         rid,
@@ -17637,7 +17749,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 );
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, ff, self.t_bool);
                     self.val_map.insert(
                         rid,
@@ -17676,7 +17788,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 let sc = self.emit_vec_comp_extract(bary2, 2, args[2], func_values)?;
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, sc, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -17707,7 +17819,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 SpvEmitter::inst(&mut self.spv.body, spv_op, &[raw_ty, val, rq_var]);
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, val, raw_ty);
                     self.val_map.insert(
                         rid,
@@ -17739,7 +17851,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 let sc = self.emit_vec_comp_extract(v3, 3, args[2], func_values)?;
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, sc, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -17793,7 +17905,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 let sc = self.emit_vec_comp_extract(v3, 3, args[2], func_values)?;
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, sc, self.t_f32);
                     self.val_map.insert(
                         rid,
@@ -17893,7 +18005,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 SpvEmitter::inst(&mut self.spv.body, spv_op, &[raw_ty, val, rq_var, isec]);
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let out = self.bitcast_to(spv_ty, val, raw_ty);
                     self.val_map.insert(
                         rid,
