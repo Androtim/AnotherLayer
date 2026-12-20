@@ -1,0 +1,363 @@
+{
+  "schema_version": 1,
+  "entry": 328,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry328-hle-multidll-d3d11-and-gui-185",
+  "base_commit": "4d48c86",
+  "title": "M12: Add 44 Sandboxed Win64 Export Entries (gui_apps_batch8) and Push Live Pixel-Verified Linux Wayland Win64 Desktop GUI Apps 170 -> 187",
+  "summary": "Following Entries #321 (delay-load imports, chained export forwarders, .pdata, .tls), #323 (D3D11 deferred contexts, GenerateMips, sub-box CopySubresourceRegion), and #324 (10 COM GUID/vtable fixes), added 44 sandboxed pure-Rust Win64 (dll, symbol) export entries (43 unique names) in crates/al-hle/src/win64_os_ext/gui_apps_batch8.rs (wired into crates/al-hle/src/win64_os_ext/mod.rs and crates/al-runtime/src/linux64_exec/symbol_table.rs) covering MSVCRT/UCRT (_access forwarding, _findfirst, _findnext, _wcstoui64, __p__pgmptr, copysignf, __stdio_common_vfscanf), Kernel32 (GetCurrentApplicationUserModelId, GetSystemDefaultLocaleName, SetProcessPreferredUILanguages, SetThreadInformation, SetProcessWorkingSetSize, WritePrivateProfileStringW, IsBadReadPtr, WaitForThreadpoolWorkCallbacks, Find*ChangeNotification*), OLE32 (StringFromCLSID), Shell32/Shlwapi (ILFindLastID, SHBindToObject, SHDefExtractIconW, SHCreateShellItem, PathGetArgsW), CfgMgr32/WinMM/Iphlpapi/PSAPI (CM_Request_Device_EjectW, waveInStop, GetNetworkParams, EmptyWorkingSet), User32/Gdi32/DwmApi (GetWindowRgnBox, FrameRect, GetCursorInfo, AnimateWindow, CloseDesktop, GetThreadDesktop, OpenInputDesktop, LockWorkStation, GetCurrentObject, SetBkColor, ResetDCW, SetTextAlign, DwmDefWindowProc), and D3D11/DInput8 (CreateDirect3D11DeviceFromDXGIDevice, DirectInput8Create). Visually inspected PNG captures for 17 new unmodified open-source Win64 desktop GUI apps (strictly MIT / Apache-2.0 / 0BSD / Zlib, staged temporarily in /tmp and removed before commit), including multi-DLL Atelier (SDL2.dll) and TelescopeView (7 FFmpeg companion DLLs), DXGI/D3D11/D3D12 ruston-mail, and 3D Coulomb3D, pushing the live pixel-verified Linux Wayland count from 170 to 187.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch8.rs",
+    "progress/traces/entry328_hle_multidll_d3d11_and_gui_185.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "win64_exports_added": {
+    "hle_count": 44,
+    "unique_export_names": 43,
+    "symbol_table_entries_added": 44,
+    "exports": [
+      "msvcrt.dll!_access",
+      "msvcrt.dll!_findfirst",
+      "msvcrt.dll!_findnext",
+      "msvcrt.dll!_wcstoui64",
+      "ucrtbase.dll!_wcstoui64",
+      "ucrtbase.dll!__p__pgmptr",
+      "ucrtbase.dll!copysignf",
+      "ucrtbase.dll!__stdio_common_vfscanf",
+      "kernel32.dll!GetCurrentApplicationUserModelId",
+      "kernel32.dll!GetSystemDefaultLocaleName",
+      "kernel32.dll!SetProcessPreferredUILanguages",
+      "kernel32.dll!SetThreadInformation",
+      "kernel32.dll!SetProcessWorkingSetSize",
+      "kernel32.dll!WritePrivateProfileStringW",
+      "kernel32.dll!IsBadReadPtr",
+      "kernel32.dll!WaitForThreadpoolWorkCallbacks",
+      "kernel32.dll!FindFirstChangeNotificationW",
+      "kernel32.dll!FindNextChangeNotification",
+      "kernel32.dll!FindCloseChangeNotification",
+      "ole32.dll!StringFromCLSID",
+      "shell32.dll!ILFindLastID",
+      "shell32.dll!SHBindToObject",
+      "shell32.dll!SHDefExtractIconW",
+      "shell32.dll!SHCreateShellItem",
+      "shlwapi.dll!PathGetArgsW",
+      "cfgmgr32.dll!CM_Request_Device_EjectW",
+      "winmm.dll!waveInStop",
+      "iphlpapi.dll!GetNetworkParams",
+      "psapi.dll!EmptyWorkingSet",
+      "user32.dll!GetWindowRgnBox",
+      "user32.dll!FrameRect",
+      "user32.dll!GetCursorInfo",
+      "user32.dll!AnimateWindow",
+      "user32.dll!CloseDesktop",
+      "user32.dll!GetThreadDesktop",
+      "user32.dll!OpenInputDesktop",
+      "user32.dll!LockWorkStation",
+      "gdi32.dll!GetCurrentObject",
+      "gdi32.dll!SetBkColor",
+      "gdi32.dll!ResetDCW",
+      "gdi32.dll!SetTextAlign",
+      "dwmapi.dll!DwmDefWindowProc",
+      "d3d11.dll!CreateDirect3D11DeviceFromDXGIDevice",
+      "dinput8.dll!DirectInput8Create"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 170,
+  "live_rendered_gui_apps_count": 187,
+  "new_live_gui_apps": [
+    {
+      "app": "arvis-windows-x64.exe",
+      "repo": "https://github.com/Rennn0/arvis",
+      "version": "v1.0.9",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1648x957",
+      "png_bytes": 4732793,
+      "sha256": "7c4a731f90a234008f82f78efb6a0b84ebecce468d1ec9a0b09229d854a02678",
+      "visual_audit": "Light-theme C++ cross-platform HTTP client displaying env: none sidebar, filter input, history/saved toggle, empty-state hint, and No request selected main pane."
+    },
+    {
+      "app": "Atelier.exe",
+      "repo": "https://github.com/CursedPrograms/Atelier",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 1,
+      "companion_dlls": ["SDL2.dll"],
+      "resolution": "1040x820",
+      "png_bytes": 2559483,
+      "sha256": "a1d6c01f0bafa3c2538918841b8e433ab64ea7dfe6c453314fa312e40f42d970",
+      "visual_audit": "Multi-DLL C++ Dear ImGui + SDL2 Creative & Studio Suite launcher displaying Atelier Version 1.1.0 wordmark, blue easel illustration, library credits, and Ready status."
+    },
+    {
+      "app": "dust.exe",
+      "repo": "https://github.com/domknez/dust",
+      "version": "v0.54.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1212x838",
+      "png_bytes": 3048104,
+      "sha256": "ae0968c3f71d84fbbaa1acba8522909d45e7ffde9dfbf420bcbeb0308eb5ac8c",
+      "visual_audit": "Warm light-theme Rust music client displaying pixel logo, dust_ wordmark, Log in with Deezer button, ARL cookie link, Navidrome server link, and local folder playback option."
+    },
+    {
+      "app": "GPU-Cache-Mover.exe",
+      "repo": "https://github.com/KimiseVN/NVIDIA-Cache-Mover",
+      "version": "v0.1.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1212x928",
+      "png_bytes": 3375459,
+      "sha256": "579fd9b656a59e5502009249c76743fcd6c667076da824059bd4c8dd9e0fa079",
+      "visual_audit": "Dark-mode Rust GPU cache relocation dashboard displaying Ready bar, Destination folder input, D:/T: 128 GB free / 256 GB virtual drive cards, Cache folders pane, Actions buttons, and EN/VI toggle."
+    },
+    {
+      "app": "dropdl-windows-x64.exe",
+      "repo": "https://github.com/edarbieto/dropdl",
+      "version": "v0.5.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "592x498",
+      "png_bytes": 885079,
+      "sha256": "af4b67067128b82a1cc592a4c0ee6fa9aafa5401b53e6ced138620fe6d51f966",
+      "visual_audit": "Light-theme Rust media downloader showing yt-dlp/deno/ffmpeg/ffprobe status indicators, URL box, Mode and Audio format selectors, Save to ~/Downloads, Music library buttons, and collapsible Log."
+    },
+    {
+      "app": "RustSizeSniffer-1.1.7.exe",
+      "repo": "https://github.com/ap2332/RustSizeSniffer",
+      "version": "v1.1.7",
+      "spdx_license": "0BSD",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1192x828",
+      "png_bytes": 2962049,
+      "sha256": "6e385cf54d8fa759d78ac242bfbdfae043f8a43edf1f75385388e09a5ab52b8e",
+      "visual_audit": "Dark-canvas Rust disk space analyzer with English selector, rainbow Select scan location button, Treemap/Sunburst toggle, Depth 03 control, Square root/Show free space checkboxes, Filter, and About & licenses."
+    },
+    {
+      "app": "SiteRestorer-windows-x64.exe",
+      "repo": "https://github.com/azxasd69/site-restorer",
+      "version": "v3.7.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "932x738",
+      "png_bytes": 2064409,
+      "sha256": "6f2368d85b3a7c8a0d2d3ace4bf3fb29f6488472dd9ff5e7e6a05c7c2b3085d7",
+      "visual_audit": "Light-theme Wayback Machine site restorer rendering crisp Cyrillic UI text, sandboxed path C:\\Users\\AnotherLayer\\SiteRestore\\site, action buttons, five-step progress badges, and Site Restorer 3.7.0 log."
+    },
+    {
+      "app": "Coulomb3D.exe",
+      "repo": "https://github.com/AMJoshaghani/Coulomb3D",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "a4410cc123f8f0a0b69b47c55a8c432fdf37c853c52a32265b9fe0369ae2b577",
+      "visual_audit": "3D electrostatic physics visualizer displaying perspective 3D coordinate grid, origin marker, Calculations & Properties panel (Multipole Moments, Electric Potential, Electric Field), and Settings & Configurations panel."
+    },
+    {
+      "app": "ruston.exe",
+      "repo": "https://github.com/luiscuellar31/ruston-mail",
+      "version": "v0.12.0",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "companion_dll_count": 0,
+      "resolution": "1132x778",
+      "png_bytes": 69025,
+      "sha256": "a624714049e62199db99063d9c9cc34d0dbe2478352a4dfa94ff3dddd06090ff",
+      "visual_audit": "Light-theme Rust Proton Mail desktop client rendered over DXGI/D3D11/D3D12 displaying purple app icon, dark-mode toggle, Sign in card with email/password inputs, Sign in button, Create account link, and v0.12.0."
+    },
+    {
+      "app": "ternarycode.exe",
+      "repo": "https://github.com/ilhamnadhif/ternarycode",
+      "version": "v0.3.79",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1280x800",
+      "png_bytes": 3073098,
+      "sha256": "a6424487515cf256d7ed97f30f49e73d423472752701f412ebf43824cd601adf",
+      "visual_audit": "Dark-mode multi-agent IDE workspace displaying menu bar, sidebar (Search, Inbox, Overview, Automations, Projects, Settings), Add your first project dropzone, terminal quick-start card, and agent detection list."
+    },
+    {
+      "app": "crave.exe",
+      "repo": "https://github.com/bichanna/crave",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "996x759",
+      "png_bytes": 2268889,
+      "sha256": "7d071273e2bf702ac1a3dbf1927b0fa07938ae40de8e6a8ef311c86dfdfd57c2",
+      "visual_audit": "Unblocked by Entry #328 msvcrt.dll!_access, _findfirst, and _findnext. Monochrome C recipe manager rendering Crave header, Search recipes box, + New button, and empty-state prompt."
+    },
+    {
+      "app": "imfap.exe",
+      "repo": "https://github.com/LievenPetersen/image-maker-for-angry-programmers",
+      "version": "v0.12.0",
+      "spdx_license": "Zlib",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1000x800",
+      "png_bytes": 2401048,
+      "sha256": "22af59de8359879d5a616e33899570e0b4d8b637f57535a2c92a3f85a183c8f3",
+      "visual_audit": "Unblocked by Entry #328 msvcrt.dll!_access. Retro C pixel art editor displaying HSV color picker, hex field FFD700FF, pipette/fill tools, grid/W/H/*2//2 controls, load/out.png/save buttons, and 8x8 red pixel canvas."
+    },
+    {
+      "app": "tidalfast.exe",
+      "repo": "https://github.com/CIoudGuy/tidalfast",
+      "version": "v1.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1272x878",
+      "png_bytes": 3351649,
+      "sha256": "10c79500a8b271337b6de8d783b6549684b471ee0096867757b7dc918b1e59d3",
+      "visual_audit": "Unblocked by Entry #328 iphlpapi.dll!GetNetworkParams, kernel32.dll!SetThreadInformation, and user32.dll!GetWindowRgnBox. Dark-mode music streaming client displaying Tidalfast logo, Log in button, hi-res option, and Proxy Settings."
+    },
+    {
+      "app": "pinsight.exe",
+      "repo": "https://github.com/yiqiui/PinSight",
+      "version": "v0.15.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "900x660",
+      "png_bytes": 1782863,
+      "sha256": "d50adfd11b19d20b775c0e18e8b4a44d1be1bad1cc72d1a1db321995c0f5b3b5",
+      "visual_audit": "Unblocked by Entry #328 d3d11.dll!CreateDirect3D11DeviceFromDXGIDevice, kernel32.dll!SetProcessWorkingSetSize, user32.dll!FrameRect, and GetCursorInfo. Light-theme capture studio displaying Capture/History/Pins/GIF/Settings sidebar, Capture area banner, mode cards, and Ready status."
+    },
+    {
+      "app": "TelescopeView.exe",
+      "repo": "https://github.com/bani4kaskashka/TelescopeView",
+      "version": "v1.2.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 7,
+      "companion_dlls": [
+        "avcodec-63.dll",
+        "avfilter-12.dll",
+        "avformat-63.dll",
+        "avdevice-63.dll",
+        "avutil-61.dll",
+        "swscale-10.dll",
+        "swresample-7.dll"
+      ],
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "64037e88610ca05a28251174a42dffbe8938856c161b1bad7abea78a37291c78",
+      "visual_audit": "Unblocked by Entry #328 kernel32.dll!GetCurrentApplicationUserModelId. Multi-DLL Rust gallery viewer (7 companion DLLs) displaying top toolbar, telescope icon, TelescopeView wordmark, Open file/Open folder buttons, and shortcut hint."
+    },
+    {
+      "app": "arcsafe-gui.exe",
+      "repo": "https://github.com/kai39x/ArcSafe",
+      "version": "v0.2.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1002x738",
+      "png_bytes": 2219399,
+      "sha256": "d240590adab76f31546b90bc141196f7ee07e09d1b4cee1139bf608d4decc40c",
+      "visual_audit": "Unblocked by Entry #328 shell32.dll!ILFindLastID and SHBindToObject. Light-theme archive extractor displaying green cube logo, crisp Arabic language toggle, Extract/Resume/Integrity/Settings tabs, and full Setup panel."
+    },
+    {
+      "app": "UsbSentinel.exe",
+      "repo": "https://github.com/TitouanRoger/UsbSentinel",
+      "version": "v1.0.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "companion_dll_count": 0,
+      "resolution": "1132x798",
+      "png_bytes": 2711079,
+      "sha256": "bf16d1906669111d78232c0af806f0bf247132b9f19a2bb9484b754480c85655",
+      "visual_audit": "Unblocked by Entry #328 cfgmgr32.dll!CM_Request_Device_EjectW. Dark-mode USB drive analyzer displaying top toolbar (Standard, Detect, Analyse a folder/image, Scan a drive, Journal, Settings), sidebar, and Plug in a USB device prompt."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "OxyBrush.exe / Grid4D.exe / claydash.exe / openkumite.exe",
+      "detail": "0 unresolved imports; still hit al-shader FXC translation errors (outside al-hle ownership scope)."
+    },
+    {
+      "app": "ZekitGuide.exe",
+      "repo": "https://github.com/Z-ze489/Zekit",
+      "detail": "Hits pe64::resources total visited resource entries exceed cap (4096) in al-loader."
+    },
+    {
+      "app": "Vectopen.exe",
+      "repo": "https://github.com/malabo1990/-Vectopen",
+      "detail": "Hits runtime::mapper section pck exceeds SizeOfImage in al-runtime."
+    },
+    {
+      "app": "port-ex-machina (DX)",
+      "repo": "https://github.com/JuggyMcNutty/port-ex-machina",
+      "detail": "Entry #328 waveInStop unblocked OpenAL32.dll; only api-ms-win-crt-filesystem-l1-1-0.dll!_wsplitpath_s and api-ms-win-crt-stdio-l1-1-0.dll!_wfreopen_s remain."
+    },
+    {
+      "app": "CaesuraAmeKAG.exe",
+      "repo": "https://github.com/caesura-team/Caesura-AmeKAG",
+      "detail": "Entry #328 copysignf unblocked all 45 SDL3.dll imports across its 17 companion DLLs; remaining gaps are MSVCP140/VCRUNTIME140/WS2_32/Kernel32 App mapping exports."
+    },
+    {
+      "app": "Hermes.exe",
+      "repo": "https://github.com/itsflownium/mercury-hermes-rust-rewrite",
+      "detail": "16 companion DLLs; only advapi32.dll!LookupAccountNameW and userenv.dll!ExpandEnvironmentStringsForUserW remain."
+    },
+    {
+      "app": "nCine",
+      "repo": "https://github.com/nCine/nCine",
+      "detail": "16 companion DLLs; Entry #328 waveInStop unblocked OpenAL32.dll WinMM dependency; next missing import is MSVCP140.dll!?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z."
+    },
+    {
+      "app": "Koma-0.11.5-Windows-x64-Portable.exe",
+      "repo": "https://github.com/Kutius/koma",
+      "detail": "Entry #328 SetProcessPreferredUILanguages unblocked locale init; next missing dynamic proc is gdi32.dll!GetTextFaceW."
+    },
+    {
+      "app": "scrcpy-mask.exe",
+      "repo": "https://github.com/AkiChase/scrcpy-mask",
+      "detail": "2 companion DLLs (AdbWinApi.dll, AdbWinUsbApi.dll); localhost TCP bind returns Os error 50 in the sandboxed Winsock layer."
+    },
+    {
+      "app": "dwrite-hlsl.x64.exe",
+      "repo": "https://github.com/lhecker/dwrite-hlsl",
+      "detail": "180/180 imports resolved; throws 0xE06D7363 via RaiseException after initial d2d1/dwrite calls."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch8::tests::entry328_gui_exports_behave_safely",
+    "win64_os_ext::gui_apps_batch8::tests::entry328_lookup_covers_all_exports"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 779,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 827,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

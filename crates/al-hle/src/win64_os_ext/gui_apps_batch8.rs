@@ -1,0 +1,996 @@
+//! Sandboxed pure-Rust Win64 HLE extensions (`gui_apps_batch8`) closing focused Win32,
+//! UCRT/MSVCRT, Shell, Shlwapi, WinMM, CfgMgr32, Iphlpapi, D3D11/DInput8, DWM, and PSAPI
+//! exports surfaced while bringing up unmodified strictly permissive Win64 desktop GUI
+//! applications (including multi-DLL and 3D tools) on Linux Wayland for Entry #328.
+//!
+//! Zero external crates, zero host device/registry/network escapes, pure Rust `std` only.
+//! Authored from public Microsoft Win32 SDK documentation.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/
+
+use super::gui_apps_batch7::hle_access;
+use super::ole32::hle_co_task_mem_alloc;
+use crate::d3d12_com::Guid;
+use crate::resolver::ImportResolution;
+use al_loader::canonical_module_name;
+use std::ffi::c_void;
+use std::ptr;
+
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+const INVALID_HANDLE_VALUE: usize = usize::MAX;
+
+const S_OK: i32 = 0;
+const S_FALSE: i32 = 1;
+const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+const E_POINTER: i32 = 0x8000_4003u32 as i32;
+const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const APPMODEL_ERROR_NO_APPLICATION: i32 = 15703;
+
+const CR_NO_SUCH_DEVNODE: u32 = 0x0D;
+const MMSYSERR_INVALHANDLE: u32 = 5;
+const NULLREGION: i32 = 1;
+const CLR_WHITE: u32 = 0x00FF_FFFF;
+
+// x64 FIXED_INFO_W2KSP1 size: 132+132+8+48+4+260+4+4+4 = 596 -> 8-byte aligned 600.
+const FIXED_INFO_X64_SIZE: u32 = 600;
+const CURSORINFO_X64_MIN_SIZE: u32 = 24;
+const MAX_PATH_SCAN_UNITS: usize = 32_768;
+const MAX_PIDL_HOPS: usize = 256;
+
+static PROGRAM_PATH_A: &[u8] = b"app.exe\0";
+static mut PROGRAM_PTR_CELL: *mut u8 = PROGRAM_PATH_A.as_ptr() as *mut u8;
+
+#[inline]
+fn set_last_error(code: u32) {
+    super::default_os_ext()
+        .godot_user32_batch6
+        .set_last_error(code);
+}
+
+#[inline]
+fn is_valid_ptr<T>(p: *const T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
+    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! b8_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "win64" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! b8_abi_fn {
+    (pub $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty $body:block) => {
+        /// # Safety
+        /// Caller must obey the Win64 ABI contract and pass valid guest pointers
+        /// matching the documented Microsoft Win32 SDK signature.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe extern "system" fn $name($($arg: $ty),*) -> $ret $body
+    };
+}
+
+// ---- msvcrt.dll / ucrtbase.dll ----
+
+b8_abi_fn!(pub hle_findfirst(_filespec: *const u8, _fileinfo: *mut c_void) -> isize {
+    -1
+});
+
+b8_abi_fn!(pub hle_findnext(_handle: isize, _fileinfo: *mut c_void) -> i32 {
+    -1
+});
+
+b8_abi_fn!(pub hle_p_pgmptr() -> *mut *mut u8 {
+    ptr::addr_of_mut!(PROGRAM_PTR_CELL)
+});
+
+b8_abi_fn!(pub hle_copysignf(x: f32, y: f32) -> f32 {
+    x.copysign(y)
+});
+
+b8_abi_fn!(pub hle_stdio_common_vfscanf(
+    _options: u64,
+    _stream: *mut c_void,
+    _format: *const u8,
+    _locale: *mut c_void,
+    _arg_list: *mut c_void,
+) -> i32 {
+    0
+});
+
+b8_abi_fn!(pub hle_wcstoui64(nptr: *const u16, endptr: *mut *mut u16, base: i32) -> u64 {
+    if !is_valid_ptr(nptr) {
+        if is_valid_mut_ptr(endptr) {
+            unsafe { ptr::write_unaligned(endptr, nptr as *mut u16) };
+        }
+        return 0;
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        if is_valid_mut_ptr(endptr) {
+            unsafe { ptr::write_unaligned(endptr, nptr as *mut u16) };
+        }
+        return 0;
+    }
+
+    let mut i = 0usize;
+    while i < MAX_PATH_SCAN_UNITS {
+        let ch = unsafe { ptr::read_unaligned(nptr.add(i)) };
+        if ch == b' ' as u16
+            || ch == b'\t' as u16
+            || ch == b'\n' as u16
+            || ch == b'\r' as u16
+            || ch == 0x0B
+            || ch == 0x0C
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut neg = false;
+    let first = unsafe { ptr::read_unaligned(nptr.add(i)) };
+    if first == b'-' as u16 {
+        neg = true;
+        i += 1;
+    } else if first == b'+' as u16 {
+        i += 1;
+    }
+
+    let mut radix = base as u32;
+    let c0 = unsafe { ptr::read_unaligned(nptr.add(i)) };
+    let c1 = if c0 != 0 {
+        unsafe { ptr::read_unaligned(nptr.add(i + 1)) }
+    } else {
+        0
+    };
+    if (radix == 0 || radix == 16) && c0 == b'0' as u16 && (c1 == b'x' as u16 || c1 == b'X' as u16)
+    {
+        radix = 16;
+        i += 2;
+    } else if radix == 0 {
+        radix = if c0 == b'0' as u16 { 8 } else { 10 };
+    }
+
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    let mut any_digit = false;
+    let start_digits = i;
+    while i < MAX_PATH_SCAN_UNITS {
+        let ch = unsafe { ptr::read_unaligned(nptr.add(i)) };
+        let digit = match ch {
+            0x30..=0x39 => (ch - 0x30) as u32,
+            0x41..=0x5A => (ch - 0x41 + 10) as u32,
+            0x61..=0x7A => (ch - 0x61 + 10) as u32,
+            _ => break,
+        };
+        if digit >= radix {
+            break;
+        }
+        any_digit = true;
+        match acc
+            .checked_mul(radix as u64)
+            .and_then(|v| v.checked_add(digit as u64))
+        {
+            Some(next) => acc = next,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+
+    let end_i = if any_digit {
+        i
+    } else if radix == 16 && start_digits >= 2 {
+        // Consumed "0x" prefix without hex digits; C leaves endptr pointing at 'x' after '0'.
+        start_digits - 1
+    } else {
+        0
+    };
+    if is_valid_mut_ptr(endptr) {
+        let p = if any_digit || end_i > 0 {
+            unsafe { nptr.add(end_i) as *mut u16 }
+        } else {
+            nptr as *mut u16
+        };
+        unsafe { ptr::write_unaligned(endptr, p) };
+    }
+    if overflow {
+        u64::MAX
+    } else if neg {
+        acc.wrapping_neg()
+    } else {
+        acc
+    }
+});
+
+// ---- kernel32.dll / kernelbase.dll ----
+
+b8_abi_fn!(pub hle_get_current_app_user_model_id(
+    length: *mut u32,
+    _app_user_model_id: *mut u16,
+) -> i32 {
+    if is_valid_mut_ptr(length) {
+        unsafe { ptr::write_unaligned(length, 0) };
+    }
+    APPMODEL_ERROR_NO_APPLICATION
+});
+
+b8_abi_fn!(pub hle_get_system_default_locale_name(
+    locale_name: *mut u16,
+    cch_locale_name: i32,
+) -> i32 {
+    const EN_US: [u16; 6] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0];
+    if cch_locale_name == 0 {
+        return EN_US.len() as i32;
+    }
+    if cch_locale_name < 0 || !is_valid_mut_ptr(locale_name) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (cch_locale_name as usize) < EN_US.len() {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    for (idx, &unit) in EN_US.iter().enumerate() {
+        unsafe { ptr::write_unaligned(locale_name.add(idx), unit) };
+    }
+    EN_US.len() as i32
+});
+
+b8_abi_fn!(pub hle_set_process_preferred_ui_languages(
+    _flags: u32,
+    _languages_buffer: *const u16,
+    num_languages: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(num_languages) {
+        unsafe { ptr::write_unaligned(num_languages, 0) };
+    }
+    1
+});
+
+b8_abi_fn!(pub hle_set_thread_information(
+    _thread: *mut c_void,
+    _info_class: u32,
+    info: *const c_void,
+    info_size: u32,
+) -> i32 {
+    if !is_valid_ptr(info) || info_size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    1
+});
+
+b8_abi_fn!(pub hle_set_process_working_set_size(
+    _process: *mut c_void,
+    _min_size: usize,
+    _max_size: usize,
+) -> i32 {
+    1
+});
+
+b8_abi_fn!(pub hle_write_private_profile_string_w(
+    _app_name: *const u16,
+    _key_name: *const u16,
+    _string: *const u16,
+    _file_name: *const u16,
+) -> i32 {
+    set_last_error(ERROR_ACCESS_DENIED);
+    0
+});
+
+b8_abi_fn!(pub hle_is_bad_read_ptr(lp: *const c_void, ucb: usize) -> i32 {
+    if ucb == 0 {
+        return 0;
+    }
+    if !is_valid_ptr(lp) {
+        return 1;
+    }
+    0
+});
+
+b8_abi_fn!(pub hle_wait_for_threadpool_work_callbacks(
+    _wk: *mut c_void,
+    _cancel_pending: i32,
+) -> () {
+    // Sandboxed synchronous threadpool: no pending background callbacks remain.
+});
+
+b8_abi_fn!(pub hle_find_first_change_notification_w(
+    _path_name: *const u16,
+    _watch_subtree: i32,
+    _notify_filter: u32,
+) -> usize {
+    set_last_error(ERROR_NOT_SUPPORTED);
+    INVALID_HANDLE_VALUE
+});
+
+b8_abi_fn!(pub hle_find_next_change_notification(_handle: usize) -> i32 {
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+b8_abi_fn!(pub hle_find_close_change_notification(_handle: usize) -> i32 {
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+});
+
+// ---- ole32.dll ----
+
+b8_abi_fn!(pub hle_string_from_clsid(rclsid: *const Guid, lplpsz: *mut *mut u16) -> i32 {
+    if !is_valid_ptr(rclsid) || !is_valid_mut_ptr(lplpsz) {
+        if is_valid_mut_ptr(lplpsz) {
+            unsafe { ptr::write_unaligned(lplpsz, ptr::null_mut()) };
+        }
+        return E_POINTER;
+    }
+    let g = unsafe { ptr::read_unaligned(rclsid) };
+    let formatted = format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}\0",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    );
+    let byte_len = formatted.len() * 2;
+    let buf = unsafe { hle_co_task_mem_alloc(byte_len) } as *mut u16;
+    if buf.is_null() {
+        unsafe { ptr::write_unaligned(lplpsz, ptr::null_mut()) };
+        return E_OUTOFMEMORY;
+    }
+    for (idx, unit) in formatted.encode_utf16().enumerate() {
+        unsafe { ptr::write_unaligned(buf.add(idx), unit) };
+    }
+    unsafe { ptr::write_unaligned(lplpsz, buf) };
+    S_OK
+});
+
+// ---- shell32.dll / shlwapi.dll ----
+
+b8_abi_fn!(pub hle_il_find_last_id(pidl: *const c_void) -> *const c_void {
+    if !is_valid_ptr(pidl) {
+        return ptr::null();
+    }
+    let mut cur = pidl as *const u8;
+    let mut last = cur;
+    for _ in 0..MAX_PIDL_HOPS {
+        let cb = unsafe { ptr::read_unaligned(cur as *const u16) } as usize;
+        if cb == 0 {
+            break;
+        }
+        last = cur;
+        if cb < 2 {
+            break;
+        }
+        cur = unsafe { cur.add(cb) };
+    }
+    last as *const c_void
+});
+
+b8_abi_fn!(pub hle_sh_bind_to_object(
+    _psf: *mut c_void,
+    _pidl: *const c_void,
+    _pbc: *mut c_void,
+    _riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(ppv) {
+        unsafe { ptr::write_unaligned(ppv, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+});
+
+b8_abi_fn!(pub hle_sh_def_extract_icon_w(
+    _psz_icon_file: *const u16,
+    _index: i32,
+    _flags: u32,
+    phicon_large: *mut usize,
+    phicon_small: *mut usize,
+    _n_icon_size: u32,
+) -> i32 {
+    if is_valid_mut_ptr(phicon_large) {
+        unsafe { ptr::write_unaligned(phicon_large, 0) };
+    }
+    if is_valid_mut_ptr(phicon_small) {
+        unsafe { ptr::write_unaligned(phicon_small, 0) };
+    }
+    S_FALSE
+});
+
+b8_abi_fn!(pub hle_sh_create_shell_item(
+    _pidl_parent: *const c_void,
+    _psf_parent: *mut c_void,
+    _pidl: *const c_void,
+    ppsi: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(ppsi) {
+        unsafe { ptr::write_unaligned(ppsi, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+});
+
+b8_abi_fn!(pub hle_path_get_args_w(psz_path: *const u16) -> *const u16 {
+    if !is_valid_ptr(psz_path) {
+        return ptr::null();
+    }
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < MAX_PATH_SCAN_UNITS {
+        let ch = unsafe { ptr::read_unaligned(psz_path.add(i)) };
+        if ch == 0 {
+            return unsafe { psz_path.add(i) };
+        }
+        if ch == b'"' as u16 {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && (ch == b' ' as u16 || ch == b'\t' as u16) {
+            while i < MAX_PATH_SCAN_UNITS {
+                let ws = unsafe { ptr::read_unaligned(psz_path.add(i)) };
+                if ws == b' ' as u16 || ws == b'\t' as u16 {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            return unsafe { psz_path.add(i) };
+        }
+        i += 1;
+    }
+    unsafe { psz_path.add(i) }
+});
+
+// ---- cfgmgr32.dll / winmm.dll / iphlpapi.dll / psapi.dll ----
+
+b8_abi_fn!(pub hle_cm_request_device_eject_w(
+    _dn_dev_inst: u32,
+    p_veto_type: *mut u32,
+    psz_veto_name: *mut u16,
+    ul_name_length: u32,
+    _ul_flags: u32,
+) -> u32 {
+    if is_valid_mut_ptr(p_veto_type) {
+        unsafe { ptr::write_unaligned(p_veto_type, 0) };
+    }
+    if is_valid_mut_ptr(psz_veto_name) && ul_name_length > 0 {
+        unsafe { ptr::write_unaligned(psz_veto_name, 0) };
+    }
+    CR_NO_SUCH_DEVNODE
+});
+
+b8_abi_fn!(pub hle_wave_in_stop(_hwi: usize) -> u32 {
+    MMSYSERR_INVALHANDLE
+});
+
+b8_abi_fn!(pub hle_get_network_params(p_fixed_info: *mut c_void, p_out_buf_len: *mut u32) -> u32 {
+    if !is_valid_mut_ptr(p_out_buf_len) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let avail = unsafe { ptr::read_unaligned(p_out_buf_len) };
+    if !is_valid_mut_ptr(p_fixed_info) || avail < FIXED_INFO_X64_SIZE {
+        unsafe { ptr::write_unaligned(p_out_buf_len, FIXED_INFO_X64_SIZE) };
+        return ERROR_BUFFER_OVERFLOW;
+    }
+    unsafe { ptr::write_bytes(p_fixed_info as *mut u8, 0, FIXED_INFO_X64_SIZE as usize) };
+    let host = b"localhost\0";
+    unsafe { ptr::copy_nonoverlapping(host.as_ptr(), p_fixed_info as *mut u8, host.len()) };
+    unsafe { ptr::write_unaligned(p_out_buf_len, FIXED_INFO_X64_SIZE) };
+    ERROR_SUCCESS
+});
+
+b8_abi_fn!(pub hle_empty_working_set(_process: usize) -> i32 {
+    1
+});
+
+// ---- user32.dll / gdi32.dll / dwmapi.dll ----
+
+b8_abi_fn!(pub hle_get_window_rgn_box(_hwnd: usize, lprc: *mut i32) -> i32 {
+    if is_valid_mut_ptr(lprc) {
+        unsafe { ptr::write_bytes(lprc as *mut u8, 0, 16) };
+    }
+    NULLREGION
+});
+
+b8_abi_fn!(pub hle_frame_rect(hdc: usize, lprc: *const i32, hbr: usize) -> i32 {
+    if hdc == 0 || hbr == 0 || !is_valid_ptr(lprc) {
+        return 0;
+    }
+    1
+});
+
+b8_abi_fn!(pub hle_get_cursor_info(pci: *mut u8) -> i32 {
+    if !is_valid_mut_ptr(pci) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cb_size = unsafe { ptr::read_unaligned(pci as *const u32) };
+    if cb_size < CURSORINFO_X64_MIN_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { ptr::write_bytes(pci, 0, CURSORINFO_X64_MIN_SIZE as usize) };
+    unsafe { ptr::write_unaligned(pci as *mut u32, cb_size) };
+    1
+});
+
+b8_abi_fn!(pub hle_animate_window(_hwnd: usize, _time: u32, _flags: u32) -> i32 {
+    1
+});
+
+b8_abi_fn!(pub hle_close_desktop(_hdesktop: usize) -> i32 {
+    1
+});
+
+b8_abi_fn!(pub hle_get_thread_desktop(_thread_id: u32) -> usize {
+    0
+});
+
+b8_abi_fn!(pub hle_open_input_desktop(_flags: u32, _inherit: i32, _desired_access: u32) -> usize {
+    set_last_error(ERROR_ACCESS_DENIED);
+    0
+});
+
+b8_abi_fn!(pub hle_lock_work_station() -> i32 {
+    set_last_error(ERROR_ACCESS_DENIED);
+    0
+});
+
+b8_abi_fn!(pub hle_get_current_object(_hdc: usize, _obj_type: u32) -> usize {
+    0
+});
+
+b8_abi_fn!(pub hle_set_bk_color(_hdc: usize, _color: u32) -> u32 {
+    CLR_WHITE
+});
+
+b8_abi_fn!(pub hle_reset_dc_w(hdc: usize, _lpdm: *const c_void) -> usize {
+    hdc
+});
+
+b8_abi_fn!(pub hle_set_text_align(_hdc: usize, _align: u32) -> u32 {
+    0
+});
+
+b8_abi_fn!(pub hle_dwm_def_window_proc(
+    _hwnd: usize,
+    _msg: u32,
+    _wparam: usize,
+    _lparam: isize,
+    pl_result: *mut isize,
+) -> i32 {
+    if is_valid_mut_ptr(pl_result) {
+        unsafe { ptr::write_unaligned(pl_result, 0) };
+    }
+    0
+});
+
+// ---- d3d11.dll / dinput8.dll ----
+
+b8_abi_fn!(pub hle_create_direct3d11_device_from_dxgi_device(
+    _dxgi_device: *mut c_void,
+    graphics_device: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(graphics_device) {
+        unsafe { ptr::write_unaligned(graphics_device, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+});
+
+b8_abi_fn!(pub hle_direct_input8_create(
+    _hinst: *mut c_void,
+    _dw_version: u32,
+    _riidltf: *const Guid,
+    ppv_out: *mut *mut c_void,
+    _punk_outer: *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(ppv_out) {
+        unsafe { ptr::write_unaligned(ppv_out, ptr::null_mut()) };
+    }
+    E_NOTIMPL
+});
+
+// ---- Dispatch tables ----
+
+/// Classifies exports owned by `gui_apps_batch8`.
+#[must_use]
+pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportResolution> {
+    if lookup_export(canonical_dll, sym_name).is_some() {
+        Some(ImportResolution::HleImplemented)
+    } else {
+        None
+    }
+}
+
+/// Resolves an `extern "win64"` export pointer for `(canonical_dll, sym_name)`.
+#[must_use]
+pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
+    let canonical = canonical_module_name(canonical_dll);
+    let addr = match (canonical.as_str(), sym_name) {
+        // msvcrt.dll / ucrtbase.dll
+        ("msvcrt.dll", "_access") => hle_access as *const () as usize,
+        ("msvcrt.dll", "_findfirst") => hle_findfirst as *const () as usize,
+        ("msvcrt.dll", "_findnext") => hle_findnext as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_wcstoui64") => hle_wcstoui64 as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "__p__pgmptr") => hle_p_pgmptr as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "copysignf") => hle_copysignf as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "__stdio_common_vfscanf") => {
+            hle_stdio_common_vfscanf as *const () as usize
+        }
+        // kernel32.dll / kernelbase.dll
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentApplicationUserModelId") => {
+            hle_get_current_app_user_model_id as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetSystemDefaultLocaleName") => {
+            hle_get_system_default_locale_name as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessPreferredUILanguages") => {
+            hle_set_process_preferred_ui_languages as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetThreadInformation") => {
+            hle_set_thread_information as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessWorkingSetSize") => {
+            hle_set_process_working_set_size as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WritePrivateProfileStringW") => {
+            hle_write_private_profile_string_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "IsBadReadPtr") => {
+            hle_is_bad_read_ptr as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "WaitForThreadpoolWorkCallbacks") => {
+            hle_wait_for_threadpool_work_callbacks as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindFirstChangeNotificationW") => {
+            hle_find_first_change_notification_w as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindNextChangeNotification") => {
+            hle_find_next_change_notification as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "FindCloseChangeNotification") => {
+            hle_find_close_change_notification as *const () as usize
+        }
+        // ole32.dll
+        ("ole32.dll", "StringFromCLSID") => hle_string_from_clsid as *const () as usize,
+        // shell32.dll / shlwapi.dll
+        ("shell32.dll", "ILFindLastID") => hle_il_find_last_id as *const () as usize,
+        ("shell32.dll", "SHBindToObject") => hle_sh_bind_to_object as *const () as usize,
+        ("shell32.dll", "SHDefExtractIconW") => hle_sh_def_extract_icon_w as *const () as usize,
+        ("shell32.dll", "SHCreateShellItem") => hle_sh_create_shell_item as *const () as usize,
+        ("shlwapi.dll", "PathGetArgsW") => hle_path_get_args_w as *const () as usize,
+        // cfgmgr32.dll / winmm.dll / iphlpapi.dll / psapi.dll
+        ("cfgmgr32.dll", "CM_Request_Device_EjectW") => {
+            hle_cm_request_device_eject_w as *const () as usize
+        }
+        ("winmm.dll", "waveInStop") => hle_wave_in_stop as *const () as usize,
+        ("iphlpapi.dll", "GetNetworkParams") => hle_get_network_params as *const () as usize,
+        ("psapi.dll", "EmptyWorkingSet") => hle_empty_working_set as *const () as usize,
+        // user32.dll / gdi32.dll / dwmapi.dll
+        ("user32.dll", "GetWindowRgnBox") => hle_get_window_rgn_box as *const () as usize,
+        ("user32.dll", "FrameRect") => hle_frame_rect as *const () as usize,
+        ("user32.dll", "GetCursorInfo") => hle_get_cursor_info as *const () as usize,
+        ("user32.dll", "AnimateWindow") => hle_animate_window as *const () as usize,
+        ("user32.dll", "CloseDesktop") => hle_close_desktop as *const () as usize,
+        ("user32.dll", "GetThreadDesktop") => hle_get_thread_desktop as *const () as usize,
+        ("user32.dll", "OpenInputDesktop") => hle_open_input_desktop as *const () as usize,
+        ("user32.dll", "LockWorkStation") => hle_lock_work_station as *const () as usize,
+        ("gdi32.dll", "GetCurrentObject") => hle_get_current_object as *const () as usize,
+        ("gdi32.dll", "SetBkColor") => hle_set_bk_color as *const () as usize,
+        ("gdi32.dll", "ResetDCW") => hle_reset_dc_w as *const () as usize,
+        ("gdi32.dll", "SetTextAlign") => hle_set_text_align as *const () as usize,
+        ("dwmapi.dll", "DwmDefWindowProc") => hle_dwm_def_window_proc as *const () as usize,
+        // d3d11.dll / dinput8.dll
+        ("d3d11.dll", "CreateDirect3D11DeviceFromDXGIDevice") => {
+            hle_create_direct3d11_device_from_dxgi_device as *const () as usize
+        }
+        ("dinput8.dll", "DirectInput8Create") => hle_direct_input8_create as *const () as usize,
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ole32::hle_co_task_mem_free;
+    use super::*;
+
+    #[test]
+    fn entry328_gui_exports_behave_safely() {
+        unsafe {
+            assert_eq!(hle_findfirst(ptr::null(), ptr::null_mut()), -1);
+            assert_eq!(hle_findnext(-1, ptr::null_mut()), -1);
+            let pgm = hle_p_pgmptr();
+            assert!(!pgm.is_null() && !(*pgm).is_null());
+            assert_eq!(hle_copysignf(3.5, -1.0), -3.5);
+            assert_eq!(hle_copysignf(-2.0, 4.0), 2.0);
+            assert_eq!(
+                hle_stdio_common_vfscanf(
+                    0,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                0
+            );
+
+            // _wcstoui64 parsing
+            let hex_s: Vec<u16> = "  0x1f!".encode_utf16().chain(Some(0)).collect();
+            let mut end: *mut u16 = ptr::null_mut();
+            assert_eq!(hle_wcstoui64(hex_s.as_ptr(), &mut end, 0), 0x1F);
+            assert_eq!(*end, b'!' as u16);
+
+            let neg_s: Vec<u16> = "-1".encode_utf16().chain(Some(0)).collect();
+            assert_eq!(hle_wcstoui64(neg_s.as_ptr(), ptr::null_mut(), 10), u64::MAX);
+
+            // Locale & app model
+            let mut len = 9u32;
+            assert_eq!(
+                hle_get_current_app_user_model_id(&mut len, ptr::null_mut()),
+                APPMODEL_ERROR_NO_APPLICATION
+            );
+            assert_eq!(len, 0);
+
+            assert_eq!(hle_get_system_default_locale_name(ptr::null_mut(), 0), 6);
+            let mut loc = [0u16; 8];
+            assert_eq!(hle_get_system_default_locale_name(loc.as_mut_ptr(), 8), 6);
+            assert_eq!(String::from_utf16_lossy(&loc[..5]), "en-US");
+
+            let mut nlang = 5u32;
+            assert_eq!(
+                hle_set_process_preferred_ui_languages(0, ptr::null(), &mut nlang),
+                1
+            );
+            assert_eq!(nlang, 0);
+
+            let dummy = 1u32;
+            assert_eq!(
+                hle_set_thread_information(
+                    ptr::null_mut(),
+                    0,
+                    &dummy as *const u32 as *const c_void,
+                    4
+                ),
+                1
+            );
+            assert_eq!(
+                hle_set_thread_information(ptr::null_mut(), 0, ptr::null(), 0),
+                0
+            );
+            assert_eq!(hle_set_process_working_set_size(ptr::null_mut(), 0, 0), 1);
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                0
+            );
+            assert_eq!(hle_is_bad_read_ptr(ptr::null(), 0), 0);
+            assert_eq!(hle_is_bad_read_ptr(ptr::null(), 4), 1);
+            assert_eq!(
+                hle_is_bad_read_ptr(&dummy as *const u32 as *const c_void, 4),
+                0
+            );
+            hle_wait_for_threadpool_work_callbacks(ptr::null_mut(), 0);
+            assert_eq!(
+                hle_find_first_change_notification_w(ptr::null(), 0, 0),
+                INVALID_HANDLE_VALUE
+            );
+            assert_eq!(hle_find_next_change_notification(1), 0);
+            assert_eq!(hle_find_close_change_notification(1), 0);
+
+            // StringFromCLSID
+            let guid = Guid::new(
+                0x1234_5678,
+                0x9ABC,
+                0xDEF0,
+                [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            );
+            let mut clsid_str: *mut u16 = ptr::null_mut();
+            assert_eq!(hle_string_from_clsid(&guid, &mut clsid_str), S_OK);
+            assert!(!clsid_str.is_null());
+            let mut chars = Vec::new();
+            let mut k = 0;
+            loop {
+                let u = *clsid_str.add(k);
+                if u == 0 {
+                    break;
+                }
+                chars.push(u);
+                k += 1;
+            }
+            assert_eq!(
+                String::from_utf16_lossy(&chars),
+                "{12345678-9ABC-DEF0-1122-334455667788}"
+            );
+            hle_co_task_mem_free(clsid_str as *mut c_void);
+
+            // ILFindLastID
+            let mut pidl = [0u8; 12];
+            pidl[0..2].copy_from_slice(&4u16.to_le_bytes());
+            pidl[4..6].copy_from_slice(&6u16.to_le_bytes());
+            pidl[10..12].copy_from_slice(&0u16.to_le_bytes());
+            let last = hle_il_find_last_id(pidl.as_ptr() as *const c_void);
+            assert_eq!(last as usize, pidl.as_ptr().add(4) as usize);
+
+            // PathGetArgsW
+            let cmd: Vec<u16> = "\"C:\\My App\\app.exe\"  --flag\0".encode_utf16().collect();
+            let args = hle_path_get_args_w(cmd.as_ptr());
+            let mut arg_chars = Vec::new();
+            let mut j = 0;
+            while *args.add(j) != 0 {
+                arg_chars.push(*args.add(j));
+                j += 1;
+            }
+            assert_eq!(String::from_utf16_lossy(&arg_chars), "--flag");
+
+            // Shell / D3D11 / DInput8
+            let mut out_ptr = 0x20000usize as *mut c_void;
+            assert_eq!(
+                hle_sh_bind_to_object(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut out_ptr
+                ),
+                E_NOTIMPL
+            );
+            assert!(out_ptr.is_null());
+            let mut h_lg = 7usize;
+            let mut h_sm = 8usize;
+            assert_eq!(
+                hle_sh_def_extract_icon_w(ptr::null(), 0, 0, &mut h_lg, &mut h_sm, 0),
+                S_FALSE
+            );
+            assert_eq!((h_lg, h_sm), (0, 0));
+            out_ptr = 0x20000usize as *mut c_void;
+            assert_eq!(
+                hle_sh_create_shell_item(ptr::null(), ptr::null_mut(), ptr::null(), &mut out_ptr),
+                E_NOTIMPL
+            );
+            assert!(out_ptr.is_null());
+            out_ptr = 0x20000usize as *mut c_void;
+            assert_eq!(
+                hle_create_direct3d11_device_from_dxgi_device(ptr::null_mut(), &mut out_ptr),
+                E_NOTIMPL
+            );
+            assert!(out_ptr.is_null());
+            out_ptr = 0x20000usize as *mut c_void;
+            assert_eq!(
+                hle_direct_input8_create(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    &mut out_ptr,
+                    ptr::null_mut()
+                ),
+                E_NOTIMPL
+            );
+            assert!(out_ptr.is_null());
+
+            // CfgMgr32 / WinMM / Iphlpapi / PSAPI
+            let mut veto = 9u32;
+            let mut vname = [b'x' as u16; 4];
+            assert_eq!(
+                hle_cm_request_device_eject_w(0, &mut veto, vname.as_mut_ptr(), 4, 0),
+                CR_NO_SUCH_DEVNODE
+            );
+            assert_eq!((veto, vname[0]), (0, 0));
+            assert_eq!(hle_wave_in_stop(1), MMSYSERR_INVALHANDLE);
+            let mut buf_len = 16u32;
+            assert_eq!(
+                hle_get_network_params(ptr::null_mut(), &mut buf_len),
+                ERROR_BUFFER_OVERFLOW
+            );
+            assert_eq!(buf_len, FIXED_INFO_X64_SIZE);
+            let mut net_buf = vec![0xAAu8; FIXED_INFO_X64_SIZE as usize];
+            assert_eq!(
+                hle_get_network_params(net_buf.as_mut_ptr() as *mut c_void, &mut buf_len),
+                ERROR_SUCCESS
+            );
+            assert_eq!(&net_buf[..10], b"localhost\0");
+            assert_eq!(hle_empty_working_set(1), 1);
+
+            // User32 / Gdi32 / DwmApi
+            let mut rc = [5i32; 4];
+            assert_eq!(hle_get_window_rgn_box(1, rc.as_mut_ptr()), NULLREGION);
+            assert_eq!(rc, [0, 0, 0, 0]);
+            assert_eq!(hle_frame_rect(1, rc.as_ptr(), 1), 1);
+            let mut ci = [0u8; 24];
+            ci[0..4].copy_from_slice(&24u32.to_le_bytes());
+            assert_eq!(hle_get_cursor_info(ci.as_mut_ptr()), 1);
+            assert_eq!(u32::from_le_bytes(ci[0..4].try_into().unwrap()), 24);
+            assert_eq!(hle_animate_window(1, 0, 0), 1);
+            assert_eq!(hle_close_desktop(1), 1);
+            assert_eq!(hle_get_thread_desktop(1), 0);
+            assert_eq!(hle_open_input_desktop(0, 0, 0), 0);
+            assert_eq!(hle_lock_work_station(), 0);
+            assert_eq!(hle_get_current_object(1, 1), 0);
+            assert_eq!(hle_set_bk_color(1, 0), CLR_WHITE);
+            assert_eq!(hle_reset_dc_w(0x1234, ptr::null()), 0x1234);
+            assert_eq!(hle_set_text_align(1, 0), 0);
+            let mut lres = 99isize;
+            assert_eq!(hle_dwm_def_window_proc(1, 0, 0, 0, &mut lres), 0);
+            assert_eq!(lres, 0);
+        }
+    }
+
+    #[test]
+    fn entry328_lookup_covers_all_exports() {
+        for (dll, sym) in [
+            ("msvcrt.dll", "_access"),
+            ("msvcrt.dll", "_findfirst"),
+            ("msvcrt.dll", "_findnext"),
+            ("msvcrt.dll", "_wcstoui64"),
+            ("ucrtbase.dll", "__p__pgmptr"),
+            ("ucrtbase.dll", "copysignf"),
+            ("ucrtbase.dll", "__stdio_common_vfscanf"),
+            ("kernel32.dll", "GetCurrentApplicationUserModelId"),
+            ("kernel32.dll", "GetSystemDefaultLocaleName"),
+            ("kernel32.dll", "SetProcessPreferredUILanguages"),
+            ("kernel32.dll", "SetThreadInformation"),
+            ("kernel32.dll", "SetProcessWorkingSetSize"),
+            ("kernel32.dll", "WritePrivateProfileStringW"),
+            ("kernel32.dll", "IsBadReadPtr"),
+            ("kernel32.dll", "WaitForThreadpoolWorkCallbacks"),
+            ("kernel32.dll", "FindFirstChangeNotificationW"),
+            ("kernel32.dll", "FindNextChangeNotification"),
+            ("kernel32.dll", "FindCloseChangeNotification"),
+            ("ole32.dll", "StringFromCLSID"),
+            ("shell32.dll", "ILFindLastID"),
+            ("shell32.dll", "SHBindToObject"),
+            ("shell32.dll", "SHDefExtractIconW"),
+            ("shell32.dll", "SHCreateShellItem"),
+            ("shlwapi.dll", "PathGetArgsW"),
+            ("cfgmgr32.dll", "CM_Request_Device_EjectW"),
+            ("winmm.dll", "waveInStop"),
+            ("iphlpapi.dll", "GetNetworkParams"),
+            ("psapi.dll", "EmptyWorkingSet"),
+            ("user32.dll", "GetWindowRgnBox"),
+            ("user32.dll", "FrameRect"),
+            ("user32.dll", "GetCursorInfo"),
+            ("user32.dll", "AnimateWindow"),
+            ("user32.dll", "CloseDesktop"),
+            ("user32.dll", "GetThreadDesktop"),
+            ("user32.dll", "OpenInputDesktop"),
+            ("user32.dll", "LockWorkStation"),
+            ("gdi32.dll", "GetCurrentObject"),
+            ("gdi32.dll", "SetBkColor"),
+            ("gdi32.dll", "ResetDCW"),
+            ("gdi32.dll", "SetTextAlign"),
+            ("dwmapi.dll", "DwmDefWindowProc"),
+            ("d3d11.dll", "CreateDirect3D11DeviceFromDXGIDevice"),
+            ("dinput8.dll", "DirectInput8Create"),
+        ] {
+            assert!(lookup_export(dll, sym).is_some(), "missing {dll}!{sym}");
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "bad classify {dll}!{sym}"
+            );
+        }
+    }
+}
