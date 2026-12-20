@@ -2964,6 +2964,23 @@ impl Tls13Client {
 
     /// Feeds arbitrary bytes received from the peer into the framer and state machine.
     pub fn process_incoming_bytes(&mut self, data: &[u8]) -> Result<Tls13ClientOutput, Tls13Error> {
+        self.process_incoming(data, false)
+    }
+
+    /// The WinHTTP WebSocket transport treats close_notify as read EOF and
+    /// keeps the write side available for pending frames and its own alert.
+    pub(crate) fn process_winhttp_websocket_bytes(
+        &mut self,
+        data: &[u8],
+    ) -> Result<Tls13ClientOutput, Tls13Error> {
+        self.process_incoming(data, true)
+    }
+
+    fn process_incoming(
+        &mut self,
+        data: &[u8],
+        keep_write_open: bool,
+    ) -> Result<Tls13ClientOutput, Tls13Error> {
         let mut out = Tls13ClientOutput::default();
         self.framer.push_bytes(data)?;
 
@@ -3006,7 +3023,13 @@ impl Tls13Client {
                     }
                 }
                 ContentType::Alert => {
-                    self.handle_alert(&payload, &mut out)?;
+                    self.handle_alert(&payload, &mut out, keep_write_open)?;
+                    // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-6.1
+                    // Ignore records following peer close_notify, even in this batch.
+                    if keep_write_open && out.close_notify_received {
+                        self.framer.buf.clear();
+                        break;
+                    }
                 }
                 ContentType::ApplicationData => {
                     if self.state != Tls13ClientState::Connected {
@@ -3028,6 +3051,7 @@ impl Tls13Client {
         &mut self,
         payload: &[u8],
         out: &mut Tls13ClientOutput,
+        keep_write_open: bool,
     ) -> Result<(), Tls13Error> {
         if payload.len() != 2 {
             return Err(Tls13Error::DecodeError("alert length != 2"));
@@ -3039,7 +3063,9 @@ impl Tls13Client {
         };
         let desc = AlertDescription::from_u8(payload[1]);
         if desc == AlertDescription::CloseNotify {
-            self.state = Tls13ClientState::Closed;
+            if !keep_write_open {
+                self.state = Tls13ClientState::Closed;
+            }
             out.close_notify_received = true;
             return Ok(());
         }
@@ -5314,7 +5340,17 @@ pub(crate) mod test_support {
                     let (inner_ct, payload) = c_ap.decrypt_record(&raw).unwrap();
                     match inner_ct {
                         ContentType::ApplicationData => app.extend_from_slice(&payload),
-                        ContentType::Alert => self.close_notify_received = true,
+                        ContentType::Alert => {
+                            assert_eq!(
+                                payload,
+                                [
+                                    AlertLevel::Warning as u8,
+                                    AlertDescription::CloseNotify.to_u8()
+                                ]
+                            );
+                            assert!(!self.close_notify_received, "duplicate client close_notify");
+                            self.close_notify_received = true;
+                        }
                         ContentType::Handshake if payload[0] == HandshakeType::KeyUpdate as u8 => {
                             c_ap.rekey().unwrap();
                         }
