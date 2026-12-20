@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "entry": 299,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry299-hle-dualsrc-and-linux-gui-100",
+  "base_commit": "206a870",
+  "title": "M12: End-to-End D3D11/D3D12 Dual-Source Blending Wiring, 32 Win64 GUI Exports, and Historic 102 Live Linux Wayland Win64 Desktop GUI Apps (87 -> 102)",
+  "summary": "Wired Entry #296 (al-shader) and Entry #297 (al-rhi) dual-source blending end-to-end across D3D11 (d3d11_com.rs) and D3D12 (d3d12_com.rs) without modifying al-shader or al-rhi. Added shared is_dual_src_blend_factor, blend_uses_dual_src, D3D12ComBridge::supports_dual_src_blend, and D3D12ComBridge::compile_ps_dual_source_spirv (supporting SM5 DXBC, DXIL containers, and raw DXIL bitcode) so pixel shaders paired with enabled SRC1_* blend factors (16..=19) lower with Location 0 / Index 0 and Index 1 outputs and pass cleanly through to al-rhi when dualSrcBlend is enabled, while bypassing ALSC v2 cache pollution and falling back cleanly when unavailable. Added 32 sandboxed Win64 GUI exports in gui_apps_batch2.rs/mod.rs/symbol_table.rs. Re-verified GitHalo.exe and disktree.exe live with dual-source blending enabled and brought up 15 new real public open-source Win64 desktop GUI apps (all strictly MIT / Apache-2.0 / 0BSD, every single PNG visually inspected), crossing the historic 100-app milestone from 87 to 102.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_modified": [
+    "crates/al-hle/src/d3d11_com.rs",
+    "crates/al-hle/src/d3d12_com.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry299_hle_dualsrc_and_linux_gui_100.json"
+  ],
+  "dual_source_blending_wiring": {
+    "d3d12_com": [
+      "Added D3D12ComBridge::supports_dual_src_blend querying VulkanDevice::supports_dual_src_blend on the attached executor",
+      "Added D3D12ComBridge::compile_ps_dual_source_spirv handling DxbcSm5 (gated by detect_dxbc_dual_source_outputs), DxilContainer, and DxilRawBitcode via lower_sm5_dxbc_to_spirv_with_options and lower_dxil_container_to_spirv_with_options",
+      "Added is_dual_src_blend_factor (16..=19), blend_uses_dual_src, and maybe_override_ps_dual_source",
+      "Wired maybe_override_ps_dual_source into d3d12_dev_create_graphics_pso_impl and both mesh and graphics branches of pipeline state stream creation"
+    ],
+    "d3d11_com": [
+      "Extended D3d11ShaderEntry with raw_bytecode and lazy cached shifted_ps_dual_src_words",
+      "When drawing with an enabled render target using SRC1_COLOR / INV_SRC1_COLOR / SRC1_ALPHA / INV_SRC1_ALPHA and supports_dual_src_blend() is true, lazily lowers and caches dual-source shifted PS SPIR-V words on the shader entry",
+      "Added unit test dual_src_blend_tests::entry299_dual_source_factor_detection_and_spirv_index_decorations verifying factor range checks, RT enable/count gating, single-output Ok(None), and dual-output OpDecorate Index 0/1"
+    ]
+  },
+  "gpui_follow_up_diagnosis": {
+    "githalo_reverify": {
+      "app": "GitHalo.exe",
+      "resolution": "1320x810",
+      "png_bytes": 56311,
+      "pso_compiled": 5,
+      "exit_code": 0,
+      "sha256": "0bf0f9ab4f2f0f6e47071fee51dd1d16d8e9fb8a5fd18b44c4dabf563b97f729",
+      "finding": "Full UI renders live with dual-source blending active (5 PSOs compiled vs 4 in Entry #295). Secondary button text/border invisibility also appears on white-on-light buttons in RV Viewer (New connection) and subtle card borders in Tervia, pointing to a shared GPUI quad/border/shadow shader rendering detail outside al-hle ownership."
+    },
+    "disktree_reverify": {
+      "app": "disktree.exe",
+      "resolution": "1440x900",
+      "png_bytes": 97427,
+      "pso_compiled": 2,
+      "exit_code": 0,
+      "sha256": "331ddd5e5a1d467a606c3fece87194bf6efece8369b1869baa71d637e49836f4",
+      "finding": "Zoomed visual inspection confirmed ASCII runs like mark, up, review, reset, and rescan on the bottom bar map to Cyrillic glyphs while open, move, filter, depth, and mode render correctly in Latin. Similar partial run mismatches appeared in Reroute (o..u shifted by -1), xvw (Ctrl+O shifted by +3), Fleetop, and Fluent GPUI Gallery sidebar labels, pointing to a shared GPUI FontId / DirectWrite font-file reference-key collision across faces sharing a family name (dw_face_get_files_impl uses primary_family_name() as ref_key)."
+    }
+  },
+  "win64_gui_exports_added": {
+    "count": 32,
+    "exports": [
+      "user32.dll!GetLastInputInfo",
+      "user32.dll!GetCaretBlinkTime",
+      "user32.dll!GetGUIThreadInfo",
+      "user32.dll!GetCapture",
+      "user32.dll!GetTopWindow",
+      "user32.dll!VkKeyScanExW",
+      "user32.dll!GetCaretPos",
+      "user32.dll!SetWinEventHook",
+      "user32.dll!UnhookWinEvent",
+      "user32.dll!UpdateLayeredWindow",
+      "user32.dll!IsHungAppWindow",
+      "user32.dll!HungWindowFromGhostWindow",
+      "user32.dll!GetWindowRgn",
+      "advapi32.dll!SetTokenInformation",
+      "kernel32.dll!GetCurrentPackageFamilyName",
+      "kernel32.dll!GetCurrentPackagePath",
+      "kernel32.dll!K32EmptyWorkingSet",
+      "kernel32.dll!QueryUnbiasedInterruptTime",
+      "kernel32.dll!QueryInterruptTime",
+      "kernel32.dll!SetProcessValidCallTargets",
+      "gdi32.dll!D3DKMTOpenAdapterFromLuid",
+      "gdi32.dll!D3DKMTCloseAdapter",
+      "gdi32.dll!D3DKMTQueryAdapterInfo",
+      "gdi32.dll!PtInRegion",
+      "shell32.dll!SHQueryUserNotificationState",
+      "shell32.dll!SHDoDragDrop",
+      "shell32.dll!SHCreateDataObject",
+      "winmm.dll!PlaySoundW",
+      "ucrtbase.dll!expm1f",
+      "mpr.dll!WNetGetConnectionW",
+      "uxtheme.dll!HitTestThemeBackground",
+      "ucrtbase.dll!getenv_s"
+    ],
+    "note": "ucrtbase.dll!getenv_s was already present in symbol_table.rs; gui_apps_batch2.rs now also provides the safe sandboxed fallback definition without duplicating symbol_table entries."
+  },
+  "live_rendered_gui_apps_prior_count": 87,
+  "live_rendered_gui_apps_count": 102,
+  "new_live_gui_apps": [
+    {
+      "app": "CC Same.exe",
+      "repo": "https://github.com/songkeys/cc-same",
+      "version": "v0.1.14",
+      "spdx_license": "MIT",
+      "resolution": "420x600",
+      "png_bytes": 29951,
+      "sha256": "2845efbdf8c6",
+      "visual_audit": "Claude Desktop session sync GUI (GPUI): heading, setup instructions, background sync card, accounts pane, window controls."
+    },
+    {
+      "app": "Reroute.exe",
+      "repo": "https://github.com/digikala/reroute",
+      "version": "v0.1.6-beta",
+      "spdx_license": "MIT",
+      "resolution": "1440x900",
+      "png_bytes": 133521,
+      "sha256": "907f545d79748218e1d641cbe243a0845b1462fcec50c0f5df9377379cd22255",
+      "visual_audit": "HTTP proxy inspector GUI (GPUI): top bar, command search, sidebar, flow table headers, status bar, hotkey hints."
+    },
+    {
+      "app": "myxterm.exe",
+      "repo": "https://github.com/adramelech/MyXterm",
+      "version": "v0.1.3",
+      "spdx_license": "Apache-2.0",
+      "resolution": "1180x760",
+      "png_bytes": 93728,
+      "sha256": "4de399fe6104c74b6ff6b599c67da3cd2a42806a4e3daf83e29c6f98e2e6f315",
+      "visual_audit": "SSH/local terminal client GUI (GPUI): menu bar, Sessions sidebar, Hosts dashboard, 4 quick-start cards, + New session button, update toast."
+    },
+    {
+      "app": "campfire.exe",
+      "repo": "https://github.com/Spixed/campfire",
+      "version": "0.1.0",
+      "spdx_license": "MIT",
+      "resolution": "360x270",
+      "png_bytes": 7342,
+      "sha256": "ee585a55d957953a8a3f4c88c4ab25df36249679c4af367e7358afb307dd8478",
+      "visual_audit": "Minimal desktop ambiance window: night-sky gradient, mountain ridge silhouettes, trees, and campfire logs."
+    },
+    {
+      "app": "xvw.exe",
+      "repo": "https://github.com/funap/xvw",
+      "version": "v0.17.0",
+      "spdx_license": "MIT",
+      "resolution": "1600x918",
+      "png_bytes": 95077,
+      "sha256": "7f4e05a88f3b697c9ea8854b76e425e1e16cc22742d58bd9de4f0c3248febd5a",
+      "visual_audit": "File viewer GUI (GPUI): menu bar, activity bar, sidebar with Open Folder button, quick action cards."
+    },
+    {
+      "app": "lumia.exe",
+      "repo": "https://github.com/iFence/Lumia",
+      "version": "v0.2.4",
+      "spdx_license": "MIT",
+      "resolution": "1200x800",
+      "png_bytes": 50113,
+      "sha256": "922203739b212bd0e4ca22b781c73f3b7b703e292fbe7e6345f9ecf52c07d0c6",
+      "visual_audit": "Dark-mode image viewer GUI (GPUI): centered Lumia title, drop prompt, blue Open Image button."
+    },
+    {
+      "app": "fluent-gpui-gallery.exe",
+      "repo": "https://github.com/emako/fluent-gpui-components",
+      "version": "0.1.0",
+      "spdx_license": "0BSD",
+      "resolution": "1160x780",
+      "png_bytes": 107241,
+      "sha256": "dc6f961edf5abace1b9353b8432c5bfb19bf3ba3a7e3e349b7afee9a2f4b86bc",
+      "visual_audit": "WinUI 3 Fluent Design gallery (GPUI): header, green checkmark card, 3 category cards with Explore actions, sidebar controls."
+    },
+    {
+      "app": "HostTuner.exe",
+      "repo": "https://github.com/OleksiiShcherbyna/HostTuner",
+      "version": "v0.3.14",
+      "spdx_license": "MIT",
+      "resolution": "1536x1080",
+      "png_bytes": 214370,
+      "sha256": "77340e105e772f71869c0393e0c042636c08ab500482d2e693d7da719e2668aa",
+      "visual_audit": "Dark-mode Linux SSH tuner GUI (GPUI): Cyrillic Russian copy, login/password fields, eye icons, teal CTA button."
+    },
+    {
+      "app": "OpenScrcpy.exe",
+      "repo": "https://github.com/yanhenrique-dev/OpenScrcpy",
+      "version": "v2.5.1",
+      "spdx_license": "MIT",
+      "resolution": "1200x890",
+      "png_bytes": 210536,
+      "sha256": "382540231c8b413878445e0f8136f6fd012d3b7623a052276ed961bb904bcab9",
+      "visual_audit": "Android mirroring control GUI (GPUI): Device Hub, Screen/Camera/Desktop/Mic tabs, H.264/VSync/Bitrate controls, Start mirroring button, System Console."
+    },
+    {
+      "app": "Pinchline.exe",
+      "repo": "https://github.com/0xmmhh/pinchline",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "resolution": "1280x800",
+      "png_bytes": 98366,
+      "sha256": "fc2c88d3722cf8d4ccfe6f840221137f8eb2c69fed40df51469a04c496e39e60",
+      "visual_audit": "Dark-mode PR review queue GUI (GPUI): Set up Pinchline modal, GitHub CLI/Agent cards, copy buttons, Check again / Later actions."
+    },
+    {
+      "app": "fleetop.exe",
+      "repo": "https://github.com/WodenJay/Fleetop",
+      "version": "v0.6.2",
+      "spdx_license": "MIT",
+      "resolution": "1280x800",
+      "png_bytes": 54276,
+      "sha256": "c7453ff1b166d064d8e1d3abe7601d4de4a9c7f532829df4d6280262d3a545c2",
+      "visual_audit": "Dark-mode GPU cluster monitor (GPUI): Fleetop OFFLINE badge, Cards/Overview switcher, Servers list, legend."
+    },
+    {
+      "app": "yandexfast.exe",
+      "repo": "https://github.com/yakushevhk/YandexMusic",
+      "version": "v0.7.0",
+      "spdx_license": "MIT",
+      "resolution": "1280x820",
+      "png_bytes": 83397,
+      "sha256": "59ad779e9986fd1acebc7f30070b586457ac1cdc6fa6f783514c030e4ec54a1c",
+      "visual_audit": "Dark-mode music client (GPUI): yellow logo, Cyrillic Russian OAuth instructions, token input, yellow action button."
+    },
+    {
+      "app": "scoria.exe",
+      "repo": "https://github.com/RAGTUX-COM/Scoria",
+      "version": "v0.8.1",
+      "spdx_license": "MIT",
+      "resolution": "1400x900",
+      "png_bytes": 95099,
+      "sha256": "179b8cccc06a3f1842b7923642cc63ddc1f8534b9c58ab4743777d5986073166",
+      "visual_audit": "Dark-mode Markdown vault workspace (GPUI): sidebar toolbar icons, New tab bar, New note/base/canvas/Go to file buttons, status bar."
+    },
+    {
+      "app": "Tervia.exe",
+      "repo": "https://github.com/murongg/Tervia",
+      "version": "v0.19.3",
+      "spdx_license": "MIT",
+      "resolution": "1220x790",
+      "png_bytes": 77122,
+      "sha256": "9d5acc4e3650ba0443818ff2c554fe6cee0111801800b6dcceabc16afc57a3f6",
+      "visual_audit": "Slate-blue coding workspace (GPUI): Start working here heading, Open Project Ctrl+Shift+O, Use Terminal Ctrl+Shift+T, Clone repository."
+    },
+    {
+      "app": "rv.exe",
+      "repo": "https://github.com/madeye/rv",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "resolution": "1100x720",
+      "png_bytes": 63985,
+      "sha256": "f997927ec6b6427dab1dd67e39526e8374fd31ebf9aab3b3be9a90c83c2e513f",
+      "visual_audit": "VNC viewer address book GUI (GPUI): sidebar, Search connections, Properties/Delete/Connect toolbar, empty state, shortcut status bar."
+    }
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS (al-hle, al-runtime)",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 767,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_d3d11_lavapipe_e2e_passed": 4,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 804,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS (670 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

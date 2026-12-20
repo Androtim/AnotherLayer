@@ -876,6 +876,8 @@ enum D3d11ViewKind {
 struct D3d11ShaderEntry {
     compiled: Arc<CompiledDxbcShader>,
     shifted_ps_words: Option<Arc<Vec<u32>>>,
+    shifted_ps_dual_src_words: Option<Arc<Vec<u32>>>,
+    raw_bytecode: Option<Arc<[u8]>>,
     bindings: Vec<D3d12ExecShaderBindingSpec>,
 }
 
@@ -3135,6 +3137,12 @@ unsafe fn compile_stage_shader(
         D3d11ShaderEntry {
             compiled: Arc::new(compiled),
             shifted_ps_words,
+            shifted_ps_dual_src_words: None,
+            raw_bytecode: if shift_ps {
+                Some(Arc::from(bytes))
+            } else {
+                None
+            },
             bindings,
         },
     ))
@@ -3880,6 +3888,46 @@ fn ensure_gfx_pso_and_emit_draw(
             write_mask[i] = rt.render_target_write_mask;
         }
 
+        let needs_dual_src = crate::d3d12_com::blend_uses_dual_src(
+            &blend_enable,
+            &src_blend,
+            &dst_blend,
+            &src_blend_alpha,
+            &dst_blend_alpha,
+            num_rts,
+        ) && state.bridge.supports_dual_src_blend();
+        let ps_spirv = if let Some(ref p) = ps_entry {
+            if needs_dual_src {
+                if let Some(words) = p.shifted_ps_dual_src_words.as_ref() {
+                    Some((**words).clone())
+                } else if let Some(raw) = p.raw_bytecode.as_ref() {
+                    match state
+                        .bridge
+                        .compile_ps_dual_source_spirv(raw, &format!("d3d11_ps_dualsrc_{ps_id}"))
+                    {
+                        Ok(Some(mut dual_words)) => {
+                            al_shader::shift_spirv_bindings(
+                                &mut dual_words,
+                                PS_SPIRV_BINDING_OFFSET,
+                            );
+                            let arc_words = Arc::new(dual_words);
+                            if let Some(entry_mut) = inner.ps_shaders.get_mut(&ps_id) {
+                                entry_mut.shifted_ps_dual_src_words = Some(Arc::clone(&arc_words));
+                            }
+                            Some((*arc_words).clone())
+                        }
+                        _ => p.shifted_ps_words.as_ref().map(|w| (**w).clone()),
+                    }
+                } else {
+                    p.shifted_ps_words.as_ref().map(|w| (**w).clone())
+                }
+            } else {
+                p.shifted_ps_words.as_ref().map(|w| (**w).clone())
+            }
+        } else {
+            None
+        };
+
         let new_id = state.alloc_id();
         let spec = D3d12ExecGraphicsPsoSpec {
             id: new_id,
@@ -3887,9 +3935,7 @@ fn ensure_gfx_pso_and_emit_draw(
             gs_spirv: None,
             as_spirv: None,
             ms_spirv: None,
-            ps_spirv: ps_entry
-                .as_ref()
-                .and_then(|p| p.shifted_ps_words.as_ref().map(|w| (**w).clone())),
+            ps_spirv,
             bindings: combined_bindings,
             vs_inputs,
             input_elements,
@@ -6267,4 +6313,151 @@ pub fn create_d3d11_device_with_bridge(
         alloc_obj(D3d11Payload::Device(Arc::clone(&state))),
         alloc_obj(D3d11Payload::DeviceContext(state)),
     )
+}
+
+#[cfg(test)]
+mod dual_src_blend_tests {
+    use super::*;
+    use crate::d3d12_com::{blend_uses_dual_src, is_dual_src_blend_factor};
+    use al_shader::dxbc::{build_dxbc_container, encode_dxbc_signature_chunk};
+
+    fn pack_shex(version: u32, tokens: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity((tokens.len() + 2) * 4);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&((tokens.len() + 2) as u32).to_le_bytes());
+        for &t in tokens {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out
+    }
+
+    fn build_ps_dxbc(two_outputs: bool) -> Vec<u8> {
+        let isgn = encode_dxbc_signature_chunk(&[("SV_Position", 0, 1, 3, 0, 0x0F)]);
+        let osgn = if two_outputs {
+            encode_dxbc_signature_chunk(&[
+                ("SV_Target", 0, 0, 3, 0, 0x0F),
+                ("SV_Target", 1, 0, 3, 1, 0x0F),
+            ])
+        } else {
+            encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)])
+        };
+        let mut body = vec![
+            // dcl_output o0.xyzw
+            0x0300_0065,
+            0x0010_20F2,
+            0x0000_0000,
+        ];
+        if two_outputs {
+            // dcl_output o1.xyzw
+            body.extend_from_slice(&[0x0300_0065, 0x0010_20F2, 0x0000_0001]);
+        }
+        // mov o0.xyzw, l(1.0, 0.5, 0.25, 1.0)
+        body.extend_from_slice(&[
+            0x0800_0036,
+            0x0010_20F2,
+            0x0000_0000,
+            0x0000_4002,
+            1.0f32.to_bits(),
+            0.5f32.to_bits(),
+            0.25f32.to_bits(),
+            1.0f32.to_bits(),
+        ]);
+        if two_outputs {
+            // mov o1.xyzw, l(0.5, 0.5, 0.5, 1.0)
+            body.extend_from_slice(&[
+                0x0800_0036,
+                0x0010_20F2,
+                0x0000_0001,
+                0x0000_4002,
+                0.5f32.to_bits(),
+                0.5f32.to_bits(),
+                0.5f32.to_bits(),
+                1.0f32.to_bits(),
+            ]);
+        }
+        // ret
+        body.push(0x0100_003E);
+        let shex = pack_shex(0x0000_0050, &body);
+        build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)])
+    }
+
+    fn collect_index_decorations(words: &[u32]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xFFFF;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            // OpDecorate (71) <target> Index (32) <value>
+            if op == 71 && wc == 4 && words[i + 2] == 32 {
+                out.push(words[i + 3]);
+            }
+            i += wc;
+        }
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn entry299_dual_source_factor_detection_and_spirv_index_decorations() {
+        for f in 0..=25u32 {
+            assert_eq!(is_dual_src_blend_factor(f), (16..=19).contains(&f));
+        }
+
+        let mut en = [false; 8];
+        let mut src = [2u32; 8];
+        let mut dst = [1u32; 8];
+        let src_a = [2u32; 8];
+        let mut dst_a = [1u32; 8];
+        assert!(!blend_uses_dual_src(&en, &src, &dst, &src_a, &dst_a, 1));
+
+        // Disabled RT0 referencing SRC1_COLOR does not request dual-source outputs.
+        src[0] = 16;
+        assert!(!blend_uses_dual_src(&en, &src, &dst, &src_a, &dst_a, 1));
+
+        // Enabled RT0 referencing SRC1_COLOR / INV_SRC1_COLOR requests dual-source outputs.
+        en[0] = true;
+        dst[0] = 17;
+        assert!(blend_uses_dual_src(&en, &src, &dst, &src_a, &dst_a, 1));
+
+        // Alpha dual-source factor on RT1 only activates when num_rts covers slot 1.
+        src[0] = 2;
+        dst[0] = 1;
+        en[1] = true;
+        dst_a[1] = 19;
+        assert!(!blend_uses_dual_src(&en, &src, &dst, &src_a, &dst_a, 1));
+        assert!(blend_uses_dual_src(&en, &src, &dst, &src_a, &dst_a, 2));
+
+        use crate::SimulatedRhiDevice;
+        use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_rhi::GraphicsDevice;
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d11-dualsrc-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+        let single_ps = build_ps_dxbc(false);
+        assert_eq!(
+            bridge
+                .compile_ps_dual_source_spirv(&single_ps, "e299_single_ps")
+                .expect("single-output ps should inspect cleanly"),
+            None
+        );
+
+        let dual_ps = build_ps_dxbc(true);
+        let words = bridge
+            .compile_ps_dual_source_spirv(&dual_ps, "e299_dual_ps")
+            .expect("dual-source ps should lower cleanly")
+            .expect("dual-source ps should emit Index decorations");
+        assert_eq!(collect_index_decorations(&words), vec![0, 1]);
+    }
 }

@@ -24,8 +24,8 @@ use al_rhi::d3d12_vk_exec::{
 };
 use al_rhi::d3d12_vk_exec::{D3d12ExecRtAabbGeomSpec, D3d12ExecRtGeomSpec};
 use al_rhi::{
-    build_m4_3d_texture_rgba8, compile_shader_container_to_spirv, encode_png_rgba8,
-    execute_d3d12_translated_command_list, query_external_hwnd_client_extent,
+    build_m4_3d_texture_rgba8, compile_shader_container_to_spirv, detect_shader_container_kind,
+    encode_png_rgba8, execute_d3d12_translated_command_list, query_external_hwnd_client_extent,
     reference_3d_scene_with_clear_and_mesh_rgba8, validate_and_lower_command_list,
     AdaptiveBudgetConfig, AdaptiveVramController, CapturedSwapchainRgba8, D3d12ExecBoundSlot,
     D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecEnhancedBarrier,
@@ -35,17 +35,20 @@ use al_rhi::{
     D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec,
     D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12VkExecutor, ExecCacheStats,
-    GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand,
-    GuestCommandList, GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc,
-    GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
+    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12ShaderContainerKind, D3d12VkExecutor,
+    ExecCacheStats, GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole,
+    GuestCommand, GuestCommandList, GuestImageDesc, GuestImageId, GuestImageRole,
+    GuestPipelineDesc, GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
     LiveSwapchainConfig, LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
-    compile_dxil_library_entry_to_spirv, inspect_dxil_library_entries, parse_dxil_rdat_subobjects,
+    compile_dxil_library_entry_to_spirv, detect_dxbc_dual_source_outputs,
+    inspect_dxil_library_entries, lower_dxil_container_to_spirv_with_options,
+    lower_sm5_dxbc_to_spirv_with_options, parse_dxbc_container, parse_dxil_rdat_subobjects,
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
-    DxbcBindingKind, DxbcSpirvBinding, DxilRdatSubobjectKind, LocalShaderCache, ShaderStage,
+    wrap_bitcode_as_dxil_chunk, DxbcBindingKind, DxbcProgramStage, DxbcSpirvBinding,
+    DxilLowerOptions, DxilRdatSubobjectKind, LocalShaderCache, ShaderStage, Sm5LowerOptions,
     WaveTarget, SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
     SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
@@ -2507,6 +2510,76 @@ impl D3D12ComBridge {
             Some(&self.recorder),
         )?;
         Ok(compiled)
+    }
+
+    /// Returns whether the attached Vulkan executor enabled `dualSrcBlend`.
+    pub(crate) fn supports_dual_src_blend(&self) -> bool {
+        self.vk_exec
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|e| e.0.vulkan_device().supports_dual_src_blend())
+            })
+            .unwrap_or(false)
+    }
+
+    /// Lowers a DXBC/DXIL pixel shader with dual-source blending outputs
+    /// (`Location 0, Index 0` and `Location 0, Index 1`) when the shader supports them.
+    /// Returns `Ok(None)` when the shader does not expose a second dual-source output.
+    pub(crate) fn compile_ps_dual_source_spirv(
+        &self,
+        bytes: &[u8],
+        name: &str,
+    ) -> Result<Option<Vec<u32>>, AlError> {
+        let kind = detect_shader_container_kind(bytes)?;
+        let wave_target = self.wave_target();
+        match kind {
+            D3d12ShaderContainerKind::DxbcSm5 => {
+                let container = parse_dxbc_container(bytes)?;
+                if !detect_dxbc_dual_source_outputs(&container) {
+                    return Ok(None);
+                }
+                let out = lower_sm5_dxbc_to_spirv_with_options(
+                    &container,
+                    name,
+                    wave_target,
+                    Sm5LowerOptions {
+                        dual_source_blending: true,
+                    },
+                    Some(&self.recorder),
+                )?;
+                Ok(Some(out.spirv.words))
+            }
+            D3d12ShaderContainerKind::DxilContainer => {
+                let container = parse_dxbc_container(bytes)?;
+                let out = lower_dxil_container_to_spirv_with_options(
+                    &container,
+                    name,
+                    wave_target,
+                    DxilLowerOptions {
+                        dual_source_blending: true,
+                    },
+                    Some(&self.recorder),
+                )?;
+                Ok(Some(out.spirv.words))
+            }
+            D3d12ShaderContainerKind::DxilRawBitcode => {
+                let chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Pixel, 6, 0, bytes);
+                let wrapped = al_shader::dxbc::build_dxbc_container(&[(b"DXIL", &chunk)]);
+                let container = parse_dxbc_container(&wrapped)?;
+                let out = lower_dxil_container_to_spirv_with_options(
+                    &container,
+                    name,
+                    wave_target,
+                    DxilLowerOptions {
+                        dual_source_blending: true,
+                    },
+                    Some(&self.recorder),
+                )?;
+                Ok(Some(out.spirv.words))
+            }
+        }
     }
 
     /// Executes a lowered D3D11 batch directly on the shared `D3d12VkExecutor` DIRECT queue.
@@ -11464,6 +11537,58 @@ fn parse_d3d12_depth_stencil2_bytes(
     )
 }
 
+/// Returns true for `D3D11_BLEND_*` / `D3D12_BLEND_*` dual-source factors (`SRC1_*`, `16..=19`).
+pub(crate) const fn is_dual_src_blend_factor(factor: u32) -> bool {
+    matches!(factor, 16..=19)
+}
+
+/// Returns true when any active render target blend descriptor references a dual-source factor.
+pub(crate) fn blend_uses_dual_src(
+    blend_enable: &[bool; 8],
+    src_blend: &[u32; 8],
+    dst_blend: &[u32; 8],
+    src_blend_alpha: &[u32; 8],
+    dst_blend_alpha: &[u32; 8],
+    num_rts: u32,
+) -> bool {
+    let limit = (num_rts as usize).clamp(1, 8);
+    for i in 0..limit {
+        if blend_enable[i]
+            && (is_dual_src_blend_factor(src_blend[i])
+                || is_dual_src_blend_factor(dst_blend[i])
+                || is_dual_src_blend_factor(src_blend_alpha[i])
+                || is_dual_src_blend_factor(dst_blend_alpha[i]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Re-lowers a pixel shader bytecode with dual-source blending outputs when requested and eligible.
+fn maybe_override_ps_dual_source(
+    bridge: &D3D12ComBridge,
+    stage_label: &str,
+    ptr_addr: u64,
+    byte_len: u64,
+    dual_src_requested: bool,
+    fallback_info: Option<DecodedShaderInfo>,
+) -> Option<DecodedShaderInfo> {
+    if !dual_src_requested || !bridge.supports_dual_src_blend() {
+        return fallback_info;
+    }
+    let mut info = fallback_info?;
+    if ptr_addr < 0x10000 || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+        return Some(info);
+    }
+    let raw =
+        unsafe { std::slice::from_raw_parts(ptr_addr as usize as *const u8, byte_len as usize) };
+    if let Ok(Some(words)) = bridge.compile_ps_dual_source_spirv(raw, stage_label) {
+        info.words = words;
+    }
+    Some(info)
+}
+
 struct ParsedD3d12BlendDesc {
     alpha_to_coverage_enable: bool,
     blend_enable: [bool; 8],
@@ -11576,11 +11701,27 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 desc.gs.p_shader_bytecode,
                 desc.gs.bytecode_length,
             );
-            let ps_info = decode_shader_bytecode_or_dxbc(
+            let parsed_blend = parse_d3d12_blend_desc_bytes(&desc.blend_state_bytes);
+            let ps_dual_src = blend_uses_dual_src(
+                &parsed_blend.blend_enable,
+                &parsed_blend.src_blend,
+                &parsed_blend.dst_blend,
+                &parsed_blend.src_blend_alpha,
+                &parsed_blend.dst_blend_alpha,
+                desc.num_render_targets,
+            );
+            let ps_info = maybe_override_ps_dual_source(
                 &obj.bridge,
-                "d3d12_com_ps_dxbc",
+                "d3d12_com_ps_dualsrc",
                 desc.ps.p_shader_bytecode,
                 desc.ps.bytecode_length,
+                ps_dual_src,
+                decode_shader_bytecode_or_dxbc(
+                    &obj.bridge,
+                    "d3d12_com_ps_dxbc",
+                    desc.ps.p_shader_bytecode,
+                    desc.ps.bytecode_length,
+                ),
             );
 
             let vs_bindings = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());
@@ -11614,8 +11755,6 @@ unsafe fn d3d12_dev_create_graphics_pso_impl(
                 back_stencil,
             ) = parse_d3d12_depth_stencil_bytes(&desc.depth_stencil_state_bytes);
             let pso_sample_count = desc.sample_desc.count.max(1);
-
-            let parsed_blend = parse_d3d12_blend_desc_bytes(&desc.blend_state_bytes);
 
             PipelineStateEntry {
                 is_compute: false,
@@ -12108,11 +12247,26 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         ms_bc.p_shader_bytecode,
                         ms_bc.bytecode_length,
                     );
-                    let ps_info = decode_shader_bytecode_or_dxbc(
+                    let ps_dual_src = blend_uses_dual_src(
+                        &blend_enable,
+                        &src_blend,
+                        &dst_blend,
+                        &src_blend_alpha,
+                        &dst_blend_alpha,
+                        num_rts,
+                    );
+                    let ps_info = maybe_override_ps_dual_source(
                         &obj.bridge,
-                        "d3d12_stream_ps",
+                        "d3d12_stream_ps_dualsrc",
                         ps_bc.p_shader_bytecode,
                         ps_bc.bytecode_length,
+                        ps_dual_src,
+                        decode_shader_bytecode_or_dxbc(
+                            &obj.bridge,
+                            "d3d12_stream_ps",
+                            ps_bc.p_shader_bytecode,
+                            ps_bc.bytecode_length,
+                        ),
                     );
                     let bindings = {
                         let ms_b = ms_info.as_ref().map_or(&[][..], |m| m.bindings.as_slice());
@@ -12147,11 +12301,26 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                         gs_bc.p_shader_bytecode,
                         gs_bc.bytecode_length,
                     );
-                    let ps_info = decode_shader_bytecode_or_dxbc(
+                    let ps_dual_src = blend_uses_dual_src(
+                        &blend_enable,
+                        &src_blend,
+                        &dst_blend,
+                        &src_blend_alpha,
+                        &dst_blend_alpha,
+                        num_rts,
+                    );
+                    let ps_info = maybe_override_ps_dual_source(
                         &obj.bridge,
-                        "d3d12_stream_ps",
+                        "d3d12_stream_ps_dualsrc",
                         ps_bc.p_shader_bytecode,
                         ps_bc.bytecode_length,
+                        ps_dual_src,
+                        decode_shader_bytecode_or_dxbc(
+                            &obj.bridge,
+                            "d3d12_stream_ps",
+                            ps_bc.p_shader_bytecode,
+                            ps_bc.bytecode_length,
+                        ),
                     );
                     let (bindings, vs_in) = {
                         let vs_b = vs_info.as_ref().map_or(&[][..], |v| v.bindings.as_slice());

@@ -1041,6 +1041,308 @@ b2_abi_fn!(pub hle_get_icon_info(
     1
 });
 
+b2_abi_fn!(pub hle_get_last_input_info(plii: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(plii) {
+        return 0;
+    }
+    let cb = ptr::read_unaligned(plii.cast::<u32>());
+    if cb < 8 {
+        return 0;
+    }
+    ptr::write_unaligned(plii.cast::<u8>().add(4).cast::<u32>(), 0);
+    1
+});
+
+b2_abi_fn!(pub hle_get_caret_blink_time() -> u32 {
+    530
+});
+
+b2_abi_fn!(pub hle_get_gui_thread_info(id_thread: u32, pgui: *mut c_void) -> i32 {
+    let _ = id_thread;
+    if !is_valid_mut_ptr(pgui) {
+        return 0;
+    }
+    let cb = ptr::read_unaligned(pgui.cast::<u32>());
+    if cb < 4 {
+        return 0;
+    }
+    let len = (cb as usize).min(72);
+    let bytes = std::slice::from_raw_parts_mut(pgui.cast::<u8>(), len);
+    bytes[4..].fill(0);
+    1
+});
+
+b2_abi_fn!(pub hle_get_capture() -> *mut c_void {
+    ptr::null_mut()
+});
+
+b2_abi_fn!(pub hle_get_top_window(h_wnd: *mut c_void) -> *mut c_void {
+    let _ = h_wnd;
+    ptr::null_mut()
+});
+
+b2_abi_fn!(pub hle_set_token_information(
+    token_handle: *mut c_void,
+    info_class: u32,
+    info: *const c_void,
+    info_len: u32,
+) -> i32 {
+    let _ = (token_handle, info_class, info, info_len);
+    1
+});
+
+b2_abi_fn!(pub hle_get_current_package_family_name(
+    length: *mut u32,
+    name: *mut u16,
+) -> i32 {
+    let _ = (length, name);
+    15700 // APPMODEL_ERROR_NO_PACKAGE
+});
+
+b2_abi_fn!(pub hle_get_current_package_path(
+    length: *mut u32,
+    path: *mut u16,
+) -> i32 {
+    let _ = (length, path);
+    15700 // APPMODEL_ERROR_NO_PACKAGE
+});
+
+b2_abi_fn!(pub hle_d3dkmt_open_adapter_from_luid(desc: *mut c_void) -> i32 {
+    let _ = desc;
+    0xC000_0001u32 as i32 // STATUS_UNSUCCESSFUL
+});
+
+b2_abi_fn!(pub hle_d3dkmt_close_adapter(desc: *const c_void) -> i32 {
+    let _ = desc;
+    0 // STATUS_SUCCESS
+});
+
+b2_abi_fn!(pub hle_d3dkmt_query_adapter_info(desc: *mut c_void) -> i32 {
+    let _ = desc;
+    0xC000_00BBu32 as i32 // STATUS_NOT_SUPPORTED
+});
+
+b2_abi_fn!(pub hle_sh_query_user_notification_state(pquns: *mut i32) -> i32 {
+    if !is_valid_mut_ptr(pquns) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pquns, 5); // QUNS_ACCEPTS_NOTIFICATIONS
+    S_OK
+});
+
+b2_abi_fn!(pub hle_play_sound_w(
+    psz_sound: *const u16,
+    hmod: *mut c_void,
+    fdw_sound: u32,
+) -> i32 {
+    let _ = (hmod, fdw_sound);
+    i32::from(psz_sound.is_null())
+});
+
+b2_abi_fn!(pub hle_getenv_s(
+    p_return_value: *mut usize,
+    buffer: *mut u8,
+    number_of_elements: usize,
+    varname: *const u8,
+) -> i32 {
+    let _ = varname;
+    if is_valid_mut_ptr(p_return_value) {
+        ptr::write_unaligned(p_return_value, 0);
+    }
+    if is_valid_mut_ptr(buffer) && number_of_elements > 0 {
+        ptr::write_unaligned(buffer, 0);
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_vk_key_scan_ex_w(ch: u16, dwhkl: *mut c_void) -> i16 {
+    let _ = dwhkl;
+    let c = char::from_u32(u32::from(ch)).unwrap_or('\0');
+    if c.is_ascii_lowercase() {
+        return c.to_ascii_uppercase() as i16;
+    }
+    if c.is_ascii_uppercase() {
+        return (c as i16) | 0x0100;
+    }
+    if c.is_ascii_digit() || matches!(c, ' ' | '\r' | '\t' | '\x08') {
+        return c as i16;
+    }
+    -1
+});
+
+b2_abi_fn!(pub hle_expm1f(x: f32) -> f32 {
+    x.exp_m1()
+});
+
+b2_abi_fn!(pub hle_get_caret_pos(lp_point: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(lp_point) {
+        return 0;
+    }
+    ptr::write_bytes(lp_point.cast::<u8>(), 0, 8);
+    1
+});
+
+b2_abi_fn!(pub hle_set_win_event_hook(
+    event_min: u32,
+    event_max: u32,
+    hmod_dll: *mut c_void,
+    pfn_proc: *mut c_void,
+    id_process: u32,
+    id_thread: u32,
+    dw_flags: u32,
+) -> *mut c_void {
+    let _ = (
+        event_min,
+        event_max,
+        hmod_dll,
+        pfn_proc,
+        id_process,
+        id_thread,
+        dw_flags,
+    );
+    ptr::null_mut()
+});
+
+b2_abi_fn!(pub hle_unhook_win_event(h_hook: *mut c_void) -> i32 {
+    let _ = h_hook;
+    1
+});
+
+b2_abi_fn!(pub hle_wnet_get_connection_w(
+    lp_local_name: *const u16,
+    lp_remote_name: *mut u16,
+    lpn_length: *mut u32,
+) -> u32 {
+    let _ = (lp_local_name, lp_remote_name, lpn_length);
+    2250 // ERROR_NOT_CONNECTED
+});
+
+b2_abi_fn!(pub hle_update_layered_window(
+    h_wnd: *mut c_void,
+    hdc_dst: *mut c_void,
+    ppt_dst: *const c_void,
+    p_size: *const c_void,
+    hdc_src: *mut c_void,
+    ppt_src: *const c_void,
+    cr_key: u32,
+    p_blend: *const c_void,
+    dw_flags: u32,
+) -> i32 {
+    let _ = (
+        h_wnd, hdc_dst, ppt_dst, p_size, hdc_src, ppt_src, cr_key, p_blend, dw_flags,
+    );
+    1
+});
+
+b2_abi_fn!(pub hle_is_hung_app_window(h_wnd: *mut c_void) -> i32 {
+    let _ = h_wnd;
+    0
+});
+
+b2_abi_fn!(pub hle_k32_empty_working_set(h_process: *mut c_void) -> i32 {
+    let _ = h_process;
+    1
+});
+
+b2_abi_fn!(pub hle_hung_window_from_ghost_window(h_wnd_ghost: *mut c_void) -> *mut c_void {
+    h_wnd_ghost
+});
+
+b2_abi_fn!(pub hle_query_unbiased_interrupt_time(out_time: *mut u64) -> i32 {
+    if !is_valid_mut_ptr(out_time) {
+        return 0;
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed_100ns = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos()
+        / 100;
+    ptr::write_unaligned(out_time, elapsed_100ns as u64);
+    1
+});
+
+b2_abi_fn!(pub hle_query_interrupt_time(out_time: *mut u64) -> () {
+    if !is_valid_mut_ptr(out_time) {
+        return;
+    }
+    let _ = hle_query_unbiased_interrupt_time(out_time);
+});
+
+b2_abi_fn!(pub hle_set_process_valid_call_targets(
+    h_process: *mut c_void,
+    virtual_address: *mut c_void,
+    region_size: usize,
+    number_of_offsets: u32,
+    offset_information: *mut c_void,
+) -> i32 {
+    let _ = (
+        h_process,
+        virtual_address,
+        region_size,
+        number_of_offsets,
+        offset_information,
+    );
+    1
+});
+
+b2_abi_fn!(pub hle_sh_do_drag_drop(
+    h_wnd: *mut c_void,
+    pdtobj: *mut c_void,
+    pdsrc: *mut c_void,
+    dw_okeffect: u32,
+    pdw_effect: *mut u32,
+) -> i32 {
+    let _ = (h_wnd, pdtobj, pdsrc, dw_okeffect);
+    if is_valid_mut_ptr(pdw_effect) {
+        ptr::write_unaligned(pdw_effect, 0);
+    }
+    0x0004_0101 // DRAGDROP_S_CANCEL
+});
+
+b2_abi_fn!(pub hle_sh_create_data_object(
+    pidl_folder: *const c_void,
+    cidl: u32,
+    apidl: *const *const c_void,
+    pdt_inner: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    let _ = (pidl_folder, cidl, apidl, pdt_inner, riid);
+    if is_valid_mut_ptr(ppv) {
+        ptr::write_unaligned(ppv, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
+b2_abi_fn!(pub hle_get_window_rgn(h_wnd: *mut c_void, hrgn: *mut c_void) -> i32 {
+    let _ = (h_wnd, hrgn);
+    0 // ERROR (no region)
+});
+
+b2_abi_fn!(pub hle_pt_in_region(hrgn: *mut c_void, x: i32, y: i32) -> i32 {
+    let _ = (hrgn, x, y);
+    0
+});
+
+b2_abi_fn!(pub hle_hit_test_theme_background(
+    h_theme: *mut c_void,
+    hdc: *mut c_void,
+    i_part_id: i32,
+    i_state_id: i32,
+    dw_options: u32,
+    p_rect: *const c_void,
+    hrgn: *mut c_void,
+    pt_test: u64,
+    pw_hit_test_code: *mut u16,
+) -> i32 {
+    let _ = (h_theme, hdc, i_part_id, i_state_id, dw_options, p_rect, hrgn, pt_test);
+    if is_valid_mut_ptr(pw_hit_test_code) {
+        ptr::write_unaligned(pw_hit_test_code, 0); // HTNOWHERE
+    }
+    S_OK
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -1218,6 +1520,60 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             hle_set_thread_dpi_awareness_context as *const () as usize
         }
         ("user32.dll", "GetIconInfo") => hle_get_icon_info as *const () as usize,
+        ("user32.dll", "GetLastInputInfo") => hle_get_last_input_info as *const () as usize,
+        ("user32.dll", "GetCaretBlinkTime") => hle_get_caret_blink_time as *const () as usize,
+        ("user32.dll", "GetGUIThreadInfo") => hle_get_gui_thread_info as *const () as usize,
+        ("user32.dll", "GetCapture") => hle_get_capture as *const () as usize,
+        ("user32.dll", "GetTopWindow") => hle_get_top_window as *const () as usize,
+        ("advapi32.dll", "SetTokenInformation") => hle_set_token_information as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentPackageFamilyName") => {
+            hle_get_current_package_family_name as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "GetCurrentPackagePath") => {
+            hle_get_current_package_path as *const () as usize
+        }
+        ("gdi32.dll", "D3DKMTOpenAdapterFromLuid") => {
+            hle_d3dkmt_open_adapter_from_luid as *const () as usize
+        }
+        ("gdi32.dll", "D3DKMTCloseAdapter") => hle_d3dkmt_close_adapter as *const () as usize,
+        ("gdi32.dll", "D3DKMTQueryAdapterInfo") => {
+            hle_d3dkmt_query_adapter_info as *const () as usize
+        }
+        ("shell32.dll", "SHQueryUserNotificationState") => {
+            hle_sh_query_user_notification_state as *const () as usize
+        }
+        ("winmm.dll", "PlaySoundW") => hle_play_sound_w as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "getenv_s") => hle_getenv_s as *const () as usize,
+        ("user32.dll", "VkKeyScanExW") => hle_vk_key_scan_ex_w as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "expm1f") => hle_expm1f as *const () as usize,
+        ("user32.dll", "GetCaretPos") => hle_get_caret_pos as *const () as usize,
+        ("user32.dll", "SetWinEventHook") => hle_set_win_event_hook as *const () as usize,
+        ("user32.dll", "UnhookWinEvent") => hle_unhook_win_event as *const () as usize,
+        ("mpr.dll", "WNetGetConnectionW") => hle_wnet_get_connection_w as *const () as usize,
+        ("user32.dll", "UpdateLayeredWindow") => hle_update_layered_window as *const () as usize,
+        ("user32.dll", "IsHungAppWindow") => hle_is_hung_app_window as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "K32EmptyWorkingSet") => {
+            hle_k32_empty_working_set as *const () as usize
+        }
+        ("user32.dll", "HungWindowFromGhostWindow") => {
+            hle_hung_window_from_ghost_window as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryUnbiasedInterruptTime") => {
+            hle_query_unbiased_interrupt_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "QueryInterruptTime") => {
+            hle_query_interrupt_time as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "SetProcessValidCallTargets") => {
+            hle_set_process_valid_call_targets as *const () as usize
+        }
+        ("shell32.dll", "SHDoDragDrop") => hle_sh_do_drag_drop as *const () as usize,
+        ("shell32.dll", "SHCreateDataObject") => hle_sh_create_data_object as *const () as usize,
+        ("user32.dll", "GetWindowRgn") => hle_get_window_rgn as *const () as usize,
+        ("gdi32.dll", "PtInRegion") => hle_pt_in_region as *const () as usize,
+        ("uxtheme.dll", "HitTestThemeBackground") => {
+            hle_hit_test_theme_background as *const () as usize
+        }
         _ => return None,
     };
     Some(addr as u64)
@@ -1307,6 +1663,38 @@ mod tests {
             ("user32.dll", "GetThreadDpiAwarenessContext"),
             ("user32.dll", "SetThreadDpiAwarenessContext"),
             ("user32.dll", "GetIconInfo"),
+            ("user32.dll", "GetLastInputInfo"),
+            ("user32.dll", "GetCaretBlinkTime"),
+            ("user32.dll", "GetGUIThreadInfo"),
+            ("user32.dll", "GetCapture"),
+            ("user32.dll", "GetTopWindow"),
+            ("advapi32.dll", "SetTokenInformation"),
+            ("kernel32.dll", "GetCurrentPackageFamilyName"),
+            ("kernel32.dll", "GetCurrentPackagePath"),
+            ("gdi32.dll", "D3DKMTOpenAdapterFromLuid"),
+            ("gdi32.dll", "D3DKMTCloseAdapter"),
+            ("gdi32.dll", "D3DKMTQueryAdapterInfo"),
+            ("shell32.dll", "SHQueryUserNotificationState"),
+            ("winmm.dll", "PlaySoundW"),
+            ("ucrtbase.dll", "getenv_s"),
+            ("user32.dll", "VkKeyScanExW"),
+            ("ucrtbase.dll", "expm1f"),
+            ("user32.dll", "GetCaretPos"),
+            ("user32.dll", "SetWinEventHook"),
+            ("user32.dll", "UnhookWinEvent"),
+            ("mpr.dll", "WNetGetConnectionW"),
+            ("user32.dll", "UpdateLayeredWindow"),
+            ("user32.dll", "IsHungAppWindow"),
+            ("kernel32.dll", "K32EmptyWorkingSet"),
+            ("user32.dll", "HungWindowFromGhostWindow"),
+            ("kernel32.dll", "QueryUnbiasedInterruptTime"),
+            ("kernel32.dll", "QueryInterruptTime"),
+            ("kernel32.dll", "SetProcessValidCallTargets"),
+            ("shell32.dll", "SHDoDragDrop"),
+            ("shell32.dll", "SHCreateDataObject"),
+            ("user32.dll", "GetWindowRgn"),
+            ("gdi32.dll", "PtInRegion"),
+            ("uxtheme.dll", "HitTestThemeBackground"),
         ];
         for (dll, sym) in pairs {
             assert_eq!(
