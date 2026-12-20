@@ -82,6 +82,12 @@ pub(super) const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
 pub(super) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: u32 = 4;
 pub(super) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;
 pub(super) const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
+pub(super) const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
+pub const VK_RESOLVE_MODE_NONE: u32 = 0;
+pub const VK_RESOLVE_MODE_SAMPLE_ZERO_BIT: u32 = 0x0000_0001;
+pub const VK_RESOLVE_MODE_AVERAGE_BIT: u32 = 0x0000_0002;
+pub const VK_RESOLVE_MODE_MIN_BIT: u32 = 0x0000_0004;
+pub const VK_RESOLVE_MODE_MAX_BIT: u32 = 0x0000_0008;
 pub(super) const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 pub(super) const VK_SHADER_STAGE_GEOMETRY_BIT: VkFlags = 0x0000_0008;
 pub(super) const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
@@ -941,6 +947,36 @@ pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {
         7 => 6, // INCREMENT_AND_WRAP
         8 => 7, // DECREMENT_AND_WRAP
         _ => 0, // KEEP
+    }
+}
+
+/// Maps a [`super::types::D3d12ExecResolveMode`] to a supported Vulkan `VkResolveModeFlagBits`
+/// value, falling back to `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT` when the requested mode is not
+/// advertised in `supported_mask`.
+#[must_use]
+pub const fn d3d12_resolve_mode_to_vk(
+    mode: super::types::D3d12ExecResolveMode,
+    supported_mask: u32,
+) -> u32 {
+    let desired = match mode {
+        super::types::D3d12ExecResolveMode::Min => VK_RESOLVE_MODE_MIN_BIT,
+        super::types::D3d12ExecResolveMode::Max => VK_RESOLVE_MODE_MAX_BIT,
+        super::types::D3d12ExecResolveMode::Average => VK_RESOLVE_MODE_AVERAGE_BIT,
+        super::types::D3d12ExecResolveMode::Decompress
+        | super::types::D3d12ExecResolveMode::SampleZero => VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+    };
+    if (supported_mask & desired) != 0 {
+        desired
+    } else if (supported_mask & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) != 0 {
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+    } else if (supported_mask & VK_RESOLVE_MODE_AVERAGE_BIT) != 0 {
+        VK_RESOLVE_MODE_AVERAGE_BIT
+    } else if (supported_mask & VK_RESOLVE_MODE_MIN_BIT) != 0 {
+        VK_RESOLVE_MODE_MIN_BIT
+    } else if (supported_mask & VK_RESOLVE_MODE_MAX_BIT) != 0 {
+        VK_RESOLVE_MODE_MAX_BIT
+    } else {
+        VK_RESOLVE_MODE_NONE
     }
 }
 
@@ -1858,6 +1894,12 @@ mod vk14_abi_audit_tests {
         assert_eq!(VK_ACCESS_SHADER_WRITE_BIT, 0x40);
         assert_eq!(VK_ACCESS_UNIFORM_READ_BIT, 0x8);
         assert_eq!(VK_ATTACHMENT_LOAD_OP_LOAD, 0);
+        assert_eq!(VK_ATTACHMENT_LOAD_OP_DONT_CARE, 2);
+        assert_eq!(VK_RESOLVE_MODE_NONE, 0);
+        assert_eq!(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 1);
+        assert_eq!(VK_RESOLVE_MODE_AVERAGE_BIT, 2);
+        assert_eq!(VK_RESOLVE_MODE_MIN_BIT, 4);
+        assert_eq!(VK_RESOLVE_MODE_MAX_BIT, 8);
         assert_eq!(VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, 1000287003);
         assert_eq!(
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
@@ -2270,6 +2312,50 @@ mod vk14_abi_audit_tests {
         assert_eq!(d3d12_stencil_op_to_vk(6), 5);
         assert_eq!(d3d12_stencil_op_to_vk(7), 6);
         assert_eq!(d3d12_stencil_op_to_vk(8), 7);
+        let all_modes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            | VK_RESOLVE_MODE_AVERAGE_BIT
+            | VK_RESOLVE_MODE_MIN_BIT
+            | VK_RESOLVE_MODE_MAX_BIT;
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(
+                crate::d3d12_vk_exec::D3d12ExecResolveMode::SampleZero,
+                all_modes
+            ),
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(
+                crate::d3d12_vk_exec::D3d12ExecResolveMode::Decompress,
+                all_modes
+            ),
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(
+                crate::d3d12_vk_exec::D3d12ExecResolveMode::Average,
+                all_modes
+            ),
+            VK_RESOLVE_MODE_AVERAGE_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(crate::d3d12_vk_exec::D3d12ExecResolveMode::Min, all_modes),
+            VK_RESOLVE_MODE_MIN_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(crate::d3d12_vk_exec::D3d12ExecResolveMode::Max, all_modes),
+            VK_RESOLVE_MODE_MAX_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(
+                crate::d3d12_vk_exec::D3d12ExecResolveMode::Average,
+                VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            ),
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+        );
+        assert_eq!(
+            d3d12_resolve_mode_to_vk(crate::d3d12_vk_exec::D3d12ExecResolveMode::Min, 0),
+            VK_RESOLVE_MODE_NONE
+        );
         assert_eq!(d3d12_address_to_vk(1), 0);
         assert_eq!(d3d12_address_to_vk(2), 1);
         assert_eq!(d3d12_address_to_vk(3), 2);

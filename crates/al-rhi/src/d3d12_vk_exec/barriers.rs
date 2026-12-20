@@ -450,6 +450,19 @@ pub(super) fn transition_image_layout_for_queue(
     *vk_barriers += 1;
 }
 
+#[inline]
+fn barrier_covers_full_image(
+    range: &Sync2SubresourceRange,
+    mip_levels: u32,
+    array_layers: u32,
+) -> bool {
+    let full_mips = range.base_mip_level == 0
+        && (range.level_count == u32::MAX || range.level_count >= mip_levels.max(1));
+    let full_layers = range.base_array_layer == 0
+        && (range.layer_count == u32::MAX || range.layer_count >= array_layers.max(1));
+    full_mips && full_layers
+}
+
 /// Reconciles a translated enhanced image barrier against the executor's tracked
 /// layout and pending-write masks, preserving prior stage/access visibility when
 /// advancing from an earlier auto-transitioned layout.
@@ -1239,7 +1252,13 @@ impl D3d12VkExecutor {
         for ib in &batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    img.current_layout = ib.new_layout.0;
+                    if barrier_covers_full_image(
+                        &ib.subresource_range,
+                        img.mip_levels,
+                        img.array_layers,
+                    ) {
+                        img.current_layout = ib.new_layout.0;
+                    }
                 }
             }
         }
@@ -1369,7 +1388,13 @@ impl D3d12VkExecutor {
         for ib in &batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    img.current_layout = ib.new_layout.0;
+                    if barrier_covers_full_image(
+                        &ib.subresource_range,
+                        img.mip_levels,
+                        img.array_layers,
+                    ) {
+                        img.current_layout = ib.new_layout.0;
+                    }
                 }
             }
         }
@@ -1405,7 +1430,13 @@ impl D3d12VkExecutor {
         for ib in &batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    img.current_layout = ib.new_layout.0;
+                    if barrier_covers_full_image(
+                        &ib.subresource_range,
+                        img.mip_levels,
+                        img.array_layers,
+                    ) {
+                        img.current_layout = ib.new_layout.0;
+                    }
                 }
             }
         }

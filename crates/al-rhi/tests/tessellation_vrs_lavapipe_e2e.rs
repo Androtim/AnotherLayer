@@ -812,6 +812,7 @@ fn tessellation_validation_rejects_incomplete_stages_and_vrs_plus_conservative_r
             domain_spirv: None,
             patch_control_points: 3,
             conservative_raster: D3d12ExecConservativeRasterMode::Off,
+            ..Default::default()
         },
     );
     let err = exec

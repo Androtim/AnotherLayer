@@ -513,6 +513,22 @@ pub struct D3d12ExecGraphicsPsoExt {
     /// (`D3D_PRIMITIVE_TOPOLOGY_*_CONTROL_POINT_PATCHLIST`, `33..=64`) or defaults to `3`.
     pub patch_control_points: u32,
     pub conservative_raster: D3d12ExecConservativeRasterMode,
+    /// Optional per-sample MSAA fragment shading (`VkPipelineMultisampleStateCreateInfo::sampleShadingEnable`).
+    pub sample_shading_enable: bool,
+    /// Fraction in `[0.0, 1.0]` of samples shaded per fragment when `sample_shading_enable` is true.
+    pub min_sample_shading: f32,
+}
+
+/// Depth/stencil and color MSAA resolve mode mapped from `D3D12_RESOLVE_MODE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum D3d12ExecResolveMode {
+    Decompress = 0,
+    Min = 1,
+    Max = 2,
+    #[default]
+    Average = 3,
+    SampleZero = 4,
 }
 
 impl D3d12ExecGraphicsPsoExt {
@@ -532,6 +548,13 @@ impl D3d12ExecGraphicsPsoExt {
     #[must_use]
     pub const fn with_conservative_raster(mut self, mode: D3d12ExecConservativeRasterMode) -> Self {
         self.conservative_raster = mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sample_shading(mut self, enable: bool, min_sample_shading: f32) -> Self {
+        self.sample_shading_enable = enable;
+        self.min_sample_shading = min_sample_shading;
         self
     }
 }
@@ -1188,6 +1211,32 @@ pub enum D3d12ExecCommand {
         src_array_slice: u32,
         src_offset: [u32; 2],
         extent: [u32; 2],
+    },
+    /// Extended `ResolveSubresourceRegion` carrying an explicit `D3d12ExecResolveMode`
+    /// for MSAA depth/stencil resolves (`VK_KHR_depth_stencil_resolve` / Vulkan 1.2 core)
+    /// as well as color resolves.
+    ResolveSubresourceRegion {
+        dst_id: u64,
+        dst_mip: u32,
+        dst_array_slice: u32,
+        dst_offset: [u32; 2],
+        src_id: u64,
+        src_mip: u32,
+        src_array_slice: u32,
+        src_offset: [u32; 2],
+        extent: [u32; 2],
+        mode: D3d12ExecResolveMode,
+    },
+    /// Hints that the specified subresource range's prior contents are discarded
+    /// (`ID3D12GraphicsCommandList::DiscardResource`). Uses `VK_ATTACHMENT_LOAD_OP_DONT_CARE`
+    /// on the next rendering pass and per-subresource `UNDEFINED` layout invalidation without
+    /// modifying live adjacent mips or array slices.
+    DiscardResource {
+        resource_id: u64,
+        mip_slice: u32,
+        mip_count: u32,
+        first_array_slice: u32,
+        array_count: u32,
     },
     SetRenderTargets {
         rtvs: Vec<D3d12ExecRenderTarget>,

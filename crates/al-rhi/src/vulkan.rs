@@ -222,6 +222,20 @@ pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EX
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationDepthClipStateCreateInfoEXT.html
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT: u32 =
     1_000_102_001;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthStencilResolveProperties.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: u32 =
+    1_000_199_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkResolveModeFlagBits.html
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_RESOLVE_MODE_NONE: u32 = 0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_RESOLVE_MODE_SAMPLE_ZERO_BIT: u32 = 0x0000_0001;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_RESOLVE_MODE_AVERAGE_BIT: u32 = 0x0000_0002;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_RESOLVE_MODE_MIN_BIT: u32 = 0x0000_0004;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const VK_RESOLVE_MODE_MAX_BIT: u32 = 0x0000_0008;
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceType.html
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -807,11 +821,23 @@ pub(crate) struct VkPipelineRasterizationDepthClipStateCreateInfoEXT {
     pub(crate) depth_clip_enable: VkBool32,
 }
 
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthStencilResolveProperties.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceDepthStencilResolveProperties {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) supported_depth_resolve_modes: u32,
+    pub(crate) supported_stencil_resolve_modes: u32,
+    pub(crate) independent_resolve_none: VkBool32,
+    pub(crate) independent_resolve: VkBool32,
+}
+
 const _: () = assert!(size_of::<VkPipelineTessellationStateCreateInfo>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>() == 32);
 const _: () = assert!(size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>() == 56);
 const _: () = assert!(size_of::<VkPhysicalDeviceDepthClipEnableFeaturesEXT>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationDepthClipStateCreateInfoEXT>() == 24);
+const _: () = assert!(size_of::<VkPhysicalDeviceDepthStencilResolveProperties>() == 32);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
@@ -1859,6 +1885,12 @@ pub struct VulkanAdapterInfo {
     pub conservative_raster_max_extra_overestimation_bits: u32,
     pub depth_clamp: bool,
     pub depth_clip_enable: bool,
+    pub fill_mode_non_solid: bool,
+    pub sample_rate_shading: bool,
+    pub supported_depth_resolve_modes: u32,
+    pub supported_stencil_resolve_modes: u32,
+    pub depth_stencil_independent_resolve_none: bool,
+    pub depth_stencil_independent_resolve: bool,
     pub custom_border_color: bool,
     pub max_custom_border_color_samplers: u32,
     pub compute_shader_derivatives_quads: bool,
@@ -2118,9 +2150,12 @@ pub(crate) fn inspect_physical_device(
 
     // Subgroup size properties are only filled in when the driver supports them; zero means
     // "not reported" (e.g. no VK_EXT_subgroup_size_control).
+    let mut ds_resolve_props: VkPhysicalDeviceDepthStencilResolveProperties = unsafe { zeroed() };
+    ds_resolve_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
     let mut cons_props: VkPhysicalDeviceConservativeRasterizationPropertiesEXT =
         unsafe { zeroed() };
     cons_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONSERVATIVE_RASTERIZATION_PROPERTIES_EXT;
+    cons_props.p_next = (&raw mut ds_resolve_props).cast();
     let mut border_props: VkPhysicalDeviceCustomBorderColorPropertiesEXT = unsafe { zeroed() };
     border_props.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
     border_props.p_next = (&raw mut cons_props).cast();
@@ -2302,6 +2337,8 @@ pub(crate) fn inspect_physical_device(
     let depth_clamp = feats2.features.features[11] == VK_TRUE;
     let depth_clip_enable =
         has_ext("VK_EXT_depth_clip_enable") && depth_clip_feats.depth_clip_enable == VK_TRUE;
+    let fill_mode_non_solid = feats2.features.features[13] == VK_TRUE;
+    let sample_rate_shading = feats2.features.features[6] == VK_TRUE;
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
     let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
@@ -2515,6 +2552,13 @@ pub(crate) fn inspect_physical_device(
         conservative_raster_max_extra_overestimation_bits,
         depth_clamp,
         depth_clip_enable,
+        fill_mode_non_solid,
+        sample_rate_shading,
+        supported_depth_resolve_modes: ds_resolve_props.supported_depth_resolve_modes,
+        supported_stencil_resolve_modes: ds_resolve_props.supported_stencil_resolve_modes,
+        depth_stencil_independent_resolve_none: ds_resolve_props.independent_resolve_none
+            == VK_TRUE,
+        depth_stencil_independent_resolve: ds_resolve_props.independent_resolve == VK_TRUE,
         custom_border_color,
         max_custom_border_color_samplers,
         compute_shader_derivatives_quads,
@@ -2726,6 +2770,8 @@ pub struct VulkanDevice {
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
+    fill_mode_non_solid_enabled: bool,
+    sample_rate_shading_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -2838,6 +2884,8 @@ struct InitializedDevice {
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
+    fill_mode_non_solid_enabled: bool,
+    sample_rate_shading_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -3016,6 +3064,8 @@ impl VulkanDevice {
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
+            fill_mode_non_solid_enabled,
+            sample_rate_shading_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3115,6 +3165,8 @@ impl VulkanDevice {
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
+            fill_mode_non_solid_enabled,
+            sample_rate_shading_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3497,6 +3549,7 @@ impl VulkanDevice {
             3,  // independentBlend
             4,  // geometryShader
             5,  // tessellationShader
+            6,  // sampleRateShading
             7,  // dualSrcBlend
             9,  // multiDrawIndirect
             10, // drawIndirectFirstInstance
@@ -3541,6 +3594,8 @@ impl VulkanDevice {
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
         let depth_clamp_enabled = feats2_enable.features.features[11] != 0;
         let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
+        let fill_mode_non_solid_enabled = feats2_enable.features.features[13] != 0;
+        let sample_rate_shading_enabled = feats2_enable.features.features[6] != 0;
         let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
         let shader_int16_enabled = feats2_enable.features.features[41] != 0;
@@ -3687,6 +3742,8 @@ impl VulkanDevice {
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
+            fill_mode_non_solid_enabled,
+            sample_rate_shading_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3835,6 +3892,36 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_depth_clip_enable(&self) -> bool {
         self.depth_clip_enable_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_fill_mode_non_solid(&self) -> bool {
+        self.fill_mode_non_solid_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_sample_rate_shading(&self) -> bool {
+        self.sample_rate_shading_enabled
+    }
+
+    #[must_use]
+    pub const fn supported_depth_resolve_modes(&self) -> u32 {
+        self.adapter_info.supported_depth_resolve_modes
+    }
+
+    #[must_use]
+    pub const fn supported_stencil_resolve_modes(&self) -> u32 {
+        self.adapter_info.supported_stencil_resolve_modes
+    }
+
+    #[must_use]
+    pub const fn supports_depth_stencil_independent_resolve_none(&self) -> bool {
+        self.adapter_info.depth_stencil_independent_resolve_none
+    }
+
+    #[must_use]
+    pub const fn supports_depth_stencil_independent_resolve(&self) -> bool {
+        self.adapter_info.depth_stencil_independent_resolve
     }
 
     #[must_use]
@@ -6568,6 +6655,47 @@ mod vk14_abi_audit_tests {
             ),
             20
         );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES,
+            1_000_199_000
+        );
+        assert_eq!(
+            size_of::<VkPhysicalDeviceDepthStencilResolveProperties>(),
+            32
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceDepthStencilResolveProperties,
+                supported_depth_resolve_modes
+            ),
+            16
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceDepthStencilResolveProperties,
+                supported_stencil_resolve_modes
+            ),
+            20
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceDepthStencilResolveProperties,
+                independent_resolve_none
+            ),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceDepthStencilResolveProperties,
+                independent_resolve
+            ),
+            28
+        );
+        assert_eq!(VK_RESOLVE_MODE_NONE, 0);
+        assert_eq!(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT, 1);
+        assert_eq!(VK_RESOLVE_MODE_AVERAGE_BIT, 2);
+        assert_eq!(VK_RESOLVE_MODE_MIN_BIT, 4);
+        assert_eq!(VK_RESOLVE_MODE_MAX_BIT, 8);
         assert_eq!(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
             23

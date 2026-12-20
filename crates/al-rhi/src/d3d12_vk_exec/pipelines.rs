@@ -139,6 +139,8 @@ pub(super) struct ExecGfxPsoCompiler {
     pub conservative_raster_supported: bool,
     pub depth_clamp_supported: bool,
     pub depth_clip_enable_supported: bool,
+    pub fill_mode_non_solid_supported: bool,
+    pub sample_rate_shading_supported: bool,
 }
 
 // SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
@@ -165,6 +167,8 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.conservative_raster_supported,
             self.depth_clamp_supported,
             self.depth_clip_enable_supported,
+            self.fill_mode_non_solid_supported,
+            self.sample_rate_shading_supported,
             &desc.spec,
             &desc.ext,
             desc.pipe_layout,
@@ -398,6 +402,8 @@ pub(super) fn gfx_pipeline_prewarm_key(
     }
     data.extend_from_slice(&ext.patch_control_points.to_le_bytes());
     data.extend_from_slice(&(ext.conservative_raster as u32).to_le_bytes());
+    data.push(u8::from(ext.sample_shading_enable));
+    data.extend_from_slice(&ext.min_sample_shading.to_bits().to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -445,6 +451,8 @@ fn compile_graphics_pipeline_raw(
     conservative_raster_supported: bool,
     depth_clamp_supported: bool,
     depth_clip_enable_supported: bool,
+    fill_mode_non_solid_supported: bool,
+    sample_rate_shading_supported: bool,
     spec: &D3d12ExecGraphicsPsoSpec,
     ext: &D3d12ExecGraphicsPsoExt,
     pipe_layout: VkPipelineLayout,
@@ -563,7 +571,7 @@ fn compile_graphics_pipeline_raw(
         flags: 0,
         depth_clamp_enable: u32::from(depth_clamp_supported && spec.depth_clamp_enable),
         rasterizer_discard_enable: 0,
-        polygon_mode: if spec.fill_mode == 2 {
+        polygon_mode: if spec.fill_mode == 2 && fill_mode_non_solid_supported {
             VK_POLYGON_MODE_LINE
         } else {
             VK_POLYGON_MODE_FILL
@@ -592,8 +600,14 @@ fn compile_graphics_pipeline_raw(
         p_next: ptr::null(),
         flags: 0,
         rasterization_samples: raster_samples,
-        sample_shading_enable: 0,
-        min_sample_shading: 1.0,
+        sample_shading_enable: u32::from(
+            sample_rate_shading_supported && raster_samples > 1 && ext.sample_shading_enable,
+        ),
+        min_sample_shading: if ext.sample_shading_enable {
+            ext.min_sample_shading.clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
         p_sample_mask: ptr::null(),
         alpha_to_coverage_enable: u32::from(spec.alpha_to_coverage_enable),
         alpha_to_one_enable: 0,
@@ -1398,6 +1412,8 @@ impl D3d12VkExecutor {
                     self.vk_dev.supports_conservative_rasterization(),
                     self.vk_dev.supports_depth_clamp(),
                     self.vk_dev.supports_depth_clip_enable(),
+                    self.vk_dev.supports_fill_mode_non_solid(),
+                    self.vk_dev.supports_sample_rate_shading(),
                     &pso_data.spec,
                     &pso_data.ext,
                     pipe_layout,
@@ -1430,6 +1446,8 @@ impl D3d12VkExecutor {
                 self.vk_dev.supports_conservative_rasterization(),
                 self.vk_dev.supports_depth_clamp(),
                 self.vk_dev.supports_depth_clip_enable(),
+                self.vk_dev.supports_fill_mode_non_solid(),
+                self.vk_dev.supports_sample_rate_shading(),
                 &pso_data.spec,
                 &pso_data.ext,
                 pipe_layout,

@@ -30,9 +30,11 @@ pub use descriptors::{
     extract_storage_image_kinds_into, validate_spirv_declared_bindings, StorageImageScalarKind,
 };
 pub use ffi::{
-    d3d12_patch_topology_control_points, d3d12_shading_rate_combiner_to_vk,
-    d3d12_shading_rate_enum_to_size, d3d12_shading_rate_to_vk_extent,
-    resolve_tessellation_patch_control_points,
+    d3d12_patch_topology_control_points, d3d12_resolve_mode_to_vk,
+    d3d12_shading_rate_combiner_to_vk, d3d12_shading_rate_enum_to_size,
+    d3d12_shading_rate_to_vk_extent, resolve_tessellation_patch_control_points,
+    VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_MIN_BIT,
+    VK_RESOLVE_MODE_NONE, VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
 };
 pub use memory::enumerate_region_tile_indices;
 pub use rt::{
@@ -56,8 +58,8 @@ pub use types::{
     D3d12ExecEnhancedBarrier, D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
     D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoExt, D3d12ExecGraphicsPsoSpec,
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget,
-    D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
-    D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
+    D3d12ExecResolveMode, D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind,
+    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecRtAabbGeomSpec, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec, D3d12ExecRtHitGroupSpec,
     D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
     D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc,
@@ -264,6 +266,8 @@ impl D3d12VkExecutor {
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
             depth_clamp_supported: vk_dev.supports_depth_clamp(),
             depth_clip_enable_supported: vk_dev.supports_depth_clip_enable(),
+            fill_mode_non_solid_supported: vk_dev.supports_fill_mode_non_solid(),
+            sample_rate_shading_supported: vk_dev.supports_sample_rate_shading(),
         });
         let prewarmer = Arc::new(PsoPrewarmer::new(
             prewarm_compiler,

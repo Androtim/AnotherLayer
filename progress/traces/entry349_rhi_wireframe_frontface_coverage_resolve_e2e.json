@@ -1,0 +1,97 @@
+{
+  "entry": 349,
+  "title": "RHI wireframe fillModeNonSolid gating, sampleRateShading enablement, VK_KHR_depth_stencil_resolve MSAA depth resolve, subresource DiscardResource isolation, and live GPU E2E tests",
+  "base_commit": "fb31162",
+  "branch": "entry349-rhi-wireframe-frontface-coverage-resolve-e2e",
+  "changes": [
+    {
+      "path": "crates/al-rhi/src/vulkan.rs",
+      "summary": "Enabled core feature index 6 (sampleRateShading), tracked fill_mode_non_solid and sample_rate_shading on VulkanAdapterInfo and VulkanDevice, queried VkPhysicalDeviceDepthStencilResolveProperties (Vulkan 1.2 core, compile-time 32-byte layout and field offset assertions), and exposed supports_fill_mode_non_solid(), supports_sample_rate_shading(), supported_depth_resolve_modes(), supported_stencil_resolve_modes(), supports_depth_stencil_independent_resolve_none(), and supports_depth_stencil_independent_resolve() accessors."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+      "summary": "Added D3d12ExecResolveMode enum (Decompress, Min, Max, Average, SampleZero), optional sample_shading_enable and min_sample_shading fields with with_sample_shading() on D3d12ExecGraphicsPsoExt, D3d12ExecCommand::ResolveSubresourceRegion carrying an explicit resolve mode, and D3d12ExecCommand::DiscardResource for subresource-scoped discard hints."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+      "summary": "Added VK_ATTACHMENT_LOAD_OP_DONT_CARE, public VK_RESOLVE_MODE_* constants, and d3d12_resolve_mode_to_vk() with unit tests covering all modes and unsupported fallback."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+      "summary": "Plumbed fill_mode_non_solid_supported and sample_rate_shading_supported through ExecGfxPsoCompiler and compile_graphics_pipeline_raw, gated VK_POLYGON_MODE_LINE on fillModeNonSolid support, wired opt-in per-sample shading (gated on sampleRateShading and raster_samples > 1), and included sample_shading_enable/min_sample_shading in gfx_pipeline_prewarm_key."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/barriers.rs",
+      "summary": "Added barrier_covers_full_image() so partial-subresource EnhancedBarriers (such as single-slice DISCARD transitions) no longer overwrite whole-image current_layout tracking for live adjacent slices or mip levels."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "summary": "Implemented MSAA depth/stencil resolve via dynamic rendering (vkCmdBeginRendering/vkCmdEndRendering with VkRenderingAttachmentInfo.resolve_mode) in record_resolve_subresource_with_mode(), wired D3d12ExecCommand::ResolveSubresourceRegion, and implemented subresource-scoped D3d12ExecCommand::DiscardResource using pending_discards (VK_ATTACHMENT_LOAD_OP_DONT_CARE on next rendering pass, selective clear drop, per-subresource UNDEFINED barrier preserving sibling pending writes)."
+    },
+    {
+      "path": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "summary": "Re-exported D3d12ExecResolveMode, d3d12_resolve_mode_to_vk, and VK_RESOLVE_MODE_* constants, and wired fill_mode_non_solid_supported and sample_rate_shading_supported into ExecGfxPsoCompiler construction."
+    },
+    {
+      "path": "crates/al-rhi/tests/tessellation_vrs_lavapipe_e2e.rs",
+      "summary": "Updated D3d12ExecGraphicsPsoExt literal to use ..Default::default() for the new optional sample shading fields."
+    },
+    {
+      "path": "crates/al-rhi/tests/entry349_wireframe_alpha2cov_depth_resolve_e2e.rs",
+      "summary": "Added 3 live Vulkan GPU E2E tests (with graceful CI skips when adapters or required features are absent) covering wireframe vs solid fill, two-sided FrontFacing + Flat (nointerpolation) + front/back stencil ops (KEEP/REPLACE/INCR_SAT/DECR_SAT), and MSAA 4x AlphaToCoverage + sampleRateShading PSO execution + depth resolve modes (SAMPLE_ZERO/MIN/MAX/AVERAGE) + DiscardResource and partial EnhancedBarriers subresource isolation."
+    }
+  ],
+  "audit_findings": {
+    "fill_mode_non_solid": "Fixed: feature index 13 was enabled in vulkan.rs, but lacked a VulkanDevice accessor and pipelines.rs emitted VK_POLYGON_MODE_LINE unconditionally without gating on fillModeNonSolid support.",
+    "sample_rate_shading": "Fixed: core feature index 6 (sampleRateShading) was missing from CORE_D3D12_FEATURE_INDICES, and pipelines.rs hardcoded sample_shading_enable = 0. Enabled feature index 6 and wired opt-in sample_shading_enable/min_sample_shading on D3d12ExecGraphicsPsoExt (default false to match D3D12 and avoid Mesa llvmpipe sampleShadingEnable+alphaToCoverage quirk).",
+    "vk_khr_depth_stencil_resolve": "Fixed: VkPhysicalDeviceDepthStencilResolveProperties was not queried and record_resolve_subresource() returned early for MSAA depth/stencil resolves. Added full property query, D3d12ExecResolveMode, ResolveSubresourceRegion, and live dynamic-rendering depth/stencil resolve.",
+    "alpha_to_coverage_enable": "Verified already wired in pipelines.rs and D3d12ExecGraphicsPsoSpec::with_alpha_to_coverage(); confirmed exact fractional 4x coverage on both RTX 4060 Ti ([127, 127, 127, 191]) and Mesa Lavapipe ([128, 128, 128, 192]).",
+    "discard_resource_and_partial_barriers": "Fixed: D3d12ExecCommand::DiscardResource did not exist and barriers.rs overwrote whole-image current_layout on single-subresource EnhancedBarriers. Added subresource-scoped DiscardResource with LOAD_OP_DONT_CARE tracking and full-image coverage guards in barriers.rs.",
+    "follow_up_outside_scope": "SM5 dxbc.rs in crates/al-shader does not yet lower SV_IsFrontFace to BuiltIn FrontFacing (unlike dxil.rs); kept strictly outside crates/al-rhi ownership and noted for a follow-up shader entry."
+  },
+  "verification": {
+    "fmt_check": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check)",
+    "clippy": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings)",
+    "windows_rtx_4060_ti_full_al_rhi": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "features": {
+        "fill_mode_non_solid": true,
+        "sample_rate_shading": true,
+        "supported_depth_resolve_modes": "0x2f",
+        "supported_stencil_resolve_modes": "0x2d",
+        "depth_stencil_independent_resolve_none": true,
+        "depth_stencil_independent_resolve": true
+      },
+      "passed": 403,
+      "failed": 0,
+      "ignored": 0,
+      "suites": 27,
+      "entry349_details": {
+        "wireframe_vs_solid": "solid_green=1600 wire_red=197 (hollow interior exact black, all 4 edges + shared diagonal hit)",
+        "two_sided_frontface_flat_stencil": "left=[0, 255, 102, 255], center=[255, 0, 204, 255], right=[255, 0, 204, 255]; stencil probes: left==2 yellow, center==1 black, right==0 cyan, top REPLACE==7 white",
+        "msaa_a2c_depth_resolve_discard": "a2c=([0,0,0,255],[127,127,127,191],[255,255,255,255]); ds=(sz=0.250, min=0.25, max=0.8, avg=0.52500004); discard=isolated (rendered + pending-clear + partial EnhancedBarriers)"
+      }
+    },
+    "wsl_mesa_lavapipe_entry349": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "features": {
+        "fill_mode_non_solid": true,
+        "sample_rate_shading": true,
+        "supported_depth_resolve_modes": "0x1",
+        "supported_stencil_resolve_modes": "0x1",
+        "depth_stencil_independent_resolve_none": false,
+        "depth_stencil_independent_resolve": false
+      },
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "duration_s": 0.18,
+      "note": "Built with CARGO_TARGET_DIR=$HOME/.cache/al-wsl-rhi because /tmp tmpfs (13G) was at 100% capacity from existing caches.",
+      "entry349_details": {
+        "wireframe_vs_solid": "solid_green=1600 wire_red=197 (hollow interior exact black, all 4 edges + shared diagonal hit)",
+        "two_sided_frontface_flat_stencil": "left=[0, 255, 102, 255], center=[255, 0, 204, 255], right=[255, 0, 204, 255]; stencil probes: left==2 yellow, center==1 black, right==0 cyan, top REPLACE==7 white",
+        "msaa_a2c_depth_resolve_discard": "a2c=([0,0,0,255],[128,128,128,192],[255,255,255,255]) half_avg_r=128; ds=(sz=0.250, min/max/avg unavailable on llvmpipe 0x1); discard=isolated"
+      }
+    }
+  }
+}
