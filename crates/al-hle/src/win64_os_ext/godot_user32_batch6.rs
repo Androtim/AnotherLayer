@@ -558,7 +558,7 @@ pub struct GodotUser32Batch6State {
     caret: Mutex<Option<CaretState>>,
     icons: Mutex<BTreeMap<usize, TrackedIcon>>,
     next_icon_handle: AtomicUsize,
-    focus_hwnd: AtomicU64,
+    pub(super) focus_hwnd: AtomicU64,
     foreground_hwnd: AtomicU64,
     dpi_aware: AtomicBool,
     ghosting_disabled: AtomicBool,
@@ -1825,6 +1825,9 @@ impl GodotUser32Batch6State {
         self.record_call("SetFocus", HleCallDisposition::Handled);
         if h_wnd.is_null() {
             let prev = self.focus_hwnd.swap(0, Ordering::AcqRel);
+            if let Some(wins) = self.windows() {
+                wins.post_focus_change(prev, 0);
+            }
             self.set_last_error(0);
             return prev as usize as *mut c_void;
         }
@@ -1834,6 +1837,9 @@ impl GodotUser32Batch6State {
             return ptr::null_mut();
         }
         let prev = self.focus_hwnd.swap(h, Ordering::AcqRel);
+        if let Some(wins) = self.windows() {
+            wins.post_focus_change(prev, h);
+        }
         self.set_last_error(0);
         prev as usize as *mut c_void
     }
@@ -2328,7 +2334,16 @@ win64_abi_fn!(hle_is_zoomed(h_wnd: *mut c_void) -> i32 {
 });
 
 win64_abi_fn!(hle_set_focus(h_wnd: *mut c_void) -> *mut c_void {
-    default_os_ext().godot_user32_batch6.set_focus(h_wnd)
+    let ctx = default_os_ext();
+    let prev = ctx.godot_user32_batch6.set_focus(h_wnd);
+    let err = ctx.godot_user32_batch6.last_error();
+    if err == 0 {
+        *ctx.sdl3_raylib_wgpu
+            .focused_hwnd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = h_wnd as usize as u64;
+    }
+    prev
 });
 
 win64_abi_fn!(hle_set_foreground_window(h_wnd: *mut c_void) -> i32 {

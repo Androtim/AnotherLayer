@@ -1428,8 +1428,19 @@ impl GodotBatch3State {
         cb.formats.clear();
         cb.synthesized.clear();
         cb.sequence_number = cb.sequence_number.wrapping_add(1);
-        if !cb.listeners.is_empty() {
+        let notify = if !cb.listeners.is_empty() {
             cb.listener_updates = cb.listener_updates.wrapping_add(1);
+            cb.listeners.iter().copied().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        drop(cb);
+        if !notify.is_empty() {
+            if let Some(wins) = self.windows() {
+                for hwnd in notify {
+                    let _ = wins.post_message(hwnd as u64, crate::window::WM_CLIPBOARDUPDATE, 0, 0);
+                }
+            }
         }
         self.set_last_error(0);
         1
@@ -1504,8 +1515,20 @@ impl GodotBatch3State {
             cb.formats.insert(u_format, None);
             cb.synthesized.clear();
             cb.sequence_number = cb.sequence_number.wrapping_add(1);
-            if !cb.listeners.is_empty() {
+            let notify = if !cb.listeners.is_empty() {
                 cb.listener_updates = cb.listener_updates.wrapping_add(1);
+                cb.listeners.iter().copied().collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            drop(cb);
+            if !notify.is_empty() {
+                if let Some(wins) = self.windows() {
+                    for hwnd in notify {
+                        let _ =
+                            wins.post_message(hwnd as u64, crate::window::WM_CLIPBOARDUPDATE, 0, 0);
+                    }
+                }
             }
             self.set_last_error(0);
             return std::ptr::null_mut();
@@ -1533,8 +1556,19 @@ impl GodotBatch3State {
             cb.synthesized.remove(&CF_UNICODETEXT);
         }
         cb.sequence_number = cb.sequence_number.wrapping_add(1);
-        if !cb.listeners.is_empty() {
+        let notify = if !cb.listeners.is_empty() {
             cb.listener_updates = cb.listener_updates.wrapping_add(1);
+            cb.listeners.iter().copied().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        drop(cb);
+        if !notify.is_empty() {
+            if let Some(wins) = self.windows() {
+                for hwnd in notify {
+                    let _ = wins.post_message(hwnd as u64, crate::window::WM_CLIPBOARDUPDATE, 0, 0);
+                }
+            }
         }
         self.set_last_error(0);
         h_mem

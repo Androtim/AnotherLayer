@@ -835,6 +835,9 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "MFTEnumEx" => hle_mft_enum_ex as *const () as usize,
         "MFTEnum" => hle_mft_enum as *const () as usize,
         "MFCreateFile" => hle_mf_create_file as *const () as usize,
+        "MFCreateDXGIDeviceManager" => {
+            return crate::mfplat_com::lookup_mfplat_export("MFCreateDXGIDeviceManager");
+        }
         _ => return None,
     };
     Some(addr as u64)

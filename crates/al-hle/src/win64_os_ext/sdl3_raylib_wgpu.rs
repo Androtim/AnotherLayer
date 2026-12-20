@@ -363,7 +363,7 @@ pub struct Sdl3RaylibWgpuState {
     gdi_pixels: Mutex<BTreeMap<(usize, i32, i32), u32>>,
     display_mode: Mutex<DisplayModeState>,
     active_hwnd: Mutex<u64>,
-    focused_hwnd: Mutex<u64>,
+    pub(super) focused_hwnd: Mutex<u64>,
     disabled_hwnds: Mutex<BTreeSet<u64>>,
     window_parents: Mutex<BTreeMap<u64, u64>>,
     window_placements: Mutex<BTreeMap<u64, WindowPlacement>>,
@@ -2463,7 +2463,8 @@ win64_abi_fn!(hle_get_active_window() -> *mut c_void {
 });
 
 win64_abi_fn!(hle_set_active_window(hwnd: *mut c_void) -> *mut c_void {
-    let st = &default_os_ext().sdl3_raylib_wgpu;
+    let ctx = default_os_ext();
+    let st = &ctx.sdl3_raylib_wgpu;
     st.record_call(USER32_DLL, "SetActiveWindow", HleCallDisposition::Handled);
     let h = hwnd as usize as u64;
     if !st.is_known_window(h) {
@@ -2476,15 +2477,29 @@ win64_abi_fn!(hle_set_active_window(hwnd: *mut c_void) -> *mut c_void {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = *active;
     *active = h;
-    *st.focused_hwnd
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = h;
+    drop(active);
+    let prev_focus = {
+        let mut focus = st
+            .focused_hwnd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = *focus;
+        *focus = h;
+        old
+    };
+    ctx.godot_user32_batch6
+        .focus_hwnd
+        .store(h, Ordering::Release);
+    if let Some(wins) = st.attached_windows.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+        wins.post_focus_change(prev_focus, h);
+    }
     st.set_last_error(ERROR_SUCCESS);
     prev as usize as *mut c_void
 });
 
 win64_abi_fn!(hle_get_focus() -> *mut c_void {
-    let st = &default_os_ext().sdl3_raylib_wgpu;
+    let ctx = default_os_ext();
+    let st = &ctx.sdl3_raylib_wgpu;
     st.record_call(USER32_DLL, "GetFocus", HleCallDisposition::Handled);
     let h = *st
         .focused_hwnd
@@ -2492,6 +2507,10 @@ win64_abi_fn!(hle_get_focus() -> *mut c_void {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if h != 0 && st.is_known_window(h) {
         return h as usize as *mut c_void;
+    }
+    let b6 = ctx.godot_user32_batch6.focus_hwnd();
+    if b6 != 0 && st.is_known_window(b6) {
+        return b6 as usize as *mut c_void;
     }
     if let Some(addr) = lookup_win64_os_export(USER32_DLL, "GetForegroundWindow") {
         // SAFETY: `GetForegroundWindow` takes 0 args and returns `*mut c_void`.

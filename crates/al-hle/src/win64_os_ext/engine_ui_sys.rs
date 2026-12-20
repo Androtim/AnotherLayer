@@ -94,6 +94,7 @@ const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
 const E_HANDLE: i32 = 0x8007_0006u32 as i32;
 const ERROR_OLD_WIN_VERSION: u32 = 1150;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 
 const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
@@ -477,14 +478,14 @@ impl EngineUiSysState {
             .map_or_else(|| Arc::clone(&self.fallback_threading), Arc::clone)
     }
 
-    fn active_windows(&self) -> Option<Arc<WindowRuntime>> {
+    pub(super) fn active_windows(&self) -> Option<Arc<WindowRuntime>> {
         self.attached_windows
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn active_recorder(&self) -> FlightRecorder {
+    pub(super) fn active_recorder(&self) -> FlightRecorder {
         self.attached_recorder
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -523,6 +524,10 @@ impl EngineUiSysState {
         let wins = self.active_windows();
         let mut message_ready = !fired_hwnds.is_empty();
         if let Some(ref w) = wins {
+            let rec = self.active_recorder();
+            if super::wgl_linux_bridge::forward_pending_wgl_events(w, &rec) > 0 {
+                message_ready = true;
+            }
             for (hwnd, id, proc_addr) in fired_hwnds {
                 if hwnd != 0 {
                     let _ = w.post_message(hwnd, WM_TIMER, id as u64, proc_addr as u64);
@@ -1528,7 +1533,23 @@ win64_abi_fn!(hle_client_to_screen(hwnd: *mut c_void, lp_point: *mut [i32; 2]) -
         ctx.engine_ui.set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // Virtual window client origin coincides with screen (0, 0) in `ScreenToClient` / `GetWindowRect`.
+    let h = hwnd as usize as u64;
+    if let Some(rect) = ctx.godot_batch3.window_rect_for(h) {
+        let mut pt = unsafe { std::ptr::read_unaligned(lp_point) };
+        pt[0] = pt[0].saturating_add(rect[0]);
+        pt[1] = pt[1].saturating_add(rect[1]);
+        unsafe { std::ptr::write_unaligned(lp_point, pt) };
+        ctx.engine_ui.set_last_error(0);
+        return 1;
+    }
+    if ctx
+        .engine_ui
+        .active_windows()
+        .is_some_and(|w| w.window_state(h).is_some_and(|st| st.destroyed))
+    {
+        ctx.engine_ui.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     ctx.engine_ui.set_last_error(0);
     1
 });
@@ -1570,8 +1591,23 @@ win64_abi_fn!(hle_set_cursor_pos(x: i32, y: i32) -> i32 {
     let ctx = default_os_ext();
     ctx.engine_ui
         .record_call(USER32_DLL, "SetCursorPos", HleCallDisposition::Handled);
-    ctx.engine_ui.cursor_x.store(x, Ordering::Release);
-    ctx.engine_ui.cursor_y.store(y, Ordering::Release);
+    let (clamped_x, clamped_y) = if let Some(clip) = ctx.godot_batch3.clip_rect() {
+        let max_x = if clip[2] > clip[0] {
+            clip[2] - 1
+        } else {
+            clip[0]
+        };
+        let max_y = if clip[3] > clip[1] {
+            clip[3] - 1
+        } else {
+            clip[1]
+        };
+        (x.clamp(clip[0], max_x), y.clamp(clip[1], max_y))
+    } else {
+        (x, y)
+    };
+    ctx.engine_ui.cursor_x.store(clamped_x, Ordering::Release);
+    ctx.engine_ui.cursor_y.store(clamped_y, Ordering::Release);
     ctx.engine_ui.set_last_error(0);
     1
 });
@@ -2751,6 +2787,9 @@ mod tests {
 
     #[test]
     fn monitor_info_enum_dpi_dwm_and_user32_window_helpers() {
+        let _guard = entry315_ui_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mon_from_win: abi_fn!(fn(*mut c_void, u32) -> *mut c_void) = unsafe {
             std::mem::transmute(
@@ -3208,5 +3247,211 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&key_name), "UTC");
         assert_eq!(dtzi[428], 1);
         assert_eq!(unsafe { tz_fn(std::ptr::null_mut()) }, TIME_ZONE_ID_INVALID);
+    }
+
+    fn entry315_ui_test_lock() -> &'static Mutex<()> {
+        static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn entry315_client_to_screen_cursor_clip_focus_clipboard_and_wgl_forwarding() {
+        let _guard = entry315_ui_test_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::win64_os_ext::godot_batch3::hle_clip_cursor;
+        use crate::win64_os_ext::wgl_linux_bridge::forward_wgl_events_into;
+        use crate::win64_os_ext::wgl_wsi_linux::WglWindowEvent;
+        use crate::window::{
+            CreateWindowDesc, PM_REMOVE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_KILLFOCUS, WM_SETFOCUS,
+            WM_SIZE,
+        };
+
+        let ctx = default_os_ext();
+        let rec = Arc::new(FlightRecorder::new(ProvenanceMetadata::new(
+            "test-entry315-wsi",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        )));
+        let wins = Arc::new(WindowRuntime::new());
+        let h1 = wins
+            .create_window_ex(
+                true,
+                CreateWindowDesc {
+                    x: 120,
+                    y: 80,
+                    width: 640,
+                    height: 480,
+                    ..CreateWindowDesc::default()
+                },
+                &rec,
+            )
+            .unwrap();
+        let h2 = wins
+            .create_window_ex(
+                true,
+                CreateWindowDesc {
+                    x: 40,
+                    y: 20,
+                    width: 320,
+                    height: 240,
+                    ..CreateWindowDesc::default()
+                },
+                &rec,
+            )
+            .unwrap();
+
+        ctx.engine_ui.attach_windows(Arc::clone(&wins));
+        ctx.engine_ui.attach_recorder(Arc::clone(&rec));
+        ctx.godot_batch3.attach_windows(Arc::clone(&wins));
+        ctx.godot_user32_batch6.attach_windows(Arc::clone(&wins));
+        ctx.sdl3_raylib_wgpu.attach_windows(Arc::clone(&wins));
+
+        // 1. ClientToScreen <-> ScreenToClient round-trip on moved window, invalid HWND fails.
+        let mut pt = [15i32, 25i32];
+        assert_eq!(
+            unsafe { hle_client_to_screen(h1 as usize as *mut c_void, &mut pt) },
+            1
+        );
+        assert_eq!(pt, [135, 105]);
+        assert_eq!(
+            unsafe {
+                ctx.godot_batch3
+                    .screen_to_client(h1 as usize as *mut c_void, &mut pt)
+            },
+            1
+        );
+        assert_eq!(pt, [15, 25]);
+        assert_eq!(
+            unsafe { hle_client_to_screen(std::ptr::null_mut(), &mut pt) },
+            0
+        );
+        let h_gone = wins
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .unwrap();
+        assert!(wins.destroy_window(h_gone, &rec));
+        assert_eq!(
+            unsafe { hle_client_to_screen(h_gone as usize as *mut c_void, &mut pt) },
+            0
+        );
+
+        // 2. SetCursorPos clamps against ClipCursor and releases when cleared.
+        let clip = [10i32, 20, 110, 220];
+        assert_eq!(unsafe { hle_clip_cursor(&clip) }, 1);
+        assert_eq!(unsafe { hle_set_cursor_pos(500, -50) }, 1);
+        assert_eq!(ctx.engine_ui.cursor_pos(), (109, 20));
+        assert_eq!(unsafe { hle_clip_cursor(std::ptr::null()) }, 1);
+        assert_eq!(unsafe { hle_set_cursor_pos(500, -50) }, 1);
+        assert_eq!(ctx.engine_ui.cursor_pos(), (500, -50));
+
+        // 3. SetFocus / GetFocus / SetActiveWindow sync and post WM_KILLFOCUS / WM_SETFOCUS.
+        let set_focus_fn: abi_fn!(fn(*mut c_void) -> *mut c_void) = unsafe {
+            std::mem::transmute(lookup_win64_os_export(USER32_DLL, "SetFocus").unwrap() as usize)
+        };
+        let get_focus_fn: abi_fn!(fn() -> *mut c_void) = unsafe {
+            std::mem::transmute(lookup_win64_os_export(USER32_DLL, "GetFocus").unwrap() as usize)
+        };
+        let set_active_fn: abi_fn!(fn(*mut c_void) -> *mut c_void) = unsafe {
+            std::mem::transmute(
+                lookup_win64_os_export(USER32_DLL, "SetActiveWindow").unwrap() as usize,
+            )
+        };
+        unsafe { set_focus_fn(h1 as usize as *mut c_void) };
+        assert_eq!(unsafe { get_focus_fn() } as usize as u64, h1);
+        unsafe { set_active_fn(h2 as usize as *mut c_void) };
+        assert_eq!(ctx.godot_user32_batch6.focus_hwnd(), h2);
+        assert_eq!(unsafe { get_focus_fn() } as usize as u64, h2);
+        assert_eq!(
+            wins.peek_message_a(h1, WM_KILLFOCUS, WM_KILLFOCUS, PM_REMOVE, &rec)
+                .unwrap()
+                .wparam,
+            h2
+        );
+        assert_eq!(
+            wins.peek_message_a(h2, WM_SETFOCUS, WM_SETFOCUS, PM_REMOVE, &rec)
+                .unwrap()
+                .wparam,
+            h1
+        );
+
+        // 4. UTF-16 clipboard synthesis + WM_CLIPBOARDUPDATE listener delivery.
+        ctx.godot_batch3.reset_clipboard_for_test();
+        assert_eq!(
+            ctx.godot_batch3
+                .add_clipboard_format_listener(h1 as usize as *mut c_void),
+            1
+        );
+        assert_eq!(
+            ctx.godot_batch3.open_clipboard(h1 as usize as *mut c_void),
+            1
+        );
+        let wide_src: Vec<u16> = "Hello \u{1F680}!"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        assert!(!unsafe {
+            ctx.godot_batch3
+                .set_clipboard_data(13, wide_src.as_ptr() as *mut c_void)
+        }
+        .is_null());
+        let ansi_ptr = ctx.godot_batch3.get_clipboard_data(1).cast::<u8>();
+        assert!(!ansi_ptr.is_null());
+        let ansi_len = (0..64)
+            .position(|i| unsafe { *ansi_ptr.add(i) } == 0)
+            .unwrap();
+        let ansi = unsafe { std::slice::from_raw_parts(ansi_ptr, ansi_len) };
+        assert_eq!(std::str::from_utf8(ansi).unwrap(), "Hello \u{1F680}!");
+        assert_eq!(ctx.godot_batch3.empty_clipboard(), 1);
+        assert_eq!(ctx.godot_batch3.close_clipboard(), 1);
+        assert_eq!(
+            wins.peek_message_a(h1, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE, PM_REMOVE, &rec)
+                .unwrap()
+                .message,
+            WM_CLIPBOARDUPDATE
+        );
+        assert_eq!(
+            wins.peek_message_a(h1, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE, PM_REMOVE, &rec)
+                .unwrap()
+                .message,
+            WM_CLIPBOARDUPDATE
+        );
+
+        // 5. WGL Wayland/X11 event forwarding into Win32 WM_SIZE / WM_CLOSE.
+        let n = forward_wgl_events_into(
+            [
+                WglWindowEvent::Resized {
+                    hwnd: h1,
+                    width: 1024,
+                    height: 768,
+                },
+                WglWindowEvent::CloseRequested { hwnd: h1 },
+            ],
+            &wins,
+            &rec,
+        );
+        assert_eq!(n, 2);
+        let mut saw_1024x768 = false;
+        while let Some(m) = wins.peek_message_a(h1, WM_SIZE, WM_SIZE, PM_REMOVE, &rec) {
+            if m.lparam == ((768u64 << 16) | 1024u64) {
+                saw_1024x768 = true;
+            }
+        }
+        assert!(saw_1024x768, "WM_SIZE 1024x768 should be queued");
+        assert_eq!(
+            wins.peek_message_a(h1, WM_CLOSE, WM_CLOSE, PM_REMOVE, &rec)
+                .unwrap()
+                .message,
+            WM_CLOSE
+        );
+
+        // Cleanup global state so parallel tests remain isolated.
+        ctx.godot_batch3.reset_clipboard_for_test();
+        ctx.engine_ui.detach_runtime_hooks();
+        ctx.godot_batch3.detach_runtime_hooks();
+        ctx.godot_user32_batch6.detach_runtime_hooks();
+        ctx.sdl3_raylib_wgpu.detach_runtime_hooks();
     }
 }

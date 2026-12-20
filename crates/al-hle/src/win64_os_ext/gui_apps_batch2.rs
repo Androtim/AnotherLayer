@@ -2333,6 +2333,102 @@ b2_abi_fn!(pub hle_crt_telli64(fd: i32) -> i64 {
     i64::from(super::cli_batch8_ext::hle_crt_lseek(fd, 0, 1))
 });
 
+// ---- Entry #315: Menu close & sandboxed power suspend refusal ----
+
+b2_abi_fn!(pub hle_end_menu() -> i32 {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endmenu
+    1
+});
+
+b2_abi_fn!(pub hle_set_suspend_state(
+    hibernate: u8,
+    force: u8,
+    wakeup_events_disabled: u8,
+) -> u8 {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-setsuspendstate
+    // Sandboxed: never suspend or hibernate the host machine.
+    let _ = (hibernate, force, wakeup_events_disabled);
+    0
+});
+
+b2_abi_fn!(pub hle_get_comm_timeouts(
+    h_file: *mut c_void,
+    lp_comm_timeouts: *mut [u32; 5],
+) -> i32 {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getcommtimeouts
+    if h_file.is_null() || !is_valid_mut_ptr(lp_comm_timeouts) {
+        return 0;
+    }
+    ptr::write_unaligned(lp_comm_timeouts, [0u32; 5]);
+    1
+});
+
+b2_abi_fn!(pub hle_reg_enum_value_a(
+    hkey: *mut c_void,
+    dw_index: u32,
+    lp_value_name: *mut u8,
+    lpcch_value_name: *mut u32,
+    lp_reserved: *mut u32,
+    lp_type: *mut u32,
+    lp_data: *mut u8,
+    lpcb_data: *mut u32,
+) -> u32 {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regenumvaluea
+    let _ = (dw_index, lp_reserved, lp_type, lp_data, lpcb_data);
+    if hkey.is_null() || !is_valid_mut_ptr(lpcch_value_name) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if is_valid_mut_ptr(lp_value_name) && ptr::read_unaligned(lpcch_value_name) > 0 {
+        ptr::write_unaligned(lp_value_name, 0);
+    }
+    ptr::write_unaligned(lpcch_value_name, 0);
+    259 // ERROR_NO_MORE_ITEMS
+});
+
+b2_abi_fn!(pub hle_reg_query_info_key_a(
+    hkey: *mut c_void,
+    lp_class: *mut u8,
+    lpcch_class: *mut u32,
+    lp_reserved: *mut u32,
+    lpc_sub_keys: *mut u32,
+    lpcb_max_sub_key_len: *mut u32,
+    lpcb_max_class_len: *mut u32,
+    lpc_values: *mut u32,
+    lpcb_max_value_name_len: *mut u32,
+    lpcb_max_value_len: *mut u32,
+    lpcb_security_descriptor: *mut u32,
+    lpft_last_write_time: *mut u64,
+) -> u32 {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regqueryinfokeya
+    let _ = lp_reserved;
+    if hkey.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if is_valid_mut_ptr(lpcch_class) {
+        if is_valid_mut_ptr(lp_class) && ptr::read_unaligned(lpcch_class) > 0 {
+            ptr::write_unaligned(lp_class, 0);
+        }
+        ptr::write_unaligned(lpcch_class, 0);
+    }
+    for out in [
+        lpc_sub_keys,
+        lpcb_max_sub_key_len,
+        lpcb_max_class_len,
+        lpc_values,
+        lpcb_max_value_name_len,
+        lpcb_max_value_len,
+        lpcb_security_descriptor,
+    ] {
+        if is_valid_mut_ptr(out) {
+            ptr::write_unaligned(out, 0);
+        }
+    }
+    if is_valid_mut_ptr(lpft_last_write_time) {
+        ptr::write_unaligned(lpft_last_write_time, 0);
+    }
+    ERROR_SUCCESS
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -2688,6 +2784,13 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             hle_co_create_instance_ex as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_telli64") => hle_crt_telli64 as *const () as usize,
+        ("user32.dll", "EndMenu") => hle_end_menu as *const () as usize,
+        ("powrprof.dll", "SetSuspendState") => hle_set_suspend_state as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetCommTimeouts") => {
+            hle_get_comm_timeouts as *const () as usize
+        }
+        ("advapi32.dll", "RegEnumValueA") => hle_reg_enum_value_a as *const () as usize,
+        ("advapi32.dll", "RegQueryInfoKeyA") => hle_reg_query_info_key_a as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -3312,6 +3415,58 @@ mod tests {
                 REGDB_E_CLASSNOTREG_HR
             );
             assert_eq!(hle_crt_telli64(-1), -1);
+            assert_eq!(
+                classify_export("user32.dll", "EndMenu"),
+                Some(ImportResolution::HleImplemented)
+            );
+            assert_eq!(
+                classify_export("powrprof.dll", "SetSuspendState"),
+                Some(ImportResolution::HleImplemented)
+            );
+            assert_eq!(hle_end_menu(), 1);
+            assert_eq!(hle_set_suspend_state(0, 0, 0), 0);
+            let mut timeouts = [9u32; 5];
+            assert_eq!(
+                hle_get_comm_timeouts(0x10001 as *mut c_void, &mut timeouts),
+                1
+            );
+            assert_eq!(timeouts, [0u32; 5]);
+            let mut name_len = 8u32;
+            let mut name_buf = [0x41u8; 8];
+            assert_eq!(
+                hle_reg_enum_value_a(
+                    0x10001 as *mut c_void,
+                    0,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                259
+            );
+            assert_eq!(name_len, 0);
+            let mut sub_keys = 7u32;
+            let mut values = 5u32;
+            assert_eq!(
+                hle_reg_query_info_key_a(
+                    0x10001 as *mut c_void,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut sub_keys,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut values,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!((sub_keys, values), (0, 0));
         }
     }
 }

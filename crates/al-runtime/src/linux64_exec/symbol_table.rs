@@ -4033,4 +4033,11 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "_telli64"),
     ("msvcrt.dll", "_wfindfirst64"),
     ("msvcrt.dll", "_wfindnext64"),
+    // Entry #315: Menu close, power suspend refusal, DXGI device manager wire-up, comm/reg ANSI
+    ("user32.dll", "EndMenu"),
+    ("powrprof.dll", "SetSuspendState"),
+    ("mfplat.dll", "MFCreateDXGIDeviceManager"),
+    ("kernel32.dll", "GetCommTimeouts"),
+    ("advapi32.dll", "RegEnumValueA"),
+    ("advapi32.dll", "RegQueryInfoKeyA"),
 ];

@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "entry": 315,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry315-hle-wsi-input-and-gui-145",
+  "base_commit": "e5a3b96",
+  "title": "M12: Harden Win32 Interactive Desktop Lifecycle & Input Parity, Wire 6 Win64 GUI Exports (EndMenu, SetSuspendState, MFCreateDXGIDeviceManager, Comm/Reg ANSI), and Push Live Pixel-Verified Linux Wayland Win64 Desktop GUI Apps 132 -> 150",
+  "summary": "Hardened Win32 interactive desktop lifecycle and input parity in crates/al-hle/ (WM_CLOSE, WM_SETFOCUS/WM_KILLFOCUS, WM_MOUSEWHEEL/WM_MOUSEHWHEEL, WM_DPICHANGED, WM_KEYDOWN/WM_CHAR, WM_CLIPBOARDUPDATE, ClientToScreen <-> ScreenToClient round-trip on moved windows, SetCursorPos ClipCursor clamping, unified SetFocus/GetFocus/SetActiveWindow state synchronization, and live WGL Wayland/X11 event forwarding into WindowRuntime). Added/wired 6 sandboxed Win64 exports (user32.dll!EndMenu, powrprof.dll!SetSuspendState, mfplat.dll!MFCreateDXGIDeviceManager forwarded to existing mfplat_com implementation, kernel32.dll!GetCommTimeouts, advapi32.dll!RegEnumValueA, advapi32.dll!RegQueryInfoKeyA), unblocking searchwiz.exe, labcraft.exe, Sentry-Six, and stewardget-gui.exe to 0 unresolved imports. Visually verified 18 new real public open-source Win64 desktop GUI apps on Linux Wayland (strictly MIT / Apache-2.0, staged temporarily in /tmp and never committed), raising the live pixel-verified count from 132 to 150.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_modified": [
+    "crates/al-hle/src/window.rs",
+    "crates/al-hle/src/win64_os_ext/wgl_linux_bridge.rs",
+    "crates/al-hle/src/win64_os_ext/engine_ui_sys.rs",
+    "crates/al-hle/src/win64_os_ext/godot_batch3.rs",
+    "crates/al-hle/src/win64_os_ext/godot_user32_batch6.rs",
+    "crates/al-hle/src/win64_os_ext/sdl3_raylib_wgpu.rs",
+    "crates/al-hle/src/win64_os_ext/mfplat.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry315_hle_wsi_input_and_gui_145.json"
+  ],
+  "interactive_wsi_input_hardening": [
+    "Exported standard Win32 message constants and added WindowRuntime helpers: post_close_request (WM_CLOSE), post_focus_change (WM_KILLFOCUS/WM_SETFOCUS), post_mouse_wheel (WM_MOUSEWHEEL/WM_MOUSEHWHEEL signed delta and coordinate packing), and post_dpi_changed (WM_DPICHANGED packed DPI).",
+    "Added wgl_linux_bridge::forward_pending_wgl_events and forward_wgl_events_into so live Wayland/X11 Resized and CloseRequested events translate into Win32 WM_SIZE and WM_CLOSE messages during SwapBuffers and MsgWaitForMultipleObjects polling.",
+    "Fixed ClientToScreen to translate registered window origins matching ScreenToClient, reject null and destroyed handles, and preserve origin (0, 0) for unregistered live handles.",
+    "Fixed SetCursorPos to clamp coordinates inside the active ClipCursor confinement rectangle and release clamping when ClipCursor(NULL) clears it.",
+    "Unified focus state across godot_user32_batch6::SetFocus and sdl3_raylib_wgpu::SetActiveWindow/GetFocus, posting WM_KILLFOCUS and WM_SETFOCUS transitions on live windows.",
+    "Posted WM_CLIPBOARDUPDATE (0x031D) to registered live listener HWNDs when clipboard contents change via SetClipboardData (including delayed rendering) or EmptyClipboard."
+  ],
+  "win64_gui_exports_added_or_wired": {
+    "count": 6,
+    "exports": [
+      "user32.dll!EndMenu",
+      "powrprof.dll!SetSuspendState",
+      "mfplat.dll!MFCreateDXGIDeviceManager",
+      "kernel32.dll!GetCommTimeouts",
+      "advapi32.dll!RegEnumValueA",
+      "advapi32.dll!RegQueryInfoKeyA"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 132,
+  "live_rendered_gui_apps_count": 150,
+  "new_live_gui_apps": [
+    {
+      "app": "samp-cache-viewer.exe",
+      "repo": "https://github.com/muhammetdag/samp-cache-viewer",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1512x978",
+      "png_bytes": 4437589,
+      "sha256": "75ab5d4017b62eca63b8e889d09032c11ec1dee81599a442badcd21ab40ff49c",
+      "visual_audit": "Dark-mode pure-Rust 3D mesh/texture cache viewer with search box, DFF/TXD/Skin/Weapon filter chips, central 3D cube drop prompt, right inspector tabs (Genel/Doku/RW/Uyari), and bottom control hint bar."
+    },
+    {
+      "app": "ssbh_editor.exe",
+      "repo": "https://github.com/ScanMountGoat/ssbh_editor",
+      "version": "0.12.1",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1296x759",
+      "png_bytes": 66641,
+      "sha256": "5a69ccf9b4342a747647cc1d04d046d0efdb88a6a79e421a1541f652f03dca9b",
+      "visual_audit": "Light-theme 3D model and animation editor with File/Menu/Viewport/Meshes/View/Help menu bar, Files sidebar, Meshes/Animations/Swing tabs, Speed/Loop/Play timeline scrubber, and sandboxed offline update notice."
+    },
+    {
+      "app": "CrawlCraft.exe",
+      "repo": "https://github.com/ByEzel93/CrawlCraft",
+      "version": "v0.1.8",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1502x924",
+      "png_bytes": 150503,
+      "sha256": "cdc3da8363a64bab9480ae4e9a889f62d43a0cc077d6b293a5c1ecc880537c63",
+      "visual_audit": "Full desktop crawler and SEO auditing UI with menu bar, URL bar, green Start button, category tabs, crawl tree stats table, split data grids, and bottom status bar."
+    },
+    {
+      "app": "ZipNest.exe",
+      "repo": "https://github.com/CN6/zipnest",
+      "version": "v0.5.10",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "932x698",
+      "png_bytes": 1952519,
+      "sha256": "e2f1411b039c7481dc612fc0cbfcb1fe480e3d467ae7aeece89ce5df5de6b70d",
+      "visual_audit": "Crisp light-theme archive manager with Open archive/New archive/Extract/Test toolbar, dashed blue dropzone with Open archive button, and bottom status bar."
+    },
+    {
+      "app": "labcraft.exe",
+      "repo": "https://github.com/corail-labs/labcraft",
+      "version": "v0.7.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1400x860",
+      "png_bytes": 92143,
+      "sha256": "ce15e0b32f5846f84301f19c210f2bf227015af0f71157c5962b92cd93a79735",
+      "visual_audit": "Unblocked by Entry #315 GetCommTimeouts/RegEnumValueA/RegQueryInfoKeyA (373/376 -> 376/376). Clean light-theme graphical dataflow programming IDE with menu bar, mode tabs (Edit/Panel/Debug/Build), command search bar, Start links, and Examples list."
+    },
+    {
+      "app": "searchwiz.exe",
+      "repo": "https://github.com/BatchRouter/SearchWiz",
+      "version": "v0.4.4",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "932x698",
+      "png_bytes": 1952519,
+      "sha256": "fef34a6e7df8992a0efdfae299bb88aab9e7c58c43f1e157e0e9e75c7728f71a",
+      "visual_audit": "Unblocked by Entry #315 user32.dll!EndMenu (402/403 -> 403/403). Desktop search indexer displaying virtual drives C:/D:/T:, folder input bar, Browse button, virtual path C:\\Users\\AnotherLayer\\AppData\\Local\\FindWiz, and Start indexing button."
+    },
+    {
+      "app": "archforge.exe",
+      "repo": "https://github.com/software-vision-ai/archforge",
+      "version": "v0.15.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1312x878",
+      "png_bytes": 143095,
+      "sha256": "b1dd97ea90e94721d688b490407a374b85fdd5ad06ec5aeec071b21f311600ad",
+      "visual_audit": "Light-theme desktop modelling studio with menu bar, search bar, Welcome to Archforge hero, Dolt install banner, New project/Open a project cards, Pinned folders, and Recent projects header."
+    },
+    {
+      "app": "sleuthre.exe",
+      "repo": "https://github.com/kidoz/sleuthre",
+      "version": "v0.7.1",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1296x839",
+      "png_bytes": 100849,
+      "sha256": "84481ed146c42ca95608dcde72bbcd66e684df8304bab64f54489be7e6caa413",
+      "visual_audit": "Dark-mode reverse engineering disassembler IDE with menu bar, toolbar, Segments/Functions/Analysis/Entropy tabs, Functions/Bookmarks sidebar, Disassembly pane, Output log, and Console bar."
+    },
+    {
+      "app": "Neruvik-IDE.exe",
+      "repo": "https://github.com/Neruvik/Neruvik-IDE",
+      "version": "v0.1.3",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "1600x960",
+      "png_bytes": 81986,
+      "sha256": "c4beb7ecf1c2c59c0060a82abf142acdfd73dd854df46ad28df4c1108efdc841",
+      "visual_audit": "Dark-mode native Rust IDE welcome window with Projects sidebar, version readout 0.1.3, custom logo, Welcome to Neruvik heading, and Open Project button."
+    },
+    {
+      "app": "moodle-desktop.exe",
+      "repo": "https://github.com/vajzii/moodle-desktop",
+      "version": "v1.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x858",
+      "png_bytes": 3275299,
+      "sha256": "c3388c3cd040691b03d434e05306faf19af2baee261815cdbc055d882a9ef460",
+      "visual_audit": "Clean light-theme desktop Moodle client with logo mark, Your Moodle Site card, URL input field, and Connect button."
+    },
+    {
+      "app": "claude-timer-reset.exe",
+      "repo": "https://github.com/ozkanerbatuhan/claude-session-starter",
+      "version": "v1.2.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "432x598",
+      "png_bytes": 775729,
+      "sha256": "de0c25ff42e89e24661446e37351bfcf64492eeabcfa65eb5197ebbee63de470",
+      "visual_audit": "Compact dark-mode session scheduler displaying v1.2.5 header, Idle status pill, No session scheduled card, Start and Check now buttons, and collapsible Settings/Log sections."
+    },
+    {
+      "app": "Hermes-Agent-Rs.exe",
+      "repo": "https://github.com/Hermes-cli-rs/Hermes-Agent-Rs",
+      "version": "v0.1.6",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1212x858",
+      "png_bytes": 3120849,
+      "sha256": "eb3810ab4ea092dfdcb7567336afefc53fe829914e1b5f83a4273cffeb51a594",
+      "visual_audit": "Full dark-mode desktop client with Workspace/Tools sidebar navigation, Settings view, Self-Hosted Instances form (address, token, Scan QR, Connect/Disconnect/Test), and footer status."
+    },
+    {
+      "app": "ellama.exe",
+      "repo": "https://github.com/zeozeozeo/ellama",
+      "version": "0.4.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "816x639",
+      "png_bytes": 1565094,
+      "sha256": "11377715cd96714fb7765f1b28ee447ba2bd16e513db9afdf27a34fbe7dfa780",
+      "visual_audit": "Ollama desktop client UI showing Chats sidebar, + New Chat button, prompt cards behind a centered expected offline Ollama request failed modal dialog."
+    },
+    {
+      "app": "keyboard-heatmap.exe",
+      "repo": "https://github.com/werifu/keyboard-heatmap",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1124x500",
+      "png_bytes": 1686693,
+      "sha256": "64a113655c11e57561482e4650025acc7b1fb9b140ff89ff7e6e8ce1cb8608d0",
+      "visual_audit": "Light-theme tenkeyless keyboard heatmap visualizer rendering crisp labeled keycaps across all rows, 0 presses readout, and menu button."
+    },
+    {
+      "app": "viewskater.exe",
+      "repo": "https://github.com/ggand0/viewskater",
+      "version": "0.4.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "1b5ad75170badb6e2189a705a168436efb7d2c9188682c2141ada02f6fe437ca",
+      "visual_audit": "Dark-mode fast image collection viewer displaying crisp centered Drop an image or folder here prompt."
+    },
+    {
+      "app": "emberviewer.exe",
+      "repo": "https://github.com/mattlamb99/emberviewer",
+      "version": "v0.2.13",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "916x679",
+      "png_bytes": 36156,
+      "sha256": "bedc8211cc104dd0b9009c8e26674e6f8b1d9d12f6c702f3be600daf1f7692ba",
+      "visual_audit": "Dark-mode broadcast control viewer with Options/Log/Discover/Address book toolbar, Providers sidebar with filter input, green Armed badge, and centered Select a provider to connect prompt."
+    },
+    {
+      "app": "fractal_viewer_bin.exe",
+      "repo": "https://github.com/arthomnix/fractal_viewer",
+      "version": "v2.2.2",
+      "spdx_license": "MIT",
+      "stack": "D3D11/D3D12 (DXGI)",
+      "resolution": "816x639",
+      "png_bytes": 72404,
+      "sha256": "59677a9cbec2df9d0df5f50f37f739a29ce4a69328334731c99a1319b7c28c69",
+      "visual_audit": "GPU-accelerated Mandelbrot fractal viewer rendering a vibrant magenta and crimson fractal directly through D3D11/D3D12 DXGI onto Linux Wayland."
+    },
+    {
+      "app": "ironvnc.exe",
+      "repo": "https://github.com/hkder/ironvnc",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1416x903",
+      "png_bytes": 3837205,
+      "sha256": "06d22fbd9161ddd8f257bf1b23af171bd45831d380e820e21d2c85344e5d402e",
+      "visual_audit": "Clean light-theme VNC viewer displaying host:port input, Connect/Sessions buttons, virtual sessions path T:\\sessions.json, and Not connected status bar."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "SentryStudio.exe",
+      "repo": "https://github.com/Sentry-Six/Sentry-Six",
+      "version": "v2026.46.6",
+      "spdx_license": "MIT",
+      "detail": "Unblocked from 398/399 to 399/399 (0 unresolved imports) by wiring mfplat.dll!MFCreateDXGIDeviceManager; now hits al-shader FXC error on iced_wgpu.quad.gradient.shader (f16tof32)."
+    },
+    {
+      "app": "idetea.exe",
+      "repo": "https://github.com/fabiocmazzo/idetea",
+      "version": "v0.29.0",
+      "spdx_license": "Apache-2.0",
+      "detail": "344/344 resolved imports; hits al-shader iced_wgpu.quad.gradient.shader(134,24) error X3004: undeclared identifier or unsupported intrinsic f16tof32."
+    },
+    {
+      "app": "snapdash.exe",
+      "repo": "https://github.com/schizza/snapdash",
+      "version": "v0.0.13",
+      "spdx_license": "Apache-2.0",
+      "detail": "454/454 resolved imports; hits the same al-shader iced_wgpu.quad.gradient.shader f16tof32 gap."
+    },
+    {
+      "app": "stewardget-gui.exe",
+      "repo": "https://github.com/anand34577/stewardget",
+      "version": "v0.15.1",
+      "spdx_license": "Apache-2.0",
+      "detail": "Unblocked to 507/507 (0 unresolved imports) by powrprof.dll!SetSuspendState; panics in guest tokio/poll-promise during runtime startup."
+    }
+  ],
+  "tests_added": [
+    "window::tests::interactive_desktop_messages_pack_wheel_dpi_focus_close_and_keys",
+    "win64_os_ext::engine_ui_sys::tests::entry315_client_to_screen_cursor_clip_focus_clipboard_and_wgl_forwarding",
+    "win64_os_ext::gui_apps_batch2::tests::entry314_gui_apps_exports (expanded with EndMenu, SetSuspendState, GetCommTimeouts, RegEnumValueA, RegQueryInfoKeyA)"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 776,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_d3d11_lavapipe_e2e_passed": 4,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 813,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

@@ -1393,6 +1393,46 @@ pub fn drain_window_events() -> Vec<WglWindowEvent> {
     )
 }
 
+/// Translates pending WGL host window events into Win32 `WM_SIZE` / `WM_CLOSE` messages.
+pub fn forward_pending_wgl_events(
+    windows: &crate::WindowRuntime,
+    recorder: &FlightRecorder,
+) -> usize {
+    let events = drain_window_events();
+    forward_wgl_events_into(events, windows, recorder)
+}
+
+/// Forwards an explicit batch of [`WglWindowEvent`] items into `windows`.
+pub fn forward_wgl_events_into(
+    events: impl IntoIterator<Item = WglWindowEvent>,
+    windows: &crate::WindowRuntime,
+    recorder: &FlightRecorder,
+) -> usize {
+    let mut forwarded = 0usize;
+    for ev in events {
+        match ev {
+            WglWindowEvent::Resized {
+                hwnd,
+                width,
+                height,
+            } => {
+                if width > 0
+                    && height > 0
+                    && windows.resize_window(hwnd, width, height, recorder).is_ok()
+                {
+                    forwarded += 1;
+                }
+            }
+            WglWindowEvent::CloseRequested { hwnd } => {
+                if windows.post_close_request(hwnd) {
+                    forwarded += 1;
+                }
+            }
+        }
+    }
+    forwarded
+}
+
 /// Reads back an RGBA8 rectangle from the currently bound OpenGL framebuffer.
 #[must_use]
 pub fn read_current_framebuffer_rgba(width: i32, height: i32) -> Option<Vec<u8>> {
@@ -2306,6 +2346,11 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .extend(polled);
+                            let ui = &super::default_os_ext().engine_ui;
+                            if let Some(wins) = ui.active_windows() {
+                                let rec = ui.active_recorder();
+                                let _ = forward_pending_wgl_events(&wins, &rec);
+                            }
                         }
                     }
                 }

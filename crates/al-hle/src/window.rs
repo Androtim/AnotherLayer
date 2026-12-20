@@ -27,8 +27,22 @@ pub const CW_USEDEFAULT: i32 = i32::MIN;
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_CHAR: u32 = 0x0102;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_MOUSEHWHEEL: u32 = 0x020E;
+pub const WM_DPICHANGED: u32 = 0x02E0;
+pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+
+/// Standard notch step for `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` deltas.
+pub const WHEEL_DELTA: i16 = 120;
 
 // `WM_SIZE` `wParam` resize reason codes.
 pub const SIZE_RESTORED: u64 = 0;
@@ -893,6 +907,59 @@ impl WindowRuntime {
         true
     }
 
+    /// Queues a `WM_CLOSE` (`0x0010`) request on a live window.
+    pub fn post_close_request(&self, hwnd: u64) -> bool {
+        self.post_message(hwnd, WM_CLOSE, 0, 0)
+    }
+
+    /// Posts `WM_KILLFOCUS` to `prev_hwnd` and `WM_SETFOCUS` to `next_hwnd` when focus changes.
+    pub fn post_focus_change(&self, prev_hwnd: u64, next_hwnd: u64) {
+        if prev_hwnd == next_hwnd {
+            return;
+        }
+        if prev_hwnd != 0 {
+            let _ = self.post_message(prev_hwnd, WM_KILLFOCUS, next_hwnd, 0);
+        }
+        if next_hwnd != 0 {
+            let _ = self.post_message(next_hwnd, WM_SETFOCUS, prev_hwnd, 0);
+        }
+    }
+
+    /// Queues a `WM_MOUSEWHEEL` (vertical) or `WM_MOUSEHWHEEL` (horizontal) message.
+    ///
+    /// Packs `wParam = (delta << 16) | key_flags` and `lParam = (screen_y << 16) | screen_x`
+    /// per Win32 specification.
+    pub fn post_mouse_wheel(
+        &self,
+        hwnd: u64,
+        horizontal: bool,
+        delta: i16,
+        key_flags: u16,
+        screen_x: i16,
+        screen_y: i16,
+    ) -> bool {
+        let message = if horizontal {
+            WM_MOUSEHWHEEL
+        } else {
+            WM_MOUSEWHEEL
+        };
+        let wparam = (u64::from(delta as u16) << 16) | u64::from(key_flags);
+        let lparam = (u64::from(screen_y as u16) << 16) | u64::from(screen_x as u16);
+        self.post_message(hwnd, message, wparam, lparam)
+    }
+
+    /// Queues a `WM_DPICHANGED` (`0x02E0`) notification with packed `(dpi_x, dpi_y)`.
+    pub fn post_dpi_changed(
+        &self,
+        hwnd: u64,
+        dpi_x: u16,
+        dpi_y: u16,
+        suggested_rect_ptr: u64,
+    ) -> bool {
+        let wparam = (u64::from(dpi_y) << 16) | u64::from(dpi_x);
+        self.post_message(hwnd, WM_DPICHANGED, wparam, suggested_rect_ptr)
+    }
+
     /// Destroys a live window handle (`DestroyWindow`), queueing `WM_DESTROY` + `WM_QUIT`.
     pub fn destroy_window(&self, hwnd: u64, recorder: &FlightRecorder) -> bool {
         let now_ms = self.elapsed_ms();
@@ -1175,5 +1242,95 @@ mod tests {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-input
         assert!(!rt.post_message(h, 0xff, 0, 0x5241_0000_0000_0001));
         assert!(rt.peek_message_a(h, 0xff, 0xff, PM_REMOVE, &rec).is_none());
+    }
+
+    #[test]
+    fn interactive_desktop_messages_pack_wheel_dpi_focus_close_and_keys() {
+        let rec = test_recorder();
+        let rt = WindowRuntime::new();
+        let h1 = rt
+            .create_window_ex(
+                true,
+                CreateWindowDesc {
+                    x: 120,
+                    y: 80,
+                    width: 800,
+                    height: 600,
+                    ..CreateWindowDesc::default()
+                },
+                &rec,
+            )
+            .unwrap();
+        let h2 = rt
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .unwrap();
+
+        // Focus transitions post WM_KILLFOCUS to prev and WM_SETFOCUS to next.
+        rt.post_focus_change(h1, h2);
+        rt.post_focus_change(h2, h2); // no-op
+        let kf = rt
+            .peek_message_a(h1, WM_KILLFOCUS, WM_KILLFOCUS, PM_REMOVE, &rec)
+            .expect("WM_KILLFOCUS");
+        assert_eq!(kf.wparam, h2);
+        let sf = rt
+            .peek_message_a(h2, WM_SETFOCUS, WM_SETFOCUS, PM_REMOVE, &rec)
+            .expect("WM_SETFOCUS");
+        assert_eq!(sf.wparam, h1);
+        assert!(rt
+            .peek_message_a(h2, WM_KILLFOCUS, WM_KILLFOCUS, PM_REMOVE, &rec)
+            .is_none());
+
+        // Vertical & horizontal mouse wheel pack signed deltas and screen coordinates.
+        assert!(rt.post_mouse_wheel(h1, false, -WHEEL_DELTA, 0x0008, -12, 340));
+        let vw = rt
+            .peek_message_a(h1, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE, &rec)
+            .expect("WM_MOUSEWHEEL");
+        assert_eq!((vw.wparam >> 16) as u16 as i16, -WHEEL_DELTA);
+        assert_eq!((vw.wparam & 0xFFFF) as u16, 0x0008);
+        assert_eq!((vw.lparam & 0xFFFF) as u16 as i16, -12);
+        assert_eq!((vw.lparam >> 16) as u16 as i16, 340);
+
+        assert!(rt.post_mouse_wheel(h1, true, WHEEL_DELTA, 0x0004, 64, 96));
+        let hw = rt
+            .peek_message_a(h1, WM_MOUSEHWHEEL, WM_MOUSEHWHEEL, PM_REMOVE, &rec)
+            .expect("WM_MOUSEHWHEEL");
+        assert_eq!((hw.wparam >> 16) as u16 as i16, WHEEL_DELTA);
+        assert_eq!((hw.wparam & 0xFFFF) as u16, 0x0004);
+
+        // WM_DPICHANGED packs (dpi_y << 16) | dpi_x.
+        assert!(rt.post_dpi_changed(h1, 144, 192, 0x1234_5678));
+        let dpi = rt
+            .peek_message_a(h1, WM_DPICHANGED, WM_DPICHANGED, PM_REMOVE, &rec)
+            .expect("WM_DPICHANGED");
+        assert_eq!(dpi.wparam, (192u64 << 16) | 144u64);
+        assert_eq!(dpi.lparam, 0x1234_5678);
+
+        // WM_KEYDOWN + WM_CHAR round-trip via wide peek.
+        assert!(rt.post_message(h1, WM_KEYDOWN, u64::from(b'A'), 1));
+        assert!(rt.post_message(h1, WM_CHAR, u64::from(b'a'), 1));
+        assert_eq!(
+            rt.peek_message_a(h1, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE, &rec)
+                .unwrap()
+                .wparam,
+            u64::from(b'A')
+        );
+        assert_eq!(
+            rt.peek_message(true, h1, WM_CHAR, WM_CHAR, PM_REMOVE, &rec)
+                .unwrap()
+                .0
+                .wparam,
+            u64::from(b'a')
+        );
+
+        // WM_CLOSE request queued on live window, rejected after destroy.
+        assert!(rt.post_close_request(h1));
+        assert_eq!(
+            rt.peek_message_a(h1, WM_CLOSE, WM_CLOSE, PM_REMOVE, &rec)
+                .unwrap()
+                .message,
+            WM_CLOSE
+        );
+        assert!(rt.destroy_window(h1, &rec));
+        assert!(!rt.post_close_request(h1));
     }
 }
