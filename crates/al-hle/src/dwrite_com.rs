@@ -1036,6 +1036,7 @@ pub struct SfntFont {
     pub full_names: Vec<(String, String)>,
     pub h_metrics: Vec<(u16, i16)>,
     cmap: Option<CmapMapping>,
+    pub(crate) source_ref_key: Option<Vec<u8>>,
 }
 
 impl SfntFont {
@@ -1066,6 +1067,39 @@ impl SfntFont {
         self.family_names
             .first()
             .map_or("AnotherLayer Sans", |(_, s)| s.as_str())
+    }
+
+    /// Returns the unique file reference key for this font face (the original
+    /// source path / loader key when known, or a deterministic content hash key
+    /// for unnamed in-memory faces so distinct faces sharing a family name never collide).
+    #[must_use]
+    pub(crate) fn resolved_ref_key(&self) -> Vec<u8> {
+        self.source_ref_key
+            .clone()
+            .unwrap_or_else(|| unique_memory_ref_key(&self.bytes))
+    }
+
+    /// Reads the exact per-glyph TrueType bounding box `[x_min, y_min, x_max, y_max]`
+    /// directly from `loca`/`glyf`.
+    ///
+    /// Returns:
+    /// - `Some(Some(bbox))` for a non-empty glyph in a TrueType font,
+    /// - `Some(None)` for a valid empty glyph (such as space),
+    /// - `None` if the font has no `loca`/`glyf` tables or the glyph entry is malformed.
+    #[must_use]
+    pub(crate) fn glyph_bbox(&self, glyph_id: u16) -> Option<Option<[i16; 4]>> {
+        let (loca, glyf) = (self.raw_table(b"loca")?, self.raw_table(b"glyf")?);
+        let (start, end) =
+            glyph::parse_loca_range(loca, self.index_to_loc_format, self.num_glyphs, glyph_id)?;
+        if start == end {
+            return Some(None);
+        }
+        let header = glyf.get(start..start.checked_add(10)?)?;
+        let x_min = i16::from_be_bytes([header[2], header[3]]);
+        let y_min = i16::from_be_bytes([header[4], header[5]]);
+        let x_max = i16::from_be_bytes([header[6], header[7]]);
+        let y_max = i16::from_be_bytes([header[8], header[9]]);
+        Some(Some([x_min, y_min, x_max, y_max]))
     }
 
     /// Returns a raw SFNT table slice by 4-byte tag if present and in bounds.
@@ -1434,6 +1468,7 @@ pub fn parse_sfnt_font(bytes: Arc<Vec<u8>>, face_index: u32) -> Result<SfntFont,
         full_names,
         h_metrics,
         cmap,
+        source_ref_key: None,
     })
 }
 
@@ -1730,7 +1765,9 @@ fn parse_cmap_subtable(sub: &[u8]) -> Option<CmapMapping> {
                     u32::from_be_bytes([sub[off + 4], sub[off + 5], sub[off + 6], sub[off + 7]]);
                 let s_gid =
                     u32::from_be_bytes([sub[off + 8], sub[off + 9], sub[off + 10], sub[off + 11]]);
-                groups.push((s_cp, e_cp, s_gid));
+                if s_cp <= e_cp {
+                    groups.push((s_cp, e_cp, s_gid));
+                }
             }
             Some(CmapMapping::Format12 { groups })
         }
@@ -1940,6 +1977,25 @@ impl FontFaceMeta {
     }
 }
 
+fn utf16le_path_ref_key(path: &Path) -> Vec<u8> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+fn unique_memory_ref_key(bytes: &[u8]) -> Vec<u8> {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add(idx as u64 & 0xFF);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("al_mem_{h1:016x}_{h2:016x}_{:x}", bytes.len()).into_bytes()
+}
+
 #[derive(Debug)]
 enum FontFaceSource {
     Memory(Arc<SfntFont>),
@@ -2042,7 +2098,8 @@ impl SystemFontEntry {
                             Some(Arc::new(raw))
                         })
                         .as_ref()?;
-                    let font = parse_sfnt_font(Arc::clone(raw_arc), *face_index).ok()?;
+                    let mut font = parse_sfnt_font(Arc::clone(raw_arc), *face_index).ok()?;
+                    font.source_ref_key = Some(utf16le_path_ref_key(path));
                     Some(Arc::new(font))
                 })
                 .clone(),
@@ -2177,7 +2234,7 @@ impl FontSetEntry {
             FontFaceSource::Memory(sfnt) => {
                 let fs = Arc::new(FontFileState {
                     bytes: Arc::clone(&sfnt.bytes),
-                    ref_key: sfnt.primary_family_name().as_bytes().to_vec(),
+                    ref_key: sfnt.resolved_ref_key(),
                     file_type: sfnt.file_type,
                     face_type: sfnt.face_type,
                     num_faces: sfnt.num_faces,
@@ -2217,7 +2274,7 @@ impl FontSetEntry {
         match &self.entry.source {
             FontFaceSource::Memory(sfnt) => Some(Arc::new(FontFileState {
                 bytes: Arc::clone(&sfnt.bytes),
-                ref_key: sfnt.primary_family_name().as_bytes().to_vec(),
+                ref_key: sfnt.resolved_ref_key(),
                 file_type: sfnt.file_type,
                 face_type: sfnt.face_type,
                 num_faces: sfnt.num_faces,
@@ -2240,11 +2297,7 @@ impl FontSetEntry {
                     DWRITE_FONT_FACE_TYPE_UNKNOWN,
                     0,
                 ));
-                let key = path
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .flat_map(|u| u.to_le_bytes())
-                    .collect();
+                let key = utf16le_path_ref_key(path);
                 Some(Arc::new(FontFileState {
                     bytes: Arc::clone(raw_arc),
                     ref_key: key,
@@ -2409,6 +2462,40 @@ struct FontCollectionData {
     by_name: BTreeMap<String, usize>,
     entries: Vec<Arc<SystemFontEntry>>,
     font_set: Option<Arc<FontSetData>>,
+    /// Stable interned `IDWriteFontFace*` COM pointers passed to
+    /// `IDWriteTextRenderer::DrawGlyphRun`, keyed by `(resolved_ref_key, face_index)`.
+    /// Prevents the heap allocator from reusing a freed `FontFace` pointer address
+    /// for a different font face (which breaks callers that cache `FontId` by pointer).
+    cached_draw_faces: Mutex<BTreeMap<(Vec<u8>, u32), usize>>,
+}
+
+impl Drop for FontCollectionData {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.cached_draw_faces.lock() {
+            for (_, raw) in std::mem::take(&mut *map) {
+                let ptr = raw as *mut c_void;
+                if is_valid_guest_mut_ptr(ptr) {
+                    unsafe { dw_release_impl(ptr) };
+                }
+            }
+        }
+    }
+}
+
+impl FontCollectionData {
+    fn get_or_create_draw_face(&self, font: &Arc<SfntFont>) -> *mut DWriteComObject {
+        let key = (font.resolved_ref_key(), font.face_index);
+        let mut guard = self
+            .cached_draw_faces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&raw) = guard.get(&key) {
+            return raw as *mut DWriteComObject;
+        }
+        let obj = alloc_dwrite_com_untracked(DWritePayload::FontFace(Arc::clone(font)));
+        guard.insert(key, obj as usize);
+        obj
+    }
 }
 
 type FamilyGroupMap = BTreeMap<
@@ -2493,6 +2580,7 @@ impl FontCollectionData {
             by_name,
             entries: flat_entries,
             font_set,
+            cached_draw_faces: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -2692,9 +2780,10 @@ fn map_fallback_for_text(
     u32,
     Option<Arc<FontFamilyData>>,
     Option<Arc<SystemFontEntry>>,
+    bool,
 ) {
     if text_utf16.is_empty() {
-        return (0, None, None);
+        return (0, None, None, false);
     }
     let decode_one = |slice: &[u16]| -> (u32, usize) {
         let u0 = slice[0];
@@ -2709,7 +2798,7 @@ fn map_fallback_for_text(
     };
 
     let (first_cp, first_len) = decode_one(text_utf16);
-    let mut chosen: Option<(Arc<FontFamilyData>, Arc<SystemFontEntry>)> = None;
+    let mut chosen: Option<(Arc<FontFamilyData>, Arc<SystemFontEntry>, bool)> = None;
 
     let primary_coll = base_coll.unwrap_or(coll);
     if !base_family.is_empty() {
@@ -2717,7 +2806,7 @@ fn map_fallback_for_text(
             let fam = &primary_coll.families[fam_idx];
             let entry = match_font_in_family(fam, weight, stretch, style);
             if entry.has_char(first_cp) {
-                chosen = Some((Arc::clone(fam), entry));
+                chosen = Some((Arc::clone(fam), entry, base_coll.is_some()));
             }
         }
     }
@@ -2743,14 +2832,14 @@ fn map_fallback_for_text(
             let fam = &coll.families[idx];
             let entry = match_font_in_family(fam, weight, stretch, style);
             if entry.has_char(first_cp) {
-                chosen = Some((Arc::clone(fam), entry));
+                chosen = Some((Arc::clone(fam), entry, false));
                 break;
             }
         }
     }
 
-    let Some((fam, entry)) = chosen else {
-        return (first_len as u32, None, None);
+    let Some((fam, entry, from_base_coll)) = chosen else {
+        return (first_len as u32, None, None, false);
     };
     let mut mapped_len = first_len;
     while mapped_len < text_utf16.len() {
@@ -2760,7 +2849,7 @@ fn map_fallback_for_text(
         }
         mapped_len += step;
     }
-    (mapped_len as u32, Some(fam), Some(entry))
+    (mapped_len as u32, Some(fam), Some(entry), from_base_coll)
 }
 
 fn read_exact_at(
@@ -3513,6 +3602,8 @@ struct LayoutCluster {
     utf16_len: u16,
     codepoint: u32,
     glyph_id: u16,
+    font: Arc<SfntFont>,
+    font_size: f32,
     width: f32,
     is_whitespace: bool,
     is_newline: bool,
@@ -3703,6 +3794,8 @@ impl TextLayoutState {
                         utf16_len: u_len,
                         codepoint: 0xFFFC,
                         glyph_id: 0,
+                        font: Arc::clone(&base_font),
+                        font_size: self.format.font_size,
                         width: io_metrics.width.max(0.0),
                         is_whitespace: false,
                         is_newline: false,
@@ -3737,17 +3830,23 @@ impl TextLayoutState {
             let is_whitespace =
                 is_newline || ch.is_some_and(|c| c == ' ' || c == '\t' || c.is_whitespace());
 
-            let (glyph_id, width) = if is_newline {
-                (0, 0.0)
+            let (cluster_font, cluster_size, glyph_id, width) = if is_newline {
+                (Arc::clone(&base_font), self.format.font_size, 0, 0.0)
             } else if !has_overrides {
                 let gid = base_font.glyph_index(cp);
                 let (adv, _) = base_font.h_metric(gid);
-                (gid, f32::from(adv) * base_scale)
+                (
+                    Arc::clone(&base_font),
+                    self.format.font_size,
+                    gid,
+                    f32::from(adv) * base_scale,
+                )
             } else {
                 let (f, sz) = self.effective_style_at(start);
                 let gid = f.glyph_index(cp);
                 let (adv, _) = f.h_metric(gid);
-                (gid, f32::from(adv) * (sz / f32::from(f.units_per_em)))
+                let w = f32::from(adv) * (sz / f32::from(f.units_per_em));
+                (f, sz, gid, w)
             };
 
             clusters.push(LayoutCluster {
@@ -3755,6 +3854,8 @@ impl TextLayoutState {
                 utf16_len: u_len,
                 codepoint: cp,
                 glyph_id,
+                font: cluster_font,
+                font_size: cluster_size,
                 width,
                 is_whitespace,
                 is_newline,
@@ -4289,6 +4390,18 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
     }
 }
 
+fn alloc_dwrite_com_untracked(payload: DWritePayload) -> *mut DWriteComObject {
+    let vtbl = vtable_for(&payload);
+    let tracker = Arc::clone(global_tracker());
+    Box::into_raw(Box::new(DWriteComObject {
+        lp_vtbl: vtbl,
+        magic: DWRITE_COM_MAGIC,
+        ref_count: AtomicU32::new(1),
+        payload,
+        tracker,
+    }))
+}
+
 fn alloc_dwrite_com(payload: DWritePayload) -> *mut DWriteComObject {
     let vtbl = vtable_for(&payload);
     let tracker = Arc::clone(global_tracker());
@@ -4720,10 +4833,21 @@ unsafe fn dw_factory_create_font_face_impl(
     ) {
         return DWRITE_E_FILEFORMAT;
     }
-    let parsed = match parse_sfnt_font(Arc::clone(&file_state.bytes), face_index) {
+    let mut parsed = match parse_sfnt_font(Arc::clone(&file_state.bytes), face_index) {
         Ok(f) => f,
         Err(hr) => return hr,
     };
+    parsed.source_ref_key = Some(file_state.ref_key.clone());
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] Factory::CreateFontFace fam='{}' w={} st={} idx={} key_len={}",
+            parsed.primary_family_name(),
+            parsed.weight,
+            parsed.style,
+            face_index,
+            file_state.ref_key.len()
+        );
+    }
     let obj = alloc_dwrite_com(DWritePayload::FontFace(Arc::new(parsed)));
     unsafe { ptr::write_unaligned(pp_font_face, obj.cast()) };
     S_OK
@@ -5726,7 +5850,7 @@ unsafe fn dw_fallback_map_characters_impl(
             }
         }
     }
-    let (m_len, fam_opt, entry_opt) = map_fallback_for_text(
+    let (m_len, fam_opt, entry_opt, from_base_coll) = map_fallback_for_text(
         sys_coll,
         base_coll_owned.as_deref(),
         &utf16,
@@ -5735,11 +5859,32 @@ unsafe fn dw_fallback_map_characters_impl(
         base_stretch,
         base_style,
     );
+    if dwrite_trace_enabled() {
+        let txt: String = utf16
+            .iter()
+            .take(24)
+            .map(|&u| char::from_u32(u32::from(u)).unwrap_or('?'))
+            .collect();
+        let chosen_name = entry_opt
+            .as_ref()
+            .map_or("<NONE>", |e| e.primary_family_name());
+        let chosen_src = entry_opt
+            .as_ref()
+            .map_or("<NONE>".to_owned(), |e| match &e.source {
+                FontFaceSource::Memory(_) => "mem".to_owned(),
+                FontFaceSource::File { path, .. } => path.to_string_lossy().into_owned(),
+            });
+        eprintln!(
+            "[dwrite] MapCharacters base='{base_family}' w={base_weight} st={base_style} txt='{txt}' -> len={m_len} fam='{chosen_name}' src='{chosen_src}' from_base={from_base_coll}"
+        );
+    }
     unsafe { ptr::write_unaligned(mapped_length, m_len) };
     if let (Some(fam), Some(entry)) = (fam_opt, entry_opt) {
-        let out_coll = base_coll_owned
-            .filter(|c| c.find_exact_family(entry.primary_family_name()).is_some())
-            .unwrap_or_else(|| Arc::clone(sys_coll));
+        let out_coll = if from_base_coll {
+            base_coll_owned.unwrap_or_else(|| Arc::clone(sys_coll))
+        } else {
+            Arc::clone(sys_coll)
+        };
         let f_obj = alloc_dwrite_com(DWritePayload::Font(out_coll, fam, entry));
         unsafe { ptr::write_unaligned(mapped_font, f_obj.cast()) };
     }
@@ -5809,6 +5954,24 @@ unsafe fn rasterize_glyph_run_to_bitmap(
         return Err(E_INVALIDARG);
     }
 
+    if dwrite_trace_enabled() {
+        let gids: Vec<u16> = (0..(run.glyph_count as usize).min(8))
+            .map(|i| unsafe { ptr::read_unaligned(run.glyph_indices.add(i)) })
+            .collect();
+        eprintln!(
+            "[dwrite] CreateGlyphRunAnalysis face={:p} fam='{}' w={} st={} em={:.1} ppd={:.2} bx={:.1} by={:.1} n={} gids={:?}",
+            run.font_face,
+            sfnt.primary_family_name(),
+            sfnt.weight,
+            sfnt.style,
+            run.font_em_size,
+            pixels_per_dip,
+            baseline_origin_x,
+            baseline_origin_y,
+            run.glyph_count,
+            gids
+        );
+    }
     let scale = run.font_em_size / f32::from(sfnt.units_per_em);
     let is_sideways = run.is_sideways != 0;
     let is_rtl = (run.bidi_level & 1) != 0;
@@ -6173,6 +6336,39 @@ unsafe fn dw_fc_get_font_from_face_impl(
     let DWritePayload::FontFace(ref sfnt) = face_obj.payload else {
         return E_INVALIDARG;
     };
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] FC::GetFontFromFontFace face={:p} fam='{}' w={} st={}",
+            font_face,
+            sfnt.primary_family_name(),
+            sfnt.weight,
+            sfnt.style
+        );
+    }
+    let target_key = sfnt.resolved_ref_key();
+    for fam in &coll.families {
+        for entry in &fam.fonts {
+            let source_match = match &entry.source {
+                FontFaceSource::Memory(m) => {
+                    m.face_index == sfnt.face_index
+                        && (Arc::ptr_eq(&m.bytes, &sfnt.bytes)
+                            || m.resolved_ref_key() == target_key)
+                }
+                FontFaceSource::File {
+                    path, face_index, ..
+                } => *face_index == sfnt.face_index && utf16le_path_ref_key(path) == target_key,
+            };
+            if source_match {
+                let f_obj = alloc_dwrite_com(DWritePayload::Font(
+                    Arc::clone(coll),
+                    Arc::clone(fam),
+                    Arc::clone(entry),
+                ));
+                unsafe { ptr::write_unaligned(pp_font, f_obj.cast()) };
+                return S_OK;
+            }
+        }
+    }
     if let Some(idx) = coll.find_family(sfnt.primary_family_name()) {
         let fam = &coll.families[idx];
         let matched = match_font_in_family(fam, sfnt.weight, sfnt.stretch, sfnt.style);
@@ -6353,10 +6549,29 @@ unsafe fn dw_fs_find_font_face_impl(
         return E_INVALIDARG;
     };
     let target_family = sfnt.primary_family_name();
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] FC::GetFontFromFontFace face={:p} fam='{}' w={} st={}",
+            font_face,
+            sfnt.primary_family_name(),
+            sfnt.weight,
+            sfnt.style
+        );
+    }
+    let target_key = sfnt.resolved_ref_key();
     let pos = fs.entries.iter().position(|e| {
-        if let Some(ref file_state) = e.file_state {
-            if Arc::ptr_eq(&file_state.bytes, &sfnt.bytes) && e.face_index == sfnt.face_index {
-                return true;
+        if e.face_index == sfnt.face_index {
+            if let Some(ref file_state) = e.file_state {
+                if Arc::ptr_eq(&file_state.bytes, &sfnt.bytes)
+                    || (!file_state.ref_key.is_empty() && file_state.ref_key == target_key)
+                {
+                    return true;
+                }
+            }
+            if let FontFaceSource::File { path, .. } = &e.entry.source {
+                if utf16le_path_ref_key(path) == target_key {
+                    return true;
+                }
             }
         }
         e.entry
@@ -6749,9 +6964,26 @@ unsafe fn dw_ffr_create_font_face_impl(this: *mut c_void, pp_face: *mut *mut c_v
     let DWritePayload::FontFaceReference(ref fse) = obj.payload else {
         return E_INVALIDARG;
     };
-    let Some(sfnt) = fse.entry.load_sfnt() else {
+    let Some(mut sfnt) = fse.entry.load_sfnt() else {
         return DWRITE_E_FILENOTFOUND;
     };
+    if let Some(ref fs) = fse.file_state {
+        if !fs.ref_key.is_empty() && sfnt.source_ref_key.as_deref() != Some(fs.ref_key.as_slice()) {
+            let mut cloned = (*sfnt).clone();
+            cloned.source_ref_key = Some(fs.ref_key.clone());
+            sfnt = Arc::new(cloned);
+        }
+    }
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] FFR::CreateFontFace fam='{}' w={} st={} idx={} key_len={}",
+            sfnt.primary_family_name(),
+            sfnt.weight,
+            sfnt.style,
+            sfnt.face_index,
+            sfnt.source_ref_key.as_ref().map_or(0, Vec::len)
+        );
+    }
     let face_obj = alloc_dwrite_com(DWritePayload::FontFace(sfnt));
     unsafe { ptr::write_unaligned(pp_face, face_obj.cast()) };
     S_OK
@@ -7651,6 +7883,15 @@ unsafe fn dw_font_create_font_face_impl(this: *mut c_void, pp_face: *mut *mut c_
     let Some(sfnt) = f.load_sfnt() else {
         return DWRITE_E_FILENOTFOUND;
     };
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] Font::CreateFontFace fam='{}' w={} st={} key_len={}",
+            sfnt.primary_family_name(),
+            sfnt.weight,
+            sfnt.style,
+            sfnt.source_ref_key.as_ref().map_or(0, Vec::len)
+        );
+    }
     let face_obj = alloc_dwrite_com(DWritePayload::FontFace(sfnt));
     unsafe { ptr::write_unaligned(pp_face, face_obj.cast()) };
     S_OK
@@ -8101,11 +8342,24 @@ unsafe fn dw_face_get_files_impl(
     }
     let state = Arc::new(FontFileState {
         bytes: Arc::clone(&f.bytes),
-        ref_key: f.primary_family_name().as_bytes().to_vec(),
+        ref_key: f.resolved_ref_key(),
         file_type: f.file_type,
         face_type: f.face_type,
         num_faces: f.num_faces,
     });
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] Face::GetFiles fam='{}' idx={} ref_key_len={} key_utf8='{}'",
+            f.primary_family_name(),
+            f.face_index,
+            state.ref_key.len(),
+            String::from_utf8_lossy(&state.ref_key)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+        );
+    }
     let file_obj = alloc_dwrite_com(DWritePayload::FontFile(state));
     unsafe { ptr::write_unaligned(font_files, file_obj.cast()) };
     S_OK
@@ -8178,19 +8432,33 @@ unsafe fn dw_face_get_design_glyph_metrics_impl(
         return E_INVALIDARG;
     };
     let v_adv = u32::from(f.metrics.ascent) + u32::from(f.metrics.descent);
+    let v_orig_y = i32::from(f.metrics.ascent);
     for idx in 0..(glyph_count as usize) {
         let gid = unsafe { ptr::read_unaligned(glyph_indices.add(idx)) };
-        let (adv, lsb) = f.h_metric(gid);
-        let box_w = i32::from(f.bbox[2].saturating_sub(f.bbox[0])).max(0);
-        let rsb = i32::from(adv) - i32::from(lsb) - box_w;
+        let (adv, hmtx_lsb) = f.h_metric(gid);
+        let (lsb, rsb, tsb, bsb) = match f.glyph_bbox(gid) {
+            Some(Some([x_min, y_min, x_max, y_max])) => (
+                i32::from(x_min),
+                i32::from(adv) - i32::from(x_max),
+                v_orig_y - i32::from(y_max),
+                i32::from(y_min) - (v_orig_y - v_adv as i32),
+            ),
+            Some(None) => (0, i32::from(adv), 0, v_adv as i32),
+            None => {
+                let box_w = i32::from(f.bbox[2].saturating_sub(f.bbox[0])).max(0);
+                let l = i32::from(hmtx_lsb);
+                let r = i32::from(adv) - l - box_w;
+                (l, r, 0, 0)
+            }
+        };
         let gm = DwriteGlyphMetrics {
-            left_side_bearing: i32::from(lsb),
+            left_side_bearing: lsb,
             advance_width: u32::from(adv),
             right_side_bearing: rsb,
-            top_side_bearing: 0,
+            top_side_bearing: tsb,
             advance_height: v_adv,
-            bottom_side_bearing: 0,
-            vertical_origin_y: i32::from(f.metrics.ascent),
+            bottom_side_bearing: bsb,
+            vertical_origin_y: v_orig_y,
         };
         unsafe { ptr::write_unaligned(glyph_metrics.add(idx), gm) };
     }
@@ -8219,6 +8487,23 @@ unsafe fn dw_face_get_glyph_indices_impl(
         let cp = unsafe { ptr::read_unaligned(code_points.add(idx)) };
         let gid = f.glyph_index(cp);
         unsafe { ptr::write_unaligned(glyph_indices.add(idx), gid) };
+    }
+    if dwrite_trace_enabled() && code_point_count > 0 {
+        let mut sample = String::new();
+        for idx in 0..(code_point_count as usize).min(6) {
+            let cp = unsafe { ptr::read_unaligned(code_points.add(idx)) };
+            let gid = unsafe { ptr::read_unaligned(glyph_indices.add(idx)) };
+            let ch = char::from_u32(cp).unwrap_or('?');
+            sample.push_str(&format!("{ch}(U+{cp:04X})->{gid} "));
+        }
+        eprintln!(
+            "[dwrite] GetGlyphIndices fam='{}' w={} st={} n={} [{}]",
+            f.primary_family_name(),
+            f.weight,
+            f.style,
+            code_point_count,
+            sample.trim_end()
+        );
     }
     S_OK
 }
@@ -8251,6 +8536,15 @@ unsafe fn dw_face_try_get_font_table_impl(
         return E_INVALIDARG;
     };
     let tag = opentype_table_tag.to_le_bytes();
+    if dwrite_trace_enabled() {
+        eprintln!(
+            "[dwrite] TryGetFontTable fam='{}' w={} st={} tag='{}'",
+            f.primary_family_name(),
+            f.weight,
+            f.style,
+            String::from_utf8_lossy(&tag)
+        );
+    }
     if let Some(&(off, len)) = f.tables.get(&tag) {
         if let Some(slice) = f.bytes.get(off..off + len) {
             let ctx = Box::into_raw(Box::new(FontTableContext {
@@ -8931,7 +9225,7 @@ unsafe fn dw_face3_get_font_face_ref_impl(this: *mut c_void, pp_ref: *mut *mut c
     };
     let fs = Arc::new(FontFileState {
         bytes: Arc::clone(&sfnt.bytes),
-        ref_key: sfnt.primary_family_name().as_bytes().to_vec(),
+        ref_key: sfnt.resolved_ref_key(),
         file_type: sfnt.file_type,
         face_type: sfnt.face_type,
         num_faces: sfnt.num_faces,
@@ -10457,6 +10751,8 @@ unsafe fn dw_tl_draw_impl(
 
     enum DrawItem {
         GlyphRun {
+            font: Arc<SfntFont>,
+            font_size: f32,
             bx: f32,
             by: f32,
             text_pos: u32,
@@ -10473,8 +10769,7 @@ unsafe fn dw_tl_draw_impl(
         },
     }
 
-    let Some((font, font_size, locale, text_utf16, items)) = with_layout(this, |tl| {
-        let font_size = tl.format.font_size;
+    let Some((locale, text_utf16, draw_coll, items)) = with_layout(this, |tl| {
         let locale: Vec<u16> = tl
             .format
             .locale_name
@@ -10482,12 +10777,15 @@ unsafe fn dw_tl_draw_impl(
             .chain(std::iter::once(0))
             .collect();
         let text_utf16 = tl.text_utf16.clone();
+        let draw_coll = Arc::clone(&tl.format.font_collection);
         let trim_sign = tl.format.trimming_sign.clone();
         let trim_sign_baseline = tl.format.trimming_sign_metrics.map_or(0.0, |m| m.baseline);
         let computed = tl.ensure_computed().clone();
         let mut items: Vec<DrawItem> = Vec::with_capacity(computed.lines.len());
 
         let flush_run = |items: &mut Vec<DrawItem>,
+                         cur_font: &mut Option<Arc<SfntFont>>,
+                         cur_size: f32,
                          bx: f32,
                          by: f32,
                          start_pos: u32,
@@ -10497,7 +10795,12 @@ unsafe fn dw_tl_draw_impl(
                          offsets: &mut Vec<DwriteGlyphOffset>,
                          cluster_map: &mut Vec<u16>| {
             if !indices.is_empty() {
+                let run_font = cur_font
+                    .take()
+                    .unwrap_or_else(|| Arc::clone(&computed.font));
                 items.push(DrawItem::GlyphRun {
+                    font: run_font,
+                    font_size: cur_size,
                     bx,
                     by,
                     text_pos: start_pos,
@@ -10507,6 +10810,8 @@ unsafe fn dw_tl_draw_impl(
                     offsets: std::mem::take(offsets),
                     cluster_map: std::mem::take(cluster_map),
                 });
+            } else {
+                *cur_font = None;
             }
         };
 
@@ -10519,6 +10824,8 @@ unsafe fn dw_tl_draw_impl(
             };
             let vis_end = line.visible_cluster_end.min(content_end);
             let emit_clusters = |items: &mut Vec<DrawItem>, clusters_slice: &[LayoutCluster]| {
+                let mut cur_font: Option<Arc<SfntFont>> = None;
+                let mut cur_size = tl.format.font_size;
                 let mut indices = Vec::new();
                 let mut advances = Vec::new();
                 let mut offsets = Vec::new();
@@ -10533,6 +10840,8 @@ unsafe fn dw_tl_draw_impl(
                     if let Some(ref io_obj) = c.inline_object {
                         flush_run(
                             items,
+                            &mut cur_font,
+                            cur_size,
                             run_x,
                             base_y,
                             run_start_pos,
@@ -10551,7 +10860,28 @@ unsafe fn dw_tl_draw_impl(
                         });
                         continue;
                     }
+                    let style_changed = cur_font.as_ref().is_some_and(|rf| {
+                        !Arc::ptr_eq(rf, &c.font) || (cur_size - c.font_size).abs() >= 1e-4
+                    });
+                    if style_changed {
+                        flush_run(
+                            items,
+                            &mut cur_font,
+                            cur_size,
+                            run_x,
+                            base_y,
+                            run_start_pos,
+                            str_len,
+                            &mut indices,
+                            &mut advances,
+                            &mut offsets,
+                            &mut cluster_map,
+                        );
+                        str_len = 0;
+                    }
                     if indices.is_empty() {
+                        cur_font = Some(Arc::clone(&c.font));
+                        cur_size = c.font_size;
                         run_x = origin_x + c.left;
                         run_start_pos = c.utf16_start;
                     }
@@ -10566,6 +10896,8 @@ unsafe fn dw_tl_draw_impl(
                 }
                 flush_run(
                     items,
+                    &mut cur_font,
+                    cur_size,
                     run_x,
                     base_y,
                     run_start_pos,
@@ -10593,7 +10925,7 @@ unsafe fn dw_tl_draw_impl(
                 }
             }
         }
-        (computed.font, font_size, locale, text_utf16, items)
+        (locale, text_utf16, draw_coll, items)
     }) else {
         return E_INVALIDARG;
     };
@@ -10602,18 +10934,12 @@ unsafe fn dw_tl_draw_impl(
         return S_OK;
     }
 
-    let needs_face = items
-        .iter()
-        .any(|it| matches!(it, DrawItem::GlyphRun { .. }));
-    let face_obj = if needs_face {
-        alloc_dwrite_com(DWritePayload::FontFace(font))
-    } else {
-        ptr::null_mut()
-    };
     let mut final_hr = S_OK;
     for item in &items {
         let hr = match item {
             DrawItem::GlyphRun {
+                font,
+                font_size,
                 bx,
                 by,
                 text_pos,
@@ -10623,9 +10949,10 @@ unsafe fn dw_tl_draw_impl(
                 offsets,
                 cluster_map,
             } => {
+                let face_obj = draw_coll.get_or_create_draw_face(font);
                 let run = DwriteGlyphRun {
                     font_face: face_obj.cast(),
-                    font_em_size: font_size,
+                    font_em_size: *font_size,
                     glyph_count: indices.len() as u32,
                     glyph_indices: indices.as_ptr(),
                     glyph_advances: advances.as_ptr(),
@@ -10633,6 +10960,18 @@ unsafe fn dw_tl_draw_impl(
                     is_sideways: 0,
                     bidi_level: 0,
                 };
+                if dwrite_trace_enabled() {
+                    eprintln!(
+                        "[dwrite] TL::DrawGlyphRun face={:p} fam='{}' w={} st={} em={:.1} n={} gids={:?}",
+                        face_obj,
+                        font.primary_family_name(),
+                        font.weight,
+                        font.style,
+                        font_size,
+                        indices.len(),
+                        &indices[..indices.len().min(8)]
+                    );
+                }
                 let str_ptr = if (*text_pos as usize) < text_utf16.len() {
                     unsafe { text_utf16.as_ptr().add(*text_pos as usize) }
                 } else {
@@ -10675,9 +11014,6 @@ unsafe fn dw_tl_draw_impl(
             final_hr = hr;
             break;
         }
-    }
-    if !face_obj.is_null() {
-        unsafe { dw_release_impl(face_obj.cast()) };
     }
     final_hr
 }
@@ -11867,7 +12203,7 @@ fn extract_layout_from_state(
     origin_y: f32,
 ) -> ExtractedTextLayout {
     let has_overrides = !tl.overrides.is_empty();
-    let default_size = tl.format.font_size;
+    let _default_size = tl.format.font_size;
     let ellipsis_info = tl.format.trimming_sign.as_ref().and_then(|s| {
         let obj = unsafe { valid_dwrite_obj(s.as_ptr()) }?;
         if let DWritePayload::InlineObject(_, Some(ref info)) = obj.payload {
@@ -11906,11 +12242,7 @@ fn extract_layout_from_state(
                     cur_x += c.width;
                     continue;
                 }
-                let (font, em_size) = if has_overrides {
-                    tl.effective_style_at(c.utf16_start)
-                } else {
-                    (Arc::clone(&computed.font), default_size)
-                };
+                let (font, em_size) = (Arc::clone(&c.font), c.font_size);
                 let (underline, strikethrough) = if has_overrides {
                     tl.effective_decorations_at(c.utf16_start)
                 } else {
@@ -17569,5 +17901,867 @@ mod tests {
         assert_eq!(unsafe { dw270_release(tf) }, 0);
         assert_eq!(unsafe { dw270_release(fac) }, 0);
         assert_none_tracked(&[tf, fac]);
+    }
+
+    fn build_ttf_with_glyf_entry303() -> Arc<Vec<u8>> {
+        // unitsPerEm = 1000, ascent = 800, descent = 200, numGlyphs = 4:
+        // gid 0: .notdef (empty, adv=500, lsb=0)
+        // gid 1: 'I' (U+0049, adv=400, lsb=120, rect x=120..280, y=0..700)
+        // gid 2: 'g' (U+0067, adv=600, lsb=60, rect x=60..540, y=-200..500)
+        // gid 3: ' ' (U+0020, empty, adv=300, lsb=0)
+        fn encode_simple_rect(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+            let mut g = Vec::new();
+            g.extend_from_slice(&1i16.to_be_bytes()); // 1 contour
+            g.extend_from_slice(&x0.to_be_bytes());
+            g.extend_from_slice(&y0.to_be_bytes());
+            g.extend_from_slice(&x1.to_be_bytes());
+            g.extend_from_slice(&y1.to_be_bytes());
+            g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3 (4 points)
+            g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+                                                      // CCW rect: (x0,y0) -> (x1,y0) -> (x1,y1) -> (x0,y1), all on-curve, 16-bit deltas.
+            g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+            for dx in [x0, x1 - x0, 0, x0 - x1] {
+                g.extend_from_slice(&dx.to_be_bytes());
+            }
+            for dy in [y0, 0, y1 - y0, y0 - y1] {
+                g.extend_from_slice(&dy.to_be_bytes());
+            }
+            if g.len() % 2 != 0 {
+                g.push(0);
+            }
+            g
+        }
+
+        let num_glyphs: u16 = 4;
+        let g1 = encode_simple_rect(120, 0, 280, 700);
+        let g2 = encode_simple_rect(60, -200, 540, 500);
+        let mut glyf = Vec::new();
+        let off0 = 0usize;
+        let off1 = glyf.len();
+        glyf.extend_from_slice(&g1);
+        let off2 = glyf.len();
+        glyf.extend_from_slice(&g2);
+        let off3 = glyf.len();
+        let off4 = glyf.len();
+        // loca format 0 (short offsets / 2)
+        let mut loca = Vec::new();
+        for off in [off0, off1, off2, off3, off4] {
+            loca.extend_from_slice(&((off / 2) as u16).to_be_bytes());
+        }
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        // Deliberately wide global head bbox so using it instead of glyf bbox is immediately caught!
+        head[36..38].copy_from_slice(&(-100i16).to_be_bytes());
+        head[38..40].copy_from_slice(&(-300i16).to_be_bytes());
+        head[40..42].copy_from_slice(&1800i16.to_be_bytes());
+        head[42..44].copy_from_slice(&1100i16.to_be_bytes());
+        head[50..52].copy_from_slice(&0i16.to_be_bytes()); // short loca
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[8..10].copy_from_slice(&100i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for &(adv, lsb) in &[(500u16, 0i16), (400, 120), (600, 60), (300, 0)] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&lsb.to_be_bytes());
+        }
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x00C0u16.to_be_bytes()); // REGULAR + USE_TYPO_METRICS
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[72..74].copy_from_slice(&100i16.to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+        os2[86..88].copy_from_slice(&500i16.to_be_bytes());
+        os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+
+        // cmap format 4: ' '->3, 'I'->1, 'g'->2
+        let segs: [(u16, u16, i16); 4] = [
+            (0x0020, 0x0020, 3i16 - 0x0020i16),
+            (0x0049, 0x0049, 1i16 - 0x0049i16),
+            (0x0067, 0x0067, 2i16 - 0x0067i16),
+            (0xFFFF, 0xFFFF, 1),
+        ];
+        let sc_x2 = (segs.len() * 2) as u16;
+        let sub_len = 16 + segs.len() * 8;
+        let mut sub4 = Vec::new();
+        sub4.extend_from_slice(&4u16.to_be_bytes());
+        sub4.extend_from_slice(&(sub_len as u16).to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        sub4.extend_from_slice(&sc_x2.to_be_bytes());
+        sub4.extend_from_slice(&8u16.to_be_bytes());
+        sub4.extend_from_slice(&2u16.to_be_bytes());
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for &(_, e, _) in &segs {
+            sub4.extend_from_slice(&e.to_be_bytes());
+        }
+        sub4.extend_from_slice(&0u16.to_be_bytes());
+        for &(s, _, _) in &segs {
+            sub4.extend_from_slice(&s.to_be_bytes());
+        }
+        for &(_, _, d) in &segs {
+            sub4.extend_from_slice(&d.to_be_bytes());
+        }
+        for _ in &segs {
+            sub4.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&sub4);
+
+        let fam_utf16: Vec<u8> = "MetricsTest303"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&18u16.to_be_bytes());
+        for v in [3u16, 1, 0x0409, 1, fam_utf16.len() as u16, 0] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        name.extend_from_slice(&fam_utf16);
+
+        assemble_sfnt_tables(&[
+            (*b"OS/2", &os2),
+            (*b"cmap", &cmap),
+            (*b"glyf", &glyf),
+            (*b"head", &head),
+            (*b"hhea", &hhea),
+            (*b"hmtx", &hmtx),
+            (*b"loca", &loca),
+            (*b"maxp", &maxp),
+            (*b"name", &name),
+        ])
+    }
+
+    #[test]
+    fn entry303_distinct_ref_keys_and_paths_for_same_family_faces() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("al_dwrite_entry303_refkey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Two distinct font files sharing the exact same family name (like UbuntuSans and UbuntuSans-Italic!).
+        let regular_bytes = build_custom_ttf_entry233(
+            "SharedSans303",
+            None,
+            "Regular",
+            400,
+            5,
+            0x00C0,
+            false,
+            &[(0x0041, 0x0046, 1)],
+        );
+        let italic_bytes = build_custom_ttf_entry233(
+            "SharedSans303",
+            None,
+            "Italic",
+            400,
+            5,
+            0x0081, // ITALIC + USE_TYPO_METRICS
+            false,
+            &[(0x0041, 0x0046, 8)], // completely different GIDs
+        );
+        let reg_path = tmp_dir.join("SharedSans-Regular.ttf");
+        let ita_path = tmp_dir.join("SharedSans-Italic.ttf");
+        std::fs::write(&reg_path, &regular_bytes).unwrap();
+        std::fs::write(&ita_path, &italic_bytes).unwrap();
+
+        let coll_data = build_collection_from_dirs(std::slice::from_ref(&tmp_dir));
+        let coll = alloc_dwrite_com(DWritePayload::FontCollection(coll_data)).cast::<c_void>();
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY3, &mut fac) },
+            S_OK
+        );
+
+        unsafe {
+            let find_fam: dw270_fn!(fn(*mut c_void, *const u16, *mut u32, *mut i32) -> i32) =
+                dw270_slot(coll, 5);
+            let get_fam: dw270_fn!(fn(*mut c_void, u32, *mut *mut c_void) -> i32) =
+                dw270_slot(coll, 4);
+            let get_font_from_face: dw270_fn!(
+                fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32
+            ) = dw270_slot(coll, 6);
+
+            let fam_w = wide_z("SharedSans303");
+            let mut fam_idx = 0u32;
+            let mut exists = 0i32;
+            assert_eq!(
+                find_fam(coll, fam_w.as_ptr(), &mut fam_idx, &mut exists),
+                S_OK
+            );
+            assert_eq!(exists, 1);
+
+            let mut fam: *mut c_void = ptr::null_mut();
+            assert_eq!(get_fam(coll, fam_idx, &mut fam), S_OK);
+            let get_first: dw270_fn!(fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32) =
+                dw270_slot(fam, 7);
+            let mut font_reg: *mut c_void = ptr::null_mut();
+            let mut font_ita: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                get_first(fam, 400, 5, DWRITE_FONT_STYLE_NORMAL, &mut font_reg),
+                S_OK
+            );
+            assert_eq!(
+                get_first(fam, 400, 5, DWRITE_FONT_STYLE_ITALIC, &mut font_ita),
+                S_OK
+            );
+
+            let create_face: dw270_fn!(fn(*mut c_void, *mut *mut c_void) -> i32) =
+                dw270_slot(font_reg, 13);
+            let mut face_reg: *mut c_void = ptr::null_mut();
+            let mut face_ita: *mut c_void = ptr::null_mut();
+            assert_eq!(create_face(font_reg, &mut face_reg), S_OK);
+            assert_eq!(create_face(font_ita, &mut face_ita), S_OK);
+
+            let read_key_and_path = |face: *mut c_void| -> (Vec<u8>, String) {
+                let get_files: dw270_fn!(fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32) =
+                    dw270_slot(face, 4);
+                let mut n = 1u32;
+                let mut ff: *mut c_void = ptr::null_mut();
+                assert_eq!(get_files(face, &mut n, &mut ff), S_OK);
+                assert_eq!(n, 1);
+                let get_ref_key: dw270_fn!(fn(*mut c_void, *mut *const c_void, *mut u32) -> i32) =
+                    dw270_slot(ff, 3);
+                let mut kp: *const c_void = ptr::null();
+                let mut ks = 0u32;
+                assert_eq!(get_ref_key(ff, &mut kp, &mut ks), S_OK);
+                let key = std::slice::from_raw_parts(kp.cast::<u8>(), ks as usize).to_vec();
+
+                let get_loader: dw270_fn!(fn(*mut c_void, *mut *mut c_void) -> i32) =
+                    dw270_slot(ff, 4);
+                let mut loader: *mut c_void = ptr::null_mut();
+                assert_eq!(get_loader(ff, &mut loader), S_OK);
+                let get_path_len: dw270_fn!(fn(*mut c_void, *const c_void, u32, *mut u32) -> i32) =
+                    dw270_slot(loader, 4);
+                let get_path: dw270_fn!(fn(*mut c_void, *const c_void, u32, *mut u16, u32) -> i32) =
+                    dw270_slot(loader, 5);
+                let mut plen = 0u32;
+                assert_eq!(get_path_len(loader, kp, ks, &mut plen), S_OK);
+                let mut pbuf = vec![0u16; plen as usize + 1];
+                assert_eq!(
+                    get_path(loader, kp, ks, pbuf.as_mut_ptr(), pbuf.len() as u32),
+                    S_OK
+                );
+                let path = String::from_utf16_lossy(&pbuf[..plen as usize]);
+
+                assert_eq!(dw270_release(loader), 0);
+                assert_eq!(dw270_release(ff), 0);
+                (key, path)
+            };
+
+            let (key_reg, path_reg) = read_key_and_path(face_reg);
+            let (key_ita, path_ita) = read_key_and_path(face_ita);
+            assert_ne!(
+                key_reg, key_ita,
+                "Regular and Italic files sharing family name must have distinct ref_keys"
+            );
+            assert_ne!(
+                path_reg, path_ita,
+                "Regular and Italic files sharing family name must have distinct file paths"
+            );
+            assert!(path_reg.contains("SharedSans-Regular.ttf"));
+            assert!(path_ita.contains("SharedSans-Italic.ttf"));
+
+            // IDWriteFontFace3::GetFontFaceReference must also preserve distinct keys.
+            let get_ffr: dw270_fn!(fn(*mut c_void, *mut *mut c_void) -> i32) =
+                dw270_slot(face_reg, 35);
+            let mut ffr_reg: *mut c_void = ptr::null_mut();
+            let mut ffr_ita: *mut c_void = ptr::null_mut();
+            assert_eq!(get_ffr(face_reg, &mut ffr_reg), S_OK);
+            assert_eq!(get_ffr(face_ita, &mut ffr_ita), S_OK);
+            let ffr_eq: dw270_fn!(fn(*mut c_void, *mut c_void) -> i32) = dw270_slot(ffr_reg, 5);
+            assert_eq!(ffr_eq(ffr_reg, ffr_ita), 0);
+            assert_eq!(ffr_eq(ffr_reg, ffr_reg), 1);
+
+            // GetFontFromFontFace must return the exact backing face (check style).
+            let mut back_reg: *mut c_void = ptr::null_mut();
+            let mut back_ita: *mut c_void = ptr::null_mut();
+            assert_eq!(get_font_from_face(coll, face_reg, &mut back_reg), S_OK);
+            assert_eq!(get_font_from_face(coll, face_ita, &mut back_ita), S_OK);
+            let get_style: dw270_fn!(fn(*mut c_void) -> u32) = dw270_slot(back_reg, 6);
+            assert_eq!(get_style(back_reg), DWRITE_FONT_STYLE_NORMAL);
+            assert_eq!(get_style(back_ita), DWRITE_FONT_STYLE_ITALIC);
+
+            // In-memory faces sharing a family name must also have distinct content-hash ref_keys.
+            let mem_a = Arc::new(parse_sfnt_font(Arc::new(regular_bytes), 0).unwrap());
+            let mem_b = Arc::new(parse_sfnt_font(Arc::new(italic_bytes), 0).unwrap());
+            assert_ne!(mem_a.resolved_ref_key(), mem_b.resolved_ref_key());
+            assert_eq!(mem_a.resolved_ref_key(), mem_a.resolved_ref_key());
+
+            for p in [
+                back_ita, back_reg, ffr_ita, ffr_reg, face_ita, face_reg, font_ita, font_reg, fam,
+                coll, fac,
+            ] {
+                assert_eq!(dw270_release(p), 0);
+            }
+            assert_none_tracked(&[
+                back_ita, back_reg, ffr_ita, ffr_reg, face_ita, face_reg, font_ita, font_reg, fam,
+                coll, fac,
+            ]);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn entry303_fallback_map_characters_glyph_id_consistency_and_symbols() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        #[repr(C)]
+        struct TestTextSrc {
+            vtbl: *const *const c_void,
+            text: Vec<u16>,
+        }
+        unsafe fn get_text_impl(
+            this: *mut c_void,
+            pos: u32,
+            out_ptr: *mut *const u16,
+            out_len: *mut u32,
+        ) -> i32 {
+            let src = unsafe { &*this.cast::<TestTextSrc>() };
+            let start = (pos as usize).min(src.text.len());
+            unsafe {
+                ptr::write_unaligned(out_ptr, src.text.as_ptr().add(start));
+                ptr::write_unaligned(out_len, (src.text.len() - start) as u32);
+            }
+            S_OK
+        }
+        dwrite_com_fn!(test_get_text_303(this: *mut c_void, pos: u32, p: *mut *const u16, l: *mut u32) -> i32 => get_text_impl);
+        let src_vtbl: [usize; 4] = [0, 0, 0, test_get_text_303 as *const () as usize];
+
+        let primary_sfnt = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "Primary303",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[(0x0061, 0x0066, 1)], // 'a'..'f' -> 1..6 (< num_glyphs=16)
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let symbol_sfnt = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "Symbols303",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[
+                        (0x0061, 0x0066, 7),  // intentionally different ASCII GIDs (7..12)
+                        (0x2191, 0x2193, 13), // up/right/down arrows -> 13..15
+                        (0x2318, 0x2318, 12), // command icon -> 12
+                        (0x2500, 0x2500, 11), // box-drawing horizontal -> 11
+                    ],
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let base_coll = FontCollectionData::from_fonts(vec![Arc::clone(&primary_sfnt)]);
+        let sys_coll = FontCollectionData::from_fonts(vec![Arc::clone(&symbol_sfnt)]);
+        let base_coll_ptr = alloc_dwrite_com(DWritePayload::FontCollection(Arc::clone(&base_coll)))
+            .cast::<c_void>();
+        let fb_ptr = alloc_dwrite_com(DWritePayload::FontFallback(Arc::new(FontFallbackData {
+            base_coll: Arc::clone(&sys_coll),
+            mappings: Vec::new(),
+        })))
+        .cast::<c_void>();
+
+        let mixed = "ab\u{2192}\u{2191}cd\u{2318}ef\u{2603}"; // last char unmapped anywhere
+        let mut src = TestTextSrc {
+            vtbl: src_vtbl.as_ptr().cast(),
+            text: mixed.encode_utf16().collect(),
+        };
+        let expected_runs: [(u32, u32, &str, u16, bool); 3] = [
+            (
+                0,
+                2,
+                "Primary303",
+                primary_sfnt.glyph_index('a' as u32),
+                true,
+            ),
+            (2, 7, "Symbols303", symbol_sfnt.glyph_index(0x2192), false),
+            (9, 1, "", 0, false),
+        ];
+
+        unsafe {
+            let map_fn: dw270_fn!(
+                fn(
+                    *mut c_void,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    *mut c_void,
+                    *const u16,
+                    u32,
+                    u32,
+                    u32,
+                    *mut u32,
+                    *mut *mut c_void,
+                    *mut f32,
+                ) -> i32
+            ) = dw270_slot(fb_ptr, 3);
+            let base_fam = wide_z("Primary303");
+
+            for (pos, exp_len, exp_fam, exp_gid, _from_base) in expected_runs {
+                let mut mlen = 0u32;
+                let mut mfont: *mut c_void = ptr::null_mut();
+                let mut scale = 0.0f32;
+                let rem = src.text.len() as u32 - pos;
+                assert_eq!(
+                    map_fn(
+                        fb_ptr,
+                        (&mut src as *mut TestTextSrc).cast(),
+                        pos,
+                        rem,
+                        base_coll_ptr,
+                        base_fam.as_ptr(),
+                        400,
+                        0,
+                        5,
+                        &mut mlen,
+                        &mut mfont,
+                        &mut scale,
+                    ),
+                    S_OK
+                );
+                assert_eq!(mlen, exp_len, "wrong mappedLength at pos={pos}");
+                if exp_fam.is_empty() {
+                    assert!(mfont.is_null(), "unmapped char must yield NULL font");
+                } else {
+                    assert!(!mfont.is_null());
+                    let create_face: dw270_fn!(fn(*mut c_void, *mut *mut c_void) -> i32) =
+                        dw270_slot(mfont, 13);
+                    let mut face: *mut c_void = ptr::null_mut();
+                    assert_eq!(create_face(mfont, &mut face), S_OK);
+                    let cp = char::from_u32(u32::from(src.text[pos as usize])).unwrap() as u32;
+                    let get_gids: dw270_fn!(fn(*mut c_void, *const u32, u32, *mut u16) -> i32) =
+                        dw270_slot(face, 11);
+                    let mut gid = 0u16;
+                    assert_eq!(get_gids(face, &cp, 1, &mut gid), S_OK);
+                    assert_eq!(
+                        gid, exp_gid,
+                        "glyph ID mismatch for U+{cp:04X} in {exp_fam}"
+                    );
+                    assert_ne!(gid, 0);
+                    assert_eq!(dw270_release(face), 0);
+                    assert_eq!(dw270_release(mfont), 0);
+                }
+            }
+
+            assert_eq!(dw270_release(fb_ptr), 0);
+            assert_eq!(dw270_release(base_coll_ptr), 0);
+            assert_none_tracked(&[fb_ptr, base_coll_ptr]);
+        }
+    }
+
+    #[test]
+    fn entry303_exact_truetype_glyph_metrics_and_alpha_texture_bounds() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        let sfnt = Arc::new(parse_sfnt_font(build_ttf_with_glyf_entry303(), 0).unwrap());
+        let face = alloc_dwrite_com(DWritePayload::FontFace(Arc::clone(&sfnt))).cast::<c_void>();
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+
+        unsafe {
+            let get_gm: dw270_fn!(
+                fn(*mut c_void, *const u16, u32, *mut DwriteGlyphMetrics, i32) -> i32
+            ) = dw270_slot(face, 10);
+            let gids = [1u16, 2u16, 3u16]; // 'I', 'g', ' '
+            let mut gm = [DwriteGlyphMetrics::default(); 3];
+            assert_eq!(get_gm(face, gids.as_ptr(), 3, gm.as_mut_ptr(), 0), S_OK);
+
+            // Narrow 'I': adv=400, x=120..280, y=0..700, vOrig=800, vAdv=1000
+            assert_eq!(gm[0].left_side_bearing, 120);
+            assert_eq!(gm[0].advance_width, 400);
+            assert_eq!(gm[0].right_side_bearing, 120);
+            assert_eq!(gm[0].top_side_bearing, 100);
+            assert_eq!(gm[0].bottom_side_bearing, 200);
+            assert_eq!(gm[0].vertical_origin_y, 800);
+            assert_eq!(gm[0].advance_height, 1000);
+
+            // Descender 'g': adv=600, x=60..540, y=-200..500
+            assert_eq!(gm[1].left_side_bearing, 60);
+            assert_eq!(gm[1].advance_width, 600);
+            assert_eq!(gm[1].right_side_bearing, 60);
+            assert_eq!(gm[1].top_side_bearing, 300);
+            assert_eq!(gm[1].bottom_side_bearing, 0);
+
+            // Empty space ' ': adv=300, black box width = 0
+            assert_eq!(gm[2].left_side_bearing, 0);
+            assert_eq!(gm[2].advance_width, 300);
+            assert_eq!(gm[2].right_side_bearing, 300);
+            assert_eq!(gm[2].top_side_bearing, 0);
+            assert_eq!(gm[2].bottom_side_bearing, 1000);
+
+            // Glyph run analysis bounds at em_size=20.0, ppd=1.0, baseline=(10.0, 50.0)
+            let create_gra: dw270_fn!(
+                fn(
+                    *mut c_void,
+                    *const DwriteGlyphRun,
+                    f32,
+                    *const DwriteMatrix,
+                    u32,
+                    u32,
+                    f32,
+                    f32,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = dw270_slot(fac, 23);
+
+            let check_bounds = |gid: u16| -> DwriteRect {
+                let g = [gid];
+                let run = DwriteGlyphRun {
+                    font_face: face,
+                    font_em_size: 20.0,
+                    glyph_count: 1,
+                    glyph_indices: g.as_ptr(),
+                    glyph_advances: ptr::null(),
+                    glyph_offsets: ptr::null(),
+                    is_sideways: 0,
+                    bidi_level: 0,
+                };
+                let mut gra: *mut c_void = ptr::null_mut();
+                assert_eq!(
+                    create_gra(fac, &run, 1.0, ptr::null(), 0, 0, 10.0, 50.0, &mut gra),
+                    S_OK
+                );
+                let get_bounds: dw270_fn!(fn(*mut c_void, u32, *mut DwriteRect) -> i32) =
+                    dw270_slot(gra, 3);
+                let mut rect = DwriteRect::default();
+                assert_eq!(get_bounds(gra, DWRITE_TEXTURE_ALIASED_1X1, &mut rect), S_OK);
+                if gid != 3 {
+                    let w = (rect.right - rect.left) as usize;
+                    let h = (rect.bottom - rect.top) as usize;
+                    let mut buf1 = vec![0u8; w * h];
+                    let mut buf3 = vec![0u8; w * h * 3];
+                    let create_tex: dw270_fn!(
+                        fn(*mut c_void, u32, *const DwriteRect, *mut u8, u32) -> i32
+                    ) = dw270_slot(gra, 4);
+                    assert_eq!(
+                        create_tex(
+                            gra,
+                            DWRITE_TEXTURE_ALIASED_1X1,
+                            &rect,
+                            buf1.as_mut_ptr(),
+                            buf1.len() as u32
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(
+                        create_tex(
+                            gra,
+                            DWRITE_TEXTURE_CLEARTYPE_3X1,
+                            &rect,
+                            buf3.as_mut_ptr(),
+                            buf3.len() as u32
+                        ),
+                        S_OK
+                    );
+                    assert!(buf1.iter().any(|&v| v > 0));
+                    assert!(buf3.iter().any(|&v| v > 0));
+                }
+                assert_eq!(dw270_release(gra), 0);
+                rect
+            };
+
+            let r_i = check_bounds(1);
+            assert!(
+                r_i.left >= 12 && r_i.right <= 16,
+                "unexpected 'I' X bounds: {r_i:?}"
+            );
+            assert!(
+                r_i.top >= 35 && r_i.bottom <= 51,
+                "unexpected 'I' Y bounds: {r_i:?}"
+            );
+
+            let r_g = check_bounds(2);
+            assert!(
+                r_g.left >= 11 && r_g.right <= 21,
+                "unexpected 'g' X bounds: {r_g:?}"
+            );
+            assert!(
+                r_g.top >= 39 && r_g.bottom >= 53 && r_g.bottom <= 55,
+                "unexpected 'g' Y bounds: {r_g:?}"
+            );
+
+            let r_sp = check_bounds(3);
+            assert_eq!(r_sp, DwriteRect::default());
+
+            assert_eq!(dw270_release(face), 0);
+            assert_eq!(dw270_release(fac), 0);
+            assert_none_tracked(&[face, fac]);
+        }
+    }
+
+    #[test]
+    fn entry303_cmap_format12_rejects_inverted_group() {
+        let mut sub12 = Vec::new();
+        sub12.extend_from_slice(&12u16.to_be_bytes());
+        sub12.extend_from_slice(&0u16.to_be_bytes());
+        sub12.extend_from_slice(&(16u32 + 24).to_be_bytes());
+        sub12.extend_from_slice(&0u32.to_be_bytes());
+        sub12.extend_from_slice(&2u32.to_be_bytes());
+        // Group 0: valid 'A'..'C' -> 10..12
+        for v in [0x41u32, 0x43, 10] {
+            sub12.extend_from_slice(&v.to_be_bytes());
+        }
+        // Group 1: malformed inverted range (start > end) must be skipped safely
+        for v in [0x90u32, 0x80, 99] {
+            sub12.extend_from_slice(&v.to_be_bytes());
+        }
+        let parsed = parse_cmap_subtable(&sub12).expect("valid format 12 table");
+        assert_eq!(parsed.map_codepoint(0x42, 128), 11);
+        assert_eq!(parsed.map_codepoint(0x85, 128), 0);
+        assert_eq!(parsed.unicode_ranges().len(), 1);
+    }
+
+    #[test]
+    fn entry303_text_layout_draw_splits_runs_and_interns_font_face_pointers() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        let base_sfnt = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "BaseLayout303",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[(0x0061, 0x0066, 1)], // 'a'..'f' -> 1..6
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let override_sfnt = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "OverrideLayout303",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[(0x0061, 0x0066, 8)], // 'a'..'f' -> 8..13
+                )),
+                0,
+            )
+            .unwrap(),
+        );
+        let coll_data = FontCollectionData::from_fonts(vec![
+            Arc::clone(&base_sfnt),
+            Arc::clone(&override_sfnt),
+        ]);
+        let coll_ptr = alloc_dwrite_com(DWritePayload::FontCollection(Arc::clone(&coll_data)))
+            .cast::<c_void>();
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+
+        #[derive(Clone)]
+        struct SeenRun {
+            face: usize,
+            em_size: f32,
+            gids: Vec<u16>,
+        }
+        #[repr(C)]
+        struct CaptureRenderer {
+            vtbl: *const *const c_void,
+            runs: Vec<SeenRun>,
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn cap_draw_glyph_run_impl(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _bx: f32,
+            _by: f32,
+            _mm: u32,
+            run: *const DwriteGlyphRun,
+            _desc: *const DwriteGlyphRunDescription,
+            _eff: *mut c_void,
+        ) -> i32 {
+            let r = unsafe { &*run };
+            let gids = unsafe {
+                std::slice::from_raw_parts(r.glyph_indices, r.glyph_count as usize).to_vec()
+            };
+            let cap = unsafe { &mut *this.cast::<CaptureRenderer>() };
+            cap.runs.push(SeenRun {
+                face: r.font_face as usize,
+                em_size: r.font_em_size,
+                gids,
+            });
+            S_OK
+        }
+        dwrite_com_fn!(cap_dgr_303(
+            this: *mut c_void,
+            ctx: *mut c_void,
+            bx: f32,
+            by: f32,
+            mm: u32,
+            run: *const DwriteGlyphRun,
+            desc: *const DwriteGlyphRunDescription,
+            eff: *mut c_void
+        ) -> i32 => cap_draw_glyph_run_impl);
+        let r_vtbl: [usize; 10] = [0, 0, 0, 0, 0, 0, cap_dgr_303 as *const () as usize, 0, 0, 0];
+        let mut renderer = CaptureRenderer {
+            vtbl: r_vtbl.as_ptr().cast(),
+            runs: Vec::new(),
+        };
+
+        unsafe {
+            let create_tf: dw270_fn!(
+                fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    f32,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = dw270_slot(fac, 15);
+            let create_tl: dw270_fn!(
+                fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+            ) = dw270_slot(fac, 18);
+
+            let base_fam = wide_z("BaseLayout303");
+            let ov_fam = wide_z("OverrideLayout303");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    fac,
+                    base_fam.as_ptr(),
+                    coll_ptr,
+                    400,
+                    0,
+                    5,
+                    12.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+
+            let text: Vec<u16> = "abcdef".encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    fac,
+                    text.as_ptr(),
+                    text.len() as u32,
+                    tf,
+                    400.0,
+                    100.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+
+            let set_fam: dw270_fn!(fn(*mut c_void, *const u16, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 31);
+            let set_sz: dw270_fn!(fn(*mut c_void, f32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 35);
+            let mid = DwriteTextRange {
+                start_position: 2,
+                length: 2,
+            };
+            assert_eq!(set_fam(tl, ov_fam.as_ptr(), mid), S_OK);
+            assert_eq!(set_sz(tl, 18.0, mid), S_OK);
+
+            let draw_tl: dw270_fn!(fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32) =
+                dw270_slot(tl, 58);
+            assert_eq!(
+                draw_tl(
+                    tl,
+                    ptr::null_mut(),
+                    (&mut renderer as *mut CaptureRenderer).cast(),
+                    0.0,
+                    0.0
+                ),
+                S_OK
+            );
+            assert_eq!(renderer.runs.len(), 3, "must split into 3 style runs");
+            assert_eq!(renderer.runs[0].gids, vec![1, 2]);
+            assert_eq!(renderer.runs[1].gids, vec![10, 11]);
+            assert_eq!(renderer.runs[2].gids, vec![5, 6]);
+            assert!((renderer.runs[0].em_size - 12.0).abs() < 1e-4);
+            assert!((renderer.runs[1].em_size - 18.0).abs() < 1e-4);
+            assert!((renderer.runs[2].em_size - 12.0).abs() < 1e-4);
+            assert_ne!(
+                renderer.runs[0].face, renderer.runs[1].face,
+                "distinct font faces must never share or reuse the same COM pointer"
+            );
+            assert_eq!(
+                renderer.runs[0].face, renderer.runs[2].face,
+                "same font face must keep a stable interned COM pointer"
+            );
+
+            // Second draw must produce the exact same interned pointers.
+            let first_base = renderer.runs[0].face;
+            let first_ov = renderer.runs[1].face;
+            renderer.runs.clear();
+            assert_eq!(
+                draw_tl(
+                    tl,
+                    ptr::null_mut(),
+                    (&mut renderer as *mut CaptureRenderer).cast(),
+                    0.0,
+                    0.0
+                ),
+                S_OK
+            );
+            assert_eq!(renderer.runs[0].face, first_base);
+            assert_eq!(renderer.runs[1].face, first_ov);
+            assert_eq!(renderer.runs[2].face, first_base);
+
+            for p in [tl, tf, coll_ptr, fac] {
+                assert_eq!(dw270_release(p), 0);
+            }
+            assert_none_tracked(&[tl, tf, coll_ptr, fac]);
+        }
     }
 }

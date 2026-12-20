@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "entry": 303,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry303-dwrite-glyph-fallback-and-wgpu30-apps",
+  "base_commit": "c8386c5",
+  "title": "M12: Fix DirectWrite Garbled Text (Per-Run Font Split, Interned FontFace Pointers, Unique File Keys, Exact Per-Glyph Metrics) and Verify Live wgpu 30 / egui App ttpf-viewer (102 -> 103)",
+  "summary": "Root-caused and fixed garbled Cyrillic/shifted text observed across Zed GPUI desktop apps (notably disktree.exe bottom hotkey bar) in DirectWrite. Four bugs were fixed in crates/al-hle/src/dwrite_com.rs plus one D3D11 scissor-enable guard in crates/al-hle/src/d3d11_com.rs: (1) IDWriteTextLayout::Draw previously discarded per-cluster override fonts/sizes and stamped the base font onto override glyph IDs; it now stores (font, font_size) directly on LayoutCluster and flushes a separate DWRITE_GLYPH_RUN whenever font or size changes (also reused by extract_layout_from_state). (2) IDWriteTextLayout::Draw previously allocated and immediately freed a fresh Box<DWriteComObject> for each FontFace, allowing the heap allocator to reuse the exact same pointer address (observed live: 0x7c599459e100 reused between Ubuntu and DejaVu Sans, causing GPUI's pointer-keyed FontId cache to render DejaVu Sans glyph IDs [80, 68, 85, 78] using Ubuntu outlines as Cyrillic text); FontCollectionData now interns draw FontFace COM pointers by (resolved_ref_key, face_index) and releases them cleanly on Drop. (3) Four FontFileState constructors set ref_key to primary_family_name(), causing collisions across Regular/Italic/Bold files sharing a family name (e.g., UbuntuSans and UbuntuSans-Italic); SfntFont now preserves source_ref_key (real UTF-16LE disk path or caller loader key) and falls back to a deterministic dual-64-bit FNV-1a content hash + length key, and GetFontFromFontFace/FindFontFaceReference match exact source identity first. (4) GetDesignGlyphMetrics previously used the global head bbox and zeroed top/bottom side bearings; it now reads exact per-glyph [xMin, yMin, xMax, yMax] bounds directly from loca/glyf (with empty-glyph handling and CFF fallback). Also fixed map_fallback_for_text to return exact base-collection ownership, rejected inverted cmap Format 12 groups (start > end), and guarded D3D11 SetScissors on rasterizer scissor_enable. Re-verified disktree.exe visually (100% crisp readable English bottom bar: mark, open, up, review, move, filter, depth, mode, reset, volumes, rescan, all keys; crisp AnotherLayer breadcrumb) and GitHalo.exe visually (crisp text and SVG arrow; missing primary button background/secondary border remains a shared GPUI quad/border shader detail outside al-hle). Tested Entry #300-unblocked wgpu 30 / egui apps: ttpf-viewer-windows-x64.exe (MIT) rendered live on Linux Wayland (102 -> 103), while fashioncraft.exe progressed past r_tex_color X3004 to a separate HLSL compute parser error (VBD + OGC compute(128,30): X3000).",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_modified": [
+    "crates/al-hle/src/dwrite_com.rs",
+    "crates/al-hle/src/d3d11_com.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry303_dwrite_glyph_fallback_and_wgpu30_apps.json"
+  ],
+  "bugs_found_and_fixed": [
+    "crates/al-hle/src/dwrite_com.rs (LayoutCluster + dw_tl_draw_impl + extract_layout_from_state): TextLayout::Draw dropped per-cluster override fonts/sizes and emitted one GlyphRun using computed.font, mixing override glyph IDs with the base font face.",
+    "crates/al-hle/src/dwrite_com.rs (FontCollectionData::cached_draw_faces + alloc_dwrite_com_untracked): freeing temporary FontFace COM objects immediately after TextLayout::Draw caused allocator address reuse across distinct faces (0x7c599459e100 reused between Ubuntu and DejaVu Sans on disktree.exe), breaking GPUI's pointer-keyed FontId cache.",
+    "crates/al-hle/src/dwrite_com.rs (SfntFont::source_ref_key, utf16le_path_ref_key, unique_memory_ref_key): four FontFileState sites used primary_family_name() as ref_key, colliding across faces sharing a family name; source keys are now preserved and in-memory faces use a deterministic dual FNV-1a hash + length key. GetFontFromFontFace and FindFontFaceReference match exact source identity before family/style fallback.",
+    "crates/al-hle/src/dwrite_com.rs (SfntFont::glyph_bbox + dw_face_get_design_glyph_metrics_impl): replaced global head bbox and zeroed top/bottom side bearings with exact per-glyph loca/glyf bounds and empty-glyph black-box metrics.",
+    "crates/al-hle/src/dwrite_com.rs (map_fallback_for_text + dw_fallback_map_characters_impl): tracked explicit from_base_coll ownership instead of guessing collection ownership by family name.",
+    "crates/al-hle/src/dwrite_com.rs (parse_cmap_subtable Format 12): skipped inverted (start > end) groups before storing for binary search and unicode_ranges.",
+    "crates/al-hle/src/d3d11_com.rs (draw path): respected rasterizer scissor_enable before binding ctx.scissors instead of always applying stale scissor rects."
+  ],
+  "visual_before_after": {
+    "disktree_exe": {
+      "app": "disktree.exe",
+      "repo": "https://github.com/tobi/disktree",
+      "version": "v0.11.0",
+      "spdx_license": "MIT",
+      "resolution": "1440x900",
+      "before_png_bytes": 97427,
+      "before_sha256": "c53f5e293d660780b762624920485ff54765fec18c78ce01759d7b177a08e6b4",
+      "after_png_bytes": 96779,
+      "after_sha256": "c2b9afca6f83253d48a0d3bd8d88d5c2a0dfbc234e65c3539cccade5f08e951b",
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "wall_time_ms": 720.5,
+      "visual_audit": "Before: bottom hotkey hints rendered as shifted Cyrillic gibberish (mark, up, review, move, filter, depth, mode, reset, volumes, rescan, all keys) and breadcrumb read 'Anotherl ayer'. After: every bottom hotkey label is crisp, properly spaced English with zero Cyrillic gibberish, and breadcrumb reads 'AnotherLayer'."
+    },
+    "githalo_exe": {
+      "app": "GitHalo.exe",
+      "repo": "https://github.com/chobitsX/githalo",
+      "version": "v0.10.8",
+      "spdx_license": "Apache-2.0",
+      "resolution": "1320x810",
+      "before_png_bytes": 80940,
+      "before_sha256": "bf6f489582657e50223d40b27f0b005b9a89659862216731e58a6afa2ad1752a",
+      "after_png_bytes": 80944,
+      "after_sha256": "191a27d32243d10f40745b7c6c7bd9166d526e1f3bbd32d8308a89671a3d3a9f",
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "wall_time_ms": 889.79,
+      "visual_audit": "Crisp titlebar text, bold heading, subtitle, MSAA-resolved down-arrow SVG icon next to Clone repository..., teal Initialize a new repository... link, and Ready status bar. Missing primary button background / secondary button border matches Entry #299 finding (shared GPUI quad/border shader detail outside crates/al-hle)."
+    }
+  },
+  "live_rendered_gui_apps_prior_count": 102,
+  "live_rendered_gui_apps_count": 103,
+  "new_live_gui_apps": [
+    {
+      "app": "ttpf-viewer-windows-x64.exe",
+      "repo": "https://github.com/paryzius/ttpf-viewer",
+      "version": "v0.6.0",
+      "spdx_license": "MIT",
+      "stack": "wgpu 30 / egui (D3D12)",
+      "resolution": "1432x978",
+      "png_bytes": 67253,
+      "non_black_pixels": 1400496,
+      "pso_compiled": 1,
+      "alsc_hits": 4,
+      "exit_code": 0,
+      "hle_errors": 0,
+      "wx_violations": 0,
+      "wall_time_ms": 759.47,
+      "sha256": "f426c187f1d6f94e4caf4460bd0846f7e2b194f7b9c19187d985fbc484e8c718",
+      "visual_audit": "Full light-theme egui UI rendered live on Linux Wayland: top toolbar buttons (Open .ttpf..., Open folder..., Format notes), centered 'Drop a .ttpf file or a folder here' prompt, 'or', and 'Open .ttpf...' button with crisp text and zero visual artifacts."
+    }
+  ],
+  "other_wgpu30_apps_tested": [
+    {
+      "app": "fashioncraft.exe",
+      "repo": "https://github.com/opopina/fashioncraft",
+      "version": "v0.2.8",
+      "spdx_license": "MIT",
+      "result": "Progressed past Entry #300 r_tex_color X3004 fix; blocked on separate HLSL compute parser error outside al-hle ownership: 'VBD + OGC compute(128,30): error X3000: expected `;`, found `IntLit(0)`'."
+    },
+    {
+      "app": "Ferrodock.exe",
+      "repo": "https://github.com/manimovassagh/Ferrodock",
+      "version": "v1.47.0",
+      "spdx_license": "MIT",
+      "result": "Did not present a swapchain frame within 25s timeout in WSLg (no error output printed)."
+    }
+  ],
+  "tests_added": [
+    "dwrite_com::tests::entry303_distinct_ref_keys_and_paths_for_same_family_faces",
+    "dwrite_com::tests::entry303_fallback_map_characters_glyph_id_consistency_and_symbols",
+    "dwrite_com::tests::entry303_exact_truetype_glyph_metrics_and_alpha_texture_bounds",
+    "dwrite_com::tests::entry303_cmap_format12_rejects_inverted_group",
+    "dwrite_com::tests::entry303_text_layout_draw_splits_runs_and_interns_font_face_pointers"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 772,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_d3d11_lavapipe_e2e_passed": 4,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_total_passed": 809,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS (676 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

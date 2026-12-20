@@ -4066,7 +4066,11 @@ fn ensure_gfx_pso_and_emit_draw(
             .commands
             .push(D3d12ExecCommand::SetViewports(vps));
     }
-    let scissors: Vec<[i32; 4]> = if inner.ctx.scissors.is_empty() {
+    let rs_scissor_enable = inner
+        .rasterizers
+        .get(&rs_id)
+        .is_some_and(|r| r.scissor_enable != 0);
+    let scissors: Vec<[i32; 4]> = if !rs_scissor_enable || inner.ctx.scissors.is_empty() {
         if let Some(vp) = inner.ctx.viewports.first().copied().or(default_vp) {
             vec![[
                 vp.top_left_x as i32,
