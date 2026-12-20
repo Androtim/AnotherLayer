@@ -666,6 +666,9 @@ cli4_abi_fn!(pub hle_disconnect_named_pipe(h_named_pipe: *mut c_void) -> i32 {
         st.set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
+    default_os_ext()
+        .godot_kernel32_final
+        .notify_pipe_disconnected(h_named_pipe as usize as u64);
     st.set_last_error(ERROR_SUCCESS);
     1
 });

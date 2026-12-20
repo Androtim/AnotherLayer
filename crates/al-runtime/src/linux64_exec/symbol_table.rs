@@ -177,6 +177,78 @@ unsafe extern "win64" fn hle_send_message_w_entry341(
     hle_send_message_w(hwnd, msg, wparam, lparam)
 }
 
+// ---- Entry #346: Named pipe creation/disconnect tracking for ConnectNamedPipe wait semantics ----
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_create_named_pipe_w_entry346(
+    name: *const u16,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf: u32,
+    in_buf: u32,
+    default_timeout: u32,
+    sec_attrs: *mut c_void,
+) -> *mut c_void {
+    let h = hle_create_named_pipe_w(
+        name,
+        open_mode,
+        pipe_mode,
+        max_instances,
+        out_buf,
+        in_buf,
+        default_timeout,
+        sec_attrs,
+    );
+    let hv = h as usize;
+    if hv != 0 && hv != usize::MAX {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_kernel32_final
+            .record_pipe_created(hv as u64, pipe_mode);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_create_named_pipe_a_entry346(
+    name: *const u8,
+    open_mode: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf: u32,
+    in_buf: u32,
+    default_timeout: u32,
+    sec_attrs: *mut c_void,
+) -> *mut c_void {
+    let h = hle_create_named_pipe_a(
+        name,
+        open_mode,
+        pipe_mode,
+        max_instances,
+        out_buf,
+        in_buf,
+        default_timeout,
+        sec_attrs,
+    );
+    let hv = h as usize;
+    if hv != 0 && hv != usize::MAX {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_kernel32_final
+            .record_pipe_created(hv as u64, pipe_mode);
+    }
+    h
+}
+
+unsafe extern "win64" fn hle_disconnect_named_pipe_entry346(named_pipe: *mut c_void) -> i32 {
+    let hv = named_pipe as usize;
+    if hv != 0 && hv != usize::MAX {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_kernel32_final
+            .notify_pipe_disconnected(hv as u64);
+    }
+    hle_disconnect_named_pipe(named_pipe)
+}
+
 pub(super) fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
     let ptr: usize = match sym_name {
         "_commode" => (&raw const *env.crt_data.commode) as usize,
@@ -676,7 +748,7 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_free_console as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeW") => {
-            hle_create_named_pipe_w as *const () as usize
+            hle_create_named_pipe_w_entry346 as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "DuplicateHandle") => {
             hle_duplicate_handle as *const () as usize
@@ -1627,7 +1699,7 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         }
         ("kernel32.dll" | "kernelbase.dll", "ReOpenFile") => hle_reopen_file as *const () as usize,
         ("kernel32.dll" | "kernelbase.dll", "DisconnectNamedPipe") => {
-            hle_disconnect_named_pipe as *const () as usize
+            hle_disconnect_named_pipe_entry346 as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "GetCompressedFileSizeW") => {
             hle_get_compressed_file_size_w as *const () as usize
@@ -1636,7 +1708,7 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_find_first_file_ex_a as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "CreateNamedPipeA") => {
-            hle_create_named_pipe_a as *const () as usize
+            hle_create_named_pipe_a_entry346 as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "OpenSemaphoreA") => {
             hle_open_semaphore_a as *const () as usize
@@ -4384,4 +4456,53 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "HeapWalk"),
     ("powrprof.dll", "PowerGetActiveScheme"),
     ("advapi32.dll", "QueryServiceStatus"),
+    // Entry #346: gui_apps_batch12 (desktop GUI, D3D11 interop, Advapi32/ETW, Winsock/MSWSOCK, WLAN, IPHLPAPI, DNSAPI, HTTPAPI)
+    ("d3d11.dll", "CreateDirect3D11SurfaceFromDXGISurface"),
+    ("advapi32.dll", "ConvertStringSidToSidW"),
+    ("advapi32.dll", "AddAccessAllowedAce"),
+    ("advapi32.dll", "AddMandatoryAce"),
+    ("advapi32.dll", "RegOpenCurrentUser"),
+    ("advapi32.dll", "EnumDependentServicesW"),
+    ("advapi32.dll", "StartTraceW"),
+    ("advapi32.dll", "ControlTraceW"),
+    ("advapi32.dll", "EnableTraceEx2"),
+    ("advapi32.dll", "OpenTraceW"),
+    ("advapi32.dll", "ProcessTrace"),
+    ("advapi32.dll", "CloseTrace"),
+    ("gdi32.dll", "SetViewportOrgEx"),
+    ("kernel32.dll", "GlobalAddAtomW"),
+    ("kernel32.dll", "GlobalDeleteAtom"),
+    ("user32.dll", "GetKeyNameTextA"),
+    ("user32.dll", "PrivateExtractIconsW"),
+    ("mswsock.dll", "AcceptEx"),
+    ("mswsock.dll", "GetAcceptExSockaddrs"),
+    ("ws2_32.dll", "WSAAddressToStringW"),
+    ("ws2_32.dll", "WSAStringToAddressW"),
+    ("wlanapi.dll", "WlanOpenHandle"),
+    ("wlanapi.dll", "WlanCloseHandle"),
+    ("wlanapi.dll", "WlanEnumInterfaces"),
+    ("wlanapi.dll", "WlanFreeMemory"),
+    ("wlanapi.dll", "WlanGetAvailableNetworkList"),
+    ("wlanapi.dll", "WlanGetNetworkBssList"),
+    ("wlanapi.dll", "WlanQueryInterface"),
+    ("wlanapi.dll", "WlanScan"),
+    ("iphlpapi.dll", "GetIpNetTable2"),
+    ("iphlpapi.dll", "SetTcpEntry"),
+    ("dnsapi.dll", "DnsGetCacheDataTable"),
+    ("httpapi.dll", "HttpInitialize"),
+    ("httpapi.dll", "HttpQueryServiceConfiguration"),
+    ("httpapi.dll", "HttpTerminate"),
+    ("coremessaging.dll", "CreateDispatcherQueueController"),
+    ("kernel32.dll", "IsProcessCritical"),
+    ("winmm.dll", "waveOutPause"),
+    ("winmm.dll", "waveOutRestart"),
+    ("winmm.dll", "waveOutMessage"),
+    ("comctl32.dll", "#410"),
+    ("comctl32.dll", "#412"),
+    ("comctl32.dll", "#413"),
+    ("tdh.dll", "TdhGetEventInformation"),
+    ("tdh.dll", "TdhGetPropertySize"),
+    ("tdh.dll", "TdhGetProperty"),
+    ("user32.dll", "ModifyMenuW"),
+    ("d2d1.dll", "D2D1CreateDevice"),
 ];

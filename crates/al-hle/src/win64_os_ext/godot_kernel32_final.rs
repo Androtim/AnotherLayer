@@ -26,8 +26,8 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     static THREAD_LAST_ERROR: Cell<u32> = const { Cell::new(0) };
@@ -50,10 +50,14 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_DIRECTORY: u32 = 267;
 const ERROR_PIPE_CONNECTED: u32 = 535;
+const ERROR_PIPE_LISTENING: u32 = 536;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_IO_PENDING: u32 = 997;
 const ERROR_INVALID_FLAGS: u32 = 1004;
 const ERROR_REQUEST_ABORTED: u32 = 1235;
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 const ERROR_NOT_A_REPARSE_POINT: u32 = 4390;
+const STATUS_PENDING_VAL: u64 = 0x0000_0103;
 
 const PROCESS_OPEN_HANDLE_BASE: usize = 0x4000_0001;
 const STANDALONE_DEFAULT_MODULE: usize = 0x0001_4000_0000;
@@ -104,6 +108,7 @@ const SYMBOLIC_LINK_VALID_MASK: u32 =
     SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
 
 const PIPE_WAIT_FLAG_MASK: u32 = 0x0000_0003; // PIPE_NOWAIT (1) | PIPE_READMODE_MESSAGE (2)
+const PIPE_NOWAIT: u32 = 0x0000_0001;
 const PIPE_READMODE_MESSAGE: u32 = 0x0000_0002;
 
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
@@ -253,6 +258,13 @@ struct StandalonePipeEntry {
 }
 
 #[derive(Debug, Clone, Default)]
+struct PipeConnectState {
+    connected: bool,
+    disconnect_epoch: u64,
+    pipe_mode: u32,
+}
+
+#[derive(Debug, Clone, Default)]
 struct PipeHandleConfig {
     mode: u32,
     max_collection_count: Option<u32>,
@@ -283,6 +295,8 @@ pub struct GodotKernel32FinalState {
     process_priority_class: AtomicU32,
     next_temp_seq: AtomicU32,
     pipe_configs: Mutex<BTreeMap<u64, PipeHandleConfig>>,
+    pipe_connect_states: Mutex<BTreeMap<u64, PipeConnectState>>,
+    pipe_connect_cv: Condvar,
     standalone_pipes: Mutex<BTreeMap<u64, StandalonePipeEntry>>,
     next_pipe_handle: AtomicUsize,
     standalone_devices: Mutex<BTreeMap<u64, bool>>,
@@ -325,6 +339,8 @@ impl GodotKernel32FinalState {
             process_priority_class: AtomicU32::new(NORMAL_PRIORITY_CLASS),
             next_temp_seq: AtomicU32::new(1),
             pipe_configs: Mutex::new(BTreeMap::new()),
+            pipe_connect_states: Mutex::new(BTreeMap::new()),
+            pipe_connect_cv: Condvar::new(),
             standalone_pipes: Mutex::new(BTreeMap::new()),
             next_pipe_handle: AtomicUsize::new(STANDALONE_PIPE_BASE),
             standalone_devices: Mutex::new(BTreeMap::new()),
@@ -451,7 +467,65 @@ impl GodotKernel32FinalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(data);
+        self.pipe_connect_cv.notify_all();
         true
+    }
+
+    /// Records a newly created named pipe handle and its initial `dwPipeMode`.
+    pub fn record_pipe_created(&self, handle: u64, pipe_mode: u32) {
+        self.pipe_connect_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                handle,
+                PipeConnectState {
+                    connected: false,
+                    disconnect_epoch: 0,
+                    pipe_mode,
+                },
+            );
+        self.pipe_connect_cv.notify_all();
+    }
+
+    /// Marks a named pipe handle as connected and wakes any waiting `ConnectNamedPipe` call.
+    pub fn mark_pipe_connected(&self, handle: u64) {
+        if let Some(entry) = self
+            .standalone_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&handle)
+        {
+            entry.connected = true;
+        }
+        self.pipe_connect_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(handle)
+            .or_default()
+            .connected = true;
+        self.pipe_connect_cv.notify_all();
+    }
+
+    /// Marks a named pipe handle as disconnected, advances its disconnect epoch,
+    /// and wakes any thread blocked in synchronous `ConnectNamedPipe`.
+    pub fn notify_pipe_disconnected(&self, handle: u64) {
+        if let Some(entry) = self
+            .standalone_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&handle)
+        {
+            entry.connected = false;
+        }
+        let mut states = self
+            .pipe_connect_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = states.entry(handle).or_default();
+        entry.connected = false;
+        entry.disconnect_epoch = entry.disconnect_epoch.wrapping_add(1);
+        drop(states);
+        self.pipe_connect_cv.notify_all();
     }
 
     /// Unregisters a standalone pipe handle created by `register_test_pipe`.
@@ -465,6 +539,11 @@ impl GodotKernel32FinalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&h);
+        self.pipe_connect_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&h);
+        self.pipe_connect_cv.notify_all();
     }
 
     /// Returns stored `(mode, max_collection_count, collect_data_timeout)` for a pipe handle.
@@ -663,9 +742,46 @@ impl GodotKernel32FinalState {
             || self.is_known_pipe(handle)
     }
 
+    fn pipe_has_pending_data(&self, handle: u64) -> bool {
+        if let Some(entry) = self
+            .standalone_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+        {
+            if !entry
+                .buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                return true;
+            }
+        }
+        active_hooks()
+            .and_then(|hk| (hk.peek_pipe)(handle, None))
+            .is_some_and(|avail| avail > 0)
+    }
+
+    fn effective_pipe_mode(&self, handle: u64, created_mode: u32) -> u32 {
+        self.pipe_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&handle)
+            .map_or(created_mode, |c| c.mode)
+    }
+
     // ---- 1. Named pipes & DeviceIoControl ----
 
     /// `ConnectNamedPipe` attaching or completing a guest connection on an open named pipe handle.
+    ///
+    /// For `OVERLAPPED` calls when no client is connected and no bytes are buffered, writes
+    /// `STATUS_PENDING` to `OVERLAPPED.Internal`, leaves `hEvent` unsignaled, and returns `0`
+    /// with `ERROR_IO_PENDING` instead of falsely completing the connection.
+    /// For synchronous `PIPE_WAIT` calls when no client is connected and no bytes are buffered,
+    /// waits cleanly on a `Condvar` until client data arrives, `mark_pipe_connected` is called,
+    /// `DisconnectNamedPipe` wakes the waiter (`ERROR_OPERATION_ABORTED`), or the handle closes
+    /// (`ERROR_INVALID_HANDLE`), preventing 100% CPU busy-spins.
     ///
     /// # Safety
     /// If `lp_overlapped` is non-null, it must point to a writable Win64 `OVERLAPPED` structure.
@@ -688,22 +804,102 @@ impl GodotKernel32FinalState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
-        if let Some(entry) = self
-            .standalone_pipes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&h)
-        {
-            entry.connected = true;
-        }
+
+        let has_data = self.pipe_has_pending_data(h);
         if !lp_overlapped.is_null() {
-            // SAFETY: `lp_overlapped` was validated above as a writable `OVERLAPPED` pointer.
-            unsafe { self.complete_overlapped_struct(h, lp_overlapped, 0, 0) };
+            let already_connected = self
+                .pipe_connect_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .is_some_and(|s| s.connected)
+                || self.is_test_pipe_connected(h_named_pipe);
+            if already_connected || has_data {
+                self.mark_pipe_connected(h);
+                // SAFETY: `lp_overlapped` was validated above as a writable `OVERLAPPED` pointer.
+                unsafe { self.complete_overlapped_struct(h, lp_overlapped, 0, 0) };
+                self.set_last_error(ERROR_PIPE_CONNECTED);
+                return 0;
+            }
+            // No client connected yet: leave hEvent unsignaled and report ERROR_IO_PENDING.
+            let ov_u64 = lp_overlapped.cast::<u64>();
+            // SAFETY: `lp_overlapped` was validated above as a writable Win64 `OVERLAPPED` struct.
+            unsafe {
+                ptr::write_unaligned(ov_u64, STATUS_PENDING_VAL);
+                ptr::write_unaligned(ov_u64.add(1), 0u64);
+            }
+            self.set_last_error(ERROR_IO_PENDING);
+            return 0;
+        }
+
+        if has_data {
+            self.mark_pipe_connected(h);
+            self.set_last_error(ERROR_SUCCESS);
+            return 1;
+        }
+
+        let (already_connected, start_epoch, created_mode) = {
+            let states = self
+                .pipe_connect_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            states.get(&h).map_or((false, 0, 0), |s| {
+                (s.connected, s.disconnect_epoch, s.pipe_mode)
+            })
+        };
+        if already_connected || self.is_test_pipe_connected(h_named_pipe) {
             self.set_last_error(ERROR_PIPE_CONNECTED);
             return 0;
         }
-        self.set_last_error(ERROR_SUCCESS);
-        1
+        if (self.effective_pipe_mode(h, created_mode) & PIPE_NOWAIT) != 0 {
+            self.set_last_error(ERROR_PIPE_LISTENING);
+            return 0;
+        }
+
+        // Wait cleanly without burning CPU until a client connects, data arrives,
+        // DisconnectNamedPipe cancels the wait, or the pipe handle is closed.
+        loop {
+            let states = self
+                .pipe_connect_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cur = states.get(&h);
+            if let Some(s) = cur {
+                if s.connected {
+                    self.set_last_error(ERROR_SUCCESS);
+                    return 1;
+                }
+                if s.disconnect_epoch != start_epoch {
+                    self.set_last_error(ERROR_OPERATION_ABORTED);
+                    return 0;
+                }
+            }
+            let (states, _timeout) = self
+                .pipe_connect_cv
+                .wait_timeout(states, Duration::from_millis(50))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(states);
+
+            if !self.is_known_pipe(h) {
+                self.set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            if self.pipe_has_pending_data(h) {
+                self.mark_pipe_connected(h);
+                self.set_last_error(ERROR_SUCCESS);
+                return 1;
+            }
+            let cur_mode = self
+                .pipe_connect_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .map_or(created_mode, |s| s.pipe_mode);
+            if (self.effective_pipe_mode(h, cur_mode) & PIPE_NOWAIT) != 0 {
+                self.set_last_error(ERROR_PIPE_LISTENING);
+                return 0;
+            }
+        }
     }
 
     /// `PeekNamedPipe` reading non-destructively from a live or standalone pipe handle.
@@ -4787,5 +4983,108 @@ mod tests {
         }
         st.unregister_test_thread(worker_thr);
         st.unregister_test_module(0x7100_0000);
+    }
+
+    #[test]
+    fn entry346_connect_named_pipe_no_spin_and_overlapped_pending() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = &default_os_ext().godot_kernel32_final;
+
+        // 1. Overlapped ConnectNamedPipe on empty unconnected pipe returns ERROR_IO_PENDING.
+        let pipe = st.register_test_pipe(&[]);
+        let mut ov = [0xAAu64; 4];
+        unsafe {
+            assert_eq!(st.connect_named_pipe(pipe, ov.as_mut_ptr().cast()), 0);
+        }
+        assert_eq!(thread_last_error(), ERROR_IO_PENDING);
+        assert_eq!(ov[0], STATUS_PENDING_VAL);
+        assert_eq!(ov[1], 0);
+        assert!(!st.is_test_pipe_connected(pipe));
+
+        // 2. PIPE_NOWAIT synchronous call returns ERROR_PIPE_LISTENING immediately.
+        st.record_pipe_created(pipe as usize as u64, PIPE_NOWAIT);
+        let t_nowait = Instant::now();
+        unsafe {
+            assert_eq!(st.connect_named_pipe(pipe, ptr::null_mut()), 0);
+        }
+        assert_eq!(thread_last_error(), ERROR_PIPE_LISTENING);
+        assert!(t_nowait.elapsed() < Duration::from_millis(200));
+
+        // 3. Blocking synchronous ConnectNamedPipe waits cleanly and wakes on client data.
+        st.record_pipe_created(pipe as usize as u64, 0);
+        let pipe_addr = pipe as usize;
+        let waiter = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let ret = unsafe {
+                default_os_ext()
+                    .godot_kernel32_final
+                    .connect_named_pipe(pipe_addr as *mut c_void, ptr::null_mut())
+            };
+            (ret, thread_last_error(), t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !waiter.is_finished(),
+            "synchronous ConnectNamedPipe must wait instead of busy-spinning"
+        );
+        assert!(st.write_test_pipe(pipe, b"hi"));
+        let (ret, err, elapsed) = waiter.join().expect("waiter join");
+        assert_eq!(ret, 1);
+        assert_eq!(err, ERROR_SUCCESS);
+        assert!(elapsed >= Duration::from_millis(30));
+        assert!(st.is_test_pipe_connected(pipe));
+
+        // 4. Overlapped call on already-connected pipe completes with ERROR_PIPE_CONNECTED.
+        let mut ov2 = [0xBBu64; 4];
+        unsafe {
+            assert_eq!(st.connect_named_pipe(pipe, ov2.as_mut_ptr().cast()), 0);
+        }
+        assert_eq!(thread_last_error(), ERROR_PIPE_CONNECTED);
+        assert_eq!(ov2[0], 0);
+        assert_eq!(ov2[1], 0);
+
+        // 5. DisconnectNamedPipe clears connected state and wakes blocked waiters with ERROR_OPERATION_ABORTED.
+        st.notify_pipe_disconnected(pipe as usize as u64);
+        assert!(!st.is_test_pipe_connected(pipe));
+        let empty_pipe = st.register_test_pipe(&[]);
+        let empty_addr = empty_pipe as usize;
+        let waiter_disc = std::thread::spawn(move || {
+            let ret = unsafe {
+                default_os_ext()
+                    .godot_kernel32_final
+                    .connect_named_pipe(empty_addr as *mut c_void, ptr::null_mut())
+            };
+            (ret, thread_last_error())
+        });
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!waiter_disc.is_finished());
+        st.notify_pipe_disconnected(empty_pipe as usize as u64);
+        let (ret, err) = waiter_disc.join().expect("waiter_disc join");
+        assert_eq!(ret, 0);
+        assert_eq!(err, ERROR_OPERATION_ABORTED);
+
+        // 6. Closing/unregistering the pipe wakes a blocked waiter with ERROR_INVALID_HANDLE.
+        let close_pipe = st.register_test_pipe(&[]);
+        let close_addr = close_pipe as usize;
+        let waiter_close = std::thread::spawn(move || {
+            let ret = unsafe {
+                default_os_ext()
+                    .godot_kernel32_final
+                    .connect_named_pipe(close_addr as *mut c_void, ptr::null_mut())
+            };
+            (ret, thread_last_error())
+        });
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!waiter_close.is_finished());
+        st.unregister_test_pipe(close_pipe);
+        let (ret, err) = waiter_close.join().expect("waiter_close join");
+        assert_eq!(ret, 0);
+        assert_eq!(err, ERROR_INVALID_HANDLE);
+
+        st.unregister_test_pipe(empty_pipe);
+        st.unregister_test_pipe(pipe);
     }
 }

@@ -1,0 +1,461 @@
+{
+  "schema_version": 1,
+  "entry": 346,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry346-hle-koma-namedpipe-and-gui-250",
+  "base_commit": "3c74eb5",
+  "title": "M12: Koma-0.11.5 Live Wayland Render, ConnectNamedPipe Busy-Spin Fix, gui_apps_batch12 (48 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 232 -> 258",
+  "summary": "Re-tested Koma-0.11.5-Windows-x64-Portable.exe (Kutius/koma, MIT) after Entry #342 fixed the HLSL multi-declarator comma parser error: all four D3D11 HLSL shaders (35 KB to 47 KB) now compile cleanly, 10 PSOs build, and Koma renders a live 1220x780 viewfinder frame on Linux Wayland with zero al-hle gaps (exit_code=0). Fixed the Entry #341 PaintFE.exe ConnectNamedPipe busy-spin in godot_kernel32_final.rs, cli_batch4_ext.rs, and symbol_table.rs: overlapped ConnectNamedPipe on an empty unconnected pipe now writes STATUS_PENDING and returns 0 with ERROR_IO_PENDING (leaving hEvent unsignaled), PIPE_NOWAIT returns 0 with ERROR_PIPE_LISTENING, and synchronous blocking ConnectNamedPipe waits cleanly on a Condvar until client data arrives, mark_pipe_connected is called, DisconnectNamedPipe cancels the wait (ERROR_OPERATION_ABORTED), or the handle closes (ERROR_INVALID_HANDLE). Verified live on PaintFE.exe (WGPU_BACKEND=dx12): CreateNamedPipeW and ConnectNamedPipe dropped from 208,427 calls each in 3.39s down to 1 call each, and ReadFile/DisconnectNamedPipe dropped from 208,427 to 0 (total HLE calls 2,119,827 -> 482,427). Added 48 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch12.rs (wired into mod.rs and symbol_table.rs), directly unlocking net-tools.exe, tooljar.exe, SocketForge.exe, deskweave.exe, and fluxlimiter.exe. Visually inspected live PNG captures via read_file for 26 brand-new unmodified strictly permissive (MIT / Apache-2.0) Win64 desktop GUI apps on Linux Wayland (6 DXGI + 20 WGL), advancing 232 -> 258 (strictly rejecting 3 blank/tiny captures). Cleaned up all temporary downloads and PNG captures before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch12.rs",
+    "progress/traces/entry346_hle_koma_namedpipe_and_gui_250.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/godot_kernel32_final.rs",
+    "crates/al-hle/src/win64_os_ext/cli_batch4_ext.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "core_fixes": [
+    {
+      "area": "Koma-0.11.5-Windows-x64-Portable.exe re-test after Entry #342 HLSL parser fix",
+      "files": [],
+      "detail": "All 4 D3D11 HLSL shaders (46,914 / 42,706 / 41,356 / 35,174 bytes) now compile cleanly with zero error X3000 parser errors, 10 PSOs compile, and Koma renders a crisp 1220x780 viewfinder UI on Linux Wayland with exit_code=0 (ExitProcess), wx_violations=0, unresolved=0, and wall=2880.93ms. No additional al-hle changes were required."
+    },
+    {
+      "area": "ConnectNamedPipe synchronous busy-spin and OVERLAPPED ERROR_IO_PENDING fix",
+      "files": [
+        "crates/al-hle/src/win64_os_ext/godot_kernel32_final.rs",
+        "crates/al-hle/src/win64_os_ext/cli_batch4_ext.rs",
+        "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+      ],
+      "detail": "Added PipeConnectState and Condvar synchronization to GodotKernel32FinalState with record_pipe_created, mark_pipe_connected, notify_pipe_disconnected, pipe_has_pending_data, and effective_pipe_mode helpers. Wired Entry #346 wrappers for CreateNamedPipeW, CreateNamedPipeA, and DisconnectNamedPipe in symbol_table.rs (and notified disconnect in cli_batch4_ext::hle_disconnect_named_pipe). Overlapped ConnectNamedPipe on an empty unconnected pipe now writes STATUS_PENDING (0x103) to OVERLAPPED.Internal, zeroes InternalHigh, leaves hEvent unsignaled, and returns 0 with ERROR_IO_PENDING (997). PIPE_NOWAIT returns 0 with ERROR_PIPE_LISTENING (536). Blocking synchronous ConnectNamedPipe waits cleanly on the Condvar (50ms re-check intervals for handle closure) instead of returning 1 immediately. Live PaintFE.exe verification (WGPU_BACKEND=dx12): CreateNamedPipeW 208,427 -> 1, ConnectNamedPipe 208,427 -> 1, ReadFile 208,427 -> 0, DisconnectNamedPipe 208,427 -> 0, total HLE calls 2,119,827 -> 482,427."
+    }
+  ],
+  "win64_exports_added": {
+    "hle_count": 48,
+    "unique_export_names": 48,
+    "symbol_table_entries_added": 48,
+    "exports": [
+      "d3d11.dll!CreateDirect3D11SurfaceFromDXGISurface",
+      "advapi32.dll!ConvertStringSidToSidW",
+      "advapi32.dll!AddAccessAllowedAce",
+      "advapi32.dll!AddMandatoryAce",
+      "advapi32.dll!RegOpenCurrentUser",
+      "advapi32.dll!EnumDependentServicesW",
+      "advapi32.dll!StartTraceW",
+      "advapi32.dll!ControlTraceW",
+      "advapi32.dll!EnableTraceEx2",
+      "advapi32.dll!OpenTraceW",
+      "advapi32.dll!ProcessTrace",
+      "advapi32.dll!CloseTrace",
+      "gdi32.dll!SetViewportOrgEx",
+      "kernel32.dll!GlobalAddAtomW",
+      "kernel32.dll!GlobalDeleteAtom",
+      "user32.dll!GetKeyNameTextA",
+      "user32.dll!PrivateExtractIconsW",
+      "mswsock.dll!AcceptEx",
+      "mswsock.dll!GetAcceptExSockaddrs",
+      "ws2_32.dll!WSAAddressToStringW",
+      "ws2_32.dll!WSAStringToAddressW",
+      "wlanapi.dll!WlanOpenHandle",
+      "wlanapi.dll!WlanCloseHandle",
+      "wlanapi.dll!WlanEnumInterfaces",
+      "wlanapi.dll!WlanFreeMemory",
+      "wlanapi.dll!WlanGetAvailableNetworkList",
+      "wlanapi.dll!WlanGetNetworkBssList",
+      "wlanapi.dll!WlanQueryInterface",
+      "wlanapi.dll!WlanScan",
+      "iphlpapi.dll!GetIpNetTable2",
+      "iphlpapi.dll!SetTcpEntry",
+      "dnsapi.dll!DnsGetCacheDataTable",
+      "httpapi.dll!HttpInitialize",
+      "httpapi.dll!HttpQueryServiceConfiguration",
+      "httpapi.dll!HttpTerminate",
+      "coremessaging.dll!CreateDispatcherQueueController",
+      "kernel32.dll!IsProcessCritical",
+      "winmm.dll!waveOutPause",
+      "winmm.dll!waveOutRestart",
+      "winmm.dll!waveOutMessage",
+      "comctl32.dll!#410",
+      "comctl32.dll!#412",
+      "comctl32.dll!#413",
+      "tdh.dll!TdhGetEventInformation",
+      "tdh.dll!TdhGetPropertySize",
+      "tdh.dll!TdhGetProperty",
+      "user32.dll!ModifyMenuW",
+      "d2d1.dll!D2D1CreateDevice"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 232,
+  "live_rendered_gui_apps_count": 258,
+  "new_live_gui_apps": [
+    {
+      "app": "Koma-0.11.5-Windows-x64-Portable.exe",
+      "repo": "https://github.com/Kutius/koma",
+      "version": "v0.11.5",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1220x780",
+      "png_bytes": 1621329,
+      "sha256": "ff01af6283ae9d50458f166681fedf94702dd4090aed9fc1a729500f2d37b53b",
+      "visual_audit": "Unblocked by Entry #342 HLSL parser fix (all 4 D3D11 shaders compiled, 10 PSOs built). Light studio screen-capture utility with fluted glass diagonal backdrop, viewfinder corner brackets, concentric reticle ring, camera emblem, 'Koma' heading, 'Ctrl + Shift + A' dark pill button, and floating bottom action bar (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "visibility-engine-2d.exe",
+      "repo": "https://github.com/shanto462/VisibilityEngine2D",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1472x978",
+      "png_bytes": 359897,
+      "sha256": "97a7fbcaf7aa615a497531ae41e3ac4fa6b90aebb7e4b7fd068215b6cd7adf05",
+      "visual_audit": "Light-theme 2D visibility geometry visualizer showing 500 colored polygon obstacles, golden raycast visibility cone (259.0 us), Zoom/Fit toolbar, and Mode/View/Scene/Performance/Controls sidebar."
+    },
+    {
+      "app": "Pafta.exe",
+      "repo": "https://github.com/DennisYildizdev/pafta",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1352x918",
+      "png_bytes": 207441,
+      "sha256": "829c61db5bd20a01401dc437da87a02e29480ddf31b351967c810f638afc0b19",
+      "visual_audit": "Light-theme visual egui builder displaying Components palette, Layers tree, centered 'Image converter' live preview window, Window/Grid inspector, and generated eframe Rust code pane."
+    },
+    {
+      "app": "beforeline.exe",
+      "repo": "https://github.com/finalpantasy/beforeline",
+      "version": "v0.2.1",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1532x1058",
+      "png_bytes": 315851,
+      "sha256": "41b1d261e33bfceab36a0f664e9ab860562296e47f74523608fa5154c64fa728",
+      "visual_audit": "Dark cosmic local file-versioning app rendering Timeline sidebar, orbital illustration, 'Rewind your files.' heading, Create/Open/Try the demo buttons, and File inspector/History search panel."
+    },
+    {
+      "app": "km003c-egui.exe",
+      "repo": "https://github.com/okhsunrog/km003c-rs",
+      "version": "v0.4.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1040x807",
+      "png_bytes": 108057,
+      "sha256": "974ccca659ac349a9f8f01468802e005d6a56c19fac488351e04f975a72531f9",
+      "visual_audit": "POWER-Z KM003C USB-PD monitor showing Device Info, Current Readings, PD Status, Live Statistics, Sample Rate/Time Window controls, Voltage/Current/Power plot grids, and USB PD Timeline."
+    },
+    {
+      "app": "net-tools.exe",
+      "repo": "https://github.com/playhard-pro/net-tools",
+      "version": "v0.4.8",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1132x878",
+      "png_bytes": 110614,
+      "sha256": "1b85eb3923e3511ae427d0e429c565e997955a68158fa59c0e88b3d0489856f4",
+      "visual_audit": "Unblocked by Entry #346 gui_apps_batch12 (wlanapi.dll and iphlpapi.dll). Paper-theme network diagnostic suite with 16 tabs, sandboxed empty gateway/DNS/routing table, loopback interface, live RX/TX charts, and blocked public egress notice."
+    },
+    {
+      "app": "fluxia.exe",
+      "repo": "https://github.com/pryanostnik/fluxia",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1152x798",
+      "png_bytes": 2758964,
+      "sha256": "189eaef7452234c19bfe5dbdb98604c7cffc429da5c11cf3e9d59448721597ae",
+      "visual_audit": "Dark-mode desktop music client login screen rendering app icon, crisp Cyrillic prompt, OAuth token input, paste button, and amber Sign In button."
+    },
+    {
+      "app": "CapShotX.exe",
+      "repo": "https://github.com/ITheFallenI/CapShotX",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1072x758",
+      "png_bytes": 2438739,
+      "sha256": "92d61c8896b9d3993c0dbdd617533040b836a52e32b38fafeed579d54e8f2a11",
+      "visual_audit": "Light-theme screen capture utility displaying Home/Gallery/Settings sidebar, 'Running in tray' card, and Capture/Record action cards (Region, Window, Display, Record screen, Fast record) with shortcut chips."
+    },
+    {
+      "app": "compressor.exe",
+      "repo": "https://github.com/Mattbusel/compressor",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "932x858",
+      "png_bytes": 2400074,
+      "sha256": "c9e0e3aa9eb7fcd89a9b00316d0bf5a4d3dc920c5c17a3697c705a070ec1b270",
+      "visual_audit": "Warm editorial 'COMPRESSOR PRESSROOM EDITION' desktop tool showing API key bar, Heuristic/Hybrid/LLM engine selector, Product and Customer inputs, and Compress button."
+    },
+    {
+      "app": "waterfall_schedule.exe",
+      "repo": "https://github.com/Emptysky281/waterfall-schedule",
+      "version": "v0.1.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "bba28ed8b618f87ba45576a3dfec4e3469a049ed006e13107af93ebcc2aac951",
+      "visual_audit": "Light-theme horizontal waterfall schedule board rendering top date controls (2026-12-14, 14 days), six daily columns (12-14 through 12-19), search bar, and bottom quick-add bar (CJK text requires system CJK fonts)."
+    },
+    {
+      "app": "rustexplorer-v0.1.0.exe",
+      "repo": "https://github.com/songjiahao-wq/rustexplorer",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1100x680",
+      "png_bytes": 2244918,
+      "sha256": "7617400efc770a2639afbe61f3c681c8b7ba436320552e4a6926cfb33af8b830",
+      "visual_audit": "Tabbed light-theme file explorer displaying D:\\ tab, sandboxed AnotherLayer C:/D:/T: drive entries in sidebar, and rustexplorer-v0.1.0.exe (3.9 MB) file row (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "scene_splitter.exe",
+      "repo": "https://github.com/algometrix/scene_splitter",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1352x978",
+      "png_bytes": 3968114,
+      "sha256": "e35c622a1d90335b9c46ee3fa746c4c0c5d094f1f9777d740c23668151c88627",
+      "visual_audit": "Light-theme video scene splitter rendering sidebar (Add videos, Videos list, Settings) and sandboxed offline notice confirming Winsock blocked external ffmpeg download with WSAEHOSTUNREACH (10065)."
+    },
+    {
+      "app": "firstcall.exe",
+      "repo": "https://github.com/rad1092/firstcall",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "e00270b016759f2265ee2ae1e9f6b2f1481736db37b0817564b83d253799dcef",
+      "visual_audit": "Clean three-pane light-theme API request tool showing Create a tool / Request history / Verified requests / Settings nav, 01 Request-04 Connect stepper, curl input form, Operation pane, and Verification/Response pane."
+    },
+    {
+      "app": "datavivid.exe",
+      "repo": "https://github.com/FH-Prevail/DataVivid",
+      "version": "v0.1.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1392x918",
+      "png_bytes": 3834844,
+      "sha256": "22702d6d8cb02d9da378785c86bbbd7598c8f23499ee79391068a23b32de1d2f",
+      "visual_audit": "Light-theme tabular data viewer showing File/Edit/Data/View/Windows/Help menu bar, 'DataVivid' heading, Open a file button, supported formats list (CSV, Parquet, Arrow, Excel, ODS, SQLite), and Explorer association box."
+    },
+    {
+      "app": "envori.exe",
+      "repo": "https://github.com/dimenshade-official/envori",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1056x739",
+      "png_bytes": 2342134,
+      "sha256": "05155efcb42f95c68487c37af82168e0f735ff8ee1d47d7446e7b46a63665bc6",
+      "visual_audit": "Sleek dark-mode environment file packer rendering Envori header, Pack/Restore toggle, EN language badge, dropzone card, and Choose Folder / Open .zip buttons."
+    },
+    {
+      "app": "leveler-gui.exe",
+      "repo": "https://github.com/Power2All/Audio-Leveler-NextGen",
+      "version": "v1.0.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1096x759",
+      "png_bytes": 2496609,
+      "sha256": "e334f95cb8f7d23feea1d1752086fcc05ca8faa80907601a30c305dd3f181943",
+      "visual_audit": "Light-theme batch audio leveler displaying File/Format/Time/LUFS/Peak dBTP/LRA table, Output/Loudness/Processing/Options controls, Save to bar, Scan/Start/Stop buttons, and Console toggle."
+    },
+    {
+      "app": "Fone-FPS-windows-x64.exe",
+      "repo": "https://github.com/unkdevv/fone-fps",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1052x898",
+      "png_bytes": 2835269,
+      "sha256": "3ebf9ab3c7bf4f7752fc116dc93a24079e644128a2847aba8a6acc0cc21e0a0c",
+      "visual_audit": "Dark-mode headphone audio tester displaying Left/right test, Swap left/right diagram, 3D orbit radar, 10-band EQ sliders, detected 'wasapi:al-default-render' output selector, and Equalizer APO notice modal."
+    },
+    {
+      "app": "PixPress.exe",
+      "repo": "https://github.com/salehefx/PixPress",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1132x728",
+      "png_bytes": 2473269,
+      "sha256": "36ef4890c9cdb5ac90168dbc66b4fe3492e321c1e881bfe5806221068446a894",
+      "visual_audit": "Dark-mode image-to-PDF converter rendering PixPress header, Add images/Add folder dropzone, Page setup sidebar (A4, Orientation, Fit/Fill/Stretch, Margin), Quality selector, and Export PDF button."
+    },
+    {
+      "app": "F87-Studio-v1.0.0-windows-x64.exe",
+      "repo": "https://github.com/sooforeve/f87-studio",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1292x918",
+      "png_bytes": 3559424,
+      "sha256": "3de1ee994d62ab14a81ee25b9a02ab01d4081c1873eb7b2db9aa96b432147119",
+      "visual_audit": "Dark-mode keyboard control center rendering AULA F87 PRO card, full 87-key TKL interactive keyboard layout, sidebar icons, USB 2.4G status banner, and lighting preset cards (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "GitHub-Release-Downloader-Desktop-v1.7.2.exe",
+      "repo": "https://github.com/ziyuanhuishequ/release-downloader",
+      "version": "v1.7.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1182x878",
+      "png_bytes": 3114569,
+      "sha256": "2f46eae26ec2c58ef41d0a4e24e6fcb481ee1ab687d4700c3206074d027cb1f5",
+      "visual_audit": "Neo-brutalist cream-and-vermilion GitHub Release downloader displaying v1.7.2 header, repo input (microsoft/PowerToys, sharkdp/bat), Pre-release/Token/save-path row, and platform filter chips (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "windows-x64.exe",
+      "repo": "https://github.com/omni-devel/rs-postgres",
+      "version": "v0.2.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1056x846",
+      "png_bytes": 2681242,
+      "sha256": "aa857c2e2fda8f053876e18c1135aa47f98550891d5ee2cae21d31bb6b6e746d",
+      "visual_audit": "Dark-mode PostgreSQL client initial Login modal displaying 'Create encryption password:' input field and Login button."
+    },
+    {
+      "app": "SpaceFinder.exe",
+      "repo": "https://github.com/snaffey/SpaceFinder",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1432x978",
+      "png_bytes": 4202854,
+      "sha256": "3109af33b2251a702778dfef7931dc57797bcdf561ad50eaae6fd4d5f27059d5",
+      "visual_audit": "Dark-mode disk analyzer showing Overview/Explorer/Largest files/File types/Recommendations sidebar, sandboxed C:/D:/T: drive capacity cards (128.00 GiB free), Scan bar, and Explore/Understand/Decide cards."
+    },
+    {
+      "app": "tooljar.exe",
+      "repo": "https://github.com/Daronely/ToolJar",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x858",
+      "png_bytes": 3172334,
+      "sha256": "0653295d979b2223e1b0f56ac7fdd6a61985d857b357222173063ad13c6868aa",
+      "visual_audit": "Unblocked by Entry #346 gui_apps_batch12 (advapi32.dll ETW APIs). Dark-mode multi-utility dashboard greeting 'Good morning, AnotherLayer' with CPU/Memory/Disk/Download/Upload/Temp cards, Quick access grid, and DNS quick switch panel."
+    },
+    {
+      "app": "SocketForge.exe",
+      "repo": "https://github.com/zheerkhalid/socketforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "c46edd25d9fe3abf73c89a4c27680d9e12e33e4392056093ce26f62542c415c7",
+      "visual_audit": "Unblocked by Entry #346 gui_apps_batch12 (ConvertStringSidToSidW, EnumDependentServicesW, DnsGetCacheDataTable, httpapi.dll, PrivateExtractIconsW). Dark-mode port viewer showing sidebar nav, protocol filter pills, sandboxed 'Nothing is listening' state, and v1.1.1 footer."
+    },
+    {
+      "app": "deskweave.exe",
+      "repo": "https://github.com/sourav12368/DeskWeave",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x868",
+      "png_bytes": 3313474,
+      "sha256": "ae85332a53299650c0a442179cd83b0c923e6f218375d4b94b2cc344750c3574",
+      "visual_audit": "Unblocked by Entry #346 gui_apps_batch12 (comctl32.dll #410/#412/#413 subclass ordinals and winmm.dll!waveOutMessage). Light-theme multi-desk organizer displaying Desk 1 and Desk 2 illustrated cards, Workstations/Devices/Shared board/Multi-user nav, and Device tray listing 9 reference devices."
+    },
+    {
+      "app": "fluxlimiter.exe",
+      "repo": "https://github.com/mo3gza39/FluxLimiter",
+      "version": "v1.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x878",
+      "png_bytes": 3351649,
+      "sha256": "3832d2412484c44402a663d69f692018b3ab7dc2daca616660da332c6994212d",
+      "visual_audit": "Unblocked by Entry #346 gui_apps_batch12 (advapi32.dll ETW APIs and tdh.dll). Dark-mode bandwidth limiter showing 'ANOTHERLAYER' header, File/Rules/Profiles/View/Tools/Help menu bar, Limit/Block/Allow/Rules/Statistics/Firewall toolbar, and Download/Upload/Used today/Connections cards."
+    }
+  ],
+  "rejected_captures": [
+    {
+      "app": "TengriApp.exe",
+      "repo": "https://github.com/Memati8383/tengri-theme",
+      "resolution": "1060x700",
+      "png_bytes": 29820,
+      "sha256": "083319ce0bebc86514e74eeff0358029a6afa1064cb0c79b896ba663a4c1a7b2",
+      "reason": "Solid black frame on both frame 1 and frame 2; rejected."
+    },
+    {
+      "app": "lan_share.exe",
+      "repo": "https://github.com/hamer1818/lan-share",
+      "resolution": "820x640",
+      "png_bytes": 20950,
+      "sha256": "e9f43fb49791db6dfe5fb31c3877bf76cb41bb428863788bf6f07ee41d4cd3fb",
+      "reason": "Unblocked all imports via gui_apps_batch12, but captured solid dark navy blank frame; rejected."
+    },
+    {
+      "app": "ccd-usage-monitor.exe",
+      "repo": "https://github.com/Fast-and-Pythonic/ccd-usage-monitor",
+      "resolution": "22x49",
+      "png_bytes": 3351,
+      "sha256": "0b164d728880bf24765fbfcc0b081124cd0ef8c55fd1f0616ae5a7b0494f0fab",
+      "reason": "Tiny 22x49 blank pill surface; rejected."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "CactusViewer.exe",
+      "repo": "https://github.com/Wassimulator/CactusViewer",
+      "detail": "Entry #342 cleared the previous error X3000 initializer list error (11 of 12 shaders compile and cache); the 12th shader hits al-shader error: <source>(79,35): error X3000: unsupported structured buffer element type (VSMain, vs_5_0), outside Entry #346 ownership."
+    },
+    {
+      "app": "PaintFE.exe",
+      "repo": "https://github.com/kylejckson/PaintFE",
+      "detail": "ConnectNamedPipe busy-spin is completely fixed (208,427 -> 1 call). Still hits al-shader blur_compute_shader(32,9): error X3017: cannot convert Array(Vec(Float, 4), 512) to Vec(Float, 4) with WGPU_BACKEND=dx12 (outside Entry #346 ownership)."
+    },
+    {
+      "app": "netalp-gui.exe",
+      "repo": "https://github.com/NidusByte-Tech/netalp",
+      "detail": "All 8 wlanapi.dll imports resolved via gui_apps_batch12; next fails inside Vello shader initialisation worker thread."
+    },
+    {
+      "app": "hoprs.exe",
+      "repo": "https://github.com/engviniciusbs/hoprs",
+      "detail": "ConvertStringSidToSidW resolved via gui_apps_batch12; next exits inside iced renderer initialization (no render node information)."
+    },
+    {
+      "app": "folio.exe",
+      "repo": "https://github.com/zgriffiin/Folio",
+      "detail": "All 3 missing imports resolved via gui_apps_batch12; exits cleanly reporting missing companion pdfium.dll."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::godot_kernel32_final::tests::entry346_connect_named_pipe_no_spin_and_overlapped_pending",
+    "win64_os_ext::gui_apps_batch12::tests::entry346_lookup_covers_all_batch12_exports",
+    "win64_os_ext::gui_apps_batch12::tests::entry346_batch12_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 791,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 843,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}
