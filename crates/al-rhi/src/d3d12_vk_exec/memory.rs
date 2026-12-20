@@ -1660,6 +1660,20 @@ impl D3d12VkExecutor {
         } else {
             None
         };
+        let sparse_buf_bits = if !spec.host_visible && self.vk_dev.supports_sparse_binding() {
+            let mut sbuf_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+            if self.vk_dev.supports_sparse_residency_buffer() {
+                sbuf_flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+            }
+            self.alloc_raw_buffer_with_flags(4096, sbuf_flags)
+                .ok()
+                .map(|(sb, sr)| {
+                    unsafe { (dfns.destroy_buffer)(dev, sb, ptr::null()) };
+                    sr.memory_type_bits
+                })
+        } else {
+            None
+        };
         unsafe {
             (dfns.destroy_buffer)(dev, probe_buf, ptr::null());
             (dfns.destroy_image)(dev, probe_img, ptr::null());
@@ -1672,6 +1686,11 @@ impl D3d12VkExecutor {
             if let Some(sb) = sparse_bits {
                 if (both & sb) != 0 {
                     both &= sb;
+                }
+            }
+            if let Some(sbb) = sparse_buf_bits {
+                if (both & sbb) != 0 {
+                    both &= sbb;
                 }
             }
             let mask = if both != 0 {

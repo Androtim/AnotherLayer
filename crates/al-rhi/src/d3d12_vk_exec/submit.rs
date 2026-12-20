@@ -2267,8 +2267,7 @@ impl D3d12VkExecutor {
                         };
                         (img.image, base, mw, mh, is_3d, max_layers, bl, lc)
                     });
-                    if let Some((_img_handle, base, mw, mh, is_3d, _max_layers, bl, lc)) =
-                        clear_dims
+                    if let Some((_img_handle, base, mw, mh, is_3d, max_layers, bl, lc)) = clear_dims
                     {
                         pending_discards.retain(|&(rid, m, first_l, cnt)| {
                             rid != *resource_id
@@ -2407,18 +2406,93 @@ impl D3d12VkExecutor {
                                 &mut wrote_gpu_work,
                             );
                             if rects.is_empty() {
-                                self.emit_raw_clear_rtv(
-                                    vk_cmd,
-                                    queue_kind,
-                                    &mut pending_qfots,
-                                    &mut vk_barriers,
-                                    *resource_id,
-                                    base,
-                                    0,
-                                    1,
-                                    *color,
-                                    &mut wrote_gpu_work,
-                                );
+                                if bl > 0 || lc < max_layers {
+                                    // Vulkan forbids per-slice vkCmdClearColorImage on 3D images
+                                    // (it always clears all Z slices); use dynamic rendering clear
+                                    // on a 2D/2D-array slice view to preserve sibling Z slices.
+                                    let mut batch = TranslatedBarrierBatch::default();
+                                    self.queue_image_transition_into_batch(
+                                        &mut batch,
+                                        &mut pending_qfots,
+                                        *resource_id,
+                                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        Some(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT),
+                                        Some(
+                                            VkAccessFlags2::COLOR_ATTACHMENT_READ_BIT
+                                                | VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+                                        ),
+                                        queue_kind,
+                                    );
+                                    self.flush_barrier_batch(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut batch,
+                                        &mut vk_barriers,
+                                    );
+                                    let view = self.get_or_create_layered_view_for_id(
+                                        *resource_id,
+                                        base,
+                                        1,
+                                        bl,
+                                        lc,
+                                        lc > 1,
+                                        false,
+                                    )?;
+                                    let att_info = VkRenderingAttachmentInfo {
+                                        s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                                        p_next: ptr::null(),
+                                        image_view: view,
+                                        image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                        resolve_mode: 0,
+                                        resolve_image_view: 0,
+                                        resolve_image_layout: 0,
+                                        load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                        store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                                        clear_value: VkClearValue {
+                                            color: VkClearColorValue { float32: *color },
+                                        },
+                                    };
+                                    let ri = VkRenderingInfo {
+                                        s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+                                        p_next: ptr::null(),
+                                        flags: 0,
+                                        render_area: VkRect2D {
+                                            offset: [0, 0],
+                                            extent: [mw, mh],
+                                        },
+                                        layer_count: lc,
+                                        view_mask: 0,
+                                        color_attachment_count: 1,
+                                        p_color_attachments: &att_info,
+                                        p_depth_attachment: ptr::null(),
+                                        p_stencil_attachment: ptr::null(),
+                                    };
+                                    unsafe {
+                                        let d = self.vk_dev.device_fns();
+                                        (d.cmd_begin_rendering)(vk_cmd, &ri);
+                                        (d.cmd_end_rendering)(vk_cmd);
+                                    }
+                                    if let Some(img) = self.images.get_mut(resource_id) {
+                                        img.pending_write_stage2 =
+                                            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT.0;
+                                        img.pending_write_access2 =
+                                            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0;
+                                    }
+                                    wrote_gpu_work = true;
+                                } else {
+                                    self.emit_raw_clear_rtv(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut pending_qfots,
+                                        &mut vk_barriers,
+                                        *resource_id,
+                                        base,
+                                        0,
+                                        1,
+                                        *color,
+                                        &mut wrote_gpu_work,
+                                    );
+                                }
                             } else {
                                 let clear_rects = Self::build_vk_clear_rects(rects, mw, mh, lc);
                                 if !clear_rects.is_empty() {
