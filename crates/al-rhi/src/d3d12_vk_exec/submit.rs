@@ -1582,6 +1582,7 @@ impl D3d12VkExecutor {
         let mut cur_viewports: Vec<[f32; 6]> = Vec::new();
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
         let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
+        let mut cur_shading_rate_image: Option<u64> = None;
         let mut cur_depth_bounds: (f32, f32) = (0.0, 1.0);
         let mut cur_depth_bias: Option<(f32, f32, f32)> = None;
         let mut cur_line_width: f32 = 1.0;
@@ -1952,6 +1953,21 @@ impl D3d12VkExecutor {
                 } => {
                     cur_shading_rate = (*width, *height, *combiners);
                 }
+                D3d12ExecCommand::SetShadingRateImage(img_opt) => {
+                    let next = img_opt.filter(|&id| id != 0);
+                    if in_render_pass && cur_shading_rate_image != next {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_rt += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
+                    cur_shading_rate_image = next;
+                }
                 D3d12ExecCommand::SetDepthBounds { min, max } => {
                     cur_depth_bounds = (*min, *max);
                 }
@@ -1982,7 +1998,10 @@ impl D3d12VkExecutor {
                 D3d12ExecCommand::SetIndexBuffer(ib) => {
                     cur_ib = *ib;
                 }
-                D3d12ExecCommand::AliasingBarrier { after_id, .. } => {
+                D3d12ExecCommand::AliasingBarrier {
+                    before_id,
+                    after_id,
+                } => {
                     if in_render_pass {
                         if let Some(prof) = self.profiler.as_mut() {
                             prof.counters.render_pass_breaks_by_barrier += 1;
@@ -1995,13 +2014,14 @@ impl D3d12VkExecutor {
                             prof_rec,
                         );
                     }
-                    if *after_id != 0 {
-                        // Contents of `after_id` are invalidated by the aliasing barrier, so
-                        // discard any obsolete queued clear targeting it instead of clearing
-                        // memory that is immediately marked UNDEFINED.
-                        pending_rtv_clears.retain(|k, _| k.0 != *after_id);
-                        pending_dsv_clears.retain(|k, _| k.0 != *after_id);
-                        pending_discards.retain(|k| k.0 != *after_id);
+                    let alias_targets = self.resolve_aliasing_targets(*before_id, *after_id);
+                    for &target_id in &alias_targets {
+                        // Contents of aliased targets are invalidated by the aliasing barrier, so
+                        // discard any obsolete queued clear/discard targeting them instead of
+                        // clearing memory that is immediately marked UNDEFINED.
+                        pending_rtv_clears.retain(|k, _| k.0 != target_id);
+                        pending_dsv_clears.retain(|k, _| k.0 != target_id);
+                        pending_discards.retain(|k| k.0 != target_id);
                     }
                     self.flush_all_pending_clears(
                         vk_cmd,
@@ -2013,11 +2033,15 @@ impl D3d12VkExecutor {
                         &mut wrote_gpu_work,
                     );
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
-                    if *after_id != 0 {
-                        if let Some(after_img) = self.images.get_mut(after_id) {
+                    for &target_id in &alias_targets {
+                        if let Some(after_img) = self.images.get_mut(&target_id) {
                             after_img.set_whole_layout(VK_IMAGE_LAYOUT_UNDEFINED);
                             after_img.pending_write_stage2 = 0;
                             after_img.pending_write_access2 = 0;
+                        }
+                        if let Some(after_buf) = self.buffers.get_mut(&target_id) {
+                            after_buf.pending_write_stage2 = 0;
+                            after_buf.pending_write_access2 = 0;
                         }
                     }
                     last_gfx_dset_key = None;
@@ -4140,6 +4164,20 @@ impl D3d12VkExecutor {
                         }
                     }
 
+                    if !need_buf_bar {
+                        if let Some(sri_id) = cur_shading_rate_image {
+                            if self.vk_dev.supports_fragment_shading_rate_attachment()
+                                && self.images.get(&sri_id).is_some_and(|img| {
+                                    img.has_fsr_attachment_usage
+                                        && (!img.is_uniform_layout(
+                                            crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+                                        ) || img.pending_write_stage2 != 0)
+                                })
+                            {
+                                need_buf_bar = true;
+                            }
+                        }
+                    }
                     if (need_srv_bar || need_uav_bar || need_dsv_bar || need_buf_bar)
                         && in_render_pass
                     {
@@ -4302,6 +4340,24 @@ impl D3d12VkExecutor {
                                 None,
                                 queue_kind,
                             );
+                        }
+                        if let Some(sri_id) = cur_shading_rate_image {
+                            if self.vk_dev.supports_fragment_shading_rate_attachment()
+                                && self
+                                    .images
+                                    .get(&sri_id)
+                                    .is_some_and(|img| img.has_fsr_attachment_usage)
+                            {
+                                self.queue_image_transition_into_batch(
+                                    pass_batch,
+                                    &mut pending_qfots,
+                                    sri_id,
+                                    crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+                                    Some(VkPipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR),
+                                    Some(VkAccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR),
+                                    queue_kind,
+                                );
+                            }
                         }
                         if need_buf_bar || !hoisted.bufs_empty() {
                             let is_mesh_draw = matches!(
@@ -4721,9 +4777,58 @@ impl D3d12VkExecutor {
                             );
                         }
                         rp_broken_continuation = false;
+                        let fsr_att_info = if let Some(sri_id) = cur_shading_rate_image {
+                            if self.vk_dev.supports_fragment_shading_rate_attachment() {
+                                let sri_dims = self.images.get(&sri_id).and_then(|img| {
+                                    img.has_fsr_attachment_usage
+                                        .then_some((img.width.max(1), img.height.max(1)))
+                                });
+                                if let Some((sri_w, sri_h)) = sri_dims {
+                                    let (min_tx, max_tx, max_aspect) = self
+                                        .vk_dev
+                                        .fragment_shading_rate_attachment_texel_size_limits();
+                                    if let Some(texel_size) = resolve_shading_rate_texel_size(
+                                        area_w, area_h, sri_w, sri_h, min_tx, max_tx, max_aspect,
+                                    ) {
+                                        let sri_view = self
+                                            .get_or_create_aspect_layered_view_for_id(
+                                                sri_id,
+                                                0,
+                                                1,
+                                                0,
+                                                1,
+                                                false,
+                                                false,
+                                                Some(VK_IMAGE_ASPECT_COLOR_BIT),
+                                            )?;
+                                        Some(super::ffi::VkRenderingFragmentShadingRateAttachmentInfoKHR {
+                                            s_type: crate::vulkan::VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+                                            p_next: ptr::null(),
+                                            image_view: sri_view,
+                                            image_layout: crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+                                            shading_rate_attachment_texel_size: VkExtent2D {
+                                                width: texel_size[0],
+                                                height: texel_size[1],
+                                            },
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let ri = VkRenderingInfo {
                             s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
-                            p_next: ptr::null(),
+                            p_next: fsr_att_info.as_ref().map_or(ptr::null(), |info| {
+                                (info as *const super::ffi::VkRenderingFragmentShadingRateAttachmentInfoKHR)
+                                    .cast::<c_void>()
+                            }),
                             flags: 0,
                             render_area: VkRect2D {
                                 offset: [0, 0],
@@ -7587,6 +7692,76 @@ impl D3d12VkExecutor {
         *wrote_gpu_work = true;
     }
 
+    fn resolve_aliasing_targets(&self, before_id: u64, after_id: u64) -> Vec<u64> {
+        if after_id != 0 {
+            return vec![after_id];
+        }
+        if before_id != 0 {
+            let before_range = self
+                .images
+                .get(&before_id)
+                .map(|img| (img.memory, img.memory_offset, img.memory_size))
+                .or_else(|| {
+                    self.buffers
+                        .get(&before_id)
+                        .map(|buf| (buf.memory, buf.memory_offset, buf.memory_size))
+                });
+            let Some((mem, off, size)) = before_range else {
+                return Vec::new();
+            };
+            if mem == 0 || size == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for (&id, img) in &self.images {
+                if id != before_id
+                    && !img.owns_memory
+                    && img.memory == mem
+                    && ranges_overlap(off, size, img.memory_offset, img.memory_size)
+                {
+                    out.push(id);
+                }
+            }
+            for (&id, buf) in &self.buffers {
+                if id != before_id
+                    && !buf.owns_memory
+                    && buf.memory == mem
+                    && ranges_overlap(off, size, buf.memory_offset, buf.memory_size)
+                {
+                    out.push(id);
+                }
+            }
+            return out;
+        }
+        // Full wildcard (before=0, after=0): invalidate every non-owning placed resource
+        // whose memory range overlaps at least one other placed resource on the same heap.
+        let mut entries: Vec<(u64, crate::vulkan::VkDeviceMemory, u64, u64)> = Vec::new();
+        for (&id, img) in &self.images {
+            if !img.owns_memory && img.memory != 0 && img.memory_size > 0 {
+                entries.push((id, img.memory, img.memory_offset, img.memory_size));
+            }
+        }
+        for (&id, buf) in &self.buffers {
+            if !buf.owns_memory && buf.memory != 0 && buf.memory_size > 0 {
+                entries.push((id, buf.memory, buf.memory_offset, buf.memory_size));
+            }
+        }
+        let mut out = Vec::new();
+        for (i, &(id_a, mem_a, off_a, size_a)) in entries.iter().enumerate() {
+            let overlaps_other =
+                entries
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(_, mem_b, off_b, size_b))| {
+                        i != j && mem_a == mem_b && ranges_overlap(off_a, size_a, off_b, size_b)
+                    });
+            if overlaps_other {
+                out.push(id_a);
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_pre_pass_hoist_into(
         &self,
@@ -7679,6 +7854,7 @@ impl D3d12VkExecutor {
                 | D3d12ExecCommand::SetStencilRef(_)
                 | D3d12ExecCommand::SetBlendFactor(_)
                 | D3d12ExecCommand::SetTopology(_) => {}
+                D3d12ExecCommand::SetShadingRateImage(_) => break,
                 D3d12ExecCommand::SetRenderTargets { rtvs, dsv } => {
                     if rtvs.as_slice() != cur_rtvs || *dsv != cur_dsv {
                         break;
@@ -8099,6 +8275,57 @@ pub(super) fn fill_multi_viewports_and_scissors(
             vk_sc.extent[1] as i32,
         ]);
     }
+}
+
+#[inline]
+const fn ranges_overlap(off_a: u64, size_a: u64, off_b: u64, size_b: u64) -> bool {
+    if size_a == 0 || size_b == 0 {
+        return false;
+    }
+    let end_a = off_a.saturating_add(size_a);
+    let end_b = off_b.saturating_add(size_b);
+    off_a < end_b && off_b < end_a
+}
+
+/// Chooses a spec-valid power-of-two `shadingRateAttachmentTexelSize` within the device's
+/// `[min_tx, max_tx]` limits and `max_aspect` ratio so `ceil(renderArea / texelSize) <= sri_dims`.
+fn resolve_shading_rate_texel_size(
+    render_w: u32,
+    render_h: u32,
+    sri_w: u32,
+    sri_h: u32,
+    min_tx: [u32; 2],
+    max_tx: [u32; 2],
+    max_aspect: u32,
+) -> Option<[u32; 2]> {
+    let min_x = min_tx[0].max(1).next_power_of_two();
+    let min_y = min_tx[1].max(1).next_power_of_two();
+    let max_x = max_tx[0].max(min_x);
+    let max_y = max_tx[1].max(min_y);
+    let aspect_lim = max_aspect.max(1);
+    let mut tx = min_x;
+    while tx <= max_x {
+        if render_w.div_ceil(tx) <= sri_w {
+            let mut ty = min_y;
+            while ty <= max_y {
+                if render_h.div_ceil(ty) <= sri_h {
+                    let ratio_ok = tx.max(ty) / tx.min(ty) <= aspect_lim;
+                    if ratio_ok {
+                        return Some([tx, ty]);
+                    }
+                }
+                match ty.checked_mul(2) {
+                    Some(next) if next > ty => ty = next,
+                    _ => break,
+                }
+            }
+        }
+        match tx.checked_mul(2) {
+            Some(next) if next > tx => tx = next,
+            _ => break,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

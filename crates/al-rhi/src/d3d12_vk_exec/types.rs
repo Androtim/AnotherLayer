@@ -1355,6 +1355,7 @@ pub enum D3d12ExecCommand {
         height: u32,
         combiners: [u32; 2],
     },
+    SetShadingRateImage(Option<u64>),
     SetDepthBounds {
         min: f32,
         max: f32,

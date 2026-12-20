@@ -87,6 +87,9 @@ pub(super) const fn d3d12_legacy_state_to_vk_layout(state: u32, is_depth: bool) 
     } else if (state & 0x0000_0004) != 0 {
         // RENDER_TARGET
         Some(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+    } else if (state & 0x0100_0000) != 0 {
+        // SHADING_RATE_SOURCE
+        Some(crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR)
     } else {
         None
     }
@@ -252,6 +255,14 @@ pub(super) fn layout_stage_access2_for_queue(
         && caps.ray_tracing
     {
         stage |= VkPipelineStageFlags2::RAY_TRACING_SHADER_BIT_KHR;
+    } else if queue_kind == D3d12ExecQueueKind::Direct
+        && layout == crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+        && caps.fragment_shading_rate
+    {
+        return (
+            VkPipelineStageFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR,
+            VkAccessFlags2::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR,
+        );
     }
     (stage, VkAccessFlags2(u64::from(legacy_access)))
 }
@@ -845,7 +856,13 @@ impl D3d12VkExecutor {
                     | VK_ACCESS_UNIFORM_READ_BIT
                     | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
                     | VK_ACCESS_TRANSFER_READ_BIT
-                    | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    | VK_ACCESS_TRANSFER_WRITE_BIT
+                    | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
+                    | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                    | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+                    | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                    | crate::vulkan::VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
+                    | crate::vulkan::VK_ACCESS_INDEX_READ_BIT,
             ),
         };
         let mb = VkMemoryBarrierRaw {
@@ -1195,6 +1212,12 @@ impl D3d12VkExecutor {
             let Some(new_layout) = d3d12_legacy_state_to_vk_layout(after, img.is_depth) else {
                 return;
             };
+            if new_layout
+                == crate::vulkan::VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
+                && !caps.fragment_shading_rate
+            {
+                return;
+            }
             let is_uav_barrier = (before & 0x0000_0008) != 0 && (after & 0x0000_0008) != 0;
             let need_qfot = img.is_exclusive
                 && !img.is_uniform_layout(VK_IMAGE_LAYOUT_UNDEFINED)
@@ -2142,6 +2165,8 @@ mod tests {
         GpuImageRes {
             image,
             memory: 0,
+            memory_offset: 0,
+            memory_size: 0,
             owns_memory: false,
             image_type: crate::vulkan::VK_IMAGE_TYPE_2D,
             vk_format: 37,
@@ -2155,6 +2180,7 @@ mod tests {
             is_depth: false,
             is_rtv: true,
             has_storage_usage: true,
+            has_fsr_attachment_usage: false,
             is_sparse: false,
             is_mutable: false,
             is_exclusive: false,

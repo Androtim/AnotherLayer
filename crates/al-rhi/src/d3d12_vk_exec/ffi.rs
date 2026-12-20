@@ -78,6 +78,15 @@ pub(super) const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 pub(super) const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub(super) const VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_000;
 
+#[repr(C)]
+pub(super) struct VkRenderingFragmentShadingRateAttachmentInfoKHR {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub image_view: crate::vulkan::VkImageView,
+    pub image_layout: u32,
+    pub shading_rate_attachment_texel_size: crate::vulkan::VkExtent2D,
+}
+
 pub(super) const VK_IMAGE_LAYOUT_GENERAL: u32 = 1;
 pub(super) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL: u32 = 4;
 pub(super) const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5;

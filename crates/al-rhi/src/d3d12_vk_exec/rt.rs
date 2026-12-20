@@ -1616,6 +1616,7 @@ impl D3d12VkExecutor {
             buffer: buf,
             memory: mem,
             memory_offset: 0,
+            memory_size: size,
             owns_memory: true,
             size_bytes: size,
             host_visible: true,

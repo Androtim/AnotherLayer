@@ -45,7 +45,7 @@ impl D3d12VkExecutor {
         {
             return;
         }
-        if let Some(cnt_id) = count_buf_id {
+        if let Some(cnt_id) = count_buf_id.filter(|&id| id != 0) {
             let (Some(count_fn), Some(cnt_b)) =
                 (self.fns.cmd_draw_indirect_count, self.buffers.get(&cnt_id))
             else {
@@ -113,7 +113,7 @@ impl D3d12VkExecutor {
         {
             return;
         }
-        if let Some(cnt_id) = count_buf_id {
+        if let Some(cnt_id) = count_buf_id.filter(|&id| id != 0) {
             let (Some(count_fn), Some(cnt_b)) = (
                 self.fns.cmd_draw_indexed_indirect_count,
                 self.buffers.get(&cnt_id),

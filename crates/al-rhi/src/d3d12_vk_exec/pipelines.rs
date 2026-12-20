@@ -140,6 +140,7 @@ pub(super) struct ExecGfxPsoCompiler {
     pub independent_blend_supported: bool,
     pub dynamic_viewport_count_supported: bool,
     pub fragment_shading_rate_supported: bool,
+    pub fragment_shading_rate_attachment_supported: bool,
     pub max_tessellation_patch_size: u32,
     pub conservative_raster_supported: bool,
     pub depth_clamp_supported: bool,
@@ -169,6 +170,7 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.independent_blend_supported,
             self.dynamic_viewport_count_supported,
             self.fragment_shading_rate_supported,
+            self.fragment_shading_rate_attachment_supported,
             self.max_tessellation_patch_size,
             self.conservative_raster_supported,
             self.depth_clamp_supported,
@@ -621,6 +623,7 @@ fn compile_graphics_pipeline_raw(
     independent_blend_supported: bool,
     dynamic_viewport_count_supported: bool,
     fragment_shading_rate_supported: bool,
+    fragment_shading_rate_attachment_supported: bool,
     max_tessellation_patch_size: u32,
     conservative_raster_supported: bool,
     depth_clamp_supported: bool,
@@ -944,10 +947,15 @@ fn compile_graphics_pipeline_raw(
         depth_attachment_format: depth_format,
         stencil_attachment_format: if has_stencil { depth_format } else { 0 },
     };
+    let pipe_flags = if fragment_shading_rate_attachment_supported {
+        crate::vulkan::VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR
+    } else {
+        0
+    };
     let gp_ci = VkGraphicsPipelineCreateInfo {
         s_type: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
         p_next: (&rendering_ci as *const VkPipelineRenderingCreateInfo).cast::<c_void>(),
-        flags: 0,
+        flags: pipe_flags,
         stage_count: stages.len() as u32,
         p_stages: stages.as_ptr(),
         p_vertex_input_state: if is_mesh { ptr::null() } else { &vi },
@@ -1752,6 +1760,7 @@ impl D3d12VkExecutor {
                     self.fns.cmd_set_viewport_with_count.is_some()
                         && self.fns.cmd_set_scissor_with_count.is_some(),
                     self.vk_dev.supports_fragment_shading_rate(),
+                    self.vk_dev.supports_fragment_shading_rate_attachment(),
                     self.vk_dev.max_tessellation_patch_size(),
                     self.vk_dev.supports_conservative_rasterization(),
                     self.vk_dev.supports_depth_clamp(),
@@ -1788,6 +1797,7 @@ impl D3d12VkExecutor {
                 self.fns.cmd_set_viewport_with_count.is_some()
                     && self.fns.cmd_set_scissor_with_count.is_some(),
                 self.vk_dev.supports_fragment_shading_rate(),
+                self.vk_dev.supports_fragment_shading_rate_attachment(),
                 self.vk_dev.max_tessellation_patch_size(),
                 self.vk_dev.supports_conservative_rasterization(),
                 self.vk_dev.supports_depth_clamp(),

@@ -271,6 +271,13 @@ pub(crate) const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 0x0000_0004;
 pub(crate) const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 0x0000_0008;
 pub(crate) const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 0x0000_0010;
 pub(crate) const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: VkFlags = 0x0000_0020;
+pub(crate) const VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR: VkFlags = 0x0000_0100;
+pub(crate) const VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR: VkFlags = 0x4000_0000;
+pub(crate) const VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR: u32 = 1_000_164_003;
+pub(crate) const VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR: u32 =
+    1_000_044_006;
+pub(crate) const VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR: VkFlags =
+    0x0020_0000;
 pub(crate) const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
 pub(crate) const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
 pub(crate) const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
@@ -354,6 +361,7 @@ pub(crate) const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
 pub(crate) const VK_IMAGE_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
+pub(crate) const VK_IMAGE_CREATE_ALIAS_BIT: VkFlags = 0x0000_0400;
 pub(crate) const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
 pub(crate) const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
 pub(crate) const VK_INDEX_TYPE_UINT16: u32 = 0;
@@ -1892,6 +1900,9 @@ pub struct VulkanAdapterInfo {
     pub fragment_shading_rate_non_trivial_combiner_ops: bool,
     pub fragment_shading_rate_additional_rates: bool,
     pub fragment_shading_rate_max_size: [u32; 2],
+    pub fragment_shading_rate_attachment_texel_size_min: [u32; 2],
+    pub fragment_shading_rate_attachment_texel_size_max: [u32; 2],
+    pub fragment_shading_rate_attachment_texel_size_aspect_ratio: u32,
     pub conservative_rasterization: bool,
     pub conservative_raster_primitive_underestimation: bool,
     pub conservative_raster_max_extra_overestimation_bits: u32,
@@ -2332,6 +2343,22 @@ pub(crate) fn inspect_physical_device(
     let fragment_shading_rate_additional_rates = fragment_shading_rate
         && fragment_shading_rate_max_size[0] >= 4
         && fragment_shading_rate_max_size[1] >= 4;
+    let fragment_shading_rate_attachment_texel_size_min = if fragment_shading_rate_attachment {
+        fsr_props.min_fragment_shading_rate_attachment_texel_size
+    } else {
+        [0, 0]
+    };
+    let fragment_shading_rate_attachment_texel_size_max = if fragment_shading_rate_attachment {
+        fsr_props.max_fragment_shading_rate_attachment_texel_size
+    } else {
+        [0, 0]
+    };
+    let fragment_shading_rate_attachment_texel_size_aspect_ratio =
+        if fragment_shading_rate_attachment {
+            fsr_props.max_fragment_shading_rate_attachment_texel_size_aspect_ratio
+        } else {
+            0
+        };
     let conservative_rasterization = has_ext("VK_EXT_conservative_rasterization");
     let conservative_raster_primitive_underestimation =
         conservative_rasterization && cons_props.primitive_underestimation == VK_TRUE;
@@ -2572,6 +2599,9 @@ pub(crate) fn inspect_physical_device(
         fragment_shading_rate_non_trivial_combiner_ops,
         fragment_shading_rate_additional_rates,
         fragment_shading_rate_max_size,
+        fragment_shading_rate_attachment_texel_size_min,
+        fragment_shading_rate_attachment_texel_size_max,
+        fragment_shading_rate_attachment_texel_size_aspect_ratio,
         conservative_rasterization,
         conservative_raster_primitive_underestimation,
         conservative_raster_max_extra_overestimation_bits,
@@ -4051,6 +4081,28 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_additional_fragment_shading_rates(&self) -> bool {
         self.adapter_info.fragment_shading_rate_additional_rates
+    }
+
+    #[must_use]
+    pub const fn fragment_shading_rate_attachment_texel_size_limits(
+        &self,
+    ) -> ([u32; 2], [u32; 2], u32) {
+        (
+            self.adapter_info
+                .fragment_shading_rate_attachment_texel_size_min,
+            self.adapter_info
+                .fragment_shading_rate_attachment_texel_size_max,
+            self.adapter_info
+                .fragment_shading_rate_attachment_texel_size_aspect_ratio,
+        )
+    }
+
+    #[must_use]
+    pub fn supports_fsr_attachment_format(&self, vk_format: u32) -> bool {
+        self.supports_fragment_shading_rate_attachment()
+            && (self.optimal_tiling_features(vk_format)
+                & VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
+                != 0
     }
 
     #[must_use]

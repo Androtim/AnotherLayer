@@ -262,6 +262,8 @@ impl D3d12VkExecutor {
             dynamic_viewport_count_supported: fns.cmd_set_viewport_with_count.is_some()
                 && fns.cmd_set_scissor_with_count.is_some(),
             fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
+            fragment_shading_rate_attachment_supported: vk_dev
+                .supports_fragment_shading_rate_attachment(),
             max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
             depth_clamp_supported: vk_dev.supports_depth_clamp(),

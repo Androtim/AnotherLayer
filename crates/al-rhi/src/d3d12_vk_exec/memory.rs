@@ -64,6 +64,7 @@ pub(super) struct GpuBufferRes {
     pub buffer: VkBuffer,
     pub memory: VkDeviceMemory,
     pub memory_offset: u64,
+    pub memory_size: u64,
     pub owns_memory: bool,
     pub size_bytes: u64,
     pub host_visible: bool,
@@ -86,6 +87,7 @@ pub(super) struct RawTextureAlloc {
     pub vk_format: u32,
     pub is_depth: bool,
     pub has_storage_usage: bool,
+    pub has_fsr_attachment_usage: bool,
     pub is_mutable: bool,
     pub is_exclusive: bool,
     pub image_type: u32,
@@ -109,6 +111,8 @@ pub(super) struct ImageViewKey {
 pub(super) struct GpuImageRes {
     pub image: VkImage,
     pub memory: VkDeviceMemory,
+    pub memory_offset: u64,
+    pub memory_size: u64,
     pub owns_memory: bool,
     pub image_type: u32,
     pub vk_format: u32,
@@ -122,6 +126,7 @@ pub(super) struct GpuImageRes {
     pub is_depth: bool,
     pub is_rtv: bool,
     pub has_storage_usage: bool,
+    pub has_fsr_attachment_usage: bool,
     pub is_sparse: bool,
     pub is_mutable: bool,
     pub is_exclusive: bool,
@@ -1513,6 +1518,17 @@ impl D3d12VkExecutor {
             self.queue_family_indices.len(),
             true,
         );
+        let has_fsr_attachment_usage = !effective_depth
+            && !params.is_rtv
+            && vk_format == 13
+            && image_type == VK_IMAGE_TYPE_2D
+            && sc == 1
+            && (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) == 0
+            && self.vk_dev.supports_fsr_attachment_format(vk_format);
+        let mut usage = spec.usage;
+        if has_fsr_attachment_usage {
+            usage |= crate::vulkan::VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+        }
         let (sharing_mode, qf_count, qf_ptr) = if spec.sharing_mode == VK_SHARING_MODE_CONCURRENT {
             self.image_sharing_mode_params()
         } else {
@@ -1544,7 +1560,7 @@ impl D3d12VkExecutor {
             array_layers: eff_layers,
             samples: vk_samples,
             tiling: VK_IMAGE_TILING_OPTIMAL,
-            usage: spec.usage,
+            usage,
             sharing_mode,
             queue_family_index_count: qf_count,
             p_queue_family_indices: qf_ptr,
@@ -1574,6 +1590,7 @@ impl D3d12VkExecutor {
             vk_format,
             is_depth: effective_depth,
             has_storage_usage: spec.has_storage_usage,
+            has_fsr_attachment_usage,
             is_mutable: spec.is_mutable,
             is_exclusive: sharing_mode == VK_SHARING_MODE_EXCLUSIVE,
             image_type,
@@ -2246,6 +2263,7 @@ impl D3d12VkExecutor {
                 buffer: buf,
                 memory: VK_NULL_HANDLE,
                 memory_offset: 0,
+                memory_size: sz,
                 owns_memory: false,
                 size_bytes: sz,
                 host_visible: false,
@@ -2385,6 +2403,8 @@ impl D3d12VkExecutor {
             GpuImageRes {
                 image: img,
                 memory: VK_NULL_HANDLE,
+                memory_offset: 0,
+                memory_size: 0,
                 owns_memory: false,
                 image_type: VK_IMAGE_TYPE_2D,
                 vk_format,
@@ -2398,6 +2418,7 @@ impl D3d12VkExecutor {
                 is_depth: eff_depth,
                 is_rtv,
                 has_storage_usage: false,
+                has_fsr_attachment_usage: false,
                 is_sparse: true,
                 is_mutable: false,
                 is_exclusive: true,
@@ -3049,6 +3070,8 @@ impl D3d12VkExecutor {
             GpuImageRes {
                 image: alloc.image,
                 memory: new_mem,
+                memory_offset: 0,
+                memory_size: alloc_size,
                 owns_memory: true,
                 image_type: alloc.image_type,
                 vk_format: alloc.vk_format,
@@ -3062,6 +3085,7 @@ impl D3d12VkExecutor {
                 is_depth: alloc.is_depth,
                 is_rtv,
                 has_storage_usage: alloc.has_storage_usage,
+                has_fsr_attachment_usage: alloc.has_fsr_attachment_usage,
                 is_sparse: false,
                 is_mutable: alloc.is_mutable,
                 is_exclusive: alloc.is_exclusive,
@@ -3086,7 +3110,10 @@ impl D3d12VkExecutor {
         let dev = self.vk_dev.vk_device();
         if let Some((heap_id, heap_offset)) = placed_heap {
             if let Some(heap) = self.heaps.get(&heap_id) {
-                let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+                let alloc = self.alloc_raw_texture_with_flags(
+                    params,
+                    crate::vulkan::VK_IMAGE_CREATE_ALIAS_BIT,
+                )?;
                 let compat = (alloc.reqs.memory_type_bits & (1u32 << heap.memory_type_index)) != 0
                     && (heap_offset % alloc.reqs.alignment.max(1) == 0)
                     && heap_offset.saturating_add(alloc.reqs.size) <= heap.size_bytes;
@@ -3112,6 +3139,8 @@ impl D3d12VkExecutor {
                         GpuImageRes {
                             image: alloc.image,
                             memory: heap.memory,
+                            memory_offset: heap_offset,
+                            memory_size: alloc.reqs.size,
                             owns_memory: false,
                             image_type: alloc.image_type,
                             vk_format: alloc.vk_format,
@@ -3125,6 +3154,7 @@ impl D3d12VkExecutor {
                             is_depth: alloc.is_depth,
                             is_rtv: params.is_rtv,
                             has_storage_usage: alloc.has_storage_usage,
+                            has_fsr_attachment_usage: alloc.has_fsr_attachment_usage,
                             is_sparse: false,
                             is_mutable: alloc.is_mutable,
                             is_exclusive: alloc.is_exclusive,
@@ -3171,11 +3201,12 @@ impl D3d12VkExecutor {
             image: img,
             buffer: 0,
         };
+        let alloc_mem_size = alloc.reqs.size;
         let (memory, memory_offset, owns_memory, _) =
-            if is_attachment_or_uav && alloc.reqs.size > self.slab_pool.max_alloc_bytes() {
+            if is_attachment_or_uav && alloc_mem_size > self.slab_pool.max_alloc_bytes() {
                 match self.alloc_dedicated_memory(
                     res_id,
-                    alloc.reqs.size.max(1),
+                    alloc_mem_size.max(1),
                     mem_idx,
                     (&raw const dedicated_info).cast(),
                     img_prio,
@@ -3228,6 +3259,8 @@ impl D3d12VkExecutor {
             GpuImageRes {
                 image: img,
                 memory,
+                memory_offset,
+                memory_size: alloc_mem_size,
                 owns_memory,
                 image_type: alloc.image_type,
                 vk_format: alloc.vk_format,
@@ -3241,6 +3274,7 @@ impl D3d12VkExecutor {
                 is_depth: alloc.is_depth,
                 is_rtv: params.is_rtv,
                 has_storage_usage: alloc.has_storage_usage,
+                has_fsr_attachment_usage: alloc.has_fsr_attachment_usage,
                 is_sparse: false,
                 is_mutable: alloc.is_mutable,
                 is_exclusive: alloc.is_exclusive,
@@ -3297,6 +3331,7 @@ impl D3d12VkExecutor {
                                     buffer: buf,
                                     memory: heap.memory,
                                     memory_offset: heap_offset,
+                                    memory_size: reqs.size,
                                     owns_memory: false,
                                     size_bytes: alloc_bytes,
                                     host_visible,
@@ -3407,6 +3442,7 @@ impl D3d12VkExecutor {
                         buffer: buf,
                         memory,
                         memory_offset,
+                        memory_size: reqs.size.max(alloc_bytes),
                         owns_memory,
                         size_bytes: alloc_bytes,
                         host_visible,
@@ -3957,6 +3993,7 @@ impl D3d12VkExecutor {
             buffer: buf,
             memory: mem,
             memory_offset: 0,
+            memory_size: alloc_bytes,
             owns_memory: true,
             size_bytes: alloc_bytes,
             host_visible: true,
@@ -3983,6 +4020,7 @@ impl D3d12VkExecutor {
             buffer: buf,
             memory: mem,
             memory_offset: 0,
+            memory_size: alloc_bytes,
             owns_memory: true,
             size_bytes: alloc_bytes,
             host_visible: false,
