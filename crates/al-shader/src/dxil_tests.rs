@@ -9311,5 +9311,219 @@ fn entry293_dxil_compute_groupshared_atomic_rmw_cmpxchg_and_barriers_validate() 
     )));
 }
 
+#[test]
+fn entry296_dxil_dual_source_blending_emits_location0_index0_and_index1() {
+    let ps_bytes = build_m8_dxil_pixel_dxbc();
+    let parsed = crate::dxbc::parse_dxbc_container(&ps_bytes).expect("parse m8 dxil ps");
+    let bitcode = extract_dxil_bitcode_slice(&parsed).expect("extract bitcode");
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Pixel, 6, 0, bitcode);
+    let isgn = parsed
+        .chunks
+        .iter()
+        .find(|c| &c.fourcc == b"ISGN")
+        .map(|c| c.payload.clone())
+        .unwrap_or_default();
+    let osgn = crate::dxbc::encode_dxbc_signature_chunk(&[
+        ("SV_Target", 0, 0, 3, 0, 0x0F),
+        ("SV_Target", 1, 0, 3, 1, 0x0F),
+    ]);
+    let dxbc = crate::dxbc::build_dxbc_container(&[
+        (b"ISGN", &isgn),
+        (b"OSGN", &osgn),
+        (b"DXIL", &dxil_chunk),
+    ]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse dual-src dxil ps");
+
+    let std_out =
+        lower_dxil_container_to_spirv(&container, "dxil_ps_std", WaveTarget::Wave32, None)
+            .expect("lower standard dxil ps");
+    let std_insts = decode_spv_insts(&std_out.spirv.words);
+    assert!(std_insts
+        .iter()
+        .all(|&(op, ref a)| !(op == OP_DECORATE && a.get(1) == Some(&DEC_INDEX))));
+
+    let dual_out = lower_dxil_container_to_spirv_with_options(
+        &container,
+        "dxil_ps_dual",
+        WaveTarget::Wave32,
+        DxilLowerOptions {
+            dual_source_blending: true,
+        },
+        None,
+    )
+    .expect("lower dual-source dxil ps");
+    validate_spirv(&dual_out.spirv.words).expect("dual-source dxil ps SPIR-V must validate");
+    let dual_insts = decode_spv_insts(&dual_out.spirv.words);
+    let mut loc_by_var = BTreeMap::new();
+    let mut idx_by_var = BTreeMap::new();
+    for &(op, ref a) in &dual_insts {
+        if op == OP_DECORATE && a.len() == 3 {
+            if a[1] == DEC_LOCATION {
+                loc_by_var.insert(a[0], a[2]);
+            } else if a[1] == DEC_INDEX {
+                idx_by_var.insert(a[0], a[2]);
+            }
+        }
+    }
+    assert_eq!(
+        idx_by_var.len(),
+        2,
+        "expected 2 dual-source outputs with Index"
+    );
+    let mut seen_indices = BTreeSet::new();
+    for (&var, &idx) in &idx_by_var {
+        assert_eq!(loc_by_var.get(&var).copied(), Some(0));
+        seen_indices.insert(idx);
+    }
+    assert_eq!(seen_indices, BTreeSet::from([0, 1]));
+}
+
+#[test]
+fn entry296_dxil_sm62_native_f16_and_i16_types_casts_and_math() {
+    let mut w = BitcodeWriter::new();
+    let mod_pos = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+    w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+    // Type table:
+    // 0: void
+    // 1: f32
+    // 2: half (f16)
+    // 3: i32
+    // 4: i16
+    // 5: fn void ()
+    let t_pos = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+    w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[6]);
+    w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+    w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1: f32
+    w.write_unabbrev(4, TYPE_CODE_HALF, &[]); // 2: f16
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 3: i32
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[16]); // 4: i16
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 5: void()
+    w.end_subblock(4, t_pos);
+
+    // Function decl 0: @main : void()
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 0, 0]);
+
+    // Module constants:
+    // val 0: f32 2.0
+    // val 1: f16 1.0 (0x3C00)
+    // val 2: i32 42
+    // val 3: i16 5
+    // val 4: i16 2
+    let c_pos = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(2.0f32.to_bits())]); // 1 (after func 0)
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[0x3C00]); // 2: 1.0h
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[84]); // 3: signed 42 (sign-rotated vbr: 42 << 1 = 84)
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[4]);
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[10]); // 4: signed 5
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[4]); // 5: signed 2
+    w.end_subblock(4, c_pos);
+
+    let vt_pos = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+    let mut vst = vec![0u64];
+    vst.extend(b"main".iter().map(|&b| u64::from(b)));
+    w.write_unabbrev(4, VST_CODE_ENTRY, &vst);
+    w.end_subblock(4, vt_pos);
+
+    // Function body (absolute IDs: func 0, consts 1..=5, insts start at 6):
+    // 6: fptrunc f32(1) -> f16 (cast op 7)
+    // 7: fadd f16(6), f16(2) (binop 0)
+    // 8: fmul f16(7), f16(2) (binop 2)
+    // 9: fpext f16(8) -> f32 (cast op 8)
+    // 10: trunc i32(3) -> i16 (cast op 0)
+    // 11: add i16(10), i16(4) (binop 0)
+    // 12: udiv i16(11), i16(5) (binop 3)
+    // 13: sext i16(12) -> i32 (cast op 2)
+    // 14: zext i16(12) -> i32 (cast op 1)
+    // 15: bitcast f16(8) -> i16 (cast op 11)
+    let f_pos = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+    w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+    let rel = |cur: u64, id: u64| cur - id;
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(6, 1), 2, 7]); // 6: fptrunc f32 -> f16
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(7, 6), rel(7, 2), 0]); // 7: fadd f16
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(8, 7), rel(8, 2), 2]); // 8: fmul f16
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(9, 8), 1, 8]); // 9: fpext f16 -> f32
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(10, 3), 4, 0]); // 10: trunc i32 -> i16
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(11, 10), rel(11, 4), 0]); // 11: add i16
+    w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(12, 11), rel(12, 5), 3]); // 12: udiv i16
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(13, 12), 3, 2]); // 13: sext i16 -> i32
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(14, 12), 3, 1]); // 14: zext i16 -> i32
+    w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(15, 8), 4, 11]); // 15: bitcast f16 -> i16
+    w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+    w.end_subblock(4, f_pos);
+
+    // Metadata for SM 6.2 compute entry point
+    let md_pos = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+    write_str_rec(&mut w, 4, METADATA_STRING, "cs"); // 0
+    w.write_unabbrev(4, METADATA_VALUE, &[3, 6]); // 1 (dummy)
+    w.write_unabbrev(4, METADATA_NODE, &[1]); // 2
+    write_str_rec(&mut w, 4, METADATA_STRING, "main"); // 3
+    w.write_unabbrev(4, METADATA_VALUE, &[5, 0]); // 4: @main
+    w.write_unabbrev(4, METADATA_VALUE, &[3, 3]); // 5: i32 42
+    write_str_rec(&mut w, 4, METADATA_STRING, "dx.valver"); // 6
+    w.write_unabbrev(4, METADATA_NODE, &[5, 4, 3]); // 7: entry
+    w.write_unabbrev(
+        4,
+        METADATA_NAME,
+        &b"dx.entryPoints"
+            .iter()
+            .map(|&b| u64::from(b))
+            .collect::<Vec<_>>(),
+    );
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[7]);
+    w.end_subblock(4, md_pos);
+
+    w.end_subblock(2, mod_pos);
+    let bitcode = w.finish();
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 2, &bitcode);
+    let dxbc = crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)]);
+    let container = crate::dxbc::parse_dxbc_container(&dxbc).expect("parse SM 6.2 DXIL container");
+    let module = parse_dxil_module(
+        extract_dxil_bitcode_slice(&container).unwrap(),
+        Some((ShaderStage::Compute, 6, 2)),
+        &[],
+        &[],
+    )
+    .expect("parse SM 6.2 module");
+    let entry = module.entry_function.as_ref().expect("entry fn");
+    let mut ctx = DxilSpirvCtx::new_with_options(
+        &module,
+        false,
+        &BTreeMap::new(),
+        DxilLowerOptions::default(),
+    );
+    ctx.lower_function(entry).expect("lower SM 6.2 f16/i16");
+    let raw_words = ctx.spv.finish();
+    validate_spirv(&raw_words).expect("raw SM 6.2 f16/i16 SPIR-V must validate");
+
+    let insts = decode_spv_insts(&raw_words);
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_CAPABILITY && a.as_slice() == [CAP_FLOAT16]));
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_CAPABILITY && a.as_slice() == [CAP_INT16]));
+    let f16_ty = insts
+        .iter()
+        .find_map(|&(op, ref a)| (op == OP_TYPE_FLOAT && a.get(1) == Some(&16)).then_some(a[0]))
+        .expect("OpTypeFloat 16 emitted");
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_TYPE_INT && a.get(1) == Some(&16)));
+    assert!(insts
+        .iter()
+        .any(|&(op, ref a)| op == OP_CONSTANT && a.len() == 3 && a[0] == f16_ty && a[2] == 0x3C00));
+    assert!(insts.iter().any(|&(op, _)| op == OP_F_CONVERT));
+    assert!(insts.iter().any(|&(op, _)| op == OP_S_CONVERT));
+    assert!(insts.iter().any(|&(op, _)| op == OP_U_CONVERT));
+    assert!(insts.iter().any(|&(op, _)| op == OP_BITCAST));
+
+    let opt_words = crate::spv_opt::optimize_spirv(raw_words).expect("optimize SM 6.2 SPIR-V");
+    validate_spirv(&opt_words).expect("optimized SM 6.2 f16/i16 SPIR-V must validate");
+}
+
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");

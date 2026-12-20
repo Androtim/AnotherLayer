@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "entry": 296,
+  "title": "SM5/DXIL dual-source blending outputs, SM5 dynamic CBV and structured offset hardening, DXIL SM 6.2 native 16-bit types, and IEEE-754-safe SPIR-V optimizer polish",
+  "branch": "entry296-shader-dual-src-fp16-and-opt",
+  "base_commit": "7917413",
+  "scope": "crates/al-shader and progress/traces/entry296_shader_dual_src_fp16_and_opt.json only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "sm5_dual_source_and_buffer_audit": {
+      "files": [
+        "crates/al-shader/src/sm5_spirv.rs",
+        "crates/al-shader/src/lib.rs"
+      ],
+      "details": [
+        "Added DEC_INDEX (32), Sm5LowerOptions { dual_source_blending }, detect_dxbc_dual_source_outputs, and lower_sm5_dxbc_to_spirv_with_options while keeping lower_sm5_dxbc_to_spirv unchanged",
+        "When dual_source_blending is enabled on Fragment shaders with o0 and o1, emitted Location 0 / Index 0 on o0 and Location 0 / Index 1 on o1 for dual-source subpixel blending pipelines",
+        "Fixed dynamic relative constant buffer indexing (cb#[r0.x + offset]) in Sm5RegType::ConstantBuffer by evaluating rel_index, clamping to cb_slots length with GLSL UMin, and bypassing the static cb_cache",
+        "Fixed vec4_struct_srvs immediate offset alignment check to read the swizzled lane of multi-component Immediate32 operands instead of hardcoding imm32[0]"
+      ]
+    },
+    "dxil_dual_source_and_sm62_16bit": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/spirv.rs",
+        "crates/al-shader/src/lib.rs"
+      ],
+      "details": [
+        "Added DxilLowerOptions { dual_source_blending } and lower_dxil_container_to_spirv_with_options, mapping Fragment SV_Target0/SV_Target1 to (Location 0, Index 0/1) when requested",
+        "Added LlvmConstant::HalfBits(u16) parsing for TYPE_CODE_HALF constants so raw f16 bits (such as 0x3C00 for 1.0h) are never misread as 32-bit float denormals",
+        "Added CAP_FLOAT16 (9), CAP_INT16 (22), CAP_STORAGE_BUFFER_16BIT_ACCESS (4433), CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS (4434), OP_U_CONVERT (113), OP_S_CONVERT (114), and OP_F_CONVERT (115)",
+        "Pre-declared native OpTypeFloat 16 / OpTypeInt 16 (signed and unsigned) and their capabilities only when modules reference Half or Integer(16) types, keeping non-16-bit shaders unchanged",
+        "Updated bitcast_to, resolve_val_scalar, IrInstruction::BinOp, IrInstruction::Cast (Trunc/ZExt/SExt/FPToUI/FPToSI/UIToFP/SIToFP/FPTrunc/FPExt/BitCast), and IrInstruction::Cmp to emit valid 16-bit arithmetic and width conversions instead of illegal cross-width OpBitcast",
+        "Hardened validate_spirv to enforce OpCapability Float16/Int16, 16-bit StorageBuffer/Uniform access capabilities, SPV_KHR_16bit_storage for SPIR-V < 1.3, OpDecorate Index operand count, OpFConvert/OpSConvert/OpUConvert type/width rules, and OpBitcast equal bit-width checks"
+      ]
+    },
+    "spirv_optimizer_peephole_and_cse": {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "details": [
+        "Added SpvOptStats and optimize_spirv_with_stats (keeping optimize_spirv signature unchanged) to report insts_before, insts_after, peephole_folds, gvn_cse_eliminated, and dce_eliminated",
+        "Added strictly IEEE-754-safe 32-bit scalar float peepholes: finite constant folding for OpFAdd/OpFSub/OpFMul, x * -1.0 and x / -1.0 -> OpFNegate(x), x / 1.0 -> x, unconditional x + (-0.0) -> x and x - (+0.0) -> x, and x + (+0.0) / x - (-0.0) -> x only when the operand is proven not -0.0 (such as FAbs or non-negative-zero constants)",
+        "Guarded OpFMul/OpFAdd/OpFSub rules with is_32bit_float_scalar and preserved x * 0.0, x - x, x + (+0.0) on unknown inputs, and OpFOrdEqual(x, x) for strict NaN, inf, and signed-zero semantics",
+        "Added safe integer and boolean identities: i_sub(x, x) -> 0, x & x -> x, x | x -> x, x ^ x -> 0, i_eq(x, x) -> true, i_ne(x, x) -> false, and logical AND/OR constant and idempotent folds"
+      ]
+    }
+  },
+  "bugs_found_and_fixed": [
+    "sm5_spirv.rs: Sm5RegType::ConstantBuffer silently ignored op.rel_index on dynamically indexed constant buffers such as cb1[r0.x + 1]",
+    "sm5_spirv.rs: vec4_struct_srvs checked s_off.imm32[0] instead of the swizzled component on multi-component Immediate32 byte offsets",
+    "sm5_spirv.rs and dxil.rs: Fragment shaders lacked optional dual-source blending output decoration (Location 0, Index 0/1)",
+    "dxil.rs: CST_CODE_FLOAT stored raw f16 bits in LlvmConstant::FloatBits, corrupting half constants if lowered as f32",
+    "dxil.rs: LlvmType::Half and LlvmType::Integer(16) were collapsed to 32-bit types, and IrInstruction::Cast did not emit OpFConvert/OpSConvert/OpUConvert for FPTrunc/FPExt/Trunc/ZExt/SExt",
+    "spirv.rs: validate_spirv did not enforce Float16/Int16/16-bit storage capabilities, convert operand width rules, or OpBitcast bit-width equality",
+    "spv_opt.rs: OP_F_MUL/OP_F_ADD/OP_F_SUB lacked 32-bit float scalar guards and IEEE-754-safe zero/neg-one/div-one identities"
+  ],
+  "new_tests": [
+    "spirv::tests::entry296_validate_spirv_enforces_16bit_caps_converts_and_bitcast_widths",
+    "sm5_spirv::tests::entry296_sm5_dual_source_blending_structured_bufinfo_and_dyn_cb1",
+    "dxil::tests::entry296_dxil_dual_source_blending_emits_location0_index0_and_index1",
+    "dxil::tests::entry296_dxil_sm62_native_f16_and_i16_types_casts_and_math",
+    "spv_opt::tests::entry296_peephole_ieee754_safe_identities_and_local_cse_metrics"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "fmt_check": "PASS",
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 236,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.05,
+      "fuzz_wall_seconds": 1.26,
+      "spirv_val": "not installed in WSL environment; validated with hardened validate_spirv"
+    },
+    "optimizer_metrics_note": "Unit test entry296_peephole_ieee754_safe_identities_and_local_cse_metrics verifies insts_after < insts_before, peephole_folds >= 8, and gvn_cse_eliminated >= 1 while preserving unsafe float ops (x * 0.0, x - x, x + +0.0 on unknown x, x == x)",
+    "xtask_policy": "PASS (664 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}

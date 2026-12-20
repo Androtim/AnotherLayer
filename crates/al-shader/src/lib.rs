@@ -43,16 +43,17 @@ pub use dxil::{
     build_m10_dxil_raytracing_lib_dxbc, build_m8_dxil_compute_dxbc, build_m8_dxil_pixel_dxbc,
     build_m8_dxil_vertex_dxbc, compile_dxil_library_entry_to_spirv, compile_dxil_to_spirv,
     extract_dxil_spirv_bindings_and_wg, inspect_dxil_library_entries,
-    lower_dxil_container_to_spirv, wrap_bitcode_as_dxil_chunk, BitcodeWriter, DxilLibraryEntryDesc,
+    lower_dxil_container_to_spirv, lower_dxil_container_to_spirv_with_options,
+    wrap_bitcode_as_dxil_chunk, BitcodeWriter, DxilLibraryEntryDesc, DxilLowerOptions,
     LoweredDxilShader,
 };
 pub use hlsl::{compile_hlsl_to_dxbc, HlslCompileError, HlslCompileOptions, HlslDefine};
 pub use sm5_spirv::{
-    extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size, spirv_binding_for_cbv,
-    spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
-    spirv_binding_for_uav_counter, SPIRV_BINDING_BINDLESS_BUF_ARRAY,
-    SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY, SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY,
-    SPIRV_BINDING_BINDLESS_TEX_ARRAY,
+    detect_dxbc_dual_source_outputs, extract_dxbc_spirv_bindings, extract_dxbc_workgroup_size,
+    lower_sm5_dxbc_to_spirv_with_options, spirv_binding_for_cbv, spirv_binding_for_sampler,
+    spirv_binding_for_srv, spirv_binding_for_uav, spirv_binding_for_uav_counter, Sm5LowerOptions,
+    SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+    SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 
 pub use ir::{

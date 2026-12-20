@@ -3357,7 +3357,41 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
     }
 }
 
-fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize) -> bool {
+/// Summary statistics collected during a single `optimize_spirv_with_stats` run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpvOptStats {
+    pub insts_before: usize,
+    pub insts_after: usize,
+    pub peephole_folds: usize,
+    pub gvn_cse_eliminated: usize,
+    pub dce_eliminated: usize,
+}
+
+fn count_function_insts(module: &SpvModule) -> usize {
+    module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .map(|b| b.phis.len() + b.insts.len())
+        .sum()
+}
+
+fn is_f32_zero_bits(bits: u32) -> (bool, bool) {
+    // Returns (is_pos_zero, is_neg_zero).
+    (bits == 0x0000_0000, bits == 0x8000_0000)
+}
+
+fn is_finite_non_nan_f32(bits: u32) -> Option<f32> {
+    let f = f32::from_bits(bits);
+    f.is_finite().then_some(f)
+}
+
+fn peephole_and_gvn_pass(
+    m: &mut SpvModule,
+    tbl: &mut ModuleTables,
+    f_idx: usize,
+    stats: &mut SpvOptStats,
+) -> bool {
     let mut changed = false;
     let cfg = CfgInfo::compute(&m.functions[f_idx].blocks);
     let uses = count_uses_in_function(&m.functions[f_idx]);
@@ -3437,6 +3471,7 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
         remap: &mut HashMap<u32, u32>,
         gvn_map: &mut HashMap<GvnKey, u32>,
         changed: &mut bool,
+        stats: &mut SpvOptStats,
     ) {
         let mut gvn_undo: Vec<GvnKey> = Vec::new();
         let resolve = |id: u32, remap: &HashMap<u32, u32>| -> u32 {
@@ -3606,7 +3641,11 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                 OP_I_NOT_EQUAL | OP_I_EQUAL if inst.ops.len() == 4 => {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
-                    if let (
+                    if a == b {
+                        if let Some(nc) = tbl.get_or_create_bool_const(m, inst.op == OP_I_EQUAL) {
+                            replaced_with = Some(nc);
+                        }
+                    } else if let (
                         Some(ConstVal::Scalar32 { bits: ba, .. }),
                         Some(ConstVal::Scalar32 { bits: bb, .. }),
                     ) = (tbl.consts.get(&a), tbl.consts.get(&b))
@@ -3668,38 +3707,170 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                         }
                     }
                 }
-                OP_F_MUL if inst.ops.len() == 4 => {
+                OP_LOGICAL_AND | OP_LOGICAL_OR if inst.ops.len() == 4 => {
+                    let a = inst.ops[2];
+                    let b = inst.ops[3];
+                    if a == b {
+                        replaced_with = Some(a);
+                    } else {
+                        let ca = match tbl.consts.get(&a) {
+                            Some(ConstVal::Bool(v)) => Some(*v),
+                            _ => None,
+                        };
+                        let cb = match tbl.consts.get(&b) {
+                            Some(ConstVal::Bool(v)) => Some(*v),
+                            _ => None,
+                        };
+                        if inst.op == OP_LOGICAL_AND {
+                            match (ca, cb) {
+                                (Some(true), _) => replaced_with = Some(b),
+                                (_, Some(true)) => replaced_with = Some(a),
+                                (Some(false), _) => replaced_with = Some(a),
+                                (_, Some(false)) => replaced_with = Some(b),
+                                _ => {}
+                            }
+                        } else {
+                            match (ca, cb) {
+                                (Some(false), _) => replaced_with = Some(b),
+                                (_, Some(false)) => replaced_with = Some(a),
+                                (Some(true), _) => replaced_with = Some(a),
+                                (_, Some(true)) => replaced_with = Some(b),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                OP_F_MUL if inst.ops.len() == 4 && tbl.is_32bit_float_scalar(res_ty) => {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
                     let one_bits = 1.0f32.to_bits();
-                    if matches!(tbl.consts.get(&b), Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits)
-                    {
+                    let neg_one_bits = (-1.0f32).to_bits();
+                    let ba = match tbl.consts.get(&a) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    let bb = match tbl.consts.get(&b) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    // Strict IEEE-754 safety: do NOT fold x * 0.0 -> 0.0 (breaks NaN, inf, and -0.0).
+                    if let (Some(bits_a), Some(bits_b)) = (ba, bb) {
+                        if let (Some(fa), Some(fb)) =
+                            (is_finite_non_nan_f32(bits_a), is_finite_non_nan_f32(bits_b))
+                        {
+                            let out = fa * fb;
+                            if !out.is_nan() {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, out.to_bits()));
+                            }
+                        }
+                    } else if bb == Some(one_bits) {
                         replaced_with = Some(a);
-                    } else if matches!(tbl.consts.get(&a), Some(ConstVal::Scalar32 { bits, .. }) if *bits == one_bits)
-                    {
+                    } else if ba == Some(one_bits) {
                         replaced_with = Some(b);
+                    } else if bb == Some(neg_one_bits) {
+                        inst = SpvInst::new(OP_F_NEGATE, vec![res_ty, res_id, a]);
+                        defs.insert(res_id, DefPattern::FNegate(a));
+                        *changed = true;
+                        stats.peephole_folds += 1;
+                    } else if ba == Some(neg_one_bits) {
+                        inst = SpvInst::new(OP_F_NEGATE, vec![res_ty, res_id, b]);
+                        defs.insert(res_id, DefPattern::FNegate(b));
+                        *changed = true;
+                        stats.peephole_folds += 1;
                     }
                 }
-                OP_F_ADD if inst.ops.len() == 4 => {
+                OP_F_ADD if inst.ops.len() == 4 && tbl.is_32bit_float_scalar(res_ty) => {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
-                    if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
+                    let known_not_neg_zero =
+                        |id: u32, defs: &HashMap<u32, DefPattern>, tbl: &ModuleTables| -> bool {
+                            match tbl.consts.get(&id) {
+                                Some(ConstVal::Scalar32 { bits, .. }) => *bits != 0x8000_0000,
+                                _ => matches!(defs.get(&id), Some(DefPattern::FAbs)),
+                            }
+                        };
+                    let ba = match tbl.consts.get(&a) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    let bb = match tbl.consts.get(&b) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    if let (Some(bits_a), Some(bits_b)) = (ba, bb) {
+                        if let (Some(fa), Some(fb)) =
+                            (is_finite_non_nan_f32(bits_a), is_finite_non_nan_f32(bits_b))
+                        {
+                            let out = fa + fb;
+                            if !out.is_nan() {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, out.to_bits()));
+                            }
+                        }
+                    } else if bb.is_some_and(|bits| is_f32_zero_bits(bits).1)
+                        || (bb.is_some_and(|bits| is_f32_zero_bits(bits).0)
+                            && known_not_neg_zero(a, defs, tbl))
+                    {
+                        // x + (-0.0) == x unconditionally; x + (+0.0) == x when x cannot be -0.0.
+                        replaced_with = Some(a);
+                    } else if ba.is_some_and(|bits| is_f32_zero_bits(bits).1)
+                        || (ba.is_some_and(|bits| is_f32_zero_bits(bits).0)
+                            && known_not_neg_zero(b, defs, tbl))
+                    {
+                        replaced_with = Some(b);
+                    } else if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
                         let nb = resolve(*nb, remap);
                         inst = SpvInst::new(OP_F_SUB, vec![res_ty, res_id, a, nb]);
                         *changed = true;
+                        stats.peephole_folds += 1;
                     } else if let Some(DefPattern::FNegate(na)) = defs.get(&a) {
                         let na = resolve(*na, remap);
                         inst = SpvInst::new(OP_F_SUB, vec![res_ty, res_id, b, na]);
                         *changed = true;
+                        stats.peephole_folds += 1;
                     }
                 }
-                OP_F_SUB if inst.ops.len() == 4 => {
+                OP_F_SUB if inst.ops.len() == 4 && tbl.is_32bit_float_scalar(res_ty) => {
                     let a = inst.ops[2];
                     let b = inst.ops[3];
-                    if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
+                    let known_not_neg_zero =
+                        |id: u32, defs: &HashMap<u32, DefPattern>, tbl: &ModuleTables| -> bool {
+                            match tbl.consts.get(&id) {
+                                Some(ConstVal::Scalar32 { bits, .. }) => *bits != 0x8000_0000,
+                                _ => matches!(defs.get(&id), Some(DefPattern::FAbs)),
+                            }
+                        };
+                    let ba = match tbl.consts.get(&a) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    let bb = match tbl.consts.get(&b) {
+                        Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                        _ => None,
+                    };
+                    // Strict IEEE-754 safety: do NOT fold x - x -> 0.0 (breaks NaN and inf).
+                    if let (Some(bits_a), Some(bits_b)) = (ba, bb) {
+                        if let (Some(fa), Some(fb)) =
+                            (is_finite_non_nan_f32(bits_a), is_finite_non_nan_f32(bits_b))
+                        {
+                            let out = fa - fb;
+                            if !out.is_nan() {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, out.to_bits()));
+                            }
+                        }
+                    } else if bb.is_some_and(|bits| is_f32_zero_bits(bits).0)
+                        || (bb.is_some_and(|bits| is_f32_zero_bits(bits).1)
+                            && known_not_neg_zero(a, defs, tbl))
+                    {
+                        // x - (+0.0) == x unconditionally; x - (-0.0) == x when x cannot be -0.0.
+                        replaced_with = Some(a);
+                    } else if let Some(DefPattern::FNegate(nb)) = defs.get(&b) {
                         let nb = resolve(*nb, remap);
                         inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, a, nb]);
                         *changed = true;
+                        stats.peephole_folds += 1;
                     }
                 }
                 OP_F_DIV if inst.ops.len() == 4 => {
@@ -3708,15 +3879,25 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                     // Bit-exact fold for finite normal power-of-two f32 constant divisors.
                     if tbl.is_32bit_float_scalar(res_ty) {
                         if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&b) {
-                            let exp = (bits >> 23) & 0xFF;
-                            let mant = bits & 0x007F_FFFF;
-                            if mant == 0 && (2..=253).contains(&exp) {
-                                let sign = bits & 0x8000_0000;
-                                let inv_exp = 254 - exp;
-                                let inv_bits = sign | (inv_exp << 23);
-                                let inv_c = tbl.get_or_create_const_32(m, res_ty, inv_bits);
-                                inst = SpvInst::new(OP_F_MUL, vec![res_ty, res_id, a, inv_c]);
+                            if *bits == 1.0f32.to_bits() {
+                                replaced_with = Some(a);
+                            } else if *bits == (-1.0f32).to_bits() {
+                                inst = SpvInst::new(OP_F_NEGATE, vec![res_ty, res_id, a]);
+                                defs.insert(res_id, DefPattern::FNegate(a));
                                 *changed = true;
+                                stats.peephole_folds += 1;
+                            } else {
+                                let exp = (bits >> 23) & 0xFF;
+                                let mant = bits & 0x007F_FFFF;
+                                if mant == 0 && (2..=253).contains(&exp) {
+                                    let sign = bits & 0x8000_0000;
+                                    let inv_exp = 254 - exp;
+                                    let inv_bits = sign | (inv_exp << 23);
+                                    let inv_c = tbl.get_or_create_const_32(m, res_ty, inv_bits);
+                                    inst = SpvInst::new(OP_F_MUL, vec![res_ty, res_id, a, inv_c]);
+                                    *changed = true;
+                                    stats.peephole_folds += 1;
+                                }
                             }
                         }
                     }
@@ -3748,7 +3929,11 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                     } else {
                         match inst.op {
                             OP_I_ADD | OP_BITWISE_OR | OP_BITWISE_XOR => {
-                                if matches!(
+                                if inst.op == OP_BITWISE_OR && a == b {
+                                    replaced_with = Some(a);
+                                } else if inst.op == OP_BITWISE_XOR && a == b {
+                                    replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                                } else if matches!(
                                     tbl.consts.get(&b),
                                     Some(ConstVal::Scalar32 { bits: 0, .. })
                                 ) {
@@ -3764,7 +3949,9 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                             | OP_SHIFT_RIGHT_LOGICAL
                             | OP_SHIFT_RIGHT_ARITHMETIC
                             | OP_SHIFT_LEFT_LOGICAL => {
-                                if matches!(
+                                if inst.op == OP_I_SUB && a == b {
+                                    replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                                } else if matches!(
                                     tbl.consts.get(&b),
                                     Some(ConstVal::Scalar32 { bits: 0, .. })
                                 ) {
@@ -3791,16 +3978,19 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                                 }
                             }
                             OP_BITWISE_AND => {
-                                if matches!(
-                                    tbl.consts.get(&a),
-                                    Some(ConstVal::Scalar32 { bits: 0, .. })
-                                ) || matches!(
-                                    tbl.consts.get(&b),
-                                    Some(ConstVal::Scalar32 {
-                                        bits: 0xFFFF_FFFF,
-                                        ..
-                                    })
-                                ) {
+                                if a == b
+                                    || matches!(
+                                        tbl.consts.get(&a),
+                                        Some(ConstVal::Scalar32 { bits: 0, .. })
+                                    )
+                                    || matches!(
+                                        tbl.consts.get(&b),
+                                        Some(ConstVal::Scalar32 {
+                                            bits: 0xFFFF_FFFF,
+                                            ..
+                                        })
+                                    )
+                                {
                                     replaced_with = Some(a);
                                 } else if matches!(
                                     tbl.consts.get(&b),
@@ -3854,6 +4044,7 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
             if let Some(rep) = replaced_with {
                 remap.insert(res_id, rep);
                 *changed = true;
+                stats.peephole_folds += 1;
                 continue;
             }
 
@@ -3886,6 +4077,7 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
                 if let Some(&existing) = gvn_map.get(&key) {
                     remap.insert(res_id, existing);
                     *changed = true;
+                    stats.gvn_cse_eliminated += 1;
                     continue;
                 }
                 gvn_map.insert(key.clone(), res_id);
@@ -3918,7 +4110,7 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
 
         for &child in &cfg.dom_children[bi] {
             visit_dom(
-                child, m, tbl, f_idx, cfg, uses, defs, ptr_sc, remap, gvn_map, changed,
+                child, m, tbl, f_idx, cfg, uses, defs, ptr_sc, remap, gvn_map, changed, stats,
             );
         }
 
@@ -3939,6 +4131,7 @@ fn peephole_and_gvn_pass(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize
         &mut remap,
         &mut gvn_map,
         &mut changed,
+        stats,
     );
     replace_ids_in_function(&mut m.functions[f_idx], &remap);
     changed
@@ -4537,9 +4730,17 @@ fn compact_module(m: &mut SpvModule) {
 ///
 /// Falls back cleanly to the original binary if any unrecognized instruction layout is present.
 pub fn optimize_spirv(words: Vec<u32>) -> Result<Vec<u32>, AlError> {
+    let (out, _) = optimize_spirv_with_stats(words)?;
+    Ok(out)
+}
+
+/// Runs the full SPIR-V optimizer pipeline and returns both optimized words and metrics.
+pub fn optimize_spirv_with_stats(words: Vec<u32>) -> Result<(Vec<u32>, SpvOptStats), AlError> {
+    let mut stats = SpvOptStats::default();
     let Some(mut module) = SpvModule::parse(&words) else {
-        return Ok(words);
+        return Ok((words, stats));
     };
+    stats.insts_before = count_function_insts(&module);
     let mut tbl = ModuleTables::build(&module);
 
     for f_idx in 0..module.functions.len() {
@@ -4550,12 +4751,18 @@ pub fn optimize_spirv(words: Vec<u32>) -> Result<Vec<u32>, AlError> {
         promote_function_vars_mem2reg(&mut module, &mut tbl, f_idx);
         for _ in 0..6 {
             let mut changed = false;
+            let b0 = count_function_insts(&module);
             changed |= dce_function(&mut module, &tbl, f_idx);
+            let b1 = count_function_insts(&module);
+            stats.dce_eliminated += b0.saturating_sub(b1);
             changed |= simplify_phis_and_typed_bitcasts(&mut module, &mut tbl, f_idx);
-            changed |= peephole_and_gvn_pass(&mut module, &mut tbl, f_idx);
+            changed |= peephole_and_gvn_pass(&mut module, &mut tbl, f_idx, &mut stats);
             changed |= hoist_invariant_ops_to_lcd(&mut module, &tbl, f_idx);
             changed |= share_block_fdiv_reciprocals(&mut module, &mut tbl, f_idx);
+            let b2 = count_function_insts(&module);
             changed |= dce_function(&mut module, &tbl, f_idx);
+            let b3 = count_function_insts(&module);
+            stats.dce_eliminated += b2.saturating_sub(b3);
             prune_unreachable_blocks(&mut module.functions[f_idx]);
             if !changed {
                 break;
@@ -4563,8 +4770,9 @@ pub fn optimize_spirv(words: Vec<u32>) -> Result<Vec<u32>, AlError> {
         }
     }
 
+    stats.insts_after = count_function_insts(&module);
     compact_module(&mut module);
-    Ok(module.encode())
+    Ok((module.encode(), stats))
 }
 
 #[cfg(test)]
@@ -5357,5 +5565,211 @@ mod tests {
         validate_spirv(&opt).expect("post-opt spirv must pass validator");
         assert_eq!(count_opcode(&opt, OP_PHI), 1);
         assert_eq!(count_opcode(&opt, OP_I_ADD), 1);
+    }
+
+    #[test]
+    fn entry296_peephole_ieee754_safe_identities_and_local_cse_metrics() {
+        let mut spv = TestSpv::new();
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_ptr_in_f = spv.alloc();
+        let t_ptr_in_u = spv.alloc();
+        let t_ptr_out_f = spv.alloc();
+        let t_ptr_out_u = spv.alloc();
+        let t_ptr_out_b = spv.alloc();
+        let v_x = spv.alloc();
+        let v_y = spv.alloc();
+        let v_u = spv.alloc();
+        let v_out_f1 = spv.alloc();
+        let v_out_f2 = spv.alloc();
+        let v_out_f3 = spv.alloc();
+        let v_out_f4 = spv.alloc();
+        let v_out_f5 = spv.alloc();
+        let v_out_f6 = spv.alloc();
+        let v_out_f7 = spv.alloc();
+        let v_out_u = spv.alloc();
+        let v_out_b1 = spv.alloc();
+        let v_out_b2 = spv.alloc();
+        let glsl = spv.alloc();
+        let fn_id = spv.alloc();
+        let lbl = spv.alloc();
+
+        let c_f_pos0 = spv.alloc();
+        let c_f_neg0 = spv.alloc();
+        let c_f_1 = spv.alloc();
+        let c_f_neg1 = spv.alloc();
+        let c_b_true = spv.alloc();
+
+        let x = spv.alloc();
+        let y = spv.alloc();
+        let u = spv.alloc();
+        let abs_x = spv.alloc();
+        let mul1 = spv.alloc();
+        let mul_n1 = spv.alloc();
+        let div1 = spv.alloc();
+        let add_n0 = spv.alloc();
+        let add_p0_abs = spv.alloc();
+        let sub_p0 = spv.alloc();
+        let add_p0_unknown = spv.alloc();
+        let mul_0_unknown = spv.alloc();
+        let sub_self_f = spv.alloc();
+        let sel_same = spv.alloc();
+        let cse_a = spv.alloc();
+        let cse_b = spv.alloc();
+        let cse_sum = spv.alloc();
+        let isub_self = spv.alloc();
+        let bxor_self = spv.alloc();
+        let i_keep = spv.alloc();
+        let f_eq_self = spv.alloc();
+        let i_eq_self = spv.alloc();
+        let out_f1_v = spv.alloc();
+        let out_f2_v = spv.alloc();
+        let out_f3_v = spv.alloc();
+        let out_f4_v = spv.alloc();
+
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[glsl, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        spv.push(
+            OP_ENTRY_POINT,
+            &[
+                5,
+                fn_id,
+                0x6E69_616D,
+                0,
+                v_x,
+                v_y,
+                v_u,
+                v_out_f1,
+                v_out_f2,
+                v_out_f3,
+                v_out_f4,
+                v_out_f5,
+                v_out_f6,
+                v_out_f7,
+                v_out_u,
+                v_out_b1,
+                v_out_b2,
+            ],
+        );
+        spv.push(OP_EXECUTION_MODE, &[fn_id, 17, 1, 1, 1]);
+        spv.push(OP_DECORATE, &[v_x, 30, 0]);
+        spv.push(OP_DECORATE, &[v_y, 30, 1]);
+        spv.push(OP_DECORATE, &[v_u, 30, 2]);
+        spv.push(OP_DECORATE, &[v_out_f1, 30, 3]);
+        spv.push(OP_DECORATE, &[v_out_f2, 30, 4]);
+        spv.push(OP_DECORATE, &[v_out_f3, 30, 5]);
+        spv.push(OP_DECORATE, &[v_out_f4, 30, 6]);
+        spv.push(OP_DECORATE, &[v_out_f5, 30, 7]);
+        spv.push(OP_DECORATE, &[v_out_f6, 30, 8]);
+        spv.push(OP_DECORATE, &[v_out_f7, 30, 9]);
+        spv.push(OP_DECORATE, &[v_out_u, 30, 10]);
+        spv.push(OP_DECORATE, &[v_out_b1, 30, 11]);
+        spv.push(OP_DECORATE, &[v_out_b2, 30, 12]);
+
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_in_f, 1, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_in_u, 1, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_out_f, 3, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_out_u, 3, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_out_b, 3, t_bool]);
+        spv.push(OP_VARIABLE, &[t_ptr_in_f, v_x, 1]);
+        spv.push(OP_VARIABLE, &[t_ptr_in_f, v_y, 1]);
+        spv.push(OP_VARIABLE, &[t_ptr_in_u, v_u, 1]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f1, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f2, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f3, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f4, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f5, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f6, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_f, v_out_f7, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_u, v_out_u, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_b, v_out_b1, 3]);
+        spv.push(OP_VARIABLE, &[t_ptr_out_b, v_out_b2, 3]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f_pos0, 0x0000_0000]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f_neg0, 0x8000_0000]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f_1, 1.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f_neg1, (-1.0f32).to_bits()]);
+        spv.push(OP_CONSTANT_TRUE, &[t_bool, c_b_true]);
+
+        spv.push(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        spv.push(OP_LABEL, &[lbl]);
+        spv.push(OP_LOAD, &[t_f32, x, v_x]);
+        spv.push(OP_LOAD, &[t_f32, y, v_y]);
+        spv.push(OP_LOAD, &[t_u32, u, v_u]);
+        spv.push(OP_EXT_INST, &[t_f32, abs_x, glsl, GLSL_F_ABS, x]);
+        // Foldable IEEE-754-safe identities:
+        spv.push(OP_F_MUL, &[t_f32, mul1, x, c_f_1]);
+        spv.push(OP_F_MUL, &[t_f32, mul_n1, x, c_f_neg1]);
+        spv.push(OP_F_DIV, &[t_f32, div1, mul1, c_f_1]);
+        spv.push(OP_F_ADD, &[t_f32, add_n0, div1, c_f_neg0]);
+        spv.push(OP_F_ADD, &[t_f32, add_p0_abs, abs_x, c_f_pos0]);
+        spv.push(OP_F_SUB, &[t_f32, sub_p0, add_n0, c_f_pos0]);
+        spv.push(OP_SELECT, &[t_f32, sel_same, c_b_true, sub_p0, sub_p0]);
+        // Duplicate pure ALU in the same basic block (local CSE):
+        spv.push(OP_F_ADD, &[t_f32, cse_a, x, y]);
+        spv.push(OP_F_ADD, &[t_f32, cse_b, y, x]);
+        spv.push(OP_F_ADD, &[t_f32, cse_sum, cse_a, cse_b]);
+        // Unsafe float folds MUST remain intact:
+        spv.push(OP_F_ADD, &[t_f32, add_p0_unknown, x, c_f_pos0]);
+        spv.push(OP_F_MUL, &[t_f32, mul_0_unknown, x, c_f_pos0]);
+        spv.push(OP_F_SUB, &[t_f32, sub_self_f, x, x]);
+        spv.push(OP_F_ORD_EQUAL, &[t_bool, f_eq_self, x, x]);
+        // Safe integer identities:
+        spv.push(OP_I_SUB, &[t_u32, isub_self, u, u]);
+        spv.push(OP_BITWISE_XOR, &[t_u32, bxor_self, u, u]);
+        spv.push(OP_I_ADD, &[t_u32, i_keep, isub_self, bxor_self]);
+        spv.push(OP_I_EQUAL, &[t_bool, i_eq_self, u, u]);
+
+        spv.push(OP_F_ADD, &[t_f32, out_f1_v, sel_same, add_p0_abs]);
+        spv.push(OP_F_ADD, &[t_f32, out_f2_v, mul_n1, cse_sum]);
+        spv.push(OP_F_ADD, &[t_f32, out_f3_v, add_p0_unknown, mul_0_unknown]);
+        spv.push(OP_F_ADD, &[t_f32, out_f4_v, out_f3_v, sub_self_f]);
+        spv.push(OP_STORE, &[v_out_f1, out_f1_v]);
+        spv.push(OP_STORE, &[v_out_f2, out_f2_v]);
+        spv.push(OP_STORE, &[v_out_f3, add_p0_unknown]);
+        spv.push(OP_STORE, &[v_out_f4, mul_0_unknown]);
+        spv.push(OP_STORE, &[v_out_f5, sub_self_f]);
+        spv.push(OP_STORE, &[v_out_f6, out_f4_v]);
+        spv.push(OP_STORE, &[v_out_f7, mul_n1]);
+        spv.push(OP_STORE, &[v_out_u, i_keep]);
+        spv.push(OP_STORE, &[v_out_b1, f_eq_self]);
+        spv.push(OP_STORE, &[v_out_b2, i_eq_self]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let (opt, stats) = optimize_spirv_with_stats(words).expect("optimize_spirv_with_stats ok");
+        validate_spirv(&opt).expect("post-opt spirv must be valid");
+
+        assert!(stats.insts_after < stats.insts_before, "stats={stats:?}");
+        assert!(stats.peephole_folds >= 8, "stats={stats:?}");
+        assert!(stats.gvn_cse_eliminated >= 1, "stats={stats:?}");
+        // Folded away:
+        assert_eq!(count_opcode(&opt, OP_F_DIV), 0);
+        assert_eq!(count_opcode(&opt, OP_SELECT), 0);
+        assert_eq!(count_opcode(&opt, OP_I_SUB), 0);
+        assert_eq!(count_opcode(&opt, OP_BITWISE_XOR), 0);
+        assert_eq!(count_opcode(&opt, OP_I_EQUAL), 0);
+        // Replaced x * -1.0 with OpFNegate(x):
+        assert_eq!(count_opcode(&opt, OP_F_NEGATE), 1);
+        // Preserved for strict IEEE-754 safety (x * 0.0, x - x, x == x).
+        // Note: OpFAdd(OpFNegate(x), cse_sum) also simplifies to a second OpFSub(cse_sum, x).
+        assert_eq!(count_opcode(&opt, OP_F_MUL), 1);
+        assert_eq!(count_opcode(&opt, OP_F_SUB), 2);
+        assert_eq!(count_opcode(&opt, OP_F_ORD_EQUAL), 1);
+        // x + (+0.0) on unknown x MUST remain!
+        assert!(count_opcode(&opt, OP_F_ADD) >= 5);
     }
 }

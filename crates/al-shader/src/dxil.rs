@@ -392,6 +392,9 @@ const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_U_CONVERT: u16 = 113;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
 const OP_BITCAST: u16 = 124;
 const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
@@ -567,6 +570,8 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_FLOAT16: u32 = 9;
+const CAP_INT16: u32 = 22;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
@@ -586,6 +591,10 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+#[allow(dead_code)]
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+#[allow(dead_code)]
+const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
@@ -658,6 +667,7 @@ const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
 const DEC_PATCH: u32 = 15;
 const DEC_LOCATION: u32 = 30;
+const DEC_INDEX: u32 = 32;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
@@ -1293,6 +1303,7 @@ enum LlvmConstant {
     Null,
     Undef,
     Int(u64),
+    HalfBits(u16),
     FloatBits(u32),
     DoubleBits(u64),
     Aggregate(Vec<usize>),
@@ -1825,6 +1836,7 @@ fn parse_constants_block(
             CST_CODE_FLOAT => {
                 let raw = rec.ops.first().copied().unwrap_or(0);
                 let val = match types.get(cur_ty) {
+                    Some(LlvmType::Half) => LlvmConstant::HalfBits(raw as u16),
                     Some(LlvmType::Double) => LlvmConstant::DoubleBits(raw),
                     _ => LlvmConstant::FloatBits(raw as u32),
                 };
@@ -5149,9 +5161,18 @@ fn build_cross_block_spill_plan(
     }
 }
 
+/// Options controlling DXIL to SPIR-V lowering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DxilLowerOptions {
+    /// When true on a Fragment shader, maps `SV_Target0` to `(Location 0, Index 0)`
+    /// and `SV_Target1` (when present) to `(Location 0, Index 1)` for dual-source blending.
+    pub dual_source_blending: bool,
+}
+
 struct DxilSpirvCtx<'a> {
     module: &'a ParsedDxilModule,
     is_library_entry: bool,
+    lower_options: DxilLowerOptions,
     local_cbv_byte_offsets: BTreeMap<u32, u32>,
     spv: SpvEmitter,
     glsl_id: u32,
@@ -5160,6 +5181,9 @@ struct DxilSpirvCtx<'a> {
     t_i32: u32,
     t_u32: u32,
     t_f32: u32,
+    t_f16: Option<u32>,
+    t_i16: Option<u32>,
+    t_u16: Option<u32>,
     t_v2f32: u32,
     t_v3f32: u32,
     t_v4f32: u32,
@@ -5177,6 +5201,9 @@ struct DxilSpirvCtx<'a> {
     u32_consts: BTreeMap<u32, u32>,
     i32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
+    f16_consts: BTreeMap<u16, u32>,
+    i16_consts: BTreeMap<u16, u32>,
+    u16_consts: BTreeMap<u16, u32>,
     array_types: BTreeMap<(u32, u32), u32>,
     vec_types: BTreeMap<(u32, u32), u32>,
     image_types: BTreeMap<(u8, u32, bool, u32), u32>,
@@ -5274,14 +5301,16 @@ struct DxilInterfaceSetup {
 }
 
 impl<'a> DxilSpirvCtx<'a> {
+    #[cfg(test)]
     fn new(module: &'a ParsedDxilModule) -> Self {
-        Self::new_with_options(module, false, &BTreeMap::new())
+        Self::new_with_options(module, false, &BTreeMap::new(), DxilLowerOptions::default())
     }
 
     fn new_with_options(
         module: &'a ParsedDxilModule,
         is_library_entry: bool,
         local_cbv_byte_offsets: &BTreeMap<u32, u32>,
+        lower_options: DxilLowerOptions,
     ) -> Self {
         let mut spv = SpvEmitter::new();
         spv.cap(CAP_SHADER);
@@ -5341,9 +5370,32 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut sampled_image_types = BTreeMap::new();
         sampled_image_types.insert(t_img2d, t_sampled_img2d);
 
+        let needs_f16 = module.types.iter().any(|t| matches!(t, LlvmType::Half));
+        let needs_i16 = module
+            .types
+            .iter()
+            .any(|t| matches!(t, LlvmType::Integer(16)));
+        let t_f16 = needs_f16.then(|| {
+            spv.cap(CAP_FLOAT16);
+            let id = spv.alloc();
+            SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_FLOAT, &[id, 16]);
+            id
+        });
+        let (t_i16, t_u16) = if needs_i16 {
+            spv.cap(CAP_INT16);
+            let ti = spv.alloc();
+            let tu = spv.alloc();
+            SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_INT, &[ti, 16, 1]);
+            SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_INT, &[tu, 16, 0]);
+            (Some(ti), Some(tu))
+        } else {
+            (None, None)
+        };
+
         Self {
             module,
             is_library_entry,
+            lower_options,
             local_cbv_byte_offsets: local_cbv_byte_offsets.clone(),
             spv,
             glsl_id,
@@ -5352,6 +5404,9 @@ impl<'a> DxilSpirvCtx<'a> {
             t_i32,
             t_u32,
             t_f32,
+            t_f16,
+            t_i16,
+            t_u16,
             t_v2f32,
             t_v3f32,
             t_v4f32,
@@ -5369,6 +5424,9 @@ impl<'a> DxilSpirvCtx<'a> {
             u32_consts: BTreeMap::new(),
             i32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
+            f16_consts: BTreeMap::new(),
+            i16_consts: BTreeMap::new(),
+            u16_consts: BTreeMap::new(),
             array_types: BTreeMap::new(),
             vec_types,
             image_types,
@@ -5575,6 +5633,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.const_u32(*iv as u32)
                     }
                 }
+                LlvmConstant::HalfBits(bits) => self.const_f16_global(*bits),
                 LlvmConstant::FloatBits(bits) => self.const_f32_global(*bits),
                 LlvmConstant::DoubleBits(bits) => {
                     let f = f64::from_bits(*bits) as f32;
@@ -5882,10 +5941,95 @@ impl<'a> DxilSpirvCtx<'a> {
         id
     }
 
+    fn const_f16_global(&mut self, bits: u16) -> u32 {
+        if let Some(&id) = self.f16_consts.get(&bits) {
+            return id;
+        }
+        let ty = self.t_f16.unwrap_or_else(|| {
+            self.spv.cap(CAP_FLOAT16);
+            let id = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_FLOAT, &[id, 16]);
+            self.t_f16 = Some(id);
+            id
+        });
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_CONSTANT,
+            &[ty, id, u32::from(bits)],
+        );
+        self.f16_consts.insert(bits, id);
+        id
+    }
+
+    fn const_i16_global(&mut self, bits: u16) -> u32 {
+        if let Some(&id) = self.i16_consts.get(&bits) {
+            return id;
+        }
+        let ty = self.t_i16.unwrap_or_else(|| {
+            self.spv.cap(CAP_INT16);
+            let ti = self.spv.alloc();
+            let tu = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[ti, 16, 1]);
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[tu, 16, 0]);
+            self.t_i16 = Some(ti);
+            self.t_u16 = Some(tu);
+            ti
+        });
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_CONSTANT,
+            &[ty, id, u32::from(bits)],
+        );
+        self.i16_consts.insert(bits, id);
+        id
+    }
+
+    fn const_u16_global(&mut self, bits: u16) -> u32 {
+        if let Some(&id) = self.u16_consts.get(&bits) {
+            return id;
+        }
+        let ty = self.t_u16.unwrap_or_else(|| {
+            self.spv.cap(CAP_INT16);
+            let ti = self.spv.alloc();
+            let tu = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[ti, 16, 1]);
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[tu, 16, 0]);
+            self.t_i16 = Some(ti);
+            self.t_u16 = Some(tu);
+            tu
+        });
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_CONSTANT,
+            &[ty, id, u32::from(bits)],
+        );
+        self.u16_consts.insert(bits, id);
+        id
+    }
+
+    fn type_bit_width(&self, ty: u32) -> u32 {
+        if Some(ty) == self.t_f16 || Some(ty) == self.t_i16 || Some(ty) == self.t_u16 {
+            16
+        } else if ty == self.t_bool {
+            1
+        } else {
+            32
+        }
+    }
+
+    fn is_float_scalar_ty(&self, ty: u32) -> bool {
+        ty == self.t_f32 || Some(ty) == self.t_f16
+    }
+
     fn llvm_ty_to_spv(&self, llvm_ty: usize) -> u32 {
         match self.module.types.get(llvm_ty) {
-            Some(LlvmType::Float | LlvmType::Half | LlvmType::Double) => self.t_f32,
+            Some(LlvmType::Half) => self.t_f16.unwrap_or(self.t_f32),
+            Some(LlvmType::Float | LlvmType::Double) => self.t_f32,
             Some(LlvmType::Integer(1)) => self.t_bool,
+            Some(LlvmType::Integer(16)) => self.t_i16.unwrap_or(self.t_i32),
             Some(LlvmType::Integer(_)) => self.t_i32,
             Some(LlvmType::Vector { len: 2, .. }) => self.t_v2f32,
             Some(LlvmType::Vector { len: 3, .. }) => self.t_v3f32,
@@ -5905,7 +6049,20 @@ impl<'a> DxilSpirvCtx<'a> {
             return id;
         }
         if dst_ty == self.t_bool {
-            let as_u = self.bitcast_to(self.t_u32, id, cur_ty);
+            let as_u = if self.type_bit_width(cur_ty) == 16 {
+                let u16_ty = self.t_u16.unwrap_or(self.t_u32);
+                let raw_u16 = self.bitcast_to(u16_ty, id, cur_ty);
+                let z16 = self.const_u16_global(0);
+                let b = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_I_NOT_EQUAL,
+                    &[self.t_bool, b, raw_u16, z16],
+                );
+                return b;
+            } else {
+                self.bitcast_to(self.t_u32, id, cur_ty)
+            };
             let z = self.const_u32(0);
             let b = self.spv.alloc();
             SpvEmitter::inst(
@@ -5925,6 +6082,47 @@ impl<'a> DxilSpirvCtx<'a> {
                 &[self.t_u32, as_u, id, one, zero],
             );
             return self.bitcast_to(dst_ty, as_u, self.t_u32);
+        }
+        let cur_w = self.type_bit_width(cur_ty);
+        let dst_w = self.type_bit_width(dst_ty);
+        if cur_w != dst_w {
+            let cur_is_f = self.is_float_scalar_ty(cur_ty);
+            let dst_is_f = self.is_float_scalar_ty(dst_ty);
+            if cur_is_f && dst_is_f {
+                let out = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_F_CONVERT, &[dst_ty, out, id]);
+                return out;
+            }
+            if !cur_is_f && !dst_is_f {
+                let op = if Some(dst_ty) == self.t_i16 || dst_ty == self.t_i32 {
+                    OP_S_CONVERT
+                } else {
+                    OP_U_CONVERT
+                };
+                let out = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, op, &[dst_ty, out, id]);
+                return out;
+            }
+            // Cross-kind AND cross-width: convert width first in matching kind, then bitcast.
+            if cur_is_f {
+                let same_w_int = if cur_w == 16 {
+                    self.t_u16.unwrap_or(self.t_u32)
+                } else {
+                    self.t_u32
+                };
+                let as_int = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_BITCAST, &[same_w_int, as_int, id]);
+                return self.bitcast_to(dst_ty, as_int, same_w_int);
+            } else {
+                let same_w_f = if cur_w == 16 {
+                    self.t_f16.unwrap_or(self.t_f32)
+                } else {
+                    self.t_f32
+                };
+                let as_f = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_BITCAST, &[same_w_f, as_f, id]);
+                return self.bitcast_to(dst_ty, as_f, same_w_f);
+            }
         }
         let out = self.spv.alloc();
         SpvEmitter::inst(&mut self.spv.body, OP_BITCAST, &[dst_ty, out, id]);
@@ -5978,12 +6176,39 @@ impl<'a> DxilSpirvCtx<'a> {
                 let spv_ty = want_ty.unwrap_or_else(|| self.llvm_ty_to_spv(*ty));
                 let id = match val {
                     LlvmConstant::Null | LlvmConstant::Undef => {
-                        let cu = self.const_u32(0);
-                        self.bitcast_to(spv_ty, cu, self.t_u32)
+                        if Some(spv_ty) == self.t_f16 {
+                            self.const_f16_global(0)
+                        } else if Some(spv_ty) == self.t_i16 {
+                            self.const_i16_global(0)
+                        } else if Some(spv_ty) == self.t_u16 {
+                            self.const_u16_global(0)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
                     }
                     LlvmConstant::Int(iv) => {
-                        let cu = self.const_u32(*iv as u32);
-                        self.bitcast_to(spv_ty, cu, self.t_u32)
+                        if Some(spv_ty) == self.t_i16 {
+                            self.const_i16_global(*iv as u16)
+                        } else if Some(spv_ty) == self.t_u16 {
+                            self.const_u16_global(*iv as u16)
+                        } else if Some(spv_ty) == self.t_f16 {
+                            let c16 = self.const_u16_global(*iv as u16);
+                            self.bitcast_to(spv_ty, c16, self.t_u16.unwrap())
+                        } else {
+                            let cu = self.const_u32(*iv as u32);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    }
+                    LlvmConstant::HalfBits(bits) => {
+                        let f16_ty = self.t_f16.unwrap_or_else(|| self.const_f16_global(*bits));
+                        let cf16 = self.const_f16_global(*bits);
+                        if spv_ty == f16_ty || Some(spv_ty) == self.t_f16 {
+                            cf16
+                        } else {
+                            let native_f16 = self.t_f16.unwrap();
+                            self.bitcast_to(spv_ty, cf16, native_f16)
+                        }
                     }
                     LlvmConstant::FloatBits(bits) => {
                         let cu = self.const_u32(*bits);
@@ -7578,7 +7803,22 @@ impl<'a> DxilSpirvCtx<'a> {
                         OP_VARIABLE,
                         &[ptr_out_v4f32, v, SC_OUTPUT],
                     );
-                    self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                    if self.module.stage == ShaderStage::Fragment
+                        && self.lower_options.dual_source_blending
+                    {
+                        let has_row0 = self.module.outputs.iter().any(|o| o.start_row == 0);
+                        if outp.start_row == 0 {
+                            self.spv.dec(v, DEC_LOCATION, &[0]);
+                            self.spv.dec(v, DEC_INDEX, &[0]);
+                        } else if outp.start_row == 1 && has_row0 {
+                            self.spv.dec(v, DEC_LOCATION, &[0]);
+                            self.spv.dec(v, DEC_INDEX, &[1]);
+                        } else {
+                            self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                        }
+                    } else {
+                        self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
+                    }
                     self.out_loc_vars.insert(outp.start_row, v);
                     iface_vars.push(v);
                 }
@@ -8897,7 +9137,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 rhs,
             } => {
                 let want_spv = self.llvm_ty_to_spv(*ty);
-                let is_float = want_spv == self.t_f32;
+                let is_float = self.is_float_scalar_ty(want_spv);
                 let is_bool = want_spv == self.t_bool;
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(want_spv));
                 let (r, _) = self.resolve_val_scalar(*rhs, func_values, Some(want_spv));
@@ -8956,11 +9196,22 @@ impl<'a> DxilSpirvCtx<'a> {
                 };
                 // SPIR-V 1.5 requires unsigned integer Result Type (`Signedness = 0`) for OpUDiv/OpUMod.
                 let out = if matches!(spv_op, OP_U_DIV | OP_U_MOD) && want_spv != self.t_u32 {
-                    let lu = self.bitcast_to(self.t_u32, l, want_spv);
-                    let ru = self.bitcast_to(self.t_u32, r, want_spv);
-                    let u_out = self.spv.alloc();
-                    SpvEmitter::inst(&mut self.spv.body, spv_op, &[self.t_u32, u_out, lu, ru]);
-                    self.bitcast_to(want_spv, u_out, self.t_u32)
+                    let u_ty = if self.type_bit_width(want_spv) == 16 {
+                        self.t_u16.unwrap_or(self.t_u32)
+                    } else {
+                        self.t_u32
+                    };
+                    if want_spv == u_ty {
+                        let res = self.spv.alloc();
+                        SpvEmitter::inst(&mut self.spv.body, spv_op, &[u_ty, res, l, r]);
+                        res
+                    } else {
+                        let lu = self.bitcast_to(u_ty, l, want_spv);
+                        let ru = self.bitcast_to(u_ty, r, want_spv);
+                        let u_out = self.spv.alloc();
+                        SpvEmitter::inst(&mut self.spv.body, spv_op, &[u_ty, u_out, lu, ru]);
+                        self.bitcast_to(want_spv, u_out, u_ty)
+                    }
                 } else {
                     let res = self.spv.alloc();
                     SpvEmitter::inst(&mut self.spv.body, spv_op, &[want_spv, res, l, r]);
@@ -8983,46 +9234,154 @@ impl<'a> DxilSpirvCtx<'a> {
             } => {
                 let dst_spv = self.llvm_ty_to_spv(*dst_ty);
                 let (src_id, src_spv) = self.resolve_val_scalar(*val, func_values, None);
+                let src_w = self.type_bit_width(src_spv);
+                let dst_w = self.type_bit_width(dst_spv);
                 let out = match op {
+                    0 => {
+                        // Trunc (e.g. i32 -> i16)
+                        if src_w != dst_w
+                            && !self.is_float_scalar_ty(src_spv)
+                            && !self.is_float_scalar_ty(dst_spv)
+                            && src_spv != self.t_bool
+                            && dst_spv != self.t_bool
+                        {
+                            let r = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_U_CONVERT,
+                                &[dst_spv, r, src_id],
+                            );
+                            r
+                        } else {
+                            self.bitcast_to(dst_spv, src_id, src_spv)
+                        }
+                    }
+                    1 => {
+                        // ZExt (e.g. i16 -> i32, i1 -> i32)
+                        if src_w != dst_w
+                            && src_spv != self.t_bool
+                            && dst_spv != self.t_bool
+                            && !self.is_float_scalar_ty(src_spv)
+                            && !self.is_float_scalar_ty(dst_spv)
+                        {
+                            let r = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_U_CONVERT,
+                                &[dst_spv, r, src_id],
+                            );
+                            r
+                        } else {
+                            self.bitcast_to(dst_spv, src_id, src_spv)
+                        }
+                    }
+                    2 => {
+                        // SExt (e.g. i16 -> i32)
+                        if src_w != dst_w
+                            && src_spv != self.t_bool
+                            && dst_spv != self.t_bool
+                            && !self.is_float_scalar_ty(src_spv)
+                            && !self.is_float_scalar_ty(dst_spv)
+                        {
+                            let r = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_S_CONVERT,
+                                &[dst_spv, r, src_id],
+                            );
+                            r
+                        } else {
+                            self.bitcast_to(dst_spv, src_id, src_spv)
+                        }
+                    }
                     3 => {
+                        let f_ty = if src_w == 16 {
+                            self.t_f16.unwrap_or(self.t_f32)
+                        } else {
+                            self.t_f32
+                        };
+                        let u_ty = if dst_w == 16 {
+                            self.t_u16.unwrap_or(self.t_u32)
+                        } else {
+                            self.t_u32
+                        };
+                        let f = if self.is_float_scalar_ty(src_spv) {
+                            src_id
+                        } else {
+                            self.bitcast_to(f_ty, src_id, src_spv)
+                        };
                         let r = self.spv.alloc();
-                        let f = self.bitcast_to(self.t_f32, src_id, src_spv);
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_CONVERT_F_TO_U,
-                            &[self.t_u32, r, f],
-                        );
-                        self.bitcast_to(dst_spv, r, self.t_u32)
+                        SpvEmitter::inst(&mut self.spv.body, OP_CONVERT_F_TO_U, &[u_ty, r, f]);
+                        self.bitcast_to(dst_spv, r, u_ty)
                     }
                     4 => {
+                        let f_ty = if src_w == 16 {
+                            self.t_f16.unwrap_or(self.t_f32)
+                        } else {
+                            self.t_f32
+                        };
+                        let i_ty = if dst_w == 16 {
+                            self.t_i16.unwrap_or(self.t_i32)
+                        } else {
+                            self.t_i32
+                        };
+                        let f = if self.is_float_scalar_ty(src_spv) {
+                            src_id
+                        } else {
+                            self.bitcast_to(f_ty, src_id, src_spv)
+                        };
                         let r = self.spv.alloc();
-                        let f = self.bitcast_to(self.t_f32, src_id, src_spv);
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_CONVERT_F_TO_S,
-                            &[self.t_i32, r, f],
-                        );
-                        self.bitcast_to(dst_spv, r, self.t_i32)
+                        SpvEmitter::inst(&mut self.spv.body, OP_CONVERT_F_TO_S, &[i_ty, r, f]);
+                        self.bitcast_to(dst_spv, r, i_ty)
                     }
                     5 => {
+                        let u_ty = if src_w == 16 {
+                            self.t_u16.unwrap_or(self.t_u32)
+                        } else {
+                            self.t_u32
+                        };
+                        let f_ty = if dst_w == 16 {
+                            self.t_f16.unwrap_or(self.t_f32)
+                        } else {
+                            self.t_f32
+                        };
+                        let u = self.bitcast_to(u_ty, src_id, src_spv);
                         let r = self.spv.alloc();
-                        let u = self.bitcast_to(self.t_u32, src_id, src_spv);
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_CONVERT_U_TO_F,
-                            &[self.t_f32, r, u],
-                        );
-                        self.bitcast_to(dst_spv, r, self.t_f32)
+                        SpvEmitter::inst(&mut self.spv.body, OP_CONVERT_U_TO_F, &[f_ty, r, u]);
+                        self.bitcast_to(dst_spv, r, f_ty)
                     }
                     6 => {
+                        let i_ty = if src_w == 16 {
+                            self.t_i16.unwrap_or(self.t_i32)
+                        } else {
+                            self.t_i32
+                        };
+                        let f_ty = if dst_w == 16 {
+                            self.t_f16.unwrap_or(self.t_f32)
+                        } else {
+                            self.t_f32
+                        };
+                        let i = self.bitcast_to(i_ty, src_id, src_spv);
                         let r = self.spv.alloc();
-                        let i = self.bitcast_to(self.t_i32, src_id, src_spv);
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_CONVERT_S_TO_F,
-                            &[self.t_f32, r, i],
-                        );
-                        self.bitcast_to(dst_spv, r, self.t_f32)
+                        SpvEmitter::inst(&mut self.spv.body, OP_CONVERT_S_TO_F, &[f_ty, r, i]);
+                        self.bitcast_to(dst_spv, r, f_ty)
+                    }
+                    7 | 8 => {
+                        // FPTrunc (7: f32 -> f16) / FPExt (8: f16 -> f32)
+                        if self.is_float_scalar_ty(src_spv)
+                            && self.is_float_scalar_ty(dst_spv)
+                            && src_w != dst_w
+                        {
+                            let r = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_F_CONVERT,
+                                &[dst_spv, r, src_id],
+                            );
+                            r
+                        } else {
+                            self.bitcast_to(dst_spv, src_id, src_spv)
+                        }
                     }
                     _ => self.bitcast_to(dst_spv, src_id, src_spv),
                 };
@@ -9043,7 +9402,27 @@ impl<'a> DxilSpirvCtx<'a> {
                 ..
             } => {
                 let is_int_cmp = *pred >= 32;
-                let op_ty = if is_int_cmp { self.t_i32 } else { self.t_f32 };
+                let lhs_ty_is_16 = matches!(
+                    self.lookup_val(*lhs, func_values),
+                    Some(DxilLoweredVal::Scalar { spv_ty, .. })
+                        if self.type_bit_width(spv_ty) == 16
+                ) || func_values.get(*lhs).is_some_and(|v| {
+                    matches!(
+                        self.module.types.get(v.ty),
+                        Some(LlvmType::Half | LlvmType::Integer(16))
+                    )
+                });
+                let op_ty = if is_int_cmp {
+                    if lhs_ty_is_16 {
+                        self.t_i16.unwrap_or(self.t_i32)
+                    } else {
+                        self.t_i32
+                    }
+                } else if lhs_ty_is_16 {
+                    self.t_f16.unwrap_or(self.t_f32)
+                } else {
+                    self.t_f32
+                };
                 let (l, _) = self.resolve_val_scalar(*lhs, func_values, Some(op_ty));
                 let (r, _) = self.resolve_val_scalar(*rhs, func_values, Some(op_ty));
                 let spv_op = match pred {
@@ -15774,6 +16153,23 @@ pub fn lower_dxil_container_to_spirv(
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
 ) -> Result<LoweredDxilShader, AlError> {
+    lower_dxil_container_to_spirv_with_options(
+        container,
+        name,
+        wave_target,
+        DxilLowerOptions::default(),
+        recorder,
+    )
+}
+
+/// Parses and lowers a `DXIL` chunk inside `container` into validated SPIR-V 1.5 words with explicit options.
+pub fn lower_dxil_container_to_spirv_with_options(
+    container: &DxbcContainer,
+    name: &str,
+    wave_target: WaveTarget,
+    options: DxilLowerOptions,
+    recorder: Option<&FlightRecorder>,
+) -> Result<LoweredDxilShader, AlError> {
     let t0 = Instant::now();
     let bitcode = extract_dxil_bitcode_slice(container)?;
     let hint = container.dxil_info.as_ref().and_then(|i| {
@@ -15795,7 +16191,7 @@ pub fn lower_dxil_container_to_spirv(
     let decoded_instructions: usize = entry.blocks.iter().map(Vec::len).sum();
     let bindings = collect_dxil_bindings(&module)?;
 
-    let mut ctx = DxilSpirvCtx::new(&module);
+    let mut ctx = DxilSpirvCtx::new_with_options(&module, false, &BTreeMap::new(), options);
     ctx.lower_function(entry)?;
     let body_ops = ctx.body_ops;
     let words = crate::spv_opt::optimize_spirv(ctx.spv.finish())?;
@@ -15936,7 +16332,12 @@ pub fn compile_dxil_library_entry_to_spirv(
     let decoded_instruction_count: usize = entry.blocks.iter().map(Vec::len).sum();
     let bindings = collect_dxil_bindings_scoped(&module, true, local_cbv_byte_offsets)?;
 
-    let mut ctx = DxilSpirvCtx::new_with_options(&module, true, local_cbv_byte_offsets);
+    let mut ctx = DxilSpirvCtx::new_with_options(
+        &module,
+        true,
+        local_cbv_byte_offsets,
+        DxilLowerOptions::default(),
+    );
     ctx.lower_function(entry)?;
     let lowered_ir_ops = ctx.body_ops;
     let words = crate::spv_opt::optimize_spirv(ctx.spv.finish())?;

@@ -240,6 +240,7 @@ const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_FLAT: u32 = 14;
 const DEC_LOCATION: u32 = 30;
+const DEC_INDEX: u32 = 32;
 const DEC_PATCH: u32 = 15;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -1154,7 +1155,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         let key = LowerCtx::resolve_res_key(is_sm51, &srv_id_space, s_res);
                         if vec4_struct_srvs.contains(&key) {
                             let ok = if s_off.reg_type == Sm5RegType::Immediate32 {
-                                let byte_off = s_off.imm32[0];
+                                let off_lane = if s_off.num_components <= 1 {
+                                    0usize
+                                } else {
+                                    usize::from(s_off.swizzle[0] & 3)
+                                };
+                                let byte_off = s_off.imm32[off_lane];
                                 if (byte_off & 3) != 0 {
                                     false
                                 } else {
@@ -1229,6 +1235,29 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         ds_patch_const_in_regs,
         hs_patch_const_out_regs,
     })
+}
+
+/// Options controlling SM4/SM5 DXBC to SPIR-V lowering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sm5LowerOptions {
+    /// When true on a Fragment shader, maps `SV_Target0` to `(Location 0, Index 0)`
+    /// and `SV_Target1` (when present) to `(Location 0, Index 1)` for dual-source blending.
+    pub dual_source_blending: bool,
+}
+
+/// Returns true when a parsed SM4/SM5 Fragment [`DxbcContainer`] declares both
+/// `o0` (`SV_Target0`) and `o1` (`SV_Target1`), making it eligible for dual-source blending.
+pub fn detect_dxbc_dual_source_outputs(container: &DxbcContainer) -> bool {
+    let Some(prog) = container.sm5_program.as_ref() else {
+        return false;
+    };
+    if prog.stage.to_shader_stage().ok() != Some(ShaderStage::Fragment) {
+        return false;
+    }
+    let Ok(decls) = collect_decls(container, prog) else {
+        return false;
+    };
+    decls.output_regs.contains_key(&0) && decls.output_regs.contains_key(&1)
 }
 
 /// Extracts descriptor binding reflection from a parsed [`DxbcContainer`] for Vulkan pipeline creation.
@@ -1708,6 +1737,7 @@ fn flush_cached_reg_entry(
 struct LowerCtx<'a> {
     stage: ShaderStage,
     decls: &'a ProgramDecls,
+    options: Sm5LowerOptions,
     b: SpvBuilder,
     glsl_id: u32,
 
@@ -1814,7 +1844,7 @@ enum CfScope {
 }
 
 impl<'a> LowerCtx<'a> {
-    fn new(stage: ShaderStage, decls: &'a ProgramDecls) -> Self {
+    fn new(stage: ShaderStage, decls: &'a ProgramDecls, options: Sm5LowerOptions) -> Self {
         let mut b = SpvBuilder::new();
         b.cap(CAP_SHADER);
         if stage == ShaderStage::Geometry {
@@ -1876,6 +1906,7 @@ impl<'a> LowerCtx<'a> {
         let mut ctx = Self {
             stage,
             decls,
+            options,
             b,
             glsl_id,
             t_void,
@@ -2866,7 +2897,19 @@ impl<'a> LowerCtx<'a> {
                 OP_VARIABLE,
                 &[ptr_out_v4f32, v, SC_OUTPUT],
             );
-            self.b.dec(v, DEC_LOCATION, &[reg]);
+            if self.stage == ShaderStage::Fragment && self.options.dual_source_blending {
+                if reg == 0 {
+                    self.b.dec(v, DEC_LOCATION, &[0]);
+                    self.b.dec(v, DEC_INDEX, &[0]);
+                } else if reg == 1 && self.decls.output_regs.contains_key(&0) {
+                    self.b.dec(v, DEC_LOCATION, &[0]);
+                    self.b.dec(v, DEC_INDEX, &[1]);
+                } else {
+                    self.b.dec(v, DEC_LOCATION, &[reg]);
+                }
+            } else {
+                self.b.dec(v, DEC_LOCATION, &[reg]);
+            }
             self.out_loc_vars.insert(reg, v);
             iface_vars.push(v);
         }
@@ -3841,6 +3884,36 @@ impl<'a> LowerCtx<'a> {
             }
             Sm5RegType::ConstantBuffer => {
                 let (key, vec_idx) = self.resolve_cb_key(op);
+                if let Some(rel_op) = op.rel_index.as_deref() {
+                    let (cb_var, ptr_elem) = *self.cb_vars.get(&key).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxbc",
+                            format!("undeclared constant buffer cb{} (space {})", key.1, key.0),
+                        )
+                    })?;
+                    let rel_comp = if rel_op.num_components <= 1 {
+                        0usize
+                    } else {
+                        usize::from(rel_op.swizzle[0] & 3)
+                    };
+                    let mut rl = self.read_src_comp_lane(rel_op, rel_comp)?;
+                    let rv = self.resolve_lane_id(&mut rl, RegValKind::U32Raw);
+                    self.write_back_src_lane_cache(rel_op, rel_comp, rl);
+                    let raw_idx = if vec_idx != 0 {
+                        let b = self.const_u32(vec_idx);
+                        self.emit(OP_I_ADD, self.t_u32, &[rv, b])
+                    } else {
+                        rv
+                    };
+                    let vec4_len = self.decls.cb_slots.get(&key).copied().unwrap_or(1).max(1);
+                    let max_idx = self.const_u32(vec4_len.saturating_sub(1));
+                    let clamped_idx = self.glsl(GLSL_U_MIN, self.t_u32, &[raw_idx, max_idx]);
+                    let c0 = self.const_u32(0);
+                    let ptr = self.emit(OP_ACCESS_CHAIN, ptr_elem, &[cb_var, c0, clamped_idx]);
+                    let vec_val = self.load(self.t_v4u32, ptr);
+                    let elem = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[vec_val, comp as u32]);
+                    return Ok(CachedLane::from_u32(elem));
+                }
                 if !self.cb_cache.contains_key(&(key, vec_idx)) {
                     let (cb_var, ptr_elem) = *self.cb_vars.get(&key).ok_or_else(|| {
                         AlError::parse(
@@ -7934,6 +8007,23 @@ pub fn lower_sm5_dxbc_to_spirv(
     wave_target: WaveTarget,
     recorder: Option<&FlightRecorder>,
 ) -> Result<Sm5LoweredOutput, AlError> {
+    lower_sm5_dxbc_to_spirv_with_options(
+        container,
+        name,
+        wave_target,
+        Sm5LowerOptions::default(),
+        recorder,
+    )
+}
+
+/// Compiles a parsed SM4/SM5 [`DxbcContainer`] into validated SPIR-V 1.5 bytecode with explicit lowering options.
+pub fn lower_sm5_dxbc_to_spirv_with_options(
+    container: &DxbcContainer,
+    name: &str,
+    wave_target: WaveTarget,
+    options: Sm5LowerOptions,
+    recorder: Option<&FlightRecorder>,
+) -> Result<Sm5LoweredOutput, AlError> {
     let t0 = Instant::now();
     let prog = container.sm5_program.as_ref().ok_or_else(|| {
         if container.dxil_info.is_some() {
@@ -7959,7 +8049,7 @@ pub fn lower_sm5_dxbc_to_spirv(
     let bindings = bindings_from_decls(&decls);
     let wg = decls.workgroup_size;
 
-    let mut ctx = LowerCtx::new(stage, &decls);
+    let mut ctx = LowerCtx::new(stage, &decls, options);
     let lowered_ops = ctx.lower_instructions(&prog.instructions)?;
     let words = crate::spv_opt::optimize_spirv(ctx.b.finish())?;
     let validation = validate_spirv(&words)?;
@@ -10617,5 +10707,192 @@ mod tests {
             Some(SCOPE_DEVICE),
             Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY),
         )));
+    }
+
+    #[test]
+    fn entry296_sm5_dual_source_blending_structured_bufinfo_and_dyn_cb1() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x0F),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[
+            ("SV_Target", 0, 0, 3, 0, 0x0F),
+            ("SV_Target", 1, 0, 3, 1, 0x0F),
+        ]);
+        // Helper tokens for SM5.0 ps_5_0:
+        // - cb1[4] with dynamic relative index cb1[r0.x + 1].xyzw
+        // - t1 structured SRV with stride 16 (and swizzled multi-comp offset l(0, 12, 0, 0).yyyy to test fallback)
+        // - bufinfo r1.x, t1.x
+        // - ld_structured r2.xy, r1.x, l(0, 12, 0, 0).yyyy, t1.xyzw
+        // - writes o0 and o1
+        let body: &[u32] = &[
+            // dcl_constantbuffer cb1[4], immediateIndexed (0x59)
+            0x0400_0059,
+            0x0020_8E46, // cb1[4]
+            1,
+            4,
+            // dcl_resource_structured t1, 16 (0xA2)
+            0x0400_00A2,
+            0x0010_7000, // t1
+            1,
+            16,
+            // dcl_input_ps linear v1.xyzw (0x62, interp=2 linear)
+            0x0300_1062,
+            0x0010_10F2, // v1.xyzw
+            1,
+            // dcl_output o0.xyzw (0x65)
+            0x0300_0065,
+            0x0010_20F2,
+            0,
+            // dcl_output o1.xyzw (0x65)
+            0x0300_0065,
+            0x0010_20F2,
+            1,
+            // dcl_temps 3 (0x68)
+            0x0200_0068,
+            3,
+            // ftou r0.x, v1.x (0x1C)
+            0x0500_001C,
+            0x0010_0012,
+            0,
+            0x0010_100A,
+            1,
+            // bufinfo r1.x, t1.x (0x79)
+            0x0500_0079,
+            0x0010_0012,
+            1,
+            0x0010_700A,
+            1,
+            // ld_structured r2.xy, r1.x, l(0, 12, 0, 0).yyyy, t1.xyzw (0xA7)
+            0x0D00_00A7,
+            0x0010_0032, // r2.xy
+            2,
+            0x0010_000A, // r1.x
+            1,
+            0x0000_4556, // l(0, 12, 0, 0).yyyy (num_comp=2 (4-comp), sel=swizzle(0x55), imm32)
+            0,
+            12,
+            0,
+            0,
+            0x0010_7E46, // t1.xyzw
+            1,
+            // add o0.xyzw, cb1[r0.x + 1].xyzw, r2.xyxy (0x00)
+            0x0A00_0000,
+            0x0020_20F2, // o0.xyzw
+            0,
+            0x00E0_8E46, // cb1[r0.x + 1].xyzw: 2D (dim0=imm32(1), dim1=imm32+rel(3))
+            1,
+            1,
+            0x0010_000A, // r0.x
+            0,
+            0x0010_0446, // r2.xyxy
+            2,
+            // mov o1.xyzw, v1.xyzw (0x36)
+            0x0500_0036,
+            0x0010_20F2,
+            1,
+            0x0010_1E46,
+            1,
+            // ret
+            0x0100_003E,
+        ];
+        // Fix exact instruction word counts:
+        // dcl_constantbuffer: 4 words (0x0400_0059)
+        // dcl_resource_structured: 4 words (0x0400_00A2)
+        // dcl_input_ps: 3 words (0x0300_1062)
+        // dcl_output o0: 3 words (0x0300_0065)
+        // dcl_output o1: 3 words (0x0300_0065)
+        // dcl_temps: 2 words (0x0200_0068)
+        // ftou r0.x, v1.x: 5 words (0x0500_001C)
+        // bufinfo r1.x, t1.x: 5 words (0x0500_0079)
+        // ld_structured: 1op + 2(r2) + 2(r1) + 5(imm4) + 2(t1) = 12 words (0x0C00_00A7)
+        // add o0, cb1[r0.x+1], r2.xyxy: 1op + 2(o0) + 5(cb1[r0.x+1]) + 2(r2) = 10 words (0x0A00_0000)
+        // mov o1, v1: 5 words (0x0500_0036)
+        // ret: 1 word
+        // Fix operand tokens:
+        // cb1[4]: 2D imm32,imm32 = 0x0020_8E46 (reg_type=8 CB, dim=2, rep0=0, rep1=0)
+        // o0.xyzw: 1D imm32 = 0x0010_20F2
+        // cb1[r0.x+1].xyzw: 2D rep0=imm32(0) rep1=imm32+rel(3) -> (3<<25) = 0x0620_8E46
+        // l(0,12,0,0).yyyy: imm32 4-comp swizzle=0x55 -> 0x0000_4556 (check: bits 0..1=2 (4-comp), bits 2..3=1 (swizzle), bits 4..11=0x55, bits 12..19=4 (imm32))
+        let mut body = body.to_vec();
+        body[29] = 0x0C00_00A7; // ld_structured 12 words
+        body[34] = 0x0000_4552; // l(0, 12, 0, 0).yyyy: num_comp=2 (4-comp), sel=swizzle(0), swz=0x55 (<<4=0x550), type=4 (<<12=0x4000)
+        body[42] = 0x0010_20F2; // o0.xyzw (1D, not 2D)
+        body[44] = 0x0620_8E46; // cb1[r0.x+1].xyzw (2D, dim0=0 imm32, dim1=3 imm32+rel)
+        let shex = pack_shex(0x0000_0050, &body); // ps_5_0
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse ps_5_0 dual-src + struct + cb1");
+        assert!(detect_dxbc_dual_source_outputs(&container));
+
+        // 1. Default lowering: Location 0 and Location 1, no DEC_INDEX.
+        let standard = lower_sm5_dxbc_to_spirv(&container, "ps_std", WaveTarget::Wave32, None)
+            .expect("lower standard ps_5_0");
+        let std_insts = spv_instructions(&standard.spirv.words);
+        assert!(std_insts
+            .iter()
+            .all(|&(op, a)| !(op == OP_DECORATE && a.get(1) == Some(&DEC_INDEX))));
+        let std_locs: BTreeSet<u32> = std_insts
+            .iter()
+            .filter(|&&(op, a)| op == OP_DECORATE && a.len() == 3 && a[1] == DEC_LOCATION)
+            .map(|(_, a)| a[2])
+            .collect();
+        assert!(std_locs.contains(&0) && std_locs.contains(&1));
+
+        // Verify t1 binding is distinct from t0 (spirv_binding_for_srv(1)) and cb1 uses spirv_binding_for_cbv(1).
+        assert!(standard
+            .bindings
+            .iter()
+            .any(|b| b.kind == DxbcBindingKind::StructuredSrv
+                && b.register == 1
+                && b.spirv_binding == spirv_binding_for_srv(1)));
+        assert!(standard
+            .bindings
+            .iter()
+            .any(|b| b.kind == DxbcBindingKind::ConstantBuffer
+                && b.register == 1
+                && b.spirv_binding == spirv_binding_for_cbv(1)));
+
+        // 2. Dual-source blending mode: BOTH Fragment outputs have Location 0, with Index 0 and Index 1.
+        let dual = lower_sm5_dxbc_to_spirv_with_options(
+            &container,
+            "ps_dual",
+            WaveTarget::Wave32,
+            Sm5LowerOptions {
+                dual_source_blending: true,
+            },
+            None,
+        )
+        .expect("lower dual-source ps_5_0");
+        crate::spirv::validate_spirv(&dual.spirv.words)
+            .expect("dual-source ps_5_0 SPIR-V must validate");
+        let dual_insts = spv_instructions(&dual.spirv.words);
+        let mut loc_by_var = BTreeMap::new();
+        let mut idx_by_var = BTreeMap::new();
+        for &(op, a) in &dual_insts {
+            if op == OP_DECORATE && a.len() == 3 {
+                if a[1] == DEC_LOCATION {
+                    loc_by_var.insert(a[0], a[2]);
+                } else if a[1] == DEC_INDEX {
+                    idx_by_var.insert(a[0], a[2]);
+                }
+            }
+        }
+        assert_eq!(
+            idx_by_var.len(),
+            2,
+            "expected 2 dual-source outputs with Index"
+        );
+        let mut seen_indices = BTreeSet::new();
+        for (&var, &idx) in &idx_by_var {
+            assert_eq!(loc_by_var.get(&var).copied(), Some(0));
+            seen_indices.insert(idx);
+        }
+        assert_eq!(seen_indices, BTreeSet::from([0, 1]));
+
+        // Verify dynamic cb1 indexing emitted a UMin clamp + runtime array length query for bufinfo.
+        assert!(dual_insts.iter().any(|&(op, _)| op == OP_ARRAY_LENGTH));
+        assert!(dual_insts
+            .iter()
+            .any(|&(op, a)| op == OP_EXT_INST && a.len() >= 4 && a[3] == GLSL_U_MIN));
     }
 }

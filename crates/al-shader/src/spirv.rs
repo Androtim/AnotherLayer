@@ -217,7 +217,9 @@ const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_FLOAT16: u32 = 9;
 const CAP_INT64: u32 = 11;
+const CAP_INT16: u32 = 22;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
@@ -228,6 +230,8 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
+const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
@@ -282,6 +286,7 @@ const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_NON_WRITABLE: u32 = 24;
 const DEC_LOCATION: u32 = 30;
+const DEC_INDEX: u32 = 32;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
@@ -2966,6 +2971,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_geometry_cap = false;
     let mut has_geometry_streams_cap = false;
     let mut has_tessellation_cap = false;
+    let mut has_float16_cap = false;
+    let mut has_int16_cap = false;
+    let mut has_ssbo_16bit_cap = false;
+    let mut has_ubo_ssbo_16bit_cap = false;
+    let mut has_16bit_storage_ext = false;
+    let mut has_f16_type = false;
+    let mut has_i16_type = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
     let mut has_ray_query_type = false;
@@ -3023,8 +3035,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
     let mut pointer_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut float_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut int_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vec_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut array_elem_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut struct_member_types: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut buffer_var_types: Vec<(u32, u32)> = Vec::new();
     let mut id_types: BTreeMap<u32, u32> = BTreeMap::new();
     let mut pending_store_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_convert_checks: Vec<(u16, u32, u32)> = Vec::new();
+    let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3062,6 +3082,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_geometry_streams_cap = true;
                     } else if cap == CAP_TESSELLATION {
                         has_tessellation_cap = true;
+                    } else if cap == CAP_FLOAT16 {
+                        has_float16_cap = true;
+                    } else if cap == CAP_INT16 {
+                        has_int16_cap = true;
+                    } else if cap == CAP_STORAGE_BUFFER_16BIT_ACCESS {
+                        has_ssbo_16bit_cap = true;
+                    } else if cap == CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS {
+                        has_ubo_ssbo_16bit_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
@@ -3122,10 +3150,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_mesh_shader_ext = true;
                 } else if ops == encode_spirv_string("SPV_EXT_descriptor_indexing").as_slice() {
                     has_desc_indexing_ext = true;
+                } else if ops == encode_spirv_string("SPV_KHR_16bit_storage").as_slice() {
+                    has_16bit_storage_ext = true;
                 }
             }
             OP_DECORATE => {
-                if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
+                if ops.get(1).copied() == Some(DEC_INDEX) && ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDecorate Index requires 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                } else if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
                     uses_non_uniform_descriptors = true;
                     uses_bindless_descriptors = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
@@ -3157,10 +3195,62 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     uses_tess_builtin = true;
                 }
             }
+            OP_TYPE_INT => {
+                if ops.len() >= 2 {
+                    int_types.insert(ops[0], ops[1]);
+                    if ops[1] == 16 {
+                        has_i16_type = true;
+                    }
+                }
+            }
+            OP_TYPE_FLOAT => {
+                if ops.len() >= 2 {
+                    float_types.insert(ops[0], ops[1]);
+                    if ops[1] == 16 {
+                        has_f16_type = true;
+                    }
+                }
+            }
+            OP_TYPE_VECTOR => {
+                if ops.len() >= 3 {
+                    vec_types.insert(ops[0], (ops[1], ops[2]));
+                }
+            }
+            OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY => {
+                if ops.len() >= 2 {
+                    array_elem_types.insert(ops[0], ops[1]);
+                }
+            }
+            OP_TYPE_STRUCT => {
+                if !ops.is_empty() {
+                    struct_member_types.insert(ops[0], ops[1..].to_vec());
+                }
+            }
             OP_TYPE_POINTER => {
                 if ops.len() >= 3 {
                     pointer_types.insert(ops[0], (ops[1], ops[2]));
                 }
+            }
+            OP_F_CONVERT | OP_S_CONVERT | OP_U_CONVERT => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpFConvert/OpSConvert/OpUConvert require 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_convert_checks.push((op, ops[0], ops[2]));
+            }
+            OP_BITCAST => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpBitcast requires 3 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_bitcast_checks.push((ops[0], ops[2]));
             }
             OP_STORE => {
                 if ops.len() >= 2 {
@@ -3184,8 +3274,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_VARIABLE => {
-                if ops.get(2).copied() == Some(SC_UNIFORM) {
-                    uses_uniform_buffers = true;
+                if let Some(&sc) = ops.get(2) {
+                    if sc == SC_UNIFORM {
+                        uses_uniform_buffers = true;
+                    }
+                    if matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER) {
+                        if let Some(&ptr_ty) = ops.first() {
+                            buffer_var_types.push((ptr_ty, sc));
+                        }
+                    }
                 }
             }
             OP_ENTRY_POINT => {
@@ -3808,6 +3905,176 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "missing OpCapability Shader",
         ));
+    }
+    if has_f16_type && !has_float16_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeFloat 16 requires OpCapability Float16",
+        ));
+    }
+    if has_i16_type && !has_int16_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeInt 16 requires OpCapability Int16",
+        ));
+    }
+    if (has_ssbo_16bit_cap || has_ubo_ssbo_16bit_cap)
+        && version < 0x0001_0300
+        && !has_16bit_storage_ext
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "16-bit storage capabilities require SPV_KHR_16bit_storage in SPIR-V < 1.3",
+        ));
+    }
+    // Check 16-bit storage access requirements on Uniform and StorageBuffer variables.
+    fn type_contains_16bit(
+        ty: u32,
+        float_types: &BTreeMap<u32, u32>,
+        int_types: &BTreeMap<u32, u32>,
+        vec_types: &BTreeMap<u32, (u32, u32)>,
+        array_elem_types: &BTreeMap<u32, u32>,
+        struct_member_types: &BTreeMap<u32, Vec<u32>>,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if float_types.get(&ty).copied() == Some(16) || int_types.get(&ty).copied() == Some(16) {
+            return true;
+        }
+        if let Some(&(elem, _)) = vec_types.get(&ty) {
+            return type_contains_16bit(
+                elem,
+                float_types,
+                int_types,
+                vec_types,
+                array_elem_types,
+                struct_member_types,
+                depth + 1,
+            );
+        }
+        if let Some(&elem) = array_elem_types.get(&ty) {
+            return type_contains_16bit(
+                elem,
+                float_types,
+                int_types,
+                vec_types,
+                array_elem_types,
+                struct_member_types,
+                depth + 1,
+            );
+        }
+        if let Some(members) = struct_member_types.get(&ty) {
+            return members.iter().any(|&m| {
+                type_contains_16bit(
+                    m,
+                    float_types,
+                    int_types,
+                    vec_types,
+                    array_elem_types,
+                    struct_member_types,
+                    depth + 1,
+                )
+            });
+        }
+        false
+    }
+    for (ptr_ty, sc) in buffer_var_types {
+        if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+            if type_contains_16bit(
+                pointee,
+                &float_types,
+                &int_types,
+                &vec_types,
+                &array_elem_types,
+                &struct_member_types,
+                0,
+            ) {
+                if sc == SC_UNIFORM && !has_ubo_ssbo_16bit_cap {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "16-bit Uniform buffer access requires OpCapability UniformAndStorageBuffer16BitAccess",
+                    ));
+                }
+                if sc == SC_STORAGE_BUFFER && !(has_ssbo_16bit_cap || has_ubo_ssbo_16bit_cap) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "16-bit StorageBuffer access requires OpCapability StorageBuffer16BitAccess or UniformAndStorageBuffer16BitAccess",
+                    ));
+                }
+            }
+        }
+    }
+    let numeric_shape = |ty: u32| -> Option<(bool, u32, u32)> {
+        if let Some(&w) = float_types.get(&ty) {
+            return Some((true, w, 1));
+        }
+        if let Some(&w) = int_types.get(&ty) {
+            return Some((false, w, 1));
+        }
+        if let Some(&(elem, count)) = vec_types.get(&ty) {
+            if let Some(&w) = float_types.get(&elem) {
+                return Some((true, w, count));
+            }
+            if let Some(&w) = int_types.get(&elem) {
+                return Some((false, w, count));
+            }
+        }
+        None
+    };
+    for (conv_op, dst_ty, src_id) in pending_convert_checks {
+        let Some(&src_ty) = id_types.get(&src_id) else {
+            continue;
+        };
+        let (Some((dst_is_f, dst_w, dst_c)), Some((src_is_f, src_w, src_c))) =
+            (numeric_shape(dst_ty), numeric_shape(src_ty))
+        else {
+            continue;
+        };
+        if dst_c != src_c {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("convert opcode {conv_op} component count mismatch ({src_c} -> {dst_c})"),
+            ));
+        }
+        match conv_op {
+            OP_F_CONVERT => {
+                if !dst_is_f || !src_is_f || dst_w == src_w {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpFConvert requires distinct float widths (got is_float={src_is_f}/{dst_is_f}, widths {src_w} -> {dst_w})"
+                        ),
+                    ));
+                }
+            }
+            OP_S_CONVERT | OP_U_CONVERT if dst_is_f || src_is_f || dst_w == src_w => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpSConvert/OpUConvert require distinct integer widths (got is_float={src_is_f}/{dst_is_f}, widths {src_w} -> {dst_w})"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
+    for (dst_ty, src_id) in pending_bitcast_checks {
+        let Some(&src_ty) = id_types.get(&src_id) else {
+            continue;
+        };
+        let (Some((_, dst_w, dst_c)), Some((_, src_w, src_c))) =
+            (numeric_shape(dst_ty), numeric_shape(src_ty))
+        else {
+            continue;
+        };
+        if dst_w.saturating_mul(dst_c) != src_w.saturating_mul(src_c) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpBitcast bit-width mismatch ({src_c}x{src_w} -> {dst_c}x{dst_w} bits)"),
+            ));
+        }
     }
     if uses_ray_query && (!has_ray_query_cap || !has_ray_query_ext) {
         return Err(AlError::parse(
@@ -9253,5 +9520,165 @@ mod tests {
             gs_err.contains("GeometryStreams"),
             "unexpected error: {gs_err}"
         );
+    }
+
+    #[test]
+    fn entry296_validate_spirv_enforces_16bit_caps_converts_and_bitcast_widths() {
+        let build_16bit = |emit_f16_cap: bool,
+                           emit_i16_cap: bool,
+                           emit_ssbo_cap: bool,
+                           emit_ubo_cap: bool,
+                           use_ubo: bool,
+                           bad_op: &str|
+         -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            if emit_f16_cap {
+                sw.emit(OP_CAPABILITY, &[CAP_FLOAT16]);
+            }
+            if emit_i16_cap {
+                sw.emit(OP_CAPABILITY, &[CAP_INT16]);
+            }
+            if emit_ssbo_cap {
+                sw.emit(OP_CAPABILITY, &[CAP_STORAGE_BUFFER_16BIT_ACCESS]);
+            }
+            if emit_ubo_cap {
+                sw.emit(
+                    OP_CAPABILITY,
+                    &[CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS],
+                );
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_f16 = sw.alloc_id();
+            let t_f32 = sw.alloc_id();
+            let t_i16 = sw.alloc_id();
+            let t_u16 = sw.alloc_id();
+            let t_i32 = sw.alloc_id();
+            let t_arr = sw.alloc_id();
+            let t_struct = sw.alloc_id();
+            let sc = if use_ubo {
+                SC_UNIFORM
+            } else {
+                SC_STORAGE_BUFFER
+            };
+            let t_ptr_buf = sw.alloc_id();
+            let v_buf = sw.alloc_id();
+            let fn_id = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let c_f16 = sw.alloc_id();
+            let c_f32 = sw.alloc_id();
+            let c_i16 = sw.alloc_id();
+            let r_f32 = sw.alloc_id();
+            let r_i32 = sw.alloc_id();
+            let r_u16 = sw.alloc_id();
+            let r_bad = sw.alloc_id();
+
+            let mut ep = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ep.extend_from_slice(&encode_spirv_string("main"));
+            ep.push(v_buf);
+            sw.emit(OP_ENTRY_POINT, &ep);
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+            sw.emit(OP_DECORATE, &[t_arr, DEC_ARRAY_STRIDE, 2]);
+            sw.emit(OP_DECORATE, &[t_struct, DEC_BLOCK]);
+            sw.emit(OP_MEMBER_DECORATE, &[t_struct, 0, DEC_OFFSET, 0]);
+            sw.emit(OP_DECORATE, &[v_buf, DEC_DESCRIPTOR_SET, 0]);
+            sw.emit(OP_DECORATE, &[v_buf, DEC_BINDING, 0]);
+
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_FLOAT, &[t_f16, 16]);
+            sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+            sw.emit(OP_TYPE_INT, &[t_i16, 16, 1]);
+            sw.emit(OP_TYPE_INT, &[t_u16, 16, 0]);
+            sw.emit(OP_TYPE_INT, &[t_i32, 32, 1]);
+            sw.emit(OP_TYPE_RUNTIME_ARRAY, &[t_arr, t_f16]);
+            sw.emit(OP_TYPE_STRUCT, &[t_struct, t_arr]);
+            sw.emit(OP_TYPE_POINTER, &[t_ptr_buf, sc, t_struct]);
+            sw.emit(OP_VARIABLE, &[t_ptr_buf, v_buf, sc]);
+            sw.emit(OP_CONSTANT, &[t_f16, c_f16, 0x3C00]);
+            sw.emit(OP_CONSTANT, &[t_f32, c_f32, 1.0f32.to_bits()]);
+            sw.emit(OP_CONSTANT, &[t_i16, c_i16, 7]);
+
+            sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            sw.emit(OP_F_CONVERT, &[t_f32, r_f32, c_f16]);
+            sw.emit(OP_S_CONVERT, &[t_i32, r_i32, c_i16]);
+            sw.emit(OP_BITCAST, &[t_u16, r_u16, c_f16]);
+            match bad_op {
+                "bad_bitcast_width" => sw.emit(OP_BITCAST, &[t_f32, r_bad, c_f16]),
+                "bad_fconvert_same_width" => sw.emit(OP_F_CONVERT, &[t_f32, r_bad, c_f32]),
+                "bad_sconvert_float" => sw.emit(OP_S_CONVERT, &[t_i16, r_bad, c_f32]),
+                _ => {}
+            }
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut out = vec![SPIRV_MAGIC, SPIRV_VERSION_1_5, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+
+        validate_spirv(&build_16bit(true, true, true, false, false, ""))
+            .expect("valid f16/i16 SSBO shader must pass validator");
+        validate_spirv(&build_16bit(true, true, false, true, true, ""))
+            .expect("valid f16/i16 UBO shader must pass validator");
+        assert!(
+            validate_spirv(&build_16bit(false, true, true, false, false, ""))
+                .unwrap_err()
+                .message()
+                .contains("Float16")
+        );
+        assert!(
+            validate_spirv(&build_16bit(true, false, true, false, false, ""))
+                .unwrap_err()
+                .message()
+                .contains("Int16")
+        );
+        assert!(
+            validate_spirv(&build_16bit(true, true, false, false, false, ""))
+                .unwrap_err()
+                .message()
+                .contains("StorageBuffer16BitAccess")
+        );
+        assert!(
+            validate_spirv(&build_16bit(true, true, true, false, true, ""))
+                .unwrap_err()
+                .message()
+                .contains("UniformAndStorageBuffer16BitAccess")
+        );
+        assert!(validate_spirv(&build_16bit(
+            true,
+            true,
+            true,
+            false,
+            false,
+            "bad_bitcast_width"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("bit-width mismatch"));
+        assert!(validate_spirv(&build_16bit(
+            true,
+            true,
+            true,
+            false,
+            false,
+            "bad_fconvert_same_width"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("distinct float widths"));
+        assert!(validate_spirv(&build_16bit(
+            true,
+            true,
+            true,
+            false,
+            false,
+            "bad_sconvert_float"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("distinct integer widths"));
     }
 }
