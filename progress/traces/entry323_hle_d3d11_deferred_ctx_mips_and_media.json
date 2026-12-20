@@ -1,0 +1,63 @@
+{
+  "entry": 323,
+  "milestone": "M14",
+  "title": "D3D11 deferred contexts, command lists, hardware GenerateMips, sub-box CopySubresourceRegion hardening, dynamic StencilRef/BlendFactor, and live Mesa Lavapipe E2E verification",
+  "branch": "entry323-hle-d3d11-deferred-ctx-mips-and-media",
+  "base_commit": "a157ac1",
+  "spec_reference": {
+    "source": "Microsoft Direct3D 11 and Direct3D 11.1 SDK specifications",
+    "covered_features": [
+      "ID3D11Device::CreateDeferredContext / CreateDeferredContext1, ID3D11DeviceContext::FinishCommandList, ExecuteCommandList, GetContextFlags, GetType, and ID3D11CommandList",
+      "ID3D11DeviceContext::GenerateMips with full mip_levels == 0 chain allocation and per-subresource readback tracking",
+      "ID3D11DeviceContext::CopySubresourceRegion / CopySubresourceRegion1 sub-box bounds clamping, empty-box no-op handling, non-zero mip/array slices, and preserving untouched cpu_dirty data",
+      "Dynamic OMSetDepthStencilState (StencilRef) and OMSetBlendState (BlendFactor) GPU execution verified pixel-exact on Mesa Lavapipe"
+    ]
+  },
+  "bugs_and_gaps_fixed": [
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "summary": "Implemented D3D11 deferred contexts (CreateDeferredContext/CreateDeferredContext1) with isolated context state, PSO caches, dirty-resource tracking, scratch-upload UpdateSubresource and Map(WRITE_DISCARD/WRITE_NO_OVERWRITE) -> Unmap, FinishCommandList (with RestoreDeferredContextState handling), ID3D11CommandList COM object (IID_ID3D11_COMMAND_LIST), and ExecuteCommandList (with scratch ID remapping for multi-replay and RestoreContextState handling). Updated D3D11_FEATURE_THREADING to report DriverCommandLists = 1 and wired GetContextFlags and GetType."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "summary": "Implemented ID3D11DeviceContext::GenerateMips (slot 54) via cached fullscreen-triangle HLSL/DXBC downsample shaders compiled through al-shader into temporary single-mip textures before copying back to target mips, avoiding same-image SRV/RTV layout conflicts while leaving caller context state untouched. Fixed MipLevels == 0 texture creation to allocate full mipmap chains down to 1x1 and wired SRV/RTV/DSV mip and array slice ranges."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "summary": "Hardened CopySubresourceRegion/CopySubresourceRegion1 to treat empty boxes as no-ops, clamp src/dst bounds against subresource dimensions, and preserve pending dst cpu_dirty uploads for untouched pixels/mips/slices. Fixed ensure_resource_uploaded_into_batch so it no longer clears gpu_dirty on resources modified in the same batch, moved initial uploads into a dedicated prefix so deferred scratch uploads stay in command order, and added per-subresource readback validity tracking so Map(READ) across multiple mips or array slices always reads fresh GPU data."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "summary": "Removed unused stub_zero_impl, d_s_z, and s_z helpers replaced by real GetContextFlags."
+    },
+    {
+      "file": "crates/al-hle/tests/d3d11_lavapipe_e2e.rs",
+      "summary": "Added 4 headless-CI-safe live Mesa Lavapipe E2E tests (gracefully skipping via try_new_live_bridge when no Vulkan ICD is present) verifying deferred contexts/command lists with RestoreContextState and replay, exact GenerateMips mip 1/2/3 downsampling, sub-box/mip/array-slice CopySubresourceRegion preserving untouched dst pixels, and dynamic StencilRef masking plus dynamic BlendFactor updates."
+    }
+  ],
+  "new_tests": [
+    "d3d11_lavapipe_e2e::d3d11_lavapipe_deferred_context_command_list_and_restore_state",
+    "d3d11_lavapipe_e2e::d3d11_lavapipe_generate_mips_exact_downsample",
+    "d3d11_lavapipe_e2e::d3d11_lavapipe_copy_subresource_region_box_mip_and_array_slice",
+    "d3d11_lavapipe_e2e::d3d11_lavapipe_dynamic_stencil_ref_and_blend_factor"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_hle_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_hle": {
+      "passed": 818,
+      "failed": 0,
+      "ignored": 1,
+      "lib_unit_tests": 777,
+      "al_evdev_probe": 16,
+      "al_inspect": 8,
+      "d3d11_lavapipe_e2e": 8,
+      "hle_fuzz_hardening": 8,
+      "m1_boot_tracer": 1
+    },
+    "vulkan_icd": "Mesa Lavapipe (lvp_icd.json, WSL)",
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS",
+    "note": "WSL /tmp tmpfs was at 99% full (224M free of 13G), causing lld bus error in /tmp/al-wsl-shared; Linux build/test verification ran cleanly with CARGO_TARGET_DIR=/var/tmp/al-wsl-323 without touching /tmp."
+  }
+}
