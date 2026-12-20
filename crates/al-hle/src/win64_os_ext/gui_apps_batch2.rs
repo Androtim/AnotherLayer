@@ -1343,6 +1343,756 @@ b2_abi_fn!(pub hle_hit_test_theme_background(
     S_OK
 });
 
+// ---------------------------------------------------------------------------
+// Entry #308: iced-cube-demo (PROPVARIANT/VARIANT), NyaTerm (Win32/OLE/WTS/SCM),
+// and MIDI/display/APC helpers for desktop GUI apps.
+// ---------------------------------------------------------------------------
+
+const VT_EMPTY: u16 = 0;
+const VT_NULL: u16 = 1;
+const VT_I2: u16 = 2;
+const VT_I4: u16 = 3;
+const VT_R4: u16 = 4;
+const VT_R8: u16 = 5;
+const VT_BSTR: u16 = 8;
+const VT_BOOL: u16 = 11;
+const VT_I1: u16 = 16;
+const VT_UI1: u16 = 17;
+const VT_UI2: u16 = 18;
+const VT_UI4: u16 = 19;
+const VT_I8: u16 = 20;
+const VT_UI8: u16 = 21;
+const VT_INT: u16 = 22;
+const VT_UINT: u16 = 23;
+const VT_LPWSTR: u16 = 31;
+
+#[cfg(test)]
+const VARIANT_BOOL_TRUE: i16 = -1;
+#[cfg(test)]
+const VARIANT_BOOL_FALSE: i16 = 0;
+const PROPVARIANT_SIZE: usize = 24;
+const E_INVALIDARG_HR: i32 = 0x8007_0057u32 as i32;
+const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32 as i32;
+const CO_E_CLASSSTRING: i32 = 0x8004_01F3u32 as i32;
+const TYPE_E_CANTLOADLIBRARY: i32 = 0x8002_9C4Au32 as i32;
+const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+const ERROR_NO_DATA_CODE: u32 = 232;
+const MMSYSERR_NODRIVER: u32 = 6;
+const MMSYSERR_BADDEVICEID: u32 = 2;
+const ENUM_CURRENT_SETTINGS: u32 = 0xFFFF_FFFF;
+
+fn set_last_error(code: u32) {
+    super::default_os_ext()
+        .godot_user32_batch6
+        .set_last_error(code);
+}
+
+unsafe fn read_vt(p: *const c_void) -> u16 {
+    ptr::read_unaligned(p.cast::<u16>())
+}
+
+unsafe fn pv_to_i64(p: *const c_void) -> Option<i64> {
+    if !is_valid_ptr(p) {
+        return None;
+    }
+    let data = p.cast::<u8>().add(8);
+    match read_vt(p) {
+        VT_EMPTY | VT_NULL => Some(0),
+        VT_I1 => Some(i64::from(ptr::read_unaligned(data.cast::<i8>()))),
+        VT_UI1 => Some(i64::from(ptr::read_unaligned(data))),
+        VT_I2 => Some(i64::from(ptr::read_unaligned(data.cast::<i16>()))),
+        VT_UI2 => Some(i64::from(ptr::read_unaligned(data.cast::<u16>()))),
+        VT_I4 | VT_INT => Some(i64::from(ptr::read_unaligned(data.cast::<i32>()))),
+        VT_UI4 | VT_UINT => Some(i64::from(ptr::read_unaligned(data.cast::<u32>()))),
+        VT_I8 => Some(ptr::read_unaligned(data.cast::<i64>())),
+        VT_UI8 => i64::try_from(ptr::read_unaligned(data.cast::<u64>())).ok(),
+        VT_BOOL => Some(if ptr::read_unaligned(data.cast::<i16>()) != 0 {
+            1
+        } else {
+            0
+        }),
+        VT_R4 => {
+            let f = ptr::read_unaligned(data.cast::<f32>());
+            if f.is_finite() {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        VT_R8 => {
+            let f = ptr::read_unaligned(data.cast::<f64>());
+            if f.is_finite() {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+unsafe fn pv_to_u64(p: *const c_void) -> Option<u64> {
+    if !is_valid_ptr(p) {
+        return None;
+    }
+    let data = p.cast::<u8>().add(8);
+    match read_vt(p) {
+        VT_EMPTY | VT_NULL => Some(0),
+        VT_UI8 => Some(ptr::read_unaligned(data.cast::<u64>())),
+        _ => pv_to_i64(p).and_then(|v| u64::try_from(v).ok()),
+    }
+}
+
+unsafe fn pv_to_f64(p: *const c_void) -> Option<f64> {
+    if !is_valid_ptr(p) {
+        return None;
+    }
+    let data = p.cast::<u8>().add(8);
+    match read_vt(p) {
+        VT_EMPTY | VT_NULL => Some(0.0),
+        VT_R4 => Some(f64::from(ptr::read_unaligned(data.cast::<f32>()))),
+        VT_R8 => Some(ptr::read_unaligned(data.cast::<f64>())),
+        VT_UI8 => Some(ptr::read_unaligned(data.cast::<u64>()) as f64),
+        _ => pv_to_i64(p).map(|v| v as f64),
+    }
+}
+
+unsafe fn pv_write_empty(dst: *mut c_void) {
+    ptr::write_bytes(dst.cast::<u8>(), 0, PROPVARIANT_SIZE);
+}
+
+unsafe fn read_utf16_slice_len(p: *const u16, max_units: usize) -> usize {
+    let mut len = 0;
+    while len < max_units && ptr::read_unaligned(p.add(len)) != 0 {
+        len += 1;
+    }
+    len
+}
+
+b2_abi_fn!(pub hle_prop_variant_copy(dst: *mut c_void, src: *const c_void) -> i32 {
+    if !is_valid_mut_ptr(dst) || !is_valid_ptr(src) {
+        return E_INVALIDARG_HR;
+    }
+    let vt = read_vt(src);
+    match vt {
+        VT_EMPTY | VT_NULL | VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_INT
+        | VT_UINT | VT_I8 | VT_UI8 | VT_R4 | VT_R8 | VT_BOOL => {
+            ptr::copy(src.cast::<u8>(), dst.cast::<u8>(), PROPVARIANT_SIZE);
+            S_OK
+        }
+        VT_LPWSTR => {
+            let s = ptr::read_unaligned(src.cast::<u8>().add(8).cast::<*const u16>());
+            pv_write_empty(dst);
+            if !is_valid_ptr(s) {
+                return S_OK;
+            }
+            let len = read_utf16_slice_len(s, 65536);
+            let byte_len = (len + 1) * 2;
+            let buf = hle_co_task_mem_alloc(byte_len);
+            if buf.is_null() {
+                return E_FAIL;
+            }
+            ptr::copy_nonoverlapping(s.cast::<u8>(), buf.cast::<u8>(), len * 2);
+            ptr::write_unaligned(buf.cast::<u16>().add(len), 0);
+            ptr::write_unaligned(dst.cast::<u16>(), VT_LPWSTR);
+            ptr::write_unaligned(dst.cast::<u8>().add(8).cast::<*mut c_void>(), buf);
+            S_OK
+        }
+        VT_BSTR => {
+            let s = ptr::read_unaligned(src.cast::<u8>().add(8).cast::<*const u16>());
+            pv_write_empty(dst);
+            if !is_valid_ptr(s) {
+                return S_OK;
+            }
+            let len = read_utf16_slice_len(s, 65536);
+            let byte_len = (len + 1) * 2;
+            // Allocate BSTR-compatible buffer with 4-byte length prefix.
+            let raw = hle_co_task_mem_alloc(4 + byte_len);
+            if raw.is_null() {
+                return E_FAIL;
+            }
+            ptr::write_unaligned(raw.cast::<u32>(), (len * 2) as u32);
+            let str_ptr = raw.cast::<u8>().add(4);
+            ptr::copy_nonoverlapping(s.cast::<u8>(), str_ptr, len * 2);
+            ptr::write_unaligned(str_ptr.cast::<u16>().add(len), 0);
+            ptr::write_unaligned(dst.cast::<u16>(), VT_BSTR);
+            ptr::write_unaligned(dst.cast::<u8>().add(8).cast::<*mut u8>(), str_ptr);
+            S_OK
+        }
+        _ => {
+            pv_write_empty(dst);
+            E_NOTIMPL
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_compare_ex(
+    propvar1: *const c_void,
+    propvar2: *const c_void,
+    _unit: i32,
+    _flags: i32,
+) -> i32 {
+    if !is_valid_ptr(propvar1) || !is_valid_ptr(propvar2) {
+        return 0;
+    }
+    let vt1 = read_vt(propvar1);
+    let vt2 = read_vt(propvar2);
+    if vt1 == VT_EMPTY && vt2 == VT_EMPTY {
+        return 0;
+    }
+    if vt1 == VT_EMPTY {
+        return -1;
+    }
+    if vt2 == VT_EMPTY {
+        return 1;
+    }
+    if let (Some(a), Some(b)) = (pv_to_f64(propvar1), pv_to_f64(propvar2)) {
+        if a < b {
+            return -1;
+        }
+        if a > b {
+            return 1;
+        }
+        return 0;
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_boolean(p: *const c_void, pf_ret: *mut i32) -> i32 {
+    if !is_valid_mut_ptr(pf_ret) {
+        return E_POINTER;
+    }
+    match pv_to_i64(p) {
+        Some(v) => {
+            ptr::write_unaligned(pf_ret, if v != 0 { 1 } else { 0 });
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pf_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_double(p: *const c_void, pdbl_ret: *mut f64) -> i32 {
+    if !is_valid_mut_ptr(pdbl_ret) {
+        return E_POINTER;
+    }
+    match pv_to_f64(p) {
+        Some(v) => {
+            ptr::write_unaligned(pdbl_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pdbl_ret, 0.0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_int16(p: *const c_void, pi_ret: *mut i16) -> i32 {
+    if !is_valid_mut_ptr(pi_ret) {
+        return E_POINTER;
+    }
+    match pv_to_i64(p).and_then(|v| i16::try_from(v).ok()) {
+        Some(v) => {
+            ptr::write_unaligned(pi_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pi_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_int32(p: *const c_void, pl_ret: *mut i32) -> i32 {
+    if !is_valid_mut_ptr(pl_ret) {
+        return E_POINTER;
+    }
+    match pv_to_i64(p).and_then(|v| i32::try_from(v).ok()) {
+        Some(v) => {
+            ptr::write_unaligned(pl_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pl_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_int64(p: *const c_void, pll_ret: *mut i64) -> i32 {
+    if !is_valid_mut_ptr(pll_ret) {
+        return E_POINTER;
+    }
+    match pv_to_i64(p) {
+        Some(v) => {
+            ptr::write_unaligned(pll_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pll_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_uint16(p: *const c_void, pui_ret: *mut u16) -> i32 {
+    if !is_valid_mut_ptr(pui_ret) {
+        return E_POINTER;
+    }
+    match pv_to_u64(p).and_then(|v| u16::try_from(v).ok()) {
+        Some(v) => {
+            ptr::write_unaligned(pui_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pui_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_uint32(p: *const c_void, pul_ret: *mut u32) -> i32 {
+    if !is_valid_mut_ptr(pul_ret) {
+        return E_POINTER;
+    }
+    match pv_to_u64(p).and_then(|v| u32::try_from(v).ok()) {
+        Some(v) => {
+            ptr::write_unaligned(pul_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pul_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_uint64(p: *const c_void, pull_ret: *mut u64) -> i32 {
+    if !is_valid_mut_ptr(pull_ret) {
+        return E_POINTER;
+    }
+    match pv_to_u64(p) {
+        Some(v) => {
+            ptr::write_unaligned(pull_ret, v);
+            S_OK
+        }
+        None => {
+            ptr::write_unaligned(pull_ret, 0);
+            E_INVALIDARG_HR
+        }
+    }
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_variant(p_propvar: *const c_void, p_var: *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(p_var) || !is_valid_ptr(p_propvar) {
+        return E_INVALIDARG_HR;
+    }
+    let vt = read_vt(p_propvar);
+    if vt == VT_LPWSTR {
+        pv_write_empty(p_var);
+        let s = ptr::read_unaligned(p_propvar.cast::<u8>().add(8).cast::<*const u16>());
+        if !is_valid_ptr(s) {
+            ptr::write_unaligned(p_var.cast::<u16>(), VT_EMPTY);
+            return S_OK;
+        }
+        let len = read_utf16_slice_len(s, 65536);
+        let raw = hle_co_task_mem_alloc(4 + (len + 1) * 2);
+        if raw.is_null() {
+            return E_FAIL;
+        }
+        ptr::write_unaligned(raw.cast::<u32>(), (len * 2) as u32);
+        let str_ptr = raw.cast::<u8>().add(4);
+        ptr::copy_nonoverlapping(s.cast::<u8>(), str_ptr, len * 2);
+        ptr::write_unaligned(str_ptr.cast::<u16>().add(len), 0);
+        ptr::write_unaligned(p_var.cast::<u16>(), VT_BSTR);
+        ptr::write_unaligned(p_var.cast::<u8>().add(8).cast::<*mut u8>(), str_ptr);
+        return S_OK;
+    }
+    hle_prop_variant_copy(p_var, p_propvar)
+});
+
+b2_abi_fn!(pub hle_variant_to_prop_variant(p_var: *const c_void, p_propvar: *mut c_void) -> i32 {
+    hle_prop_variant_copy(p_propvar, p_var)
+});
+
+b2_abi_fn!(pub hle_lstrcmp_w(lp_string1: *const u16, lp_string2: *const u16) -> i32 {
+    if !is_valid_ptr(lp_string1) && !is_valid_ptr(lp_string2) {
+        return 0;
+    }
+    if !is_valid_ptr(lp_string1) {
+        return -1;
+    }
+    if !is_valid_ptr(lp_string2) {
+        return 1;
+    }
+    let mut i = 0usize;
+    while i < 1_048_576 {
+        let a = ptr::read_unaligned(lp_string1.add(i));
+        let b = ptr::read_unaligned(lp_string2.add(i));
+        if a != b {
+            return if a < b { -1 } else { 1 };
+        }
+        if a == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_char_next_w(lpsz: *const u16) -> *const u16 {
+    if !is_valid_ptr(lpsz) {
+        return lpsz;
+    }
+    if ptr::read_unaligned(lpsz) == 0 {
+        lpsz
+    } else {
+        lpsz.add(1)
+    }
+});
+
+b2_abi_fn!(pub hle_load_type_lib(_sz_file: *const u16, pptlib: *mut *mut c_void) -> i32 {
+    if is_valid_mut_ptr(pptlib) {
+        ptr::write_unaligned(pptlib, ptr::null_mut());
+    }
+    TYPE_E_CANTLOADLIBRARY
+});
+
+b2_abi_fn!(pub hle_load_reg_type_lib(
+    _rguid: *const c_void,
+    _w_ver_major: u16,
+    _w_ver_minor: u16,
+    _lcid: u32,
+    pptlib: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pptlib) {
+        ptr::write_unaligned(pptlib, ptr::null_mut());
+    }
+    TYPE_E_CANTLOADLIBRARY
+});
+
+b2_abi_fn!(pub hle_ole_create_font_indirect(
+    _lp_font_desc: *const c_void,
+    _riid: *const c_void,
+    lplpv_obj: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(lplpv_obj) {
+        ptr::write_unaligned(lplpv_obj, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
+b2_abi_fn!(pub hle_query_service_config_w(
+    _h_service: *mut c_void,
+    _lp_service_config: *mut c_void,
+    _cb_buf_size: u32,
+    pcb_bytes_needed: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(pcb_bytes_needed) {
+        ptr::write_unaligned(pcb_bytes_needed, 0);
+    }
+    set_last_error(ERROR_SERVICE_DOES_NOT_EXIST);
+    0
+});
+
+b2_abi_fn!(pub hle_query_service_config2_w(
+    _h_service: *mut c_void,
+    _dw_info_level: u32,
+    _lp_buffer: *mut u8,
+    _cb_buf_size: u32,
+    pcb_bytes_needed: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(pcb_bytes_needed) {
+        ptr::write_unaligned(pcb_bytes_needed, 0);
+    }
+    set_last_error(ERROR_SERVICE_DOES_NOT_EXIST);
+    0
+});
+
+b2_abi_fn!(pub hle_start_service_w(
+    _h_service: *mut c_void,
+    _dw_num_service_args: u32,
+    _lp_service_arg_vectors: *const *const u16,
+) -> i32 {
+    set_last_error(ERROR_SERVICE_DOES_NOT_EXIST);
+    0
+});
+
+b2_abi_fn!(pub hle_change_service_config_w(
+    _h_service: *mut c_void,
+    _dw_service_type: u32,
+    _dw_start_type: u32,
+    _dw_error_control: u32,
+    _lp_binary_path_name: *const u16,
+    _lp_load_order_group: *const u16,
+    _lpdw_tag_id: *mut u32,
+    _lp_dependencies: *const u16,
+    _lp_service_start_name: *const u16,
+    _lp_password: *const u16,
+    _lp_display_name: *const u16,
+) -> i32 {
+    set_last_error(ERROR_SERVICE_DOES_NOT_EXIST);
+    0
+});
+
+b2_abi_fn!(pub hle_sh_create_std_enum_fmt_etc(
+    _cfmt: u32,
+    _afmt: *const c_void,
+    ppenum_formatetc: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(ppenum_formatetc) {
+        ptr::write_unaligned(ppenum_formatetc, ptr::null_mut());
+    }
+    E_NOTIMPL
+});
+
+b2_abi_fn!(pub hle_get_registered_raw_input_devices(
+    _p_raw_input_devices: *mut c_void,
+    pui_num_devices: *mut u32,
+    _cb_size: u32,
+) -> u32 {
+    if is_valid_mut_ptr(pui_num_devices) {
+        ptr::write_unaligned(pui_num_devices, 0);
+    }
+    0
+});
+
+b2_abi_fn!(pub hle_clsid_from_prog_id(_lpsz_prog_id: *const u16, lpclsid: *mut u8) -> i32 {
+    if is_valid_mut_ptr(lpclsid) {
+        ptr::write_bytes(lpclsid, 0, 16);
+    }
+    CO_E_CLASSSTRING
+});
+
+b2_abi_fn!(pub hle_co_get_class_object(
+    _rclsid: *const c_void,
+    _dw_cls_context: u32,
+    _pv_reserved: *mut c_void,
+    _riid: *const c_void,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(ppv) {
+        ptr::write_unaligned(ppv, ptr::null_mut());
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+});
+
+b2_abi_fn!(pub hle_ole_set_clipboard(_p_data_obj: *mut c_void) -> i32 {
+    S_OK
+});
+
+b2_abi_fn!(pub hle_ole_is_current_clipboard(_p_data_obj: *mut c_void) -> i32 {
+    1 // S_FALSE
+});
+
+b2_abi_fn!(pub hle_ole_lock_running(_p_unknown: *mut c_void, _f_lock: i32, _f_last_unlock_closes: i32) -> i32 {
+    S_OK
+});
+
+b2_abi_fn!(pub hle_wts_query_session_information_w(
+    _h_server: *mut c_void,
+    _session_id: u32,
+    _wts_info_class: i32,
+    pp_buffer: *mut *mut u16,
+    p_bytes_returned: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(pp_buffer) {
+        ptr::write_unaligned(pp_buffer, ptr::null_mut());
+    }
+    if is_valid_mut_ptr(p_bytes_returned) {
+        ptr::write_unaligned(p_bytes_returned, 0);
+    }
+    set_last_error(ERROR_NOT_SUPPORTED);
+    0
+});
+
+b2_abi_fn!(pub hle_wts_enumerate_sessions_w(
+    _h_server: *mut c_void,
+    _reserved: u32,
+    _version: u32,
+    pp_session_info: *mut *mut c_void,
+    p_count: *mut u32,
+) -> i32 {
+    if is_valid_mut_ptr(pp_session_info) {
+        ptr::write_unaligned(pp_session_info, ptr::null_mut());
+    }
+    if is_valid_mut_ptr(p_count) {
+        ptr::write_unaligned(p_count, 0);
+    }
+    set_last_error(ERROR_NOT_SUPPORTED);
+    0
+});
+
+b2_abi_fn!(pub hle_wts_free_memory(_p_memory: *mut c_void) -> () {
+    // No WTS heap buffers are ever handed out by this sandboxed HLE backend.
+});
+
+b2_abi_fn!(pub hle_get_ip_net_table(
+    _ip_net_table: *mut c_void,
+    size_pointer: *mut u32,
+    _order: i32,
+) -> u32 {
+    if is_valid_mut_ptr(size_pointer) {
+        ptr::write_unaligned(size_pointer, 0);
+    }
+    ERROR_NO_DATA_CODE
+});
+
+b2_abi_fn!(pub hle_queue_user_apc(_pfn_apc: *mut c_void, _h_thread: *mut c_void, _dw_data: usize) -> u32 {
+    // Sandboxed no-op: do not inject arbitrary async callbacks into guest threads.
+    1
+});
+
+b2_abi_fn!(pub hle_enum_display_settings_a(
+    _lpsz_device_name: *const u8,
+    i_mode_num: u32,
+    lp_dev_mode: *mut u8,
+) -> i32 {
+    if i_mode_num != ENUM_CURRENT_SETTINGS && i_mode_num != 0 {
+        return 0;
+    }
+    if !is_valid_mut_ptr(lp_dev_mode) {
+        return 0;
+    }
+    // DEVMODEA header fields: dmSize (offset 36), dmFields (offset 40),
+    // dmBitsPerPel (offset 104), dmPelsWidth (108), dmPelsHeight (112), dmDisplayFrequency (120).
+    let dm_size = ptr::read_unaligned(lp_dev_mode.add(36).cast::<u16>()) as usize;
+    if dm_size < 124 {
+        ptr::write_unaligned(lp_dev_mode.add(36).cast::<u16>(), 124);
+    }
+    // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+    ptr::write_unaligned(lp_dev_mode.add(40).cast::<u32>(), 0x005C_0000);
+    ptr::write_unaligned(lp_dev_mode.add(104).cast::<u32>(), 32);
+    ptr::write_unaligned(lp_dev_mode.add(108).cast::<u32>(), 1920);
+    ptr::write_unaligned(lp_dev_mode.add(112).cast::<u32>(), 1080);
+    ptr::write_unaligned(lp_dev_mode.add(120).cast::<u32>(), 60);
+    1
+});
+
+b2_abi_fn!(pub hle_midi_out_get_num_devs() -> u32 {
+    0
+});
+
+b2_abi_fn!(pub hle_midi_out_get_dev_caps_w(_u_device_id: usize, _pmoc: *mut c_void, _cbmoc: u32) -> u32 {
+    MMSYSERR_BADDEVICEID
+});
+
+b2_abi_fn!(pub hle_midi_out_open(
+    phmo: *mut *mut c_void,
+    _u_device_id: u32,
+    _dw_callback: usize,
+    _dw_instance: usize,
+    _fdw_open: u32,
+) -> u32 {
+    if is_valid_mut_ptr(phmo) {
+        ptr::write_unaligned(phmo, ptr::null_mut());
+    }
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_prepare_header(_hmo: *mut c_void, _pmh: *mut c_void, _cbmh: u32) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_unprepare_header(_hmo: *mut c_void, _pmh: *mut c_void, _cbmh: u32) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_short_msg(_hmo: *mut c_void, _dw_msg: u32) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_long_msg(_hmo: *mut c_void, _pmh: *mut c_void, _cbmh: u32) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_reset(_hmo: *mut c_void) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_midi_out_close(_hmo: *mut c_void) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
+b2_abi_fn!(pub hle_prop_variant_to_string_alloc(
+    p: *const c_void,
+    ppsz_out: *mut *mut u16,
+) -> i32 {
+    if !is_valid_mut_ptr(ppsz_out) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(ppsz_out, ptr::null_mut());
+    if !is_valid_ptr(p) {
+        return E_INVALIDARG_HR;
+    }
+    let vt = read_vt(p);
+    let owned: String = match vt {
+        VT_EMPTY | VT_NULL => String::new(),
+        VT_LPWSTR | VT_BSTR => {
+            let s = ptr::read_unaligned(p.cast::<u8>().add(8).cast::<*const u16>());
+            if !is_valid_ptr(s) {
+                String::new()
+            } else {
+                let len = read_utf16_slice_len(s, 65536);
+                let byte_len = (len + 1) * 2;
+                let buf = hle_co_task_mem_alloc(byte_len);
+                if buf.is_null() {
+                    return E_FAIL;
+                }
+                ptr::copy_nonoverlapping(s.cast::<u8>(), buf.cast::<u8>(), len * 2);
+                ptr::write_unaligned(buf.cast::<u16>().add(len), 0);
+                ptr::write_unaligned(ppsz_out, buf.cast::<u16>());
+                return S_OK;
+            }
+        }
+        _ => match pv_to_i64(p) {
+            Some(v) => v.to_string(),
+            None => return E_INVALIDARG_HR,
+        },
+    };
+    let units: Vec<u16> = owned.encode_utf16().chain(std::iter::once(0)).collect();
+    let buf = hle_co_task_mem_alloc(units.len() * 2);
+    if buf.is_null() {
+        return E_FAIL;
+    }
+    ptr::copy_nonoverlapping(units.as_ptr(), buf.cast::<u16>(), units.len());
+    ptr::write_unaligned(ppsz_out, buf.cast::<u16>());
+    S_OK
+});
+
+b2_abi_fn!(pub hle_wnet_add_connection2_w(
+    _lp_net_resource: *const c_void,
+    _lp_password: *const u16,
+    _lp_username: *const u16,
+    _dw_flags: u32,
+) -> u32 {
+    // Sandboxed: never mount host network shares.
+    ERROR_NOT_SUPPORTED
+});
+
+b2_abi_fn!(pub hle_wnet_cancel_connection2_w(
+    _lp_name: *const u16,
+    _dw_flags: u32,
+    _f_force: i32,
+) -> u32 {
+    ERROR_NOT_SUPPORTED
+});
+
+b2_abi_fn!(pub hle_ole_get_clipboard(pp_data_obj: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(pp_data_obj) {
+        return E_POINTER;
+    }
+    ptr::write_unaligned(pp_data_obj, ptr::null_mut());
+    E_NOTIMPL
+});
+
+b2_abi_fn!(pub hle_midi_out_message(_hmo: *mut c_void, _u_msg: u32, _dw1: usize, _dw2: usize) -> u32 {
+    MMSYSERR_NODRIVER
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -1573,6 +2323,114 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("gdi32.dll", "PtInRegion") => hle_pt_in_region as *const () as usize,
         ("uxtheme.dll", "HitTestThemeBackground") => {
             hle_hit_test_theme_background as *const () as usize
+        }
+        // Entry #308: PROPVARIANT/VARIANT conversions (iced-cube), Win32/OLE/WTS/SCM (NyaTerm),
+        // and MIDI/display/APC helpers.
+        ("ole32.dll" | "combase.dll", "PropVariantCopy") => {
+            hle_prop_variant_copy as *const () as usize
+        }
+        ("propsys.dll", "PropVariantCompareEx") => {
+            hle_prop_variant_compare_ex as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToBoolean") | ("propsys.dll", "VariantToBoolean") => {
+            hle_prop_variant_to_boolean as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToDouble") | ("propsys.dll", "VariantToDouble") => {
+            hle_prop_variant_to_double as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToInt16") | ("propsys.dll", "VariantToInt16") => {
+            hle_prop_variant_to_int16 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToInt32") | ("propsys.dll", "VariantToInt32") => {
+            hle_prop_variant_to_int32 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToInt64") | ("propsys.dll", "VariantToInt64") => {
+            hle_prop_variant_to_int64 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToUInt16") | ("propsys.dll", "VariantToUInt16") => {
+            hle_prop_variant_to_uint16 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToUInt32") | ("propsys.dll", "VariantToUInt32") => {
+            hle_prop_variant_to_uint32 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToUInt64") | ("propsys.dll", "VariantToUInt64") => {
+            hle_prop_variant_to_uint64 as *const () as usize
+        }
+        ("propsys.dll", "PropVariantToVariant") => {
+            hle_prop_variant_to_variant as *const () as usize
+        }
+        ("propsys.dll", "VariantToPropVariant") => {
+            hle_variant_to_prop_variant as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "lstrcmpW") => hle_lstrcmp_w as *const () as usize,
+        ("user32.dll", "CharNextW") => hle_char_next_w as *const () as usize,
+        ("oleaut32.dll", "LoadTypeLib") => hle_load_type_lib as *const () as usize,
+        ("oleaut32.dll", "LoadRegTypeLib") => hle_load_reg_type_lib as *const () as usize,
+        ("oleaut32.dll", "OleCreateFontIndirect") => {
+            hle_ole_create_font_indirect as *const () as usize
+        }
+        ("advapi32.dll", "QueryServiceConfigW") => hle_query_service_config_w as *const () as usize,
+        ("advapi32.dll", "QueryServiceConfig2W") => {
+            hle_query_service_config2_w as *const () as usize
+        }
+        ("advapi32.dll", "StartServiceW") => hle_start_service_w as *const () as usize,
+        ("advapi32.dll", "ChangeServiceConfigW") => {
+            hle_change_service_config_w as *const () as usize
+        }
+        ("shell32.dll", "SHCreateStdEnumFmtEtc") => {
+            hle_sh_create_std_enum_fmt_etc as *const () as usize
+        }
+        ("user32.dll", "GetRegisteredRawInputDevices") => {
+            hle_get_registered_raw_input_devices as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CLSIDFromProgID") => {
+            hle_clsid_from_prog_id as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoGetClassObject") => {
+            hle_co_get_class_object as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "OleSetClipboard") => {
+            hle_ole_set_clipboard as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "OleIsCurrentClipboard") => {
+            hle_ole_is_current_clipboard as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "OleLockRunning") => {
+            hle_ole_lock_running as *const () as usize
+        }
+        ("wtsapi32.dll", "WTSQuerySessionInformationW") => {
+            hle_wts_query_session_information_w as *const () as usize
+        }
+        ("wtsapi32.dll", "WTSEnumerateSessionsW") => {
+            hle_wts_enumerate_sessions_w as *const () as usize
+        }
+        ("wtsapi32.dll", "WTSFreeMemory") => hle_wts_free_memory as *const () as usize,
+        ("iphlpapi.dll", "GetIpNetTable") => hle_get_ip_net_table as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "QueueUserAPC") => {
+            hle_queue_user_apc as *const () as usize
+        }
+        ("user32.dll", "EnumDisplaySettingsA") => hle_enum_display_settings_a as *const () as usize,
+        ("winmm.dll", "midiOutGetNumDevs") => hle_midi_out_get_num_devs as *const () as usize,
+        ("winmm.dll", "midiOutGetDevCapsW") => hle_midi_out_get_dev_caps_w as *const () as usize,
+        ("winmm.dll", "midiOutOpen") => hle_midi_out_open as *const () as usize,
+        ("winmm.dll", "midiOutPrepareHeader") => hle_midi_out_prepare_header as *const () as usize,
+        ("winmm.dll", "midiOutUnprepareHeader") => {
+            hle_midi_out_unprepare_header as *const () as usize
+        }
+        ("winmm.dll", "midiOutShortMsg") => hle_midi_out_short_msg as *const () as usize,
+        ("winmm.dll", "midiOutLongMsg") => hle_midi_out_long_msg as *const () as usize,
+        ("winmm.dll", "midiOutReset") => hle_midi_out_reset as *const () as usize,
+        ("winmm.dll", "midiOutClose") => hle_midi_out_close as *const () as usize,
+        ("winmm.dll", "midiOutMessage") => hle_midi_out_message as *const () as usize,
+        ("propsys.dll", "PropVariantToStringAlloc") => {
+            hle_prop_variant_to_string_alloc as *const () as usize
+        }
+        ("mpr.dll", "WNetAddConnection2W") => hle_wnet_add_connection2_w as *const () as usize,
+        ("mpr.dll", "WNetCancelConnection2W") => {
+            hle_wnet_cancel_connection2_w as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "OleGetClipboard") => {
+            hle_ole_get_clipboard as *const () as usize
         }
         _ => return None,
     };
@@ -1817,6 +2675,201 @@ mod tests {
                 E_NOTIMPL
             );
             assert!(stream.is_null());
+        }
+    }
+
+    #[test]
+    fn entry308_propvariant_win32_ole_wts_and_midi_exports() {
+        let pairs = [
+            ("ole32.dll", "PropVariantCopy"),
+            ("propsys.dll", "PropVariantCompareEx"),
+            ("propsys.dll", "PropVariantToBoolean"),
+            ("propsys.dll", "PropVariantToDouble"),
+            ("propsys.dll", "PropVariantToInt16"),
+            ("propsys.dll", "PropVariantToInt32"),
+            ("propsys.dll", "PropVariantToInt64"),
+            ("propsys.dll", "PropVariantToUInt16"),
+            ("propsys.dll", "PropVariantToUInt32"),
+            ("propsys.dll", "PropVariantToUInt64"),
+            ("propsys.dll", "PropVariantToVariant"),
+            ("propsys.dll", "VariantToBoolean"),
+            ("propsys.dll", "VariantToDouble"),
+            ("propsys.dll", "VariantToInt16"),
+            ("propsys.dll", "VariantToInt32"),
+            ("propsys.dll", "VariantToInt64"),
+            ("propsys.dll", "VariantToPropVariant"),
+            ("propsys.dll", "VariantToUInt16"),
+            ("propsys.dll", "VariantToUInt32"),
+            ("propsys.dll", "VariantToUInt64"),
+            ("kernel32.dll", "lstrcmpW"),
+            ("user32.dll", "CharNextW"),
+            ("oleaut32.dll", "LoadTypeLib"),
+            ("oleaut32.dll", "LoadRegTypeLib"),
+            ("oleaut32.dll", "OleCreateFontIndirect"),
+            ("advapi32.dll", "QueryServiceConfigW"),
+            ("advapi32.dll", "QueryServiceConfig2W"),
+            ("advapi32.dll", "StartServiceW"),
+            ("advapi32.dll", "ChangeServiceConfigW"),
+            ("shell32.dll", "SHCreateStdEnumFmtEtc"),
+            ("user32.dll", "GetRegisteredRawInputDevices"),
+            ("ole32.dll", "CLSIDFromProgID"),
+            ("ole32.dll", "CoGetClassObject"),
+            ("ole32.dll", "OleSetClipboard"),
+            ("ole32.dll", "OleIsCurrentClipboard"),
+            ("ole32.dll", "OleLockRunning"),
+            ("wtsapi32.dll", "WTSQuerySessionInformationW"),
+            ("wtsapi32.dll", "WTSEnumerateSessionsW"),
+            ("wtsapi32.dll", "WTSFreeMemory"),
+            ("iphlpapi.dll", "GetIpNetTable"),
+            ("kernel32.dll", "QueueUserAPC"),
+            ("user32.dll", "EnumDisplaySettingsA"),
+            ("winmm.dll", "midiOutGetNumDevs"),
+            ("winmm.dll", "midiOutGetDevCapsW"),
+            ("winmm.dll", "midiOutOpen"),
+            ("winmm.dll", "midiOutPrepareHeader"),
+            ("winmm.dll", "midiOutUnprepareHeader"),
+            ("winmm.dll", "midiOutShortMsg"),
+            ("winmm.dll", "midiOutLongMsg"),
+            ("winmm.dll", "midiOutReset"),
+            ("winmm.dll", "midiOutClose"),
+            ("winmm.dll", "midiOutMessage"),
+            ("propsys.dll", "PropVariantToStringAlloc"),
+            ("mpr.dll", "WNetAddConnection2W"),
+            ("mpr.dll", "WNetCancelConnection2W"),
+            ("ole32.dll", "OleGetClipboard"),
+        ];
+        for (dll, sym) in pairs {
+            assert_eq!(
+                classify_export(dll, sym),
+                Some(ImportResolution::HleImplemented),
+                "{dll}!{sym}"
+            );
+            assert!(lookup_export(dll, sym).is_some(), "{dll}!{sym}");
+        }
+
+        unsafe {
+            let mut src = [0u8; PROPVARIANT_SIZE];
+            let mut dst = [0u8; PROPVARIANT_SIZE];
+            ptr::write_unaligned(src.as_mut_ptr().cast::<u16>(), VT_I4);
+            ptr::write_unaligned(src.as_mut_ptr().add(8).cast::<i32>(), -42);
+            assert_eq!(
+                hle_prop_variant_copy(dst.as_mut_ptr().cast(), src.as_ptr().cast()),
+                S_OK
+            );
+            let mut i32_out: i32 = 0;
+            assert_eq!(
+                hle_prop_variant_to_int32(dst.as_ptr().cast(), &mut i32_out),
+                S_OK
+            );
+            assert_eq!(i32_out, -42);
+            let mut f64_out: f64 = 0.0;
+            assert_eq!(
+                hle_prop_variant_to_double(dst.as_ptr().cast(), &mut f64_out),
+                S_OK
+            );
+            assert_eq!(f64_out, -42.0);
+            let mut b_out: i32 = 0;
+            assert_eq!(
+                hle_prop_variant_to_boolean(dst.as_ptr().cast(), &mut b_out),
+                S_OK
+            );
+            assert_eq!(b_out, 1);
+            let mut u32_out: u32 = 99;
+            assert_eq!(
+                hle_prop_variant_to_uint32(dst.as_ptr().cast(), &mut u32_out),
+                E_INVALIDARG_HR
+            );
+
+            let mut pv2 = [0u8; PROPVARIANT_SIZE];
+            ptr::write_unaligned(pv2.as_mut_ptr().cast::<u16>(), VT_I4);
+            ptr::write_unaligned(pv2.as_mut_ptr().add(8).cast::<i32>(), 10);
+            assert_eq!(
+                hle_prop_variant_compare_ex(dst.as_ptr().cast(), pv2.as_ptr().cast(), 0, 0),
+                -1
+            );
+            assert_eq!(
+                hle_prop_variant_compare_ex(pv2.as_ptr().cast(), dst.as_ptr().cast(), 0, 0),
+                1
+            );
+            assert_eq!(
+                hle_prop_variant_compare_ex(pv2.as_ptr().cast(), pv2.as_ptr().cast(), 0, 0),
+                0
+            );
+
+            let mut bool_pv = [0u8; PROPVARIANT_SIZE];
+            ptr::write_unaligned(bool_pv.as_mut_ptr().cast::<u16>(), VT_BOOL);
+            ptr::write_unaligned(bool_pv.as_mut_ptr().add(8).cast::<i16>(), VARIANT_BOOL_TRUE);
+            assert_eq!(
+                hle_prop_variant_to_boolean(bool_pv.as_ptr().cast(), &mut b_out),
+                S_OK
+            );
+            assert_eq!(b_out, 1);
+            ptr::write_unaligned(
+                bool_pv.as_mut_ptr().add(8).cast::<i16>(),
+                VARIANT_BOOL_FALSE,
+            );
+            assert_eq!(
+                hle_prop_variant_to_boolean(bool_pv.as_ptr().cast(), &mut b_out),
+                S_OK
+            );
+            assert_eq!(b_out, 0);
+
+            let a: [u16; 3] = [b'a' as u16, b'b' as u16, 0];
+            let b: [u16; 3] = [b'a' as u16, b'c' as u16, 0];
+            assert_eq!(hle_lstrcmp_w(a.as_ptr(), a.as_ptr()), 0);
+            assert_eq!(hle_lstrcmp_w(a.as_ptr(), b.as_ptr()), -1);
+            assert_eq!(hle_lstrcmp_w(b.as_ptr(), a.as_ptr()), 1);
+            assert_eq!(hle_char_next_w(a.as_ptr()), a.as_ptr().add(1));
+            assert_eq!(hle_char_next_w(a.as_ptr().add(2)), a.as_ptr().add(2));
+
+            let mut sz: u32 = 99;
+            assert_eq!(
+                hle_get_ip_net_table(ptr::null_mut(), &mut sz, 0),
+                ERROR_NO_DATA_CODE
+            );
+            assert_eq!(sz, 0);
+
+            assert_eq!(hle_midi_out_get_num_devs(), 0);
+            let mut hmo: *mut c_void = 0x10000 as *mut c_void;
+            assert_eq!(hle_midi_out_open(&mut hmo, 0, 0, 0, 0), MMSYSERR_NODRIVER);
+            assert!(hmo.is_null());
+
+            let mut dm = [0u8; 160];
+            ptr::write_unaligned(dm.as_mut_ptr().add(36).cast::<u16>(), 160);
+            assert_eq!(
+                hle_enum_display_settings_a(ptr::null(), ENUM_CURRENT_SETTINGS, dm.as_mut_ptr()),
+                1
+            );
+            assert_eq!(
+                ptr::read_unaligned(dm.as_ptr().add(108).cast::<u32>()),
+                1920
+            );
+            assert_eq!(
+                ptr::read_unaligned(dm.as_ptr().add(112).cast::<u32>()),
+                1080
+            );
+
+            let mut wstr: *mut u16 = ptr::null_mut();
+            assert_eq!(
+                hle_prop_variant_to_string_alloc(dst.as_ptr().cast(), &mut wstr),
+                S_OK
+            );
+            assert!(!wstr.is_null());
+            let slen = read_utf16_slice_len(wstr, 32);
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(wstr, slen));
+            assert_eq!(s, "-42");
+            hle_co_task_mem_free(wstr.cast());
+            assert_eq!(
+                hle_wnet_add_connection2_w(ptr::null(), ptr::null(), ptr::null(), 0),
+                ERROR_NOT_SUPPORTED
+            );
+            assert_eq!(
+                hle_wnet_cancel_connection2_w(ptr::null(), 0, 0),
+                ERROR_NOT_SUPPORTED
+            );
+            let mut dobj: *mut c_void = 0x10000 as *mut c_void;
+            assert_eq!(hle_ole_get_clipboard(&mut dobj), E_NOTIMPL);
+            assert!(dobj.is_null());
         }
     }
 }

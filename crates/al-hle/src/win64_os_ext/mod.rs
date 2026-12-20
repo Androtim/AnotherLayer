@@ -1737,6 +1737,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| bgfx_wgpu_100::lookup_export(&canonical, sym_name))
             .or_else(|| godot_batch5::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| crate::oleaut32_com::lookup_export(sym_name)),
         "user32.dll" | "kernel32.dll" | "kernelbase.dll" => {
             engine_ui_sys::lookup_export(&canonical, sym_name)
@@ -1853,7 +1854,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| cli_batch9_ext::lookup_export(&canonical, sym_name)),
         "normaliz.dll" | "wldap32.dll" => cli_batch9_ext::lookup_export(&canonical, sym_name),
         "propsys.dll" => cli_batch10_ext::lookup_export(&canonical, sym_name)
-            .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "userenv.dll" | "netapi32.dll" | "dnsapi.dll" => {
             userenv_net_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
