@@ -3573,6 +3573,7 @@ impl D3d12VkExecutor {
                             &mut wrote_gpu_work,
                         );
                     }
+                    let pred_buf_id = cur_predication.map(|(id, _, _)| id);
                     self.bind_compute_pso_and_descriptors(
                         vk_cmd,
                         queue_kind,
@@ -3580,6 +3581,7 @@ impl D3d12VkExecutor {
                         *pso_id,
                         bindings,
                         None,
+                        pred_buf_id,
                         &mut pending_qfots,
                         &mut last_cmp_pipe,
                         &mut last_cmp_dset,
@@ -3597,8 +3599,13 @@ impl D3d12VkExecutor {
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                     );
+                    let pred_active =
+                        self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
                     unsafe {
                         (self.fns.cmd_dispatch)(vk_cmd, (*x).max(1), (*y).max(1), (*z).max(1));
+                    }
+                    if let Some(end_cr) = pred_active {
+                        unsafe { end_cr(vk_cmd) };
                     }
                     self.mark_compute_uav_writes(bindings);
                     if let Some(pr) = prof_rec.as_mut() {
@@ -3650,6 +3657,7 @@ impl D3d12VkExecutor {
                             &mut wrote_gpu_work,
                         );
                     }
+                    let pred_buf_id = cur_predication.map(|(id, _, _)| id);
                     self.bind_compute_pso_and_descriptors(
                         vk_cmd,
                         queue_kind,
@@ -3657,6 +3665,7 @@ impl D3d12VkExecutor {
                         *pso_id,
                         bindings,
                         Some(*arg_buf_id),
+                        pred_buf_id,
                         &mut pending_qfots,
                         &mut last_cmp_pipe,
                         &mut last_cmp_dset,
@@ -3674,7 +3683,12 @@ impl D3d12VkExecutor {
                         &mut deferred_occlusion_begins,
                         &mut active_occlusion_queries,
                     );
+                    let pred_active =
+                        self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
                     self.record_dispatch_indirect(vk_cmd, *arg_buf_id, *arg_offset);
+                    if let Some(end_cr) = pred_active {
+                        unsafe { end_cr(vk_cmd) };
+                    }
                     self.mark_compute_uav_writes(bindings);
                     if let Some(pr) = prof_rec.as_mut() {
                         pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
@@ -6585,6 +6599,32 @@ impl D3d12VkExecutor {
         Ok(bundle_draws)
     }
 
+    pub(super) fn begin_conditional_rendering_if_active(
+        &self,
+        vk_cmd: VkCommandBuffer,
+        cur_predication: Option<(u64, u64, u32)>,
+    ) -> Option<super::ffi::FnCmdEndConditionalRenderingEXT> {
+        let (Some((pred_buf_id, pred_off, pred_op)), Some(begin_cr), Some(end_cr)) = (
+            cur_predication,
+            self.fns.cmd_begin_conditional_rendering_ext,
+            self.fns.cmd_end_conditional_rendering_ext,
+        ) else {
+            return None;
+        };
+        let pred_buf = self.buffers.get(&pred_buf_id)?;
+        let (aligned_off, cr_flags) =
+            resolve_conditional_rendering_params(pred_off, pred_buf.size_bytes, pred_op)?;
+        let info = VkConditionalRenderingBeginInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
+            p_next: ptr::null(),
+            buffer: pred_buf.buffer,
+            offset: aligned_off,
+            flags: cr_flags,
+        };
+        unsafe { begin_cr(vk_cmd, &info) };
+        Some(end_cr)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_compute_pso_and_descriptors<'cmd>(
         &mut self,
@@ -6594,6 +6634,7 @@ impl D3d12VkExecutor {
         pso_id: u64,
         bindings: &'cmd [D3d12ExecBoundSlot],
         arg_buf_id: Option<u64>,
+        pred_buf_id: Option<u64>,
         pending_qfots: &mut Vec<PendingImageQfot>,
         last_cmp_pipe: &mut VkPipeline,
         last_cmp_dset: &mut (crate::vulkan::VkPipelineLayout, super::ffi::VkDescriptorSet),
@@ -6671,6 +6712,16 @@ impl D3d12VkExecutor {
                 VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                 VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
             );
+        }
+        if self.vk_dev.supports_conditional_rendering() {
+            if let Some(pid) = pred_buf_id {
+                self.queue_buffer_hazard_into_batch(
+                    &mut batch,
+                    pid,
+                    VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                    VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                );
+            }
         }
         if !batch.is_empty() {
             self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
