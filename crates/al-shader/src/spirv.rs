@@ -3126,6 +3126,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_uniform_buffers = false;
     let mut uses_bindless_descriptors = false;
     let mut uses_non_uniform_descriptors = false;
+    let mut runtime_array_elem_types: Vec<(u32, u32)> = Vec::new();
+    let mut image_or_sampler_types: BTreeSet<u32> = BTreeSet::new();
+    let mut desc_var_pointees: Vec<u32> = Vec::new();
     let mut selection_merge_count = 0usize;
     let mut loop_merge_count = 0usize;
     let mut expect_merge_terminator = false;
@@ -3447,6 +3450,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY => {
                 if ops.len() >= 2 {
                     array_elem_types.insert(ops[0], ops[1]);
+                    if op == OP_TYPE_RUNTIME_ARRAY {
+                        runtime_array_elem_types.push((ops[0], ops[1]));
+                    }
                 }
             }
             OP_TYPE_STRUCT => {
@@ -3512,6 +3518,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     if matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER) {
                         if let Some(&ptr_ty) = ops.first() {
                             buffer_var_types.push((ptr_ty, sc));
+                        }
+                    }
+                    if matches!(sc, SC_UNIFORM_CONSTANT | SC_STORAGE_BUFFER | SC_UNIFORM) {
+                        if let Some(&(_, pointee)) = ops.first().and_then(|pt| pointer_types.get(pt))
+                        {
+                            desc_var_pointees.push(pointee);
                         }
                     }
                 }
@@ -4006,6 +4018,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 107 // OpImageQuerySamples
             => {
                 uses_image_sampling = true;
+                if matches!(op, OP_TYPE_IMAGE | OP_TYPE_SAMPLER | OP_TYPE_SAMPLED_IMAGE) {
+                    if let Some(&ty_id) = ops.first() {
+                        image_or_sampler_types.insert(ty_id);
+                    }
+                }
                 let mask_idx = match op {
                     OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD => Some(4),
                     OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
@@ -4971,18 +4988,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpIgnoreIntersectionKHR/OpTerminateRayKHR are only valid in AnyHitKHR execution model",
         ));
     }
-    if uses_non_uniform_descriptors
-        && (!has_non_uniform_cap || !has_runtime_desc_array_cap || !has_desc_indexing_ext)
-    {
+    let uses_runtime_desc_array = runtime_array_elem_types.iter().any(|(arr_ty, elem_ty)| {
+        image_or_sampler_types.contains(elem_ty)
+            || (desc_var_pointees.contains(arr_ty) && struct_member_types.contains_key(elem_ty))
+    });
+    if uses_non_uniform_descriptors && (!has_non_uniform_cap || !has_desc_indexing_ext) {
         return Err(AlError::parse(
             "shader::spirv",
-            "Non-uniform bindless descriptor indexing requires OpCapability ShaderNonUniform, RuntimeDescriptorArray, and SPV_EXT_descriptor_indexing",
+            "Non-uniform descriptor indexing requires OpCapability ShaderNonUniform and SPV_EXT_descriptor_indexing",
         ));
     }
-    if uses_bindless_descriptors && (!has_runtime_desc_array_cap || !has_desc_indexing_ext) {
+    if uses_runtime_desc_array && (!has_runtime_desc_array_cap || !has_desc_indexing_ext) {
         return Err(AlError::parse(
             "shader::spirv",
-            "Bindless descriptor indexing requires OpCapability RuntimeDescriptorArray and SPV_EXT_descriptor_indexing",
+            "Runtime descriptor array requires OpCapability RuntimeDescriptorArray and SPV_EXT_descriptor_indexing",
+        ));
+    }
+    if uses_bindless_descriptors && !has_desc_indexing_ext {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Descriptor indexing requires SPV_EXT_descriptor_indexing",
         ));
     }
     if has_entry_point && execution_model == EXEC_MODEL_FRAGMENT && !has_origin_upper_left {

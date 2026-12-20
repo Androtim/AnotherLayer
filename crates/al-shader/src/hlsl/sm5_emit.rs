@@ -453,6 +453,28 @@ impl Op {
         }
     }
 
+    pub const fn res_t_sm51_rel(
+        sym_id: u32,
+        slot: u32,
+        swizzle: [u8; 4],
+        rel_reg: u32,
+        comp: u8,
+    ) -> Self {
+        Self {
+            reg: Reg::Resource,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: Some((rel_reg, comp)),
+        }
+    }
+
     pub const fn res_u_src(slot: u32, swizzle: [u8; 4]) -> Self {
         Self {
             reg: Reg::Uav,
@@ -485,6 +507,28 @@ impl Op {
         }
     }
 
+    pub const fn res_u_src_sm51_rel(
+        sym_id: u32,
+        slot: u32,
+        swizzle: [u8; 4],
+        rel_reg: u32,
+        comp: u8,
+    ) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: Some((rel_reg, comp)),
+        }
+    }
+
     pub const fn res_u_dst(slot: u32, mask: u8) -> Self {
         Self {
             reg: Reg::Uav,
@@ -514,6 +558,28 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+        }
+    }
+
+    pub const fn res_u_dst_sm51_rel(
+        sym_id: u32,
+        slot: u32,
+        mask: u8,
+        rel_reg: u32,
+        comp: u8,
+    ) -> Self {
+        Self {
+            reg: Reg::Uav,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [sym_id, slot, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: Some((rel_reg, comp)),
         }
     }
 

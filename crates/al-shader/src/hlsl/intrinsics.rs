@@ -3796,6 +3796,21 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&v);
             Ok(out)
         }
+        "NonUniformResourceIndex" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let v = l.eval_expr(&args[0])?;
+            let out_ty = match v.ty {
+                Ty::Scalar(ScalarTy::Int) => Ty::Scalar(ScalarTy::Int),
+                Ty::Scalar(ScalarTy::Uint) => Ty::Scalar(ScalarTy::Uint),
+                _ => {
+                    let c = l.cast_val(&v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                    l.free_val(&v);
+                    return Ok(c);
+                }
+            };
+            let _ = out_ty;
+            Ok(v)
+        }
         _ => Err(l.err(
             span,
             "X3004",
@@ -3808,18 +3823,8 @@ fn resolve_resource_by_expr(
     l: &mut Lowerer<'_>,
     expr: &Expr,
     span: Span,
-) -> Result<(Ty, u32, u32), HlslCompileError> {
-    if let ExprKind::Ident(name) = &expr.kind {
-        if let Some(res) = l.lookup_resource(name) {
-            l.used_resources.insert(res.name);
-            return Ok((res.ty, res.slot, res.sym_id));
-        }
-    }
-    Err(l.err(
-        span,
-        "X3000",
-        "method call target must be a declared resource",
-    ))
+) -> Result<super::lower::ResolvedResource, HlslCompileError> {
+    l.resolve_resource_target(expr, span)
 }
 
 fn resolve_sampler_by_expr(
@@ -3827,7 +3832,8 @@ fn resolve_sampler_by_expr(
     expr: &Expr,
     span: Span,
 ) -> Result<(u32, u32, Option<u32>, Option<Val>), HlslCompileError> {
-    if let ExprKind::Ident(name) = &expr.kind {
+    let (inner, _) = super::lower::peel_non_uniform(expr);
+    if let ExprKind::Ident(name) = &inner.kind {
         if let Some(v) = l.lookup_var(name).cloned() {
             if matches!(v.ty, Ty::SamplerState { .. }) {
                 if let Some(&r0) = v.regs.first() {
@@ -3844,12 +3850,32 @@ fn resolve_sampler_by_expr(
                 return Ok((res.slot, res.sym_id, None, None));
             }
         }
-    } else if let ExprKind::Index(base, idx_expr) = &expr.kind {
+    } else if let ExprKind::Index(base, idx_expr) = &inner.kind {
         if let ExprKind::Ident(name) = &base.kind {
             if let Some(res) = l.lookup_resource(name) {
                 if matches!(res.ty, Ty::SamplerState { .. }) {
                     l.used_resources.insert(res.name);
-                    let iv = l.eval_expr(idx_expr)?;
+                    let (idx_inner, _) = super::lower::peel_non_uniform(idx_expr);
+                    if let Some(ci) = eval_const_i32_scalar(idx_inner) {
+                        if let Some(len) = res.array_len {
+                            if ci < 0 || (ci as usize) >= len {
+                                return Err(l.err(
+                                    idx_expr.span,
+                                    "X3504",
+                                    format!(
+                                        "sampler array index {ci} out of bounds for `{name}`[{len}]"
+                                    ),
+                                ));
+                            }
+                            return Ok((
+                                res.slot.saturating_add(ci as u32),
+                                res.sym_id,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    let iv = l.eval_expr(idx_inner)?;
                     let iu = l.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                     l.free_val(&iv);
                     let r0 = iu.regs[0];
@@ -3985,12 +4011,13 @@ fn emit_interlocked(
         ));
     }
     let dest_lv = l.resolve_lvalue(&args[0])?;
-    let (res_op, addr_reg, free_addr, elem_ty) = match dest_lv {
+    let (res_op, rel_reg, addr_reg, free_addr, elem_ty) = match dest_lv {
         super::lower::LValue::StructBuf {
             is_uav: _,
             is_tgsm,
             sym_id,
             slot,
+            rel_reg,
             idx_reg,
             byte_off,
             ty,
@@ -4013,17 +4040,24 @@ fn emit_interlocked(
             let op = if is_tgsm {
                 Op::res_g_dst(slot, 0x1)
             } else {
-                l.op_u_dst(sym_id, slot, 0x1)
+                l.op_u_dst_rel(sym_id, slot, 0x1, rel_reg)
             };
-            (op, addr, true, ty)
+            (op, rel_reg, addr, true, ty)
         }
         super::lower::LValue::UavTyped {
             sym_id,
             slot,
+            rel_reg,
             coord_reg,
             elem_ty,
             mask: None,
-        } => (l.op_u_dst(sym_id, slot, 0x1), coord_reg, true, elem_ty),
+        } => (
+            l.op_u_dst_rel(sym_id, slot, 0x1, rel_reg),
+            rel_reg,
+            coord_reg,
+            true,
+            elem_ty,
+        ),
         _ => {
             return Err(l.err(
                 args[0].span,
@@ -4032,7 +4066,7 @@ fn emit_interlocked(
             ));
         }
     };
-    emit_interlocked_op(
+    let out = emit_interlocked_op(
         l,
         name,
         res_op,
@@ -4041,7 +4075,11 @@ fn emit_interlocked(
         elem_ty,
         &args[1..],
         span,
-    )
+    );
+    if let Some(rr) = rel_reg {
+        l.free_regs(&[rr]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4205,6 +4243,7 @@ struct ResTarget<'a> {
     label: &'a str,
     sym_id: u32,
     slot: u32,
+    rel_reg: Option<u32>,
     coord_comps: u8,
     is_uav: bool,
 }
@@ -4221,6 +4260,7 @@ fn emit_texture_sample(
     let coord_comps = tgt.coord_comps;
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
+    let t_rel = tgt.rel_reg;
     if matches!(method, "SampleCmp" | "SampleCmpLevelZero") && !supports_cmp {
         return Err(l.err(
             span,
@@ -4260,7 +4300,7 @@ fn emit_texture_sample(
                 &[
                     Op::dst_r(dst, 0xF),
                     Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                 ],
             );
@@ -4304,7 +4344,7 @@ fn emit_texture_sample(
                 &[
                     Op::dst_r(dst, 0xF),
                     Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                     Op::src_r(ddx_f.regs[0], grad_swz),
                     Op::src_r(ddy_f.regs[0], grad_swz),
@@ -4342,7 +4382,7 @@ fn emit_texture_sample(
                 &[
                     Op::dst_r(dst, mask),
                     Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
                     Op::src_r(f1.regs[0], [0, 0, 0, 0]),
                 ],
@@ -4383,6 +4423,7 @@ fn emit_texture_gather(
     let coord_comps = tgt.coord_comps;
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
+    let t_rel = tgt.rel_reg;
     let is_cmp = method == "GatherCmp";
     let comp = match method {
         "Gather" | "GatherRed" | "GatherCmp" => 0u8,
@@ -4439,7 +4480,7 @@ fn emit_texture_gather(
     };
 
     let dst = l.alloc_temp();
-    let t_op = l.op_t(t_sym_id, t_slot, [comp, comp, comp, comp]);
+    let t_op = l.op_t_rel(t_sym_id, t_slot, [comp, comp, comp, comp], t_rel);
     let s_op = l.op_s_rel(s_sym_id, s_slot, s_rel_reg);
     if let Some(ref dv) = dyn_off {
         if let Some(ref rv) = ref_val {
@@ -4533,6 +4574,7 @@ fn emit_texture_lod(
     let coord_comps = tgt.coord_comps;
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
+    let t_rel = tgt.rel_reg;
     expect_arg_count(l, &format!("{res_label}.{method}"), args, 2, span)?;
     if l.target.stage != super::ShaderStageKind::Pixel {
         return Err(l.err(
@@ -4564,7 +4606,7 @@ fn emit_texture_lod(
         &[
             Op::dst_r(dst, 0x1),
             Op::src_r(uv.regs[0], coord_swz),
-            l.op_t(t_sym_id, t_slot, [lane; 4]),
+            l.op_t_rel(t_sym_id, t_slot, [lane; 4], t_rel),
             l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
         ],
     );
@@ -4625,9 +4667,9 @@ fn emit_resinfo_get_dimensions(
 
     let info_r = l.alloc_temp();
     let res_op = if is_uav {
-        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
+        l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], tgt.rel_reg)
     } else {
-        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
+        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], tgt.rel_reg)
     };
     let mip_op = match &mip_reg_opt {
         Some(mu) => Op::src_r(mu.regs[0], [0, 0, 0, 0]),
@@ -4688,9 +4730,9 @@ fn emit_bufinfo_get_dimensions(
     )?;
     let count_r = l.alloc_temp();
     let res_op = if is_uav {
-        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
+        l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], tgt.rel_reg)
     } else {
-        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
+        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], tgt.rel_reg)
     };
     l.sm5
         .emit_body(OP_BUFINFO, false, false, &[Op::dst_r(count_r, 0x1), res_op]);
@@ -4762,13 +4804,19 @@ pub(crate) fn eval_method_call(
             };
         }
     }
-    let (res_ty, t_slot, t_sym_id) = resolve_resource_by_expr(l, obj, span)?;
-    match res_ty {
+    let res = resolve_resource_by_expr(l, obj, span)?;
+    let res_ty = res.ty;
+    let t_slot = res.slot;
+    let t_sym_id = res.sym_id;
+    let t_rel = res.rel_reg;
+    let t_tmp_val = res.tmp_val;
+    let result = match res_ty {
         Ty::Texture2D(elem) => {
             let tgt = ResTarget {
                 label: "Texture2D",
                 sym_id: t_sym_id,
                 slot: t_slot,
+                rel_reg: t_rel,
                 coord_comps: 2,
                 is_uav: false,
             };
@@ -4830,7 +4878,7 @@ pub(crate) fn eval_method_call(
                         &[
                             Op::dst_r(dst, mask),
                             Op::src_r(coord.regs[0], [0, 1, 2, 2]),
-                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                         ],
                     );
                     l.free_val(&coord);
@@ -4851,6 +4899,7 @@ pub(crate) fn eval_method_call(
                 label: "Texture2DArray",
                 sym_id: t_sym_id,
                 slot: t_slot,
+                rel_reg: t_rel,
                 coord_comps: 3,
                 is_uav: false,
             };
@@ -4910,7 +4959,7 @@ pub(crate) fn eval_method_call(
                         &[
                             Op::dst_r(dst, ty_mask(&elem)),
                             Op::src_r(coord.regs[0], [0, 1, 2, 3]),
-                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                         ],
                     );
                     l.free_val(&coord);
@@ -4931,6 +4980,7 @@ pub(crate) fn eval_method_call(
                 label: "Texture3D",
                 sym_id: t_sym_id,
                 slot: t_slot,
+                rel_reg: t_rel,
                 coord_comps: 3,
                 is_uav: false,
             };
@@ -4989,7 +5039,7 @@ pub(crate) fn eval_method_call(
                         &[
                             Op::dst_r(dst, ty_mask(&elem)),
                             Op::src_r(coord.regs[0], [0, 1, 2, 3]),
-                            l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                         ],
                     );
                     l.free_val(&coord);
@@ -5010,6 +5060,7 @@ pub(crate) fn eval_method_call(
                 label: "TextureCube",
                 sym_id: t_sym_id,
                 slot: t_slot,
+                rel_reg: t_rel,
                 coord_comps: 3,
                 is_uav: false,
             };
@@ -5031,6 +5082,7 @@ pub(crate) fn eval_method_call(
                 label: "TextureCubeArray",
                 sym_id: t_sym_id,
                 slot: t_slot,
+                rel_reg: t_rel,
                 coord_comps: 4,
                 is_uav: false,
             };
@@ -5089,7 +5141,7 @@ pub(crate) fn eval_method_call(
                     &[
                         Op::dst_r(dst, ty_mask(&elem)),
                         Op::src_r(coord.regs[0], [0, 1, 0, 0]),
-                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                         Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
                     ],
                 );
@@ -5106,6 +5158,7 @@ pub(crate) fn eval_method_call(
                     label: "Texture2DMS",
                     sym_id: t_sym_id,
                     slot: t_slot,
+                    rel_reg: t_rel,
                     coord_comps: 2,
                     is_uav: false,
                 },
@@ -5135,7 +5188,7 @@ pub(crate) fn eval_method_call(
                     &[
                         Op::dst_r(dst, ty_mask(&elem)),
                         Op::src_r(coord.regs[0], [0, 1, 0, 0]),
-                        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     ],
                 );
                 l.free_val(&coord);
@@ -5150,6 +5203,7 @@ pub(crate) fn eval_method_call(
                     label: "RWTexture2D",
                     sym_id: t_sym_id,
                     slot: t_slot,
+                    rel_reg: t_rel,
                     coord_comps: 2,
                     is_uav: true,
                 },
@@ -5179,7 +5233,7 @@ pub(crate) fn eval_method_call(
                     &[
                         Op::dst_r(dst, ty_mask(&elem)),
                         Op::src_r(idx_i.regs[0], [0, 0, 0, 0]),
-                        l.op_t(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     ],
                 );
                 l.free_val(&idx_i);
@@ -5194,6 +5248,7 @@ pub(crate) fn eval_method_call(
                     label: "Buffer",
                     sym_id: t_sym_id,
                     slot: t_slot,
+                    rel_reg: t_rel,
                     coord_comps: 1,
                     is_uav: false,
                 },
@@ -5223,7 +5278,7 @@ pub(crate) fn eval_method_call(
                     &[
                         Op::dst_r(dst, ty_mask(&elem)),
                         Op::src_r(idx_i.regs[0], [0, 0, 0, 0]),
-                        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3]),
+                        l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
                     ],
                 );
                 l.free_val(&idx_i);
@@ -5238,6 +5293,7 @@ pub(crate) fn eval_method_call(
                     label: "RWBuffer",
                     sym_id: t_sym_id,
                     slot: t_slot,
+                    rel_reg: t_rel,
                     coord_comps: 1,
                     is_uav: true,
                 },
@@ -5258,11 +5314,12 @@ pub(crate) fn eval_method_call(
                 let idx_v = l.eval_expr(&args[0])?;
                 let idx_u = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                 l.free_val(&idx_v);
-                let out = l.load_from_structured(
+                let out = l.load_from_structured_rel(
                     false,
                     false,
                     t_sym_id,
                     t_slot,
+                    t_rel,
                     idx_u.regs[0],
                     0,
                     &elem,
@@ -5279,6 +5336,7 @@ pub(crate) fn eval_method_call(
                         label: "StructuredBuffer",
                         sym_id: t_sym_id,
                         slot: t_slot,
+                        rel_reg: t_rel,
                         coord_comps: 1,
                         is_uav: false,
                     },
@@ -5299,11 +5357,12 @@ pub(crate) fn eval_method_call(
                 let idx_v = l.eval_expr(&args[0])?;
                 let idx_u = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                 l.free_val(&idx_v);
-                let out = l.load_from_structured(
+                let out = l.load_from_structured_rel(
                     true,
                     false,
                     t_sym_id,
                     t_slot,
+                    t_rel,
                     idx_u.regs[0],
                     0,
                     &elem,
@@ -5319,7 +5378,10 @@ pub(crate) fn eval_method_call(
                     OP_IMM_ATOMIC_ALLOC,
                     false,
                     false,
-                    &[Op::dst_r(dst, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        l.op_u_dst_rel(t_sym_id, t_slot, 0xF, t_rel),
+                    ],
                 );
                 Ok(Val {
                     ty: Ty::Scalar(ScalarTy::Uint),
@@ -5333,7 +5395,10 @@ pub(crate) fn eval_method_call(
                     OP_IMM_ATOMIC_CONSUME,
                     false,
                     false,
-                    &[Op::dst_r(dst, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        l.op_u_dst_rel(t_sym_id, t_slot, 0xF, t_rel),
+                    ],
                 );
                 Ok(Val {
                     ty: Ty::Scalar(ScalarTy::Uint),
@@ -5348,6 +5413,7 @@ pub(crate) fn eval_method_call(
                         label: "RWStructuredBuffer",
                         sym_id: t_sym_id,
                         slot: t_slot,
+                        rel_reg: t_rel,
                         coord_comps: 1,
                         is_uav: true,
                     },
@@ -5373,9 +5439,14 @@ pub(crate) fn eval_method_call(
                     OP_IMM_ATOMIC_ALLOC,
                     false,
                     false,
-                    &[Op::dst_r(idx_r, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                    &[
+                        Op::dst_r(idx_r, 0x1),
+                        l.op_u_dst_rel(t_sym_id, t_slot, 0xF, t_rel),
+                    ],
                 );
-                l.store_to_structured_typed(false, t_sym_id, t_slot, idx_r, 0, &cv, &elem, span)?;
+                l.store_to_structured_typed_rel(
+                    false, t_sym_id, t_slot, t_rel, idx_r, 0, &cv, &elem, span,
+                )?;
                 l.free_regs(&[idx_r]);
                 l.free_val(&cv);
                 Ok(Val {
@@ -5391,6 +5462,7 @@ pub(crate) fn eval_method_call(
                         label: "AppendStructuredBuffer",
                         sym_id: t_sym_id,
                         slot: t_slot,
+                        rel_reg: t_rel,
                         coord_comps: 1,
                         is_uav: true,
                     },
@@ -5413,10 +5485,14 @@ pub(crate) fn eval_method_call(
                     OP_IMM_ATOMIC_CONSUME,
                     false,
                     false,
-                    &[Op::dst_r(idx_r, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                    &[
+                        Op::dst_r(idx_r, 0x1),
+                        l.op_u_dst_rel(t_sym_id, t_slot, 0xF, t_rel),
+                    ],
                 );
-                let out =
-                    l.load_from_structured(true, false, t_sym_id, t_slot, idx_r, 0, &elem, span)?;
+                let out = l.load_from_structured_rel(
+                    true, false, t_sym_id, t_slot, t_rel, idx_r, 0, &elem, span,
+                )?;
                 l.free_regs(&[idx_r]);
                 Ok(out)
             }
@@ -5428,6 +5504,7 @@ pub(crate) fn eval_method_call(
                         label: "ConsumeStructuredBuffer",
                         sym_id: t_sym_id,
                         slot: t_slot,
+                        rel_reg: t_rel,
                         coord_comps: 1,
                         is_uav: true,
                     },
@@ -5454,6 +5531,7 @@ pub(crate) fn eval_method_call(
                         },
                         sym_id: t_sym_id,
                         slot: t_slot,
+                        rel_reg: t_rel,
                         coord_comps: 1,
                         is_uav: rw,
                     },
@@ -5486,7 +5564,7 @@ pub(crate) fn eval_method_call(
                 let addr = l.eval_expr(&args[0])?;
                 let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
                 l.free_val(&addr);
-                let res_op = l.op_u_dst(t_sym_id, t_slot, 0x1);
+                let res_op = l.op_u_dst_rel(t_sym_id, t_slot, 0x1, t_rel);
                 return emit_interlocked_op(
                     l,
                     method,
@@ -5534,7 +5612,7 @@ pub(crate) fn eval_method_call(
                     false,
                     false,
                     &[
-                        l.op_u_dst(t_sym_id, t_slot, mask),
+                        l.op_u_dst_rel(t_sym_id, t_slot, mask, t_rel),
                         Op::src_r(addr_u.regs[0], [0, 0, 0, 0]),
                         Op::src_r(val_u.regs[0], [0, 1, 2, 3]),
                     ],
@@ -5552,9 +5630,9 @@ pub(crate) fn eval_method_call(
             l.free_val(&addr);
             let dst = l.alloc_temp();
             let src_res = if rw {
-                l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3])
+                l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel)
             } else {
-                l.op_t(t_sym_id, t_slot, [0, 1, 2, 3])
+                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel)
             };
             l.sm5.emit_body(
                 OP_LD_RAW,
@@ -5577,5 +5655,9 @@ pub(crate) fn eval_method_call(
             "X3020",
             format!("method `{method}` not supported on resource `{res_ty:?}`"),
         )),
+    };
+    if let Some(tv) = &t_tmp_val {
+        l.free_val(tv);
     }
+    result
 }

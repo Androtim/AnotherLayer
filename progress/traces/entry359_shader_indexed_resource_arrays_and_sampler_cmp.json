@@ -1,0 +1,78 @@
+{
+  "entry": 359,
+  "milestone": "M12",
+  "title": "Implement HLSL indexed resource array declarations, constant and dynamic/NonUniformResourceIndex indexing, and method calls across textures, samplers, buffers, and UAVs (fixing CactusViewer v2.3.0 PSMain), audit SamplerComparisonState and Gather/Sample* SPIR-V lowering, and add 2,600 deterministic fuzz cases",
+  "branch": "entry359-shader-indexed-resource-arrays-and-sampler-cmp",
+  "base_commit": "331ea6e",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry359_shader_indexed_resource_arrays_and_sampler_cmp.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/sm5_emit.rs, lower.rs",
+      "area": "SM5.1 indexed resource array declarations, relative-index operands, and auto-slot reservation",
+      "issue": "Only SamplerState emitted hi = slot + array_len - 1 in emit_resource_decls, while textures, typed UAVs, structured buffers, and byte-address buffers always emitted [slot..slot]. Auto-assigned resource slots reserved only 1 slot instead of array_len. Relative-index operand constructors only existed for samplers.",
+      "fix": "Added Op::res_t_sm51_rel, Op::res_u_src_sm51_rel, and Op::res_u_dst_sm51_rel in sm5_emit.rs. Updated emit_resource_decls in lower.rs to emit full lo..=hi SM5.1 ranges for all resource kinds, fixed auto-slot reservation to allocate contiguous array_len slots, added peel_non_uniform, resolve_resource_target, try_resolve_resource_array_elem, and rel_reg-aware op_t_rel/op_u_src_rel/op_u_dst_rel/load_from_structured_rel/store_to_structured_typed_rel helpers, and threaded rel_reg through LValue::StructBuf, LValue::UavTyped, eval_member, eval_index, resolve_lvalue, read_lvalue, and write_lvalue (freeing rel_reg cleanly after write_lvalue and emit_interlocked_op)."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "Indexed resource array method calls and NonUniformResourceIndex (CactusViewer v2.3.0 PSMain unblocker)",
+      "issue": "resolve_resource_by_expr accepted only ExprKind::Ident(name), rejecting textures[0].Sample(texture_sampler, input.uv) at line 177 of CactusViewer.exe v2.3.0 PSMain with error X3000: method call target must be a declared resource. NonUniformResourceIndex was also unrecognized.",
+      "fix": "Updated resolve_resource_by_expr to delegate to resolve_resource_target (supporting constant indices with X3504 bounds checking, dynamic indices, and NonUniformResourceIndex wrappers), updated resolve_sampler_by_expr to unwrap NonUniformResourceIndex and bounds-check constant sampler array indices, added NonUniformResourceIndex as an integer identity intrinsic in eval_builtin_call, and threaded rel_reg through Sample/SampleLevel/SampleBias/SampleGrad/SampleCmp/SampleCmpLevelZero, Gather/GatherRed/GatherGreen/GatherBlue/GatherAlpha/GatherCmp, CalculateLevelOfDetail*, GetDimensions (resinfo/bufinfo), Load/Load2/Load3/Load4, Store/Store2/Store3/Store4, Append/Consume/IncrementCounter/DecrementCounter, and Interlocked* atomics."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "area": "DXBC SM5.1 resource arrays to SPIR-V descriptor arrays (OpTypeArray + SPV_EXT_descriptor_indexing)",
+      "issue": "sm5_spirv.rs previously flattened SM5.1 resource array declarations into at most 64 individual scalar OpVariable bindings and did not lower rel_index on Resource or UnorderedAccessView operands. Sample* also duplicated sampler array lookup logic instead of reusing resolve_sampler_for_op.",
+      "fix": "Added tex_srv_arrays, struct_srv_arrays, uav_buf_arrays, and uav_img_arrays promotion for SM5.1 arrays that are dynamically indexed or span more than 64 slots, emitting OpTypeArray descriptor variables with SPV_EXT_descriptor_indexing and the matching dynamic/non-uniform capabilities (29/5307 sampled images, 30/5308 storage buffers, 31/5309 storage images, 5301 ShaderNonUniform) plus NonUniform (5300) decorations on access chains, loads, sampled images, and OpArrayLength block pointers. Unified resource lookup via resolve_tex_srv_for_op, resolve_uav_img_for_op, resolve_struct_srv_info, and resolve_uav_buf_info (using ResolvedBufInfo), reused resolve_sampler_for_op in Sample*, and updated resolve_atomic_ptr for buffer and typed-image UAV arrays."
+    },
+    {
+      "file": "crates/al-shader/src/spirv.rs",
+      "area": "validate_spirv fixed-size descriptor array capability check",
+      "issue": "validate_spirv required OpCapability RuntimeDescriptorArray even for fixed-size OpTypeArray descriptor arrays using ShaderNonUniform and SPV_EXT_descriptor_indexing.",
+      "fix": "Updated validate_spirv to track actual OpTypeRuntimeArray descriptor variables (images/samplers/storage-buffer blocks) so RuntimeDescriptorArray is required only for unbounded runtime descriptor arrays, matching the SPIR-V SPV_EXT_descriptor_indexing specification."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, spv_opt.rs",
+      "area": "SamplerComparisonState, SampleCmp, SampleCmpLevelZero, SampleBias, SampleGrad, and Gather* audit",
+      "issue": "Audited DXBC -> SPIR-V -> spv_opt lowering for SamplerComparisonState, SampleC, SampleCLz, SampleB, SampleD, Gather4, Gather4C, Gather4Po, and Gather4PoC across Texture2D, Texture2DArray, TextureCube, and Texture3D.",
+      "fix": "Confirmed OpTypeImage Depth=2, IMAGE_OPERAND_* bit ordering (Bias=0x1, Lod=0x2, Grad=0x4, ConstOffset=0x8, Offset=0x10), Gather4Po/Gather4PoC ImageGatherExtended capability emission, and spv_opt operand visiting and DCE/CSE handling for OpImageSampleDrefImplicitLod (89), OpImageSampleDrefExplicitLod (90), OpImageGather (96), and OpImageDrefGather (97). Also deduplicated Sample* sampler resolution via resolve_sampler_for_op. spirv-val is not installed in WSL or VULKAN_SDK in this environment, so validation relied on internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V opcode/capability/decoration checks."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry359_cactusviewer_v230_psmain_regression",
+      "entry359_texture_arrays_all_dims_and_sampling_methods",
+      "entry359_sampler_and_sampler_cmp_arrays_audit",
+      "entry359_buffer_and_uav_arrays_load_store_dims_atomics",
+      "entry359_bounds_and_error_diagnostics",
+      "entry359_deterministic_fuzz_2600_indexed_resources_and_sampler_cmp"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "total_passed": 353,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry359_shader_indexed_resource_arrays_and_sampler_cmp.json modified."
+  }
+}

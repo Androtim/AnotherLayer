@@ -81,6 +81,17 @@ pub(crate) struct Val {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ResolvedResource {
+    pub ty: Ty,
+    pub sym_id: u32,
+    pub slot: u32,
+    pub rel_reg: Option<u32>,
+    pub tmp_val: Option<Val>,
+    #[allow(dead_code)]
+    pub non_uniform: bool,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum LValue {
     Regs {
         ty: Ty,
@@ -92,6 +103,7 @@ pub(crate) enum LValue {
         is_tgsm: bool,
         sym_id: u32,
         slot: u32,
+        rel_reg: Option<u32>,
         idx_reg: u32,
         byte_off: u32,
         ty: Ty,
@@ -111,6 +123,7 @@ pub(crate) enum LValue {
     UavTyped {
         sym_id: u32,
         slot: u32,
+        rel_reg: Option<u32>,
         coord_reg: u32,
         elem_ty: Ty,
         mask: Option<Vec<u8>>,
@@ -213,6 +226,19 @@ pub(crate) fn ty_lanes(ty: &Ty) -> u8 {
         Ty::Scalar(_) => 1,
         Ty::Vec(_, n) => *n,
         _ => 4,
+    }
+}
+
+pub(crate) fn peel_non_uniform(mut expr: &Expr) -> (&Expr, bool) {
+    let mut nu = false;
+    loop {
+        match &expr.kind {
+            ExprKind::Call(name, args) if name == "NonUniformResourceIndex" && args.len() == 1 => {
+                nu = true;
+                expr = &args[0];
+            }
+            _ => return (expr, nu),
+        }
     }
 }
 
@@ -663,18 +689,28 @@ impl<'a> Lowerer<'a> {
                     | Ty::ByteAddressBuffer { rw: false },
                     None,
                 ) => {
-                    while used_t.contains(&next_t) {
+                    let count = r.array_len.unwrap_or(1).max(1) as u32;
+                    while (next_t..next_t.saturating_add(count)).any(|s| used_t.contains(&s)) {
                         next_t += 1;
                     }
-                    used_t.insert(next_t);
-                    (next_t, 0)
+                    for s in next_t..next_t.saturating_add(count) {
+                        used_t.insert(s);
+                    }
+                    let base = next_t;
+                    next_t = next_t.saturating_add(count);
+                    (base, 0)
                 }
                 (Ty::SamplerState { .. }, None) => {
-                    while used_s.contains(&next_s) {
+                    let count = r.array_len.unwrap_or(1).max(1) as u32;
+                    while (next_s..next_s.saturating_add(count)).any(|s| used_s.contains(&s)) {
                         next_s += 1;
                     }
-                    used_s.insert(next_s);
-                    (next_s, 0)
+                    for s in next_s..next_s.saturating_add(count) {
+                        used_s.insert(s);
+                    }
+                    let base = next_s;
+                    next_s = next_s.saturating_add(count);
+                    (base, 0)
                 }
                 (
                     Ty::RwTexture2D(_)
@@ -685,11 +721,16 @@ impl<'a> Lowerer<'a> {
                     | Ty::ByteAddressBuffer { rw: true },
                     None,
                 ) => {
-                    while used_u.contains(&next_u) {
+                    let count = r.array_len.unwrap_or(1).max(1) as u32;
+                    while (next_u..next_u.saturating_add(count)).any(|s| used_u.contains(&s)) {
                         next_u += 1;
                     }
-                    used_u.insert(next_u);
-                    (next_u, 0)
+                    for s in next_u..next_u.saturating_add(count) {
+                        used_u.insert(s);
+                    }
+                    let base = next_u;
+                    next_u = next_u.saturating_add(count);
+                    (base, 0)
                 }
                 _ => (0, 0),
             };
@@ -907,8 +948,10 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub fn op_t(&self, sym_id: u32, slot: u32, swizzle: [u8; 4]) -> Op {
-        if self.sm5.is_sm51 {
+    pub fn op_t_rel(&self, sym_id: u32, slot: u32, swizzle: [u8; 4], rel_reg: Option<u32>) -> Op {
+        if let Some(r) = rel_reg {
+            Op::res_t_sm51_rel(sym_id, slot, swizzle, r, 0)
+        } else if self.sm5.is_sm51 {
             Op::res_t_sm51(sym_id, slot, swizzle)
         } else {
             Op::res_t(slot, swizzle)
@@ -925,19 +968,137 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    pub fn op_u_src(&self, sym_id: u32, slot: u32, swizzle: [u8; 4]) -> Op {
-        if self.sm5.is_sm51 {
+    pub fn op_u_src_rel(
+        &self,
+        sym_id: u32,
+        slot: u32,
+        swizzle: [u8; 4],
+        rel_reg: Option<u32>,
+    ) -> Op {
+        if let Some(r) = rel_reg {
+            Op::res_u_src_sm51_rel(sym_id, slot, swizzle, r, 0)
+        } else if self.sm5.is_sm51 {
             Op::res_u_src_sm51(sym_id, slot, swizzle)
         } else {
             Op::res_u_src(slot, swizzle)
         }
     }
 
-    pub fn op_u_dst(&self, sym_id: u32, slot: u32, mask: u8) -> Op {
-        if self.sm5.is_sm51 {
+    pub fn op_u_dst_rel(&self, sym_id: u32, slot: u32, mask: u8, rel_reg: Option<u32>) -> Op {
+        if let Some(r) = rel_reg {
+            Op::res_u_dst_sm51_rel(sym_id, slot, mask, r, 0)
+        } else if self.sm5.is_sm51 {
             Op::res_u_dst_sm51(sym_id, slot, mask)
         } else {
             Op::res_u_dst(slot, mask)
+        }
+    }
+
+    pub fn resolve_resource_target(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+    ) -> Result<ResolvedResource, HlslCompileError> {
+        let (inner, outer_nu) = peel_non_uniform(expr);
+        if let ExprKind::Ident(name) = &inner.kind {
+            if let Some(res) = self.lookup_resource(name) {
+                self.used_resources.insert(res.name.clone());
+                return Ok(ResolvedResource {
+                    ty: res.ty,
+                    sym_id: res.sym_id,
+                    slot: res.slot,
+                    rel_reg: None,
+                    tmp_val: None,
+                    non_uniform: outer_nu,
+                });
+            }
+        } else if let ExprKind::Index(base, idx_expr) = &inner.kind {
+            if let ExprKind::Ident(name) = &base.kind {
+                if let Some(res) = self.lookup_resource(name) {
+                    if let Some(len) = res.array_len {
+                        self.used_resources.insert(res.name.clone());
+                        let (idx_inner, idx_nu) = peel_non_uniform(idx_expr);
+                        if let Some(ci) = eval_const_i64(idx_inner) {
+                            if ci < 0 || (ci as usize) >= len {
+                                return Err(self.err(
+                                    idx_expr.span,
+                                    "X3504",
+                                    format!(
+                                        "resource array index {ci} out of bounds for `{}`[{len}]",
+                                        res.name
+                                    ),
+                                ));
+                            }
+                            return Ok(ResolvedResource {
+                                ty: res.ty,
+                                sym_id: res.sym_id,
+                                slot: res.slot.saturating_add(ci as u32),
+                                rel_reg: None,
+                                tmp_val: None,
+                                non_uniform: outer_nu || idx_nu,
+                            });
+                        }
+                        let iv = self.eval_expr(idx_inner)?;
+                        let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+                        self.free_val(&iv);
+                        let rel_reg = iu.regs[0];
+                        return Ok(ResolvedResource {
+                            ty: res.ty,
+                            sym_id: res.sym_id,
+                            slot: res.slot,
+                            rel_reg: Some(rel_reg),
+                            tmp_val: Some(iu),
+                            non_uniform: outer_nu || idx_nu,
+                        });
+                    }
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!("resource `{}` is not an array", res.name),
+                    ));
+                }
+            }
+        }
+        Err(self.err(
+            span,
+            "X3000",
+            "method call target must be a declared resource",
+        ))
+    }
+
+    pub fn try_resolve_resource_array_elem(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Option<ResolvedResource>, HlslCompileError> {
+        let (inner, outer_nu) = peel_non_uniform(expr);
+        match &inner.kind {
+            ExprKind::Ident(name) => {
+                if let Some(res) = self.lookup_resource(name) {
+                    if res.array_len.is_none() {
+                        self.used_resources.insert(res.name.clone());
+                        return Ok(Some(ResolvedResource {
+                            ty: res.ty,
+                            sym_id: res.sym_id,
+                            slot: res.slot,
+                            rel_reg: None,
+                            tmp_val: None,
+                            non_uniform: outer_nu,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            ExprKind::Index(base, idx_expr) => {
+                if let ExprKind::Ident(name) = &base.kind {
+                    if let Some(res) = self.lookup_resource(name) {
+                        if res.array_len.is_some() {
+                            return self.resolve_resource_target(expr, idx_expr.span).map(Some);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1018,6 +1179,9 @@ impl<'a> Lowerer<'a> {
         let res_names: Vec<String> = self.used_resources.iter().cloned().collect();
         for rname in res_names {
             let res = self.resources[&rname].clone();
+            let hi = res
+                .slot
+                .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1);
             match &res.ty {
                 Ty::Texture2D(elem)
                 | Ty::Texture2DArray(elem)
@@ -1040,12 +1204,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
-                            &[Op::sm51_decl_range(
-                                Reg::Resource,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Resource, res.sym_id, res.slot, hi)],
                             &[ret_word, res.space],
                         );
                     } else {
@@ -1066,12 +1225,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11),
-                            &[Op::sm51_decl_range(
-                                Reg::Uav,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[ret_word, res.space],
                         );
                     } else {
@@ -1084,9 +1238,6 @@ impl<'a> Lowerer<'a> {
                 }
                 Ty::SamplerState { comparison } => {
                     let extra = if *comparison { 1 << 11 } else { 0 };
-                    let hi = res
-                        .slot
-                        .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_SAMPLER) | extra,
@@ -1106,12 +1257,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_RESOURCE_STRUCTURED),
-                            &[Op::sm51_decl_range(
-                                Reg::Resource,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Resource, res.sym_id, res.slot, hi)],
                             &[stride, res.space],
                         );
                     } else {
@@ -1129,12 +1275,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_UAV_STRUCTURED),
-                            &[Op::sm51_decl_range(
-                                Reg::Uav,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[stride, res.space],
                         );
                     } else {
@@ -1149,12 +1290,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_RESOURCE_RAW),
-                            &[Op::sm51_decl_range(
-                                Reg::Resource,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Resource, res.sym_id, res.slot, hi)],
                             &[res.space],
                         );
                     } else {
@@ -1169,12 +1305,7 @@ impl<'a> Lowerer<'a> {
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_UAV_RAW),
-                            &[Op::sm51_decl_range(
-                                Reg::Uav,
-                                res.sym_id,
-                                res.slot,
-                                res.slot,
-                            )],
+                            &[Op::sm51_decl_range(Reg::Uav, res.sym_id, res.slot, hi)],
                             &[res.space],
                         );
                     } else {
@@ -2661,12 +2792,30 @@ impl<'a> Lowerer<'a> {
         ty: &Ty,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        self.load_from_structured_rel(
+            is_uav, is_tgsm, sym_id, slot, None, idx_reg, byte_off, ty, span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_structured_rel(
+        &mut self,
+        is_uav: bool,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        idx_reg: u32,
+        byte_off: u32,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
         let src_op = if is_tgsm {
             Op::res_g_src(slot, [0, 1, 2, 3])
         } else if is_uav {
-            self.op_u_src(sym_id, slot, [0, 1, 2, 3])
+            self.op_u_src_rel(sym_id, slot, [0, 1, 2, 3], rel_reg)
         } else {
-            self.op_t(sym_id, slot, [0, 1, 2, 3])
+            self.op_t_rel(sym_id, slot, [0, 1, 2, 3], rel_reg)
         };
         match ty {
             Ty::Scalar(_) | Ty::Vec(_, _) => {
@@ -2766,11 +2915,12 @@ impl<'a> Lowerer<'a> {
                 let mut regs = Vec::new();
                 for fname in &layout.field_order {
                     let fl = &layout.fields[fname];
-                    let fv = self.load_from_structured(
+                    let fv = self.load_from_structured_rel(
                         is_uav,
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off + fl.byte_offset,
                         &fl.ty,
@@ -2787,11 +2937,12 @@ impl<'a> Lowerer<'a> {
                 let elem_stride = self.byte_size_for(elem_ty);
                 let mut regs = Vec::new();
                 for i in 0..*len {
-                    let ev = self.load_from_structured(
+                    let ev = self.load_from_structured_rel(
                         is_uav,
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off + (i as u32) * elem_stride,
                         elem_ty,
@@ -2834,13 +2985,31 @@ impl<'a> Lowerer<'a> {
         dst_ty: &Ty,
         span: Span,
     ) -> Result<(), HlslCompileError> {
+        self.store_to_structured_typed_rel(
+            is_tgsm, sym_id, slot, None, idx_reg, byte_off, val, dst_ty, span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_to_structured_typed_rel(
+        &mut self,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        idx_reg: u32,
+        byte_off: u32,
+        val: &Val,
+        dst_ty: &Ty,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
         match dst_ty {
             Ty::Scalar(_) | Ty::Vec(_, _) => {
                 let mask = ty_mask(dst_ty);
                 let dst_op = if is_tgsm {
                     Op::res_g_dst(slot, mask)
                 } else {
-                    self.op_u_dst(sym_id, slot, mask)
+                    self.op_u_dst_rel(sym_id, slot, mask, rel_reg)
                 };
                 self.sm5.emit_body(
                     OP_STORE_STRUCTURED,
@@ -2868,7 +3037,7 @@ impl<'a> Lowerer<'a> {
                         let dst_op = if is_tgsm {
                             Op::res_g_dst(slot, row_mask)
                         } else {
-                            self.op_u_dst(sym_id, slot, row_mask)
+                            self.op_u_dst_rel(sym_id, slot, row_mask, rel_reg)
                         };
                         self.sm5.emit_body(
                             OP_STORE_STRUCTURED,
@@ -2899,7 +3068,7 @@ impl<'a> Lowerer<'a> {
                         let dst_op = if is_tgsm {
                             Op::res_g_dst(slot, col_mask)
                         } else {
-                            self.op_u_dst(sym_id, slot, col_mask)
+                            self.op_u_dst_rel(sym_id, slot, col_mask, rel_reg)
                         };
                         self.sm5.emit_body(
                             OP_STORE_STRUCTURED,
@@ -2931,10 +3100,11 @@ impl<'a> Lowerer<'a> {
                         ty: f_ty.clone(),
                         regs: val.regs[*sr..*er].to_vec(),
                     };
-                    self.store_to_structured_typed(
+                    self.store_to_structured_typed_rel(
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off + fl.byte_offset,
                         &sub,
@@ -2952,10 +3122,11 @@ impl<'a> Lowerer<'a> {
                         ty: (**elem_ty).clone(),
                         regs: val.regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
                     };
-                    self.store_to_structured_typed(
+                    self.store_to_structured_typed_rel(
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off + (i as u32) * elem_stride,
                         &sub,
@@ -3197,37 +3368,41 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Fast path: `buf[idx].field` avoids loading unused fields of `Struct`
+        // Fast path: `buf[idx].field` or `bufs[k][idx].field` avoids loading unused fields of `Struct`
         if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
-            if let ExprKind::Ident(rname) = &arr_expr.kind {
-                if let Some(res) = self.lookup_resource(rname) {
-                    if let Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) = &res.ty {
-                        if let Ty::Struct(sname) = elem.as_ref() {
-                            if let Some(fl) = self
-                                .struct_layouts
-                                .get(sname)
-                                .and_then(|l| l.fields.get(field))
-                                .cloned()
-                            {
-                                self.used_resources.insert(res.name.clone());
-                                let iv = self.eval_expr(idx_expr)?;
-                                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
-                                self.free_val(&iv);
-                                let loaded = self.load_from_structured(
-                                    matches!(res.ty, Ty::RwStructuredBuffer(_)),
-                                    false,
-                                    res.sym_id,
-                                    res.slot,
-                                    iu.regs[0],
-                                    fl.byte_offset,
-                                    &fl.ty,
-                                    span,
-                                )?;
-                                self.free_val(&iu);
-                                return Ok(loaded);
+            if let Some(res) = self.try_resolve_resource_array_elem(arr_expr)? {
+                if let Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) = &res.ty {
+                    if let Ty::Struct(sname) = elem.as_ref() {
+                        if let Some(fl) = self
+                            .struct_layouts
+                            .get(sname)
+                            .and_then(|l| l.fields.get(field))
+                            .cloned()
+                        {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                            self.free_val(&iv);
+                            let loaded = self.load_from_structured_rel(
+                                matches!(res.ty, Ty::RwStructuredBuffer(_)),
+                                false,
+                                res.sym_id,
+                                res.slot,
+                                res.rel_reg,
+                                iu.regs[0],
+                                fl.byte_offset,
+                                &fl.ty,
+                                span,
+                            )?;
+                            self.free_val(&iu);
+                            if let Some(tv) = &res.tmp_val {
+                                self.free_val(tv);
                             }
+                            return Ok(loaded);
                         }
                     }
+                }
+                if let Some(tv) = &res.tmp_val {
+                    self.free_val(tv);
                 }
             }
         }
@@ -3302,13 +3477,75 @@ impl<'a> Lowerer<'a> {
         idx_expr: &Expr,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
-        if let ExprKind::Ident(name) = &base.kind {
-            if let Some(res) = self.lookup_resource(name) {
-                if let Ty::RwTexture2D(elem) = &res.ty {
-                    self.used_resources.insert(res.name.clone());
-                    let cv = self.eval_expr(idx_expr)?;
-                    let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), span)?;
-                    self.free_val(&cv);
+        if let Some(res) = self.try_resolve_resource_array_elem(base)? {
+            if let Ty::RwTexture2D(elem) = &res.ty {
+                let cv = self.eval_expr(idx_expr)?;
+                let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), span)?;
+                self.free_val(&cv);
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_LD_UAV_TYPED,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(ci2.regs[0], [0, 1, 0, 0]),
+                        self.op_u_src_rel(res.sym_id, res.slot, [0, 1, 2, 3], res.rel_reg),
+                    ],
+                );
+                self.free_val(&ci2);
+                if let Some(tv) = &res.tmp_val {
+                    self.free_val(tv);
+                }
+                return Ok(Val {
+                    ty: (**elem).clone(),
+                    regs: vec![dst],
+                });
+            }
+            let iv = self.eval_expr(idx_expr)?;
+            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+            self.free_val(&iv);
+            let out = match &res.ty {
+                Ty::StructuredBuffer(elem) => self.load_from_structured_rel(
+                    false,
+                    false,
+                    res.sym_id,
+                    res.slot,
+                    res.rel_reg,
+                    iu.regs[0],
+                    0,
+                    elem,
+                    span,
+                )?,
+                Ty::RwStructuredBuffer(elem) => self.load_from_structured_rel(
+                    true,
+                    false,
+                    res.sym_id,
+                    res.slot,
+                    res.rel_reg,
+                    iu.regs[0],
+                    0,
+                    elem,
+                    span,
+                )?,
+                Ty::Buffer(elem) => {
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        crate::dxbc::SM5_OP_LD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0xF),
+                            Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                            self.op_t_rel(res.sym_id, res.slot, [0, 1, 2, 3], res.rel_reg),
+                        ],
+                    );
+                    Val {
+                        ty: (**elem).clone(),
+                        regs: vec![dst],
+                    }
+                }
+                Ty::RwBuffer(elem) => {
                     let dst = self.alloc_temp();
                     self.sm5.emit_body(
                         OP_LD_UAV_TYPED,
@@ -3316,83 +3553,45 @@ impl<'a> Lowerer<'a> {
                         false,
                         &[
                             Op::dst_r(dst, 0xF),
-                            Op::src_r(ci2.regs[0], [0, 1, 0, 0]),
-                            self.op_u_src(res.sym_id, res.slot, [0, 1, 2, 3]),
+                            Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                            self.op_u_src_rel(res.sym_id, res.slot, [0, 1, 2, 3], res.rel_reg),
                         ],
                     );
-                    self.free_val(&ci2);
-                    return Ok(Val {
+                    Val {
                         ty: (**elem).clone(),
                         regs: vec![dst],
+                    }
+                }
+                _ => {
+                    self.free_val(&iu);
+                    if let Some(tv) = &res.tmp_val {
+                        self.free_val(tv);
+                    }
+                    return Err(self.err(span, "X3000", "resource is not indexable"));
+                }
+            };
+            self.free_val(&iu);
+            if let Some(tv) = &res.tmp_val {
+                self.free_val(tv);
+            }
+            return Ok(out);
+        }
+        if let ExprKind::Ident(name) = &base.kind {
+            if let Some(res) = self.lookup_resource(name) {
+                if matches!(res.ty, Ty::SamplerState { .. }) {
+                    let (idx_inner, _) = peel_non_uniform(idx_expr);
+                    let iv = self.eval_expr(idx_inner)?;
+                    let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                    self.free_val(&iv);
+                    let idx_reg = iu.regs[0];
+                    self.sampler_dyn_sources
+                        .insert(idx_reg, (res.name.clone(), res.sym_id, res.slot));
+                    return Ok(Val {
+                        ty: res.ty.clone(),
+                        regs: vec![idx_reg],
                     });
                 }
-                let iv = self.eval_expr(idx_expr)?;
-                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
-                self.free_val(&iv);
-                let out = match &res.ty {
-                    Ty::StructuredBuffer(elem) => {
-                        self.used_resources.insert(res.name.clone());
-                        self.load_from_structured(
-                            false, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
-                        )?
-                    }
-                    Ty::RwStructuredBuffer(elem) => {
-                        self.used_resources.insert(res.name.clone());
-                        self.load_from_structured(
-                            true, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
-                        )?
-                    }
-                    Ty::Buffer(elem) => {
-                        self.used_resources.insert(res.name.clone());
-                        let dst = self.alloc_temp();
-                        self.sm5.emit_body(
-                            crate::dxbc::SM5_OP_LD,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(dst, 0xF),
-                                Op::src_r(iu.regs[0], [0, 0, 0, 0]),
-                                self.op_t(res.sym_id, res.slot, [0, 1, 2, 3]),
-                            ],
-                        );
-                        Val {
-                            ty: (**elem).clone(),
-                            regs: vec![dst],
-                        }
-                    }
-                    Ty::RwBuffer(elem) => {
-                        self.used_resources.insert(res.name.clone());
-                        let dst = self.alloc_temp();
-                        self.sm5.emit_body(
-                            OP_LD_UAV_TYPED,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(dst, 0xF),
-                                Op::src_r(iu.regs[0], [0, 0, 0, 0]),
-                                self.op_u_src(res.sym_id, res.slot, [0, 1, 2, 3]),
-                            ],
-                        );
-                        Val {
-                            ty: (**elem).clone(),
-                            regs: vec![dst],
-                        }
-                    }
-                    Ty::SamplerState { .. } => {
-                        let idx_reg = iu.regs[0];
-                        self.sampler_dyn_sources
-                            .insert(idx_reg, (res.name.clone(), res.sym_id, res.slot));
-                        return Ok(Val {
-                            ty: res.ty.clone(),
-                            regs: vec![idx_reg],
-                        });
-                    }
-                    _ => {
-                        return Err(self.err(span, "X3000", "resource is not indexable"));
-                    }
-                };
-                self.free_val(&iu);
-                return Ok(out);
+                return Err(self.err(span, "X3000", "resource is not indexable"));
             }
             if let Some(tg) = self.tgsms.get(name).cloned() {
                 let iv = self.eval_expr(idx_expr)?;
@@ -3566,6 +3765,7 @@ impl<'a> Lowerer<'a> {
                         is_tgsm: true,
                         sym_id: 0,
                         slot: tg.slot,
+                        rel_reg: None,
                         idx_reg: z,
                         byte_off: 0,
                         ty: tg.elem_ty,
@@ -3580,37 +3780,35 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Member(base, field) => {
                 if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
-                    if let ExprKind::Ident(rname) = &arr_expr.kind {
-                        if let Some(res) = self.lookup_resource(rname) {
-                            if let Ty::RwStructuredBuffer(elem) = &res.ty {
-                                if let Ty::Struct(sname) = elem.as_ref() {
-                                    if let Some(fl) = self
-                                        .struct_layouts
-                                        .get(sname)
-                                        .and_then(|l| l.fields.get(field))
-                                        .cloned()
-                                    {
-                                        self.used_resources.insert(res.name.clone());
-                                        let iv = self.eval_expr(idx_expr)?;
-                                        let iu = self.cast_val(
-                                            &iv,
-                                            &Ty::Scalar(ScalarTy::Uint),
-                                            expr.span,
-                                        )?;
-                                        self.free_val(&iv);
-                                        return Ok(LValue::StructBuf {
-                                            is_uav: true,
-                                            is_tgsm: false,
-                                            sym_id: res.sym_id,
-                                            slot: res.slot,
-                                            idx_reg: iu.regs[0],
-                                            byte_off: fl.byte_offset,
-                                            ty: fl.ty,
-                                            mask: None,
-                                        });
-                                    }
+                    if let Some(res) = self.try_resolve_resource_array_elem(arr_expr)? {
+                        if let Ty::RwStructuredBuffer(elem) = &res.ty {
+                            if let Ty::Struct(sname) = elem.as_ref() {
+                                if let Some(fl) = self
+                                    .struct_layouts
+                                    .get(sname)
+                                    .and_then(|l| l.fields.get(field))
+                                    .cloned()
+                                {
+                                    let iv = self.eval_expr(idx_expr)?;
+                                    let iu =
+                                        self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                                    self.free_val(&iv);
+                                    return Ok(LValue::StructBuf {
+                                        is_uav: true,
+                                        is_tgsm: false,
+                                        sym_id: res.sym_id,
+                                        slot: res.slot,
+                                        rel_reg: res.rel_reg,
+                                        idx_reg: iu.regs[0],
+                                        byte_off: fl.byte_offset,
+                                        ty: fl.ty,
+                                        mask: None,
+                                    });
                                 }
                             }
+                        }
+                        if let Some(tv) = &res.tmp_val {
+                            self.free_val(tv);
                         }
                     }
                 }
@@ -3657,6 +3855,7 @@ impl<'a> Lowerer<'a> {
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off,
                         ty,
@@ -3676,6 +3875,7 @@ impl<'a> Lowerer<'a> {
                                 is_tgsm,
                                 sym_id,
                                 slot,
+                                rel_reg,
                                 idx_reg,
                                 byte_off: byte_off + fl.byte_offset,
                                 ty: fl.ty,
@@ -3695,6 +3895,7 @@ impl<'a> Lowerer<'a> {
                                 is_tgsm,
                                 sym_id,
                                 slot,
+                                rel_reg,
                                 idx_reg,
                                 byte_off,
                                 ty,
@@ -3706,6 +3907,7 @@ impl<'a> Lowerer<'a> {
                     LValue::UavTyped {
                         sym_id,
                         slot,
+                        rel_reg,
                         coord_reg,
                         elem_ty,
                         mask: None,
@@ -3721,6 +3923,7 @@ impl<'a> Lowerer<'a> {
                             Ok(LValue::UavTyped {
                                 sym_id,
                                 slot,
+                                rel_reg,
                                 coord_reg,
                                 elem_ty,
                                 mask: Some(lanes),
@@ -3732,51 +3935,54 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::Index(base, idx_expr) => {
-                if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(res) = self.lookup_resource(rname) {
-                        if let Ty::RwStructuredBuffer(elem) = &res.ty {
-                            self.used_resources.insert(res.name.clone());
-                            let iv = self.eval_expr(idx_expr)?;
-                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
-                            self.free_val(&iv);
-                            return Ok(LValue::StructBuf {
-                                is_uav: true,
-                                is_tgsm: false,
-                                sym_id: res.sym_id,
-                                slot: res.slot,
-                                idx_reg: iu.regs[0],
-                                byte_off: 0,
-                                ty: (**elem).clone(),
-                                mask: None,
-                            });
-                        }
-                        if let Ty::RwTexture2D(elem) = &res.ty {
-                            self.used_resources.insert(res.name.clone());
-                            let cv = self.eval_expr(idx_expr)?;
-                            let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), expr.span)?;
-                            self.free_val(&cv);
-                            return Ok(LValue::UavTyped {
-                                sym_id: res.sym_id,
-                                slot: res.slot,
-                                coord_reg: ci2.regs[0],
-                                elem_ty: (**elem).clone(),
-                                mask: None,
-                            });
-                        }
-                        if let Ty::RwBuffer(elem) = &res.ty {
-                            self.used_resources.insert(res.name.clone());
-                            let iv = self.eval_expr(idx_expr)?;
-                            let ii = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Int), expr.span)?;
-                            self.free_val(&iv);
-                            return Ok(LValue::UavTyped {
-                                sym_id: res.sym_id,
-                                slot: res.slot,
-                                coord_reg: ii.regs[0],
-                                elem_ty: (**elem).clone(),
-                                mask: None,
-                            });
-                        }
+                if let Some(res) = self.try_resolve_resource_array_elem(base)? {
+                    if let Ty::RwStructuredBuffer(elem) = &res.ty {
+                        let iv = self.eval_expr(idx_expr)?;
+                        let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                        self.free_val(&iv);
+                        return Ok(LValue::StructBuf {
+                            is_uav: true,
+                            is_tgsm: false,
+                            sym_id: res.sym_id,
+                            slot: res.slot,
+                            rel_reg: res.rel_reg,
+                            idx_reg: iu.regs[0],
+                            byte_off: 0,
+                            ty: (**elem).clone(),
+                            mask: None,
+                        });
                     }
+                    if let Ty::RwTexture2D(elem) = &res.ty {
+                        let cv = self.eval_expr(idx_expr)?;
+                        let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), expr.span)?;
+                        self.free_val(&cv);
+                        return Ok(LValue::UavTyped {
+                            sym_id: res.sym_id,
+                            slot: res.slot,
+                            rel_reg: res.rel_reg,
+                            coord_reg: ci2.regs[0],
+                            elem_ty: (**elem).clone(),
+                            mask: None,
+                        });
+                    }
+                    if let Ty::RwBuffer(elem) = &res.ty {
+                        let iv = self.eval_expr(idx_expr)?;
+                        let ii = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Int), expr.span)?;
+                        self.free_val(&iv);
+                        return Ok(LValue::UavTyped {
+                            sym_id: res.sym_id,
+                            slot: res.slot,
+                            rel_reg: res.rel_reg,
+                            coord_reg: ii.regs[0],
+                            elem_ty: (**elem).clone(),
+                            mask: None,
+                        });
+                    }
+                    if let Some(tv) = &res.tmp_val {
+                        self.free_val(tv);
+                    }
+                }
+                if let ExprKind::Ident(rname) = &base.kind {
                     if let Some(tg) = self.tgsms.get(rname).cloned() {
                         let iv = self.eval_expr(idx_expr)?;
                         let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
@@ -3786,6 +3992,7 @@ impl<'a> Lowerer<'a> {
                             is_tgsm: true,
                             sym_id: 0,
                             slot: tg.slot,
+                            rel_reg: None,
                             idx_reg: iu.regs[0],
                             byte_off: 0,
                             ty: tg.elem_ty,
@@ -3841,6 +4048,7 @@ impl<'a> Lowerer<'a> {
                         is_tgsm,
                         sym_id,
                         slot,
+                        rel_reg,
                         idx_reg,
                         byte_off,
                         ty: Ty::Array(elem_ty, len),
@@ -3860,6 +4068,7 @@ impl<'a> Lowerer<'a> {
                             is_tgsm,
                             sym_id,
                             slot,
+                            rel_reg,
                             idx_reg,
                             byte_off: byte_off + i * elem_stride,
                             ty: (*elem_ty).clone(),
@@ -3908,13 +4117,14 @@ impl<'a> Lowerer<'a> {
                 is_tgsm,
                 sym_id,
                 slot,
+                rel_reg,
                 idx_reg,
                 byte_off,
                 ty,
                 mask,
             } => {
-                let full = self.load_from_structured(
-                    *is_uav, *is_tgsm, *sym_id, *slot, *idx_reg, *byte_off, ty, span,
+                let full = self.load_from_structured_rel(
+                    *is_uav, *is_tgsm, *sym_id, *slot, *rel_reg, *idx_reg, *byte_off, ty, span,
                 )?;
                 if let Some(lanes) = mask {
                     let s = ty.scalar_kind().unwrap_or(ScalarTy::Float);
@@ -4003,6 +4213,7 @@ impl<'a> Lowerer<'a> {
             LValue::UavTyped {
                 sym_id,
                 slot,
+                rel_reg,
                 coord_reg,
                 elem_ty,
                 mask,
@@ -4015,7 +4226,7 @@ impl<'a> Lowerer<'a> {
                     &[
                         Op::dst_r(full, 0xF),
                         Op::src_r(*coord_reg, [0, 1, 0, 0]),
-                        self.op_u_src(*sym_id, *slot, [0, 1, 2, 3]),
+                        self.op_u_src_rel(*sym_id, *slot, [0, 1, 2, 3], *rel_reg),
                     ],
                 );
                 if let Some(lanes) = mask {
@@ -4101,6 +4312,7 @@ impl<'a> Lowerer<'a> {
                 is_tgsm,
                 sym_id,
                 slot,
+                rel_reg,
                 idx_reg,
                 byte_off,
                 ty,
@@ -4113,8 +4325,8 @@ impl<'a> Lowerer<'a> {
                     } else {
                         Ty::Vec(s, lanes.len() as u8)
                     };
-                    let merged = self.load_from_structured(
-                        is_uav, is_tgsm, sym_id, slot, idx_reg, byte_off, &ty, span,
+                    let merged = self.load_from_structured_rel(
+                        is_uav, is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, &ty, span,
                     )?;
                     let sv = self.cast_val(val, &sub_ty, span)?;
                     for (src_lane, &dst_lane) in lanes.iter().enumerate() {
@@ -4133,11 +4345,14 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.cast_val(val, &ty, span)?
                 };
-                self.store_to_structured_typed(
-                    is_tgsm, sym_id, slot, idx_reg, byte_off, &cv, &ty, span,
+                self.store_to_structured_typed_rel(
+                    is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, &cv, &ty, span,
                 )?;
                 self.free_val(&cv);
                 self.free_regs(&[idx_reg]);
+                if let Some(rr) = rel_reg {
+                    self.free_regs(&[rr]);
+                }
                 Ok(())
             }
             LValue::TgsmArray {
@@ -4166,6 +4381,7 @@ impl<'a> Lowerer<'a> {
             LValue::UavTyped {
                 sym_id,
                 slot,
+                rel_reg,
                 coord_reg,
                 elem_ty,
                 mask,
@@ -4185,7 +4401,7 @@ impl<'a> Lowerer<'a> {
                         &[
                             Op::dst_r(full, 0xF),
                             Op::src_r(coord_reg, [0, 1, 0, 0]),
-                            self.op_u_src(sym_id, slot, [0, 1, 2, 3]),
+                            self.op_u_src_rel(sym_id, slot, [0, 1, 2, 3], rel_reg),
                         ],
                     );
                     let sv = self.cast_val(val, &sub_ty, span)?;
@@ -4213,13 +4429,16 @@ impl<'a> Lowerer<'a> {
                     false,
                     false,
                     &[
-                        self.op_u_dst(sym_id, slot, 0xF),
+                        self.op_u_dst_rel(sym_id, slot, 0xF, rel_reg),
                         Op::src_r(coord_reg, [0, 1, 0, 0]),
                         Op::src_r(cv.regs[0], [0, 1, 2, 3]),
                     ],
                 );
                 self.free_val(&cv);
                 self.free_regs(&[coord_reg]);
+                if let Some(rr) = rel_reg {
+                    self.free_regs(&[rr]);
+                }
                 Ok(())
             }
             LValue::DynArray {
