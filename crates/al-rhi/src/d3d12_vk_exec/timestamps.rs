@@ -22,6 +22,9 @@ use super::ffi::{
 };
 use super::types::{D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecResolvedQuery};
 use super::D3d12VkExecutor;
+use crate::enhanced_barriers::{
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+};
 use crate::vulkan::{
     VkCommandBuffer, VK_ACCESS_HOST_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_NULL_HANDLE,
@@ -208,7 +211,52 @@ fn scatter_pipeline_stats_to_d3d12(raw: &[u64], mask: u32, dst: &mut [u64; 11]) 
     }
 }
 
+fn timestamp_stage_vk1(after_work: bool) -> u32 {
+    if after_work {
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+    } else {
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+    }
+}
+
+fn timestamp_stage_vk2(after_work: bool) -> u64 {
+    if after_work {
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT.0
+    } else {
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT.0
+    }
+}
+
 impl D3d12VkExecutor {
+    /// Returns whether `vkCmdWriteTimestamp2` (Vulkan 1.3 `synchronization2`) is active.
+    #[must_use]
+    pub const fn has_cmd_write_timestamp2(&self) -> bool {
+        self.fns.cmd_write_timestamp2.is_some()
+    }
+
+    pub(super) fn write_timestamp(
+        &self,
+        vk_cmd: VkCommandBuffer,
+        after_work: bool,
+        pool: VkQueryPool,
+        index: u32,
+    ) {
+        if let Some(cmd_wt2) = self.fns.cmd_write_timestamp2 {
+            unsafe {
+                cmd_wt2(vk_cmd, timestamp_stage_vk2(after_work), pool, index);
+            }
+        } else {
+            unsafe {
+                (self.fns.cmd_write_timestamp)(
+                    vk_cmd,
+                    timestamp_stage_vk1(after_work),
+                    pool,
+                    index,
+                );
+            }
+        }
+    }
+
     /// Returns the number of valid GPU timestamp bits for `queue_kind` (`0` if unsupported).
     #[must_use]
     pub fn queue_timestamp_valid_bits(&self, queue_kind: D3d12ExecQueueKind) -> u32 {
@@ -286,8 +334,13 @@ impl D3d12VkExecutor {
             }
         }
 
-        let graphics_bits = self.vk_dev.adapter_info().graphics_timestamp_valid_bits;
-        let ts_period = self.vk_dev.adapter_info().timestamp_period_ns();
+        let info = self.vk_dev.adapter_info();
+        let ts_period = info.timestamp_period_ns();
+        let ts_bits_ok = if heap_type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP {
+            info.transfer_timestamp_valid_bits > 0 || info.graphics_timestamp_valid_bits > 0
+        } else {
+            info.graphics_timestamp_valid_bits > 0 || info.compute_timestamp_valid_bits > 0
+        };
         let is_occ = is_occlusion_heap_type(heap_type);
         let is_stats = is_pipeline_statistics_heap_type(heap_type);
         let is_ts = is_timestamp_heap_type(heap_type);
@@ -308,7 +361,7 @@ impl D3d12VkExecutor {
         };
         let can_create_vk_pool = is_occ
             || (is_stats && self.vk_dev.supports_pipeline_statistics_query())
-            || (is_ts && graphics_bits > 0 && ts_period.is_finite() && ts_period > 0.0);
+            || (is_ts && ts_bits_ok && ts_period.is_finite() && ts_period > 0.0);
 
         let pool = if can_create_vk_pool {
             let ci = VkQueryPoolCreateInfo {
@@ -683,15 +736,9 @@ impl D3d12VkExecutor {
                 (self.fns.cmd_reset_query_pool)(vk_cmd, qh.pool, index, 1);
             }
         }
-        let stage = if wrote_gpu_work {
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
-        } else {
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-        };
-        unsafe {
-            (self.fns.cmd_write_timestamp)(vk_cmd, stage, qh.pool, index);
-        }
+        let pool = qh.pool;
         qh.written[slot] = true;
+        self.write_timestamp(vk_cmd, wrote_gpu_work, pool, index);
     }
 
     pub(super) fn can_resolve_queries_on_gpu(
@@ -1001,6 +1048,28 @@ mod tests {
         assert_eq!(ticks_to_seconds(10, 20, 0, 64), 0.0);
         assert_eq!(ticks_to_seconds(10, 20, 1_000_000_000, 0), 0.0);
         assert_eq!(ticks_to_ns(10, 20, 0.0, 64), 0.0);
+    }
+
+    #[test]
+    fn timestamp_write_stage_flags_match_vk1_and_vk2_spec() {
+        assert_eq!(
+            timestamp_stage_vk1(false),
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+        );
+        assert_eq!(
+            timestamp_stage_vk1(true),
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+        );
+        assert_eq!(
+            timestamp_stage_vk2(false),
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT.0
+        );
+        assert_eq!(
+            timestamp_stage_vk2(true),
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT.0
+        );
+        assert_eq!(timestamp_stage_vk2(false), 0x0000_0001);
+        assert_eq!(timestamp_stage_vk2(true), 0x0000_2000);
     }
 
     #[test]

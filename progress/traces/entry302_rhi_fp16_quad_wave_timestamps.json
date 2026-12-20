@@ -1,0 +1,110 @@
+{
+  "entry": 302,
+  "milestone": "M11",
+  "branch": "entry302-rhi-fp16-quad-wave-timestamps",
+  "base_commit": "2cdfbc6",
+  "scope": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/lib.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/timestamps.rs",
+    "crates/al-rhi/tests/fp16_quad_wave_timestamps_lavapipe_e2e.rs",
+    "progress/traces/entry302_rhi_fp16_quad_wave_timestamps.json"
+  ],
+  "changes": {
+    "vulkan_16bit_features": {
+      "vulkan_features": [
+        "shaderInt16 (VkPhysicalDeviceFeatures index 41)",
+        "shaderFloat16 (VkPhysicalDeviceVulkan12Features)",
+        "storageBuffer16BitAccess (VkPhysicalDeviceVulkan11Features)",
+        "uniformAndStorageBuffer16BitAccess (VkPhysicalDeviceVulkan11Features)",
+        "shaderSubgroupExtendedTypes (VkPhysicalDeviceVulkan12Features)"
+      ],
+      "details": "Added VkPhysicalDeviceVulkan11Features (sType 49) with 64-bit ABI test, chained it in inspect_physical_device and create_logical_device, enabled shaderInt16, shaderFloat16, storageBuffer16BitAccess, uniformAndStorageBuffer16BitAccess, and shaderSubgroupExtendedTypes when supported by the physical device, and exposed supports_shader_float16, supports_shader_int16, supports_storage_buffer_16bit_access, supports_uniform_and_storage_buffer_16bit_access, and supports_shader_subgroup_extended_types on VulkanDevice."
+    },
+    "subgroup_quad_and_arithmetic_capabilities": {
+      "constants": [
+        "VK_SUBGROUP_FEATURE_BASIC_BIT",
+        "VK_SUBGROUP_FEATURE_VOTE_BIT",
+        "VK_SUBGROUP_FEATURE_ARITHMETIC_BIT",
+        "VK_SUBGROUP_FEATURE_BALLOT_BIT",
+        "VK_SUBGROUP_FEATURE_SHUFFLE_BIT",
+        "VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT",
+        "VK_SUBGROUP_FEATURE_CLUSTERED_BIT",
+        "VK_SUBGROUP_FEATURE_QUAD_BIT"
+      ],
+      "details": "Captured supported_stages, supported_operations, and quad_operations_in_all_stages from VkPhysicalDeviceSubgroupProperties on VulkanAdapterInfo and exposed subgroup_size, subgroup_supported_stages, subgroup_supported_operations, supports_subgroup_arithmetic, supports_subgroup_quad, and subgroup_quad_operations_in_all_stages on VulkanDevice."
+    },
+    "timestamp_queries_vk2_hardening": {
+      "details": "Loaded optional vkCmdWriteTimestamp2 (with vkCmdWriteTimestamp2KHR fallback) on Vulkan 1.3+ devices in d3d12_vk_exec/ffi.rs, reused VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT (0x1) and VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT (0x2000) from enhanced_barriers.rs in timestamps.rs, checked queue-appropriate valid_bits for COPY_QUEUE_TIMESTAMP and TIMESTAMP heap pool creation, exposed has_cmd_write_timestamp2 on D3d12VkExecutor, and added a unit test verifying VK1/VK2 stage flags."
+    }
+  },
+  "lavapipe_e2e": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "api_version": "1.4.335",
+    "headless_ci_safe": true,
+    "headless_skip_verified": true,
+    "runtime_caps": {
+      "shader_float16": true,
+      "shader_int16": true,
+      "storage_buffer_16bit_access": true,
+      "uniform_and_storage_buffer_16bit_access": true,
+      "shader_subgroup_extended_types": true,
+      "subgroup_size": 8,
+      "subgroup_supported_stages": "0xf0",
+      "subgroup_supported_operations": "0x6ff",
+      "supports_subgroup_arithmetic": true,
+      "supports_subgroup_quad": true,
+      "quad_operations_in_all_stages": true,
+      "cmd_write_timestamp2": true,
+      "timestamp_period_ns": 1.0,
+      "graphics_timestamp_valid_bits": 64,
+      "timestamp_frequency_hz": 1000000000
+    },
+    "tests": [
+      {
+        "suite": "fp16_quad_wave_timestamps_lavapipe_e2e",
+        "name": "live_lavapipe_caps_16bit_and_subgroup_quad_query",
+        "result": "pass"
+      },
+      {
+        "suite": "fp16_quad_wave_timestamps_lavapipe_e2e",
+        "name": "live_lavapipe_dxil_sm62_f16_i16_compute_exact_readback",
+        "result": "pass",
+        "lanes_verified": 8
+      },
+      {
+        "suite": "fp16_quad_wave_timestamps_lavapipe_e2e",
+        "name": "live_lavapipe_16bit_storage_buffer_and_uniform_access_readback",
+        "result": "pass",
+        "lanes_verified": 8
+      },
+      {
+        "suite": "fp16_quad_wave_timestamps_lavapipe_e2e",
+        "name": "live_lavapipe_dxil_sm66_quad_and_wave_exact_lane_readback",
+        "result": "pass",
+        "threads_verified": 32,
+        "runtime_lane_count": 8
+      },
+      {
+        "suite": "fp16_quad_wave_timestamps_lavapipe_e2e",
+        "name": "live_lavapipe_timestamps_compute_and_graphics_monotonic_readback",
+        "result": "pass",
+        "compute_ns": 3639445.0,
+        "graphics_ns": 3564131.0,
+        "verified_paths": [
+          "host_get_query_pool_results",
+          "device_local_cmd_copy_query_pool_results"
+        ]
+      }
+    ]
+  },
+  "verification": {
+    "rustfmt_check": "pass",
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 375,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_entry302_e2e_passed": 5,
+    "wsl_entry302_unit_tests_added": 2
+  }
+}

@@ -581,6 +581,8 @@ pub(super) type FnCmdBeginConditionalRenderingEXT =
 pub(super) type FnCmdEndConditionalRenderingEXT = unsafe extern "system" fn(VkCommandBuffer);
 pub(super) type FnCmdWriteTimestamp =
     unsafe extern "system" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32);
+pub(super) type FnCmdWriteTimestamp2 =
+    unsafe extern "system" fn(VkCommandBuffer, u64, VkQueryPool, u32);
 pub(super) type FnGetQueryPoolResults = unsafe extern "system" fn(
     VkDevice,
     VkQueryPool,
@@ -677,6 +679,7 @@ pub(super) struct D3d12VkFns {
     pub cmd_begin_conditional_rendering_ext: Option<FnCmdBeginConditionalRenderingEXT>,
     pub cmd_end_conditional_rendering_ext: Option<FnCmdEndConditionalRenderingEXT>,
     pub cmd_write_timestamp: FnCmdWriteTimestamp,
+    pub cmd_write_timestamp2: Option<FnCmdWriteTimestamp2>,
     pub get_query_pool_results: FnGetQueryPoolResults,
     pub cmd_dispatch: FnCmdDispatch,
     pub cmd_dispatch_indirect: FnCmdDispatchIndirect,
@@ -754,6 +757,15 @@ impl D3d12VkFns {
                 None
             },
             cmd_write_timestamp: device_proc(gdpa, dev, b"vkCmdWriteTimestamp\0")?,
+            cmd_write_timestamp2: if vk_dev.adapter_info().api_version_major > 1
+                || vk_dev.adapter_info().api_version_minor >= 3
+            {
+                device_proc(gdpa, dev, b"vkCmdWriteTimestamp2\0")
+                    .or_else(|_| device_proc(gdpa, dev, b"vkCmdWriteTimestamp2KHR\0"))
+                    .ok()
+            } else {
+                None
+            },
             get_query_pool_results: device_proc(gdpa, dev, b"vkGetQueryPoolResults\0")?,
             cmd_dispatch: device_proc(gdpa, dev, b"vkCmdDispatch\0")?,
             cmd_dispatch_indirect: device_proc(gdpa, dev, b"vkCmdDispatchIndirect\0")?,

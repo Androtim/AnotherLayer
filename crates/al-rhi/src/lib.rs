@@ -269,7 +269,10 @@ pub use volumetric_ssr::{
 };
 pub use vulkan::{
     enumerate_vulkan_adapters, enumerate_vulkan_instance_extensions, VulkanAdapterInfo,
-    VulkanDevice,
+    VulkanDevice, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, VK_SUBGROUP_FEATURE_BALLOT_BIT,
+    VK_SUBGROUP_FEATURE_BASIC_BIT, VK_SUBGROUP_FEATURE_CLUSTERED_BIT, VK_SUBGROUP_FEATURE_QUAD_BIT,
+    VK_SUBGROUP_FEATURE_SHUFFLE_BIT, VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT,
+    VK_SUBGROUP_FEATURE_VOTE_BIT,
 };
 pub use vulkan_3d::{
     apply_e2e_frame_scene_shift, build_m4_3d_scene_mesh, build_m4_3d_texture_rgba8,

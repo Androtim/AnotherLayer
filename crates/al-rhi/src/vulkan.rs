@@ -111,6 +111,7 @@ pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub(crate) const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER: u32 = 44;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: u32 = 49;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
 const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1_000_044_000;
@@ -130,6 +131,15 @@ pub(crate) struct VkFormatProperties {
 
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupProperties.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkSubgroupFeatureFlagBits.html
+pub const VK_SUBGROUP_FEATURE_BASIC_BIT: u32 = 0x0000_0001;
+pub const VK_SUBGROUP_FEATURE_VOTE_BIT: u32 = 0x0000_0002;
+pub const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: u32 = 0x0000_0004;
+pub const VK_SUBGROUP_FEATURE_BALLOT_BIT: u32 = 0x0000_0008;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: u32 = 0x0000_0010;
+pub const VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT: u32 = 0x0000_0020;
+pub const VK_SUBGROUP_FEATURE_CLUSTERED_BIT: u32 = 0x0000_0040;
+pub const VK_SUBGROUP_FEATURE_QUAD_BIT: u32 = 0x0000_0080;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceSubgroupSizeControlProperties.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000;
 pub(crate) const VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: u32 = 1_000_207_002;
@@ -485,6 +495,25 @@ pub(crate) struct VkPhysicalDeviceFeatures2 {
     s_type: u32,
     p_next: *mut c_void,
     features: VkPhysicalDeviceFeatures,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVulkan11Features.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceVulkan11Features {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    storage_buffer_16bit_access: VkBool32,
+    uniform_and_storage_buffer_16bit_access: VkBool32,
+    storage_push_constant_16: VkBool32,
+    storage_input_output_16: VkBool32,
+    multiview: VkBool32,
+    multiview_geometry_shader: VkBool32,
+    multiview_tessellation_shader: VkBool32,
+    variable_pointers_storage_buffer: VkBool32,
+    variable_pointers: VkBool32,
+    protected_memory: VkBool32,
+    sampler_ycbcr_conversion: VkBool32,
+    shader_draw_parameters: VkBool32,
 }
 
 // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
@@ -1710,6 +1739,14 @@ pub struct VulkanAdapterInfo {
     pub max_viewports: u32,
     pub max_sampler_anisotropy_bits: u32,
     pub max_sampler_lod_bias_bits: u32,
+    pub shader_float16: bool,
+    pub shader_int16: bool,
+    pub storage_buffer_16bit_access: bool,
+    pub uniform_and_storage_buffer_16bit_access: bool,
+    pub shader_subgroup_extended_types: bool,
+    pub subgroup_supported_stages: u32,
+    pub subgroup_supported_operations: u32,
+    pub subgroup_quad_operations_in_all_stages: bool,
     pub fragment_shading_rate_primitive: bool,
     pub fragment_shading_rate_attachment: bool,
     pub fragment_shading_rate_non_trivial_combiner_ops: bool,
@@ -2034,9 +2071,13 @@ pub(crate) fn inspect_physical_device(
     vk12.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     vk12.p_next = (&raw mut vk13).cast();
 
+    let mut vk11: VkPhysicalDeviceVulkan11Features = unsafe { zeroed() };
+    vk11.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    vk11.p_next = (&raw mut vk12).cast();
+
     let mut feats2: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
     feats2.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    feats2.p_next = (&raw mut vk12).cast();
+    feats2.p_next = (&raw mut vk11).cast();
     unsafe { (fns.get_physical_device_features2)(phys, &mut feats2) };
 
     let mut ext_count = 0u32;
@@ -2332,6 +2373,15 @@ pub(crate) fn inspect_physical_device(
         max_viewports,
         max_sampler_anisotropy_bits,
         max_sampler_lod_bias_bits,
+        shader_float16: vk12.shader_float16 == VK_TRUE,
+        shader_int16: feats2.features.features[41] == VK_TRUE,
+        storage_buffer_16bit_access: vk11.storage_buffer_16bit_access == VK_TRUE,
+        uniform_and_storage_buffer_16bit_access: vk11.uniform_and_storage_buffer_16bit_access
+            == VK_TRUE,
+        shader_subgroup_extended_types: vk12.shader_subgroup_extended_types == VK_TRUE,
+        subgroup_supported_stages: sg_props.supported_stages,
+        subgroup_supported_operations: sg_props.supported_operations,
+        subgroup_quad_operations_in_all_stages: sg_props.quad_operations_in_all_stages == VK_TRUE,
         fragment_shading_rate_primitive,
         fragment_shading_rate_attachment,
         fragment_shading_rate_non_trivial_combiner_ops,
@@ -2546,6 +2596,11 @@ pub struct VulkanDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    shader_float16_enabled: bool,
+    shader_int16_enabled: bool,
+    storage_buffer_16bit_access_enabled: bool,
+    uniform_and_storage_buffer_16bit_access_enabled: bool,
+    shader_subgroup_extended_types_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
@@ -2641,6 +2696,11 @@ struct InitializedDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    shader_float16_enabled: bool,
+    shader_int16_enabled: bool,
+    storage_buffer_16bit_access_enabled: bool,
+    uniform_and_storage_buffer_16bit_access_enabled: bool,
+    shader_subgroup_extended_types_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
@@ -2802,6 +2862,11 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            shader_float16_enabled,
+            shader_int16_enabled,
+            storage_buffer_16bit_access_enabled,
+            uniform_and_storage_buffer_16bit_access_enabled,
+            shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -2884,6 +2949,11 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            shader_float16_enabled,
+            shader_int16_enabled,
+            storage_buffer_16bit_access_enabled,
+            uniform_and_storage_buffer_16bit_access_enabled,
+            shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -3109,9 +3179,12 @@ impl VulkanDevice {
         if adapter_info.capabilities.memory_priority {
             vk12_avail.p_next = (&raw mut mem_prio_avail).cast();
         }
+        let mut vk11_avail: VkPhysicalDeviceVulkan11Features = unsafe { zeroed() };
+        vk11_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        vk11_avail.p_next = (&raw mut vk12_avail).cast();
         let mut feats2_avail: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
         feats2_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        feats2_avail.p_next = (&raw mut vk12_avail).cast();
+        feats2_avail.p_next = (&raw mut vk11_avail).cast();
         unsafe { (instance_fns.get_physical_device_features2)(physical_device, &mut feats2_avail) };
 
         let memory_priority_enabled =
@@ -3153,8 +3226,17 @@ impl VulkanDevice {
         vk12_enable.buffer_device_address =
             VkBool32::from(adapter_info.capabilities.buffer_device_address);
         vk12_enable.draw_indirect_count = VkBool32::from(adapter_info.draw_indirect_count);
+        vk12_enable.shader_float16 = vk12_avail.shader_float16;
+        vk12_enable.shader_subgroup_extended_types = vk12_avail.shader_subgroup_extended_types;
         // Spec: VUID-VkSamplerCreateInfo-addressModeU-01079 requires samplerMirrorClampToEdge.
         vk12_enable.sampler_mirror_clamp_to_edge = vk12_avail.sampler_mirror_clamp_to_edge;
+
+        let mut vk11_enable: VkPhysicalDeviceVulkan11Features = unsafe { zeroed() };
+        vk11_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        vk11_enable.p_next = (&raw mut vk12_enable).cast();
+        vk11_enable.storage_buffer_16bit_access = vk11_avail.storage_buffer_16bit_access;
+        vk11_enable.uniform_and_storage_buffer_16bit_access =
+            vk11_avail.uniform_and_storage_buffer_16bit_access;
 
         // Enable core D3D12-baseline physical device features (notably robustBufferAccess so
         // speculative out-of-bounds buffer reads hoisted by HLSL/DXBC compilers return zero rather
@@ -3189,13 +3271,14 @@ impl VulkanDevice {
             34, // shaderSampledImageArrayDynamicIndexing
             35, // shaderStorageBufferArrayDynamicIndexing
             36, // shaderStorageImageArrayDynamicIndexing
+            41, // shaderInt16
             44, // sparseBinding
             45, // sparseResidencyBuffer
             46, // sparseResidencyImage2D
         ];
         let mut feats2_enable: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
         feats2_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        feats2_enable.p_next = (&raw mut vk12_enable).cast();
+        feats2_enable.p_next = (&raw mut vk11_enable).cast();
         for &idx in CORE_D3D12_FEATURE_INDICES {
             feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
         }
@@ -3204,6 +3287,13 @@ impl VulkanDevice {
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
+        let shader_float16_enabled = vk12_enable.shader_float16 != 0;
+        let shader_int16_enabled = feats2_enable.features.features[41] != 0;
+        let storage_buffer_16bit_access_enabled = vk11_enable.storage_buffer_16bit_access != 0;
+        let uniform_and_storage_buffer_16bit_access_enabled =
+            vk11_enable.uniform_and_storage_buffer_16bit_access != 0;
+        let shader_subgroup_extended_types_enabled =
+            vk12_enable.shader_subgroup_extended_types != 0;
         let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
         let pipeline_statistics_query_enabled = feats2_enable.features.features[24] != 0;
         let storage_buffer_update_after_bind_enabled =
@@ -3335,6 +3425,11 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            shader_float16_enabled,
+            shader_int16_enabled,
+            storage_buffer_16bit_access_enabled,
+            uniform_and_storage_buffer_16bit_access_enabled,
+            shader_subgroup_extended_types_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -3593,6 +3688,61 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_sampler_anisotropy(&self) -> bool {
         self.sampler_anisotropy_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_float16(&self) -> bool {
+        self.shader_float16_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_int16(&self) -> bool {
+        self.shader_int16_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_storage_buffer_16bit_access(&self) -> bool {
+        self.storage_buffer_16bit_access_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_uniform_and_storage_buffer_16bit_access(&self) -> bool {
+        self.uniform_and_storage_buffer_16bit_access_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_subgroup_extended_types(&self) -> bool {
+        self.shader_subgroup_extended_types_enabled
+    }
+
+    #[must_use]
+    pub const fn subgroup_size(&self) -> u32 {
+        self.adapter_info.capabilities.subgroup_size
+    }
+
+    #[must_use]
+    pub const fn subgroup_supported_stages(&self) -> u32 {
+        self.adapter_info.subgroup_supported_stages
+    }
+
+    #[must_use]
+    pub const fn subgroup_supported_operations(&self) -> u32 {
+        self.adapter_info.subgroup_supported_operations
+    }
+
+    #[must_use]
+    pub const fn supports_subgroup_arithmetic(&self) -> bool {
+        (self.adapter_info.subgroup_supported_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0
+    }
+
+    #[must_use]
+    pub const fn supports_subgroup_quad(&self) -> bool {
+        (self.adapter_info.subgroup_supported_operations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0
+    }
+
+    #[must_use]
+    pub const fn subgroup_quad_operations_in_all_stages(&self) -> bool {
+        self.adapter_info.subgroup_quad_operations_in_all_stages
     }
 
     #[must_use]
@@ -5205,6 +5355,26 @@ fn build_oracle_fragment_spv(textured: bool) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVulkan11Features.html
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn vulkan11_features_abi_64() {
+        use std::mem::{offset_of, size_of};
+        type Features = VkPhysicalDeviceVulkan11Features;
+
+        // 16-byte header precedes 12 VkBool32 fields.
+        assert_eq!(size_of::<Features>(), 64);
+        assert_eq!(offset_of!(Features, storage_buffer_16bit_access), 16);
+        assert_eq!(
+            offset_of!(Features, uniform_and_storage_buffer_16bit_access),
+            20
+        );
+        assert_eq!(offset_of!(Features, storage_push_constant_16), 24);
+        assert_eq!(offset_of!(Features, storage_input_output_16), 28);
+        assert_eq!(offset_of!(Features, multiview), 32);
+        assert_eq!(offset_of!(Features, shader_draw_parameters), 60);
+    }
 
     // Spec: https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceVulkan12Features.html
     #[cfg(target_pointer_width = "64")]
