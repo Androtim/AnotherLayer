@@ -241,6 +241,56 @@ impl RegistryInner {
         );
         dx.set_str("Version", REG_SZ, "4.09.00.0904");
 
+        // Seed standard Windows NT Fonts registry entries pointing to real
+        // read-only system TrueType fonts when present on Linux hosts so Win32
+        // apps that look up Segoe UI / Arial via the registry do not fail.
+        let fonts = self.seed_path(
+            RootHive::LocalMachine,
+            &[
+                "SOFTWARE",
+                "Microsoft",
+                "Windows NT",
+                "CurrentVersion",
+                "Fonts",
+            ],
+            true,
+        );
+        let sans_font = first_existing_font(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ])
+        .unwrap_or("segoeui.ttf");
+        let sans_bold_font = first_existing_font(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+        ])
+        .unwrap_or(sans_font);
+        let mono_font = first_existing_font(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+        ])
+        .unwrap_or(sans_font);
+        let serif_font = first_existing_font(&[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        ])
+        .unwrap_or(sans_font);
+        fonts.set_str("Segoe UI (TrueType)", REG_SZ, sans_font);
+        fonts.set_str("Segoe UI Bold (TrueType)", REG_SZ, sans_bold_font);
+        fonts.set_str("Arial (TrueType)", REG_SZ, sans_font);
+        fonts.set_str("Arial Bold (TrueType)", REG_SZ, sans_bold_font);
+        fonts.set_str("Calibri (TrueType)", REG_SZ, sans_font);
+        fonts.set_str("Tahoma (TrueType)", REG_SZ, sans_font);
+        fonts.set_str("Verdana (TrueType)", REG_SZ, sans_font);
+        fonts.set_str("Consolas (TrueType)", REG_SZ, mono_font);
+        fonts.set_str("Courier New (TrueType)", REG_SZ, mono_font);
+        fonts.set_str("Times New Roman (TrueType)", REG_SZ, serif_font);
+
         let _ = self.seed_path(
             RootHive::LocalMachine,
             &["SOFTWARE", "Khronos", "Vulkan", "Drivers"],
@@ -298,6 +348,13 @@ impl RegistryInner {
 }
 
 #[must_use]
+pub fn first_existing_font<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
 pub fn split_subkey_path(subkey: Option<&str>) -> Vec<String> {
     let Some(raw) = subkey else {
         return Vec::new();

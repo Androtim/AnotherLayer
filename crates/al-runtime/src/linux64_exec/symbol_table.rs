@@ -1663,12 +1663,29 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ) => chkstk_stub_addr() as usize,
         // Advapi32 / Ole32 / Combase / Shell32
         ("advapi32.dll", "RegOpenKeyExW" | "RegOpenKeyExA") => {
+            if let Some(addr) =
+                al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name)
+            {
+                return Some(addr);
+            }
             hle_advapi_reg_open_not_found as *const () as usize
         }
         ("advapi32.dll", "RegQueryValueExW" | "RegQueryValueExA") => {
+            if let Some(addr) =
+                al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name)
+            {
+                return Some(addr);
+            }
             hle_advapi_reg_query_not_found as *const () as usize
         }
-        ("advapi32.dll", "RegCloseKey") => hle_advapi_reg_close as *const () as usize,
+        ("advapi32.dll", "RegCloseKey") => {
+            if let Some(addr) =
+                al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name)
+            {
+                return Some(addr);
+            }
+            hle_advapi_reg_close as *const () as usize
+        }
         ("advapi32.dll", "AllocateLocallyUniqueId") => {
             hle_advapi_allocate_luid as *const () as usize
         }
@@ -4626,4 +4643,108 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
         "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
         "CreateRandomAccessStreamOverStream",
     ),
+    // Entry #365: human_cpp_batch1 (PuTTY/puttygen/pterm/pageant, SciTE, LOVE, SHADERed, Tracy Profiler)
+    ("advapi32.dll", "RegOpenKeyA"),
+    ("advapi32.dll", "RegDeleteKeyA"),
+    ("advapi32.dll", "RegEnumKeyA"),
+    ("kernel32.dll", "GlobalMemoryStatus"),
+    ("kernel32.dll", "SetLocalTime"),
+    ("shell32.dll", "Shell_NotifyIconA"),
+    ("shell32.dll", "SHGetMalloc"),
+    ("gdi32.dll", "CreateFontA"),
+    ("gdi32.dll", "CreateFontIndirectA"),
+    ("gdi32.dll", "CreatePalette"),
+    ("gdi32.dll", "SelectPalette"),
+    ("gdi32.dll", "RealizePalette"),
+    ("gdi32.dll", "UnrealizeObject"),
+    ("gdi32.dll", "UpdateColors"),
+    ("gdi32.dll", "SetPaletteEntries"),
+    ("gdi32.dll", "ExtTextOutA"),
+    ("gdi32.dll", "TextOutA"),
+    ("gdi32.dll", "GetBkMode"),
+    ("gdi32.dll", "GetTextMetricsA"),
+    ("gdi32.dll", "GetOutlineTextMetricsA"),
+    ("gdi32.dll", "GetCharWidth32A"),
+    ("gdi32.dll", "GetCharWidth32W"),
+    ("gdi32.dll", "GetCharWidthA"),
+    ("gdi32.dll", "GetCharWidthW"),
+    ("gdi32.dll", "GetCharABCWidthsFloatA"),
+    ("gdi32.dll", "GetCharacterPlacementW"),
+    ("gdi32.dll", "GetTextExtentPointA"),
+    ("gdi32.dll", "GetTextExtentExPointA"),
+    ("gdi32.dll", "IntersectClipRect"),
+    ("gdi32.dll", "Polyline"),
+    ("gdi32.dll", "Polygon"),
+    ("gdi32.dll", "SetMapMode"),
+    ("gdi32.dll", "DPtoLP"),
+    ("gdi32.dll", "GdiTransparentBlt"),
+    ("gdi32.dll", "GetNearestColor"),
+    ("gdi32.dll", "TranslateCharsetInfo"),
+    ("gdi32.dll", "GetBitmapBits"),
+    ("user32.dll", "AppendMenuA"),
+    ("user32.dll", "InsertMenuA"),
+    ("user32.dll", "InsertMenuItemA"),
+    ("user32.dll", "GetMenuItemInfoA"),
+    ("user32.dll", "GetMenuDefaultItem"),
+    ("user32.dll", "GetMenuState"),
+    ("user32.dll", "CheckMenuRadioItem"),
+    ("user32.dll", "CheckDlgButton"),
+    ("user32.dll", "CheckRadioButton"),
+    ("user32.dll", "IsDlgButtonChecked"),
+    ("user32.dll", "SetDlgItemTextA"),
+    ("user32.dll", "SetDlgItemTextW"),
+    ("user32.dll", "GetDlgItemTextA"),
+    ("user32.dll", "SetDlgItemInt"),
+    ("user32.dll", "GetDlgItemInt"),
+    ("user32.dll", "SendDlgItemMessageA"),
+    ("user32.dll", "SendDlgItemMessageW"),
+    ("user32.dll", "GetWindowTextA"),
+    ("user32.dll", "GetWindowTextLengthA"),
+    ("user32.dll", "CreateDialogParamA"),
+    ("user32.dll", "CreateDialogParamW"),
+    ("user32.dll", "DialogBoxParamA"),
+    ("user32.dll", "DialogBoxParamW"),
+    ("user32.dll", "DefDlgProcA"),
+    ("user32.dll", "IsDialogMessageA"),
+    ("user32.dll", "GetNextDlgTabItem"),
+    ("user32.dll", "MapDialogRect"),
+    ("user32.dll", "DrawEdge"),
+    ("user32.dll", "DrawFocusRect"),
+    ("user32.dll", "DrawFrameControl"),
+    ("user32.dll", "LoadAcceleratorsW"),
+    ("user32.dll", "LoadImageA"),
+    ("user32.dll", "MessageBoxIndirectW"),
+    ("user32.dll", "SetClassLongPtrA"),
+    ("user32.dll", "SetScrollInfo"),
+    ("user32.dll", "ShowCaret"),
+    ("user32.dll", "TabbedTextOutA"),
+    ("user32.dll", "ToAsciiEx"),
+    ("user32.dll", "BeginDeferWindowPos"),
+    ("user32.dll", "DeferWindowPos"),
+    ("user32.dll", "EndDeferWindowPos"),
+    ("user32.dll", "GetClassInfoW"),
+    ("user32.dll", "WinHelpW"),
+    ("uxtheme.dll", "DrawThemeBackground"),
+    ("uxtheme.dll", "DrawThemeParentBackground"),
+    ("uxtheme.dll", "GetThemeBackgroundContentRect"),
+    ("ucrtbase.dll", "strtok_s"),
+    ("ucrtbase.dll", "asctime"),
+    ("ucrtbase.dll", "_ecvt_s"),
+    ("ucrtbase.dll", "___lc_collate_cp_func"),
+    ("ucrtbase.dll", "___lc_locale_name_func"),
+    ("ucrtbase.dll", "_finite"),
+    ("ucrtbase.dll", "_isnan"),
+    ("ucrtbase.dll", "_mbsnbcmp"),
+    ("msvcp140_atomic_wait.dll", "__std_atomic_wait_direct"),
+    ("msvcp140_atomic_wait.dll", "__std_atomic_notify_one_direct"),
+    ("msvcp140_atomic_wait.dll", "__std_atomic_notify_all_direct"),
+    ("kernel32.dll", "CreateTimerQueue"),
+    ("gdi32.dll", "CreatePatternBrush"),
+    ("gdi32.dll", "ExtCreatePen"),
+    ("gdi32.dll", "GdiAlphaBlend"),
+    ("gdi32.dll", "GetTextExtentExPointW"),
+    ("imm32.dll", "ImmEscapeW"),
+    ("user32.dll", "GetUpdateRgn"),
+    ("user32.dll", "InflateRect"),
+    ("user32.dll", "NotifyWinEvent"),
 ];

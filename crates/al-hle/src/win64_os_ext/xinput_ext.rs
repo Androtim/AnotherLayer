@@ -1466,17 +1466,19 @@ win64_abi_fn!(hle_xinput_get_audio_device_ids(
 
 pub(super) fn lookup_export(_dll: &str, sym: &str) -> Option<u64> {
     let addr: usize = match sym {
-        "XInputGetState" => hle_xinput_get_state as *const () as usize,
-        "XInputSetState" => hle_xinput_set_state as *const () as usize,
+        "XInputGetState" | "#2" => hle_xinput_get_state as *const () as usize,
+        "XInputSetState" | "#3" => hle_xinput_set_state as *const () as usize,
         #[cfg(target_os = "linux")]
-        "XInputGetCapabilities" if _dll == "xinput9_1_0.dll" => {
+        "XInputGetCapabilities" | "#4" if _dll == "xinput9_1_0.dll" => {
             hle_xinput_get_capabilities_910 as *const () as usize
         }
-        "XInputGetCapabilities" => hle_xinput_get_capabilities as *const () as usize,
-        "XInputEnable" => hle_xinput_enable as *const () as usize,
-        "XInputGetBatteryInformation" => hle_xinput_get_battery_information as *const () as usize,
-        "XInputGetKeystroke" => hle_xinput_get_keystroke as *const () as usize,
-        "XInputGetAudioDeviceIds" => hle_xinput_get_audio_device_ids as *const () as usize,
+        "XInputGetCapabilities" | "#4" => hle_xinput_get_capabilities as *const () as usize,
+        "XInputEnable" | "#5" => hle_xinput_enable as *const () as usize,
+        "XInputGetBatteryInformation" | "#7" => {
+            hle_xinput_get_battery_information as *const () as usize
+        }
+        "XInputGetKeystroke" | "#8" => hle_xinput_get_keystroke as *const () as usize,
+        "XInputGetAudioDeviceIds" | "#10" => hle_xinput_get_audio_device_ids as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
