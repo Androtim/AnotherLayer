@@ -109,6 +109,7 @@ fn staged_tls_transport(
         reader: Mutex::default(),
         tls: Mutex::new(Some(Box::new(client))),
         writer: Mutex::new(()),
+        pending_control: Mutex::default(),
         receive_timeout: Some(TLS_TEST_TIMEOUT),
         send_timeout: Some(TLS_TEST_TIMEOUT),
         secure: true,
@@ -191,6 +192,170 @@ fn winhttp_websocket_tls_key_update_reply_outlives_read_poll() {
 }
 
 #[test]
+fn winhttp_tls_coalesced_control_during_write() {
+    tls_control_during_write(false);
+}
+
+#[test]
+fn winhttp_tls_split_control_during_write() {
+    tls_control_during_write(true);
+}
+
+fn tls_control_during_write(split: bool) {
+    use std::sync::mpsc;
+    use std::thread;
+
+    const OBSERVATION: Duration = Duration::from_millis(500);
+    let (client, mut server) = connected_tls_pair();
+    let mut initial = server.send_app_data(b"Hi");
+    let mut following = server.request_key_update();
+    if split {
+        following.extend(server.send_app_data(b"ok"));
+    } else {
+        initial.append(&mut following);
+    }
+    let (transport, mut peer) = staged_tls_transport(client, &initial, None);
+    let (entered, wait_for_writer) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    let (received, wait_for_receive) = mpsc::channel();
+
+    let (writer_ready, before_release, split_write, released, sent) = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            before_next_wire_write_for_test(move || {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(TLS_TEST_TIMEOUT).unwrap();
+            });
+            transport.write_all(b"first")
+        });
+        let writer_ready = wait_for_writer.recv_timeout(TLS_TEST_TIMEOUT);
+        let mut reader = &transport;
+        scope.spawn(move || {
+            let count = if split { 2 } else { 1 };
+            for _ in 0..count {
+                let mut data = [0xA5; 2];
+                let result = reader.read_exact(&mut data).map_err(|error| error.kind());
+                received.send((result, data)).unwrap();
+            }
+        });
+
+        let mut before_release = vec![wait_for_receive.recv_timeout(OBSERVATION)];
+        let split_write = if split {
+            // The first result proves Hi was read without the later TLS records.
+            let write = peer.write_all(&following);
+            before_release.push(wait_for_receive.recv_timeout(OBSERVATION));
+            write
+        } else {
+            Ok(())
+        };
+        let released = release.send(());
+        (
+            writer_ready,
+            before_release,
+            split_write,
+            released,
+            writer.join(),
+        )
+    });
+
+    // The test peer decrypts both application writes using the intervening key
+    // update. It verifies wire order and counts the exact valid reply.
+    let later = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    assert!(out.is_empty());
+    assert_eq!(app, b"firstnext");
+    assert_eq!(server.key_update_replies, 1);
+    assert_eq!(writer_ready, Ok(()));
+    split_write.unwrap();
+    released.unwrap();
+    sent.unwrap().unwrap();
+    later.unwrap();
+
+    let mut expected = vec![Ok((Ok(()), *b"Hi"))];
+    if split {
+        expected.push(Ok((Ok(()), *b"ok")));
+    }
+    assert_eq!(
+        before_release, expected,
+        "read TLS application data while the earlier write is stalled"
+    );
+}
+
+fn with_paused_tls_write<T>(
+    transport: &Transport,
+    action: impl FnOnce() -> T,
+) -> (T, io::Result<()>) {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let (entered, wait_for_writer) = mpsc::channel();
+    let (release, wait_for_release) = mpsc::channel();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            before_next_wire_write_for_test(move || {
+                entered.send(()).unwrap();
+                wait_for_release.recv_timeout(TLS_TEST_TIMEOUT).unwrap();
+            });
+            transport.write_all(b"first")
+        });
+        let ready = wait_for_writer.recv_timeout(TLS_TEST_TIMEOUT);
+        let result = action();
+        let released = release.send(());
+        let sent = writer.join();
+        ready.unwrap();
+        released.unwrap();
+        (result, sent.unwrap())
+    })
+}
+
+#[test]
+fn winhttp_tls_control_during_write_drains_fifo() {
+    let (client, mut server) = connected_tls_pair();
+    let (transport, mut peer) = staged_tls_transport(client, b"", None);
+    let (queued, first) = with_paused_tls_write(&transport, || {
+        transport.write_control(b"A".to_vec(), None)?;
+        transport.write_control(b"B".to_vec(), None)
+    });
+    let next = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    assert!(out.is_empty());
+    assert_eq!(app, b"firstABnext");
+    queued.unwrap();
+    first.unwrap();
+    next.unwrap();
+}
+
+#[test]
+fn winhttp_tls_control_during_write_overflow_closes_transport() {
+    // Reach each queue limit independently. TLS overhead puts four 4 KiB
+    // payloads over the wire-byte limit while three still fit.
+    for (size, count) in [(1, MAX_PENDING_CONTROL_WRITES), (4096, 3)] {
+        let (client, _) = connected_tls_pair();
+        let (transport, mut peer) = staged_tls_transport(client, b"", None);
+        let ((accepted, overflow), result) = with_paused_tls_write(&transport, || {
+            let accepted =
+                (0..count).try_for_each(|_| transport.write_control(vec![b'p'; size], None));
+            let overflow = transport.write_control(vec![b'p'; size], None);
+            (accepted, overflow)
+        });
+        let shutdown_after_overflow = transport.is_shutdown();
+        let _ = transport.shutdown();
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+        assert!(wire.is_empty(), "queued replies were sent after overflow");
+        accepted.unwrap();
+        assert_eq!(overflow.unwrap_err().kind(), io::ErrorKind::Other);
+        assert!(shutdown_after_overflow);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
+
+#[test]
 fn winhttp_upgrade_tls_peer_close_keeps_local_reply_open() {
     assert_tls_peer_close_keeps_local_reply_open(&[]);
     // An invalid TLS record after close_notify must be ignored.
@@ -226,6 +391,7 @@ fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
         }),
         tls: Mutex::new(Some(Box::new(client))),
         writer: Mutex::new(()),
+        pending_control: Mutex::default(),
         receive_timeout: Some(timeout),
         send_timeout: Some(timeout),
         secure: true,
@@ -281,6 +447,7 @@ fn round3_loopback_transport(
             reader: Mutex::new(ReadState::default()),
             tls: Mutex::new(client),
             writer: Mutex::new(()),
+            pending_control: Mutex::default(),
             receive_timeout: Some(timeout),
             send_timeout: Some(timeout),
             secure,

@@ -225,18 +225,16 @@ impl WebSocket {
         let _ = self.transport.shutdown();
     }
 
-    fn write(&self, data: &[u8], deadline: Option<Instant>, phase: u32) -> Result<(), u32> {
-        self.transport
-            .write_until(data, deadline)
-            .map_err(|error| {
-                let code = if self.phase.load(Ordering::Acquire) == RELEASED {
-                    ERROR_WINHTTP_OPERATION_CANCELLED
-                } else {
-                    io_code(&error)
-                };
-                self.finish(phase);
-                code
-            })?;
+    fn finish_write(&self, result: io::Result<()>, phase: u32) -> Result<(), u32> {
+        result.map_err(|error| {
+            let code = if self.phase.load(Ordering::Acquire) == RELEASED {
+                ERROR_WINHTTP_OPERATION_CANCELLED
+            } else {
+                io_code(&error)
+            };
+            self.finish(phase);
+            code
+        })?;
         if self.phase.load(Ordering::Acquire) == RELEASED {
             return Err(ERROR_WINHTTP_OPERATION_CANCELLED);
         }
@@ -265,7 +263,7 @@ impl WebSocket {
         if let Some(observer) = lock(&self.send_observer).take() {
             let _ = observer.send(());
         }
-        self.write(&wire, None, OPEN)
+        self.finish_write(self.transport.write_until(&wire, None), OPEN)
     }
 
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-7.1.7
@@ -332,7 +330,7 @@ impl WebSocket {
                 }
                 Some(Frame::Ping(payload)) => {
                     let wire = Encoder::default().pong(&payload).map_err(encode_code)?;
-                    self.write(&wire, deadline, phase)?;
+                    self.finish_write(self.transport.write_control(wire, deadline), phase)?;
                 }
                 Some(Frame::Pong(_)) => {}
                 None => {
@@ -454,7 +452,7 @@ impl WebSocket {
         };
 
         if !sender.closed {
-            self.write(&wire, deadline, phase)?;
+            self.finish_write(self.transport.write_until(&wire, deadline), phase)?;
             sender.closed = true;
         }
         drop(sender);

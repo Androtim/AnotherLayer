@@ -3,6 +3,7 @@ use crate::tls13::{
     Tls13Client, Tls13ClientConfig, Tls13ClientOutput, Tls13ClientState, Tls13Error,
 };
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::AtomicBool;
@@ -11,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PENDING_CONTROL_WRITES: usize = 16;
+const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -90,12 +93,19 @@ impl UpgradeCancellation {
 }
 
 #[derive(Debug)]
+struct ControlWrite {
+    wire: Vec<u8>,
+    deadline: Option<Instant>,
+}
+
+#[derive(Debug)]
 pub(super) struct Transport {
     socket: TcpStream,
     reader: Mutex<ReadState>,
-    // Operations that produce TLS records acquire writer while holding tls.
+    // Keep TLS locked until encoded records acquire the writer or join its queue.
     tls: Mutex<Option<Box<Tls13Client>>>,
     writer: Mutex<()>,
+    pending_control: Mutex<VecDeque<ControlWrite>>,
     receive_timeout: Option<Duration>,
     send_timeout: Option<Duration>,
     secure: bool,
@@ -225,6 +235,7 @@ impl Transport {
             reader: Mutex::new(reader),
             tls: Mutex::new(tls),
             writer: Mutex::new(()),
+            pending_control: Mutex::default(),
         })
     }
 
@@ -302,9 +313,9 @@ impl Transport {
                     expired.store(true, Ordering::Relaxed);
                 }
             }
-            // The TLS state has committed these records. Keep writer order
-            // and use the operation budget, even if the read poll expires.
-            self.write_ordered(tls_state, &out.outbound_records, reply_deadline)?;
+            // A committed TLS reply keeps wire order and the operation budget
+            // even if the read poll expires.
+            self.write_control_ordered(tls_state, out.outbound_records, reply_deadline)?;
             reader.encrypted.clear();
             if out.close_notify_received {
                 reader.tls_end = Some(TlsReadEnd::CloseNotify);
@@ -329,6 +340,57 @@ impl Transport {
         self.write_ordered(tls_state, wire, deadline)
     }
 
+    pub(super) fn write_control(&self, data: Vec<u8>, deadline: Option<Instant>) -> io::Result<()> {
+        let mut tls_state = lock_until(&self.tls, deadline)?;
+        let wire = match tls_state.as_mut() {
+            Some(tls) => tls.encrypt_app_data(&data).map_err(tls_error)?,
+            None => data,
+        };
+        self.write_control_ordered(tls_state, wire, deadline)
+    }
+
+    fn write_control_ordered(
+        &self,
+        tls_state: MutexGuard<'_, Option<Box<Tls13Client>>>,
+        wire: Vec<u8>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        if wire.is_empty() {
+            return Ok(());
+        }
+        let mut pending = self
+            .pending_control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_shutdown() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            let _ = self.shutdown();
+            pending.clear();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let writer = match self.writer.try_lock() {
+            Ok(writer) => writer,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let pending_bytes: usize = pending.iter().map(|reply| reply.wire.len()).sum();
+                if pending.len() == MAX_PENDING_CONTROL_WRITES
+                    || wire.len() > MAX_PENDING_CONTROL_BYTES - pending_bytes
+                {
+                    let _ = self.shutdown();
+                    pending.clear();
+                    return Err(io::Error::other("WinHTTP control output queue full"));
+                }
+                pending.push_back(ControlWrite { wire, deadline });
+                return Ok(());
+            }
+        };
+        drop(pending);
+        drop(tls_state);
+        self.write_and_drain(writer, &wire, deadline)
+    }
+
     fn write_ordered(
         &self,
         tls_state: MutexGuard<'_, Option<Box<Tls13Client>>>,
@@ -340,15 +402,42 @@ impl Transport {
         }
         // Acquire the wire before unlocking TLS so committed records stay in order.
         // Release TLS before writing so an independent read can decrypt data.
-        let _writer = lock_until(&self.writer, deadline).inspect_err(|_| {
+        let writer = lock_until(&self.writer, deadline).inspect_err(|_| {
             let _ = self.shutdown();
         })?;
         drop(tls_state);
-        let result = self.write_wire(wire, deadline);
-        if result.is_err() {
-            let _ = self.shutdown();
+        self.write_and_drain(writer, wire, deadline)
+    }
+
+    fn write_and_drain(
+        &self,
+        writer: MutexGuard<'_, ()>,
+        wire: &[u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        let mut result = self.write_wire(wire, deadline);
+        loop {
+            let mut pending = self
+                .pending_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if result.is_err() {
+                let _ = self.shutdown();
+                pending.clear();
+            }
+            let Some(reply) = pending.pop_front() else {
+                // A producer must hold the queue lock while testing the writer.
+                // Release the writer before unlocking the queue so no reply is stranded.
+                drop(writer);
+                return result;
+            };
+            drop(pending);
+            let deadline = match (deadline, reply.deadline) {
+                (Some(writer), Some(reply)) => Some(writer.min(reply)),
+                _ => deadline.or(reply.deadline),
+            };
+            result = self.write_wire(&reply.wire, deadline);
         }
-        result
     }
 
     fn write_wire(&self, mut wire: &[u8], deadline: Option<Instant>) -> io::Result<()> {
