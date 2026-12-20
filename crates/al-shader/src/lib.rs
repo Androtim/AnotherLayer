@@ -19,6 +19,9 @@ pub mod spirv;
 pub mod spv_opt;
 pub mod tessellation;
 
+#[cfg(test)]
+mod dxbc_dxil_spec_audit_tests;
+
 pub use async_pool::{
     build_m6_shader_pool_corpus, AsyncShaderCompilerPool, AsyncShaderPoolStats, CompilePriority,
     ShaderCompileRequest, ShaderSubmitOutcome,

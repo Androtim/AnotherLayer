@@ -54,13 +54,27 @@ const SM5_TESS_PARTITIONING_MASK: u32 = 0x7;
 const SM5_TESS_OUTPUT_PRIMITIVE_SHIFT: u32 = 11;
 const SM5_TESS_OUTPUT_PRIMITIVE_MASK: u32 = 0x7;
 
-// SM5 `D3D_NAME` / `D3D10_SB_NAME` values for tessellation factor semantics.
+// ISGN/OSGN `D3D_NAME` values (d3dcommon.h) for tessellation factor semantics.
 const D3D_NAME_FINAL_QUAD_EDGE_TESSFACTOR: u32 = 11;
 const D3D_NAME_FINAL_QUAD_INSIDE_TESSFACTOR: u32 = 12;
 const D3D_NAME_FINAL_TRI_EDGE_TESSFACTOR: u32 = 13;
 const D3D_NAME_FINAL_TRI_INSIDE_TESSFACTOR: u32 = 14;
 const D3D_NAME_FINAL_LINE_DETAIL_TESSFACTOR: u32 = 15;
 const D3D_NAME_FINAL_LINE_DENSITY_TESSFACTOR: u32 = 16;
+
+// SHEX `D3D10_SB_NAME` values (D3D12TokenizedProgramFormat.hpp) for `dcl_input_siv`/`dcl_output_siv`.
+const D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR: u32 = 11;
+const D3D11_SB_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR: u32 = 12;
+const D3D11_SB_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR: u32 = 13;
+const D3D11_SB_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR: u32 = 14;
+const D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR: u32 = 15;
+const D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR: u32 = 16;
+const D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR: u32 = 17;
+const D3D11_SB_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR: u32 = 18;
+const D3D11_SB_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR: u32 = 19;
+const D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR: u32 = 20;
+const D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR: u32 = 21;
+const D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR: u32 = 22;
 
 // SM5 `D3D11_SB_OPERAND_TYPE` register file numbers.
 const SM5_REG_INPUT_PRIMITIVE_ID: u8 = 11;
@@ -387,6 +401,39 @@ impl Sm5TessFactorSemantic {
             Self::FinalTriInside => D3D_NAME_FINAL_TRI_INSIDE_TESSFACTOR,
             Self::FinalLineDetail => D3D_NAME_FINAL_LINE_DETAIL_TESSFACTOR,
             Self::FinalLineDensity => D3D_NAME_FINAL_LINE_DENSITY_TESSFACTOR,
+        }
+    }
+
+    /// Parses a `SHEX` `D3D10_SB_NAME` token (`11..=22`) into a tessellation factor semantic.
+    #[must_use]
+    pub const fn from_sb_name(raw: u32) -> Option<Self> {
+        match raw {
+            D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR => Some(Self::FinalQuadEdge),
+            D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR => Some(Self::FinalQuadInside),
+            D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR
+            | D3D11_SB_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR => Some(Self::FinalTriEdge),
+            D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR => Some(Self::FinalTriInside),
+            D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR => Some(Self::FinalLineDetail),
+            D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR => Some(Self::FinalLineDensity),
+            _ => None,
+        }
+    }
+
+    /// Encodes the representative `SHEX` `D3D10_SB_NAME` token for `dcl_input_siv`/`dcl_output_siv`.
+    #[must_use]
+    pub const fn to_sb_name(self) -> u32 {
+        match self {
+            Self::FinalQuadEdge => D3D11_SB_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR,
+            Self::FinalQuadInside => D3D11_SB_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR,
+            Self::FinalTriEdge => D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR,
+            Self::FinalTriInside => D3D11_SB_NAME_FINAL_TRI_INSIDE_TESSFACTOR,
+            Self::FinalLineDetail => D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR,
+            Self::FinalLineDensity => D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR,
         }
     }
 }
@@ -874,7 +921,7 @@ pub fn parse_sm5_hull_metadata(program: &Sm5Program) -> Result<HullShaderMetadat
             }
             (Sm5Opcode::DclOutputSiv, _) => {
                 if let Some(&sv) = insn.scalar_args.first() {
-                    if let Some(sem) = Sm5TessFactorSemantic::from_d3d_name(sv) {
+                    if let Some(sem) = Sm5TessFactorSemantic::from_sb_name(sv) {
                         output_tess_factor_semantics.push(sem);
                     }
                 }
@@ -1003,7 +1050,7 @@ pub fn parse_sm5_domain_metadata(program: &Sm5Program) -> Result<DomainShaderMet
             }
             (Sm5Opcode::DclInputSiv, _) => {
                 if let Some(&sv) = insn.scalar_args.first() {
-                    if let Some(sem) = Sm5TessFactorSemantic::from_d3d_name(sv) {
+                    if let Some(sem) = Sm5TessFactorSemantic::from_sb_name(sv) {
                         input_tess_factor_semantics.push(sem);
                     }
                 }
@@ -2385,7 +2432,7 @@ pub fn build_sm5_hull_shex(spec: &Sm5HullSpec) -> Vec<u8> {
         w.push(encode_sm5_op_nwords(0x67, 4));
         w.push(encode_sm5_1d_vec4_mask_op(2, 0x1));
         w.push(0);
-        w.push(edge_sem.to_d3d_name());
+        w.push(edge_sem.to_sb_name());
         w.push(encode_sm5_op_1word(0x3E, 0));
     }
 
@@ -2443,7 +2490,7 @@ pub fn build_sm5_domain_shex(spec: &Sm5DomainSpec) -> Vec<u8> {
             0x1,
         ));
         w.push(1);
-        w.push(edge_sem.to_d3d_name());
+        w.push(edge_sem.to_sb_name());
     }
     if let Some(in_cp) = spec.input_control_point_count {
         // dcl_input vicp[in_cp][0].xyzw

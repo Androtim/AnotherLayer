@@ -82,6 +82,7 @@ pub(crate) enum LValue {
         idx_reg: u32,
         byte_off: u32,
         ty: Ty,
+        mask: Option<Vec<u8>>,
     },
     DynArray {
         elem_ty: Ty,
@@ -94,6 +95,7 @@ pub(crate) enum LValue {
         slot: u32,
         coord_reg: u32,
         elem_ty: Ty,
+        mask: Option<Vec<u8>>,
     },
 }
 
@@ -231,8 +233,9 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
         "SV_POSITION" => (1, "SV_Position"),
         "SV_VERTEXID" if is_vs_in => (6, "SV_VertexID"),
         "SV_INSTANCEID" if is_vs_in => (8, "SV_InstanceID"),
-        "SV_TARGET" => (68, "SV_Target"),
-        "SV_DEPTH" => (17, "SV_Depth"),
+        // Spec: d3dcommon.h D3D_NAME_TARGET = 64 (68 is DEPTH_LESS_EQUAL), D3D_NAME_DEPTH = 65 (17 is invalid).
+        "SV_TARGET" => (64, "SV_Target"),
+        "SV_DEPTH" => (65, "SV_Depth"),
         _ => (0, ""),
     }
 }
@@ -2882,6 +2885,7 @@ impl<'a> Lowerer<'a> {
                         idx_reg: z,
                         byte_off: 0,
                         ty: tg.elem_ty,
+                        mask: None,
                     });
                 }
                 Err(self.err(
@@ -2918,6 +2922,7 @@ impl<'a> Lowerer<'a> {
                                             idx_reg: iu.regs[0],
                                             byte_off: fl.byte_offset,
                                             ty: fl.ty,
+                                            mask: None,
                                         });
                                     }
                                 }
@@ -2963,6 +2968,82 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => Err(self.err(expr.span, "X3025", "invalid member lvalue")),
                     },
+                    LValue::StructBuf {
+                        is_uav,
+                        is_tgsm,
+                        sym_id,
+                        slot,
+                        idx_reg,
+                        byte_off,
+                        ty,
+                        mask: None,
+                    } => match &ty {
+                        Ty::Struct(sname) => {
+                            let fl = self
+                                .struct_layouts
+                                .get(sname)
+                                .and_then(|l| l.fields.get(field))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    self.err(expr.span, "X3018", format!("unknown field `{field}`"))
+                                })?;
+                            Ok(LValue::StructBuf {
+                                is_uav,
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                idx_reg,
+                                byte_off: byte_off + fl.byte_offset,
+                                ty: fl.ty,
+                                mask: None,
+                            })
+                        }
+                        Ty::Vec(_, _) | Ty::Scalar(_) => {
+                            let lanes = parse_swizzle_str(field).ok_or_else(|| {
+                                self.err(
+                                    expr.span,
+                                    "X3018",
+                                    format!("invalid write swizzle `.{field}`"),
+                                )
+                            })?;
+                            Ok(LValue::StructBuf {
+                                is_uav,
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                idx_reg,
+                                byte_off,
+                                ty,
+                                mask: Some(lanes),
+                            })
+                        }
+                        _ => Err(self.err(expr.span, "X3025", "invalid member lvalue")),
+                    },
+                    LValue::UavTyped {
+                        sym_id,
+                        slot,
+                        coord_reg,
+                        elem_ty,
+                        mask: None,
+                    } => match &elem_ty {
+                        Ty::Vec(_, _) | Ty::Scalar(_) => {
+                            let lanes = parse_swizzle_str(field).ok_or_else(|| {
+                                self.err(
+                                    expr.span,
+                                    "X3018",
+                                    format!("invalid write swizzle `.{field}`"),
+                                )
+                            })?;
+                            Ok(LValue::UavTyped {
+                                sym_id,
+                                slot,
+                                coord_reg,
+                                elem_ty,
+                                mask: Some(lanes),
+                            })
+                        }
+                        _ => Err(self.err(expr.span, "X3025", "invalid member lvalue")),
+                    },
                     _ => Err(self.err(expr.span, "X3025", "nested write swizzle unsupported")),
                 }
             }
@@ -2982,6 +3063,7 @@ impl<'a> Lowerer<'a> {
                                 idx_reg: iu.regs[0],
                                 byte_off: 0,
                                 ty: (**elem).clone(),
+                                mask: None,
                             });
                         }
                         if let Ty::RwTexture2D(elem) = &res.ty {
@@ -2994,6 +3076,7 @@ impl<'a> Lowerer<'a> {
                                 slot: res.slot,
                                 coord_reg: ci2.regs[0],
                                 elem_ty: (**elem).clone(),
+                                mask: None,
                             });
                         }
                     }
@@ -3009,6 +3092,7 @@ impl<'a> Lowerer<'a> {
                             idx_reg: iu.regs[0],
                             byte_off: 0,
                             ty: tg.elem_ty,
+                            mask: None,
                         });
                     }
                 }
@@ -3100,9 +3184,37 @@ impl<'a> Lowerer<'a> {
                 idx_reg,
                 byte_off,
                 ty,
-            } => self.load_from_structured(
-                *is_uav, *is_tgsm, *sym_id, *slot, *idx_reg, *byte_off, ty, span,
-            ),
+                mask,
+            } => {
+                let full = self.load_from_structured(
+                    *is_uav, *is_tgsm, *sym_id, *slot, *idx_reg, *byte_off, ty, span,
+                )?;
+                if let Some(lanes) = mask {
+                    let s = ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let sub_ty = if lanes.len() == 1 {
+                        Ty::Scalar(s)
+                    } else {
+                        Ty::Vec(s, lanes.len() as u8)
+                    };
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, ty_mask(&sub_ty)),
+                            Op::src_r(full.regs[0], swizzle_4(lanes)),
+                        ],
+                    );
+                    self.free_val(&full);
+                    Ok(Val {
+                        ty: sub_ty,
+                        regs: vec![dst],
+                    })
+                } else {
+                    Ok(full)
+                }
+            }
             LValue::DynArray {
                 elem_ty,
                 elem_regs,
@@ -3146,22 +3258,47 @@ impl<'a> Lowerer<'a> {
                 slot,
                 coord_reg,
                 elem_ty,
+                mask,
             } => {
-                let dst = self.alloc_temp();
+                let full = self.alloc_temp();
                 self.sm5.emit_body(
                     OP_LD_UAV_TYPED,
                     false,
                     false,
                     &[
-                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(full, 0xF),
                         Op::src_r(*coord_reg, [0, 1, 0, 0]),
                         self.op_u_src(*sym_id, *slot, [0, 1, 2, 3]),
                     ],
                 );
-                Ok(Val {
-                    ty: elem_ty.clone(),
-                    regs: vec![dst],
-                })
+                if let Some(lanes) = mask {
+                    let s = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let sub_ty = if lanes.len() == 1 {
+                        Ty::Scalar(s)
+                    } else {
+                        Ty::Vec(s, lanes.len() as u8)
+                    };
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, ty_mask(&sub_ty)),
+                            Op::src_r(full, swizzle_4(lanes)),
+                        ],
+                    );
+                    self.free_regs(&[full]);
+                    Ok(Val {
+                        ty: sub_ty,
+                        regs: vec![dst],
+                    })
+                } else {
+                    Ok(Val {
+                        ty: elem_ty.clone(),
+                        regs: vec![full],
+                    })
+                }
             }
         }
     }
@@ -3213,15 +3350,42 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             LValue::StructBuf {
+                is_uav,
                 is_tgsm,
                 sym_id,
                 slot,
                 idx_reg,
                 byte_off,
                 ty,
-                ..
+                mask,
             } => {
-                let cv = self.cast_val(val, &ty, span)?;
+                let cv = if let Some(lanes) = mask {
+                    let s = ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let sub_ty = if lanes.len() == 1 {
+                        Ty::Scalar(s)
+                    } else {
+                        Ty::Vec(s, lanes.len() as u8)
+                    };
+                    let merged = self.load_from_structured(
+                        is_uav, is_tgsm, sym_id, slot, idx_reg, byte_off, &ty, span,
+                    )?;
+                    let sv = self.cast_val(val, &sub_ty, span)?;
+                    for (src_lane, &dst_lane) in lanes.iter().enumerate() {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(merged.regs[0], 1 << dst_lane),
+                                Op::src_r(sv.regs[0], [src_lane as u8; 4]),
+                            ],
+                        );
+                    }
+                    self.free_val(&sv);
+                    merged
+                } else {
+                    self.cast_val(val, &ty, span)?
+                };
                 self.store_to_structured(is_tgsm, sym_id, slot, idx_reg, byte_off, &cv, span)?;
                 self.free_val(&cv);
                 self.free_regs(&[idx_reg]);
@@ -3232,8 +3396,46 @@ impl<'a> Lowerer<'a> {
                 slot,
                 coord_reg,
                 elem_ty,
+                mask,
             } => {
-                let cv = self.cast_val(val, &elem_ty, span)?;
+                let cv = if let Some(lanes) = mask {
+                    let s = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let sub_ty = if lanes.len() == 1 {
+                        Ty::Scalar(s)
+                    } else {
+                        Ty::Vec(s, lanes.len() as u8)
+                    };
+                    let full = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_LD_UAV_TYPED,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(full, 0xF),
+                            Op::src_r(coord_reg, [0, 1, 0, 0]),
+                            self.op_u_src(sym_id, slot, [0, 1, 2, 3]),
+                        ],
+                    );
+                    let sv = self.cast_val(val, &sub_ty, span)?;
+                    for (src_lane, &dst_lane) in lanes.iter().enumerate() {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(full, 1 << dst_lane),
+                                Op::src_r(sv.regs[0], [src_lane as u8; 4]),
+                            ],
+                        );
+                    }
+                    self.free_val(&sv);
+                    Val {
+                        ty: elem_ty,
+                        regs: vec![full],
+                    }
+                } else {
+                    self.cast_val(val, &elem_ty, span)?
+                };
                 self.sm5.emit_body(
                     OP_STORE_UAV_TYPED,
                     false,
@@ -3871,12 +4073,22 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Val, HlslCompileError> {
         let cv = self.eval_expr(cond)?;
-        let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), span)?;
+        let vec_cond_lanes = match &cv.ty {
+            Ty::Vec(_, n) if *n >= 2 => Some(*n),
+            _ => None,
+        };
+        let cond_target_ty = match vec_cond_lanes {
+            Some(n) => Ty::Vec(ScalarTy::Bool, n),
+            None => Ty::Scalar(ScalarTy::Bool),
+        };
+        let cb = self.cast_val(&cv, &cond_target_ty, span)?;
         self.free_val(&cv);
 
-        // Short-circuit via SM5 `if_nz` / `else` / `endif` whenever either branch has calls,
-        // buffer/texture ops, or matrices/structs (handles `out` params & OOB-safe selection).
-        let use_branch = expr_has_call_or_mem(t) || expr_has_call_or_mem(f);
+        // Short-circuit via SM5 `if_nz` / `else` / `endif` for scalar conditions whenever
+        // either branch has calls, buffer/texture ops, or matrices/structs (handles `out`
+        // params & OOB-safe selection). Vector conditions always lower to per-lane `movc`.
+        let use_branch =
+            vec_cond_lanes.is_none() && (expr_has_call_or_mem(t) || expr_has_call_or_mem(f));
         if use_branch {
             self.sm5
                 .emit_body(OP_IF, false, true, &[Op::src_r(cb.regs[0], [0, 0, 0, 0])]);
@@ -3915,17 +4127,37 @@ impl<'a> Lowerer<'a> {
 
         let tv = self.eval_expr(t)?;
         let fv = self.eval_expr(f)?;
-        let out_ty = if tv.ty == fv.ty {
+        let mut out_ty = if tv.ty == fv.ty {
             tv.ty.clone()
         } else {
             self.unify_binary_types(&tv.ty, &fv.ty, span)?
         };
+        if let Some(n) = vec_cond_lanes {
+            out_ty = match out_ty {
+                Ty::Scalar(s) => Ty::Vec(s, n),
+                Ty::Vec(s, vn) if vn == n => Ty::Vec(s, n),
+                other => {
+                    return Err(self.err(
+                        span,
+                        "X3017",
+                        format!(
+                            "vector ternary condition of width {n} incompatible with branch type {other:?}"
+                        ),
+                    ));
+                }
+            };
+        }
         let tc = self.cast_val(&tv, &out_ty, span)?;
         let fc = self.cast_val(&fv, &out_ty, span)?;
         self.free_val(&tv);
         self.free_val(&fv);
         let out_regs = self.alloc_temps_for(&out_ty);
         let mask = ty_mask(&out_ty);
+        let cond_swz = if vec_cond_lanes.is_some() {
+            [0, 1, 2, 3]
+        } else {
+            [0, 0, 0, 0]
+        };
         for (i, &d) in out_regs.iter().enumerate() {
             self.sm5.emit_body(
                 OP_MOVC,
@@ -3933,7 +4165,7 @@ impl<'a> Lowerer<'a> {
                 false,
                 &[
                     Op::dst_r(d, mask),
-                    Op::src_r(cb.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(cb.regs[0], cond_swz),
                     Op::src_r(tc.regs[i], [0, 1, 2, 3]),
                     Op::src_r(fc.regs[i], [0, 1, 2, 3]),
                 ],
@@ -4366,9 +4598,10 @@ impl<'a> Lowerer<'a> {
                 Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
                 Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem).0, 4),
                 Ty::SamplerState { .. } => (3, 0, 0),
-                Ty::StructuredBuffer(_) => (5, 0, 9),
+                // Spec: d3dcommon.h D3D_SRV_DIMENSION_BUFFER = 1 (9 is TEXTURECUBE).
+                Ty::StructuredBuffer(_) => (5, 0, 1),
                 Ty::ByteAddressBuffer { rw: false } => (7, 0, 11),
-                Ty::RwStructuredBuffer(_) => (6, 0, 9),
+                Ty::RwStructuredBuffer(_) => (6, 0, 1),
                 Ty::ByteAddressBuffer { rw: true } => (8, 0, 11),
                 _ => (2, 5, 4),
             };

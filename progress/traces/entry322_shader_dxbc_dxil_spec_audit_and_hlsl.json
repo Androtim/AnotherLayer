@@ -1,0 +1,116 @@
+{
+  "entry": 322,
+  "milestone": "M14",
+  "title": "SM5 DXBC and DXIL specification audit across al-shader with HLSL frontend hardening",
+  "branch": "entry322-shader-dxbc-dxil-spec-audit-and-hlsl",
+  "base_commit": "a157ac1",
+  "spec_reference": {
+    "sources": [
+      "microsoft/DirectX-Headers include/directx/D3D12TokenizedProgramFormat.hpp",
+      "Windows SDK 10.0.22000.0 um/d3dcommon.h and um/d3d12.h",
+      "microsoft/DirectXShaderCompiler include/dxc/DXIL/DxilConstants.h",
+      "microsoft/DirectXShaderCompiler utils/hct/hctdb.py",
+      "microsoft/DirectXShaderCompiler include/dxc/DxilContainer/DxilRuntimeReflection.h"
+    ]
+  },
+  "audit_coverage": {
+    "sm5_opcodes_checked": 178,
+    "sm5_operand_types_checked": 26,
+    "sm5_emit_opcodes_checked": 135,
+    "sm5_emit_reg_types_checked": 15,
+    "dxil_dxop_intrinsics_checked": 184,
+    "dxil_semantic_kinds_mapped": 22,
+    "rdat_part_types_and_subobjects_checked": 13
+  },
+  "mismatches_fixed": [
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "symbol": "DXOP_UDIV",
+      "before": 42,
+      "after": 43,
+      "impact": "42 is dx.op.umul (unsigned multiply returning a struct), while 43 is dx.op.udiv. DXIL unsigned division was unmatched and unsigned multiply was routed into OpUDiv."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "symbol": "normalize_dxil_semantic_kind_to_d3d_name",
+      "before": "27->27 (commented DomainLocation), 28->28 (commented OutputControlPointID)",
+      "after": "27->0 (ViewID), 28->23 (D3D_NAME_BARYCENTRICS), plus missing 4/5/6/7/12/14/15/18/19/20/29/30 mappings",
+      "impact": "In DXIL::SemanticKind, OutputControlPointID is 8 and DomainLocation is 9; 27 is ViewID and 28 is Barycentrics."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "symbol": "output_signature system_value_type depth check",
+      "before": "system_value_type == 17",
+      "after": "matches!(system_value_type, 65 | 67 | 68)",
+      "impact": "17 is invalid in D3D_NAME (it is DXIL::SemanticKind::Depth and D3D11_SB_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR). Official D3D_NAME depth values are 65 (Depth), 67 (DepthGreaterEqual), and 68 (DepthLessEqual)."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "symbol": "dcl_input_siv / dcl_output_siv tess factor D3D10_SB_NAME classification",
+      "before": "outer: 11|13|15, inner: 12|14|16, HS patch check: 11..=16",
+      "after": "outer: 11..=14|17..=19|21|22, inner: 15|16|20, HS patch check: 11..=22",
+      "impact": "SHEX uses D3D10_SB_NAME (11..=22), not D3D_NAME (11..=16). Real FXC quad edge factors 12 and 14 were misclassified as inner, quad inside factor 15 was misclassified as outer, and tri/line factors 17..=22 were missed."
+    },
+    {
+      "file": "crates/al-shader/src/tessellation.rs",
+      "symbol": "Sm5TessFactorSemantic SHEX encoding and decoding",
+      "before": "used D3D_NAME (11..=16) for SHEX dcl_input_siv / dcl_output_siv",
+      "after": "added D3D11_SB_NAME_FINAL_* (11..=22) with from_sb_name / to_sb_name for SHEX tokens while keeping from_d3d_name / to_d3d_name for ISGN/OSGN",
+      "impact": "Aligns tessellation metadata extraction and synthetic HS/DS bytecode generation with real FXC SM5 SHEX tokens."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "symbol": "sysval_from_semantic (SV_TARGET, SV_DEPTH)",
+      "before": "SV_TARGET=68, SV_DEPTH=17",
+      "after": "SV_TARGET=64, SV_DEPTH=65",
+      "impact": "68 is D3D_NAME_DEPTH_LESS_EQUAL rather than D3D_NAME_TARGET (64), and 17 is not a valid D3D_NAME rather than D3D_NAME_DEPTH (65)."
+    },
+    {
+      "file": "crates/al-shader/src/dxbc.rs",
+      "symbol": "build_m8_3d_pixel_dxbc OSGN SV_Target",
+      "before": 68,
+      "after": 64,
+      "impact": "Embedded 68 (D3D_NAME_DEPTH_LESS_EQUAL) instead of 64 (D3D_NAME_TARGET) in the pixel shader OSGN chunk."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "symbol": "RDEF D3D_SRV_DIMENSION for StructuredBuffer / RWStructuredBuffer",
+      "before": 9,
+      "after": 1,
+      "impact": "9 is D3D_SRV_DIMENSION_TEXTURECUBE instead of D3D_SRV_DIMENSION_BUFFER (1)."
+    }
+  ],
+  "hlsl_improvements": [
+    "Fixed eval_ternary for vector conditions (vec_cond ? a : b) so HLSL emits per-lane SM5 movc with [0, 1, 2, 3] swizzle and scalar-to-vector branch broadcast instead of broadcasting lane .x.",
+    "Extended LValue::StructBuf and LValue::UavTyped with optional swizzle masks (and chained struct field offsets on StructBuf) so compound swizzle assignments work on RWStructuredBuffer<T> fields and RWTexture2D<float4> subscripts via load-merge-store.",
+    "Added focused HLSL frontend tests covering clip(), discard, StructuredBuffer/RWStructuredBuffer indexing and RDEF dim=1, RWTexture2D subscript read/write and compound swizzle, vector vs scalar ternary movc encoding, and compound swizzle assignments with swap."
+  ],
+  "new_tests": [
+    "dxbc_dxil_spec_audit_tests::sm5_opcodes_match_d3d12_tokenized_program_format_spec",
+    "dxbc_dxil_spec_audit_tests::sm5_operand_types_match_d3d12_tokenized_program_format_spec",
+    "dxbc_dxil_spec_audit_tests::dxil_dxop_intrinsics_match_dxc_hctdb_spec",
+    "dxbc_dxil_spec_audit_tests::dxil_semantic_kind_to_d3d_name_matches_spec",
+    "dxbc_dxil_spec_audit_tests::sm5_tess_factor_d3d_name_vs_sb_name_match_official_headers",
+    "dxbc_dxil_spec_audit_tests::sm5_ps_recognizes_d3d_name_depth_65_in_osgn",
+    "dxbc_dxil_spec_audit_tests::sm5_real_fxc_quad_tess_factor_sb_names_11_to_16_lower_cleanly",
+    "dxbc_dxil_spec_audit_tests::hlsl_clip_and_discard_compile_and_lower_to_valid_spirv",
+    "dxbc_dxil_spec_audit_tests::hlsl_structured_buffers_emit_rdef_buffer_dim_and_lower_cleanly",
+    "dxbc_dxil_spec_audit_tests::hlsl_rwtexture2d_subscript_read_write_and_compound_swizzle",
+    "dxbc_dxil_spec_audit_tests::hlsl_vector_ternary_emits_per_lane_movc_not_scalar_broadcast",
+    "dxbc_dxil_spec_audit_tests::hlsl_compound_swizzle_assignments_and_swap_validate",
+    "dxbc_dxil_spec_audit_tests::sm5_operand_reg_enum_roundtrips_spec_values"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_shader_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_shader": {
+      "passed": 284,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 273,
+      "integration_and_fuzz_tests": 11
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

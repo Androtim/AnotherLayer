@@ -3275,6 +3275,7 @@ fn emit_interlocked(
             idx_reg,
             byte_off,
             ty,
+            mask: None,
         } => {
             let addr = l.alloc_temp();
             l.sm5.emit_body(
@@ -3302,6 +3303,7 @@ fn emit_interlocked(
             slot,
             coord_reg,
             elem_ty,
+            mask: None,
         } => (l.op_u_dst(sym_id, slot, 0x1), coord_reg, true, elem_ty),
         _ => {
             return Err(l.err(

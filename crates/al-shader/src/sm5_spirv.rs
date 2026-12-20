@@ -578,7 +578,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         }
     }
     for sig in &container.output_signature {
-        if sig.system_value_type == 17 || sig.semantic_name.eq_ignore_ascii_case("SV_Depth") {
+        // Spec: d3dcommon.h D3D_NAME_DEPTH = 65, D3D_NAME_DEPTH_GREATER_EQUAL = 67,
+        // D3D_NAME_DEPTH_LESS_EQUAL = 68 (17 is not a valid D3D_NAME value).
+        if matches!(sig.system_value_type, 65 | 67 | 68)
+            || sig.semantic_name.eq_ignore_ascii_case("SV_Depth")
+        {
             uses_depth_out = true;
             continue;
         }
@@ -993,10 +997,15 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             let reg = op.indices.first().copied().unwrap_or(0);
                             let e = ds_patch_const_in_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
-                            if matches!(sv, 11 | 13 | 15) && e.tess_factor_outer_idx.is_none() {
+                            // Spec: D3D12TokenizedProgramFormat.hpp D3D10_SB_NAME (SHEX tokens):
+                            // Outer: quad edges (11..=14), tri edges (17..=19), line detail/density (21, 22).
+                            // Inner: quad inside (15, 16), tri inside (20).
+                            if matches!(sv, 11..=14 | 17..=19 | 21 | 22)
+                                && e.tess_factor_outer_idx.is_none()
+                            {
                                 e.tess_factor_outer_idx = Some(next_in_outer.min(3));
                                 next_in_outer = next_in_outer.saturating_add(1);
-                            } else if matches!(sv, 12 | 14 | 16)
+                            } else if matches!(sv, 15 | 16 | 20)
                                 && e.tess_factor_inner_idx.is_none()
                             {
                                 e.tess_factor_inner_idx = Some(next_in_inner.min(1));
@@ -1036,14 +1045,19 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     if op.reg_type == Sm5RegType::Output {
                         let reg = op.indices.first().copied().unwrap_or(0);
                         if stage == ShaderStage::Hull
-                            && (hs_in_patch_phase || matches!(sv, 11..=16))
+                            && (hs_in_patch_phase || matches!(sv, 11..=22))
                         {
                             let e = hs_patch_const_out_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(0xF);
-                            if matches!(sv, 11 | 13 | 15) && e.tess_factor_outer_idx.is_none() {
+                            // Spec: D3D12TokenizedProgramFormat.hpp D3D10_SB_NAME (SHEX tokens):
+                            // Outer: quad edges (11..=14), tri edges (17..=19), line detail/density (21, 22).
+                            // Inner: quad inside (15, 16), tri inside (20).
+                            if matches!(sv, 11..=14 | 17..=19 | 21 | 22)
+                                && e.tess_factor_outer_idx.is_none()
+                            {
                                 e.tess_factor_outer_idx = Some(next_out_outer.min(3));
                                 next_out_outer = next_out_outer.saturating_add(1);
-                            } else if matches!(sv, 12 | 14 | 16)
+                            } else if matches!(sv, 15 | 16 | 20)
                                 && e.tess_factor_inner_idx.is_none()
                             {
                                 e.tess_factor_inner_idx = Some(next_out_inner.min(1));

@@ -175,7 +175,8 @@ const DXOP_IMAX: u32 = 37;
 const DXOP_IMIN: u32 = 38;
 const DXOP_UMAX: u32 = 39;
 const DXOP_UMIN: u32 = 40;
-const DXOP_UDIV: u32 = 42;
+// Spec: DxilConstants.h / hctdb.py: 42 = UMul (struct return), 43 = UDiv (struct return).
+const DXOP_UDIV: u32 = 43;
 const DXOP_FMAD: u32 = 46;
 const DXOP_FMA: u32 = 47;
 const DXOP_IMAD: u32 = 48;
@@ -2461,19 +2462,35 @@ fn extract_dxil_metadata(
 }
 
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst#signature-element
+// Maps DXIL::SemanticKind to D3D_NAME (d3dcommon.h).
+// Note: SemanticKind::OutputControlPointID (8) and DomainLocation (9) have no D3D_NAME
+// equivalent (D3D_NAME 8 = INSTANCE_ID, 9 = IS_FRONT_FACE), so they return 0.
+// SemanticKind::ViewID (27) has no D3D_NAME equivalent; SemanticKind::Barycentrics (28)
+// maps to D3D_NAME_BARYCENTRICS (23).
 fn normalize_dxil_semantic_kind_to_d3d_name(semantic_kind: u32) -> u32 {
     match semantic_kind {
         1 => 6,   // VertexID -> D3D_NAME_VERTEX_ID
         2 => 8,   // InstanceID -> D3D_NAME_INSTANCE_ID
         3 => 1,   // Position -> D3D_NAME_POSITION
+        4 => 4,   // RenderTargetArrayIndex -> D3D_NAME_RENDER_TARGET_ARRAY_INDEX
+        5 => 5,   // ViewPortArrayIndex -> D3D_NAME_VIEWPORT_ARRAY_INDEX
+        6 => 2,   // ClipDistance -> D3D_NAME_CLIP_DISTANCE
+        7 => 3,   // CullDistance -> D3D_NAME_CULL_DISTANCE
         10 => 7,  // PrimitiveID -> D3D_NAME_PRIMITIVE_ID
+        12 => 10, // SampleIndex -> D3D_NAME_SAMPLE_INDEX
         13 => 9,  // IsFrontFace -> D3D_NAME_IS_FRONT_FACE
+        14 => 66, // Coverage -> D3D_NAME_COVERAGE
+        15 => 70, // InnerCoverage -> D3D_NAME_INNER_COVERAGE
         16 => 64, // Target -> D3D_NAME_TARGET
         17 => 65, // Depth -> D3D_NAME_DEPTH
+        18 => 68, // DepthLessEqual -> D3D_NAME_DEPTH_LESS_EQUAL
+        19 => 67, // DepthGreaterEqual -> D3D_NAME_DEPTH_GREATER_EQUAL
+        20 => 69, // StencilRef -> D3D_NAME_STENCIL_REF
         25 => 13, // TessFactor -> FinalTriEdge (domain-agnostic marker)
         26 => 14, // InsideTessFactor -> FinalTriInside
-        27 => 27, // DomainLocation
-        28 => 28, // OutputControlPointID
+        28 => 23, // Barycentrics -> D3D_NAME_BARYCENTRICS
+        29 => 24, // ShadingRate -> D3D_NAME_SHADINGRATE
+        30 => 25, // CullPrimitive -> D3D_NAME_CULLPRIMITIVE
         _ => 0,
     }
 }
@@ -18363,6 +18380,324 @@ pub fn build_m10_dxil_raytracing_lib_dxbc() -> Vec<u8> {
 #[cfg(test)]
 #[path = "dxil_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
+    vec![
+        ("DXOP_LOAD_INPUT", DXOP_LOAD_INPUT),
+        ("DXOP_STORE_OUTPUT", DXOP_STORE_OUTPUT),
+        ("DXOP_FABS", DXOP_FABS),
+        ("DXOP_SATURATE", DXOP_SATURATE),
+        ("DXOP_ISNAN", DXOP_ISNAN),
+        ("DXOP_ISINF", DXOP_ISINF),
+        ("DXOP_COS", DXOP_COS),
+        ("DXOP_SIN", DXOP_SIN),
+        ("DXOP_TAN", DXOP_TAN),
+        ("DXOP_ACOS", DXOP_ACOS),
+        ("DXOP_ASIN", DXOP_ASIN),
+        ("DXOP_ATAN", DXOP_ATAN),
+        ("DXOP_EXP", DXOP_EXP),
+        ("DXOP_FRC", DXOP_FRC),
+        ("DXOP_LOG", DXOP_LOG),
+        ("DXOP_SQRT", DXOP_SQRT),
+        ("DXOP_RSQRT", DXOP_RSQRT),
+        ("DXOP_ROUND_NE", DXOP_ROUND_NE),
+        ("DXOP_ROUND_NI", DXOP_ROUND_NI),
+        ("DXOP_ROUND_PI", DXOP_ROUND_PI),
+        ("DXOP_ROUND_Z", DXOP_ROUND_Z),
+        ("DXOP_BFREV", DXOP_BFREV),
+        ("DXOP_COUNTBITS", DXOP_COUNTBITS),
+        ("DXOP_FIRSTBIT_LO", DXOP_FIRSTBIT_LO),
+        ("DXOP_FIRSTBIT_HI", DXOP_FIRSTBIT_HI),
+        ("DXOP_FIRSTBIT_SHI", DXOP_FIRSTBIT_SHI),
+        ("DXOP_FMAX", DXOP_FMAX),
+        ("DXOP_FMIN", DXOP_FMIN),
+        ("DXOP_IMAX", DXOP_IMAX),
+        ("DXOP_IMIN", DXOP_IMIN),
+        ("DXOP_UMAX", DXOP_UMAX),
+        ("DXOP_UMIN", DXOP_UMIN),
+        ("DXOP_UDIV", DXOP_UDIV),
+        ("DXOP_FMAD", DXOP_FMAD),
+        ("DXOP_FMA", DXOP_FMA),
+        ("DXOP_IMAD", DXOP_IMAD),
+        ("DXOP_UMAD", DXOP_UMAD),
+        ("DXOP_IBFE", DXOP_IBFE),
+        ("DXOP_UBFE", DXOP_UBFE),
+        ("DXOP_BFI", DXOP_BFI),
+        ("DXOP_DOT2", DXOP_DOT2),
+        ("DXOP_DOT3", DXOP_DOT3),
+        ("DXOP_DOT4", DXOP_DOT4),
+        ("DXOP_CREATE_HANDLE", DXOP_CREATE_HANDLE),
+        ("DXOP_CBUFFER_LOAD", DXOP_CBUFFER_LOAD),
+        ("DXOP_CBUFFER_LOAD_LEGACY", DXOP_CBUFFER_LOAD_LEGACY),
+        ("DXOP_SAMPLE", DXOP_SAMPLE),
+        ("DXOP_SAMPLE_BIAS", DXOP_SAMPLE_BIAS),
+        ("DXOP_SAMPLE_LEVEL", DXOP_SAMPLE_LEVEL),
+        ("DXOP_SAMPLE_GRAD", DXOP_SAMPLE_GRAD),
+        ("DXOP_SAMPLE_CMP", DXOP_SAMPLE_CMP),
+        ("DXOP_SAMPLE_CMP_LZ", DXOP_SAMPLE_CMP_LZ),
+        ("DXOP_TEXTURE_LOAD", DXOP_TEXTURE_LOAD),
+        ("DXOP_TEXTURE_STORE", DXOP_TEXTURE_STORE),
+        ("DXOP_BUFFER_LOAD", DXOP_BUFFER_LOAD),
+        ("DXOP_BUFFER_STORE", DXOP_BUFFER_STORE),
+        ("DXOP_BUFFER_UPDATE_COUNTER", DXOP_BUFFER_UPDATE_COUNTER),
+        ("DXOP_GET_DIMENSIONS", DXOP_GET_DIMENSIONS),
+        ("DXOP_TEXTURE_GATHER", DXOP_TEXTURE_GATHER),
+        ("DXOP_TEXTURE_GATHER_CMP", DXOP_TEXTURE_GATHER_CMP),
+        (
+            "DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION",
+            DXOP_TEXTURE2DMS_GET_SAMPLE_POSITION,
+        ),
+        (
+            "DXOP_RENDER_TARGET_GET_SAMPLE_POSITION",
+            DXOP_RENDER_TARGET_GET_SAMPLE_POSITION,
+        ),
+        (
+            "DXOP_RENDER_TARGET_GET_SAMPLE_COUNT",
+            DXOP_RENDER_TARGET_GET_SAMPLE_COUNT,
+        ),
+        ("DXOP_ATOMIC_BINOP", DXOP_ATOMIC_BINOP),
+        ("DXOP_ATOMIC_CMP_XCHG", DXOP_ATOMIC_CMP_XCHG),
+        ("DXOP_BARRIER", DXOP_BARRIER),
+        ("DXOP_CALCULATE_LOD", DXOP_CALCULATE_LOD),
+        ("DXOP_DISCARD", DXOP_DISCARD),
+        ("DXOP_DERIV_COARSE_X", DXOP_DERIV_COARSE_X),
+        ("DXOP_DERIV_COARSE_Y", DXOP_DERIV_COARSE_Y),
+        ("DXOP_DERIV_FINE_X", DXOP_DERIV_FINE_X),
+        ("DXOP_DERIV_FINE_Y", DXOP_DERIV_FINE_Y),
+        ("DXOP_COVERAGE", DXOP_COVERAGE),
+        ("DXOP_THREAD_ID", DXOP_THREAD_ID),
+        ("DXOP_GROUP_ID", DXOP_GROUP_ID),
+        ("DXOP_THREAD_ID_IN_GROUP", DXOP_THREAD_ID_IN_GROUP),
+        (
+            "DXOP_FLATTENED_THREAD_ID_IN_GROUP",
+            DXOP_FLATTENED_THREAD_ID_IN_GROUP,
+        ),
+        ("DXOP_EMIT_STREAM", DXOP_EMIT_STREAM),
+        ("DXOP_CUT_STREAM", DXOP_CUT_STREAM),
+        ("DXOP_EMIT_THEN_CUT_STREAM", DXOP_EMIT_THEN_CUT_STREAM),
+        ("DXOP_GS_INSTANCE_ID", DXOP_GS_INSTANCE_ID),
+        (
+            "DXOP_LOAD_OUTPUT_CONTROL_POINT",
+            DXOP_LOAD_OUTPUT_CONTROL_POINT,
+        ),
+        ("DXOP_LOAD_PATCH_CONSTANT", DXOP_LOAD_PATCH_CONSTANT),
+        ("DXOP_DOMAIN_LOCATION", DXOP_DOMAIN_LOCATION),
+        ("DXOP_STORE_PATCH_CONSTANT", DXOP_STORE_PATCH_CONSTANT),
+        ("DXOP_OUTPUT_CONTROL_POINT_ID", DXOP_OUTPUT_CONTROL_POINT_ID),
+        ("DXOP_PRIMITIVE_ID", DXOP_PRIMITIVE_ID),
+        ("DXOP_WAVE_IS_FIRST_LANE", DXOP_WAVE_IS_FIRST_LANE),
+        ("DXOP_WAVE_GET_LANE_INDEX", DXOP_WAVE_GET_LANE_INDEX),
+        ("DXOP_WAVE_GET_LANE_COUNT", DXOP_WAVE_GET_LANE_COUNT),
+        ("DXOP_WAVE_ANY_TRUE", DXOP_WAVE_ANY_TRUE),
+        ("DXOP_WAVE_ALL_TRUE", DXOP_WAVE_ALL_TRUE),
+        ("DXOP_WAVE_ACTIVE_ALL_EQUAL", DXOP_WAVE_ACTIVE_ALL_EQUAL),
+        ("DXOP_WAVE_ACTIVE_BALLOT", DXOP_WAVE_ACTIVE_BALLOT),
+        ("DXOP_WAVE_READ_LANE_AT", DXOP_WAVE_READ_LANE_AT),
+        ("DXOP_WAVE_READ_LANE_FIRST", DXOP_WAVE_READ_LANE_FIRST),
+        ("DXOP_WAVE_ACTIVE_OP", DXOP_WAVE_ACTIVE_OP),
+        ("DXOP_WAVE_ACTIVE_BIT", DXOP_WAVE_ACTIVE_BIT),
+        ("DXOP_WAVE_PREFIX_OP", DXOP_WAVE_PREFIX_OP),
+        ("DXOP_QUAD_READ_LANE_AT", DXOP_QUAD_READ_LANE_AT),
+        ("DXOP_QUAD_OP", DXOP_QUAD_OP),
+        ("DXOP_LEGACY_F32_TO_F16", DXOP_LEGACY_F32_TO_F16),
+        ("DXOP_LEGACY_F16_TO_F32", DXOP_LEGACY_F16_TO_F32),
+        ("DXOP_WAVE_ALL_BIT_COUNT", DXOP_WAVE_ALL_BIT_COUNT),
+        ("DXOP_WAVE_PREFIX_BIT_COUNT", DXOP_WAVE_PREFIX_BIT_COUNT),
+        ("DXOP_VIEW_ID", DXOP_VIEW_ID),
+        ("DXOP_RAW_BUFFER_LOAD", DXOP_RAW_BUFFER_LOAD),
+        ("DXOP_RAW_BUFFER_STORE", DXOP_RAW_BUFFER_STORE),
+        ("DXOP_INSTANCE_ID", DXOP_INSTANCE_ID),
+        ("DXOP_INSTANCE_INDEX", DXOP_INSTANCE_INDEX),
+        ("DXOP_HIT_KIND", DXOP_HIT_KIND),
+        ("DXOP_RAY_FLAGS", DXOP_RAY_FLAGS),
+        ("DXOP_DISPATCH_RAYS_INDEX", DXOP_DISPATCH_RAYS_INDEX),
+        (
+            "DXOP_DISPATCH_RAYS_DIMENSIONS",
+            DXOP_DISPATCH_RAYS_DIMENSIONS,
+        ),
+        ("DXOP_WORLD_RAY_ORIGIN", DXOP_WORLD_RAY_ORIGIN),
+        ("DXOP_WORLD_RAY_DIRECTION", DXOP_WORLD_RAY_DIRECTION),
+        ("DXOP_OBJECT_RAY_ORIGIN", DXOP_OBJECT_RAY_ORIGIN),
+        ("DXOP_OBJECT_RAY_DIRECTION", DXOP_OBJECT_RAY_DIRECTION),
+        ("DXOP_OBJECT_TO_WORLD", DXOP_OBJECT_TO_WORLD),
+        ("DXOP_WORLD_TO_OBJECT", DXOP_WORLD_TO_OBJECT),
+        ("DXOP_RAY_TMIN", DXOP_RAY_TMIN),
+        ("DXOP_RAY_TCURRENT", DXOP_RAY_TCURRENT),
+        ("DXOP_IGNORE_HIT", DXOP_IGNORE_HIT),
+        (
+            "DXOP_ACCEPT_HIT_AND_END_SEARCH",
+            DXOP_ACCEPT_HIT_AND_END_SEARCH,
+        ),
+        ("DXOP_TRACE_RAY", DXOP_TRACE_RAY),
+        ("DXOP_REPORT_HIT", DXOP_REPORT_HIT),
+        ("DXOP_CALL_SHADER", DXOP_CALL_SHADER),
+        ("DXOP_CREATE_HANDLE_FOR_LIB", DXOP_CREATE_HANDLE_FOR_LIB),
+        ("DXOP_PRIMITIVE_INDEX", DXOP_PRIMITIVE_INDEX),
+        ("DXOP_DOT2_ADD_HALF", DXOP_DOT2_ADD_HALF),
+        ("DXOP_DOT4_ADD_I8_PACKED", DXOP_DOT4_ADD_I8_PACKED),
+        ("DXOP_DOT4_ADD_U8_PACKED", DXOP_DOT4_ADD_U8_PACKED),
+        ("DXOP_WAVE_MATCH", DXOP_WAVE_MATCH),
+        ("DXOP_WAVE_MULTI_PREFIX_OP", DXOP_WAVE_MULTI_PREFIX_OP),
+        (
+            "DXOP_WAVE_MULTI_PREFIX_BIT_COUNT",
+            DXOP_WAVE_MULTI_PREFIX_BIT_COUNT,
+        ),
+        ("DXOP_SET_MESH_OUTPUT_COUNTS", DXOP_SET_MESH_OUTPUT_COUNTS),
+        ("DXOP_EMIT_INDICES", DXOP_EMIT_INDICES),
+        ("DXOP_GET_MESH_PAYLOAD", DXOP_GET_MESH_PAYLOAD),
+        ("DXOP_STORE_VERTEX_OUTPUT", DXOP_STORE_VERTEX_OUTPUT),
+        ("DXOP_STORE_PRIMITIVE_OUTPUT", DXOP_STORE_PRIMITIVE_OUTPUT),
+        ("DXOP_DISPATCH_MESH", DXOP_DISPATCH_MESH),
+        ("DXOP_UNPACK_4X8", DXOP_UNPACK_4X8),
+        ("DXOP_PACK_4X8", DXOP_PACK_4X8),
+        ("DXOP_ALLOCATE_RAY_QUERY", DXOP_ALLOCATE_RAY_QUERY),
+        (
+            "DXOP_RAY_QUERY_TRACE_RAY_INLINE",
+            DXOP_RAY_QUERY_TRACE_RAY_INLINE,
+        ),
+        ("DXOP_RAY_QUERY_PROCEED", DXOP_RAY_QUERY_PROCEED),
+        ("DXOP_RAY_QUERY_ABORT", DXOP_RAY_QUERY_ABORT),
+        (
+            "DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT",
+            DXOP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT",
+            DXOP_RAY_QUERY_COMMIT_PROCEDURAL_PRIMITIVE_HIT,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_STATUS",
+            DXOP_RAY_QUERY_COMMITTED_STATUS,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_TYPE",
+            DXOP_RAY_QUERY_CANDIDATE_TYPE,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4",
+            DXOP_RAY_QUERY_CANDIDATE_OBJECT_TO_WORLD_3X4,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4",
+            DXOP_RAY_QUERY_CANDIDATE_WORLD_TO_OBJECT_3X4,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4",
+            DXOP_RAY_QUERY_COMMITTED_OBJECT_TO_WORLD_3X4,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4",
+            DXOP_RAY_QUERY_COMMITTED_WORLD_TO_OBJECT_3X4,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE",
+            DXOP_RAY_QUERY_CANDIDATE_PROCEDURAL_PRIMITIVE_NON_OPAQUE,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE",
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_FRONT_FACE,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE",
+            DXOP_RAY_QUERY_COMMITTED_TRIANGLE_FRONT_FACE,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS",
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_BARYCENTRICS,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS",
+            DXOP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS,
+        ),
+        ("DXOP_RAY_QUERY_RAY_FLAGS", DXOP_RAY_QUERY_RAY_FLAGS),
+        (
+            "DXOP_RAY_QUERY_WORLD_RAY_ORIGIN",
+            DXOP_RAY_QUERY_WORLD_RAY_ORIGIN,
+        ),
+        (
+            "DXOP_RAY_QUERY_WORLD_RAY_DIRECTION",
+            DXOP_RAY_QUERY_WORLD_RAY_DIRECTION,
+        ),
+        ("DXOP_RAY_QUERY_RAY_TMIN", DXOP_RAY_QUERY_RAY_TMIN),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T",
+            DXOP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_RAY_T",
+            DXOP_RAY_QUERY_COMMITTED_RAY_T,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX",
+            DXOP_RAY_QUERY_CANDIDATE_INSTANCE_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID",
+            DXOP_RAY_QUERY_CANDIDATE_INSTANCE_ID,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX",
+            DXOP_RAY_QUERY_CANDIDATE_GEOMETRY_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX",
+            DXOP_RAY_QUERY_CANDIDATE_PRIMITIVE_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN",
+            DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_ORIGIN,
+        ),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION",
+            DXOP_RAY_QUERY_CANDIDATE_OBJECT_RAY_DIRECTION,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX",
+            DXOP_RAY_QUERY_COMMITTED_INSTANCE_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID",
+            DXOP_RAY_QUERY_COMMITTED_INSTANCE_ID,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX",
+            DXOP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX",
+            DXOP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN",
+            DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_ORIGIN,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION",
+            DXOP_RAY_QUERY_COMMITTED_OBJECT_RAY_DIRECTION,
+        ),
+        ("DXOP_GEOMETRY_INDEX", DXOP_GEOMETRY_INDEX),
+        (
+            "DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX",
+            DXOP_RAY_QUERY_CANDIDATE_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX,
+        ),
+        (
+            "DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX",
+            DXOP_RAY_QUERY_COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX,
+        ),
+        ("DXOP_ANNOTATE_HANDLE", DXOP_ANNOTATE_HANDLE),
+        (
+            "DXOP_CREATE_HANDLE_FROM_BINDING",
+            DXOP_CREATE_HANDLE_FROM_BINDING,
+        ),
+        ("DXOP_CREATE_HANDLE_FROM_HEAP", DXOP_CREATE_HANDLE_FROM_HEAP),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn spec_audit_normalize_semantic_kind(sk: u32) -> u32 {
+    normalize_dxil_semantic_kind_to_d3d_name(sk)
+}
 
 #[cfg(test)]
 mod spv16_spec_audit_tests {
