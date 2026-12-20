@@ -1298,7 +1298,7 @@ mod tests {
             let mut pt = [7i32, 9i32];
             assert_eq!(hle_line_to(1, 10, 20), 1);
             assert_eq!(hle_move_to_ex(1, 10, 20, pt.as_mut_ptr()), 1);
-            assert_eq!(pt, [0, 0]);
+            assert_eq!(pt, [10, 20]);
             pt = [3, 4];
             assert_eq!(hle_set_brush_org_ex(1, 2, 2, pt.as_mut_ptr()), 1);
             assert_eq!(pt, [0, 0]);
