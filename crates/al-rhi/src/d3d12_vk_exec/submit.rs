@@ -2,8 +2,8 @@
 //! and batch retirement for [`super::D3d12VkExecutor`].
 
 use super::barriers::{
-    image_barrier_aspect_mask, layout_stage_access2_for_queue, srv_image_layout_for_res,
-    PendingImageQfot,
+    append_image_barrier_coalescing, barrier_run_end, image_barrier_aspect_mask,
+    layout_stage_access2_for_queue, srv_image_layout_for_res, ImageAppendOutcome, PendingImageQfot,
 };
 use super::descriptors::{
     for_each_srv_and_uav_buffer_ids, for_each_srv_texture_id, for_each_storage_image_id,
@@ -1605,6 +1605,7 @@ impl D3d12VkExecutor {
         let mut stride_scratch: Vec<(u32, u32)> = Vec::with_capacity(8);
         let mut hoisted_barrier_cmds: HashSet<usize> = HashSet::new();
         let mut barrier_batch_scratch = TranslatedBarrierBatch::default();
+        let mut barrier_sub_batch_scratch = TranslatedBarrierBatch::default();
         let mut pre_pass_hoist_scratch = PrePassHoist::default();
         let mut hoist_rt_ids_scratch: HashSet<u64> = HashSet::with_capacity(8);
         let mut hoist_touched_ids_scratch: HashSet<u64> = HashSet::with_capacity(32);
@@ -1618,132 +1619,101 @@ impl D3d12VkExecutor {
             }
             let command = &commands[cmd_idx];
             match command {
-                D3d12ExecCommand::EnhancedBarriers(barriers) => {
-                    if let Some(prof) = self.profiler.as_mut() {
-                        prof.counters.explicit_enhanced_barriers += barriers.len() as u64;
+                D3d12ExecCommand::EnhancedBarriers(_)
+                | D3d12ExecCommand::ResourceBarrier { .. } => {
+                    let end_idx = barrier_run_end(commands, cmd_idx);
+                    let run_len = end_idx - cmd_idx;
+                    self.barrier_telemetry.input_barrier_commands += run_len as u64;
+                    if run_len > 1 {
+                        self.barrier_telemetry.consecutive_runs_coalesced += 1;
                     }
-                    if !pending_rtv_clears.is_empty() || !pending_dsv_clears.is_empty() {
-                        for b in barriers {
-                            if let super::types::D3d12ExecEnhancedBarrier::Texture(tb) = b {
-                                let has_pending =
-                                    pending_rtv_clears.keys().any(|k| k.0 == tb.resource_id)
-                                        || pending_dsv_clears.keys().any(|k| k.0 == tb.resource_id);
-                                if has_pending {
-                                    if in_render_pass {
-                                        if let Some(prof) = self.profiler.as_mut() {
-                                            prof.counters.render_pass_breaks_by_clear += 1;
-                                        }
-                                        rp_broken_continuation = true;
-                                        self.end_render_pass_and_prof(
-                                            vk_cmd,
-                                            &mut in_render_pass,
-                                            &mut active_occlusion_queries,
-                                            prof_rec,
-                                        );
-                                    }
-                                    self.flush_pending_clears_for_id(
-                                        vk_cmd,
-                                        queue_kind,
-                                        tb.resource_id,
-                                        &mut pending_qfots,
-                                        &mut pending_rtv_clears,
-                                        &mut pending_dsv_clears,
-                                        &mut vk_barriers,
-                                        &mut wrote_gpu_work,
-                                    );
+                    if let Some(prof) = self.profiler.as_mut() {
+                        for b_cmd in &commands[cmd_idx..end_idx] {
+                            match b_cmd {
+                                D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                                    prof.counters.explicit_enhanced_barriers +=
+                                        barriers.len() as u64;
                                 }
+                                D3d12ExecCommand::ResourceBarrier { .. } => {
+                                    prof.counters.explicit_legacy_barriers += 1;
+                                }
+                                _ => {}
                             }
                         }
-                    }
-                    let t_bar0 = if prof_on {
-                        Some(std::time::Instant::now())
-                    } else {
-                        None
-                    };
-                    let (eb_batch, vk_to_id) = self.prepare_enhanced_barriers(
-                        &mut enhanced_translator,
-                        queue_kind,
-                        barriers,
-                        &mut pending_qfots,
-                    );
-                    if !eb_batch.is_empty() {
-                        if in_render_pass {
-                            if let Some(prof) = self.profiler.as_mut() {
-                                prof.counters.render_pass_breaks_by_barrier += 1;
-                            }
-                            rp_broken_continuation = true;
-                            self.end_render_pass_and_prof(
-                                vk_cmd,
-                                &mut in_render_pass,
-                                &mut active_occlusion_queries,
-                                prof_rec,
-                            );
-                        }
-                        if let Some(pr) = prof_rec.as_mut() {
-                            pr.begin_span(
-                                self.fns.cmd_write_timestamp,
-                                vk_cmd,
-                                ProfSpanKind::Barrier,
-                            );
-                        }
-                        self.emit_translated_barrier_batch(
-                            vk_cmd,
-                            queue_kind,
-                            &eb_batch,
-                            &vk_to_id,
-                            &mut vk_barriers,
-                        );
-                        if let Some(pr) = prof_rec.as_mut() {
-                            pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
-                        }
-                        last_gfx_dset_key = None;
-                        last_cmp_dset_key = None;
-                    }
-                    if let (Some(t), Some(prof)) = (t_bar0, self.profiler.as_mut()) {
-                        prof.counters.cpu_barrier_ns += t.elapsed().as_nanos() as u64;
-                    }
-                }
-                D3d12ExecCommand::ResourceBarrier { .. } => {
-                    let mut end_idx = cmd_idx;
-                    while matches!(
-                        commands.get(end_idx),
-                        Some(D3d12ExecCommand::ResourceBarrier { .. })
-                    ) {
-                        end_idx += 1;
-                    }
-                    if let Some(prof) = self.profiler.as_mut() {
-                        prof.counters.explicit_legacy_barriers += (end_idx - cmd_idx) as u64;
                     }
                     if !pending_rtv_clears.is_empty() || !pending_dsv_clears.is_empty() {
                         for b_cmd in &commands[cmd_idx..end_idx] {
-                            if let D3d12ExecCommand::ResourceBarrier { resource_id, .. } = b_cmd {
-                                let has_pending =
-                                    pending_rtv_clears.keys().any(|k| k.0 == *resource_id)
-                                        || pending_dsv_clears.keys().any(|k| k.0 == *resource_id);
-                                if has_pending {
-                                    if in_render_pass {
-                                        if let Some(prof) = self.profiler.as_mut() {
-                                            prof.counters.render_pass_breaks_by_clear += 1;
+                            match b_cmd {
+                                D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                                    for b in barriers {
+                                        if let super::types::D3d12ExecEnhancedBarrier::Texture(tb) =
+                                            b
+                                        {
+                                            let has_pending = pending_rtv_clears
+                                                .keys()
+                                                .any(|k| k.0 == tb.resource_id)
+                                                || pending_dsv_clears
+                                                    .keys()
+                                                    .any(|k| k.0 == tb.resource_id);
+                                            if has_pending {
+                                                if in_render_pass {
+                                                    if let Some(prof) = self.profiler.as_mut() {
+                                                        prof.counters
+                                                            .render_pass_breaks_by_clear += 1;
+                                                    }
+                                                    rp_broken_continuation = true;
+                                                    self.end_render_pass_and_prof(
+                                                        vk_cmd,
+                                                        &mut in_render_pass,
+                                                        &mut active_occlusion_queries,
+                                                        prof_rec,
+                                                    );
+                                                }
+                                                self.flush_pending_clears_for_id(
+                                                    vk_cmd,
+                                                    queue_kind,
+                                                    tb.resource_id,
+                                                    &mut pending_qfots,
+                                                    &mut pending_rtv_clears,
+                                                    &mut pending_dsv_clears,
+                                                    &mut vk_barriers,
+                                                    &mut wrote_gpu_work,
+                                                );
+                                            }
                                         }
-                                        rp_broken_continuation = true;
-                                        self.end_render_pass_and_prof(
+                                    }
+                                }
+                                D3d12ExecCommand::ResourceBarrier { resource_id, .. } => {
+                                    let has_pending = pending_rtv_clears
+                                        .keys()
+                                        .any(|k| k.0 == *resource_id)
+                                        || pending_dsv_clears.keys().any(|k| k.0 == *resource_id);
+                                    if has_pending {
+                                        if in_render_pass {
+                                            if let Some(prof) = self.profiler.as_mut() {
+                                                prof.counters.render_pass_breaks_by_clear += 1;
+                                            }
+                                            rp_broken_continuation = true;
+                                            self.end_render_pass_and_prof(
+                                                vk_cmd,
+                                                &mut in_render_pass,
+                                                &mut active_occlusion_queries,
+                                                prof_rec,
+                                            );
+                                        }
+                                        self.flush_pending_clears_for_id(
                                             vk_cmd,
-                                            &mut in_render_pass,
-                                            &mut active_occlusion_queries,
-                                            prof_rec,
+                                            queue_kind,
+                                            *resource_id,
+                                            &mut pending_qfots,
+                                            &mut pending_rtv_clears,
+                                            &mut pending_dsv_clears,
+                                            &mut vk_barriers,
+                                            &mut wrote_gpu_work,
                                         );
                                     }
-                                    self.flush_pending_clears_for_id(
-                                        vk_cmd,
-                                        queue_kind,
-                                        *resource_id,
-                                        &mut pending_qfots,
-                                        &mut pending_rtv_clears,
-                                        &mut pending_dsv_clears,
-                                        &mut vk_barriers,
-                                        &mut wrote_gpu_work,
-                                    );
                                 }
+                                _ => {}
                             }
                         }
                     }
@@ -1753,21 +1723,85 @@ impl D3d12VkExecutor {
                         None
                     };
                     barrier_batch_scratch.clear();
+                    let mut span_started = false;
+                    let mut emitted_any = false;
                     for b_cmd in &commands[cmd_idx..end_idx] {
-                        if let D3d12ExecCommand::ResourceBarrier {
-                            resource_id,
-                            before,
-                            after,
-                        } = b_cmd
-                        {
-                            self.queue_legacy_barrier_into_batch(
-                                &mut barrier_batch_scratch,
-                                &mut pending_qfots,
-                                queue_kind,
-                                *resource_id,
-                                *before,
-                                *after,
-                            );
+                        let incoming = match b_cmd {
+                            D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                                let (eb_batch, _) = self.prepare_enhanced_barriers(
+                                    &mut enhanced_translator,
+                                    queue_kind,
+                                    barriers,
+                                    &mut pending_qfots,
+                                );
+                                barrier_sub_batch_scratch = eb_batch;
+                                &mut barrier_sub_batch_scratch
+                            }
+                            D3d12ExecCommand::ResourceBarrier {
+                                resource_id,
+                                before,
+                                after,
+                            } => {
+                                barrier_sub_batch_scratch.clear();
+                                self.queue_legacy_barrier_into_batch(
+                                    &mut barrier_sub_batch_scratch,
+                                    &mut pending_qfots,
+                                    queue_kind,
+                                    *resource_id,
+                                    *before,
+                                    *after,
+                                );
+                                barrier_sub_batch_scratch.coalesce();
+                                &mut barrier_sub_batch_scratch
+                            }
+                            _ => continue,
+                        };
+                        barrier_batch_scratch
+                            .memory_barriers
+                            .append(&mut incoming.memory_barriers);
+                        barrier_batch_scratch
+                            .buffer_barriers
+                            .append(&mut incoming.buffer_barriers);
+                        for ib in incoming.image_barriers.drain(..) {
+                            match append_image_barrier_coalescing(&mut barrier_batch_scratch, ib) {
+                                ImageAppendOutcome::ChainFolded => {
+                                    self.barrier_telemetry.image_chain_folds += 1;
+                                }
+                                ImageAppendOutcome::Appended | ImageAppendOutcome::Merged => {}
+                                ImageAppendOutcome::ConflictMustFlush => {
+                                    if in_render_pass {
+                                        if let Some(prof) = self.profiler.as_mut() {
+                                            prof.counters.render_pass_breaks_by_barrier += 1;
+                                        }
+                                        rp_broken_continuation = true;
+                                        self.end_render_pass_and_prof(
+                                            vk_cmd,
+                                            &mut in_render_pass,
+                                            &mut active_occlusion_queries,
+                                            prof_rec,
+                                        );
+                                    }
+                                    if !span_started {
+                                        if let Some(pr) = prof_rec.as_mut() {
+                                            pr.begin_span(
+                                                self.fns.cmd_write_timestamp,
+                                                vk_cmd,
+                                                ProfSpanKind::Barrier,
+                                            );
+                                            span_started = true;
+                                        }
+                                    }
+                                    self.barrier_telemetry.conflict_flushes += 1;
+                                    self.flush_barrier_batch(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut barrier_batch_scratch,
+                                        &mut vk_barriers,
+                                    );
+                                    emitted_any = true;
+                                    barrier_batch_scratch.image_barriers.push(ib);
+                                }
+                            }
                         }
                     }
                     barrier_batch_scratch.coalesce();
@@ -1784,12 +1818,15 @@ impl D3d12VkExecutor {
                                 prof_rec,
                             );
                         }
-                        if let Some(pr) = prof_rec.as_mut() {
-                            pr.begin_span(
-                                self.fns.cmd_write_timestamp,
-                                vk_cmd,
-                                ProfSpanKind::Barrier,
-                            );
+                        if !span_started {
+                            if let Some(pr) = prof_rec.as_mut() {
+                                pr.begin_span(
+                                    self.fns.cmd_write_timestamp,
+                                    vk_cmd,
+                                    ProfSpanKind::Barrier,
+                                );
+                                span_started = true;
+                            }
                         }
                         self.flush_barrier_batch(
                             vk_cmd,
@@ -1797,9 +1834,14 @@ impl D3d12VkExecutor {
                             &mut barrier_batch_scratch,
                             &mut vk_barriers,
                         );
+                        emitted_any = true;
+                    }
+                    if span_started {
                         if let Some(pr) = prof_rec.as_mut() {
                             pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
                         }
+                    }
+                    if emitted_any {
                         last_gfx_dset_key = None;
                         last_cmp_dset_key = None;
                     }
@@ -3908,26 +3950,49 @@ impl D3d12VkExecutor {
                             &mut hoist_touched_ids_scratch,
                         );
                         let hoisted = &pre_pass_hoist_scratch;
+                        barrier_batch_scratch.clear();
+                        let pass_batch = &mut barrier_batch_scratch;
+                        let hoisted_count = hoisted.eb_cmds.len() + hoisted.legacy_cmds.len();
+                        if hoisted_count > 1 {
+                            self.barrier_telemetry.consecutive_runs_coalesced += 1;
+                        }
+                        self.barrier_telemetry.input_barrier_commands += hoisted_count as u64;
                         for &j in &hoisted.eb_cmds {
                             if let D3d12ExecCommand::EnhancedBarriers(b_list) = &commands[j] {
-                                let (eb_batch, vk_to_id) = self.prepare_enhanced_barriers(
+                                let (mut eb_batch, _) = self.prepare_enhanced_barriers(
                                     &mut enhanced_translator,
                                     queue_kind,
                                     b_list,
                                     &mut pending_qfots,
                                 );
-                                self.emit_translated_barrier_batch(
-                                    vk_cmd,
-                                    queue_kind,
-                                    &eb_batch,
-                                    &vk_to_id,
-                                    &mut vk_barriers,
-                                );
+                                pass_batch
+                                    .memory_barriers
+                                    .append(&mut eb_batch.memory_barriers);
+                                pass_batch
+                                    .buffer_barriers
+                                    .append(&mut eb_batch.buffer_barriers);
+                                for ib in eb_batch.image_barriers.drain(..) {
+                                    match append_image_barrier_coalescing(pass_batch, ib) {
+                                        ImageAppendOutcome::ChainFolded => {
+                                            self.barrier_telemetry.image_chain_folds += 1;
+                                        }
+                                        ImageAppendOutcome::Appended
+                                        | ImageAppendOutcome::Merged => {}
+                                        ImageAppendOutcome::ConflictMustFlush => {
+                                            self.barrier_telemetry.conflict_flushes += 1;
+                                            self.flush_barrier_batch(
+                                                vk_cmd,
+                                                queue_kind,
+                                                pass_batch,
+                                                &mut vk_barriers,
+                                            );
+                                            pass_batch.image_barriers.push(ib);
+                                        }
+                                    }
+                                }
                             }
                             hoisted_barrier_cmds.insert(j);
                         }
-                        barrier_batch_scratch.clear();
-                        let pass_batch = &mut barrier_batch_scratch;
                         for &j in &hoisted.legacy_cmds {
                             if let D3d12ExecCommand::ResourceBarrier {
                                 resource_id,

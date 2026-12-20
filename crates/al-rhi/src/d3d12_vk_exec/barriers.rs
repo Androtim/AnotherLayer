@@ -9,7 +9,7 @@ use super::ffi::{
     VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 };
 use super::memory::GpuImageRes;
-use super::types::{D3d12ExecEnhancedBarrier, D3d12ExecQueueKind};
+use super::types::{D3d12ExecCommand, D3d12ExecEnhancedBarrier, D3d12ExecQueueKind};
 use super::D3d12VkExecutor;
 use crate::enhanced_barriers::{
     Sync2DeviceCaps, TranslatedBarrierBatch, VkAccessFlags2, VkBufferMemoryBarrier2, VkImageLayout,
@@ -492,6 +492,135 @@ pub(super) const fn direct_global_rw_stage_mask() -> VkFlags {
         | VK_PIPELINE_STAGE_TRANSFER_BIT
 }
 
+/// Returns `true` if `cmd` is an explicit barrier command eligible for run coalescing.
+#[inline]
+#[must_use]
+pub(super) const fn is_barrier_command(cmd: &D3d12ExecCommand) -> bool {
+    matches!(
+        cmd,
+        D3d12ExecCommand::EnhancedBarriers(_) | D3d12ExecCommand::ResourceBarrier { .. }
+    )
+}
+
+/// Returns the exclusive end index of the consecutive barrier run starting at `start`.
+///
+/// Stops immediately at any non-barrier command (`Draw*`, `Dispatch*`, `Copy*`, `Clear*`,
+/// state binds, bundles, etc.) so barriers are never reordered across GPU work.
+#[inline]
+#[must_use]
+pub(super) fn barrier_run_end(commands: &[D3d12ExecCommand], start: usize) -> usize {
+    let mut end = start;
+    while commands.get(end).is_some_and(is_barrier_command) {
+        end += 1;
+    }
+    end
+}
+
+#[inline]
+#[must_use]
+const fn ranges_overlap(a_base: u32, a_count: u32, b_base: u32, b_count: u32) -> bool {
+    if a_count == 0 || b_count == 0 {
+        return false;
+    }
+    let a_end = if a_count == u32::MAX {
+        u64::MAX
+    } else {
+        (a_base as u64).saturating_add(a_count as u64)
+    };
+    let b_end = if b_count == u32::MAX {
+        u64::MAX
+    } else {
+        (b_base as u64).saturating_add(b_count as u64)
+    };
+    (a_base as u64) < b_end && (b_base as u64) < a_end
+}
+
+/// Returns `true` if two image subresource ranges share at least one aspect, mip, and layer.
+#[inline]
+#[must_use]
+pub(super) const fn image_subresource_ranges_overlap(
+    a: &Sync2SubresourceRange,
+    b: &Sync2SubresourceRange,
+) -> bool {
+    (a.aspect_mask & b.aspect_mask) != 0
+        && ranges_overlap(
+            a.base_mip_level,
+            a.level_count,
+            b.base_mip_level,
+            b.level_count,
+        )
+        && ranges_overlap(
+            a.base_array_layer,
+            a.layer_count,
+            b.base_array_layer,
+            b.layer_count,
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageAppendOutcome {
+    Appended,
+    Merged,
+    ChainFolded,
+    ConflictMustFlush,
+}
+
+/// Attempts to append `incoming` into `batch.image_barriers` while preserving Vulkan ordering.
+///
+/// - Disjoint image/subresource barriers are appended directly into the same `vkCmdPipelineBarrier2`.
+/// - Identical `(image, subresource_range, old_layout, new_layout, queue families)` merge masks.
+/// - Sequential layout chains `A -> B` followed by `B -> C` on the exact same subresource range
+///   and queue family (with no QFOT and non-`UNDEFINED` incoming layout) fold into `A -> C`.
+/// - Any other overlapping subresource conflict returns `ConflictMustFlush` so the caller flushes
+///   `batch` before recording `incoming`.
+pub(super) fn append_image_barrier_coalescing(
+    batch: &mut TranslatedBarrierBatch,
+    incoming: VkImageMemoryBarrier2,
+) -> ImageAppendOutcome {
+    let incoming_is_qfot = incoming.src_queue_family_index != incoming.dst_queue_family_index;
+    for prev in batch.image_barriers.iter_mut().rev() {
+        if prev.image != incoming.image {
+            continue;
+        }
+        if !image_subresource_ranges_overlap(&prev.subresource_range, &incoming.subresource_range) {
+            continue;
+        }
+        let prev_is_qfot = prev.src_queue_family_index != prev.dst_queue_family_index;
+        let same_qfs = prev.src_queue_family_index == incoming.src_queue_family_index
+            && prev.dst_queue_family_index == incoming.dst_queue_family_index;
+        let same_range = prev.subresource_range == incoming.subresource_range;
+
+        if same_range
+            && same_qfs
+            && prev.old_layout == incoming.old_layout
+            && prev.new_layout == incoming.new_layout
+        {
+            prev.src_stage_mask |= incoming.src_stage_mask;
+            prev.src_access_mask |= incoming.src_access_mask;
+            prev.dst_stage_mask |= incoming.dst_stage_mask;
+            prev.dst_access_mask |= incoming.dst_access_mask;
+            return ImageAppendOutcome::Merged;
+        }
+        if same_range
+            && same_qfs
+            && !prev_is_qfot
+            && !incoming_is_qfot
+            && incoming.old_layout != VkImageLayout::UNDEFINED
+            && prev.new_layout == incoming.old_layout
+        {
+            prev.new_layout = incoming.new_layout;
+            prev.src_stage_mask |= incoming.src_stage_mask;
+            prev.src_access_mask |= incoming.src_access_mask;
+            prev.dst_stage_mask |= incoming.dst_stage_mask;
+            prev.dst_access_mask |= incoming.dst_access_mask;
+            return ImageAppendOutcome::ChainFolded;
+        }
+        return ImageAppendOutcome::ConflictMustFlush;
+    }
+    batch.image_barriers.push(incoming);
+    ImageAppendOutcome::Appended
+}
+
 impl D3d12VkExecutor {
     pub(super) fn resolve_queue_family(&self, kind: D3d12ExecQueueKind) -> u32 {
         match kind {
@@ -668,9 +797,12 @@ impl D3d12VkExecutor {
     ) {
         batch.coalesce();
         if batch.is_empty() {
+            batch.clear();
             return;
         }
         let emitted = batch.total_barriers();
+        self.barrier_telemetry.pipeline_barrier_calls += 1;
+        self.barrier_telemetry.barriers_emitted += emitted as u64;
         if let Some(prof) = self.profiler.as_mut() {
             prof.counters.vk_barrier_cmds += 1;
             prof.counters.vk_barriers_emitted += emitted as u64;
@@ -679,6 +811,7 @@ impl D3d12VkExecutor {
             let dep_info = batch.as_vk_dependency_info();
             unsafe { cmd_pb2(vk_cmd, &dep_info) };
             *vk_barriers += emitted;
+            batch.clear();
             return;
         }
         // Fallback when VK_KHR_synchronization2 is unavailable.
@@ -724,6 +857,7 @@ impl D3d12VkExecutor {
         if !batch.memory_barriers.is_empty() || !batch.buffer_barriers.is_empty() {
             self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
         }
+        batch.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1088,6 +1222,12 @@ impl D3d12VkExecutor {
             return;
         }
         let emitted = batch.total_barriers();
+        self.barrier_telemetry.pipeline_barrier_calls += 1;
+        self.barrier_telemetry.barriers_emitted += emitted as u64;
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.vk_barrier_cmds += 1;
+            prof.counters.vk_barriers_emitted += emitted as u64;
+        }
         if let Some(cmd_pb2) = self.vk_dev.device_fns().cmd_pipeline_barrier2 {
             let dep_info = batch.as_vk_dependency_info();
             unsafe { cmd_pb2(vk_cmd, &dep_info) };
@@ -1225,9 +1365,17 @@ impl D3d12VkExecutor {
             }
         }
         batch.coalesce();
+        for ib in &batch.image_barriers {
+            if let Some(&res_id) = vk_to_id.get(&ib.image) {
+                if let Some(img) = self.images.get_mut(&res_id) {
+                    img.current_layout = ib.new_layout.0;
+                }
+            }
+        }
         (batch, vk_to_id)
     }
 
+    #[allow(dead_code)]
     pub(super) fn emit_translated_barrier_batch(
         &mut self,
         vk_cmd: VkCommandBuffer,
@@ -1240,6 +1388,12 @@ impl D3d12VkExecutor {
             return;
         }
         let emitted = batch.total_barriers();
+        self.barrier_telemetry.pipeline_barrier_calls += 1;
+        self.barrier_telemetry.barriers_emitted += emitted as u64;
+        if let Some(prof) = self.profiler.as_mut() {
+            prof.counters.vk_barrier_cmds += 1;
+            prof.counters.vk_barriers_emitted += emitted as u64;
+        }
         if let Some(cmd_pb2) = self.vk_dev.device_fns().cmd_pipeline_barrier2 {
             let dep_info = batch.as_vk_dependency_info();
             unsafe { cmd_pb2(vk_cmd, &dep_info) };
@@ -1627,5 +1781,274 @@ mod tests {
         assert!(narrow_ib
             .src_access_mask
             .contains(VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_img_barrier(
+        image: VkImage,
+        old_layout: u32,
+        new_layout: u32,
+        base_mip: u32,
+        mip_count: u32,
+        src_stage: VkPipelineStageFlags2,
+        src_access: VkAccessFlags2,
+        dst_stage: VkPipelineStageFlags2,
+        dst_access: VkAccessFlags2,
+    ) -> VkImageMemoryBarrier2 {
+        VkImageMemoryBarrier2 {
+            s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            p_next: ptr::null(),
+            src_stage_mask: src_stage,
+            src_access_mask: src_access,
+            dst_stage_mask: dst_stage,
+            dst_access_mask: dst_access,
+            old_layout: VkImageLayout(old_layout),
+            new_layout: VkImageLayout(new_layout),
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: Sync2SubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: base_mip,
+                level_count: mip_count,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn entry329_barrier_run_end_batches_mixed_and_stops_at_work() {
+        let eb = || D3d12ExecCommand::EnhancedBarriers(Vec::new());
+        let rb = |id: u64| D3d12ExecCommand::ResourceBarrier {
+            resource_id: id,
+            before: 0x8,
+            after: 0x8,
+        };
+        let copy = D3d12ExecCommand::CopyBufferRegion {
+            dst_id: 1,
+            dst_offset: 0,
+            src_id: 2,
+            src_offset: 0,
+            num_bytes: 64,
+        };
+        let clear = D3d12ExecCommand::ClearRtv {
+            resource_id: 10,
+            mip_slice: 0,
+            first_array_slice: 0,
+            array_size: 1,
+            color: [0.0; 4],
+            rects: Vec::new(),
+        };
+        let dispatch = D3d12ExecCommand::Dispatch {
+            pso_id: 1,
+            bindings: Vec::new(),
+            x: 1,
+            y: 1,
+            z: 1,
+        };
+        let draw = D3d12ExecCommand::DrawInstanced {
+            pso_id: 1,
+            bindings: Vec::new(),
+            vertex_count: 3,
+            instance_count: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        };
+
+        let cmds = vec![
+            eb(),
+            rb(1),
+            eb(),
+            rb(2),
+            eb(),
+            copy,
+            rb(3),
+            eb(),
+            dispatch,
+            eb(),
+            rb(4),
+            draw,
+            rb(5),
+            clear,
+            eb(),
+        ];
+
+        // Segment 0: 5 consecutive mixed barrier commands -> 1 run [0..5)
+        assert_eq!(barrier_run_end(&cmds, 0), 5);
+        // Must stop strictly at Copy (index 5)
+        assert_eq!(barrier_run_end(&cmds, 5), 5);
+        // Segment 1: 2 consecutive barriers -> 1 run [6..8)
+        assert_eq!(barrier_run_end(&cmds, 6), 8);
+        // Must stop strictly at Dispatch (index 8)
+        assert_eq!(barrier_run_end(&cmds, 8), 8);
+        // Segment 2: 2 consecutive barriers -> 1 run [9..11)
+        assert_eq!(barrier_run_end(&cmds, 9), 11);
+        // Must stop strictly at Draw (index 11)
+        assert_eq!(barrier_run_end(&cmds, 11), 11);
+        // Segment 3: 1 barrier -> [12..13), stops at Clear (13)
+        assert_eq!(barrier_run_end(&cmds, 12), 13);
+        assert_eq!(barrier_run_end(&cmds, 13), 13);
+        // Segment 4: trailing barrier -> [14..15)
+        assert_eq!(barrier_run_end(&cmds, 14), 15);
+    }
+
+    #[test]
+    fn entry329_image_barrier_coalescing_folds_chains_and_splits_conflicts() {
+        let mut batch = TranslatedBarrierBatch::default();
+
+        // 1. Disjoint images batch cleanly into one vkCmdPipelineBarrier2.
+        let b1 = make_img_barrier(
+            0x101,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            0,
+            1,
+            VkPipelineStageFlags2::COPY_BIT,
+            VkAccessFlags2::TRANSFER_WRITE_BIT,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+        );
+        let b2 = make_img_barrier(
+            0x202,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            0,
+            1,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT,
+            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+            VkPipelineStageFlags2::COPY_BIT,
+            VkAccessFlags2::TRANSFER_READ_BIT,
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b1),
+            ImageAppendOutcome::Appended
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b2),
+            ImageAppendOutcome::Appended
+        );
+        assert_eq!(batch.image_barriers.len(), 2);
+
+        // 2. Sequential chain on same image/range (TRANSFER_DST -> SRV -> COLOR_ATTACHMENT)
+        // folds cleanly into TRANSFER_DST -> COLOR_ATTACHMENT with unioned src/dst masks.
+        let b3 = make_img_barrier(
+            0x101,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            0,
+            1,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT,
+            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b3),
+            ImageAppendOutcome::ChainFolded
+        );
+        assert_eq!(batch.image_barriers.len(), 2);
+        let folded = batch.image_barriers[0];
+        assert_eq!(folded.old_layout.0, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        assert_eq!(
+            folded.new_layout.0,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        );
+        assert!(folded
+            .src_access_mask
+            .contains(VkAccessFlags2::TRANSFER_WRITE_BIT));
+        assert!(folded
+            .dst_access_mask
+            .contains(VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT));
+
+        // 3. Disjoint mip subresource on the same image appends cleanly in the same call.
+        let b_mip1 = make_img_barrier(
+            0x101,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            1,
+            1,
+            VkPipelineStageFlags2::COPY_BIT,
+            VkAccessFlags2::TRANSFER_WRITE_BIT,
+            VkPipelineStageFlags2::FRAGMENT_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b_mip1),
+            ImageAppendOutcome::Appended
+        );
+        assert_eq!(batch.image_barriers.len(), 3);
+
+        // 4. Overlapping different-extent mip range forces ConflictMustFlush to preserve Vulkan validity.
+        let b_overlap = make_img_barrier(
+            0x101,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            0,
+            2,
+            VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT,
+            VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+            VkPipelineStageFlags2::FRAGMENT_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b_overlap),
+            ImageAppendOutcome::ConflictMustFlush
+        );
+
+        // 5. Same-range QFOT conflict also forces ConflictMustFlush.
+        let mut b_qfot = b2;
+        b_qfot.old_layout = VkImageLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        b_qfot.new_layout = VkImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        b_qfot.src_queue_family_index = 0;
+        b_qfot.dst_queue_family_index = 1;
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, b_qfot),
+            ImageAppendOutcome::ConflictMustFlush
+        );
+    }
+
+    #[test]
+    fn entry329_uav_chain_fold_never_drops_write_hazard() {
+        let mut batch = TranslatedBarrierBatch::default();
+        // UAV barrier in GENERAL (SHADER_WRITE -> SHADER_READ|WRITE), then GENERAL -> GENERAL again.
+        let uav1 = make_img_barrier(
+            0x303,
+            super::super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+            super::super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+            0,
+            1,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            VkAccessFlags2::SHADER_WRITE_BIT,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT,
+        );
+        let uav2 = make_img_barrier(
+            0x303,
+            super::super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+            super::super::ffi::VK_IMAGE_LAYOUT_GENERAL,
+            0,
+            1,
+            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+            VkPipelineStageFlags2::FRAGMENT_SHADER_BIT,
+            VkAccessFlags2::SHADER_READ_BIT,
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, uav1),
+            ImageAppendOutcome::Appended
+        );
+        assert_eq!(
+            append_image_barrier_coalescing(&mut batch, uav2),
+            ImageAppendOutcome::Merged
+        );
+        batch.coalesce();
+        assert_eq!(batch.image_barriers.len(), 1);
+        assert!(batch.image_barriers[0]
+            .src_access_mask
+            .contains(VkAccessFlags2::SHADER_WRITE_BIT));
+        assert!(batch.image_barriers[0]
+            .dst_stage_mask
+            .contains(VkPipelineStageFlags2::FRAGMENT_SHADER_BIT));
     }
 }

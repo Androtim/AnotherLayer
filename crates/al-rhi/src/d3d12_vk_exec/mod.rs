@@ -51,9 +51,9 @@ pub use timestamps::{
 };
 pub use types::{
     compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
-    dxgi_format_tile_shape, D3d12ExecBatchResult, D3d12ExecBoundSlot, D3d12ExecCommand,
-    D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode, D3d12ExecEnhancedBarrier,
-    D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
+    dxgi_format_tile_shape, BarrierCoalesceTelemetry, D3d12ExecBatchResult, D3d12ExecBoundSlot,
+    D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode,
+    D3d12ExecEnhancedBarrier, D3d12ExecEnhancedBufferBarrier, D3d12ExecEnhancedGlobalBarrier,
     D3d12ExecEnhancedTextureBarrier, D3d12ExecGraphicsPsoExt, D3d12ExecGraphicsPsoSpec,
     D3d12ExecHeapSpec, D3d12ExecInputElement, D3d12ExecQueueKind, D3d12ExecRenderTarget,
     D3d12ExecResolvedBinding, D3d12ExecResolvedQuery, D3d12ExecResourceKind, D3d12ExecResourceSpec,
@@ -166,6 +166,7 @@ pub struct D3d12VkExecutor {
     pipelines_compiled_since_flush: usize,
     start_instant: Instant,
     profiler: Option<profile::RhiProfiler>,
+    barrier_telemetry: BarrierCoalesceTelemetry,
 }
 
 // SAFETY: Managed strictly behind `Mutex` in `D3D12ComBridge`.
@@ -332,6 +333,7 @@ impl D3d12VkExecutor {
             pipelines_compiled_since_flush: 0,
             start_instant: Instant::now(),
             profiler,
+            barrier_telemetry: BarrierCoalesceTelemetry::default(),
         };
         exec.init_fallbacks()?;
         Ok(exec)
@@ -354,6 +356,17 @@ impl D3d12VkExecutor {
     #[must_use]
     pub fn cache_stats(&self) -> ExecCacheStats {
         *self.lock_cache_stats()
+    }
+
+    /// Returns cumulative barrier coalescing telemetry for submitted command lists.
+    #[must_use]
+    pub const fn barrier_telemetry(&self) -> BarrierCoalesceTelemetry {
+        self.barrier_telemetry
+    }
+
+    /// Resets cumulative barrier coalescing telemetry counters to zero.
+    pub fn reset_barrier_telemetry(&mut self) {
+        self.barrier_telemetry = BarrierCoalesceTelemetry::default();
     }
 
     /// Returns the current adaptive ceiling for idle inline-UBO / staging chunks.

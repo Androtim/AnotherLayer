@@ -1,0 +1,50 @@
+{
+  "entry": 329,
+  "milestone": "M14",
+  "title": "Render-graph barrier coalescing in d3d12_vk_exec and live Mesa Lavapipe E2E for DXIL wave bitwise/broadcast and multi-width RawBufferLoad/Store",
+  "branch": "entry329-rhi-barrier-coalescing-and-wave-rawbuf-e2e",
+  "base_commit": "4d48c86",
+  "barrier_coalescing_optimization": [
+    "Unified consecutive D3d12ExecCommand::EnhancedBarriers and D3d12ExecCommand::ResourceBarrier runs in crates/al-rhi/src/d3d12_vk_exec/submit.rs using barrier_run_end so mixed back-to-back explicit barriers (including UAV barriers) emit into one vkCmdPipelineBarrier2 call while stopping strictly at any non-barrier command (draws, dispatches, copies, clears, state binds, bundles).",
+    "Added image subresource overlap checks, sequential layout chain folding (A -> B followed by B -> C on identical subresource range and queue family folds to A -> C), and conflict-triggered flushes (for partial subresource overlaps or QFOT boundaries) in crates/al-rhi/src/d3d12_vk_exec/barriers.rs.",
+    "Merged hoisted EnhancedBarriers commands directly into PrePassHoist pass_batch in submit.rs so render-pass prologues emit one coalesced vkCmdPipelineBarrier2 instead of separate calls per EnhancedBarriers command.",
+    "Updated prepare_enhanced_barriers to advance tracked image.current_layout immediately for subsequent barriers in the same run, cleared flushed batches inside flush_barrier_batch, and added BarrierCoalesceTelemetry counters on D3d12VkExecutor plus vk_barrier_cmds/vk_barriers_emitted updates on enhanced barrier flush helpers."
+  ],
+  "lavapipe_e2e_metrics": {
+    "adapter": "Mesa Lavapipe (lvp_icd.json)",
+    "subgroup_size_i32": 8,
+    "subgroup_size_i64": 8,
+    "rawbuf_widths_verified": ["i16 (sub-dword offset 2 -> 18, mask 0xF load / 0x5 RMW store)", "i32 (offset 16 -> 32, mask 0xF load / 0xA store)", "i64 (offset 4 -> 32, mask 0x3 load / 0x5 store)"],
+    "barrier_coalescing_live_batch": {
+      "input_barrier_commands": 7,
+      "pipeline_barrier_calls": 3,
+      "barriers_emitted": 7,
+      "consecutive_runs_coalesced": 2,
+      "image_chain_folds": 1,
+      "conflict_flushes": 0,
+      "compute_readback_u32": "0x11223344",
+      "graphics_rt_rgba": [64, 128, 191, 255]
+    }
+  },
+  "new_tests": [
+    "d3d12_vk_exec::barriers::tests::entry329_barrier_run_end_batches_mixed_and_stops_at_work",
+    "d3d12_vk_exec::barriers::tests::entry329_image_barrier_coalescing_folds_chains_and_splits_conflicts",
+    "d3d12_vk_exec::barriers::tests::entry329_uav_chain_fold_never_drops_write_hazard",
+    "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e",
+    "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_rawbuf_multi_width_dxil_lavapipe_e2e",
+    "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_coalesced_barrier_chain_copy_compute_graphics_lavapipe_e2e"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_rhi_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_rhi": {
+      "passed": 418,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 325,
+      "integration_and_fuzz_tests": 93
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

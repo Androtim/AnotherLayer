@@ -1365,6 +1365,17 @@ pub struct D3d12ExecBatchResult {
     pub exec_time_us: u64,
 }
 
+/// Cumulative barrier coalescing counters recorded by [`crate::D3d12VkExecutor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BarrierCoalesceTelemetry {
+    pub pipeline_barrier_calls: u64,
+    pub barriers_emitted: u64,
+    pub input_barrier_commands: u64,
+    pub consecutive_runs_coalesced: u64,
+    pub image_chain_folds: u64,
+    pub conflict_flushes: u64,
+}
+
 /// Default ceiling of idle inline-UBO / staging chunks retained when VRAM headroom is healthy.
 pub const DEFAULT_INLINE_UBO_FREE_CHUNK_CAP: usize = 16;
 
