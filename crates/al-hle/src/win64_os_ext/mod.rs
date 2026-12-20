@@ -1457,7 +1457,13 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "WinHttpCrackUrl"
             | "WinHttpCreateUrl"
             | "WinHttpGetIEProxyConfigForCurrentUser"
-            | "WinHttpGetDefaultProxyConfiguration",
+            | "WinHttpGetDefaultProxyConfiguration"
+            | "WinHttpWebSocketCompleteUpgrade"
+            | "WinHttpWebSocketSend"
+            | "WinHttpWebSocketReceive"
+            | "WinHttpWebSocketShutdown"
+            | "WinHttpWebSocketClose"
+            | "WinHttpWebSocketQueryCloseStatus",
         ) => Some(ImportResolution::HleImplemented),
         (
             "wininet.dll",
@@ -1932,8 +1938,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         "winhttp.dll" => winhttp_ext::lookup_export(sym_name)
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "rpcrt4.dll" => gui_apps_ext::lookup_export(&canonical, sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name)

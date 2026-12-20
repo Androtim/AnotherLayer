@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod transport;
+mod websocket;
 use transport::{Transport, UpgradeCancellation};
+pub(super) use websocket::{hle_complete_upgrade, hle_receive, hle_send, hle_shutdown};
+use websocket::{WebSocket, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT};
 
 const WINHTTP_DLL: &str = "winhttp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -34,6 +37,8 @@ const MAX_OPTION_BYTES: u32 = 1024 * 1024;
 // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
 // Microsoft names the option without its numeric value. 114 is an ABI assumption.
 const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpopen
+const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 
 /// WinHTTP access type: resolve via default proxy settings (`0`).
 pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -243,6 +248,7 @@ struct SessionHandle {
 #[derive(Debug, Clone)]
 struct ConnectHandle {
     session_handle: usize,
+    session_flags: u32,
     server_name: String,
     complete_server_name: bool,
     server_port: u16,
@@ -325,6 +331,14 @@ impl RequestExchange {
             Some(HandleEntry::Session(session)) => Some(session),
             _ => None,
         };
+        if metadata.upgrade && conn.session_flags & WINHTTP_FLAG_ASYNC != 0 {
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-
+            const ERROR_NOT_SUPPORTED: u32 = 50;
+            return Err((
+                ERROR_NOT_SUPPORTED,
+                "asynchronous WebSocket upgrade is unsupported".into(),
+            ));
+        }
         if metadata.upgrade
             && (!metadata.complete_request_line
                 || !conn.complete_server_name
@@ -350,12 +364,63 @@ enum HandleEntry {
     Session(SessionHandle),
     Connect(ConnectHandle),
     Request(Box<RequestHandle>),
+    WebSocket(Arc<WebSocket>),
 }
 
 impl HandleEntry {
-    fn close(self) {
-        if let Self::Request(req) = self {
-            match req.state {
+    fn timeouts_mut(&mut self) -> Option<&mut WinHttpTimeouts> {
+        Some(match self {
+            Self::Session(s) => &mut s.timeouts,
+            Self::Connect(c) => &mut c.timeouts,
+            Self::Request(r) => &mut r.metadata.timeouts,
+            Self::WebSocket(_) => return None,
+        })
+    }
+
+    fn options_mut(&mut self) -> Option<&mut BTreeMap<u32, Vec<u8>>> {
+        Some(match self {
+            Self::Session(s) => &mut s.options,
+            Self::Connect(c) => &mut c.options,
+            Self::Request(r) => &mut r.options,
+            Self::WebSocket(_) => return None,
+        })
+    }
+
+    fn query_option(&self, option: u32, available: u32) -> Result<(u32, Vec<u8>), u32> {
+        let (timeouts, options, kind) = match self {
+            Self::Session(s) => (s.timeouts, &s.options, WINHTTP_TYPE_HTTP_SESSION),
+            Self::Connect(c) => (c.timeouts, &c.options, WINHTTP_TYPE_HTTP_CONNECT),
+            Self::Request(r) => (r.metadata.timeouts, &r.options, WINHTTP_TYPE_HTTP_REQUEST),
+            Self::WebSocket(socket) => {
+                return socket
+                    .query_option(option)
+                    .map(|bytes| (bytes.len() as u32, bytes))
+                    .ok_or(ERROR_WINHTTP_INVALID_OPTION)
+            }
+        };
+        if option == WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT {
+            return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+        }
+        let stored = options.get(&option);
+        if available == 0 {
+            // HTTP handles historically provide a size even for unknown options.
+            return Ok((stored.map_or(size_of::<u32>(), Vec::len) as u32, Vec::new()));
+        }
+        let bytes = match option {
+            WINHTTP_OPTION_HANDLE_TYPE => kind.to_le_bytes().to_vec(),
+            WINHTTP_OPTION_RESOLVE_TIMEOUT => timeouts.resolve_ms.to_le_bytes().to_vec(),
+            WINHTTP_OPTION_CONNECT_TIMEOUT => timeouts.connect_ms.to_le_bytes().to_vec(),
+            WINHTTP_OPTION_SEND_TIMEOUT => timeouts.send_ms.to_le_bytes().to_vec(),
+            WINHTTP_OPTION_RECEIVE_TIMEOUT => timeouts.receive_ms.to_le_bytes().to_vec(),
+            _ => stored.cloned().ok_or(ERROR_WINHTTP_INVALID_OPTION)?,
+        };
+        Ok((bytes.len() as u32, bytes))
+    }
+
+    fn release(self) {
+        match self {
+            Self::WebSocket(socket) => socket.release(),
+            Self::Request(req) => match req.state {
                 RequestState::Exchanging(Some(cancel)) => cancel.cancel(),
                 RequestState::Sent(mut exchange) | RequestState::Received(mut exchange) => {
                     if let Some(transport) = exchange.take_upgrade() {
@@ -363,23 +428,8 @@ impl HandleEntry {
                     }
                 }
                 _ => {}
-            }
-        }
-    }
-
-    fn timeouts_mut(&mut self) -> &mut WinHttpTimeouts {
-        match self {
-            Self::Session(s) => &mut s.timeouts,
-            Self::Connect(c) => &mut c.timeouts,
-            Self::Request(r) => &mut r.metadata.timeouts,
-        }
-    }
-
-    fn options_mut(&mut self) -> &mut BTreeMap<u32, Vec<u8>> {
-        match self {
-            Self::Session(s) => &mut s.options,
-            Self::Connect(c) => &mut c.options,
-            Self::Request(r) => &mut r.options,
+            },
+            _ => {}
         }
     }
 }
@@ -401,16 +451,32 @@ impl Default for HandleTable {
 
 impl HandleTable {
     fn allocate(&mut self, entry: HandleEntry) -> Option<usize> {
-        let handle = self.next_handle;
-        self.next_handle = self.next_handle.checked_add(1)?;
+        let handle = self.reserve_handle()?;
         self.entries.insert(handle, entry);
         Some(handle)
+    }
+
+    fn reserve_handle(&mut self) -> Option<usize> {
+        let handle = self.next_handle;
+        self.next_handle = handle.checked_add(1)?;
+        Some(handle)
+    }
+
+    fn upgrade_request(&mut self, h_request: usize) -> Result<&mut HttpExchange, u32> {
+        match self.entries.get_mut(&h_request) {
+            Some(HandleEntry::Request(req)) => match &mut req.state {
+                RequestState::Received(exchange) if exchange.upgrade.is_some() => Ok(exchange),
+                _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
+            },
+            Some(_) => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+            None => Err(ERROR_INVALID_HANDLE),
+        }
     }
 }
 
 /// Thread-safe `winhttp.dll` HLE state with loopback-only sockets.
 ///
-/// Tracks opaque Session, Connect and Request handles. HTTPS requires an explicitly
+/// Tracks opaque Session, Connect, Request and WebSocket handles. HTTPS requires an explicitly
 /// configured trust store and checks the peer's certificate chain and host.
 #[derive(Debug)]
 pub struct WinHttpState {
@@ -508,9 +574,7 @@ impl WinHttpState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entries,
         );
-        for entry in entries.into_values() {
-            entry.close();
-        }
+        entries.into_values().for_each(HandleEntry::release);
         self.last_error_fallback
             .store(ERROR_SUCCESS, Ordering::Release);
     }
@@ -735,8 +799,8 @@ impl WinHttpState {
             .handles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session_timeouts = match table.entries.get(&h_session) {
-            Some(HandleEntry::Session(sess)) => sess.timeouts,
+        let (session_timeouts, session_flags) = match table.entries.get(&h_session) {
+            Some(HandleEntry::Session(sess)) => (sess.timeouts, sess.flags),
             Some(_) => {
                 return self.fail_with(
                     "WinHttpConnect",
@@ -757,6 +821,7 @@ impl WinHttpState {
 
         let Some(handle) = table.allocate(HandleEntry::Connect(ConnectHandle {
             session_handle: h_session,
+            session_flags,
             server_name: server_name.clone(),
             complete_server_name,
             server_port: n_server_port,
@@ -922,7 +987,7 @@ impl WinHttpState {
         )
     }
 
-    /// `WinHttpCloseHandle` -> closes any valid Session, Connect, or Request handle.
+    /// `WinHttpCloseHandle` releases any valid WinHTTP handle.
     pub fn close_handle(&self, h_internet: usize) -> i32 {
         if h_internet == 0 {
             return self.fail_with(
@@ -946,7 +1011,7 @@ impl WinHttpState {
                 0,
             );
         };
-        entry.close();
+        entry.release();
         self.succeed_with(
             "WinHttpCloseHandle",
             format!("WinHttpCloseHandle(0x{h_internet:x}) -> TRUE"),
@@ -995,7 +1060,16 @@ impl WinHttpState {
                 0,
             );
         };
-        *entry.timeouts_mut() = WinHttpTimeouts {
+        let Some(timeouts) = entry.timeouts_mut() else {
+            drop(table);
+            return self.fail_with(
+                "WinHttpSetTimeouts",
+                ERROR_WINHTTP_INCORRECT_HANDLE_TYPE,
+                "WinHttpSetTimeouts requires an HTTP handle".into(),
+                0,
+            );
+        };
+        *timeouts = WinHttpTimeouts {
             resolve_ms: n_resolve_timeout,
             connect_ms: n_connect_timeout,
             send_ms: n_send_timeout,
@@ -1061,6 +1135,16 @@ impl WinHttpState {
                 0,
             );
         }
+        if dw_option == WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT
+            && dw_buffer_length != size_of::<u32>() as u32
+        {
+            return self.fail_with(
+                "WinHttpSetOption",
+                ERROR_INVALID_PARAMETER,
+                "WinHttpSetOption requires a DWORD close timeout".into(),
+                0,
+            );
+        }
         if dw_buffer_length > MAX_OPTION_BYTES {
             return self.fail_with(
                 "WinHttpSetOption",
@@ -1111,8 +1195,28 @@ impl WinHttpState {
                 0,
             );
         };
-        entry.options_mut().insert(dw_option, bytes);
+        let result = match (entry, dw_option) {
+            (HandleEntry::WebSocket(socket), _) => socket.set_option(dw_option, &bytes),
+            (_, WINHTTP_OPTION_WEB_SOCKET_CLOSE_TIMEOUT) => {
+                Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            }
+            (entry, _) => {
+                entry
+                    .options_mut()
+                    .expect("HTTP options")
+                    .insert(dw_option, bytes);
+                Ok(())
+            }
+        };
         drop(table);
+        if let Err(code) = result {
+            return self.fail_with(
+                "WinHttpSetOption",
+                code,
+                format!("WinHttpSetOption(0x{h_internet:x}, opt={dw_option}) -> {code}"),
+                0,
+            );
+        }
 
         self.succeed_with(
             "WinHttpSetOption",
@@ -1141,19 +1245,19 @@ impl WinHttpState {
                 0,
             );
         }
+        if !self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .contains_key(&h_internet)
         {
-            let table = self
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !table.entries.contains_key(&h_internet) {
-                return self.fail_with(
-                    "WinHttpQueryOption",
-                    ERROR_INVALID_HANDLE,
-                    format!("WinHttpQueryOption(0x{h_internet:x}) -> ERROR_INVALID_HANDLE"),
-                    0,
-                );
-            }
+            return self.fail_with(
+                "WinHttpQueryOption",
+                ERROR_INVALID_HANDLE,
+                format!("WinHttpQueryOption(0x{h_internet:x}) -> ERROR_INVALID_HANDLE"),
+                0,
+            );
         }
         if !is_valid_guest_ptr(lpdw_buffer_length) {
             return self.fail_with(
@@ -1182,22 +1286,26 @@ impl WinHttpState {
                 0,
             );
         }
-        if avail == 0 {
-            let table = self
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let need = table
-                .entries
-                .get(&h_internet)
-                .and_then(|e| match e {
-                    HandleEntry::Session(s) => s.options.get(&dw_option).map(Vec::len),
-                    HandleEntry::Connect(c) => c.options.get(&dw_option).map(Vec::len),
-                    HandleEntry::Request(r) => r.options.get(&dw_option).map(Vec::len),
-                })
-                .unwrap_or(size_of::<u32>()) as u32;
-            drop(table);
-            // SAFETY: `lpdw_buffer_length` passed `is_valid_guest_ptr`.
+        let value_bytes = self
+            .handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&h_internet)
+            .ok_or(ERROR_INVALID_HANDLE)
+            .and_then(|entry| entry.query_option(dw_option, avail));
+        let (need, bytes) = match value_bytes {
+            Ok(value) => value,
+            Err(code) => {
+                return self.fail_with(
+                    "WinHttpQueryOption",
+                    code,
+                    format!("WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> {code}"),
+                    0,
+                )
+            }
+        };
+        if avail == 0 || avail < need {
             unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
             return self.fail_with(
                 "WinHttpQueryOption",
@@ -1208,78 +1316,16 @@ impl WinHttpState {
                 0,
             );
         }
-
-        let value_bytes: Option<Vec<u8>> = {
-            let table = self
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(entry) = table.entries.get(&h_internet) else {
-                return self.fail_with(
-                    "WinHttpQueryOption",
-                    ERROR_INVALID_HANDLE,
-                    format!("WinHttpQueryOption(0x{h_internet:x}) -> ERROR_INVALID_HANDLE"),
-                    0,
-                );
-            };
-            let timeouts = match entry {
-                HandleEntry::Session(s) => s.timeouts,
-                HandleEntry::Connect(c) => c.timeouts,
-                HandleEntry::Request(r) => r.metadata.timeouts,
-            };
-            let stored = match entry {
-                HandleEntry::Session(s) => s.options.get(&dw_option),
-                HandleEntry::Connect(c) => c.options.get(&dw_option),
-                HandleEntry::Request(r) => r.options.get(&dw_option),
-            };
-            match dw_option {
-                WINHTTP_OPTION_HANDLE_TYPE => {
-                    let kind = match entry {
-                        HandleEntry::Session(_) => WINHTTP_TYPE_HTTP_SESSION,
-                        HandleEntry::Connect(_) => WINHTTP_TYPE_HTTP_CONNECT,
-                        HandleEntry::Request(_) => WINHTTP_TYPE_HTTP_REQUEST,
-                    };
-                    Some(kind.to_le_bytes().to_vec())
-                }
-                WINHTTP_OPTION_RESOLVE_TIMEOUT => Some(timeouts.resolve_ms.to_le_bytes().to_vec()),
-                WINHTTP_OPTION_CONNECT_TIMEOUT => Some(timeouts.connect_ms.to_le_bytes().to_vec()),
-                WINHTTP_OPTION_SEND_TIMEOUT => Some(timeouts.send_ms.to_le_bytes().to_vec()),
-                WINHTTP_OPTION_RECEIVE_TIMEOUT => Some(timeouts.receive_ms.to_le_bytes().to_vec()),
-                _ => stored.cloned(),
+        if !bytes.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), lp_buffer.cast::<u8>(), bytes.len());
             }
-        };
-
-        if let Some(bytes) = value_bytes {
-            let need = bytes.len() as u32;
-            if avail < need {
-                unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
-                return self.fail_with(
-                    "WinHttpQueryOption",
-                    ERROR_INSUFFICIENT_BUFFER,
-                    format!(
-                        "WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> INSUFFICIENT_BUFFER"
-                    ),
-                    0,
-                );
-            }
-            if !bytes.is_empty() {
-                unsafe {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), lp_buffer.cast::<u8>(), bytes.len());
-                }
-            }
-            unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
-            return self.succeed_with(
-                "WinHttpQueryOption",
-                format!("WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> TRUE"),
-                1,
-            );
         }
-
-        self.fail_with(
+        unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
+        self.succeed_with(
             "WinHttpQueryOption",
-            ERROR_WINHTTP_INVALID_OPTION,
-            format!("WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> INVALID_OPTION"),
-            0,
+            format!("WinHttpQueryOption(0x{h_internet:x}, opt={dw_option}) -> TRUE"),
+            1,
         )
     }
 
@@ -1741,24 +1787,14 @@ impl WinHttpState {
         self.report_exchange("WinHttpReceiveResponse", h_request, result)
     }
 
-    // The production consumer is WinHttpWebSocketCompleteUpgrade in the next patch.
     #[cfg(test)]
     fn take_upgrade(&self, h_request: usize) -> Result<Transport, u32> {
-        let mut table = self
-            .handles
+        self.handles
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let req = match table.entries.get_mut(&h_request) {
-            Some(HandleEntry::Request(req)) => req,
-            Some(_) => return Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
-            None => return Err(ERROR_INVALID_HANDLE),
-        };
-        match &mut req.state {
-            RequestState::Received(exchange) => exchange
-                .take_upgrade()
-                .ok_or(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
-            _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upgrade_request(h_request)?
+            .take_upgrade()
+            .ok_or(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
     }
 
     /// `WinHttpQueryHeaders` -> queries received HTTP/1.1 response status and headers.
@@ -3195,13 +3231,16 @@ pub(super) fn lookup_export(sym: &str) -> Option<u64> {
         "WinHttpGetDefaultProxyConfiguration" => {
             hle_winhttp_get_default_proxy_configuration as *const () as usize
         }
-        _ => return None,
+        _ => return websocket::lookup_export(sym),
     };
     Some(addr as u64)
 }
 
 #[cfg(test)]
 mod upgrade_tests;
+
+#[cfg(test)]
+mod websocket_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3409,7 +3448,7 @@ mod tests {
     }
 
     #[test]
-    fn resolver_and_export_lookup_cover_all_17_winhttp_symbols() {
+    fn resolver_and_export_lookup_cover_all_winhttp_symbols() {
         let symbols = [
             "WinHttpCheckPlatform",
             "WinHttpOpen",
@@ -3421,15 +3460,22 @@ mod tests {
             "WinHttpQueryOption",
             "WinHttpAddRequestHeaders",
             "WinHttpSendRequest",
+            "WinHttpWriteData",
             "WinHttpReceiveResponse",
             "WinHttpQueryHeaders",
             "WinHttpQueryDataAvailable",
             "WinHttpReadData",
             "WinHttpCrackUrl",
+            "WinHttpCreateUrl",
             "WinHttpGetIEProxyConfigForCurrentUser",
             "WinHttpGetDefaultProxyConfiguration",
+            "WinHttpWebSocketCompleteUpgrade",
+            "WinHttpWebSocketSend",
+            "WinHttpWebSocketReceive",
+            "WinHttpWebSocketShutdown",
+            "WinHttpWebSocketClose",
+            "WinHttpWebSocketQueryCloseStatus",
         ];
-        assert_eq!(symbols.len(), 17);
 
         for sym in symbols {
             let import_sym = ImportSymbol::ByName {

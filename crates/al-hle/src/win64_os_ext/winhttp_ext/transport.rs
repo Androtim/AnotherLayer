@@ -5,6 +5,7 @@ use crate::tls13::{
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::AtomicBool;
 use std::sync::{MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,9 @@ pub(super) struct Transport {
     send_timeout: Option<Duration>,
     secure: bool,
     websocket_upgrade: bool,
+    shutdown: AtomicBool,
+    #[cfg(test)]
+    expire_poll_before_tls_reply: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -132,7 +136,10 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(time)
 }
 
-fn lock_until<T>(lock: &Mutex<T>, deadline: Option<Instant>) -> io::Result<MutexGuard<'_, T>> {
+pub(super) fn lock_until<T>(
+    lock: &Mutex<T>,
+    deadline: Option<Instant>,
+) -> io::Result<MutexGuard<'_, T>> {
     let Some(deadline) = deadline else {
         return Ok(lock
             .lock()
@@ -196,6 +203,9 @@ impl Transport {
             send_timeout: socket.write_timeout()?,
             secure: tls.is_some(),
             websocket_upgrade: cancellation.is_some(),
+            shutdown: AtomicBool::new(false),
+            #[cfg(test)]
+            expire_poll_before_tls_reply: None,
             socket,
             reader: Mutex::new(reader),
             writer: Mutex::new(tls),
@@ -203,27 +213,37 @@ impl Transport {
     }
 
     pub(super) fn read(&self, dst: &mut [u8]) -> io::Result<usize> {
-        self.read_until(dst, None)
+        self.read_data(dst, None, None)
     }
 
-    pub(super) fn read_until(
+    pub(super) fn poll_websocket_read(
         &self,
         dst: &mut [u8],
-        deadline: Option<Instant>,
+        poll: Instant,
+        operation: Option<Instant>,
+    ) -> io::Result<usize> {
+        self.read_data(dst, Some(poll), operation)
+    }
+
+    fn read_data(
+        &self,
+        dst: &mut [u8],
+        poll_deadline: Option<Instant>,
+        reply_deadline: Option<Instant>,
     ) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
         }
-        let mut reader = lock_until(&self.reader, deadline)?;
+        let mut reader = lock_until(&self.reader, poll_deadline)?;
         loop {
-            let timeout = match deadline {
-                Some(deadline) => Some(remaining(deadline)?),
-                None => self.receive_timeout,
-            };
             let n = reader.pending.read(dst)?;
             if n > 0 || reader.tls_end.is_some() {
                 return Ok(n);
             }
+            let timeout = match poll_deadline {
+                Some(deadline) => Some(remaining(deadline)?),
+                None => self.receive_timeout,
+            };
             if reader.encrypted.is_empty() {
                 self.socket.set_read_timeout(timeout)?;
                 // No writer lock is held during the blocking socket read.
@@ -238,7 +258,7 @@ impl Transport {
                 }
                 reader.encrypted.extend_from_slice(&buf[..n]);
             }
-            let mut writer = lock_until(&self.writer, deadline)?;
+            let mut writer = lock_until(&self.writer, poll_deadline)?;
             let tls = writer
                 .as_mut()
                 .expect("secure transport owns its TLS client");
@@ -250,7 +270,19 @@ impl Transport {
                 tls.process_incoming_bytes(&reader.encrypted)
             };
             let output = output.map_err(tls_error).and_then(|out| {
-                self.write_wire(&out.outbound_records, deadline)?;
+                #[cfg(test)]
+                if !out.outbound_records.is_empty() {
+                    if let Some(expired) = &self.expire_poll_before_tls_reply {
+                        let poll = poll_deadline.expect("test must use a read poll");
+                        while let Ok(wait) = remaining(poll) {
+                            std::thread::park_timeout(wait);
+                        }
+                        expired.store(true, Ordering::Relaxed);
+                    }
+                }
+                // The TLS state has committed these records. Keep writer order
+                // and use the operation budget, even if the read poll expires.
+                self.write_wire(&out.outbound_records, reply_deadline)?;
                 Ok(out)
             });
             match output {
@@ -310,20 +342,51 @@ impl Transport {
     }
 
     pub(super) fn shutdown(&self) -> io::Result<()> {
+        self.shutdown.store(true, Ordering::Release);
         self.socket.shutdown(Shutdown::Both)
     }
 
+    pub(super) fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(super) fn receive_timeout(&self) -> Option<Duration> {
+        self.receive_timeout
+    }
+
     pub(super) fn finish_tls(&self) -> io::Result<()> {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.finish_tls_until(None)
+    }
+
+    pub(super) fn finish_tls_until(&self, deadline: Option<Instant>) -> io::Result<()> {
+        let mut writer = lock_until(&self.writer, deadline)?;
         if let Some(tls) = writer.as_mut() {
             if tls.state() == Tls13ClientState::Connected {
-                self.write_wire(&tls.build_close_notify().map_err(tls_error)?, None)?;
+                self.write_wire(&tls.build_close_notify().map_err(tls_error)?, deadline)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn buffer_tls_records_for_test(
+        &self,
+        count: usize,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        assert!(self.secure);
+        let mut reader = lock_until(&self.reader, None)?;
+        assert!(reader.encrypted.is_empty());
+        let mut records = vec![0; count];
+        self.socket.set_read_timeout(Some(timeout))?;
+        (&self.socket).read_exact(&mut records)?;
+        reader.encrypted = records;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_writer_for_test(&self) -> impl Drop + '_ {
+        lock_until(&self.writer, None).expect("no writer deadline")
     }
 
     fn preserve_prefix(&mut self, mut pending: Vec<u8>) {

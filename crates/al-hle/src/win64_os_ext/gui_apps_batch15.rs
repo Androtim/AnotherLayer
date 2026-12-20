@@ -5,7 +5,7 @@
 //! User32 (window class query), Shell32 (parent binding, image list, object properties), Shlwapi
 //! (URL to path conversion), Ole32 (clipboard flush), PropSys (property coercion/name/desc),
 //! IPHlpApi (interface LUID/alias/GUID, IP interface/forward/unicast helpers), USP10 (Uniscribe
-//! string analysis stubs), WinHTTP (WebSocket lifecycle), WlanApi (profile queries), UCRT
+//! string analysis stubs), WinHTTP (WebSocket forwarding), WlanApi (profile queries), UCRT
 //! (`labs`), and WinRT stream helper exports surfaced while bringing up unmodified strictly
 //! permissive Win64 desktop GUI applications on Linux Wayland for Entry #358.
 //!
@@ -13,6 +13,7 @@
 //! Authored from public Microsoft Win32 SDK documentation.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/
 
+use super::winhttp_ext;
 use crate::resolver::ImportResolution;
 use al_loader::canonical_module_name;
 use std::ffi::c_void;
@@ -510,45 +511,53 @@ b15_abi_fn!(pub hle_script_string_p_size(_ssa: *mut c_void) -> *const c_void {
     ptr::null()
 });
 
-// ---- winhttp.dll (WebSocket sandboxed denials) ----
+// ---- winhttp.dll (forwarding for direct Batch15 callers) ----
 
 b15_abi_fn!(pub hle_winhttp_websocket_complete_upgrade(
-    _h_request: *mut c_void,
-    _p_context: usize,
+    h_request: *mut c_void,
+    p_context: usize,
 ) -> *mut c_void {
-    set_last_error(ERROR_NETWORK_UNREACHABLE);
-    ptr::null_mut()
+    // SAFETY: The caller supplies the same WinHTTP handle and context to both entry points.
+    unsafe { winhttp_ext::hle_complete_upgrade(h_request as usize, p_context) as *mut c_void }
 });
 
 b15_abi_fn!(pub hle_winhttp_websocket_send(
-    _h_websocket: *mut c_void,
-    _e_buffer_type: u32,
-    _pv_buffer: *const c_void,
-    _dw_buffer_length: u32,
+    h_websocket: *mut c_void,
+    e_buffer_type: u32,
+    pv_buffer: *const c_void,
+    dw_buffer_length: u32,
 ) -> u32 {
-    ERROR_NETWORK_UNREACHABLE
+    // SAFETY: The caller supplies the WinHTTP input buffer for the documented length.
+    unsafe { winhttp_ext::hle_send(h_websocket as usize, e_buffer_type, pv_buffer, dw_buffer_length) }
 });
 
 b15_abi_fn!(pub hle_winhttp_websocket_receive(
-    _h_websocket: *mut c_void,
-    _pv_buffer: *mut c_void,
-    _dw_buffer_length: u32,
+    h_websocket: *mut c_void,
+    pv_buffer: *mut c_void,
+    dw_buffer_length: u32,
     pdw_bytes_read: *mut u32,
-    _pe_buffer_type: *mut u32,
+    pe_buffer_type: *mut u32,
 ) -> u32 {
-    if is_valid_mut_ptr(pdw_bytes_read) {
-        unsafe { ptr::write_unaligned(pdw_bytes_read, 0) };
+    // SAFETY: The caller supplies the writable buffer and outputs required by WinHTTP.
+    unsafe {
+        winhttp_ext::hle_receive(
+            h_websocket as usize,
+            pv_buffer,
+            dw_buffer_length,
+            pdw_bytes_read,
+            pe_buffer_type,
+        )
     }
-    ERROR_NETWORK_UNREACHABLE
 });
 
 b15_abi_fn!(pub hle_winhttp_websocket_shutdown(
-    _h_websocket: *mut c_void,
-    _us_status: u16,
-    _pv_reason: *const c_void,
-    _dw_reason_length: u32,
+    h_websocket: *mut c_void,
+    us_status: u16,
+    pv_reason: *const c_void,
+    dw_reason_length: u32,
 ) -> u32 {
-    ERROR_SUCCESS
+    // SAFETY: The caller supplies the WinHTTP reason buffer for the documented length.
+    unsafe { winhttp_ext::hle_shutdown(h_websocket as usize, us_status, pv_reason, dw_reason_length) }
 });
 
 // ---- wlanapi.dll ----
@@ -703,16 +712,13 @@ pub fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         ("usp10.dll", "ScriptStringOut") => hle_script_string_out as *const () as usize,
         ("usp10.dll", "ScriptStringCPtoX") => hle_script_string_cp_to_x as *const () as usize,
         ("usp10.dll", "ScriptString_pSize") => hle_script_string_p_size as *const () as usize,
-        ("winhttp.dll", "WinHttpWebSocketCompleteUpgrade") => {
-            hle_winhttp_websocket_complete_upgrade as *const () as usize
-        }
-        ("winhttp.dll", "WinHttpWebSocketSend") => hle_winhttp_websocket_send as *const () as usize,
-        ("winhttp.dll", "WinHttpWebSocketReceive") => {
-            hle_winhttp_websocket_receive as *const () as usize
-        }
-        ("winhttp.dll", "WinHttpWebSocketShutdown") => {
-            hle_winhttp_websocket_shutdown as *const () as usize
-        }
+        (
+            "winhttp.dll",
+            "WinHttpWebSocketCompleteUpgrade"
+            | "WinHttpWebSocketSend"
+            | "WinHttpWebSocketReceive"
+            | "WinHttpWebSocketShutdown",
+        ) => return winhttp_ext::lookup_export(sym),
         ("wlanapi.dll", "WlanGetProfile") => hle_wlan_get_profile as *const () as usize,
         ("wlanapi.dll", "WlanGetProfileList") => hle_wlan_get_profile_list as *const () as usize,
         ("ucrtbase.dll", "labs") => hle_labs as *const () as usize,
@@ -728,7 +734,7 @@ pub fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::win64_os_ext::lookup_win64_os_export;
+    use crate::win64_os_ext::{lock_global_os_ext_for_test, lookup_win64_os_export};
 
     #[test]
     fn entry358_lookup_covers_all_batch15_exports() {
@@ -793,15 +799,23 @@ mod tests {
                 Some(ImportResolution::HleImplemented),
                 "classify {dll}!{sym}"
             );
-            assert!(
-                lookup_win64_os_export(dll, sym).is_some(),
-                "global lookup {dll}!{sym}"
-            );
+            let global_address = lookup_win64_os_export(dll, sym);
+            assert!(global_address.is_some(), "global lookup {dll}!{sym}");
+            if dll == "winhttp.dll" {
+                let canonical = winhttp_ext::lookup_export(sym).expect("canonical WinHTTP export");
+                assert_eq!(
+                    lookup_export(dll, sym),
+                    Some(canonical),
+                    "batch15 lookup {dll}!{sym}"
+                );
+                assert_eq!(global_address, Some(canonical), "global lookup {dll}!{sym}");
+            }
         }
     }
 
     #[test]
     fn entry358_batch15_exports_behave_safely() {
+        let _os_ext_guard = lock_global_os_ext_for_test();
         unsafe {
             let mut state = 9i32;
             assert_eq!(
@@ -905,20 +919,17 @@ mod tests {
             assert!(hle_script_string_p_size(ptr::null_mut()).is_null());
 
             let mut read = 9u32;
-            assert_eq!(
-                hle_winhttp_websocket_receive(
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                    &mut read,
-                    ptr::null_mut()
-                ),
-                ERROR_NETWORK_UNREACHABLE
+            let receive = hle_winhttp_websocket_receive(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                &mut read,
+                ptr::null_mut(),
             );
-            assert_eq!(read, 0);
+            let shutdown = hle_winhttp_websocket_shutdown(ptr::null_mut(), 1000, ptr::null(), 0);
             assert_eq!(
-                hle_winhttp_websocket_shutdown(ptr::null_mut(), 1000, ptr::null(), 0),
-                0
+                (receive, read, shutdown),
+                (ERROR_INVALID_HANDLE, 9, ERROR_INVALID_HANDLE)
             );
 
             let mut xml = 1usize as *mut u16;
