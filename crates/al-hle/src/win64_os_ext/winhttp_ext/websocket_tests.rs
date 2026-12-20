@@ -960,7 +960,11 @@ fn aeg_f4_local_invalid_shutdown_length_allows_immediate_retry() {
         check_shutdown_reason(secure, &reason[..123], |ws, socket| {
             let invalid = ws.end(socket, NORMAL_CLOSURE, &reason, true);
             let retry = ws.end(socket, NORMAL_CLOSURE, &reason[..123], true);
-            assert_eq!((invalid, retry), (ERROR_INVALID_PARAMETER, 0), "TLS={secure}");
+            assert_eq!(
+                (invalid, retry),
+                (ERROR_INVALID_PARAMETER, 0),
+                "TLS={secure}"
+            );
         });
     }
 }
@@ -1364,6 +1368,209 @@ fn aeg_f3_shutdown_ignores_zero_close_timeout() {
             (0, Ok(true)),
             "secure={secure}, close timeout={close_ms:?}"
         );
+    }
+}
+
+#[test]
+fn aeg_f3_shutdown_keeps_receive_open_at_each_close_timeout() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        for close_ms in [None, Some(0), Some(5), Some(80)] {
+            let (send_reply, reply_allowed) = mpsc::channel();
+            let server = peer(secure, b"", move |mut wire| {
+                wire.expect_frame(0x88, b"\x03\xE8");
+                reply_allowed.recv_timeout(SERVER_TIMEOUT).unwrap();
+                wire.send(b"\x81\x02Hi\x88\x04\x03\xE9ok");
+                wire.eof();
+            });
+            let socket = upgrade(http, ws, server.address.port(), secure);
+            configure_close_timeout(http, socket, close_ms);
+            if let Some(ms) = close_ms.filter(|ms| *ms != 0) {
+                // Force the write to outlast the Close option without exhausting its send budget.
+                transport::before_next_wire_write_for_test(move || {
+                    let until = Instant::now() + Duration::from_millis(ms.into());
+                    while let Some(wait) = until.checked_duration_since(Instant::now()) {
+                        thread::park_timeout(wait);
+                    }
+                });
+            }
+            assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
+            assert_eq!(
+                ws.send_data(socket, TEXT, b"after shutdown"),
+                INVALID_OPERATION
+            );
+            send_reply.send(()).unwrap();
+            ws.expect(socket, 2, TEXT, b"Hi");
+            ws.expect(socket, 8, CLOSE, b"");
+            let mut reason = [0; 2];
+            assert_eq!(ws.query_reason(socket, &mut reason), (0, 1001, 2));
+            assert_eq!(reason, *b"ok");
+            assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+            server.finish();
+            assert_eq!(state().open_handle_count(), 1);
+            http.release(socket);
+            ws.expect_receive_error(socket, ERROR_INVALID_HANDLE);
+            assert_eq!(state().open_handle_count(), 0);
+        }
+    }
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags#winhttp_option_web_socket_close_timeout
+fn configure_close_timeout(http: Http, socket: usize, close_ms: Option<u32>) {
+    let mut configured = SENTINEL;
+    let mut size = 4;
+    // SAFETY: The timeout and query outputs refer to valid DWORDs.
+    unsafe {
+        if let Some(value) = close_ms {
+            assert_eq!(
+                (http.set_option)(socket, CLOSE_TIMEOUT_OPTION, (&raw const value).cast(), 4),
+                1
+            );
+        }
+        assert_eq!(
+            (http.query_option)(
+                socket,
+                CLOSE_TIMEOUT_OPTION,
+                (&raw mut configured).cast(),
+                &mut size,
+            ),
+            1
+        );
+    }
+    assert_eq!((configured, size), (close_ms.unwrap_or(10_000), 4));
+}
+
+#[test]
+fn aeg_f3_close_accepts_peer_close_at_each_timeout() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    const REPLY: &[u8] = b"\x88\x04\x03\xE9ok";
+    for secure in [false, true] {
+        for close_ms in [None, Some(0), Some(5), Some(80)] {
+            let first = if close_ms.is_some() { REPLY } else { b"" };
+            let server = peer(secure, first, move |mut wire| {
+                wire.expect_frame(0x88, b"\x03\xE8");
+                if close_ms.is_none() {
+                    wire.send(REPLY);
+                }
+                wire.eof();
+            });
+            let socket = upgrade(http, ws, server.address.port(), secure);
+            if close_ms.is_some() {
+                // The peer Close is already observed, even when the wait budget is zero.
+                ws.expect(socket, 8, CLOSE, b"");
+            }
+            configure_close_timeout(http, socket, close_ms);
+            assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+            let mut reason = [0; 2];
+            assert_eq!(ws.query_reason(socket, &mut reason), (0, 1001, 2));
+            assert_eq!(reason, *b"ok");
+            server.finish();
+            http.release(socket);
+            assert_eq!(state().open_handle_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn aeg_f3_close_sends_before_timing_out_with_silent_peer() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        for close_ms in [0, 5, 80] {
+            let server = peer(secure, b"", |mut wire| {
+                wire.expect_frame(0x88, b"\x03\xE8");
+                wire.eof();
+            });
+            let socket = upgrade(http, ws, server.address.port(), secure);
+            configure_close_timeout(http, socket, Some(close_ms));
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketclose
+            let started = Instant::now();
+            assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), TIMEOUT);
+            assert!(started.elapsed() >= Duration::from_millis(close_ms.into()));
+            server.finish();
+            assert_eq!(
+                ws.query_reason(socket, &mut []),
+                (INVALID_OPERATION, u16::MAX, SENTINEL)
+            );
+            assert_eq!(state().open_handle_count(), 1);
+            http.release(socket);
+            assert_eq!(state().open_handle_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn aeg_f3_shutdown_writer_uses_finite_request_send_timeout() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let send_ms = 80;
+    for secure in [false, true] {
+        let server = peer(secure, b"", Wire::eof);
+        let request = http.request(server.address.port(), secure);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
+        // SAFETY: SetTimeouts takes an opaque request handle and integer timeouts.
+        assert_eq!(
+            unsafe { (http.set_timeouts)(request.request, 2000, 2000, send_ms, 2000) },
+            1
+        );
+        http.exchange(request.request);
+        let socket = ws.upgrade(request.request);
+        http.release_parent_handles(request);
+        configure_close_timeout(http, socket, Some(0));
+        let internal = state().websocket(socket).unwrap();
+        let (sent, result) = mpsc::channel();
+        thread::scope(|scope| {
+            let writer = internal.hold_transport_writer_for_test();
+            scope.spawn(move || {
+                let started = Instant::now();
+                let code = ws.end(socket, NORMAL_CLOSURE, b"", true);
+                sent.send((code, started.elapsed())).unwrap();
+            });
+            let while_blocked = result.recv_timeout(SERVER_TIMEOUT);
+            drop(writer);
+            let (code, elapsed) = while_blocked.expect("shutdown must finish while writer is held");
+            assert_eq!(code, TIMEOUT);
+            assert!(
+                elapsed >= Duration::from_millis(send_ms as u64),
+                "{elapsed:?}"
+            );
+        });
+        server.finish();
+        http.release(socket);
+        assert_eq!(state().open_handle_count(), 0);
+    }
+}
+
+#[test]
+fn aeg_f3_release_cancels_an_active_shutdown_write() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    for secure in [false, true] {
+        let server = peer(secure, b"", Wire::eof);
+        let socket = upgrade(http, ws, server.address.port(), secure);
+        configure_close_timeout(http, socket, Some(0));
+        let (entered, wait_for_write) = mpsc::channel();
+        let (release, wait_for_release) = mpsc::channel();
+        thread::scope(|scope| {
+            let shutdown = scope.spawn(move || {
+                transport::before_next_wire_write_for_test(move || {
+                    entered.send(()).unwrap();
+                    wait_for_release.recv_timeout(SERVER_TIMEOUT).unwrap();
+                });
+                ws.end(socket, NORMAL_CLOSURE, b"", true)
+            });
+            let blocked = wait_for_write.recv_timeout(SERVER_TIMEOUT);
+            http.release(socket);
+            let released = release.send(());
+            assert_eq!(blocked, Ok(()));
+            released.unwrap();
+            assert_eq!(shutdown.join().unwrap(), CANCELLED);
+        });
+        server.finish();
+        ws.expect_receive_error(socket, ERROR_INVALID_HANDLE);
+        assert_eq!(state().open_handle_count(), 0);
     }
 }
 
