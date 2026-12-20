@@ -11,7 +11,8 @@
 //! 16 waiting writes and 16 KiB of queued wire bytes in total, including TLS
 //! overhead. Exceeding either queue limit closes the connection. In the absence
 //! of cancellation, a Receive that encounters overflow returns
-//! `ERROR_WINHTTP_CONNECTION_ERROR` (12030).
+//! `ERROR_WINHTTP_CONNECTION_ERROR` (12030). The call trace identifies local
+//! queue overflow with `transport_failure=control_queue_full`.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/
 
 use super::{
@@ -658,7 +659,7 @@ impl WinHttpState {
         symbol: &str,
         detail: String,
         error: u32,
-        protocol_failure: Option<&'static str>,
+        failure_field: Option<(&'static str, &'static str)>,
     ) {
         let attached = self
             .attached_recorder
@@ -673,11 +674,8 @@ impl WinHttpState {
                 "error_code".to_owned(),
                 TelemetryValue::U64(u64::from(error)),
             );
-            if let Some(category) = protocol_failure {
-                fields.insert(
-                    "protocol_failure".to_owned(),
-                    TelemetryValue::Str(category.to_owned()),
-                );
+            if let Some((field, category)) = failure_field {
+                fields.insert(field.to_owned(), TelemetryValue::Str(category.to_owned()));
             }
             rec.emit_event(SubsystemDomain::Hle, "hle.winhttp", None, detail, fields);
         }

@@ -116,6 +116,17 @@ pub(super) struct Transport {
 }
 
 #[derive(Debug)]
+pub(super) struct ControlQueueFull;
+
+impl std::fmt::Display for ControlQueueFull {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WinHTTP control output queue full")
+    }
+}
+
+impl std::error::Error for ControlQueueFull {}
+
+#[derive(Debug)]
 struct TlsFailure(Tls13Error);
 
 impl std::fmt::Display for TlsFailure {
@@ -380,7 +391,7 @@ impl Transport {
                 {
                     let _ = self.shutdown();
                     pending.clear();
-                    return Err(io::Error::other("WinHTTP control output queue full"));
+                    return Err(io::Error::other(ControlQueueFull));
                 }
                 pending.push_back(ControlWrite { wire, deadline });
                 return Ok(());

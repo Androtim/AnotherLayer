@@ -1234,9 +1234,22 @@ fn receive_during_application_write(secure: bool, ping: bool) {
 #[test]
 fn ws_and_wss_control_during_write_overflow_returns_connection_error() {
     const OBSERVATION: Duration = Duration::from_secs(1);
+    const RECEIVE: &str = "WinHttpWebSocketReceive";
+    const SEND: &str = "WinHttpWebSocketSend";
 
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
+    let recorder = Arc::new(FlightRecorder::new(ProvenanceMetadata::new(
+        "winhttp-websocket-control-overflow-test",
+        "AnotherLayer",
+        "dev",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    )));
+    state().attach_recorder(Arc::clone(&recorder));
+
+    let mut expected = Vec::new();
     for secure in [false, true] {
         let (writer_at_socket, wait_for_writer) = mpsc::channel();
         let (peer_eof, wait_for_eof) = mpsc::channel();
@@ -1280,6 +1293,41 @@ fn ws_and_wss_control_during_write_overflow_returns_connection_error() {
         assert_eq!(peer_closed, Ok(()), "peer EOF before Send resumes");
         released.unwrap();
         assert_eq!(sent.unwrap(), CONNECTION_ERROR);
+        // Receive returns before releasing Send, so its event must come first.
+        expected.extend([(RECEIVE, socket), (SEND, socket)]);
+    }
+
+    let events = recorder.events();
+    let actual: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "hle.winhttp"
+                && matches!(
+                    event.fields.get("symbol"),
+                    Some(TelemetryValue::Str(symbol)) if matches!(symbol.as_str(), RECEIVE | SEND)
+                )
+        })
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (event, (symbol, socket)) in actual.into_iter().zip(expected) {
+        assert_eq!(
+            event.message,
+            format!("{symbol}(socket=0x{socket:x}) -> {CONNECTION_ERROR}")
+        );
+        let mut fields = BTreeMap::from([
+            ("symbol".to_owned(), TelemetryValue::Str(symbol.to_owned())),
+            (
+                "error_code".to_owned(),
+                TelemetryValue::U64(CONNECTION_ERROR.into()),
+            ),
+        ]);
+        if symbol == RECEIVE {
+            fields.insert(
+                "transport_failure".to_owned(),
+                TelemetryValue::Str("control_queue_full".to_owned()),
+            );
+        }
+        assert_eq!(event.fields, fields, "{symbol} on socket 0x{socket:x}");
     }
 }
 
