@@ -1,0 +1,71 @@
+{
+  "entry": 333,
+  "milestone": "Phase 2",
+  "title": "Audit and harden DXIL SM 6.6 bindless dynamic resources, Ray-Tracing/RayQuery, Mesh/Amplification shaders, and add 3,200 deterministic fuzz cases",
+  "branch": "entry333-shader-sm66-dynamic-resources-rt-mesh-fuzz",
+  "base_commit": "8f76d78",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry333_shader_sm66_dynamic_resources_rt_mesh_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "Mesh Shading (SPV_EXT_mesh_shader)",
+      "issue": "SV_CullPrimitive output variable emitted BuiltIn CullPrimitiveEXT without PerPrimitiveEXT decoration, violating Vulkan VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038.",
+      "fix": "Emitted OpDecorate PerPrimitiveEXT (5271) on the CullPrimitiveEXT output variable."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "SM 6.6 Bindless Dynamic Resources",
+      "issue": "BindlessHeapResKind::from_resource_properties_word0 mapped DXIL ResourceKind::RTAccelerationStructure (16) to Unknown, allowing annotated TLAS handles to fall through into texture heap classification and load_image_handle.",
+      "fix": "Added BindlessHeapResKind::AccelerationStructure for kind 16, excluded it from load_image_handle, and tracked annotated_sources so raw handles consumed by annotateHandle do not falsely trigger uses_tex."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "SM 6.6 Bindless Dynamic Resources",
+      "issue": "detect_bindless_usage_in_func did a single block-order pass that missed out-of-order annotateHandle chains and Phi/Select handle merges, routed getDimensions(CBuffer) to uses_tex, and routed atomicBinOp/atomicCompareExchange on StorageImage to uses_buf.",
+      "fix": "Converted handle tracking to a bounded fixed-point loop propagating through annotateHandle, Select, and Phi (OR-ing non_uniform across merged paths), mapped getDimensions on CBuffer to uses_buf/uses_cbuf, and mapped atomics on StorageImage to uses_storage_img."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "area": "DXR 1.1 RayQuery (SPV_KHR_ray_query)",
+      "issue": "spv_opt lacked 14 of the 17 OpRayQueryGet*KHR opcodes (6016, 6017, 6019..=6023, 6026..=6032) in result_id(), type_id(), and visit_used_ids_mut(), risking dead-code elimination of live operands and skipped ID remapping; OP_RAY_QUERY_TERMINATE_KHR was missing from the side-effecting op list and OP_REPORT_INTERSECTION_KHR from is_local_memory_barrier_or_call.",
+      "fix": "Added all 14 missing opcode constants, wired all 17 getters into result_id(), type_id(), visit_used_ids_mut(), and the spec audit test, and added OP_RAY_QUERY_TERMINATE_KHR and OP_REPORT_INTERSECTION_KHR to the optimizer side-effect guards."
+    },
+    {
+      "file": "crates/al-shader/src/spirv.rs",
+      "area": "SPIR-V Structural Validator",
+      "issue": "validate_spirv did not enforce PerPrimitiveEXT on CullPrimitiveEXT in MeshEXT or exact operand counts for OpTraceRayKHR (11) and OpReportIntersectionKHR (4).",
+      "fix": "Added VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038 enforcement and strict operand count checks for OpTraceRayKHR and OpReportIntersectionKHR."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 3200,
+    "breakdown": {
+      "malformed_dxil_bitcode_and_containers": 1100,
+      "malformed_dxbc_containers_and_sm5": 1100,
+      "malformed_and_sm66_rt_mesh_hlsl_inputs": 1000
+    },
+    "targeted_new_tests": [
+      "dxil::tests::sm66_dxr_tests::entry333_bindless_rt_accel_struct_and_phi_select_cbuf_storage_img_hardening",
+      "dxil::tests::sm66_dxr_tests::entry333_ray_query_all_17_getters_survive_spv_opt_and_trace_ray_validation",
+      "dxil::tests::mesh_sm66_tests::entry333_mesh_cull_primitive_requires_and_emits_per_primitive_ext",
+      "entry333_deterministic_3200_dxil_dxbc_hlsl_fuzz"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 284,
+      "al_shader_integration": 12,
+      "total_passed": 296,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader (WSL, CARGO_TARGET_DIR=/tmp/al-wsl-shader, CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0)",
+      "cargo run -p xtask -- policy",
+      "cargo run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

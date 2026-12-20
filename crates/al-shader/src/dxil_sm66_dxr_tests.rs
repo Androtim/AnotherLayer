@@ -1010,4 +1010,407 @@ fn entry282_unannotated_heap_texture_store_infers_storage_image() {
     assert!(!info.uses_tex);
 }
 
+#[test]
+fn entry333_bindless_rt_accel_struct_and_phi_select_cbuf_storage_img_hardening() {
+    let mk_int = |ty: usize, v: u64| LlvmValue {
+        ty,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty,
+            val: LlvmConstant::Int(v),
+        },
+    };
+    let mk_props = |w0_id: usize, w1_id: usize| LlvmValue {
+        ty: 10,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: 10,
+            val: LlvmConstant::Aggregate(vec![w0_id, w1_id]),
+        },
+    };
+
+    // Case 1: ResourceKind::RTAccelerationStructure (16) must not be classified as Texture.
+    let mut vals_as = vec![
+        mk_int(2, u64::from(DXOP_CREATE_HANDLE_FROM_HEAP)), // 0
+        mk_int(2, u64::from(DXOP_ANNOTATE_HANDLE)),         // 1
+        mk_int(2, 0),                                       // 2
+        mk_int(2, 16),                                      // 3: RTAccelerationStructure
+        mk_int(3, 0),                                       // 4: i1 0
+        mk_int(3, 1),                                       // 5: i1 1 (non-uniform)
+    ];
+    vals_as.push(mk_props(3, 2)); // 6
+    let h_raw = vals_as.len();
+    vals_as.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_ann = vals_as.len();
+    vals_as.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    assert_eq!(
+        BindlessHeapResKind::from_resource_properties_word0(16),
+        BindlessHeapResKind::AccelerationStructure
+    );
+    let fn_as = ParsedFunction {
+        fn_val_id: 0,
+        fn_ty: 0,
+        name: "as_only".to_owned(),
+        values: vals_as,
+        blocks: vec![vec![
+            IrInstruction::Call {
+                res_id: Some(h_raw),
+                ret_ty: 5,
+                callee_id: 0,
+                callee_name: "dx.op.createHandleFromHeap".to_owned(),
+                args: vec![0, 2, 4, 5],
+            },
+            IrInstruction::Call {
+                res_id: Some(h_ann),
+                ret_ty: 5,
+                callee_id: 0,
+                callee_name: "dx.op.annotateHandle".to_owned(),
+                args: vec![1, h_raw, 6],
+            },
+            IrInstruction::Ret { val: None },
+        ]],
+    };
+    let info_as = detect_bindless_usage_in_func(Some(&fn_as));
+    assert!(!info_as.uses_tex);
+    assert!(!info_as.non_uniform_tex_or_smp);
+
+    // Case 2: Out-of-order annotateHandle + Phi/Select merge preserves non-uniform flag and
+    // getDimensions(cbuf) / atomicBinOp(storageImage) route to the right descriptor arrays.
+    let mut vals = vec![
+        mk_int(2, u64::from(DXOP_CREATE_HANDLE_FROM_HEAP)), // 0
+        mk_int(2, u64::from(DXOP_ANNOTATE_HANDLE)),         // 1
+        mk_int(2, u64::from(DXOP_GET_DIMENSIONS)),          // 2
+        mk_int(2, u64::from(DXOP_ATOMIC_BINOP)),            // 3
+        mk_int(2, 0),                                       // 4
+        mk_int(2, 13),                                      // 5: CBuffer
+        mk_int(2, u64::from(2 | DXIL_RP_FLAG_IS_UAV)),      // 6: RWTexture2D
+        mk_int(3, 0),                                       // 7: i1 0 (uniform)
+        mk_int(3, 1),                                       // 8: i1 1 (non-uniform)
+    ];
+    vals.push(mk_props(5, 4)); // 9: cbuf props
+    vals.push(mk_props(6, 4)); // 10: rwtex props
+    let h_u_cb = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_nu_cb = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_sel_cb = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_ann_cb = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_rw_raw = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_rw_phi = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+    let h_rw_ann = vals.len();
+    vals.push(LlvmValue { ty: 5, name: None, kind: LlvmValueKind::Inst { ty: 5 } });
+
+    let fn_mixed = ParsedFunction {
+        fn_val_id: 0,
+        fn_ty: 0,
+        name: "mixed_cfg".to_owned(),
+        values: vals,
+        blocks: vec![
+            // Deliberately place annotateHandle in block 0 before definitions in block 1.
+            vec![
+                IrInstruction::Call {
+                    res_id: Some(h_ann_cb),
+                    ret_ty: 5,
+                    callee_id: 0,
+                    callee_name: "dx.op.annotateHandle".to_owned(),
+                    args: vec![1, h_sel_cb, 9],
+                },
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.getDimensions".to_owned(),
+                    args: vec![2, h_ann_cb, 4],
+                },
+                IrInstruction::Call {
+                    res_id: Some(h_rw_ann),
+                    ret_ty: 5,
+                    callee_id: 0,
+                    callee_name: "dx.op.annotateHandle".to_owned(),
+                    args: vec![1, h_rw_phi, 10],
+                },
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.atomicBinOp".to_owned(),
+                    args: vec![3, h_rw_ann, 4, 4, 4, 4, 4],
+                },
+                IrInstruction::Ret { val: None },
+            ],
+            vec![
+                IrInstruction::Call {
+                    res_id: Some(h_u_cb),
+                    ret_ty: 5,
+                    callee_id: 0,
+                    callee_name: "dx.op.createHandleFromHeap".to_owned(),
+                    args: vec![0, 4, 7, 7],
+                },
+                IrInstruction::Call {
+                    res_id: Some(h_nu_cb),
+                    ret_ty: 5,
+                    callee_id: 0,
+                    callee_name: "dx.op.createHandleFromHeap".to_owned(),
+                    args: vec![0, 4, 7, 8],
+                },
+                IrInstruction::Select {
+                    res_id: h_sel_cb,
+                    ty: 5,
+                    cond: 8,
+                    t_val: h_u_cb,
+                    f_val: h_nu_cb,
+                },
+                IrInstruction::Call {
+                    res_id: Some(h_rw_raw),
+                    ret_ty: 5,
+                    callee_id: 0,
+                    callee_name: "dx.op.createHandleFromHeap".to_owned(),
+                    args: vec![0, 4, 7, 8],
+                },
+                IrInstruction::Phi {
+                    res_id: h_rw_phi,
+                    ty: 5,
+                    incoming: vec![(h_rw_raw, 1)],
+                },
+                IrInstruction::Ret { val: None },
+            ],
+        ],
+    };
+    let info_mixed = detect_bindless_usage_in_func(Some(&fn_mixed));
+    assert!(info_mixed.uses_cbuf);
+    assert!(info_mixed.non_uniform_cbuf);
+    assert!(info_mixed.uses_buf);
+    assert!(info_mixed.non_uniform_buf);
+    assert!(info_mixed.uses_storage_img);
+    assert!(info_mixed.non_uniform_storage_img);
+    assert!(!info_mixed.uses_tex);
+}
+
+#[test]
+fn entry333_ray_query_all_17_getters_survive_spv_opt_and_trace_ray_validation() {
+    let mut spv = SpvEmitter::new();
+    spv.cap(CAP_SHADER);
+    spv.cap(CAP_RAY_QUERY_KHR);
+    spv.ext("SPV_KHR_ray_query");
+    let t_void = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_VOID, &[t_void]);
+    let t_bool = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_BOOL, &[t_bool]);
+    let t_u32 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_INT, &[t_u32, 32, 0]);
+    let t_f32 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_FLOAT, &[t_f32, 32]);
+    let t_v2f32 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
+    let t_v3f32 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_VECTOR, &[t_v3f32, t_f32, 3]);
+    let t_mat4x3 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_MATRIX, &[t_mat4x3, t_v3f32, 4]);
+    let t_rq = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_RAY_QUERY_KHR, &[t_rq]);
+    let t_as = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[t_as]);
+    let ptr_as = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_POINTER, &[ptr_as, SC_UNIFORM_CONSTANT, t_as]);
+    let v_as = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_VARIABLE, &[ptr_as, v_as, SC_UNIFORM_CONSTANT]);
+    spv.dec(v_as, DEC_DESCRIPTOR_SET, &[0]);
+    spv.dec(v_as, DEC_BINDING, &[0]);
+
+    let t_arr = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_RUNTIME_ARRAY, &[t_arr, t_u32]);
+    spv.dec(t_arr, DEC_ARRAY_STRIDE, &[4]);
+    let t_ssbo = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_STRUCT, &[t_ssbo, t_arr]);
+    spv.dec(t_ssbo, DEC_BLOCK, &[]);
+    spv.member_dec(t_ssbo, 0, DEC_OFFSET, &[0]);
+    let ptr_ssbo = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_POINTER, &[ptr_ssbo, SC_STORAGE_BUFFER, t_ssbo]);
+    let ptr_ssbo_u32 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_POINTER, &[ptr_ssbo_u32, SC_STORAGE_BUFFER, t_u32]);
+    let v_out = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_VARIABLE, &[ptr_ssbo, v_out, SC_STORAGE_BUFFER]);
+    spv.dec(v_out, DEC_DESCRIPTOR_SET, &[0]);
+    spv.dec(v_out, DEC_BINDING, &[1]);
+
+    let ptr_rq = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_POINTER, &[ptr_rq, SC_FUNCTION, t_rq]);
+    let c0 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT, &[t_u32, c0, 0]);
+    let c1 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT, &[t_u32, c1, 1]);
+    let c_ff = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT, &[t_u32, c_ff, 0xFF]);
+    let c_f0 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT, &[t_f32, c_f0, 0.0f32.to_bits()]);
+    let c_f1 = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT, &[t_f32, c_f1, 1.0f32.to_bits()]);
+    let c_v3_z = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_CONSTANT_COMPOSITE, &[t_v3f32, c_v3_z, c_f0, c_f0, c_f1]);
+    let t_fn = spv.alloc();
+    SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_FUNCTION, &[t_fn, t_void]);
+
+    let main_id = spv.alloc();
+    let entry_lbl = spv.alloc();
+    let rq_var = spv.alloc();
+    SpvEmitter::inst(&mut spv.entry_points, OP_ENTRY_POINT, &[EXEC_MODEL_GL_COMPUTE, main_id, u32::from_le_bytes(*b"main"), 0, v_as, v_out]);
+    SpvEmitter::inst(&mut spv.exec_modes, OP_EXECUTION_MODE, &[main_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+    SpvEmitter::inst(&mut spv.body, OP_FUNCTION, &[t_void, main_id, 0, t_fn]);
+    SpvEmitter::inst(&mut spv.body, OP_LABEL, &[entry_lbl]);
+    SpvEmitter::inst(&mut spv.body, OP_VARIABLE, &[ptr_rq, rq_var, SC_FUNCTION]);
+    let as_val = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_LOAD, &[t_as, as_val, v_as]);
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_INITIALIZE_KHR, &[rq_var, as_val, c0, c_ff, c_v3_z, c_f0, c_v3_z, c_f1]);
+    let _proc = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_PROCEED_KHR, &[t_bool, _proc, rq_var]);
+
+    // Call all 17 OpRayQueryGet*KHR opcodes (6016..=6032) and accumulate into SSBO word 0.
+    let mut acc = c0;
+    let mut add_u32 = |spv: &mut SpvEmitter, v: u32| {
+        let next = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, OP_I_ADD, &[t_u32, next, acc, v]);
+        acc = next;
+    };
+    let r_tmin = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_RAY_TMIN_KHR, &[t_f32, r_tmin, rq_var]);
+    let r_tmin_u = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_BITCAST, &[t_u32, r_tmin_u, r_tmin]);
+    add_u32(&mut spv, r_tmin_u);
+    let r_flags = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_RAY_FLAGS_KHR, &[t_u32, r_flags, rq_var]);
+    add_u32(&mut spv, r_flags);
+    let r_t = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_INTERSECTION_T_KHR, &[t_f32, r_t, rq_var, c1]);
+    let r_t_u = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_BITCAST, &[t_u32, r_t_u, r_t]);
+    add_u32(&mut spv, r_t_u);
+    for op in [
+        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR,
+    ] {
+        let r = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, op, &[t_u32, r, rq_var, c1]);
+        add_u32(&mut spv, r);
+    }
+    let r_bary = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, &[t_v2f32, r_bary, rq_var, c1]);
+    let r_bary_x = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_COMPOSITE_EXTRACT, &[t_f32, r_bary_x, r_bary, 0]);
+    let r_bary_u = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_BITCAST, &[t_u32, r_bary_u, r_bary_x]);
+    add_u32(&mut spv, r_bary_u);
+    let r_ff = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, &[t_bool, r_ff, rq_var, c1]);
+    let r_ff_u = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_SELECT, &[t_u32, r_ff_u, r_ff, c1, c0]);
+    add_u32(&mut spv, r_ff_u);
+    let r_aabb = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR, &[t_bool, r_aabb, rq_var]);
+    let r_aabb_u = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_SELECT, &[t_u32, r_aabb_u, r_aabb, c1, c0]);
+    add_u32(&mut spv, r_aabb_u);
+    for (op, has_isec) in [
+        (OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR, true),
+        (OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR, true),
+        (OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR, false),
+        (OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR, false),
+    ] {
+        let rv = spv.alloc();
+        if has_isec {
+            SpvEmitter::inst(&mut spv.body, op, &[t_v3f32, rv, rq_var, c1]);
+        } else {
+            SpvEmitter::inst(&mut spv.body, op, &[t_v3f32, rv, rq_var]);
+        }
+        let rs = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, OP_COMPOSITE_EXTRACT, &[t_f32, rs, rv, 0]);
+        let ru = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, OP_BITCAST, &[t_u32, ru, rs]);
+        add_u32(&mut spv, ru);
+    }
+    for op in [
+        OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR,
+        OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR,
+    ] {
+        let rm = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, op, &[t_mat4x3, rm, rq_var, c1]);
+        let rs = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, OP_COMPOSITE_EXTRACT, &[t_f32, rs, rm, 0, 0]);
+        let ru = spv.alloc();
+        SpvEmitter::inst(&mut spv.body, OP_BITCAST, &[t_u32, ru, rs]);
+        add_u32(&mut spv, ru);
+    }
+    SpvEmitter::inst(&mut spv.body, OP_RAY_QUERY_TERMINATE_KHR, &[rq_var]);
+    let out_ptr = spv.alloc();
+    SpvEmitter::inst(&mut spv.body, OP_ACCESS_CHAIN, &[ptr_ssbo_u32, out_ptr, v_out, c0, c0]);
+    SpvEmitter::inst(&mut spv.body, OP_STORE, &[out_ptr, acc]);
+    SpvEmitter::inst(&mut spv.body, OP_RETURN, &[]);
+    SpvEmitter::inst(&mut spv.body, OP_FUNCTION_END, &[]);
+
+    let words = spv.finish();
+    validate_spirv(&words).expect("pre-opt all-17 RayQuery getters SPIR-V");
+    let (opt, _stats) = crate::spv_opt::optimize_spirv_with_stats(words)
+        .expect("spv_opt must handle all 17 RayQuery getters");
+    validate_spirv(&opt).expect("post-opt all-17 RayQuery getters SPIR-V");
+    let opt_insts = decode_spv_insts(&opt);
+    for op in 6016u16..=6032u16 {
+        assert!(
+            opt_insts.iter().any(|(o, _)| *o == op),
+            "expected RayQuery getter opcode {op} to survive spv_opt"
+        );
+    }
+    assert!(opt_insts.iter().any(|(o, _)| *o == OP_RAY_QUERY_TERMINATE_KHR));
+
+    // Validate OpTraceRayKHR operand count check (reject 10 operands instead of 11).
+    let mut bad_tr = SpvEmitter::new();
+    bad_tr.cap(CAP_SHADER);
+    bad_tr.cap(CAP_RAY_TRACING_KHR);
+    bad_tr.ext("SPV_KHR_ray_tracing");
+    let v = bad_tr.alloc();
+    SpvEmitter::inst(&mut bad_tr.types_globals, OP_TYPE_VOID, &[v]);
+    let u = bad_tr.alloc();
+    SpvEmitter::inst(&mut bad_tr.types_globals, OP_TYPE_INT, &[u, 32, 0]);
+    let c = bad_tr.alloc();
+    SpvEmitter::inst(&mut bad_tr.types_globals, OP_CONSTANT, &[u, c, 0]);
+    let tf = bad_tr.alloc();
+    SpvEmitter::inst(&mut bad_tr.types_globals, OP_TYPE_FUNCTION, &[tf, v]);
+    let fn_id = bad_tr.alloc();
+    let lb = bad_tr.alloc();
+    SpvEmitter::inst(&mut bad_tr.entry_points, OP_ENTRY_POINT, &[EXEC_MODEL_RAY_GENERATION_KHR, fn_id, u32::from_le_bytes(*b"main"), 0]);
+    SpvEmitter::inst(&mut bad_tr.body, OP_FUNCTION, &[v, fn_id, 0, tf]);
+    SpvEmitter::inst(&mut bad_tr.body, OP_LABEL, &[lb]);
+    SpvEmitter::inst(&mut bad_tr.body, OP_TRACE_RAY_KHR, &[c, c, c, c, c, c, c, c, c, c]);
+    SpvEmitter::inst(&mut bad_tr.body, OP_RETURN, &[]);
+    SpvEmitter::inst(&mut bad_tr.body, OP_FUNCTION_END, &[]);
+    assert!(validate_spirv(&bad_tr.finish()).is_err());
+
+    // Validate OpReportIntersectionKHR operand count check (reject 3 operands instead of 4).
+    let mut bad_ri = SpvEmitter::new();
+    bad_ri.cap(CAP_SHADER);
+    bad_ri.cap(CAP_RAY_TRACING_KHR);
+    bad_ri.ext("SPV_KHR_ray_tracing");
+    let v = bad_ri.alloc();
+    SpvEmitter::inst(&mut bad_ri.types_globals, OP_TYPE_VOID, &[v]);
+    let b = bad_ri.alloc();
+    SpvEmitter::inst(&mut bad_ri.types_globals, OP_TYPE_BOOL, &[b]);
+    let r = bad_ri.alloc();
+    let tf = bad_ri.alloc();
+    SpvEmitter::inst(&mut bad_ri.types_globals, OP_TYPE_FUNCTION, &[tf, v]);
+    let fn_id = bad_ri.alloc();
+    let lb = bad_ri.alloc();
+    SpvEmitter::inst(&mut bad_ri.entry_points, OP_ENTRY_POINT, &[EXEC_MODEL_INTERSECTION_KHR, fn_id, u32::from_le_bytes(*b"main"), 0]);
+    SpvEmitter::inst(&mut bad_ri.body, OP_FUNCTION, &[v, fn_id, 0, tf]);
+    SpvEmitter::inst(&mut bad_ri.body, OP_LABEL, &[lb]);
+    SpvEmitter::inst(&mut bad_ri.body, OP_REPORT_INTERSECTION_KHR, &[b, r, b]);
+    SpvEmitter::inst(&mut bad_ri.body, OP_RETURN, &[]);
+    SpvEmitter::inst(&mut bad_ri.body, OP_FUNCTION_END, &[]);
+    assert!(validate_spirv(&bad_ri.finish()).is_err());
+}
+
 }

@@ -1875,3 +1875,282 @@ fn spv_opt_local_store_load_forwarding_fuzz_hardening() {
     );
     assert!(total_after < total_before);
 }
+
+#[test]
+fn entry333_deterministic_3200_dxil_dxbc_hlsl_fuzz() {
+    let mut rng = SplitMix64::new(0xE333_5466_4D45_5348);
+    let mut valid_dxil_spirv = 0usize;
+    let mut valid_dxbc_spirv = 0usize;
+    let mut hlsl_compiled = 0usize;
+
+    // Seed valid DXIL containers covering compute, vertex, pixel, and DXR library stages.
+    let dxil_seeds = [
+        build_m8_dxil_compute_dxbc(),
+        build_m8_dxil_vertex_dxbc(),
+        build_m8_dxil_pixel_dxbc(),
+        build_m10_dxil_raytracing_lib_dxbc(),
+    ];
+
+    // 1. 1,100 deterministic malformed DXIL bitcode & container fuzz cases.
+    for case_idx in 0..1_100usize {
+        let seed = &dxil_seeds[case_idx % dxil_seeds.len()];
+        let mutated = match case_idx % 5 {
+            0 => rng.mutate_bytes(seed),
+            1 => {
+                // Directly wrap mutated raw LLVM bitcode inside a DXIL chunk.
+                let mut bc = vec![b'B', b'C', 0xC0, 0xDE];
+                let extra = 4 * (rng.next_usize(48));
+                for _ in 0..extra {
+                    bc.push((rng.next_u64() & 0xFF) as u8);
+                }
+                let chunk = wrap_bitcode_as_dxil_chunk(
+                    match case_idx % 6 {
+                        0 => DxbcProgramStage::Compute,
+                        1 => DxbcProgramStage::Vertex,
+                        2 => DxbcProgramStage::Pixel,
+                        3 => DxbcProgramStage::Mesh,
+                        4 => DxbcProgramStage::Amplification,
+                        _ => DxbcProgramStage::Library,
+                    },
+                    6,
+                    (6 + (case_idx % 2)) as u8,
+                    &bc,
+                );
+                build_dxbc_container(&[(b"DXIL", &chunk)])
+            }
+            2 => {
+                // Inject malformed bitcode length / version / unaligned dword sizes.
+                let mut buf = seed.clone();
+                if buf.len() > 24 {
+                    let pos = rng.next_usize(buf.len() - 4);
+                    let evil = match case_idx % 4 {
+                        0 => 0xFFFF_FFFFu32,
+                        1 => 0x0000_0000u32,
+                        2 => 0x8000_0003u32,
+                        _ => rng.next_u32(),
+                    };
+                    buf[pos..pos + 4].copy_from_slice(&evil.to_le_bytes());
+                }
+                buf
+            }
+            3 => {
+                // Truncate at an arbitrary byte offset.
+                let cut = rng.next_usize(seed.len().max(1));
+                seed[..cut].to_vec()
+            }
+            _ => {
+                // Double-mutation combining flips, inserts, and splices.
+                let tmp = rng.mutate_bytes(seed);
+                rng.mutate_bytes(&tmp)
+            }
+        };
+
+        let empty_local_cbv = BTreeMap::new();
+        let _ = inspect_dxil_library_entries(&mutated);
+        if let Ok(container) = parse_dxbc_container(&mutated) {
+            let _ = extract_dxil_spirv_bindings_and_wg(&container);
+            let _ = lower_dxil_container_to_spirv(
+                &container,
+                "fuzz_dxil_333",
+                WaveTarget::Wave32,
+                None,
+            );
+        }
+        if let Ok((compiled, _)) = compile_dxil_to_spirv(
+            &mutated,
+            "fuzz_dxil_333",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        ) {
+            validate_spirv(&compiled.spirv.words)
+                .expect("any accepted fuzzed DXIL output must pass validate_spirv");
+            valid_dxil_spirv += 1;
+        }
+        let _ = compile_dxil_library_entry_to_spirv(
+            &mutated,
+            "MainRayGen",
+            &empty_local_cbv,
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        );
+    }
+
+    // 2. 1,100 deterministic malformed DXBC container fuzz cases.
+    let dxbc_seeds = [
+        build_m8_compute_mad_dxbc(),
+        build_m8_3d_vertex_dxbc(),
+        build_m8_3d_pixel_dxbc(),
+        build_sm5_hull_dxbc(&Sm5HullSpec {
+            input_control_point_count: 3,
+            output_control_point_count: 3,
+            domain: TessellatorDomain::Tri,
+            partitioning: TessellatorPartitioning::Integer,
+            output_primitive: TessellatorOutputPrimitive::TriangleCw,
+            max_tessfactor: Some(8.0),
+            include_control_point_phase: true,
+            fork_phase_instance_counts: vec![],
+            join_phase_instance_counts: vec![],
+        }),
+        build_sm5_domain_dxbc(&Sm5DomainSpec {
+            domain: TessellatorDomain::Tri,
+            input_control_point_count: Some(3),
+            emit_tess_factor_siv_input: true,
+        }),
+    ];
+    for case_idx in 0..1_100usize {
+        let seed = &dxbc_seeds[case_idx % dxbc_seeds.len()];
+        let mutated = match case_idx % 4 {
+            0 => rng.mutate_bytes(seed),
+            1 => {
+                let mut buf = Vec::with_capacity(64);
+                buf.extend_from_slice(&DXBC_MAGIC);
+                let len = 4 + rng.next_usize(96);
+                for _ in 0..len {
+                    buf.push((rng.next_u64() & 0xFF) as u8);
+                }
+                buf
+            }
+            2 => {
+                let mut buf = seed.clone();
+                if buf.len() >= 36 {
+                    // Corrupt chunk count or first chunk offset.
+                    let off = if case_idx % 2 == 0 { 28 } else { 32 };
+                    let evil = [0u32, 1, 32, 0x7FFF_FFFF, 0xFFFF_FFFF][case_idx % 5];
+                    buf[off..off + 4].copy_from_slice(&evil.to_le_bytes());
+                }
+                buf
+            }
+            _ => {
+                let cut = rng.next_usize(seed.len().max(1));
+                seed[..cut].to_vec()
+            }
+        };
+
+        if let Ok(container) = parse_dxbc_container(&mutated) {
+            let _ = extract_dxbc_spirv_bindings(&container);
+            let _ = extract_dxbc_workgroup_size(&container);
+            if let Ok(compiled) =
+                lower_dxbc_to_spirv(&container, "fuzz_dxbc_333", WaveTarget::Wave32, None)
+            {
+                validate_spirv(&compiled.spirv.words)
+                    .expect("any accepted fuzzed DXBC output must pass validate_spirv");
+                valid_dxbc_spirv += 1;
+            }
+        }
+        let _ = parse_sm5_program(&mutated);
+        let _ = compile_dxbc_to_spirv(
+            &mutated,
+            "fuzz_dxbc_333",
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        );
+    }
+
+    // 3. 1,000 deterministic malformed & SM 6.6/RT/Mesh HLSL fuzz cases.
+    let hlsl_seeds: &[&str] = &[
+        "RWStructuredBuffer<uint> outBuf : register(u0); [numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) { outBuf[id.x] = id.x * 2u + 1u; }",
+        "float4 main(float4 pos : POSITION, float2 uv : TEXCOORD0) : SV_POSITION { return pos + float4(uv, 0.0, 1.0); }",
+        "float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET { return float4(uv.x, uv.y, 0.5, 1.0); }",
+        "Texture2D<float4> ResourceDescriptorHeap[]; SamplerState SamplerDescriptorHeap[]; [numthreads(1,1,1)] void main(uint3 tid : SV_DispatchThreadID) { Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(tid.x)]; }",
+        "RaytracingAccelerationStructure gScene : register(t0); [numthreads(1,1,1)] void main() { RayQuery<RAY_FLAG_FORCE_OPAQUE> q; q.Proceed(); }",
+        "struct Payload { uint count; }; groupshared Payload gPayload; [numthreads(32,1,1)] void main() { DispatchMesh(1, 1, 1, gPayload); }",
+        "struct Vtx { float4 pos : SV_POSITION; }; [outputtopology(\"triangle\")] [numthreads(32,1,1)] void main(out vertices Vtx verts[3], out indices uint3 tris[1]) { SetMeshOutputCounts(3, 1); }",
+        "#define A(x) A(x)\nA(1)",
+        "cbuffer C : register(b0) { float4 v; }; float4 main() : SV_TARGET { return v; }",
+    ];
+    let targets = ["cs_5_0", "vs_5_0", "ps_5_0", "cs_6_6"];
+    let hlsl_tokens: &[&str] = &[
+        "NonUniformResourceIndex(",
+        "ResourceDescriptorHeap[",
+        "SamplerDescriptorHeap[",
+        "DispatchMesh(",
+        "SetMeshOutputCounts(",
+        "TraceRay(",
+        "RayQuery<0>",
+        "1e9999999",
+        "0xFFFFFFFFFFFFFFFF",
+        "/*",
+        "*/",
+        "{",
+        "}",
+        "(",
+        ")",
+        ";",
+        ",",
+        "\n#if 1\n",
+        "\n#endif\n",
+        "SV_CullPrimitive",
+        "uint4",
+        "float",
+        "\u{0001}",
+        "\u{00E9}",
+    ];
+    for case_idx in 0..1_000usize {
+        let base = hlsl_seeds[case_idx % hlsl_seeds.len()];
+        let mut src = String::with_capacity(base.len() + 64);
+        match case_idx % 4 {
+            0 => {
+                // Inject random HLSL tokens into a valid seed.
+                let bytes = base.as_bytes();
+                let split = rng.next_usize(bytes.len().max(1));
+                let split = (0..=split)
+                    .rev()
+                    .find(|&i| base.is_char_boundary(i))
+                    .unwrap_or(0);
+                src.push_str(&base[..split]);
+                let tok = hlsl_tokens[rng.next_usize(hlsl_tokens.len())];
+                src.push_str(tok);
+                src.push_str(&base[split..]);
+            }
+            1 => {
+                // Truncate at a UTF-8 boundary.
+                let cut = rng.next_usize(base.len().max(1));
+                let cut = (0..=cut)
+                    .rev()
+                    .find(|&i| base.is_char_boundary(i))
+                    .unwrap_or(0);
+                src.push_str(&base[..cut]);
+            }
+            2 => {
+                // Byte-mutate ASCII/UTF-8 lossily.
+                let mut mutated = rng.mutate_bytes(base.as_bytes());
+                if mutated.len() > 256 {
+                    mutated.truncate(256);
+                }
+                src = String::from_utf8_lossy(&mutated).into_owned();
+            }
+            _ => {
+                // Synthesize random token stream.
+                let n = 1 + rng.next_usize(18);
+                for _ in 0..n {
+                    src.push_str(hlsl_tokens[rng.next_usize(hlsl_tokens.len())]);
+                    src.push(' ');
+                }
+            }
+        }
+        let target = targets[case_idx % targets.len()];
+        let opts = HlslCompileOptions {
+            source_name: "entry333_fuzz.hlsl",
+            entry_point: "main",
+            target,
+            defines: &[],
+            flags: 0,
+        };
+        if let Ok(dxbc) = compile_hlsl_to_dxbc(&src, &opts) {
+            hlsl_compiled += 1;
+            let _ = parse_dxbc_container(&dxbc);
+        }
+    }
+
+    // Ensure at least some seeds survived intact or semi-intact as sanity check.
+    assert!(
+        valid_dxil_spirv + valid_dxbc_spirv + hlsl_compiled >= 1,
+        "expected fuzz harness to accept at least one mutated valid seed"
+    );
+}

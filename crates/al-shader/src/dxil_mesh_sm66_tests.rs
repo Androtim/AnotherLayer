@@ -1515,4 +1515,172 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
         assert_eq!(insts.iter().filter(|(op, _)| *op == 115).count(), 4);
         let _ = (r_d4u, r_d2h, r_unp_s16, r_unp_u16_v, r_unp_s32, r_unp_u32_v);
     }
+
+    #[test]
+    fn entry333_mesh_cull_primitive_requires_and_emits_per_primitive_ext() {
+        let types = vec![
+            LlvmType::Void,        // 0
+            LlvmType::Float,       // 1
+            LlvmType::Integer(32), // 2
+            LlvmType::Integer(1),  // 3
+            LlvmType::Function {
+                is_vararg: false,
+                ret: 0,
+                params: vec![],
+            }, // 4
+        ];
+        let mk_i = |ty: usize, v: u64| LlvmValue {
+            ty,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty,
+                val: LlvmConstant::Int(v),
+            },
+        };
+        let vals = vec![
+            mk_i(2, u64::from(DXOP_SET_MESH_OUTPUT_COUNTS)), // 0
+            mk_i(2, u64::from(DXOP_STORE_VERTEX_OUTPUT)),    // 1
+            mk_i(2, u64::from(DXOP_STORE_PRIMITIVE_OUTPUT)), // 2
+            mk_i(2, u64::from(DXOP_EMIT_INDICES)),           // 3
+            mk_i(2, 3),                                      // 4: 3 verts
+            mk_i(2, 1),                                      // 5: 1 prim
+            mk_i(2, 0),                                      // 6: 0
+            mk_i(2, 2),                                      // 7: 2
+            mk_i(3, 1),                                      // 8: true (cull)
+            LlvmValue {
+                ty: 1,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 1,
+                    val: LlvmConstant::FloatBits(1.0f32.to_bits()),
+                },
+            }, // 9: 1.0f32
+        ];
+        let entry = ParsedFunction {
+            fn_val_id: 0,
+            fn_ty: 4,
+            name: "main".to_owned(),
+            values: vals,
+            blocks: vec![vec![
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.setMeshOutputCounts".to_owned(),
+                    args: vec![0, 4, 5],
+                },
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.storeVertexOutput.f32".to_owned(),
+                    args: vec![1, 6, 6, 6, 9, 6],
+                },
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.storePrimitiveOutput.i1".to_owned(),
+                    args: vec![2, 6, 6, 6, 8, 6],
+                },
+                IrInstruction::Call {
+                    res_id: None,
+                    ret_ty: 0,
+                    callee_id: 0,
+                    callee_name: "dx.op.emitIndices".to_owned(),
+                    args: vec![3, 6, 6, 5, 7],
+                },
+                IrInstruction::Ret { val: None },
+            ]],
+        };
+        let ms_mod = ParsedDxilModule {
+            stage: ShaderStage::Mesh,
+            sm_major: 6,
+            sm_minor: 5,
+            workgroup_size: [32, 1, 1],
+            gs_state: None,
+            hs_state: None,
+            ds_state: None,
+            ms_state: Some(DxilMsState {
+                max_vertex_count: 3,
+                max_primitive_count: 1,
+                output_topology: 2, // triangle
+                payload_size_bytes: 0,
+            }),
+            as_state: None,
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            inputs: Vec::new(),
+            outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_Position".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 1,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            prim_outputs: vec![DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_CullPrimitive".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 0,
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 0,
+                start_col: 0,
+            }],
+            resources: Vec::new(),
+            patch_constant_function: None,
+            entry_function: Some(entry),
+        };
+        let mut ctx = DxilSpirvCtx::new(&ms_mod);
+        ctx.lower_function(ms_mod.entry_function.as_ref().unwrap())
+            .expect("lower ms_6_5 with SV_CullPrimitive");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid ms_6_5 SPIR-V with CullPrimitiveEXT");
+        let insts = decode_spv_insts(&words);
+        let cull_var_id = insts
+            .iter()
+            .find_map(|(op, ops)| {
+                (*op == OP_DECORATE
+                    && ops.get(1) == Some(&DEC_BUILTIN)
+                    && ops.get(2) == Some(&BUILTIN_CULL_PRIMITIVE_EXT))
+                .then_some(ops[0])
+            })
+            .expect("expected CullPrimitiveEXT decoration");
+        assert!(
+            insts.iter().any(|(op, ops)| {
+                *op == OP_DECORATE
+                    && ops.first() == Some(&cull_var_id)
+                    && ops.get(1) == Some(&DEC_PER_PRIMITIVE_EXT)
+            }),
+            "CullPrimitiveEXT variable must also be decorated with PerPrimitiveEXT"
+        );
+
+        // Removing PerPrimitiveEXT from CullPrimitiveEXT must be rejected by validate_spirv.
+        let mut stripped = words[..5].to_vec();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xFFFF) as u16;
+            let is_cull_per_prim = op == OP_DECORATE
+                && wc >= 3
+                && words[i + 1] == cull_var_id
+                && words[i + 2] == DEC_PER_PRIMITIVE_EXT;
+            if !is_cull_per_prim {
+                stripped.extend_from_slice(&words[i..i + wc]);
+            }
+            i += wc;
+        }
+        assert!(
+            validate_spirv(&stripped).is_err(),
+            "validate_spirv must reject CullPrimitiveEXT without PerPrimitiveEXT"
+        );
+    }
 }

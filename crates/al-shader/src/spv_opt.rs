@@ -241,9 +241,23 @@ const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
+const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
 const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR: u16 = 6020;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR: u16 = 6021;
+const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
 const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
 const OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR: u16 = 6025;
+const OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR: u16 = 6026;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR: u16 = 6027;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR: u16 = 6028;
+const OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR: u16 = 6029;
+const OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR: u16 = 6030;
+const OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR: u16 = 6031;
+const OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR: u16 = 6032;
 const OP_ATOMIC_F_ADD_EXT: u16 = 6035;
 
 // Synthetic internal opcodes used only during mem2reg lowering (never serialized).
@@ -504,9 +518,23 @@ impl SpvInst {
             | OP_RAY_QUERY_PROCEED_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_RAY_TMIN_KHR
+            | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR
             | OP_PHI
             | OP_EXT_INST
             | OP_INTERNAL_SLOT_LOAD => self.ops.get(1).copied(),
@@ -694,9 +722,23 @@ impl SpvInst {
             | OP_RAY_QUERY_PROCEED_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_RAY_TMIN_KHR
+            | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR
             | OP_PHI
             | OP_EXT_INST
             | OP_INTERNAL_SLOT_LOAD => self.ops.first().copied(),
@@ -1170,9 +1212,23 @@ impl SpvInst {
             | OP_RAY_QUERY_PROCEED_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
             | OP_REPORT_INTERSECTION_KHR
+            | OP_RAY_QUERY_GET_RAY_TMIN_KHR
+            | OP_RAY_QUERY_GET_RAY_FLAGS_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
             | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
-            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR => {
+            | OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR
+            | OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR => {
                 if self.ops.len() < 2 {
                     return false;
                 }
@@ -1938,6 +1994,7 @@ impl ModuleTables {
                             | OP_TERMINATE_RAY_KHR
                             | OP_REPORT_INTERSECTION_KHR
                             | OP_RAY_QUERY_INITIALIZE_KHR
+                            | OP_RAY_QUERY_TERMINATE_KHR
                             | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
                             | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
                             | OP_RAY_QUERY_PROCEED_KHR
@@ -5122,6 +5179,7 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
             | OP_ATOMIC_FLAG_CLEAR
             | OP_TRACE_RAY_KHR
             | OP_EXECUTE_CALLABLE_KHR
+            | OP_REPORT_INTERSECTION_KHR
     )
 }
 
@@ -8778,8 +8836,36 @@ mod spv16_spec_audit_tests {
             "Opcode::OpDemoteToHelperInvocation"
         );
         assert_eq!(
+            OP_RAY_QUERY_GET_RAY_TMIN_KHR, 6016,
+            "Opcode::OpRayQueryGetRayTMinKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_RAY_FLAGS_KHR, 6017,
+            "Opcode::OpRayQueryGetRayFlagsKHR"
+        );
+        assert_eq!(
             OP_RAY_QUERY_GET_INTERSECTION_T_KHR, 6018,
             "Opcode::OpRayQueryGetIntersectionTKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR, 6019,
+            "Opcode::OpRayQueryGetIntersectionInstanceCustomIndexKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR, 6020,
+            "Opcode::OpRayQueryGetIntersectionInstanceIdKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SBT_RECORD_OFFSET_KHR, 6021,
+            "Opcode::OpRayQueryGetIntersectionInstanceSBTRecordOffsetKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR, 6022,
+            "Opcode::OpRayQueryGetIntersectionGeometryIndexKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR, 6023,
+            "Opcode::OpRayQueryGetIntersectionPrimitiveIndexKHR"
         );
         assert_eq!(
             OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR, 6024,
@@ -8788,6 +8874,34 @@ mod spv16_spec_audit_tests {
         assert_eq!(
             OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR, 6025,
             "Opcode::OpRayQueryGetIntersectionFrontFaceKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR, 6026,
+            "Opcode::OpRayQueryGetIntersectionCandidateAABBOpaqueKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_DIRECTION_KHR, 6027,
+            "Opcode::OpRayQueryGetIntersectionObjectRayDirectionKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_RAY_ORIGIN_KHR, 6028,
+            "Opcode::OpRayQueryGetIntersectionObjectRayOriginKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_WORLD_RAY_DIRECTION_KHR, 6029,
+            "Opcode::OpRayQueryGetWorldRayDirectionKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_WORLD_RAY_ORIGIN_KHR, 6030,
+            "Opcode::OpRayQueryGetWorldRayOriginKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_OBJECT_TO_WORLD_KHR, 6031,
+            "Opcode::OpRayQueryGetIntersectionObjectToWorldKHR"
+        );
+        assert_eq!(
+            OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR, 6032,
+            "Opcode::OpRayQueryGetIntersectionWorldToObjectKHR"
         );
         assert_eq!(OP_ATOMIC_F_ADD_EXT, 6035, "Opcode::OpAtomicFAddEXT");
         assert_eq!(SC_UNIFORM_CONSTANT, 0, "StorageClass::UniformConstant");

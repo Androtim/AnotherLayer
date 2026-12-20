@@ -307,6 +307,7 @@ const DEC_INDEX: u32 = 32;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
@@ -317,6 +318,7 @@ const BUILTIN_PATCH_VERTICES: u32 = 14;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
 
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html (Sqrt = 31, InverseSqrt = 32)
 const GLSL_STD_450_SQRT: u32 = 31;
@@ -3078,6 +3080,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
+    let mut cull_prim_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut per_prim_vars: BTreeSet<u32> = BTreeSet::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3214,6 +3218,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
                     uses_non_uniform_descriptors = true;
                     uses_bindless_descriptors = true;
+                } else if ops.get(1).copied() == Some(DEC_PER_PRIMITIVE_EXT) {
+                    if let Some(&target_id) = ops.first() {
+                        per_prim_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_CULL_PRIMITIVE_EXT)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        cull_prim_vars.insert(target_id);
+                    }
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && matches!(
                         ops.get(2).copied(),
@@ -3564,8 +3578,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_accel_type = true;
             }
-            OP_TRACE_RAY_KHR | OP_REPORT_INTERSECTION_KHR => {
+            OP_TRACE_RAY_KHR => {
                 uses_ray_tracing = true;
+                if ops.len() != 11 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpTraceRayKHR requires 11 operands (got {})", ops.len()),
+                    ));
+                }
+            }
+            OP_REPORT_INTERSECTION_KHR => {
+                uses_ray_tracing = true;
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpReportIntersectionKHR requires 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_EXECUTE_CALLABLE_KHR => {
                 uses_ray_tracing = true;
@@ -4693,6 +4725,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "MeshEXT OpEntryPoint requires OpExecutionMode OutputTrianglesEXT, OutputLinesEXT, or OutputPoints",
         ));
+    }
+    if has_entry_point && execution_model == EXEC_MODEL_MESH_EXT {
+        for vid in &cull_prim_vars {
+            if !per_prim_vars.contains(vid) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "CullPrimitiveEXT variable %{vid} in MeshEXT must also be decorated with PerPrimitiveEXT (VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038)"
+                    ),
+                ));
+            }
+        }
     }
 
     Ok(SpirvValidationReport {

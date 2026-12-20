@@ -4399,6 +4399,7 @@ enum BindlessHeapResKind {
     Buffer,
     CBuffer,
     Sampler,
+    AccelerationStructure,
 }
 
 impl BindlessHeapResKind {
@@ -4410,6 +4411,7 @@ impl BindlessHeapResKind {
             10..=12 | 15 => Self::Buffer,
             13 => Self::CBuffer,
             14 => Self::Sampler,
+            16 => Self::AccelerationStructure,
             _ => Self::Unknown,
         }
     }
@@ -4530,99 +4532,175 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
     };
     // res_id -> (is_sampler_heap, non_uniform, annotated_kind)
     let mut heap_handles: BTreeMap<usize, (bool, bool, BindlessHeapResKind)> = BTreeMap::new();
+    let mut annotated_sources: BTreeSet<usize> = BTreeSet::new();
     let mut info = BindlessUsageInfo::default();
 
-    for blk in &entry.blocks {
-        for inst in blk {
-            if let IrInstruction::Call {
-                res_id: Some(rid),
-                callee_name,
-                args,
-                ..
-            } = inst
-            {
-                let opcode = args
-                    .first()
-                    .and_then(|&a| resolve_func_const_u32(a, &entry.values))
-                    .unwrap_or_else(|| infer_dxop_from_name(callee_name));
-                if opcode == DXOP_CREATE_HANDLE_FROM_HEAP {
-                    let is_sampler = args
-                        .get(2)
-                        .and_then(|&a| resolve_func_const_u32(a, &entry.values))
-                        .is_some_and(|v| v != 0);
-                    let non_uniform = args
-                        .get(3)
-                        .and_then(|&a| resolve_func_const_u32(a, &entry.values))
-                        .unwrap_or(1)
-                        != 0;
-                    let kind = if is_sampler {
-                        BindlessHeapResKind::Sampler
-                    } else {
-                        BindlessHeapResKind::Unknown
-                    };
-                    heap_handles.insert(*rid, (is_sampler, non_uniform, kind));
-                } else if opcode == DXOP_ANNOTATE_HANDLE {
-                    if let Some(&src) = args.get(1) {
-                        if let Some(&(mut is_smp, nu, mut kind)) = heap_handles.get(&src) {
-                            if let Some(w0) = args.get(2).and_then(|&p| {
-                                decode_dxil_resource_properties_word0(p, &entry.values)
-                            }) {
-                                let decoded =
-                                    BindlessHeapResKind::from_resource_properties_word0(w0);
-                                if decoded != BindlessHeapResKind::Unknown {
-                                    kind = decoded;
-                                    if kind == BindlessHeapResKind::Sampler {
-                                        is_smp = true;
-                                    }
-                                }
+    // Fixed-point scan handles out-of-order annotateHandle chains and Phi/Select handle merges.
+    for _ in 0..8 {
+        let mut changed = false;
+        for blk in &entry.blocks {
+            for inst in blk {
+                match inst {
+                    IrInstruction::Call {
+                        res_id: Some(rid),
+                        callee_name,
+                        args,
+                        ..
+                    } => {
+                        let opcode = args
+                            .first()
+                            .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                            .unwrap_or_else(|| infer_dxop_from_name(callee_name));
+                        if opcode == DXOP_CREATE_HANDLE_FROM_HEAP {
+                            let is_sampler = args
+                                .get(2)
+                                .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                                .is_some_and(|v| v != 0);
+                            let non_uniform = args
+                                .get(3)
+                                .and_then(|&a| resolve_func_const_u32(a, &entry.values))
+                                .unwrap_or(1)
+                                != 0;
+                            let kind = if is_sampler {
+                                BindlessHeapResKind::Sampler
+                            } else {
+                                BindlessHeapResKind::Unknown
+                            };
+                            let entry_val = (is_sampler, non_uniform, kind);
+                            if heap_handles.get(rid).copied() != Some(entry_val) {
+                                heap_handles.insert(*rid, entry_val);
+                                changed = true;
                             }
-                            heap_handles.insert(*rid, (is_smp, nu, kind));
-                            match kind {
-                                BindlessHeapResKind::Texture => {
-                                    info.uses_tex = true;
-                                    if nu {
-                                        info.non_uniform_tex_or_smp = true;
+                        } else if opcode == DXOP_ANNOTATE_HANDLE {
+                            if let Some(&src) = args.get(1) {
+                                annotated_sources.insert(src);
+                                if let Some(&(mut is_smp, nu, mut kind)) = heap_handles.get(&src) {
+                                    if let Some(w0) = args.get(2).and_then(|&p| {
+                                        decode_dxil_resource_properties_word0(p, &entry.values)
+                                    }) {
+                                        let decoded =
+                                            BindlessHeapResKind::from_resource_properties_word0(w0);
+                                        if decoded != BindlessHeapResKind::Unknown {
+                                            kind = decoded;
+                                            if kind == BindlessHeapResKind::Sampler {
+                                                is_smp = true;
+                                            }
+                                        }
+                                    }
+                                    let entry_val = (is_smp, nu, kind);
+                                    if heap_handles.get(rid).copied() != Some(entry_val) {
+                                        heap_handles.insert(*rid, entry_val);
+                                        changed = true;
                                     }
                                 }
-                                BindlessHeapResKind::StorageImage => {
-                                    info.uses_storage_img = true;
-                                    if nu {
-                                        info.non_uniform_storage_img = true;
-                                    }
-                                }
-                                BindlessHeapResKind::Buffer => {
-                                    info.uses_buf = true;
-                                    if nu {
-                                        info.non_uniform_buf = true;
-                                    }
-                                }
-                                BindlessHeapResKind::CBuffer => {
-                                    info.uses_buf = true;
-                                    info.uses_cbuf = true;
-                                    if nu {
-                                        info.non_uniform_buf = true;
-                                        info.non_uniform_cbuf = true;
-                                    }
-                                }
-                                BindlessHeapResKind::Sampler => {
-                                    info.uses_sampler = true;
-                                    if nu {
-                                        info.non_uniform_tex_or_smp = true;
-                                    }
-                                }
-                                BindlessHeapResKind::Unknown => {}
                             }
                         }
                     }
+                    IrInstruction::Select {
+                        res_id,
+                        t_val,
+                        f_val,
+                        ..
+                    } => {
+                        let mut merged: Option<(bool, bool, BindlessHeapResKind)> = None;
+                        for &cand in [t_val, f_val].iter() {
+                            if let Some(&(is_smp, nu, kind)) = heap_handles.get(cand) {
+                                merged = Some(match merged {
+                                    None => (is_smp, nu, kind),
+                                    Some((ps, pnu, pk)) => (
+                                        ps || is_smp,
+                                        pnu || nu,
+                                        if pk != BindlessHeapResKind::Unknown {
+                                            pk
+                                        } else {
+                                            kind
+                                        },
+                                    ),
+                                });
+                            }
+                        }
+                        if let Some(entry_val) = merged {
+                            if heap_handles.get(res_id).copied() != Some(entry_val) {
+                                heap_handles.insert(*res_id, entry_val);
+                                changed = true;
+                            }
+                        }
+                    }
+                    IrInstruction::Phi {
+                        res_id, incoming, ..
+                    } => {
+                        let mut merged: Option<(bool, bool, BindlessHeapResKind)> = None;
+                        for &(val_id, _) in incoming {
+                            if let Some(&(is_smp, nu, kind)) = heap_handles.get(&val_id) {
+                                merged = Some(match merged {
+                                    None => (is_smp, nu, kind),
+                                    Some((ps, pnu, pk)) => (
+                                        ps || is_smp,
+                                        pnu || nu,
+                                        if pk != BindlessHeapResKind::Unknown {
+                                            pk
+                                        } else {
+                                            kind
+                                        },
+                                    ),
+                                });
+                            }
+                        }
+                        if let Some(entry_val) = merged {
+                            if heap_handles.get(res_id).copied() != Some(entry_val) {
+                                heap_handles.insert(*res_id, entry_val);
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
+        }
+        if !changed {
+            break;
         }
     }
     if heap_handles.is_empty() {
         return BindlessUsageInfo::default();
     }
 
-    for &(is_smp, nu, _) in heap_handles.values() {
+    for &(is_smp, nu, kind) in heap_handles.values() {
+        match kind {
+            BindlessHeapResKind::Texture => {
+                info.uses_tex = true;
+                if nu {
+                    info.non_uniform_tex_or_smp = true;
+                }
+            }
+            BindlessHeapResKind::StorageImage => {
+                info.uses_storage_img = true;
+                if nu {
+                    info.non_uniform_storage_img = true;
+                }
+            }
+            BindlessHeapResKind::Buffer => {
+                info.uses_buf = true;
+                if nu {
+                    info.non_uniform_buf = true;
+                }
+            }
+            BindlessHeapResKind::CBuffer => {
+                info.uses_buf = true;
+                info.uses_cbuf = true;
+                if nu {
+                    info.non_uniform_buf = true;
+                    info.non_uniform_cbuf = true;
+                }
+            }
+            BindlessHeapResKind::Sampler => {
+                info.uses_sampler = true;
+                if nu {
+                    info.non_uniform_tex_or_smp = true;
+                }
+            }
+            BindlessHeapResKind::AccelerationStructure | BindlessHeapResKind::Unknown => {}
+        }
         if is_smp {
             info.uses_sampler = true;
             if nu {
@@ -4698,20 +4776,32 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                     DXOP_GET_DIMENSIONS => {
                         if let Some(&res_arg) = args.get(1) {
                             if let Some(&(false, nu, kind)) = heap_handles.get(&res_arg) {
-                                if kind == BindlessHeapResKind::Buffer {
-                                    info.uses_buf = true;
-                                    if nu {
-                                        info.non_uniform_buf = true;
+                                match kind {
+                                    BindlessHeapResKind::Buffer | BindlessHeapResKind::CBuffer => {
+                                        info.uses_buf = true;
+                                        if nu {
+                                            info.non_uniform_buf = true;
+                                        }
+                                        if kind == BindlessHeapResKind::CBuffer {
+                                            info.uses_cbuf = true;
+                                            if nu {
+                                                info.non_uniform_cbuf = true;
+                                            }
+                                        }
                                     }
-                                } else if kind == BindlessHeapResKind::StorageImage {
-                                    info.uses_storage_img = true;
-                                    if nu {
-                                        info.non_uniform_storage_img = true;
+                                    BindlessHeapResKind::StorageImage => {
+                                        info.uses_storage_img = true;
+                                        if nu {
+                                            info.non_uniform_storage_img = true;
+                                        }
                                     }
-                                } else {
-                                    info.uses_tex = true;
-                                    if nu {
-                                        info.non_uniform_tex_or_smp = true;
+                                    BindlessHeapResKind::AccelerationStructure
+                                    | BindlessHeapResKind::Sampler => {}
+                                    BindlessHeapResKind::Texture | BindlessHeapResKind::Unknown => {
+                                        info.uses_tex = true;
+                                        if nu {
+                                            info.non_uniform_tex_or_smp = true;
+                                        }
                                     }
                                 }
                             }
@@ -4720,14 +4810,29 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
                     DXOP_BUFFER_LOAD
                     | DXOP_RAW_BUFFER_LOAD
                     | DXOP_BUFFER_STORE
-                    | DXOP_RAW_BUFFER_STORE
-                    | DXOP_ATOMIC_BINOP
-                    | DXOP_ATOMIC_CMP_XCHG => {
+                    | DXOP_RAW_BUFFER_STORE => {
                         if let Some(&buf_arg) = args.get(1) {
                             if let Some(&(false, nu, _)) = heap_handles.get(&buf_arg) {
                                 info.uses_buf = true;
                                 if nu {
                                     info.non_uniform_buf = true;
+                                }
+                            }
+                        }
+                    }
+                    DXOP_ATOMIC_BINOP | DXOP_ATOMIC_CMP_XCHG => {
+                        if let Some(&res_arg) = args.get(1) {
+                            if let Some(&(false, nu, kind)) = heap_handles.get(&res_arg) {
+                                if kind == BindlessHeapResKind::StorageImage {
+                                    info.uses_storage_img = true;
+                                    if nu {
+                                        info.non_uniform_storage_img = true;
+                                    }
+                                } else {
+                                    info.uses_buf = true;
+                                    if nu {
+                                        info.non_uniform_buf = true;
+                                    }
                                 }
                             }
                         }
@@ -4750,13 +4855,17 @@ fn detect_bindless_usage_in_func(entry: Option<&ParsedFunction>) -> BindlessUsag
         }
     }
 
-    if heap_handles.values().any(|&(s, _, _)| !s)
-        && !info.uses_tex
-        && !info.uses_storage_img
-        && !info.uses_buf
+    let has_unannotated_non_as_resource = heap_handles.iter().any(|(id, &(s, _, k))| {
+        !s && !annotated_sources.contains(id) && k != BindlessHeapResKind::AccelerationStructure
+    });
+    if has_unannotated_non_as_resource && !info.uses_tex && !info.uses_storage_img && !info.uses_buf
     {
         info.uses_tex = true;
-        if heap_handles.values().any(|&(s, nu, _)| !s && nu) {
+        if heap_handles.iter().any(|(id, &(s, nu, k))| {
+            !s && nu
+                && !annotated_sources.contains(id)
+                && k != BindlessHeapResKind::AccelerationStructure
+        }) {
             info.non_uniform_tex_or_smp = true;
         }
     }
@@ -7985,6 +8094,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             &[ptr_ty, v, SC_OUTPUT],
                         );
                         self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_PRIMITIVE_EXT]);
+                        // VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038: must also carry PerPrimitiveEXT.
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
                         self.out_cull_prim_var = Some(v);
                         iface_vars.push(v);
                     }
@@ -10248,6 +10359,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 BindlessHeapResKind::Buffer
                     | BindlessHeapResKind::CBuffer
                     | BindlessHeapResKind::Sampler
+                    | BindlessHeapResKind::AccelerationStructure
             ) =>
             {
                 let is_uav = res_kind == BindlessHeapResKind::StorageImage;
