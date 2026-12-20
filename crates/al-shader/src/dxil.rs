@@ -149,6 +149,8 @@ const DXOP_FABS: u32 = 6;
 const DXOP_SATURATE: u32 = 7;
 const DXOP_ISNAN: u32 = 8;
 const DXOP_ISINF: u32 = 9;
+const DXOP_ISFINITE: u32 = 10;
+const DXOP_ISNORMAL: u32 = 11;
 const DXOP_COS: u32 = 12;
 const DXOP_SIN: u32 = 13;
 const DXOP_TAN: u32 = 14;
@@ -294,6 +296,7 @@ const DXOP_DISPATCH_MESH: u32 = 173;
 const DXOP_UNPACK_4X8: u32 = 219;
 const DXOP_PACK_4X8: u32 = 220;
 const DXOP_IS_HELPER_LANE: u32 = 221;
+const DXOP_QUAD_VOTE: u32 = 222;
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
 const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
 const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
@@ -577,6 +580,7 @@ const GLSL_S_MAX: u32 = 42;
 #[allow(dead_code)]
 const GLSL_F_CLAMP: u32 = 43;
 const GLSL_S_CLAMP: u32 = 45;
+const GLSL_FMA: u32 = 50;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
@@ -3914,7 +3918,7 @@ fn decode_register_handle_and_resource<'a>(
                     && if r.range_size == u32::MAX {
                         upper == u32::MAX
                     } else {
-                        r.range_size.checked_sub(1) == Some(upper - lower)
+                        r.range_size.checked_sub(1) == upper.checked_sub(lower)
                     }
             });
             // With no metadata we can infer a single register, but not the descriptor
@@ -7035,6 +7039,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         op_scan,
                         DXOP_QUAD_READ_LANE_AT
                             | DXOP_QUAD_OP
+                            | DXOP_QUAD_VOTE
                             | DXOP_DERIV_COARSE_X
                             | DXOP_DERIV_COARSE_Y
                             | DXOP_DERIV_FINE_X
@@ -11919,9 +11924,9 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_COS | DXOP_SIN | DXOP_TAN | DXOP_ACOS | DXOP_ASIN | DXOP_ATAN | DXOP_EXP
             | DXOP_FRC | DXOP_LOG | DXOP_SQRT | DXOP_RSQRT | DXOP_ROUND_NE | DXOP_ROUND_NI
             | DXOP_ROUND_PI | DXOP_ROUND_Z | DXOP_FABS | DXOP_SATURATE | DXOP_ISNAN
-            | DXOP_ISINF | DXOP_BFREV | DXOP_COUNTBITS | DXOP_FIRSTBIT_LO | DXOP_FIRSTBIT_HI
-            | DXOP_FIRSTBIT_SHI | DXOP_DERIV_COARSE_X | DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_X
-            | DXOP_DERIV_FINE_Y => {
+            | DXOP_ISINF | DXOP_ISFINITE | DXOP_ISNORMAL | DXOP_BFREV | DXOP_COUNTBITS
+            | DXOP_FIRSTBIT_LO | DXOP_FIRSTBIT_HI | DXOP_FIRSTBIT_SHI | DXOP_DERIV_COARSE_X
+            | DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_X | DXOP_DERIV_FINE_Y => {
                 if let Some(rid) = res_id {
                     let arg0 = args.get(1).copied().unwrap_or(0);
                     let spv_ty = self.llvm_ty_to_spv(ret_ty);
@@ -11938,14 +11943,117 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let id = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_IS_NAN, &[self.t_bool, id, x]);
-                            id
+                            self.bitcast_to(spv_ty, id, self.t_bool)
                         }
                         DXOP_ISINF => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let id = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_IS_INF, &[self.t_bool, id, x]);
-                            id
+                            self.bitcast_to(spv_ty, id, self.t_bool)
+                        }
+                        DXOP_ISFINITE => {
+                            let (x, _) =
+                                self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
+                            let is_nan = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IS_NAN,
+                                &[self.t_bool, is_nan, x],
+                            );
+                            let is_inf = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_IS_INF,
+                                &[self.t_bool, is_inf, x],
+                            );
+                            let non_fin = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOGICAL_OR,
+                                &[self.t_bool, non_fin, is_nan, is_inf],
+                            );
+                            let fin = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOGICAL_NOT,
+                                &[self.t_bool, fin, non_fin],
+                            );
+                            self.bitcast_to(spv_ty, fin, self.t_bool)
+                        }
+                        DXOP_ISNORMAL => {
+                            // Inspect raw IEEE-754 exponent bits directly so f16 subnormals are
+                            // not promoted into f32 normals and flush-to-zero cannot skew results.
+                            let arg_is_f16 = func_values
+                                .get(arg0)
+                                .and_then(|v| self.module.types.get(v.ty))
+                                .is_some_and(|t| matches!(t, LlvmType::Half));
+                            let res_b = if arg_is_f16 {
+                                let f16_ty = self.ensure_f16_type();
+                                let u16_ty = self.ensure_u16_type();
+                                let (x, _) =
+                                    self.resolve_val_scalar(arg0, func_values, Some(f16_ty));
+                                let bits = self.bitcast_to(u16_ty, x, f16_ty);
+                                let exp_mask = self.const_u16_global(0x7C00);
+                                let zero = self.const_u16_global(0);
+                                let exp = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BITWISE_AND,
+                                    &[u16_ty, exp, bits, exp_mask],
+                                );
+                                let nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, nz, exp, zero],
+                                );
+                                let ninf = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, ninf, exp, exp_mask],
+                                );
+                                let ok = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOGICAL_AND,
+                                    &[self.t_bool, ok, nz, ninf],
+                                );
+                                ok
+                            } else {
+                                let (x, _) =
+                                    self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
+                                let bits = self.bitcast_to(self.t_u32, x, self.t_f32);
+                                let exp_mask = self.const_u32(0x7F80_0000);
+                                let zero = self.const_u32(0);
+                                let exp = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BITWISE_AND,
+                                    &[self.t_u32, exp, bits, exp_mask],
+                                );
+                                let nz = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, nz, exp, zero],
+                                );
+                                let ninf = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_NOT_EQUAL,
+                                    &[self.t_bool, ninf, exp, exp_mask],
+                                );
+                                let ok = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOGICAL_AND,
+                                    &[self.t_bool, ok, nz, ninf],
+                                );
+                                ok
+                            };
+                            self.bitcast_to(spv_ty, res_b, self.t_bool)
                         }
                         DXOP_BFREV => {
                             let (x, _) =
@@ -12164,7 +12272,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     let c = args.get(3).copied().unwrap_or(0);
                     let spv_ty = self.llvm_ty_to_spv(ret_ty);
                     let out = match opcode {
-                        DXOP_FMAD | DXOP_FMA => {
+                        DXOP_FMAD => {
                             let (va, _) = self.resolve_val_scalar(a, func_values, Some(self.t_f32));
                             let (vb, _) = self.resolve_val_scalar(b, func_values, Some(self.t_f32));
                             let (vc, _) = self.resolve_val_scalar(c, func_values, Some(self.t_f32));
@@ -12180,7 +12288,15 @@ impl<'a> DxilSpirvCtx<'a> {
                                 OP_F_ADD,
                                 &[self.t_f32, add, mul, vc],
                             );
-                            add
+                            self.bitcast_to(spv_ty, add, self.t_f32)
+                        }
+                        DXOP_FMA => {
+                            // DXIL `fma` requires single-rounding fused multiply-add.
+                            let (va, _) = self.resolve_val_scalar(a, func_values, Some(self.t_f32));
+                            let (vb, _) = self.resolve_val_scalar(b, func_values, Some(self.t_f32));
+                            let (vc, _) = self.resolve_val_scalar(c, func_values, Some(self.t_f32));
+                            let fma = self.glsl_ext(self.t_f32, GLSL_FMA, &[va, vb, vc]);
+                            self.bitcast_to(spv_ty, fma, self.t_f32)
                         }
                         DXOP_IMAD | DXOP_UMAD => {
                             let (va, _) = self.resolve_val_scalar(a, func_values, Some(self.t_u32));
@@ -12215,11 +12331,33 @@ impl<'a> DxilSpirvCtx<'a> {
                             let (off, _) =
                                 self.resolve_val_scalar(b, func_values, Some(self.t_u32));
                             let (base, _) = self.resolve_val_scalar(c, func_values, Some(op_ty));
+                            // DXIL masks width and offset to 5 bits (0..=31) and SPIR-V requires offset + count <= 32.
+                            let c31 = self.const_u32(31);
+                            let c32 = self.const_u32(32);
+                            let off5 = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_BITWISE_AND,
+                                &[self.t_u32, off5, off, c31],
+                            );
+                            let wid5 = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_BITWISE_AND,
+                                &[self.t_u32, wid5, w, c31],
+                            );
+                            let rem = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_I_SUB,
+                                &[self.t_u32, rem, c32, off5],
+                            );
+                            let eff_w = self.glsl_ext(self.t_u32, GLSL_U_MIN, &[wid5, rem]);
                             let id = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
                                 spv_op,
-                                &[op_ty, id, base, off, w],
+                                &[op_ty, id, base, off5, eff_w],
                             );
                             self.bitcast_to(spv_ty, id, op_ty)
                         }
@@ -12257,11 +12395,29 @@ impl<'a> DxilSpirvCtx<'a> {
                         func_values,
                         Some(self.t_u32),
                     );
+                    // DXIL masks width and offset to 5 bits (0..=31) and SPIR-V requires offset + count <= 32.
+                    let c31 = self.const_u32(31);
+                    let c32 = self.const_u32(32);
+                    let off5 = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_BITWISE_AND,
+                        &[self.t_u32, off5, off, c31],
+                    );
+                    let wid5 = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_BITWISE_AND,
+                        &[self.t_u32, wid5, w, c31],
+                    );
+                    let rem = self.spv.alloc();
+                    SpvEmitter::inst(&mut self.spv.body, OP_I_SUB, &[self.t_u32, rem, c32, off5]);
+                    let eff_w = self.glsl_ext(self.t_u32, GLSL_U_MIN, &[wid5, rem]);
                     let id = self.spv.alloc();
                     SpvEmitter::inst(
                         &mut self.spv.body,
                         OP_BIT_FIELD_INSERT,
-                        &[self.t_u32, id, base, ins, off, w],
+                        &[self.t_u32, id, base, ins, off5, eff_w],
                     );
                     let cast = self.bitcast_to(spv_ty, id, self.t_u32);
                     self.body_ops += 1;
@@ -15422,6 +15578,72 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
+            DXOP_QUAD_VOTE => {
+                // SM 6.7 dx.op.quadVote(op=222, i1 cond, i8 kind): 0 = QuadAny, 1 = QuadAll.
+                // Lowered via core SPIR-V 1.3 GroupNonUniformQuadSwap (horizontal + vertical)
+                // so SPV_KHR_quad_control is not required.
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM);
+                    self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let (cond, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_bool),
+                    );
+                    let op_kind = args
+                        .get(2)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0);
+                    if op_kind > 1 {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!("invalid dx.op.quadVote op kind {op_kind} (expected 0 or 1)"),
+                        ));
+                    }
+                    let combine_op = if op_kind == 1 {
+                        OP_LOGICAL_AND
+                    } else {
+                        OP_LOGICAL_OR
+                    };
+                    let scope = self.const_u32(SCOPE_SUBGROUP);
+                    let dir_h = self.const_u32(0);
+                    let dir_v = self.const_u32(1);
+                    let swap_h = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                        &[self.t_bool, swap_h, scope, cond, dir_h],
+                    );
+                    let pair = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        combine_op,
+                        &[self.t_bool, pair, cond, swap_h],
+                    );
+                    let swap_v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                        &[self.t_bool, swap_v, scope, pair, dir_v],
+                    );
+                    let quad_res = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        combine_op,
+                        &[self.t_bool, quad_res, pair, swap_v],
+                    );
+                    let out = self.bitcast_to(spv_ty, quad_res, self.t_bool);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
             DXOP_BARRIER => {
                 // DXIL BarrierMode bits (DxilConstants.h):
                 // 0x1 = SyncThreadGroup, 0x2 = UAVFenceGlobal, 0x4 = UAVFenceThreadGroup, 0x8 = TGSMFence.
@@ -17964,6 +18186,34 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_TEXTURE_GATHER
     } else if name.starts_with("dx.op.coverage") {
         DXOP_COVERAGE
+    } else if name.starts_with("dx.op.isNaN") {
+        DXOP_ISNAN
+    } else if name.starts_with("dx.op.isInf") {
+        DXOP_ISINF
+    } else if name.starts_with("dx.op.isFinite") {
+        DXOP_ISFINITE
+    } else if name.starts_with("dx.op.isNormal") {
+        DXOP_ISNORMAL
+    } else if name.starts_with("dx.op.bfrev") {
+        DXOP_BFREV
+    } else if name.starts_with("dx.op.countbits") {
+        DXOP_COUNTBITS
+    } else if name.starts_with("dx.op.firstbitLo") {
+        DXOP_FIRSTBIT_LO
+    } else if name.starts_with("dx.op.firstbitHi") {
+        DXOP_FIRSTBIT_HI
+    } else if name.starts_with("dx.op.firstbitSHi") {
+        DXOP_FIRSTBIT_SHI
+    } else if name.starts_with("dx.op.fmad") {
+        DXOP_FMAD
+    } else if name.starts_with("dx.op.fma") {
+        DXOP_FMA
+    } else if name.starts_with("dx.op.ibfe") {
+        DXOP_IBFE
+    } else if name.starts_with("dx.op.ubfe") {
+        DXOP_UBFE
+    } else if name.starts_with("dx.op.bfi") {
+        DXOP_BFI
     } else if name.starts_with("dx.op.legacyF32ToF16") {
         DXOP_LEGACY_F32_TO_F16
     } else if name.starts_with("dx.op.legacyF16ToF32") {
@@ -18040,8 +18290,14 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_WAVE_ACTIVE_BIT
     } else if name.starts_with("dx.op.wavePrefixOp") {
         DXOP_WAVE_PREFIX_OP
+    } else if name.starts_with("dx.op.waveAllBitCount") {
+        DXOP_WAVE_ALL_BIT_COUNT
+    } else if name.starts_with("dx.op.wavePrefixBitCount") {
+        DXOP_WAVE_PREFIX_BIT_COUNT
     } else if name.starts_with("dx.op.quadReadLaneAt") {
         DXOP_QUAD_READ_LANE_AT
+    } else if name.starts_with("dx.op.quadVote") {
+        DXOP_QUAD_VOTE
     } else if name.starts_with("dx.op.quadOp") {
         DXOP_QUAD_OP
     } else if name.starts_with("dx.op.bufferLoad") {
@@ -20011,6 +20267,8 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
         ("DXOP_SATURATE", DXOP_SATURATE),
         ("DXOP_ISNAN", DXOP_ISNAN),
         ("DXOP_ISINF", DXOP_ISINF),
+        ("DXOP_ISFINITE", DXOP_ISFINITE),
+        ("DXOP_ISNORMAL", DXOP_ISNORMAL),
         ("DXOP_COS", DXOP_COS),
         ("DXOP_SIN", DXOP_SIN),
         ("DXOP_TAN", DXOP_TAN),
@@ -20321,6 +20579,7 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
             DXOP_CREATE_HANDLE_FROM_BINDING,
         ),
         ("DXOP_CREATE_HANDLE_FROM_HEAP", DXOP_CREATE_HANDLE_FROM_HEAP),
+        ("DXOP_QUAD_VOTE", DXOP_QUAD_VOTE),
     ]
 }
 
@@ -20737,6 +20996,7 @@ mod spv16_spec_audit_tests {
         assert_eq!(GLSL_S_MAX, 42, "GLSL.std.450::SMax");
         assert_eq!(GLSL_F_CLAMP, 43, "GLSL.std.450::FClamp");
         assert_eq!(GLSL_S_CLAMP, 45, "GLSL.std.450::SClamp");
+        assert_eq!(GLSL_FMA, 50, "GLSL.std.450::Fma");
         assert_eq!(GLSL_PACK_HALF_2X16, 58, "GLSL.std.450::PackHalf2x16");
         assert_eq!(GLSL_UNPACK_HALF_2X16, 62, "GLSL.std.450::UnpackHalf2x16");
         assert_eq!(GLSL_FIND_I_LSB, 73, "GLSL.std.450::FindILsb");

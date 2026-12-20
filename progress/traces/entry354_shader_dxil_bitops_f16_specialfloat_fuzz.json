@@ -1,0 +1,77 @@
+{
+  "entry": 354,
+  "milestone": "Phase 2",
+  "title": "Audit and fix DXIL SM 6.0-6.7 bit-manipulation, special-float, FMA, legacy f16, wave bit-count, and quadVote opcodes, harden spv_opt GVN/CSE and validator operand checks, and add 2,600 deterministic DXIL fuzz cases",
+  "branch": "entry354-shader-dxil-sm66-bitops-f16-and-spv-cse-fuzz",
+  "base_commit": "0c301fc",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry354_shader_dxil_bitops_f16_specialfloat_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/dxil.rs, dxbc_dxil_spec_audit_tests.rs",
+      "area": "DXIL special-float opcodes (isNaN 8, isInf 9, isFinite 10, isNormal 11)",
+      "issue": "DXOP_ISFINITE (10) and DXOP_ISNORMAL (11) were completely missing from dxil.rs and spec_audit_dxop_table. DXOP_ISNAN (8) and DXOP_ISINF (9) returned raw bool without bitcast_to for non-i1 return signatures.",
+      "fix": "Added DXOP_ISFINITE = 10 lowered as !(OpIsNan(x) || OpIsInf(x)) and DXOP_ISNORMAL = 11 inspecting raw IEEE-754 exponent bits directly (u16 mask 0x7C00 for half/f16 so f16 subnormals are never promoted to f32 normals, and u32 mask 0x7F80_0000 for f32). Wrapped IsNaN/IsInf/IsFinite/IsNormal outputs in bitcast_to(spv_ty, ..., self.t_bool) and registered DXOP_ISFINITE/DXOP_ISNORMAL in dxbc_dxil_spec_audit_tests.rs."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "DXIL bitfield opcodes (bfi 53, ibfe 51, ubfe 52) and firstbit/bfrev/countbits",
+      "issue": "dx.op.bfi, dx.op.ibfe, and dx.op.ubfe forwarded raw width and offset operands directly into SPIR-V OpBitFieldInsert/SExtract/UExtract without masking to 5 bits (0..=31) or clamping count so offset + count <= 32 as required by SPIR-V 1.6.",
+      "fix": "Verified exact DXIL-to-SPIR-V operand mapping (bfi: width, offset, insert, base -> Base, Insert, Offset, Count; ibfe/ubfe: width, offset, base -> Base, Offset, Count) and firstbitHi/firstbitSHi 31 - msb polarity. Masked width and offset with 0x1F and clamped effective count with UMin(wid5, 32 - off5) so DXIL bit-wrapping semantics match bit-for-bit with zero SPIR-V undefined behavior."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "DXIL fused multiply-add (fma 47 vs fmad 46)",
+      "issue": "DXOP_FMA (47) was grouped with DXOP_FMAD (46) and emitted two rounded instructions (OpFMul + OpFAdd) instead of single-rounding GLSL.std.450 Fma (50), and neither branch converted non-f32 return types (such as half) via bitcast_to.",
+      "fix": "Added GLSL_FMA = 50 (locked down in spv16_spec_audit_tests), split DXOP_FMA to emit OpExtInst GLSL.std.450 Fma, and applied bitcast_to(spv_ty, ..., self.t_f32) to both DXOP_FMAD and DXOP_FMA."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "area": "SM 6.7 dx.op.quadVote (222), SM 6.6 createHandleFromBinding (217), and infer_dxop_from_name",
+      "issue": "DXOP_QUAD_VOTE (222, QuadAny=0 / QuadAll=1) was missing. decode_register_handle_and_resource computed upper - lower without checked_sub on malformed ResBind metadata. infer_dxop_from_name lacked entries for isNaN, isInf, isFinite, isNormal, bfrev, countbits, firstbitLo, firstbitHi, firstbitSHi, fmad, fma, ibfe, ubfe, bfi, waveAllBitCount, wavePrefixBitCount, and quadVote.",
+      "fix": "Added DXOP_QUAD_VOTE = 222 lowered via core SPIR-V 1.3 horizontal + vertical OpGroupNonUniformQuadSwap and OpLogicalOr/OpLogicalAnd (no SPV_KHR_quad_control requirement), rejecting invalid op_kind > 1, and wired it into uses_quad_or_deriv and spec_audit_dxop_table. Changed upper - lower to upper.checked_sub(lower) in decode_register_handle_and_resource. Added all missing opcode names to infer_dxop_from_name."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs, spirv.rs",
+      "area": "GVN/CSE canonicalization, bit/special-float folding, and SPIR-V validator operand checks",
+      "issue": "canonicalize_gvn_key did not canonicalize commutative multiply operands (a, b) in GLSL.std.450 Fma(a, b, c). Constant IsNan/IsInf, double BitReverse, and identity BitFieldInsert/SExtract/UExtract (count=0 or offset=0, count=32) were not folded. validate_spirv did not enforce exact operand counts for OpIsNan, OpIsInf, OpBitReverse, OpBitCount, OpBitFieldSExtract, OpBitFieldUExtract, OpBitFieldInsert, or the 5-operand minimum for OpGroupNonUniformBallotBitCount.",
+      "fix": "Canonicalized (ops[4], ops[5]) for GLSL_FMA in canonicalize_gvn_key, added constant folding for OpIsNan/OpIsInf on 32-bit float scalars, identity folding for OpBitField{Insert,SExtract,UExtract}, and undecorated double-BitReverse folding via DefPattern::BitReverse while keeping OpDecorate/OpName protection intact. Tightened operand-count checks in validate_spirv for all eight opcodes."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "targeted_new_tests": [
+      "entry354_dxil_bfi_ibfe_ubfe_operand_order_and_5bit_masking",
+      "entry354_dxil_firstbit_bfrev_countbits_and_fma_vs_fmad",
+      "entry354_dxil_special_float_f32_and_f16_legacy_wave_quad",
+      "entry354_spv_opt_cse_folding_and_decoration_name_safety",
+      "entry354_validator_rejects_bad_bitop_specialfloat_and_ballot_counts",
+      "entry354_invalid_quad_vote_kind_rejected_cleanly",
+      "entry354_deterministic_fuzz_2600_dxil_bitops_f16_specialfloat_wave_quad"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "total_passed": 341,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Verified exact DXIL official opcode numbers (bfrev=30, countbits=31, firstbitLo=32, firstbitHi=33, firstbitSHi=34, fma=47, ibfe=51, ubfe=52, bfi=53, isNaN=8, isInf=9, isFinite=10, isNormal=11, legacyF32ToF16=130, legacyF16ToF32=131, waveAllBitCount=135, wavePrefixBitCount=136, createHandleFromBinding=217, quadVote=222)."
+  }
+}

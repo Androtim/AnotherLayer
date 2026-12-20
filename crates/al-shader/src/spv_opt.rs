@@ -3549,6 +3549,16 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
                     };
                     args.push(a);
                     args.push(b);
+                } else if ops.len() == 7 && gop == GLSL_FMA {
+                    // Canonicalize commutative multiply operands (a, b) in fma(a, b, c).
+                    let (a, b) = if ops[4] <= ops[5] {
+                        (ops[4], ops[5])
+                    } else {
+                        (ops[5], ops[4])
+                    };
+                    args.push(a);
+                    args.push(b);
+                    args.push(ops[6]);
                 } else {
                     args.extend_from_slice(&ops[4..]);
                 }
@@ -3687,6 +3697,7 @@ fn peephole_and_gvn_pass(
         FNegate(u32),                   // src
         SNegate(u32),                   // src
         BitNot(u32),                    // src
+        BitReverse(u32),                // src
         FAbs,                           // marker
         LogicalNot(u32),                // src
         Construct(Vec<u32>),            // elems
@@ -3725,6 +3736,13 @@ fn peephole_and_gvn_pass(
                 }
                 OP_NOT if inst.ops.len() == 3 => {
                     defs.insert(inst.ops[1], DefPattern::BitNot(inst.ops[2]));
+                }
+                OP_BIT_REVERSE
+                    if inst.ops.len() == 3
+                        && !tbl.decorated_ids.any_dec.contains(&inst.ops[1])
+                        && !tbl.protected_ids.contains(&inst.ops[1]) =>
+                {
+                    defs.insert(inst.ops[1], DefPattern::BitReverse(inst.ops[2]));
                 }
                 OP_EXT_INST
                     if inst.ops.len() == 5
@@ -4531,6 +4549,43 @@ fn peephole_and_gvn_pass(
                     if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
                         replaced_with =
                             Some(tbl.get_or_create_const_32(m, res_ty, bits.reverse_bits()));
+                    } else if let Some(DefPattern::BitReverse(inner)) = defs.get(&src) {
+                        let inner = resolve(*inner, remap);
+                        if tbl.id_types.get(&inner).copied() == Some(res_ty) {
+                            replaced_with = Some(inner);
+                        }
+                    }
+                }
+                OP_IS_NAN if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if tbl
+                        .id_types
+                        .get(&src)
+                        .is_some_and(|&t| tbl.is_32bit_float_scalar(t))
+                    {
+                        if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
+                            if let Some(nc) =
+                                tbl.get_or_create_bool_const(m, f32::from_bits(*bits).is_nan())
+                            {
+                                replaced_with = Some(nc);
+                            }
+                        }
+                    }
+                }
+                OP_IS_INF if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if tbl
+                        .id_types
+                        .get(&src)
+                        .is_some_and(|&t| tbl.is_32bit_float_scalar(t))
+                    {
+                        if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
+                            if let Some(nc) =
+                                tbl.get_or_create_bool_const(m, f32::from_bits(*bits).is_infinite())
+                            {
+                                replaced_with = Some(nc);
+                            }
+                        }
                     }
                 }
                 OP_BIT_COUNT if inst.ops.len() == 3 && tbl.is_32bit_int_scalar(res_ty) => {
@@ -4543,73 +4598,102 @@ fn peephole_and_gvn_pass(
                 OP_BIT_FIELD_U_EXTRACT
                     if inst.ops.len() == 5 && tbl.is_32bit_int_scalar(res_ty) =>
                 {
+                    let c_base = tbl.consts.get(&inst.ops[2]).copied();
+                    let c_off = tbl.consts.get(&inst.ops[3]).copied();
+                    let c_cnt = tbl.consts.get(&inst.ops[4]).copied();
                     if let (
                         Some(ConstVal::Scalar32 { bits: base, .. }),
                         Some(ConstVal::Scalar32 { bits: offset, .. }),
                         Some(ConstVal::Scalar32 { bits: count, .. }),
-                    ) = (
-                        tbl.consts.get(&inst.ops[2]),
-                        tbl.consts.get(&inst.ops[3]),
-                        tbl.consts.get(&inst.ops[4]),
-                    ) {
-                        if *offset <= 32 && *count <= 32 && offset.saturating_add(*count) <= 32 {
-                            let out = if *count == 0 {
+                    ) = (c_base, c_off, c_cnt)
+                    {
+                        if offset <= 32 && count <= 32 && offset.saturating_add(count) <= 32 {
+                            let out = if count == 0 {
                                 0
-                            } else if *count == 32 {
-                                *base
+                            } else if count == 32 {
+                                base
                             } else {
-                                (*base >> *offset) & ((1u32 << *count) - 1)
+                                (base >> offset) & ((1u32 << count) - 1)
                             };
                             replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, out));
                         }
+                    } else if matches!(
+                        c_off,
+                        Some(ConstVal::Scalar32 { bits, .. }) if bits <= 32
+                    ) && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                    {
+                        replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                    } else if matches!(c_off, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                        && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 32, .. }))
+                    {
+                        replaced_with = Some(inst.ops[2]);
                     }
                 }
                 OP_BIT_FIELD_S_EXTRACT
                     if inst.ops.len() == 5 && tbl.is_32bit_int_scalar(res_ty) =>
                 {
+                    let c_base = tbl.consts.get(&inst.ops[2]).copied();
+                    let c_off = tbl.consts.get(&inst.ops[3]).copied();
+                    let c_cnt = tbl.consts.get(&inst.ops[4]).copied();
                     if let (
                         Some(ConstVal::Scalar32 { bits: base, .. }),
                         Some(ConstVal::Scalar32 { bits: offset, .. }),
                         Some(ConstVal::Scalar32 { bits: count, .. }),
-                    ) = (
-                        tbl.consts.get(&inst.ops[2]),
-                        tbl.consts.get(&inst.ops[3]),
-                        tbl.consts.get(&inst.ops[4]),
-                    ) {
-                        if *offset <= 32 && *count <= 32 && offset.saturating_add(*count) <= 32 {
-                            let out = if *count == 0 {
+                    ) = (c_base, c_off, c_cnt)
+                    {
+                        if offset <= 32 && count <= 32 && offset.saturating_add(count) <= 32 {
+                            let out = if count == 0 {
                                 0
                             } else {
-                                (((*base << (32 - *offset - *count)) as i32) >> (32 - *count))
-                                    as u32
+                                (((base << (32 - offset - count)) as i32) >> (32 - count)) as u32
                             };
                             replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, out));
                         }
+                    } else if matches!(
+                        c_off,
+                        Some(ConstVal::Scalar32 { bits, .. }) if bits <= 32
+                    ) && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                    {
+                        replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                    } else if matches!(c_off, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                        && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 32, .. }))
+                    {
+                        replaced_with = Some(inst.ops[2]);
                     }
                 }
                 OP_BIT_FIELD_INSERT if inst.ops.len() == 6 && tbl.is_32bit_int_scalar(res_ty) => {
+                    let c_base = tbl.consts.get(&inst.ops[2]).copied();
+                    let c_ins = tbl.consts.get(&inst.ops[3]).copied();
+                    let c_off = tbl.consts.get(&inst.ops[4]).copied();
+                    let c_cnt = tbl.consts.get(&inst.ops[5]).copied();
                     if let (
                         Some(ConstVal::Scalar32 { bits: base, .. }),
                         Some(ConstVal::Scalar32 { bits: insert, .. }),
                         Some(ConstVal::Scalar32 { bits: offset, .. }),
                         Some(ConstVal::Scalar32 { bits: count, .. }),
-                    ) = (
-                        tbl.consts.get(&inst.ops[2]),
-                        tbl.consts.get(&inst.ops[3]),
-                        tbl.consts.get(&inst.ops[4]),
-                        tbl.consts.get(&inst.ops[5]),
-                    ) {
-                        if *offset <= 32 && *count <= 32 && offset.saturating_add(*count) <= 32 {
-                            let out = if *count == 0 {
-                                *base
-                            } else if *count == 32 {
-                                *insert
+                    ) = (c_base, c_ins, c_off, c_cnt)
+                    {
+                        if offset <= 32 && count <= 32 && offset.saturating_add(count) <= 32 {
+                            let out = if count == 0 {
+                                base
+                            } else if count == 32 {
+                                insert
                             } else {
-                                let mask = ((1u32 << *count) - 1) << *offset;
-                                (*base & !mask) | ((*insert << *offset) & mask)
+                                let mask = ((1u32 << count) - 1) << offset;
+                                (base & !mask) | ((insert << offset) & mask)
                             };
                             replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, out));
                         }
+                    } else if matches!(
+                        c_off,
+                        Some(ConstVal::Scalar32 { bits, .. }) if bits <= 32
+                    ) && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                    {
+                        replaced_with = Some(inst.ops[2]);
+                    } else if matches!(c_off, Some(ConstVal::Scalar32 { bits: 0, .. }))
+                        && matches!(c_cnt, Some(ConstVal::Scalar32 { bits: 32, .. }))
+                    {
+                        replaced_with = Some(inst.ops[3]);
                     }
                 }
                 OP_LOGICAL_NOT if inst.ops.len() == 3 => {

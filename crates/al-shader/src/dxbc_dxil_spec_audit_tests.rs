@@ -533,6 +533,8 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
     ("DXOP_SATURATE", 7, "Saturate"),
     ("DXOP_ISNAN", 8, "IsNaN"),
     ("DXOP_ISINF", 9, "IsInf"),
+    ("DXOP_ISFINITE", 10, "IsFinite"),
+    ("DXOP_ISNORMAL", 11, "IsNormal"),
     ("DXOP_COS", 12, "Cos"),
     ("DXOP_SIN", 13, "Sin"),
     ("DXOP_TAN", 14, "Tan"),
@@ -885,6 +887,7 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
         "CreateHandleFromBinding",
     ),
     ("DXOP_CREATE_HANDLE_FROM_HEAP", 218, "CreateHandleFromHeap"),
+    ("DXOP_QUAD_VOTE", 222, "QuadVote"),
 ];
 
 #[test]

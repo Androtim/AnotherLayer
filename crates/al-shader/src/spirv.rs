@@ -3830,17 +3830,58 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
-                if ops.len() < 4 {
+                let min_ops = if op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT {
+                    5
+                } else {
+                    4
+                };
+                if ops.len() < min_ops {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "GroupNonUniform ballot opcode {op} requires at least 4 operands (got {})",
+                            "GroupNonUniform ballot opcode {op} requires at least {min_ops} operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
                 uses_subgroup_ops = true;
                 uses_sg_ballot = true;
+            }
+            156 | 157 | 204 | 205 => {
+                // OpIsNan, OpIsInf, OpBitReverse, OpBitCount: (ResultType, ResultId, Operand)
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "unary special-float/bit opcode {op} requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            OP_BIT_FIELD_S_EXTRACT | OP_BIT_FIELD_U_EXTRACT => {
+                // OpBitField{S,U}Extract: (ResultType, ResultId, Base, Offset, Count)
+                if ops.len() != 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "bitfield extract opcode {op} requires exactly 5 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+            }
+            201 => {
+                // OpBitFieldInsert: (ResultType, ResultId, Base, Insert, Offset, Count)
+                if ops.len() != 6 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpBitFieldInsert requires exactly 6 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_GROUP_NON_UNIFORM_SHUFFLE => {
                 uses_subgroup_ops = true;
