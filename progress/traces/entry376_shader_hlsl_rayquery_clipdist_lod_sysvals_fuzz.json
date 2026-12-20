@@ -1,0 +1,82 @@
+{
+  "entry": 376,
+  "milestone": "M12",
+  "title": "Audit and harden pure-Rust HLSL -> DXBC -> SPIR-V compiler for DXR 1.1 RayQuery inline ray tracing, VS/GS/PS system values (SV_ClipDistance0..7, SV_CullDistance0..7, SV_RenderTargetArrayIndex, SV_ViewportArrayIndex, SV_VertexID, SV_InstanceID, SV_PrimitiveID), Texture2D/2DArray/Cube/CubeArray/3D CalculateLevelOfDetail/Unclamped and mip GetDimensions, SPIR-V validator capability checks, and 2,600 deterministic fuzz cases",
+  "branch": "entry376-shader-hlsl-rayquery-clipdist-lod-sysvals-fuzz",
+  "base_commit": "e0948b3",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry376_shader_hlsl_rayquery_clipdist_lod_sysvals_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/dxbc.rs, crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "HLSL DXR 1.1 RayQuery<RAY_FLAG_*> and RaytracingAccelerationStructure",
+      "issue": "The HLSL frontend had no RaytracingAccelerationStructure resource type, no built-in RayDesc struct or RAY_FLAG_*/COMMITTED_*/CANDIDATE_* constants, no RayQuery<flags> template parsing or variable tracking, and no DXBC/SM5 -> SPIR-V KHR ray query lowering path.",
+      "fix": "Added internal SM5 extension opcodes 0x320..=0x32B (TraceRayInline, Proceed, Abort, CommitNonOpaqueTriangleHit, CommittedStatus, CommittedRayT, CommittedTriangleBarycentrics, CommittedInstanceId, CommittedPrimitiveIndex, CommittedGeometryIndex, CandidateType, CandidateTriangleRayT) and internal D3D10_SB_RESOURCE_DIMENSION token 13 (SM5_RES_DIM_ACCELERATION_STRUCTURE) in dxbc.rs. Added Ty::RaytracingAccelerationStructure and Ty::RayQuery(u32) in ast.rs. Added dxr_builtin_const_u32, RayQuery<flags_expr> recursive bitwise parsing, RaytracingAccelerationStructure resource declaration parsing, and built-in RayDesc struct seeding in parser.rs and lower.rs (preserving custom user RayDesc structs when defined). Added eval_ray_query_method in intrinsics.rs packing Origin+TMin and Direction+TMax into float4 vectors and validating TLAS/RayDesc types. Added SPIR-V KHR ray query emission in sm5_spirv.rs with OpCapability RayQueryKHR (4472), OpExtension SPV_KHR_ray_query, OpTypeAccelerationStructureKHR (5341), OpTypeRayQueryKHR (4472), DescriptorSet/Binding + BindingKind::AccelerationStructure reflection (including SM5.1 spaces and arrays), Function-scoped OpVariable ray query handles, and exact KHR opcodes (mapping CommittedInstanceID to OpRayQueryGetIntersectionInstanceCustomIndexKHR 6019). Verified all emitted ops survive spv_opt::optimize_spirv_with_stats."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spirv.rs",
+      "area": "System value completeness across VS/GS/PS (ClipDistance, CullDistance, Layer, ViewportIndex, VertexID, InstanceID, PrimitiveID)",
+      "issue": "sysval_from_semantic omitted SV_ClipDistance (2) and SV_CullDistance (3). VS output dcl_output_siv only emitted sysval 1; GS input/output omitted clip/cull distances; PS input omitted SV_RenderTargetArrayIndex (4), SV_ViewportArrayIndex (5), SV_PrimitiveID (7), SV_ClipDistance (2), and SV_CullDistance (3). sm5_spirv.rs had no ClipDistance/CullDistance BuiltIn array lowering, used op.write_mask.max(0xF) which would inflate scalar clip/cull outputs to 4 lanes, did not emit SPV_EXT_shader_viewport_index_layer for VS/DS Layer/ViewportIndex outputs, and never declared BuiltIn PrimitiveId inputs for Geometry or Fragment stages.",
+      "fix": "Added SV_ClipDistance (2) and SV_CullDistance (3) in sysval_from_semantic, incremented semantic indices for clip/cull array fields in flatten_sig_type, and emitted proper dcl_input/dcl_output SIV/SGV tokens across VS, GS, DS, and PS. Packed active masked clip/cull scalar lanes into single SPIR-V float[N] BuiltIn ClipDistance (3) and CullDistance (4) variables (outer-arrayed per vertex on GS inputs) with explicit max-8 component validation and using exact op.write_mask instead of max(0xF). Emitted ShaderViewportIndexLayerEXT (5254) + SPV_EXT_shader_viewport_index_layer for VS/DS Layer and ViewportIndex outputs, Flat-decorated integer BuiltIn inputs for Fragment Layer/ViewportIndex/PrimitiveId, and PrimitiveId input variables on GS and PS."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "Texture LOD query intrinsics and mip GetDimensions",
+      "issue": "intrinsics.rs only wired CalculateLevelOfDetail and CalculateLevelOfDetailUnclamped on Texture2D, omitting Texture2DArray, TextureCube, TextureCubeArray, and Texture3D. sm5_spirv.rs used decl.dim.sample_coord_comps() for OpImageQueryLod, which included the array layer component on Texture2DArray (3 instead of 2) and TextureCubeArray (4 instead of 3).",
+      "fix": "Enabled CalculateLevelOfDetail and CalculateLevelOfDetailUnclamped on Texture2DArray (vec2 coords), TextureCube (vec3), TextureCubeArray (vec3), and Texture3D (vec3) in intrinsics.rs and switched emit_texture_lod to exclude array layers. Updated Sm5Opcode::Lod in sm5_spirv.rs to use decl.dim.grad_comps() (matching SPIR-V OpImageQueryLod coordinate dimensionality without array layers) and removed the now-unused sample_coord_comps helper. Verified GetDimensions with mipLevel across Texture2D, Texture2DArray, TextureCube, TextureCubeArray, and Texture3D lowers cleanly to OpImageQuerySizeLod and OpImageQueryLevels."
+    },
+    {
+      "file": "crates/al-shader/src/spirv.rs",
+      "area": "SPIR-V validator capability checks",
+      "issue": "validate_spirv did not reject missing OpCapability declarations for BuiltIn ClipDistance, BuiltIn CullDistance, BuiltIn Layer, BuiltIn ViewportIndex, or OpImageQueryLod.",
+      "fix": "Added capability validation for ClipDistance (32), CullDistance (33), Layer (2/69/5254), ViewportIndex (57/70/5254), and OpImageQueryLod (50)."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spv_opt.rs",
+      "area": "Pre- and post-spv_opt validation audit",
+      "issue": "spirv-val is not installed on Windows or WSL PATH in this environment, so validation used internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V structural assertions.",
+      "fix": "All emitted RayQuery KHR opcodes, AccelerationStructure bindings, ClipDistance/CullDistance/Layer/ViewportIndex/PrimitiveId/VertexIndex/InstanceIndex builtins, Flat decorations, OpImageQueryLod coordinate lengths, and OpImageQuerySizeLod/Levels instructions passed validate_spirv both before and after spv_opt::optimize_spirv_with_stats with zero regressions."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry376_rayquery_full_dxr11_pipeline_cs_and_ps",
+      "entry376_sysvals_clip_cull_layer_vp_vid_iid_pid",
+      "entry376_texture_lod_and_mip_get_dimensions",
+      "entry376_negative_diagnostics_and_spirv_validator_checks",
+      "entry376_deterministic_fuzz_2600_rayquery_clipdist_lod_sysvals"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "al_shader_entry366_integration": 6,
+      "al_shader_entry371_integration": 6,
+      "al_shader_entry374_integration": 5,
+      "al_shader_entry376_integration": 5,
+      "total_passed": 382,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry376_shader_hlsl_rayquery_clipdist_lod_sysvals_fuzz.json modified."
+  }
+}

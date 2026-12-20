@@ -173,6 +173,20 @@ const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
 const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
 const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
+const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
+const OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: u16 = 4476;
+const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
+const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
+const OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: u16 = 6019;
+const OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR: u16 = 6022;
+const OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR: u16 = 6023;
+const OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR: u16 = 6024;
+const RAY_QUERY_INTERSECTION_CANDIDATE: u32 = 0;
+const RAY_QUERY_INTERSECTION_COMMITTED: u32 = 1;
 
 // GLSL.std.450 opcodes
 const GLSL_ROUND_EVEN: u32 = 2;
@@ -216,6 +230,8 @@ const CAP_TESSELLATION: u32 = 3;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
+const CAP_CLIP_DISTANCE: u32 = 32;
+const CAP_CULL_DISTANCE: u32 = 33;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
@@ -237,6 +253,8 @@ const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+const CAP_RAY_QUERY_KHR: u32 = 4472;
+const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
@@ -300,6 +318,8 @@ const DEC_OFFSET: u32 = 35;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_CLIP_DISTANCE: u32 = 3;
+const BUILTIN_CULL_DISTANCE: u32 = 4;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#InvocationId
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
@@ -422,15 +442,6 @@ impl Sm5ResDim {
         }
     }
 
-    fn sample_coord_comps(self) -> usize {
-        match self {
-            Self::Buffer | Self::Tex1D => 1,
-            Self::Tex2D | Self::Tex2DMS | Self::Tex1DArray => 2,
-            Self::Tex3D | Self::TexCube | Self::Tex2DArray | Self::Tex2DMSArray => 3,
-            Self::TexCubeArray => 4,
-        }
-    }
-
     fn grad_comps(self) -> usize {
         match self {
             Self::Buffer | Self::Tex1D | Self::Tex1DArray => 1,
@@ -490,6 +501,17 @@ struct ProgramDecls {
     cb_slots: BTreeMap<(u32, u32), u32>,
     tex_srvs: BTreeMap<(u32, u32), Sm5TexDecl>,
     tex_srv_arrays: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)>, // sym_id -> (space, lo, hi, decl)
+    accel_srvs: BTreeSet<(u32, u32)>,
+    accel_srv_arrays: BTreeMap<u32, (u32, u32, u32)>, // sym_id -> (space, lo, hi)
+    ray_query_ids: BTreeSet<u32>,
+    clip_dist_out_slots: BTreeMap<u32, (u8, u32)>, // reg -> (mask, base_idx)
+    clip_dist_out_count: u32,
+    cull_dist_out_slots: BTreeMap<u32, (u8, u32)>, // reg -> (mask, base_idx)
+    cull_dist_out_count: u32,
+    clip_dist_in_slots: BTreeMap<u32, (u8, u32)>, // reg -> (mask, base_idx)
+    clip_dist_in_count: u32,
+    cull_dist_in_slots: BTreeMap<u32, (u8, u32)>, // reg -> (mask, base_idx)
+    cull_dist_in_count: u32,
     struct_srvs: BTreeMap<(u32, u32), u32>,
     struct_srv_arrays: BTreeMap<u32, (u32, u32, u32, u32, bool)>, // sym_id -> (space, lo, hi, stride, is_raw)
     raw_srvs: BTreeSet<(u32, u32)>,
@@ -559,6 +581,11 @@ struct InRegInfo {
     is_front_face: bool,
     is_sample_index: bool,
     is_barycentrics: bool,
+    is_layer: bool,
+    is_viewport_index: bool,
+    is_prim_id: bool,
+    is_clip_dist: bool,
+    is_cull_dist: bool,
     interp_mode: u8, // D3D10_SB_INTERPOLATION_MODE: 1=const, 2=lin, 3=lin_centroid, 4=nopersp, 5=nopersp_centroid, 6=lin_sample, 7=nopersp_sample
     mask: u8,
     component_type: u32,
@@ -575,6 +602,11 @@ impl Default for InRegInfo {
             is_front_face: false,
             is_sample_index: false,
             is_barycentrics: false,
+            is_layer: false,
+            is_viewport_index: false,
+            is_prim_id: false,
+            is_clip_dist: false,
+            is_cull_dist: false,
             interp_mode: 0,
             mask: 0,
             component_type: 3,
@@ -590,6 +622,9 @@ struct OutRegInfo {
     is_layer: bool,
     is_viewport_index: bool,
     is_prim_id: bool,
+    is_clip_dist: bool,
+    is_cull_dist: bool,
+    clip_cull_mask: u8,
     mask: u8,
     tess_factor_outer_idx: Option<u32>,
     tess_factor_inner_idx: Option<u32>,
@@ -612,6 +647,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut cb_slots = BTreeMap::new();
     let mut tex_srvs = BTreeMap::new();
     let mut tex_srv_arrays_all: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)> = BTreeMap::new();
+    let mut accel_srvs = BTreeSet::new();
+    let mut accel_srv_arrays_all: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+    let mut ray_query_ids = BTreeSet::new();
     let mut struct_srvs = BTreeMap::new();
     let mut struct_srv_arrays_all: BTreeMap<u32, (u32, u32, u32, u32, bool)> = BTreeMap::new();
     let mut raw_srvs = BTreeSet::new();
@@ -888,28 +926,49 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             }
             Sm5Opcode::DclResource => {
                 if let Some(op) = insn.operands.first() {
-                    let dim =
-                        Sm5ResDim::from_dcl_token(insn.raw_words.first().copied().unwrap_or(0));
-                    let ret = Sm5RetKind::from_ret_word(
-                        insn.scalar_args.first().copied().unwrap_or(0x5555),
-                    );
-                    if is_sm51 && op.indices.len() >= 3 {
-                        let sym_id = op.indices[0];
-                        let lo = op.indices[1];
-                        let hi_raw = op.indices[2].max(lo);
-                        let hi = hi_raw.min(lo.saturating_add(63));
-                        let space = insn.scalar_args.last().copied().unwrap_or(0);
-                        srv_id_space.insert(sym_id, space);
-                        if hi_raw > lo {
-                            tex_srv_arrays_all
-                                .insert(sym_id, (space, lo, hi_raw, Sm5TexDecl { dim, ret }));
-                        }
-                        for reg in lo..=hi {
-                            tex_srvs.insert((space, reg), Sm5TexDecl { dim, ret });
+                    let op_tok = insn.raw_words.first().copied().unwrap_or(0);
+                    let dim_raw = (op_tok >> 11) & 0x1F;
+                    if dim_raw == crate::dxbc::SM5_RES_DIM_ACCELERATION_STRUCTURE {
+                        if is_sm51 && op.indices.len() >= 3 {
+                            let sym_id = op.indices[0];
+                            let lo = op.indices[1];
+                            let hi_raw = op.indices[2].max(lo);
+                            let hi = hi_raw.min(lo.saturating_add(63));
+                            let space = insn.scalar_args.last().copied().unwrap_or(0);
+                            srv_id_space.insert(sym_id, space);
+                            if hi_raw > lo {
+                                accel_srv_arrays_all.insert(sym_id, (space, lo, hi_raw));
+                            }
+                            for reg in lo..=hi {
+                                accel_srvs.insert((space, reg));
+                            }
+                        } else {
+                            let slot = op.indices.first().copied().unwrap_or(0);
+                            accel_srvs.insert((0, slot));
                         }
                     } else {
-                        let slot = op.indices.first().copied().unwrap_or(0);
-                        tex_srvs.insert((0, slot), Sm5TexDecl { dim, ret });
+                        let dim = Sm5ResDim::from_dcl_token(op_tok);
+                        let ret = Sm5RetKind::from_ret_word(
+                            insn.scalar_args.first().copied().unwrap_or(0x5555),
+                        );
+                        if is_sm51 && op.indices.len() >= 3 {
+                            let sym_id = op.indices[0];
+                            let lo = op.indices[1];
+                            let hi_raw = op.indices[2].max(lo);
+                            let hi = hi_raw.min(lo.saturating_add(63));
+                            let space = insn.scalar_args.last().copied().unwrap_or(0);
+                            srv_id_space.insert(sym_id, space);
+                            if hi_raw > lo {
+                                tex_srv_arrays_all
+                                    .insert(sym_id, (space, lo, hi_raw, Sm5TexDecl { dim, ret }));
+                            }
+                            for reg in lo..=hi {
+                                tex_srvs.insert((space, reg), Sm5TexDecl { dim, ret });
+                            }
+                        } else {
+                            let slot = op.indices.first().copied().unwrap_or(0);
+                            tex_srvs.insert((0, slot), Sm5TexDecl { dim, ret });
+                        }
                     }
                 }
             }
@@ -1205,6 +1264,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         } else if sv == 10 && stage == ShaderStage::Fragment {
                             e.is_sample_index = true;
                             uses_sample_rate_shading = true;
+                        } else if sv == 4 && stage == ShaderStage::Fragment {
+                            e.is_layer = true;
+                        } else if sv == 5 && stage == ShaderStage::Fragment {
+                            e.is_viewport_index = true;
+                        } else if sv == 7 && stage == ShaderStage::Fragment {
+                            e.is_prim_id = true;
+                            uses_primitive_id = true;
                         }
                     }
                 }
@@ -1229,6 +1295,17 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             e.mask |= op.write_mask.max(1);
                             if sv == 1 {
                                 e.is_sys_pos = true;
+                            } else if sv == 2 {
+                                e.is_clip_dist = true;
+                            } else if sv == 3 {
+                                e.is_cull_dist = true;
+                            } else if sv == 4 && stage == ShaderStage::Fragment {
+                                e.is_layer = true;
+                            } else if sv == 5 && stage == ShaderStage::Fragment {
+                                e.is_viewport_index = true;
+                            } else if sv == 7 && stage == ShaderStage::Fragment {
+                                e.is_prim_id = true;
+                                uses_primitive_id = true;
                             } else if sv == 23 && stage == ShaderStage::Fragment {
                                 e.is_barycentrics = true;
                                 uses_barycentrics = true;
@@ -1348,6 +1425,20 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             e.mask |= op.write_mask.max(0xF);
                             if sv == 1 {
                                 e.is_sys_pos = true;
+                            } else if sv == 2 {
+                                e.is_clip_dist = true;
+                                e.clip_cull_mask |= if op.write_mask == 0 {
+                                    0xF
+                                } else {
+                                    op.write_mask & 0xF
+                                };
+                            } else if sv == 3 {
+                                e.is_cull_dist = true;
+                                e.clip_cull_mask |= if op.write_mask == 0 {
+                                    0xF
+                                } else {
+                                    op.write_mask & 0xF
+                                };
                             } else if sv == 4 {
                                 e.is_layer = true;
                             } else if sv == 5 {
@@ -1516,6 +1607,30 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             | Sm5Opcode::QuadReadAcrossDiag => {
                 uses_subgroup = true;
                 uses_subgroup_quad = true;
+            }
+            Sm5Opcode::RayQueryTraceRayInline
+            | Sm5Opcode::RayQueryAbort
+            | Sm5Opcode::RayQueryCommitNonOpaqueTriangleHit => {
+                if let Some(op) = insn.operands.first() {
+                    if op.reg_type == Sm5RegType::Immediate32 {
+                        ray_query_ids.insert(op.imm32[0]);
+                    }
+                }
+            }
+            Sm5Opcode::RayQueryProceed
+            | Sm5Opcode::RayQueryCommittedStatus
+            | Sm5Opcode::RayQueryCommittedRayT
+            | Sm5Opcode::RayQueryCommittedTriangleBarycentrics
+            | Sm5Opcode::RayQueryCommittedInstanceId
+            | Sm5Opcode::RayQueryCommittedPrimitiveIndex
+            | Sm5Opcode::RayQueryCommittedGeometryIndex
+            | Sm5Opcode::RayQueryCandidateType
+            | Sm5Opcode::RayQueryCandidateTriangleRayT => {
+                if let Some(op) = insn.operands.get(1) {
+                    if op.reg_type == Sm5RegType::Immediate32 {
+                        ray_query_ids.insert(op.imm32[0]);
+                    }
+                }
             }
             _ => {}
         }
@@ -1692,6 +1807,81 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         }
     }
 
+    let mut accel_srv_arrays = BTreeMap::new();
+    for (sym_id, (space, lo, hi)) in accel_srv_arrays_all {
+        if dyn_srv_syms.contains(&sym_id) || hi.saturating_sub(lo) >= 64 {
+            let cap_hi = hi.min(lo.saturating_add(63));
+            for reg in lo..=cap_hi {
+                accel_srvs.remove(&(space, reg));
+            }
+            accel_srv_arrays.insert(sym_id, (space, lo, hi));
+        }
+    }
+
+    // Pack SV_ClipDistance / SV_CullDistance registers into contiguous SPIR-V float[N] arrays (max 8 each).
+    let mut clip_dist_out_slots = BTreeMap::new();
+    let mut clip_dist_out_count = 0u32;
+    let mut cull_dist_out_slots = BTreeMap::new();
+    let mut cull_dist_out_count = 0u32;
+    for (&reg, info) in &output_regs {
+        if info.is_clip_dist {
+            let m = if info.clip_cull_mask == 0 {
+                0xF
+            } else {
+                info.clip_cull_mask & 0xF
+            };
+            clip_dist_out_slots.insert(reg, (m, clip_dist_out_count));
+            clip_dist_out_count += m.count_ones();
+        } else if info.is_cull_dist {
+            let m = if info.clip_cull_mask == 0 {
+                0xF
+            } else {
+                info.clip_cull_mask & 0xF
+            };
+            cull_dist_out_slots.insert(reg, (m, cull_dist_out_count));
+            cull_dist_out_count += m.count_ones();
+        }
+    }
+    if clip_dist_out_count > 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("SV_ClipDistance output exceeds maximum 8 components ({clip_dist_out_count})"),
+        ));
+    }
+    if cull_dist_out_count > 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("SV_CullDistance output exceeds maximum 8 components ({cull_dist_out_count})"),
+        ));
+    }
+    let mut clip_dist_in_slots = BTreeMap::new();
+    let mut clip_dist_in_count = 0u32;
+    let mut cull_dist_in_slots = BTreeMap::new();
+    let mut cull_dist_in_count = 0u32;
+    for (&reg, info) in &input_regs {
+        if info.is_clip_dist {
+            let m = if info.mask == 0 { 0xF } else { info.mask & 0xF };
+            clip_dist_in_slots.insert(reg, (m, clip_dist_in_count));
+            clip_dist_in_count += m.count_ones();
+        } else if info.is_cull_dist {
+            let m = if info.mask == 0 { 0xF } else { info.mask & 0xF };
+            cull_dist_in_slots.insert(reg, (m, cull_dist_in_count));
+            cull_dist_in_count += m.count_ones();
+        }
+    }
+    if clip_dist_in_count > 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("SV_ClipDistance input exceeds maximum 8 components ({clip_dist_in_count})"),
+        ));
+    }
+    if cull_dist_in_count > 8 {
+        return Err(AlError::parse(
+            "shader::dxbc",
+            format!("SV_CullDistance input exceeds maximum 8 components ({cull_dist_in_count})"),
+        ));
+    }
+
     Ok(ProgramDecls {
         is_sm51,
         workgroup_size,
@@ -1701,6 +1891,17 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         cb_slots,
         tex_srvs,
         tex_srv_arrays,
+        accel_srvs,
+        accel_srv_arrays,
+        ray_query_ids,
+        clip_dist_out_slots,
+        clip_dist_out_count,
+        cull_dist_out_slots,
+        cull_dist_out_count,
+        clip_dist_in_slots,
+        clip_dist_in_count,
+        cull_dist_in_slots,
+        cull_dist_in_count,
         struct_srvs,
         struct_srv_arrays,
         raw_srvs,
@@ -1826,6 +2027,8 @@ struct Sm5BindingPlan {
     cb: BTreeMap<(u32, u32), u32>,
     tex: BTreeMap<(u32, u32), u32>,
     tex_arr: BTreeMap<u32, u32>,
+    accel: BTreeMap<(u32, u32), u32>,
+    accel_arr: BTreeMap<u32, u32>,
     struct_srv: BTreeMap<(u32, u32), u32>,
     struct_srv_arr: BTreeMap<u32, u32>,
     samp: BTreeMap<(u32, u32), u32>,
@@ -1884,6 +2087,28 @@ fn build_sm5_binding_plan(decls: &ProgramDecls) -> Sm5BindingPlan {
             space,
             spirv_binding: spv_b,
             vec4_count_or_stride: stride,
+        });
+    }
+    for &(space, reg) in &decls.accel_srvs {
+        let spv_b = assign(space, reg, 32, spirv_binding_for_srv);
+        plan.accel.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::AccelerationStructure,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: 0,
+        });
+    }
+    for (&sym_id, &(space, lo, _hi)) in &decls.accel_srv_arrays {
+        let spv_b = assign(space, lo, 32, spirv_binding_for_srv);
+        plan.accel_arr.insert(sym_id, spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::AccelerationStructure,
+            register: lo,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: 0,
         });
     }
     for &(space, reg) in decls.samplers.keys() {
@@ -2389,6 +2614,11 @@ struct LowerCtx<'a> {
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, Sm5TexDecl)>,
     uav_img_arr_vars: UavImgArrVarMap,
     tgsm_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
+    t_accel_struct: Option<u32>,
+    t_ray_query: Option<u32>,
+    accel_vars: BTreeMap<(u32, u32), u32>,
+    accel_arr_vars: BTreeMap<u32, (u32, u32)>, // sym_id -> (arr_var, lo)
+    ray_query_vars: BTreeMap<u32, u32>,
 
     // Stage IO vars
     in_loc_vars: BTreeMap<u32, (u32, u32)>,
@@ -2399,6 +2629,12 @@ struct LowerCtx<'a> {
     in_sample_id_var: Option<u32>,
     in_sample_mask_var: Option<u32>,
     in_bary_var: Option<u32>,
+    in_layer_var: Option<u32>,
+    in_viewport_index_var: Option<u32>,
+    clip_dist_in_var: Option<u32>,
+    cull_dist_in_var: Option<u32>,
+    clip_dist_out_var: Option<u32>,
+    cull_dist_out_var: Option<u32>,
     out_pos_var: Option<u32>,
     out_depth_var: Option<u32>,
     out_sample_mask_var: Option<u32>,
@@ -2602,6 +2838,11 @@ impl<'a> LowerCtx<'a> {
             uav_img_vars: BTreeMap::new(),
             uav_img_arr_vars: BTreeMap::new(),
             tgsm_vars: BTreeMap::new(),
+            t_accel_struct: None,
+            t_ray_query: None,
+            accel_vars: BTreeMap::new(),
+            accel_arr_vars: BTreeMap::new(),
+            ray_query_vars: BTreeMap::new(),
             in_loc_vars: BTreeMap::new(),
             out_loc_vars: BTreeMap::new(),
             out_i32_builtin_vars: BTreeMap::new(),
@@ -2610,6 +2851,12 @@ impl<'a> LowerCtx<'a> {
             in_sample_id_var: None,
             in_sample_mask_var: None,
             in_bary_var: None,
+            in_layer_var: None,
+            in_viewport_index_var: None,
+            clip_dist_in_var: None,
+            cull_dist_in_var: None,
+            clip_dist_out_var: None,
+            cull_dist_out_var: None,
             out_pos_var: None,
             out_depth_var: None,
             out_sample_mask_var: None,
@@ -3051,6 +3298,72 @@ impl<'a> LowerCtx<'a> {
                 self.uav_img_arr_vars
                     .insert(sym_id, (var_id, t_img, decl, lo));
                 iface_vars.push(var_id);
+            }
+        }
+
+        // RaytracingAccelerationStructure resources (t#) & RayQueryKHR capability
+        let needs_ray_query = !self.decls.accel_srvs.is_empty()
+            || !self.decls.accel_srv_arrays.is_empty()
+            || !self.decls.ray_query_ids.is_empty();
+        if needs_ray_query {
+            self.b.cap(CAP_RAY_QUERY_KHR);
+            self.b.ext("SPV_KHR_ray_query");
+            let t_as = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ACCELERATION_STRUCTURE_KHR,
+                &[t_as],
+            );
+            self.t_accel_struct = Some(t_as);
+            let ptr_as = self.ptr_type(SC_UNIFORM_CONSTANT, t_as);
+            let accel_keys: Vec<(u32, u32)> = self.decls.accel_srvs.iter().copied().collect();
+            for key in accel_keys {
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_as, var_id, SC_UNIFORM_CONSTANT],
+                );
+                self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.b.dec(var_id, DEC_BINDING, &[plan.accel[&key]]);
+                self.accel_vars.insert(key, var_id);
+                iface_vars.push(var_id);
+            }
+            if !self.decls.accel_srv_arrays.is_empty() {
+                self.b.ext("SPV_EXT_descriptor_indexing");
+                self.b.cap(CAP_SHADER_NON_UNIFORM);
+                let accel_arrs: Vec<(u32, (u32, u32, u32))> = self
+                    .decls
+                    .accel_srv_arrays
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                for (sym_id, (_space, lo, hi)) in accel_arrs {
+                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                    let len_id = self.const_u32(count);
+                    let t_arr = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[t_arr, t_as, len_id],
+                    );
+                    let ptr_arr = self.ptr_type(SC_UNIFORM_CONSTANT, t_arr);
+                    let var_id = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_arr, var_id, SC_UNIFORM_CONSTANT],
+                    );
+                    self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                    self.b.dec(var_id, DEC_BINDING, &[plan.accel_arr[&sym_id]]);
+                    self.accel_arr_vars.insert(sym_id, (var_id, lo));
+                    iface_vars.push(var_id);
+                }
+            }
+            if !self.decls.ray_query_ids.is_empty() {
+                let t_rq = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_RAY_QUERY_KHR, &[t_rq]);
+                self.t_ray_query = Some(t_rq);
             }
         }
 
@@ -3666,6 +3979,60 @@ impl<'a> LowerCtx<'a> {
                 }
                 continue;
             }
+            if self.stage == ShaderStage::Fragment && info.is_layer {
+                if self.in_layer_var.is_none() {
+                    self.b.cap(CAP_GEOMETRY);
+                    let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_i32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                    self.b.dec(v, DEC_FLAT, &[]);
+                    self.in_layer_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            if self.stage == ShaderStage::Fragment && info.is_viewport_index {
+                if self.in_viewport_index_var.is_none() {
+                    self.b.cap(CAP_MULTI_VIEWPORT);
+                    let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_i32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                    self.b.dec(v, DEC_FLAT, &[]);
+                    self.in_viewport_index_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            if self.stage == ShaderStage::Fragment && info.is_prim_id {
+                if self.in_prim_id.is_none() {
+                    self.b.cap(CAP_GEOMETRY);
+                    let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_u32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+                    self.b.dec(v, DEC_FLAT, &[]);
+                    self.in_prim_id = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            if info.is_clip_dist || info.is_cull_dist {
+                continue;
+            }
             if self.stage == ShaderStage::Fragment && info.is_barycentrics {
                 if self.in_bary_var.is_none() {
                     let ptr_in_v3f32 = self.ptr_type(SC_INPUT, self.t_v3f32);
@@ -3782,6 +4149,79 @@ impl<'a> LowerCtx<'a> {
             self.in_loc_vars.insert(reg, (v, comp_ty));
             iface_vars.push(v);
         }
+        if is_gs && self.decls.uses_primitive_id && self.in_prim_id.is_none() {
+            let v_pid = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v_pid, SC_INPUT],
+            );
+            self.b.dec(v_pid, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+            self.in_prim_id = Some(v_pid);
+            iface_vars.push(v_pid);
+        }
+        if self.decls.clip_dist_in_count > 0 {
+            self.b.cap(CAP_CLIP_DISTANCE);
+            let len_id = self.const_u32(self.decls.clip_dist_in_count);
+            let arr_f = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_f, self.t_f32, len_id],
+            );
+            let var_ty = if let Some(vtx_len) = in_arr_len_id {
+                let outer = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[outer, arr_f, vtx_len],
+                );
+                outer
+            } else {
+                arr_f
+            };
+            let ptr_in = self.ptr_type(SC_INPUT, var_ty);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_CLIP_DISTANCE]);
+            self.clip_dist_in_var = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.cull_dist_in_count > 0 {
+            self.b.cap(CAP_CULL_DISTANCE);
+            let len_id = self.const_u32(self.decls.cull_dist_in_count);
+            let arr_f = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_f, self.t_f32, len_id],
+            );
+            let var_ty = if let Some(vtx_len) = in_arr_len_id {
+                let outer = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[outer, arr_f, vtx_len],
+                );
+                outer
+            } else {
+                arr_f
+            };
+            let ptr_in = self.ptr_type(SC_INPUT, var_ty);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_DISTANCE]);
+            self.cull_dist_in_var = Some(v);
+            iface_vars.push(v);
+        }
 
         // Stage outputs o#
         let out_cp_len_id = if is_hs {
@@ -3859,6 +4299,9 @@ impl<'a> LowerCtx<'a> {
                 iface_vars.push(v);
                 continue;
             }
+            if info.is_clip_dist || info.is_cull_dist {
+                continue;
+            }
             if (info.is_layer || info.is_viewport_index || info.is_prim_id)
                 && matches!(
                     self.stage,
@@ -3866,10 +4309,20 @@ impl<'a> LowerCtx<'a> {
                 )
             {
                 let builtin = if info.is_layer {
-                    self.b.cap(CAP_GEOMETRY);
+                    if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                        self.b.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                        self.b.ext("SPV_EXT_shader_viewport_index_layer");
+                    } else {
+                        self.b.cap(CAP_GEOMETRY);
+                    }
                     BUILTIN_LAYER
                 } else if info.is_viewport_index {
-                    self.b.cap(CAP_MULTI_VIEWPORT);
+                    if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                        self.b.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                        self.b.ext("SPV_EXT_shader_viewport_index_layer");
+                    } else {
+                        self.b.cap(CAP_MULTI_VIEWPORT);
+                    }
                     BUILTIN_VIEWPORT_INDEX
                 } else {
                     self.b.cap(CAP_GEOMETRY);
@@ -3907,6 +4360,56 @@ impl<'a> LowerCtx<'a> {
                 self.b.dec(v, DEC_LOCATION, &[reg]);
             }
             self.out_loc_vars.insert(reg, v);
+            iface_vars.push(v);
+        }
+        if self.decls.clip_dist_out_count > 0
+            && matches!(
+                self.stage,
+                ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+            )
+        {
+            self.b.cap(CAP_CLIP_DISTANCE);
+            let len_id = self.const_u32(self.decls.clip_dist_out_count);
+            let arr_f = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_f, self.t_f32, len_id],
+            );
+            let ptr_out = self.ptr_type(SC_OUTPUT, arr_f);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_CLIP_DISTANCE]);
+            self.clip_dist_out_var = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.cull_dist_out_count > 0
+            && matches!(
+                self.stage,
+                ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+            )
+        {
+            self.b.cap(CAP_CULL_DISTANCE);
+            let len_id = self.const_u32(self.decls.cull_dist_out_count);
+            let arr_f = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_f, self.t_f32, len_id],
+            );
+            let ptr_out = self.ptr_type(SC_OUTPUT, arr_f);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_CULL_DISTANCE]);
+            self.cull_dist_out_var = Some(v);
             iface_vars.push(v);
         }
         if is_hs {
@@ -4201,6 +4704,15 @@ impl<'a> LowerCtx<'a> {
                 &[ptr_fn_v4u32, rv, SC_FUNCTION],
             );
             self.r_vars.push(rv);
+        }
+        if let Some(t_rq) = self.t_ray_query {
+            let ptr_fn_rq = self.ptr_type(SC_FUNCTION, t_rq);
+            let rq_ids: Vec<u32> = self.decls.ray_query_ids.iter().copied().collect();
+            for rq_id in rq_ids {
+                let rv = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_rq, rv, SC_FUNCTION]);
+                self.ray_query_vars.insert(rq_id, rv);
+            }
         }
         self.r_cache = vec![CachedReg::default(); self.r_vars.len()];
         let zero_v4_const = {
@@ -4667,6 +5179,60 @@ impl<'a> LowerCtx<'a> {
                     return Ok(());
                 }
             }
+            if let Some(&(mask, base_idx)) = self.decls.clip_dist_in_slots.get(&reg) {
+                if let Some(cd_var) = self.clip_dist_in_var {
+                    let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                    let mut lanes = [CachedLane::from_const_bits(0); 4];
+                    let mut off = 0u32;
+                    for lane in 0..4u32 {
+                        if (mask & (1 << lane)) != 0 {
+                            let idx = self.const_u32(base_idx + off);
+                            let elem =
+                                self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[cd_var, c_vtx, idx]);
+                            let fv = self.load(self.t_f32, elem);
+                            lanes[lane as usize] = CachedLane::from_f32(fv);
+                            off += 1;
+                        }
+                    }
+                    self.in_cache.insert(
+                        (vtx, reg),
+                        CachedInput {
+                            loaded_vec_id: 0,
+                            native_kind: RegValKind::F32,
+                            native_comp_ty: self.t_f32,
+                            lanes,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(&(mask, base_idx)) = self.decls.cull_dist_in_slots.get(&reg) {
+                if let Some(cd_var) = self.cull_dist_in_var {
+                    let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                    let mut lanes = [CachedLane::from_const_bits(0); 4];
+                    let mut off = 0u32;
+                    for lane in 0..4u32 {
+                        if (mask & (1 << lane)) != 0 {
+                            let idx = self.const_u32(base_idx + off);
+                            let elem =
+                                self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[cd_var, c_vtx, idx]);
+                            let fv = self.load(self.t_f32, elem);
+                            lanes[lane as usize] = CachedLane::from_f32(fv);
+                            off += 1;
+                        }
+                    }
+                    self.in_cache.insert(
+                        (vtx, reg),
+                        CachedInput {
+                            loaded_vec_id: 0,
+                            native_kind: RegValKind::F32,
+                            native_comp_ty: self.t_f32,
+                            lanes,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
             if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
                 let (vec_ty, comp_scalar_ty, native_kind) = match comp_ty {
                     1 => (self.t_v4u32, self.t_u32, RegValKind::U32Raw),
@@ -4764,6 +5330,121 @@ impl<'a> LowerCtx<'a> {
                             },
                         );
                         return Ok(());
+                    }
+                } else if info.is_layer {
+                    if let Some(lv) = self.in_layer_var {
+                        let iv = self.load(self.t_i32, lv);
+                        let u = self.bitcast(self.t_u32, iv);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes: [
+                                    CachedLane::from_u32(u),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_viewport_index {
+                    if let Some(vv) = self.in_viewport_index_var {
+                        let iv = self.load(self.t_i32, vv);
+                        let u = self.bitcast(self.t_u32, iv);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes: [
+                                    CachedLane::from_u32(u),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_prim_id {
+                    if let Some(pv) = self.in_prim_id {
+                        let u = self.load(self.t_u32, pv);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes: [
+                                    CachedLane::from_u32(u),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_clip_dist {
+                    if let Some(cd_var) = self.clip_dist_in_var {
+                        if let Some(&(mask, base_idx)) = self.decls.clip_dist_in_slots.get(&reg) {
+                            let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                            let mut lanes = [CachedLane::from_const_bits(0); 4];
+                            let mut off = 0u32;
+                            for lane in 0..4u32 {
+                                if (mask & (1 << lane)) != 0 {
+                                    let idx = self.const_u32(base_idx + off);
+                                    let elem =
+                                        self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[cd_var, idx]);
+                                    let fv = self.load(self.t_f32, elem);
+                                    lanes[lane as usize] = CachedLane::from_f32(fv);
+                                    off += 1;
+                                }
+                            }
+                            self.in_cache.insert(
+                                (vtx, reg),
+                                CachedInput {
+                                    loaded_vec_id: 0,
+                                    native_kind: RegValKind::F32,
+                                    native_comp_ty: self.t_f32,
+                                    lanes,
+                                },
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else if info.is_cull_dist {
+                    if let Some(cd_var) = self.cull_dist_in_var {
+                        if let Some(&(mask, base_idx)) = self.decls.cull_dist_in_slots.get(&reg) {
+                            let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                            let mut lanes = [CachedLane::from_const_bits(0); 4];
+                            let mut off = 0u32;
+                            for lane in 0..4u32 {
+                                if (mask & (1 << lane)) != 0 {
+                                    let idx = self.const_u32(base_idx + off);
+                                    let elem =
+                                        self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[cd_var, idx]);
+                                    let fv = self.load(self.t_f32, elem);
+                                    lanes[lane as usize] = CachedLane::from_f32(fv);
+                                    off += 1;
+                                }
+                            }
+                            self.in_cache.insert(
+                                (vtx, reg),
+                                CachedInput {
+                                    loaded_vec_id: 0,
+                                    native_kind: RegValKind::F32,
+                                    native_comp_ty: self.t_f32,
+                                    lanes,
+                                },
+                            );
+                            return Ok(());
+                        }
                     }
                 } else if info.is_sys_pos {
                     if let Some(pos_var) = self.in_pos_var {
@@ -7738,7 +8419,8 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
-                let coord_comps = decl.dim.sample_coord_comps();
+                // Per SPIR-V spec, OpImageQueryLod coordinates exclude any array layer component.
+                let coord_comps = decl.dim.grad_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
@@ -8365,7 +9047,8 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
-                let coord_comps = decl.dim.sample_coord_comps();
+                // Per SPIR-V spec, OpImageQueryLod coordinates exclude any array layer component.
+                let coord_comps = decl.dim.grad_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
@@ -8481,7 +9164,8 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
-                let coord_comps = decl.dim.sample_coord_comps();
+                // Per SPIR-V spec, OpImageQueryLod coordinates exclude any array layer component.
+                let coord_comps = decl.dim.grad_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
@@ -9245,6 +9929,136 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
+            Sm5Opcode::RayQueryTraceRayInline => {
+                // operands: [rq_id, tlas, flags, instanceMask, orig_tmin, dir_tmax]
+                let s_rq = insn.operands.first().ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing rq_id")
+                })?;
+                let s_tlas = insn.operands.get(1).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing tlas")
+                })?;
+                let s_flags = insn.operands.get(2).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing flags")
+                })?;
+                let s_mask = insn.operands.get(3).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing mask")
+                })?;
+                let s_ot = insn.operands.get(4).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing orig_tmin")
+                })?;
+                let s_dt = insn.operands.get(5).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "RayQueryTraceRayInline missing dir_tmax")
+                })?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let as_id = self.resolve_accel_for_op(s_tlas)?;
+                let ray_flags = self.eval_src_masked(s_flags, RegValKind::U32Raw, 0x1)?[0];
+                let raw_mask = self.eval_src_masked(s_mask, RegValKind::U32Raw, 0x1)?[0];
+                let c_ff = self.const_u32(0xFF);
+                let cull_mask = self.emit(OP_BITWISE_AND, self.t_u32, &[raw_mask, c_ff]);
+                let ot = self.eval_src_masked(s_ot, RegValKind::F32, 0xF)?;
+                let orig = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v3f32, &[ot[0], ot[1], ot[2]]);
+                let tmin = ot[3];
+                let dt = self.eval_src_masked(s_dt, RegValKind::F32, 0xF)?;
+                let dir = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v3f32, &[dt[0], dt[1], dt[2]]);
+                let tmax = dt[3];
+                self.emit_void(
+                    OP_RAY_QUERY_INITIALIZE_KHR,
+                    &[rq_var, as_id, ray_flags, cull_mask, orig, tmin, dir, tmax],
+                );
+            }
+            Sm5Opcode::RayQueryProceed => {
+                let (dst, s_rq) = ops2(insn)?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let proceeded = self.emit(OP_RAY_QUERY_PROCEED_KHR, self.t_bool, &[rq_var]);
+                let c_all1 = self.const_u32(0xFFFF_FFFF);
+                let c0 = self.const_u32(0);
+                let u = self.emit(OP_SELECT, self.t_u32, &[proceeded, c_all1, c0]);
+                self.write_dst(dst, [u, c0, c0, c0], RegValKind::U32Raw, false)?;
+            }
+            Sm5Opcode::RayQueryAbort => {
+                let s_rq = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "RayQueryAbort missing rq_id"))?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                self.emit_void(OP_RAY_QUERY_TERMINATE_KHR, &[rq_var]);
+            }
+            Sm5Opcode::RayQueryCommitNonOpaqueTriangleHit => {
+                let s_rq = insn.operands.first().ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        "RayQueryCommitNonOpaqueTriangleHit missing rq_id",
+                    )
+                })?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                self.emit_void(OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR, &[rq_var]);
+            }
+            Sm5Opcode::RayQueryCommittedStatus | Sm5Opcode::RayQueryCandidateType => {
+                let (dst, s_rq) = ops2(insn)?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let isec = self.const_u32(if insn.opcode == Sm5Opcode::RayQueryCommittedStatus {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let v = self.emit(
+                    OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR,
+                    self.t_u32,
+                    &[rq_var, isec],
+                );
+                let c0 = self.const_u32(0);
+                self.write_dst(dst, [v, c0, c0, c0], RegValKind::U32Raw, false)?;
+            }
+            Sm5Opcode::RayQueryCommittedRayT | Sm5Opcode::RayQueryCandidateTriangleRayT => {
+                let (dst, s_rq) = ops2(insn)?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let isec = self.const_u32(if insn.opcode == Sm5Opcode::RayQueryCommittedRayT {
+                    RAY_QUERY_INTERSECTION_COMMITTED
+                } else {
+                    RAY_QUERY_INTERSECTION_CANDIDATE
+                });
+                let v = self.emit(
+                    OP_RAY_QUERY_GET_INTERSECTION_T_KHR,
+                    self.t_f32,
+                    &[rq_var, isec],
+                );
+                let f0 = self.const_f32_as_f32(0.0);
+                self.write_dst(dst, [v, f0, f0, f0], RegValKind::F32, false)?;
+            }
+            Sm5Opcode::RayQueryCommittedTriangleBarycentrics => {
+                let (dst, s_rq) = ops2(insn)?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let isec = self.const_u32(RAY_QUERY_INTERSECTION_COMMITTED);
+                let b2 = self.emit(
+                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR,
+                    self.t_v2f32,
+                    &[rq_var, isec],
+                );
+                let bx = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[b2, 0]);
+                let by = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[b2, 1]);
+                let f0 = self.const_f32_as_f32(0.0);
+                self.write_dst(dst, [bx, by, f0, f0], RegValKind::F32, false)?;
+            }
+            Sm5Opcode::RayQueryCommittedInstanceId
+            | Sm5Opcode::RayQueryCommittedPrimitiveIndex
+            | Sm5Opcode::RayQueryCommittedGeometryIndex => {
+                let (dst, s_rq) = ops2(insn)?;
+                let rq_var = self.resolve_ray_query_var(s_rq.imm32[0])?;
+                let isec = self.const_u32(RAY_QUERY_INTERSECTION_COMMITTED);
+                let spv_op = match insn.opcode {
+                    Sm5Opcode::RayQueryCommittedInstanceId => {
+                        OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR
+                    }
+                    Sm5Opcode::RayQueryCommittedPrimitiveIndex => {
+                        OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR
+                    }
+                    _ => OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR,
+                };
+                let v = self.emit(spv_op, self.t_u32, &[rq_var, isec]);
+                let c0 = self.const_u32(0);
+                self.write_dst(dst, [v, c0, c0, c0], RegValKind::U32Raw, false)?;
+            }
+
             other => {
                 return Err(AlError::new(
                     ErrorKind::Unsupported,
@@ -9307,6 +10121,34 @@ impl<'a> LowerCtx<'a> {
                 let s0 = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, 0]);
                 let i0 = self.bitcast(self.t_i32, s0);
                 self.emit_void(OP_STORE, &[bi_var, i0]);
+            } else if let Some(&(mask, base_idx)) = self.decls.clip_dist_out_slots.get(&reg) {
+                if let Some(cd_var) = self.clip_dist_out_var {
+                    let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+                    let mut off = 0u32;
+                    for lane in 0..4u32 {
+                        if (mask & (1 << lane)) != 0 {
+                            let s = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, lane]);
+                            let idx = self.const_u32(base_idx + off);
+                            let elem = self.emit(OP_ACCESS_CHAIN, ptr_out_f32, &[cd_var, idx]);
+                            self.emit_void(OP_STORE, &[elem, s]);
+                            off += 1;
+                        }
+                    }
+                }
+            } else if let Some(&(mask, base_idx)) = self.decls.cull_dist_out_slots.get(&reg) {
+                if let Some(cd_var) = self.cull_dist_out_var {
+                    let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
+                    let mut off = 0u32;
+                    for lane in 0..4u32 {
+                        if (mask & (1 << lane)) != 0 {
+                            let s = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, lane]);
+                            let idx = self.const_u32(base_idx + off);
+                            let elem = self.emit(OP_ACCESS_CHAIN, ptr_out_f32, &[cd_var, idx]);
+                            self.emit_void(OP_STORE, &[elem, s]);
+                            off += 1;
+                        }
+                    }
+                }
             } else if let Some(&loc_var) = self.out_loc_vars.get(&reg) {
                 self.emit_void(OP_STORE, &[loc_var, fv]);
             }
@@ -9339,6 +10181,49 @@ impl<'a> LowerCtx<'a> {
             3 => self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v3f32, &[c[0], c[1], c[2]]),
             _ => self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4f32, &c),
         }
+    }
+
+    fn resolve_ray_query_var(&self, rq_id: u32) -> Result<u32, AlError> {
+        self.ray_query_vars.get(&rq_id).copied().ok_or_else(|| {
+            AlError::parse(
+                "shader::dxbc",
+                format!("undeclared RayQuery handle {rq_id}"),
+            )
+        })
+    }
+
+    fn resolve_accel_for_op(&mut self, s_tlas: &Sm5Operand) -> Result<u32, AlError> {
+        let t_as = self.t_accel_struct.ok_or_else(|| {
+            AlError::parse(
+                "shader::dxbc",
+                "missing OpTypeAccelerationStructureKHR declaration",
+            )
+        })?;
+        if self.decls.is_sm51 && s_tlas.indices.len() >= 2 {
+            let sym_id = s_tlas.indices[0];
+            if let Some(&(arr_var, lo)) = self.accel_arr_vars.get(&sym_id) {
+                let (idx_u32, is_dyn) = self.resolve_array_elem_idx(s_tlas, lo)?;
+                let ptr_as = self.ptr_type(SC_UNIFORM_CONSTANT, t_as);
+                let ptr_id = self.emit(OP_ACCESS_CHAIN, ptr_as, &[arr_var, idx_u32]);
+                let as_val = self.emit(OP_LOAD, t_as, &[ptr_id]);
+                if is_dyn {
+                    self.b.dec(ptr_id, DEC_NON_UNIFORM, &[]);
+                    self.b.dec(as_val, DEC_NON_UNIFORM, &[]);
+                }
+                return Ok(as_val);
+            }
+        }
+        let key = Self::resolve_res_key(self.decls.is_sm51, &self.decls.srv_id_space, s_tlas);
+        let var_id = *self.accel_vars.get(&key).ok_or_else(|| {
+            AlError::parse(
+                "shader::dxbc",
+                format!(
+                    "undeclared RaytracingAccelerationStructure t{} (space {})",
+                    key.1, key.0
+                ),
+            )
+        })?;
+        Ok(self.load_cached_resource(t_as, var_id))
     }
 
     fn resolve_sampler_for_op(&mut self, s_samp: &Sm5Operand) -> Result<(u32, bool), AlError> {

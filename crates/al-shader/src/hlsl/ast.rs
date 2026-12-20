@@ -60,6 +60,8 @@ pub(crate) enum Ty {
     TriangleStream(Box<Ty>),
     InputPatch(Box<Ty>, usize),
     OutputPatch(Box<Ty>, usize),
+    RaytracingAccelerationStructure,
+    RayQuery(u32),
 }
 
 impl Ty {
@@ -107,6 +109,7 @@ impl Ty {
                 | Self::AppendStructuredBuffer(_)
                 | Self::ConsumeStructuredBuffer(_)
                 | Self::ByteAddressBuffer { .. }
+                | Self::RaytracingAccelerationStructure
         )
     }
 }

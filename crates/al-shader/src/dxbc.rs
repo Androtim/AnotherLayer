@@ -257,6 +257,21 @@ pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST: u16 = 0x317;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_X: u16 = 0x318;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y: u16 = 0x319;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG: u16 = 0x31A;
+// Internal SM5.1/6.x extension opcodes for DXR 1.1 RayQuery inline ray tracing (11-bit opcode space 0x320..=0x32B).
+pub(crate) const SM5_OP_RAY_QUERY_TRACE_RAY_INLINE: u16 = 0x320;
+pub(crate) const SM5_OP_RAY_QUERY_PROCEED: u16 = 0x321;
+pub(crate) const SM5_OP_RAY_QUERY_ABORT: u16 = 0x322;
+pub(crate) const SM5_OP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT: u16 = 0x323;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_STATUS: u16 = 0x324;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_RAY_T: u16 = 0x325;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS: u16 = 0x326;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_INSTANCE_ID: u16 = 0x327;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX: u16 = 0x328;
+pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX: u16 = 0x329;
+pub(crate) const SM5_OP_RAY_QUERY_CANDIDATE_TYPE: u16 = 0x32A;
+pub(crate) const SM5_OP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T: u16 = 0x32B;
+// Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
+pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
 // SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE` / `D3D11_SB_OPERAND_TYPE`).
 const REG_TEMP: u8 = 0;
@@ -755,6 +770,18 @@ pub enum Sm5Opcode {
     QuadReadAcrossX,
     QuadReadAcrossY,
     QuadReadAcrossDiag,
+    RayQueryTraceRayInline,
+    RayQueryProceed,
+    RayQueryAbort,
+    RayQueryCommitNonOpaqueTriangleHit,
+    RayQueryCommittedStatus,
+    RayQueryCommittedRayT,
+    RayQueryCommittedTriangleBarycentrics,
+    RayQueryCommittedInstanceId,
+    RayQueryCommittedPrimitiveIndex,
+    RayQueryCommittedGeometryIndex,
+    RayQueryCandidateType,
+    RayQueryCandidateTriangleRayT,
     Ret,
     Retc,
     Unknown(u16),
@@ -1683,6 +1710,22 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_QUAD_READ_ACROSS_X => Sm5Opcode::QuadReadAcrossX,
         SM5_OP_QUAD_READ_ACROSS_Y => Sm5Opcode::QuadReadAcrossY,
         SM5_OP_QUAD_READ_ACROSS_DIAG => Sm5Opcode::QuadReadAcrossDiag,
+        SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
+        SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
+        SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,
+        SM5_OP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT => {
+            Sm5Opcode::RayQueryCommitNonOpaqueTriangleHit
+        }
+        SM5_OP_RAY_QUERY_COMMITTED_STATUS => Sm5Opcode::RayQueryCommittedStatus,
+        SM5_OP_RAY_QUERY_COMMITTED_RAY_T => Sm5Opcode::RayQueryCommittedRayT,
+        SM5_OP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS => {
+            Sm5Opcode::RayQueryCommittedTriangleBarycentrics
+        }
+        SM5_OP_RAY_QUERY_COMMITTED_INSTANCE_ID => Sm5Opcode::RayQueryCommittedInstanceId,
+        SM5_OP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX => Sm5Opcode::RayQueryCommittedPrimitiveIndex,
+        SM5_OP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX => Sm5Opcode::RayQueryCommittedGeometryIndex,
+        SM5_OP_RAY_QUERY_CANDIDATE_TYPE => Sm5Opcode::RayQueryCandidateType,
+        SM5_OP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T => Sm5Opcode::RayQueryCandidateTriangleRayT,
         other => Sm5Opcode::Unknown(other),
     }
 }

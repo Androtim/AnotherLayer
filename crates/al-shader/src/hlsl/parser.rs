@@ -331,6 +331,29 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
     Ok(toks)
 }
 
+pub(crate) fn dxr_builtin_const_u32(name: &str) -> Option<u32> {
+    // Spec: DirectX Raytracing (DXR) 1.1 RAY_FLAG, COMMITTED_STATUS, and CANDIDATE_TYPE enumerations.
+    match name {
+        "RAY_FLAG_NONE" => Some(0x00),
+        "RAY_FLAG_FORCE_OPAQUE" => Some(0x01),
+        "RAY_FLAG_FORCE_NON_OPAQUE" => Some(0x02),
+        "RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH" => Some(0x04),
+        "RAY_FLAG_SKIP_CLOSEST_HIT_SHADER" => Some(0x08),
+        "RAY_FLAG_CULL_BACK_FACING_TRIANGLES" => Some(0x10),
+        "RAY_FLAG_CULL_FRONT_FACING_TRIANGLES" => Some(0x20),
+        "RAY_FLAG_CULL_OPAQUE" => Some(0x40),
+        "RAY_FLAG_CULL_NON_OPAQUE" => Some(0x80),
+        "RAY_FLAG_SKIP_TRIANGLES" => Some(0x100),
+        "RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES" => Some(0x200),
+        "COMMITTED_NOTHING" => Some(0),
+        "COMMITTED_TRIANGLE_HIT" => Some(1),
+        "COMMITTED_PROCEDURAL_PRIMITIVE_HIT" => Some(2),
+        "CANDIDATE_NON_OPAQUE_TRIANGLE" => Some(0),
+        "CANDIDATE_PROCEDURAL_PRIMITIVE" => Some(1),
+        _ => None,
+    }
+}
+
 fn parse_builtin_type_name(name: &str) -> Option<Ty> {
     match name {
         "void" => Some(Ty::Scalar(ScalarTy::Void)),
@@ -343,6 +366,7 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
         "SamplerComparisonState" => Some(Ty::SamplerState { comparison: true }),
         "ByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: false }),
         "RWByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: true }),
+        "RaytracingAccelerationStructure" => Some(Ty::RaytracingAccelerationStructure),
         _ => {
             for (prefix, scalar) in [
                 ("bool", ScalarTy::Bool),
@@ -514,6 +538,7 @@ impl<'a> Parser<'a> {
                     | "TriangleStream"
                     | "InputPatch"
                     | "OutputPatch"
+                    | "RayQuery"
                     | "vector"
                     | "matrix"
             )
@@ -590,6 +615,72 @@ impl<'a> Parser<'a> {
     fn parse_type(&mut self) -> Result<Ty, HlslCompileError> {
         let (ty, _) = self.parse_type_with_norm()?;
         Ok(ty)
+    }
+
+    fn parse_ray_query_flags_or(&mut self) -> Result<u32, HlslCompileError> {
+        let mut lhs = self.parse_ray_query_flags_xor()?;
+        while self.eat(&TokKind::Pipe) {
+            lhs |= self.parse_ray_query_flags_xor()?;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ray_query_flags_xor(&mut self) -> Result<u32, HlslCompileError> {
+        let mut lhs = self.parse_ray_query_flags_and()?;
+        while self.eat(&TokKind::Caret) {
+            lhs ^= self.parse_ray_query_flags_and()?;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ray_query_flags_and(&mut self) -> Result<u32, HlslCompileError> {
+        let mut lhs = self.parse_ray_query_flags_primary()?;
+        while self.eat(&TokKind::Amp) {
+            lhs &= self.parse_ray_query_flags_primary()?;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ray_query_flags_primary(&mut self) -> Result<u32, HlslCompileError> {
+        if self.eat(&TokKind::Tilde) {
+            return Ok(!self.parse_ray_query_flags_primary()?);
+        }
+        if self.eat(&TokKind::LParen) {
+            let v = self.parse_ray_query_flags_or()?;
+            self.expect(&TokKind::RParen, "`)`")?;
+            return Ok(v);
+        }
+        let span = self.cur().span;
+        match self.cur().kind.clone() {
+            TokKind::UintLit(u) => {
+                self.pos += 1;
+                Ok(u as u32)
+            }
+            TokKind::IntLit(i) => {
+                self.pos += 1;
+                Ok(i as u32)
+            }
+            TokKind::Ident(ref name) => {
+                if let Some(v) = dxr_builtin_const_u32(name) {
+                    self.pos += 1;
+                    Ok(v)
+                } else if let Some(&v) = self.const_ints.get(name) {
+                    self.pos += 1;
+                    Ok(v as u32)
+                } else {
+                    Err(self.err(
+                        span,
+                        "X3004",
+                        format!("unknown RayQuery flag constant `{name}`"),
+                    ))
+                }
+            }
+            other => Err(self.err(
+                span,
+                "X3000",
+                format!("expected constant RayQuery flag expression, got {other:?}"),
+            )),
+        }
     }
 
     fn parse_type_with_norm(&mut self) -> Result<(Ty, NormKind), HlslCompileError> {
@@ -740,6 +831,16 @@ impl<'a> Parser<'a> {
                     },
                     norm,
                 ))
+            }
+            "RayQuery" => {
+                let flags = if self.eat(&TokKind::Lt) {
+                    let f = self.parse_ray_query_flags_or()?;
+                    self.expect(&TokKind::Gt, "`>`")?;
+                    f
+                } else {
+                    0
+                };
+                Ok((Ty::RayQuery(flags), norm))
             }
             "vector" => {
                 self.expect(&TokKind::Lt, "`<`")?;
@@ -1072,6 +1173,7 @@ impl<'a> Parser<'a> {
                                 | Ty::ConsumeStructuredBuffer(_)
                                 | Ty::ConstantBuffer(_)
                                 | Ty::ByteAddressBuffer { .. }
+                                | Ty::RaytracingAccelerationStructure
                         )
                     {
                         let mut cur_name = name;
@@ -2360,6 +2462,7 @@ pub(crate) fn parse_hlsl(
     // Pre-scan top-level `struct <Ident>` names so forward-referenced structs
     // inside `StructuredBuffer<T>`, `ConstantBuffer<T>`, and nested structs parse cleanly.
     let mut struct_names = BTreeSet::new();
+    struct_names.insert("RayDesc".to_owned());
     let mut brace_depth = 0usize;
     let mut i = 0usize;
     while i < toks.len() {

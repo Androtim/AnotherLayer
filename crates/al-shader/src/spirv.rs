@@ -3079,6 +3079,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_i16_type = false;
     let mut has_ray_query_cap = false;
     let mut has_ray_query_ext = false;
+    let mut has_clip_distance_cap = false;
+    let mut has_cull_distance_cap = false;
+    let mut has_image_query_cap = false;
+    let mut has_multi_viewport_cap = false;
+    let mut has_shader_vp_layer_ext_cap = false;
+    let mut has_shader_layer_cap = false;
+    let mut has_shader_viewport_index_cap = false;
     let mut has_ray_query_type = false;
     let mut uses_ray_query_init = false;
     let mut uses_ray_query_runtime_op = false;
@@ -3112,6 +3119,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_tess_domain_mode = false;
     let mut uses_tess_exec_mode = false;
     let mut uses_tess_builtin = false;
+    let mut uses_clip_distance_builtin = false;
+    let mut uses_cull_distance_builtin = false;
+    let mut uses_layer_builtin = false;
+    let mut uses_viewport_index_builtin = false;
+    let mut uses_image_query_lod = false;
     let mut has_output_primitives_ext = false;
     let mut has_mesh_output_topology = false;
     let mut uses_geometry_ops = false;
@@ -3243,6 +3255,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_ubo_ssbo_16bit_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
+                    } else if cap == 32 {
+                        has_clip_distance_cap = true;
+                    } else if cap == 33 {
+                        has_cull_distance_cap = true;
+                    } else if cap == 50 {
+                        has_image_query_cap = true;
+                    } else if cap == 57 {
+                        has_multi_viewport_cap = true;
+                    } else if cap == 69 {
+                        has_shader_layer_cap = true;
+                    } else if cap == 70 {
+                        has_shader_viewport_index_cap = true;
+                    } else if cap == 5254 {
+                        has_shader_vp_layer_ext_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
                         has_ray_tracing_cap = true;
                     } else if cap == CAP_MESH_SHADING_EXT {
@@ -3394,6 +3420,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     && ops.get(2).copied() == Some(BUILTIN_HELPER_INVOCATION)
                 {
                     uses_helper_invocation_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(3)
+                {
+                    uses_clip_distance_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(4)
+                {
+                    uses_cull_distance_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(9)
+                {
+                    uses_layer_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(10)
+                {
+                    uses_viewport_index_builtin = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && matches!(
                         ops.get(2).copied(),
@@ -4022,6 +4064,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 107 // OpImageQuerySamples
             => {
                 uses_image_sampling = true;
+                if op == 105 {
+                    uses_image_query_lod = true;
+                }
                 if matches!(op, OP_TYPE_IMAGE | OP_TYPE_SAMPLER | OP_TYPE_SAMPLED_IMAGE) {
                     if let Some(&ty_id) = ops.first() {
                         image_or_sampler_types.insert(ty_id);
@@ -5074,6 +5119,44 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Tessellation shaders, execution modes, and built-ins require OpCapability Tessellation",
+        ));
+    }
+    if uses_clip_distance_builtin && !has_clip_distance_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn ClipDistance requires OpCapability ClipDistance",
+        ));
+    }
+    if uses_cull_distance_builtin && !has_cull_distance_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn CullDistance requires OpCapability CullDistance",
+        ));
+    }
+    if uses_layer_builtin
+        && !has_geometry_cap
+        && !has_shader_vp_layer_ext_cap
+        && !has_shader_layer_cap
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn Layer requires Geometry, ShaderViewportIndexLayerEXT, or ShaderLayer capability",
+        ));
+    }
+    if uses_viewport_index_builtin
+        && !has_multi_viewport_cap
+        && !has_shader_vp_layer_ext_cap
+        && !has_shader_viewport_index_cap
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn ViewportIndex requires MultiViewport, ShaderViewportIndexLayerEXT, or ShaderViewportIndex capability",
+        ));
+    }
+    if uses_image_query_lod && !has_image_query_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpImageQueryLod requires OpCapability ImageQuery",
         ));
     }
     if has_entry_point && execution_model == EXEC_MODEL_TESSELLATION_CONTROL {

@@ -199,6 +199,7 @@ pub(crate) struct Lowerer<'a> {
     pub sm5: Sm5Builder,
     pub next_temp: u32,
     pub free_temps: Vec<u32>,
+    pub next_ray_query_id: u32,
 
     // Scoped variables
     scopes: Vec<BTreeMap<String, Val>>,
@@ -291,6 +292,8 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
     let upper = sem.name.to_ascii_uppercase();
     match upper.as_str() {
         "SV_POSITION" => (1, "SV_Position"),
+        "SV_CLIPDISTANCE" => (2, "SV_ClipDistance"),
+        "SV_CULLDISTANCE" => (3, "SV_CullDistance"),
         "SV_RENDERTARGETARRAYINDEX" => (4, "SV_RenderTargetArrayIndex"),
         "SV_VIEWPORTARRAYINDEX" => (5, "SV_ViewportArrayIndex"),
         "SV_VERTEXID" if is_vs_in => (6, "SV_VertexID"),
@@ -387,6 +390,9 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn free_val(&mut self, v: &Val) {
+        if matches!(v.ty, Ty::RayQuery(_) | Ty::RaytracingAccelerationStructure) {
+            return;
+        }
         if matches!(v.ty, Ty::SamplerState { .. }) {
             for &r in &v.regs {
                 self.sampler_dyn_sources.remove(&r);
@@ -496,6 +502,36 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+        }
+
+        // Seed built-in DXR 1.1 RayDesc struct unless user code defines its own.
+        if !structs.contains_key("RayDesc") {
+            let zero_span = Span::new(1, 1);
+            let mk_field = |ty: Ty, name: &str| FieldDecl {
+                ty,
+                name: name.to_owned(),
+                array_len: None,
+                semantic: None,
+                packoffset: None,
+                interp: InterpMode::Linear,
+                _span: zero_span,
+            };
+            structs.insert(
+                "RayDesc".to_owned(),
+                StructDecl {
+                    name: "RayDesc".to_owned(),
+                    parent: None,
+                    fields: vec![
+                        mk_field(Ty::Vec(ScalarTy::Float, 3), "Origin"),
+                        mk_field(Ty::Scalar(ScalarTy::Float), "TMin"),
+                        mk_field(Ty::Vec(ScalarTy::Float, 3), "Direction"),
+                        mk_field(Ty::Scalar(ScalarTy::Float), "TMax"),
+                    ],
+                    methods: Vec::new(),
+                    span: zero_span,
+                },
+            );
+            struct_order.push("RayDesc".to_owned());
         }
 
         // Resolve struct layouts iteratively so forward-referenced nested structs
@@ -773,7 +809,8 @@ impl<'a> Lowerer<'a> {
                     | Ty::Texture2DMSArray(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
-                    | Ty::ByteAddressBuffer { rw: false },
+                    | Ty::ByteAddressBuffer { rw: false }
+                    | Ty::RaytracingAccelerationStructure,
                     None,
                 ) => {
                     let count = r.array_len.unwrap_or(1).max(1) as u32;
@@ -881,6 +918,7 @@ impl<'a> Lowerer<'a> {
             sm5: Sm5Builder::new(),
             next_temp: 0,
             free_temps: Vec::new(),
+            next_ray_query_id: 0,
             scopes: vec![BTreeMap::new()],
             resource_scopes: vec![BTreeMap::new()],
             entry_outputs: Vec::new(),
@@ -1030,10 +1068,31 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Ty::Array(elem_ty, len) => {
+                let is_clip_or_cull = sem.is_some_and(|s| {
+                    s.name.eq_ignore_ascii_case("SV_ClipDistance")
+                        || s.name.eq_ignore_ascii_case("SV_CullDistance")
+                });
                 for i in 0..*len {
                     let mut p = path.clone();
                     p.push(i.to_string());
-                    self.flatten_sig_type(elem_ty, sem, interp, p, is_vs_in, next_reg, out, span)?;
+                    let elem_sem = if is_clip_or_cull {
+                        sem.map(|s| Semantic {
+                            name: s.name.clone(),
+                            index: s.index.saturating_add(i as u32),
+                        })
+                    } else {
+                        sem.cloned()
+                    };
+                    self.flatten_sig_type(
+                        elem_ty,
+                        elem_sem.as_ref(),
+                        interp,
+                        p,
+                        is_vs_in,
+                        next_reg,
+                        out,
+                        span,
+                    )?;
                 }
                 Ok(())
             }
@@ -1264,7 +1323,8 @@ impl<'a> Lowerer<'a> {
                     | Ty::Texture2DMSArray(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
-                    | Ty::ByteAddressBuffer { rw: false } => {
+                    | Ty::ByteAddressBuffer { rw: false }
+                    | Ty::RaytracingAccelerationStructure => {
                         res.sym_id = next_t;
                         next_t += 1;
                     }
@@ -1352,6 +1412,22 @@ impl<'a> Lowerer<'a> {
                             u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
                             &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
                             &[ret_word],
+                        );
+                    }
+                }
+                Ty::RaytracingAccelerationStructure => {
+                    let dim_code = crate::dxbc::SM5_RES_DIM_ACCELERATION_STRUCTURE;
+                    if is_sm51 {
+                        self.sm5.emit_decl_words(
+                            u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
+                            &[Op::sm51_decl_range(Reg::Resource, res.sym_id, res.slot, hi)],
+                            &[0, res.space],
+                        );
+                    } else {
+                        self.sm5.emit_decl_words(
+                            u32::from(OP_DCL_RESOURCE) | (dim_code << 11),
+                            &[Op::res_t(res.slot, [0, 0, 0, 0]).with_swizzle_raw_0()],
+                            &[0],
                         );
                     }
                 }
@@ -1902,6 +1978,12 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn copy_val(&mut self, src: &Val) -> Val {
+        if matches!(
+            src.ty,
+            Ty::RayQuery(_) | Ty::RaytracingAccelerationStructure
+        ) {
+            return src.clone();
+        }
         let regs = self.alloc_temps_for(&src.ty);
         for (&d, &s) in regs.iter().zip(src.regs.iter()) {
             self.sm5.emit_body(
@@ -2292,6 +2374,18 @@ impl<'a> Lowerer<'a> {
                     }
                     if let Some(len) = item.array_len {
                         full_ty = Ty::Array(Box::new(full_ty), len);
+                    }
+                    if matches!(full_ty, Ty::RayQuery(_)) {
+                        let rq_id = self.next_ray_query_id;
+                        self.next_ray_query_id = self.next_ray_query_id.saturating_add(1);
+                        self.insert_var(
+                            item.name.clone(),
+                            Val {
+                                ty: full_ty,
+                                regs: vec![rq_id],
+                            },
+                        );
+                        continue;
                     }
                     if full_ty.is_handle_resource() {
                         if let Some(init_expr) = &item.init {
@@ -3081,6 +3175,19 @@ impl<'a> Lowerer<'a> {
                     );
                     return Ok(Val {
                         ty: sys_ty,
+                        regs: vec![r],
+                    });
+                }
+                if let Some(dxr_val) = super::parser::dxr_builtin_const_u32(name) {
+                    let r = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::imm1(dxr_val)],
+                    );
+                    return Ok(Val {
+                        ty: Ty::Scalar(ScalarTy::Uint),
                         regs: vec![r],
                     });
                 }
@@ -5897,7 +6004,7 @@ impl<'a> Lowerer<'a> {
         ))
     }
 
-    fn infer_expr_ty(&self, expr: &Expr) -> Option<Ty> {
+    pub(super) fn infer_expr_ty(&self, expr: &Expr) -> Option<Ty> {
         match &expr.kind {
             ExprKind::BoolLit(_) => Some(Ty::Scalar(ScalarTy::Bool)),
             ExprKind::IntLit(_) => Some(Ty::Scalar(ScalarTy::Int)),
@@ -5917,6 +6024,9 @@ impl<'a> Lowerer<'a> {
                 }
                 if let Some((_, sys_ty)) = self.compute_sys_regs.get(name) {
                     return Some(sys_ty.clone());
+                }
+                if super::parser::dxr_builtin_const_u32(name).is_some() {
+                    return Some(Ty::Scalar(ScalarTy::Uint));
                 }
                 if let Some((_, field)) = self.cb_field_map.get(name) {
                     return Some(field.ty.clone());
@@ -6195,6 +6305,25 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 match (obj_ty, method.as_str()) {
+                    (Ty::RayQuery(_), "Proceed") => Some(Ty::Scalar(ScalarTy::Bool)),
+                    (
+                        Ty::RayQuery(_),
+                        "TraceRayInline" | "Abort" | "CommitNonOpaqueTriangleHit",
+                    ) => Some(Ty::Scalar(ScalarTy::Void)),
+                    (
+                        Ty::RayQuery(_),
+                        "CommittedStatus"
+                        | "CommittedInstanceID"
+                        | "CommittedPrimitiveIndex"
+                        | "CommittedGeometryIndex"
+                        | "CandidateType",
+                    ) => Some(Ty::Scalar(ScalarTy::Uint)),
+                    (Ty::RayQuery(_), "CommittedRayT" | "CandidateTriangleRayT") => {
+                        Some(Ty::Scalar(ScalarTy::Float))
+                    }
+                    (Ty::RayQuery(_), "CommittedTriangleBarycentrics") => {
+                        Some(Ty::Vec(ScalarTy::Float, 2))
+                    }
                     (Ty::Texture2DMS(e) | Ty::Texture2DMSArray(e), "Load") => Some(*e),
                     (Ty::Texture2DMS(_) | Ty::Texture2DMSArray(_), "GetSamplePosition") => {
                         Some(Ty::Vec(ScalarTy::Float, 2))
@@ -7637,11 +7766,11 @@ impl<'a> Lowerer<'a> {
                         inp.span,
                     )?;
                     for f in &fields {
-                        if f.sysval == 1 {
+                        if matches!(f.sysval, 1..=3) {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_SIV),
                                 &[Op::dcl_v2d(Reg::Input, verts as u32, f.reg, f.mask)],
-                                &[1],
+                                &[f.sysval],
                             );
                         } else {
                             l.sm5.emit_decl_words(
@@ -7733,7 +7862,7 @@ impl<'a> Lowerer<'a> {
                     stream_p.span,
                 )?;
                 for f in &osgn_elems {
-                    if matches!(f.sysval, 1 | 4 | 5 | 7) {
+                    if matches!(f.sysval, 1..=5 | 7) {
                         l.sm5.emit_decl_words(
                             u32::from(OP_DCL_OUTPUT_SIV),
                             &[Op::dst_o(f.reg, f.mask)],
@@ -8399,7 +8528,7 @@ impl<'a> Lowerer<'a> {
                     entry.span,
                 )?;
                 for f in &osgn_elems {
-                    if matches!(f.sysval, 1 | 4 | 5 | 7) {
+                    if matches!(f.sysval, 1..=5 | 7) {
                         l.sm5.emit_decl_words(
                             u32::from(OP_DCL_OUTPUT_SIV),
                             &[Op::dst_o(f.reg, f.mask)],
@@ -8548,13 +8677,13 @@ impl<'a> Lowerer<'a> {
                                 &[Op::src_v_coverage()],
                                 &[],
                             );
-                        } else if f.sysval == 9 || f.sysval == 10 {
+                        } else if matches!(f.sysval, 4 | 5 | 7 | 9 | 10) {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_PS_SGV),
                                 &[Op::dcl_v(f.reg, f.mask)],
                                 &[f.sysval],
                             );
-                        } else if f.sysval == 1 || f.sysval == 23 {
+                        } else if matches!(f.sysval, 1 | 2 | 3 | 23) {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_PS_SIV) | interp,
                                 &[Op::dcl_v(f.reg, f.mask)],
@@ -8576,11 +8705,11 @@ impl<'a> Lowerer<'a> {
                             &[ps_output_dst_op(f.sysval, f.reg, f.mask)],
                             &[],
                         );
-                    } else if f.sysval == 1 {
+                    } else if matches!(f.sysval, 1..=5) {
                         l.sm5.emit_decl_words(
                             u32::from(OP_DCL_OUTPUT_SIV),
                             &[Op::dst_o(f.reg, f.mask)],
-                            &[1],
+                            &[f.sysval],
                         );
                     } else {
                         l.sm5.emit_decl_words(
@@ -8744,6 +8873,8 @@ impl<'a> Lowerer<'a> {
                 | Ty::AppendStructuredBuffer(_)
                 | Ty::ConsumeStructuredBuffer(_) => (6, 0, 1),
                 Ty::ByteAddressBuffer { rw: true } => (8, 0, 11),
+                // Spec: d3dcommon.h D3D_SIT_RTACCELERATIONSTRUCTURE = 12
+                Ty::RaytracingAccelerationStructure => (12, 0, 0),
                 _ => (2, 5, 4),
             };
             rdef_rbs_with_space.push((

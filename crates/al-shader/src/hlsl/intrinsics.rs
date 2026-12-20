@@ -4958,7 +4958,12 @@ fn emit_texture_lod(
     span: Span,
 ) -> Result<Val, HlslCompileError> {
     let res_label = tgt.label;
-    let coord_comps = tgt.coord_comps;
+    // Per HLSL/SPIR-V spec, OpImageQueryLod coordinates exclude the array layer component.
+    let coord_comps: u8 = match res_label {
+        "Texture2D" | "Texture2DArray" => 2,
+        "Texture3D" | "TextureCube" | "TextureCubeArray" => 3,
+        _ => tgt.coord_comps,
+    };
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
     let t_rel = tgt.rel_reg;
@@ -4972,13 +4977,17 @@ fn emit_texture_lod(
     }
     let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
     let uv_v = l.eval_expr(&args[1])?;
-    let uv_ty = Ty::Vec(ScalarTy::Float, coord_comps);
+    let uv_ty = if coord_comps == 1 {
+        Ty::Scalar(ScalarTy::Float)
+    } else {
+        Ty::Vec(ScalarTy::Float, coord_comps)
+    };
     let uv = l.cast_val(&uv_v, &uv_ty, args[1].span)?;
     l.free_val(&uv_v);
-    let coord_swz = if coord_comps == 2 {
-        [0, 1, 0, 0]
-    } else {
-        [0, 1, 2, 3]
+    let coord_swz = match coord_comps {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 0],
+        _ => [0, 1, 2, 3],
     };
     let lane = if method == "CalculateLevelOfDetail" {
         0u8
@@ -5191,6 +5200,17 @@ pub(crate) fn eval_method_call(
             };
         }
     }
+    if let ExprKind::Ident(qname) = &obj.kind {
+        if let Some(Val {
+            ty: Ty::RayQuery(static_flags),
+            regs,
+        }) = l.lookup_var(qname).cloned()
+        {
+            if let Some(&rq_id) = regs.first() {
+                return eval_ray_query_method(l, rq_id, static_flags, method, args, span);
+            }
+        }
+    }
     if let Some(sname) = l.try_infer_struct_ty(obj) {
         return l.eval_struct_method_call(obj, &sname, method, args, span);
     }
@@ -5298,6 +5318,9 @@ pub(crate) fn eval_method_call(
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
                 | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
                 "GetDimensions" => {
                     emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
                 }
@@ -5377,6 +5400,9 @@ pub(crate) fn eval_method_call(
             match method {
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" => {
                     emit_texture_sample(l, &tgt, method, false, args, span)
+                }
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
                 }
                 "GetDimensions" => {
                     emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
@@ -5459,6 +5485,9 @@ pub(crate) fn eval_method_call(
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
                 | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
                 "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1], true, span),
                 _ => Err(l.err(
                     span,
@@ -5481,6 +5510,9 @@ pub(crate) fn eval_method_call(
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
                 | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
                 "GetDimensions" => {
                     emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
                 }
@@ -6245,4 +6277,246 @@ pub(crate) fn eval_templated_method_call(
         l.free_val(tv);
     }
     result
+}
+
+pub(super) fn eval_ray_query_method(
+    l: &mut Lowerer<'_>,
+    rq_id: u32,
+    static_flags: u32,
+    method: &str,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    match method {
+        "TraceRayInline" => {
+            expect_arg_count(l, "RayQuery.TraceRayInline", args, 4, span)?;
+            let res = resolve_resource_by_expr(l, &args[0], span)?;
+            if !matches!(res.ty, Ty::RaytracingAccelerationStructure) {
+                if let Some(tv) = &res.tmp_val {
+                    l.free_val(tv);
+                }
+                return Err(l.err(
+                    args[0].span,
+                    "X3017",
+                    "RayQuery.TraceRayInline expects a RaytracingAccelerationStructure as argument 0",
+                ));
+            }
+            let flags_v = l.eval_expr(&args[1])?;
+            let flags_u = l.cast_val(&flags_v, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+            l.free_val(&flags_v);
+            let combined_flags_r = if static_flags != 0 {
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_OR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        Op::src_r(flags_u.regs[0], [0, 0, 0, 0]),
+                        Op::imm1(static_flags),
+                    ],
+                );
+                l.free_val(&flags_u);
+                dst
+            } else {
+                flags_u.regs[0]
+            };
+
+            let mask_v = l.eval_expr(&args[2])?;
+            let mask_u = l.cast_val(&mask_v, &Ty::Scalar(ScalarTy::Uint), args[2].span)?;
+            l.free_val(&mask_v);
+
+            let ray_ty = l.infer_expr_ty(&args[3]);
+            if !matches!(ray_ty, Some(Ty::Struct(ref n)) if n == "RayDesc") {
+                l.free_regs(&[combined_flags_r]);
+                l.free_val(&mask_u);
+                if let Some(tv) = &res.tmp_val {
+                    l.free_val(tv);
+                }
+                return Err(l.err(
+                    args[3].span,
+                    "X3017",
+                    "RayQuery.TraceRayInline expects a RayDesc struct as argument 3",
+                ));
+            }
+            let mk_field = |field: &str| Expr {
+                kind: ExprKind::Member(Box::new(args[3].clone()), field.to_owned()),
+                span: args[3].span,
+            };
+            let orig_raw = l.eval_expr(&mk_field("Origin"))?;
+            let orig = l.cast_val(&orig_raw, &Ty::Vec(ScalarTy::Float, 3), args[3].span)?;
+            l.free_val(&orig_raw);
+            let tmin_raw = l.eval_expr(&mk_field("TMin"))?;
+            let tmin = l.cast_val(&tmin_raw, &Ty::Scalar(ScalarTy::Float), args[3].span)?;
+            l.free_val(&tmin_raw);
+            let dir_raw = l.eval_expr(&mk_field("Direction"))?;
+            let dir = l.cast_val(&dir_raw, &Ty::Vec(ScalarTy::Float, 3), args[3].span)?;
+            l.free_val(&dir_raw);
+            let tmax_raw = l.eval_expr(&mk_field("TMax"))?;
+            let tmax = l.cast_val(&tmax_raw, &Ty::Scalar(ScalarTy::Float), args[3].span)?;
+            l.free_val(&tmax_raw);
+
+            let orig_tmin = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[
+                    Op::dst_r(orig_tmin, 0x7),
+                    Op::src_r(orig.regs[0], [0, 1, 2, 2]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[
+                    Op::dst_r(orig_tmin, 0x8),
+                    Op::src_r(tmin.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            let dir_tmax = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[
+                    Op::dst_r(dir_tmax, 0x7),
+                    Op::src_r(dir.regs[0], [0, 1, 2, 2]),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[
+                    Op::dst_r(dir_tmax, 0x8),
+                    Op::src_r(tmax.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            l.sm5.emit_body(
+                crate::dxbc::SM5_OP_RAY_QUERY_TRACE_RAY_INLINE,
+                false,
+                false,
+                &[
+                    Op::imm1(rq_id),
+                    l.op_t_rel(res.sym_id, res.slot, [0, 1, 2, 3], res.rel_reg),
+                    Op::src_r(combined_flags_r, [0, 0, 0, 0]),
+                    Op::src_r(mask_u.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(orig_tmin, [0, 1, 2, 3]),
+                    Op::src_r(dir_tmax, [0, 1, 2, 3]),
+                ],
+            );
+            l.free_regs(&[combined_flags_r, orig_tmin, dir_tmax]);
+            l.free_val(&mask_u);
+            l.free_val(&orig);
+            l.free_val(&tmin);
+            l.free_val(&dir);
+            l.free_val(&tmax);
+            if let Some(tv) = &res.tmp_val {
+                l.free_val(tv);
+            }
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Void),
+                regs: Vec::new(),
+            })
+        }
+        "Proceed" => {
+            expect_arg_count(l, "RayQuery.Proceed", args, 0, span)?;
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                crate::dxbc::SM5_OP_RAY_QUERY_PROCEED,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::imm1(rq_id)],
+            );
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Bool),
+                regs: vec![dst],
+            })
+        }
+        "Abort" => {
+            expect_arg_count(l, "RayQuery.Abort", args, 0, span)?;
+            l.sm5.emit_body(
+                crate::dxbc::SM5_OP_RAY_QUERY_ABORT,
+                false,
+                false,
+                &[Op::imm1(rq_id)],
+            );
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Void),
+                regs: Vec::new(),
+            })
+        }
+        "CommitNonOpaqueTriangleHit" => {
+            expect_arg_count(l, "RayQuery.CommitNonOpaqueTriangleHit", args, 0, span)?;
+            l.sm5.emit_body(
+                crate::dxbc::SM5_OP_RAY_QUERY_COMMIT_NON_OPAQUE_TRIANGLE_HIT,
+                false,
+                false,
+                &[Op::imm1(rq_id)],
+            );
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Void),
+                regs: Vec::new(),
+            })
+        }
+        "CommittedStatus"
+        | "CommittedInstanceID"
+        | "CommittedPrimitiveIndex"
+        | "CommittedGeometryIndex"
+        | "CandidateType" => {
+            expect_arg_count(l, &format!("RayQuery.{method}"), args, 0, span)?;
+            let op = match method {
+                "CommittedStatus" => crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_STATUS,
+                "CommittedInstanceID" => crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_INSTANCE_ID,
+                "CommittedPrimitiveIndex" => {
+                    crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX
+                }
+                "CommittedGeometryIndex" => crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX,
+                _ => crate::dxbc::SM5_OP_RAY_QUERY_CANDIDATE_TYPE,
+            };
+            let dst = l.alloc_temp();
+            l.sm5
+                .emit_body(op, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(rq_id)]);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Uint),
+                regs: vec![dst],
+            })
+        }
+        "CommittedRayT" | "CandidateTriangleRayT" => {
+            expect_arg_count(l, &format!("RayQuery.{method}"), args, 0, span)?;
+            let op = if method == "CommittedRayT" {
+                crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_RAY_T
+            } else {
+                crate::dxbc::SM5_OP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T
+            };
+            let dst = l.alloc_temp();
+            l.sm5
+                .emit_body(op, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(rq_id)]);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Float),
+                regs: vec![dst],
+            })
+        }
+        "CommittedTriangleBarycentrics" => {
+            expect_arg_count(l, "RayQuery.CommittedTriangleBarycentrics", args, 0, span)?;
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                crate::dxbc::SM5_OP_RAY_QUERY_COMMITTED_TRIANGLE_BARYCENTRICS,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x3), Op::imm1(rq_id)],
+            );
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 2),
+                regs: vec![dst],
+            })
+        }
+        _ => Err(l.err(
+            span,
+            "X3020",
+            format!("unsupported RayQuery method `{method}`"),
+        )),
+    }
 }
