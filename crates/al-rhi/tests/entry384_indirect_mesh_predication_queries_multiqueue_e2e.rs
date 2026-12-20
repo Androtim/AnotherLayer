@@ -1384,7 +1384,7 @@ fn entry384_cross_queue_compute_to_graphics_to_copy_sync() {
         let seed_bytes = u32s_to_bytes(&[seed, 0, 0, 0]);
         let f_cmp = expected_val + 1;
         let f_gfx = expected_val + 2;
-        let f_cpy = expected_val + 3;
+        let f_copy = expected_val + 3;
         let wait_prev: Vec<(u64, u64)> = if expected_val == 0 {
             Vec::new()
         } else {
@@ -1507,7 +1507,7 @@ fn entry384_cross_queue_compute_to_graphics_to_copy_sync() {
                 &[],
                 &copy_cmds,
                 &[(FENCE_ID, f_gfx)],
-                &[(FENCE_ID, f_cpy)],
+                &[(FENCE_ID, f_copy)],
                 true,
                 None,
             )
@@ -1518,8 +1518,8 @@ fn entry384_cross_queue_compute_to_graphics_to_copy_sync() {
             .fence_completed_value(FENCE_ID)
             .expect("fence value");
         assert!(
-            done >= f_cpy,
-            "iter {iter}: expected fence >= {f_cpy}, got {done}"
+            done >= f_copy,
+            "iter {iter}: expected fence >= {f_copy}, got {done}"
         );
 
         let rb = find_rb(&copy_out.readback_buffers, ID_RB);
@@ -1538,7 +1538,7 @@ fn entry384_cross_queue_compute_to_graphics_to_copy_sync() {
                 );
             }
         }
-        expected_val = f_cpy;
+        expected_val = f_copy;
     }
 
     eprintln!(
