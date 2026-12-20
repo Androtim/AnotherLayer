@@ -426,7 +426,7 @@ fn entry371_typed_buffers_load_subscript_dims_and_rwbuffer_atomics() {
     assert!(has_opcode(&c.opt_words, OP_ATOMIC_U_MIN));
 
     // Reject Interlocked* on float RWBuffer and non-.x swizzle on typed UAV
-    let e_flt = compile_err(
+    let e_f32 = compile_err(
         r#"
         RWBuffer<float> rwF : register(u0);
         [numthreads(1,1,1)] void CS_Main() { InterlockedAdd(rwF[0], 1.0f); }
@@ -435,7 +435,7 @@ fn entry371_typed_buffers_load_subscript_dims_and_rwbuffer_atomics() {
         "cs_5_0",
         "entry371_rwbuf_float_atomic",
     );
-    assert!(e_flt.contains("X3025"), "got: {e_flt}");
+    assert!(e_f32.contains("X3025"), "got: {e_f32}");
 
     let e_swz = compile_err(
         r#"
