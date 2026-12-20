@@ -91,6 +91,7 @@ const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
+const OP_F_CONVERT: u16 = 115;
 const OP_BITCAST: u16 = 124;
 const OP_S_NEGATE: u16 = 126;
 const OP_F_NEGATE: u16 = 127;
@@ -2837,6 +2838,8 @@ struct LowerCtx<'a> {
     uav_buf_u64_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
     tgsm_u64_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
     t_u64: u32,
+    t_i64: u32,
+    t_v2u32: u32,
     const_u64_cache: BTreeMap<u64, u32>,
     t_f64: u32,
     const_f64_cache: BTreeMap<u64, u32>,
@@ -3086,6 +3089,8 @@ impl<'a> LowerCtx<'a> {
             uav_buf_u64_vars: BTreeMap::new(),
             tgsm_u64_vars: BTreeMap::new(),
             t_u64: 0,
+            t_i64: 0,
+            t_v2u32: 0,
             const_u64_cache: BTreeMap::new(),
             t_f64: 0,
             const_f64_cache: BTreeMap::new(),
@@ -8418,6 +8423,188 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, out, RegValKind::F32, sat)?;
             }
 
+            Sm5Opcode::F32ToF64 | Sm5Opcode::I32ToF64 | Sm5Opcode::U32ToF64 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let src_mask = ((mask & 0x3 != 0) as u8) | (((mask & 0xC != 0) as u8) << 1);
+                let src_kind = match insn.opcode {
+                    Sm5Opcode::F32ToF64 => RegValKind::F32,
+                    Sm5Opcode::I32ToF64 => RegValKind::S32,
+                    _ => RegValKind::U32Raw,
+                };
+                let a = self.eval_src_masked(s0, src_kind, src_mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let d = match insn.opcode {
+                            Sm5Opcode::F32ToF64 => self.emit(OP_F_CONVERT, t_f64, &[a[comp]]),
+                            Sm5Opcode::I32ToF64 => self.emit(OP_CONVERT_S_TO_F, t_f64, &[a[comp]]),
+                            _ => self.emit(OP_CONVERT_U_TO_F, t_f64, &[a[comp]]),
+                        };
+                        let v2 = self.bitcast(t_v2u32, d);
+                        out[comp * 2] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v2, 0]);
+                        out[comp * 2 + 1] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[v2, 1]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::F32ToI64 | Sm5Opcode::F32ToU64 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let src_mask = ((mask & 0x3 != 0) as u8) | (((mask & 0xC != 0) as u8) << 1);
+                let a = self.eval_src_masked(s0, RegValKind::F32, src_mask)?;
+                let t_u64 = self.ensure_u64_type();
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let converted_u64 = match insn.opcode {
+                            Sm5Opcode::F32ToI64 => {
+                                let t_i64 = self.ensure_i64_type();
+                                let s = self.emit(OP_CONVERT_F_TO_S, t_i64, &[a[comp]]);
+                                self.bitcast(t_u64, s)
+                            }
+                            _ => self.emit(OP_CONVERT_F_TO_U, t_u64, &[a[comp]]),
+                        };
+                        let (lo, hi) = self.unpack_u64(converted_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::F64ToF32
+            | Sm5Opcode::F64ToI32
+            | Sm5Opcode::F64ToU32
+            | Sm5Opcode::F64NeZero => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let src_mask = (if (mask & 0x1) != 0 { 0x3u8 } else { 0 })
+                    | (if (mask & 0x2) != 0 { 0xCu8 } else { 0 });
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, src_mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let mut out = [0u32; 4];
+                let dst_kind = match insn.opcode {
+                    Sm5Opcode::F64ToF32 => RegValKind::F32,
+                    Sm5Opcode::F64ToI32 => RegValKind::S32,
+                    _ => RegValKind::U32Raw,
+                };
+                for comp in 0..2 {
+                    if (mask & (1 << comp)) != 0 {
+                        let v2 = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[a[comp * 2], a[comp * 2 + 1]],
+                        );
+                        let d = self.bitcast(t_f64, v2);
+                        out[comp] = match insn.opcode {
+                            Sm5Opcode::F64ToF32 => self.emit(OP_F_CONVERT, self.t_f32, &[d]),
+                            Sm5Opcode::F64ToI32 => self.emit(OP_CONVERT_F_TO_S, self.t_i32, &[d]),
+                            Sm5Opcode::F64ToU32 => self.emit(OP_CONVERT_F_TO_U, self.t_u32, &[d]),
+                            _ => {
+                                let z = self.const_f64_bits(0);
+                                let b = self.emit(OP_F_UNORD_NOT_EQUAL, self.t_bool, &[d, z]);
+                                let c_all1 = self.const_u32(0xFFFF_FFFF);
+                                let c_zero = self.const_u32(0);
+                                self.emit(OP_SELECT, self.t_u32, &[b, c_all1, c_zero])
+                            }
+                        };
+                    }
+                }
+                self.write_dst(dst, out, dst_kind, false)?;
+            }
+
+            Sm5Opcode::I64ToF32 | Sm5Opcode::U64ToF32 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let src_mask = (if (mask & 0x1) != 0 { 0x3u8 } else { 0 })
+                    | (if (mask & 0x2) != 0 { 0xCu8 } else { 0 });
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, src_mask)?;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    if (mask & (1 << comp)) != 0 {
+                        let raw_u64 = self.pack_u64(a[comp * 2], a[comp * 2 + 1]);
+                        out[comp] = match insn.opcode {
+                            Sm5Opcode::I64ToF32 => {
+                                let t_i64 = self.ensure_i64_type();
+                                let s = self.bitcast(t_i64, raw_u64);
+                                self.emit(OP_CONVERT_S_TO_F, self.t_f32, &[s])
+                            }
+                            _ => self.emit(OP_CONVERT_U_TO_F, self.t_f32, &[raw_u64]),
+                        };
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, false)?;
+            }
+
+            Sm5Opcode::F64ToI64
+            | Sm5Opcode::F64ToU64
+            | Sm5Opcode::I64ToF64
+            | Sm5Opcode::U64ToF64 => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let t_u64 = self.ensure_u64_type();
+                let t_f64 = self.ensure_f64_type();
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let raw_u64 = self.pack_u64(a[comp * 2], a[comp * 2 + 1]);
+                        let res_u64 = match insn.opcode {
+                            Sm5Opcode::F64ToI64 => {
+                                let t_i64 = self.ensure_i64_type();
+                                let d = self.bitcast(t_f64, raw_u64);
+                                let s = self.emit(OP_CONVERT_F_TO_S, t_i64, &[d]);
+                                self.bitcast(t_u64, s)
+                            }
+                            Sm5Opcode::F64ToU64 => {
+                                let d = self.bitcast(t_f64, raw_u64);
+                                self.emit(OP_CONVERT_F_TO_U, t_u64, &[d])
+                            }
+                            Sm5Opcode::I64ToF64 => {
+                                let t_i64 = self.ensure_i64_type();
+                                let s = self.bitcast(t_i64, raw_u64);
+                                let d = self.emit(OP_CONVERT_S_TO_F, t_f64, &[s]);
+                                self.bitcast(t_u64, d)
+                            }
+                            _ => {
+                                let d = self.emit(OP_CONVERT_U_TO_F, t_f64, &[raw_u64]);
+                                self.bitcast(t_u64, d)
+                            }
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
             Sm5Opcode::Iadd => {
                 let (dst, s0, s1) = ops3(insn)?;
                 let mask = dst_mask(dst);
@@ -12032,6 +12219,20 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn ensure_v2u32_type(&mut self) -> u32 {
+        if self.t_v2u32 != 0 {
+            return self.t_v2u32;
+        }
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_TYPE_VECTOR,
+            &[t, self.t_u32, 2],
+        );
+        self.t_v2u32 = t;
+        t
+    }
+
     fn ensure_u64_type(&mut self) -> u32 {
         if self.t_u64 != 0 {
             return self.t_u64;
@@ -12040,6 +12241,17 @@ impl<'a> LowerCtx<'a> {
         let t = self.b.alloc();
         SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_INT, &[t, 64, 0]);
         self.t_u64 = t;
+        t
+    }
+
+    fn ensure_i64_type(&mut self) -> u32 {
+        if self.t_i64 != 0 {
+            return self.t_i64;
+        }
+        self.b.cap(CAP_INT64);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_INT, &[t, 64, 1]);
+        self.t_i64 = t;
         t
     }
 

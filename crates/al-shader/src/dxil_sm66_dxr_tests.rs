@@ -1413,4 +1413,267 @@ fn entry333_ray_query_all_17_getters_survive_spv_opt_and_trace_ray_validation() 
     assert!(validate_spirv(&bad_ri.finish()).is_err());
 }
 
+fn build_dxr_lib_6_5_stage_guard_container(
+    entry_name: &str,
+    entry_kind: i64,
+    op_code: i64,
+    op_kind: u8, // 0=void(), 1=reportHit, 2=callShader, 3=traceRay
+) -> Vec<u8> {
+    let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+    let mut w = BitcodeWriter::new();
+    let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+    w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+    w.end_subblock(2, bi);
+
+    let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+    w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+    // Types:
+    // 0: void, 1: f32, 2: i32, 3: i1, 4: i8
+    // 5: dx.types.Handle { i8 }
+    // 6: struct.Attr { f32, f32 }
+    // 7: Attr* (addr 0)
+    // 8: void ()
+    // 9: void (i32) -- ignoreHit / acceptHitAndEndSearch
+    // 10: i1 (i32, f32, i32, Attr*) -- reportHit
+    // 11: void (i32, i32, Attr*) -- callShader
+    // 12: void (i32, Handle, i32, i32, i32, i32, i32, f32, f32, f32, f32, f32, f32, f32, f32, Attr*) -- traceRay
+    let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+    w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[13]);
+    w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+    w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 3
+    w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 4
+    write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "dx.types.Handle");
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 4]); // 5
+    write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "struct.Attr");
+    w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 1, 1]); // 6
+    w.write_unabbrev(4, TYPE_CODE_POINTER, &[6, 0]); // 7
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 8
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2]); // 9
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 3, 2, 1, 2, 7]); // 10
+    w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 7]); // 11
+    w.write_unabbrev(
+        4,
+        TYPE_CODE_FUNCTION,
+        &[0, 0, 2, 5, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 7],
+    ); // 12
+    w.end_subblock(4, tb);
+
+    // Module functions: 0=entry, 1=dx.op callee
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 0, 0]);
+    let (callee_ty, callee_name) = match op_kind {
+        0 => (
+            9u64,
+            if op_code == i64::from(DXOP_IGNORE_HIT) {
+                "dx.op.ignoreHit"
+            } else {
+                "dx.op.acceptHitAndEndSearch"
+            },
+        ),
+        1 => (10, "dx.op.reportHit.struct.Attr"),
+        2 => (11, "dx.op.callShader.struct.Attr"),
+        _ => (12, "dx.op.traceRay.struct.Attr"),
+    };
+    w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[callee_ty, 0, 1, 0]);
+
+    let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+    for (id, name) in [(0u64, entry_name), (1, callee_name)] {
+        let mut ops = vec![id];
+        ops.extend(name.bytes().map(u64::from));
+        w.write_unabbrev(4, 1, &ops);
+    }
+    w.end_subblock(4, vst);
+
+    // Constants (values 2..=9)
+    let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(op_code)]); // 2
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 3
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(entry_kind)]); // 4
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 5 (sm major 6)
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 6 (sm minor 5)
+    w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(8)]); // 7 (kDxilShaderKindTag = 8)
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // f32
+    w.write_unabbrev(4, CST_CODE_FLOAT, &[0x3F80_0000]); // 8 (1.0f)
+    w.write_unabbrev(4, CST_CODE_SETTYPE, &[5]); // Handle
+    w.write_unabbrev(4, CST_CODE_NULL, &[]); // 9
+    w.end_subblock(4, mcb);
+
+    let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+    write_str_rec(&mut w, 4, METADATA_STRING, "lib"); // md 0
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 5]); // md 1: 6
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 6]); // md 2: 5
+    w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // md 3: ("lib", 6, 5)
+    w.write_unabbrev(4, METADATA_VALUE, &[8, 0]); // md 4: fn entry
+    write_str_rec(&mut w, 4, METADATA_STRING, entry_name); // md 5
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // md 6: kDxilShaderKindTag (8)
+    w.write_unabbrev(4, METADATA_VALUE, &[2, 4]); // md 7: entry_kind
+    w.write_unabbrev(4, METADATA_NODE, &[7, 8]); // md 8: (8, entry_kind)
+    w.write_unabbrev(4, METADATA_NODE, &[5, 6, 0, 0, 9]); // md 9: entry tuple
+    w.write_unabbrev(4, METADATA_NODE, &[10]); // md 10: entry list
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+    write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+    w.write_unabbrev(4, METADATA_NAMED_NODE, &[9]);
+    w.end_subblock(4, mdb);
+
+    // Function body (locals start at 10)
+    let base = 10usize;
+    let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+    w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+    let mut cur = base;
+    match op_kind {
+        0 => {
+            w.write_unabbrev(4, FUNC_CODE_INST_CALL, &[0, 0, rel(cur, 1), rel(cur, 2)]);
+            w.write_unabbrev(4, FUNC_CODE_INST_UNREACHABLE, &[]);
+        }
+        1 => {
+            let attr = cur;
+            w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[7, 2, 3, 4]);
+            cur += 1;
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_CALL,
+                &[0, 0, rel(cur, 1), rel(cur, 2), rel(cur, 8), rel(cur, 3), rel(cur, attr)],
+            );
+            w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        }
+        2 => {
+            let data = cur;
+            w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[7, 2, 3, 4]);
+            cur += 1;
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_CALL,
+                &[0, 0, rel(cur, 1), rel(cur, 2), rel(cur, 3), rel(cur, data)],
+            );
+            w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        }
+        _ => {
+            let payload = cur;
+            w.write_unabbrev(4, FUNC_CODE_INST_ALLOCA, &[7, 2, 3, 4]);
+            cur += 1;
+            w.write_unabbrev(
+                4,
+                FUNC_CODE_INST_CALL,
+                &[
+                    0,
+                    0,
+                    rel(cur, 1),
+                    rel(cur, 2),
+                    rel(cur, 9),
+                    rel(cur, 3),
+                    rel(cur, 3),
+                    rel(cur, 3),
+                    rel(cur, 3),
+                    rel(cur, 3),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, 8),
+                    rel(cur, payload),
+                ],
+            );
+            w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        }
+    }
+    w.end_subblock(4, fb);
+
+    w.end_subblock(2, mb);
+    let bitcode = w.finish();
+    let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 5, &bitcode);
+    crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+}
+
+#[test]
+fn entry417_binary_dxil_lib_6_5_all_6_dxr_stages_opt_and_iface_audit() {
+    let dxbc = build_dxr_lib_6_6_all_6_stages_container();
+    let no_local = BTreeMap::new();
+    let cases = [
+        ("MyRayGen", EXEC_MODEL_RAY_GENERATION_KHR),
+        ("MyMiss", EXEC_MODEL_MISS_KHR),
+        ("MyClosestHit", EXEC_MODEL_CLOSEST_HIT_KHR),
+        ("MyAnyHit", EXEC_MODEL_ANY_HIT_KHR),
+        ("MyIntersection", EXEC_MODEL_INTERSECTION_KHR),
+        ("MyCallable", EXEC_MODEL_CALLABLE_KHR),
+    ];
+    for (name, exec_model) in cases {
+        let (compiled, _) = compile_dxil_library_entry_to_spirv(
+            &dxbc,
+            name,
+            &no_local,
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("entry417 compile {name}: {e}"));
+        validate_spirv(&compiled.spirv.words)
+            .unwrap_or_else(|e| panic!("entry417 pre-opt validate {name}: {e}"));
+
+        let (opt1, _) = crate::spv_opt::optimize_spirv_with_stats(compiled.spirv.words.clone())
+            .unwrap_or_else(|e| panic!("entry417 opt1 {name}: {e:?}"));
+        validate_spirv(&opt1)
+            .unwrap_or_else(|e| panic!("entry417 post-opt validate {name}: {e}"));
+
+        let (opt2, _) = crate::spv_opt::optimize_spirv_with_stats(opt1.clone())
+            .unwrap_or_else(|e| panic!("entry417 opt2 {name}: {e:?}"));
+        validate_spirv(&opt2)
+            .unwrap_or_else(|e| panic!("entry417 double-opt validate {name}: {e}"));
+        assert_eq!(opt1, opt2, "entry417 spv_opt not idempotent for {name}");
+
+        let insts = decode_spv_insts(&compiled.spirv.words);
+        assert!(
+            insts
+                .iter()
+                .any(|(op, ops)| *op == OP_ENTRY_POINT && ops.first() == Some(&exec_model)),
+            "entry417 {name} missing expected execution model {exec_model}"
+        );
+        if name == "MyRayGen" || name == "MyIntersection" {
+            assert!(
+                !insts
+                    .iter()
+                    .any(|(op, ops)| *op == OP_VARIABLE && ops.get(2) == Some(&SC_INCOMING_RAY_PAYLOAD_KHR)),
+                "entry417 {name} must not emit IncomingRayPayloadKHR interface variable"
+            );
+        }
+    }
+}
+
+#[test]
+fn entry417_dxil_dxr_stage_guards_reject_wrong_stage() {
+    let no_local = BTreeMap::new();
+    let cases = [
+        ("BadIgnoreHit", 10i64, i64::from(DXOP_IGNORE_HIT), 0u8, "ignoreHit"),
+        ("BadAcceptHit", 11, i64::from(DXOP_ACCEPT_HIT_AND_END_SEARCH), 0, "acceptHitAndEndSearch"),
+        ("BadReportHit", 10, i64::from(DXOP_REPORT_HIT), 1, "reportHit"),
+        ("BadCallShader", 8, i64::from(DXOP_CALL_SHADER), 2, "callShader"),
+        ("BadTraceRay", 9, i64::from(DXOP_TRACE_RAY), 3, "traceRay"),
+    ];
+    for (name, kind, opcode, op_kind, expected_msg) in cases {
+        let dxbc = build_dxr_lib_6_5_stage_guard_container(name, kind, opcode, op_kind);
+        let err = compile_dxil_library_entry_to_spirv(
+            &dxbc,
+            name,
+            &no_local,
+            WaveTarget::Wave32,
+            None,
+            (0x10DE, 0x2803, 1),
+            None,
+        )
+        .expect_err(&format!("expected stage guard error for {name}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(expected_msg),
+            "unexpected error for {name}: {msg}"
+        );
+    }
+}
+
 }

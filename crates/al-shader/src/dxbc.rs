@@ -322,6 +322,22 @@ pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_DMUL: u16 = 0x36B;
 pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64AND: u16 = 0x36C;
 pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64OR: u16 = 0x36D;
 pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64XOR: u16 = 0x36E;
+// Internal SM5.1/6.x extension opcodes for 64-bit float/integer scalar and vector conversions (0x370..=0x37E).
+pub(crate) const SM5_OP_F32_TO_F64: u16 = 0x370;
+pub(crate) const SM5_OP_F64_TO_F32: u16 = 0x371;
+pub(crate) const SM5_OP_F64_TO_I32: u16 = 0x372;
+pub(crate) const SM5_OP_F64_TO_U32: u16 = 0x373;
+pub(crate) const SM5_OP_I32_TO_F64: u16 = 0x374;
+pub(crate) const SM5_OP_U32_TO_F64: u16 = 0x375;
+pub(crate) const SM5_OP_F64_TO_I64: u16 = 0x376;
+pub(crate) const SM5_OP_F64_TO_U64: u16 = 0x377;
+pub(crate) const SM5_OP_I64_TO_F64: u16 = 0x378;
+pub(crate) const SM5_OP_U64_TO_F64: u16 = 0x379;
+pub(crate) const SM5_OP_F32_TO_I64: u16 = 0x37A;
+pub(crate) const SM5_OP_F32_TO_U64: u16 = 0x37B;
+pub(crate) const SM5_OP_I64_TO_F32: u16 = 0x37C;
+pub(crate) const SM5_OP_U64_TO_F32: u16 = 0x37D;
+pub(crate) const SM5_OP_F64_NE_ZERO: u16 = 0x37E;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -843,6 +859,21 @@ pub enum Sm5Opcode {
     WaveMultiPrefixI64and,
     WaveMultiPrefixI64or,
     WaveMultiPrefixI64xor,
+    F32ToF64,
+    F64ToF32,
+    F64ToI32,
+    F64ToU32,
+    I32ToF64,
+    U32ToF64,
+    F64ToI64,
+    F64ToU64,
+    I64ToF64,
+    U64ToF64,
+    F32ToI64,
+    F32ToU64,
+    I64ToF32,
+    U64ToF32,
+    F64NeZero,
     RayQueryTraceRayInline,
     RayQueryProceed,
     RayQueryAbort,
@@ -1832,6 +1863,21 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_WAVE_MULTI_PREFIX_I64AND => Sm5Opcode::WaveMultiPrefixI64and,
         SM5_OP_WAVE_MULTI_PREFIX_I64OR => Sm5Opcode::WaveMultiPrefixI64or,
         SM5_OP_WAVE_MULTI_PREFIX_I64XOR => Sm5Opcode::WaveMultiPrefixI64xor,
+        SM5_OP_F32_TO_F64 => Sm5Opcode::F32ToF64,
+        SM5_OP_F64_TO_F32 => Sm5Opcode::F64ToF32,
+        SM5_OP_F64_TO_I32 => Sm5Opcode::F64ToI32,
+        SM5_OP_F64_TO_U32 => Sm5Opcode::F64ToU32,
+        SM5_OP_I32_TO_F64 => Sm5Opcode::I32ToF64,
+        SM5_OP_U32_TO_F64 => Sm5Opcode::U32ToF64,
+        SM5_OP_F64_TO_I64 => Sm5Opcode::F64ToI64,
+        SM5_OP_F64_TO_U64 => Sm5Opcode::F64ToU64,
+        SM5_OP_I64_TO_F64 => Sm5Opcode::I64ToF64,
+        SM5_OP_U64_TO_F64 => Sm5Opcode::U64ToF64,
+        SM5_OP_F32_TO_I64 => Sm5Opcode::F32ToI64,
+        SM5_OP_F32_TO_U64 => Sm5Opcode::F32ToU64,
+        SM5_OP_I64_TO_F32 => Sm5Opcode::I64ToF32,
+        SM5_OP_U64_TO_F32 => Sm5Opcode::U64ToF32,
+        SM5_OP_F64_NE_ZERO => Sm5Opcode::F64NeZero,
         SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
         SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
         SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,

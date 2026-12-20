@@ -8785,20 +8785,19 @@ impl<'a> DxilSpirvCtx<'a> {
         if is_rt_stage {
             for (vid, val) in func.values.iter().enumerate() {
                 if let LlvmValueKind::FuncArg { ty, arg_index } = val.kind {
+                    let sc = match (self.module.stage, arg_index) {
+                        (ShaderStage::Callable, 0) => SC_INCOMING_CALLABLE_DATA_KHR,
+                        (ShaderStage::Miss | ShaderStage::AnyHit | ShaderStage::ClosestHit, 0) => {
+                            SC_INCOMING_RAY_PAYLOAD_KHR
+                        }
+                        (ShaderStage::AnyHit | ShaderStage::ClosestHit, 1) => SC_HIT_ATTRIBUTE_KHR,
+                        _ => continue,
+                    };
                     let pointee = match self.module.types.get(ty) {
                         Some(LlvmType::Pointer { pointee, .. }) => *pointee,
                         _ => ty,
                     };
                     let pointee_spv = self.materialize_spv_type(pointee);
-                    let sc = if arg_index == 0 {
-                        if self.module.stage == ShaderStage::Callable {
-                            SC_INCOMING_CALLABLE_DATA_KHR
-                        } else {
-                            SC_INCOMING_RAY_PAYLOAD_KHR
-                        }
-                    } else {
-                        SC_HIT_ATTRIBUTE_KHR
-                    };
                     let ptr_ty = self.ptr_type(sc, pointee_spv);
                     let var_id = self.spv.alloc();
                     SpvEmitter::inst(
@@ -16640,11 +16639,26 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_IGNORE_HIT => {
+                if self.module.stage != ShaderStage::AnyHit {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("ignoreHit is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 SpvEmitter::inst(&mut self.spv.body, OP_IGNORE_INTERSECTION_KHR, &[]);
                 self.body_ops += 1;
                 self.block_terminated = true;
             }
             DXOP_ACCEPT_HIT_AND_END_SEARCH => {
+                if self.module.stage != ShaderStage::AnyHit {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "acceptHitAndEndSearch is invalid in stage {:?}",
+                            self.module.stage
+                        ),
+                    ));
+                }
                 SpvEmitter::inst(&mut self.spv.body, OP_TERMINATE_RAY_KHR, &[]);
                 self.body_ops += 1;
                 self.block_terminated = true;
@@ -16732,6 +16746,15 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_TRACE_RAY => {
+                if !matches!(
+                    self.module.stage,
+                    ShaderStage::RayGeneration | ShaderStage::ClosestHit | ShaderStage::Miss
+                ) {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("traceRay is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 let as_arg = args.get(1).copied().unwrap_or(0);
                 if let (Some(DxilLoweredVal::Handle { space, reg, .. }), Some(t_accel)) =
                     (self.lookup_val(as_arg, func_values), self.t_accel)

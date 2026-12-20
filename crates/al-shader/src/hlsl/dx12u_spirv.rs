@@ -13,6 +13,7 @@ use crate::dxbc::{DxbcBindingKind, DxbcSpirvBinding};
 use crate::ir::ShaderStage;
 use crate::sm5_spirv::{
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
+    spirv_binding_for_uav_counter,
 };
 use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
 
@@ -170,6 +171,7 @@ const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
+const OP_ARRAY_LENGTH: u16 = 68;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_VECTOR_SHUFFLE: u16 = 79;
@@ -190,6 +192,7 @@ const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
 const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
 const OP_BITCAST: u16 = 124;
 const OP_S_NEGATE: u16 = 126;
 const OP_F_NEGATE: u16 = 127;
@@ -231,6 +234,7 @@ const OP_U_LESS_THAN_EQUAL: u16 = 178;
 const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
@@ -387,6 +391,7 @@ struct SpvBuilder {
     c_u64: BTreeMap<u64, u32>,
     c_i64: BTreeMap<i64, u32>,
     c_f32: BTreeMap<u32, u32>,
+    c_f64: BTreeMap<u64, u32>,
     c_null: BTreeMap<u32, u32>,
 }
 
@@ -446,6 +451,7 @@ impl SpvBuilder {
             c_u64: BTreeMap::new(),
             c_i64: BTreeMap::new(),
             c_f32: BTreeMap::new(),
+            c_f64: BTreeMap::new(),
             c_null: BTreeMap::new(),
         };
         b.caps.insert(CAP_SHADER);
@@ -708,6 +714,21 @@ impl SpvBuilder {
         id
     }
 
+    fn const_f64_bits(&mut self, bits: u64) -> u32 {
+        if let Some(&id) = self.c_f64.get(&bits) {
+            return id;
+        }
+        let t = self.ensure_f64();
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_CONSTANT,
+            &[t, id, bits as u32, (bits >> 32) as u32],
+        );
+        self.c_f64.insert(bits, id);
+        id
+    }
+
     fn const_i64(&mut self, v: i64) -> u32 {
         if let Some(&id) = self.c_i64.get(&v) {
             return id;
@@ -849,6 +870,9 @@ enum ResourceBindingInfo {
     StructuredBuf {
         var_id: u32,
         elem_ty: Ty,
+        stride: u32,
+        rw: bool,
+        counter_var_id: Option<u32>,
     },
     ByteAddressBuf {
         var_id: u32,
@@ -1166,6 +1190,125 @@ fn find_dispatch_mesh_payload_name(stmts: &[Stmt]) -> Option<String> {
     stmts.iter().find_map(walk_stmt)
 }
 
+fn collect_counter_used_buffers(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    fn walk_expr(e: &Expr, out: &mut BTreeSet<String>) {
+        match &e.kind {
+            ExprKind::MethodCall(recv, method, args) => {
+                if matches!(
+                    method.as_str(),
+                    "IncrementCounter" | "DecrementCounter" | "Append" | "Consume"
+                ) {
+                    if let ExprKind::Ident(name) = &recv.kind {
+                        out.insert(name.clone());
+                    }
+                }
+                walk_expr(recv, out);
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::TemplatedMethodCall(recv, _, _, args) => {
+                walk_expr(recv, out);
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::Call(_, args)
+            | ExprKind::Construct(_, args)
+            | ExprKind::InitList(args)
+            | ExprKind::Comma(args) => {
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::Cast(_, x) | ExprKind::Member(x, _) | ExprKind::Unary(_, x) => {
+                walk_expr(x, out);
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+                walk_expr(a, out);
+                walk_expr(b, out);
+            }
+            ExprKind::Ternary(c, t, f) => {
+                walk_expr(c, out);
+                walk_expr(t, out);
+                walk_expr(f, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
+        match s {
+            Stmt::Block(v) => {
+                for st in v {
+                    walk_stmt(st, out);
+                }
+            }
+            Stmt::VarDecl { items, .. } => {
+                for i in items {
+                    if let Some(init) = &i.init {
+                        walk_expr(init, out);
+                    }
+                }
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => walk_expr(e, out),
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                walk_expr(cond, out);
+                walk_stmt(then_br, out);
+                if let Some(eb) = else_br {
+                    walk_stmt(eb, out);
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                match init {
+                    ForInit::VarDecl { items, .. } => {
+                        for i in items {
+                            if let Some(e) = &i.init {
+                                walk_expr(e, out);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => walk_expr(e, out),
+                    ForInit::Empty => {}
+                }
+                if let Some(c) = cond {
+                    walk_expr(c, out);
+                }
+                if let Some(st) = step {
+                    walk_expr(st, out);
+                }
+                walk_stmt(body, out);
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                walk_expr(cond, out);
+                walk_stmt(body, out);
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                walk_expr(expr, out);
+                for (_, stmts) in cases {
+                    for st in stmts {
+                        walk_stmt(st, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        walk_stmt(s, out);
+    }
+}
+
 fn vec_elem_ty(ty: &Ty) -> Option<(ScalarTy, u8)> {
     match ty {
         Ty::Scalar(s) => Some((*s, 1)),
@@ -1412,8 +1555,13 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
     };
 
     // Emit declared cbuffers and resources.
+    let mut counter_used_bufs: BTreeSet<String> = BTreeSet::new();
+    collect_counter_used_buffers(&entry.body, &mut counter_used_bufs);
+    for f in c.functions.values() {
+        collect_counter_used_buffers(&f.body, &mut counter_used_bufs);
+    }
     c.emit_cbuffers(&cbuffers)?;
-    c.emit_resources(&res_decls)?;
+    c.emit_resources(&res_decls, &counter_used_bufs)?;
 
     // Determine task payload variable (for `as_6_5` / `as_6_6`).
     let task_payload_name = if stage == ShaderStage::Amplification {
@@ -1659,7 +1807,11 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn emit_resources(&mut self, res_decls: &[ResourceDecl]) -> Result<(), HlslCompileError> {
+    fn emit_resources(
+        &mut self,
+        res_decls: &[ResourceDecl],
+        counter_used_bufs: &BTreeSet<String>,
+    ) -> Result<(), HlslCompileError> {
         let mut used_t: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut used_u: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut used_s: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1713,16 +1865,23 @@ impl<'a> Compiler<'a> {
                         vec4_count_or_stride: 0,
                     });
                 }
-                Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) => {
-                    let rw = matches!(r.ty, Ty::RwStructuredBuffer(_));
+                Ty::StructuredBuffer(elem)
+                | Ty::RwStructuredBuffer(elem)
+                | Ty::AppendStructuredBuffer(elem)
+                | Ty::ConsumeStructuredBuffer(elem) => {
+                    let is_append_consume = matches!(
+                        r.ty,
+                        Ty::AppendStructuredBuffer(_) | Ty::ConsumeStructuredBuffer(_)
+                    );
+                    let rw = matches!(r.ty, Ty::RwStructuredBuffer(_)) || is_append_consume;
                     let (slot, space) = if rw {
                         alloc_slot(&mut used_u, &r.register)
                     } else {
                         alloc_slot(&mut used_t, &r.register)
                     };
                     let elem_spv = self.spv_type(elem, true)?;
-                    let (stride, _) = self.std430_size_align(elem);
-                    let stride = align_up(stride.max(4), 4);
+                    let (stride, elem_align) = self.std430_size_align(elem);
+                    let stride = align_up(stride.max(4), elem_align.max(4));
                     let rt_arr = self.spv.t_rt_arr(elem_spv, stride);
                     let block = self.spv.alloc();
                     push_inst(
@@ -1744,11 +1903,43 @@ impl<'a> Compiler<'a> {
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
+                    let needs_counter =
+                        is_append_consume || (rw && counter_used_bufs.contains(&r.name));
+                    let counter_var_id = if needs_counter {
+                        let u32_ty = self.spv.t_u32;
+                        let cnt_rt_arr = self.spv.t_rt_arr(u32_ty, 4);
+                        let cnt_block = self.spv.alloc();
+                        push_inst(
+                            &mut self.spv.types_globals,
+                            OP_TYPE_STRUCT,
+                            &[cnt_block, cnt_rt_arr],
+                        );
+                        self.spv.dec(cnt_block, DEC_BLOCK, &[]);
+                        self.spv.member_dec(cnt_block, 0, DEC_OFFSET, &[0]);
+                        let cvar = self.spv.global_var(SC_STORAGE_BUFFER, cnt_block);
+                        let cnt_bind = spirv_binding_for_uav_counter(slot);
+                        self.spv.dec(cvar, DEC_DESCRIPTOR_SET, &[space]);
+                        self.spv.dec(cvar, DEC_BINDING, &[cnt_bind]);
+                        self.interface_vars.insert(cvar);
+                        self.bindings.push(DxbcSpirvBinding {
+                            kind: DxbcBindingKind::UavCounter,
+                            register: slot,
+                            space,
+                            spirv_binding: cnt_bind,
+                            vec4_count_or_stride: 4,
+                        });
+                        Some(cvar)
+                    } else {
+                        None
+                    };
                     self.resources.insert(
                         r.name.clone(),
                         ResourceBindingInfo::StructuredBuf {
                             var_id,
                             elem_ty: (**elem).clone(),
+                            stride,
+                            rw,
+                            counter_var_id,
                         },
                     );
                     self.bindings.push(DxbcSpirvBinding {
@@ -2833,6 +3024,9 @@ impl<'a> Compiler<'a> {
         let dst_ty = make_vec_ty(target, n);
         let dst_spv = self.spv_type(&dst_ty, false)?;
         let op = match (src, target) {
+            (ScalarTy::Float, ScalarTy::Double) | (ScalarTy::Double, ScalarTy::Float) => {
+                OP_F_CONVERT
+            }
             (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint) => OP_CONVERT_F_TO_U,
             (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int) => OP_CONVERT_F_TO_S,
             (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint64) => OP_CONVERT_F_TO_U,
@@ -2852,7 +3046,7 @@ impl<'a> Compiler<'a> {
             | (ScalarTy::Uint, ScalarTy::Int64)
             | (ScalarTy::Uint64, ScalarTy::Int) => {
                 if src == ScalarTy::Uint && target == ScalarTy::Int64 {
-                    let u64_ty = self.spv.ensure_u64();
+                    let u64_ty = self.spv_type(&make_vec_ty(ScalarTy::Uint64, n), false)?;
                     let tmp = self.spv.alloc();
                     push_inst(&mut self.fn_body, OP_U_CONVERT, &[u64_ty, tmp, v.id]);
                     let id = self.spv.alloc();
@@ -2860,12 +3054,9 @@ impl<'a> Compiler<'a> {
                     return Ok(Val { id, ty: dst_ty });
                 }
                 if src == ScalarTy::Uint64 && target == ScalarTy::Int {
+                    let u32_ty = self.spv_type(&make_vec_ty(ScalarTy::Uint, n), false)?;
                     let tmp = self.spv.alloc();
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_U_CONVERT,
-                        &[self.spv.t_u32, tmp, v.id],
-                    );
+                    push_inst(&mut self.fn_body, OP_U_CONVERT, &[u32_ty, tmp, v.id]);
                     let id = self.spv.alloc();
                     push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
                     return Ok(Val { id, ty: dst_ty });
@@ -2877,7 +3068,7 @@ impl<'a> Compiler<'a> {
             | (ScalarTy::Int, ScalarTy::Uint64)
             | (ScalarTy::Int64, ScalarTy::Uint) => {
                 if src == ScalarTy::Int && target == ScalarTy::Uint64 {
-                    let i64_ty = self.spv.ensure_i64();
+                    let i64_ty = self.spv_type(&make_vec_ty(ScalarTy::Int64, n), false)?;
                     let tmp = self.spv.alloc();
                     push_inst(&mut self.fn_body, OP_S_CONVERT, &[i64_ty, tmp, v.id]);
                     let id = self.spv.alloc();
@@ -2885,12 +3076,9 @@ impl<'a> Compiler<'a> {
                     return Ok(Val { id, ty: dst_ty });
                 }
                 if src == ScalarTy::Int64 && target == ScalarTy::Uint {
+                    let i32_ty = self.spv_type(&make_vec_ty(ScalarTy::Int, n), false)?;
                     let tmp = self.spv.alloc();
-                    push_inst(
-                        &mut self.fn_body,
-                        OP_S_CONVERT,
-                        &[self.spv.t_i32, tmp, v.id],
-                    );
+                    push_inst(&mut self.fn_body, OP_S_CONVERT, &[i32_ty, tmp, v.id]);
                     let id = self.spv.alloc();
                     push_inst(&mut self.fn_body, OP_BITCAST, &[dst_spv, id, tmp]);
                     return Ok(Val { id, ty: dst_ty });
@@ -2898,27 +3086,44 @@ impl<'a> Compiler<'a> {
                 OP_S_CONVERT
             }
             (ScalarTy::Bool, ScalarTy::Uint64) => {
-                let c1 = self.spv.const_u64(1);
-                let c0 = self.spv.const_u64(0);
+                let c1 = self.splat_const_u64(1, n)?;
+                let c0 = self.splat_const_u64(0, n)?;
                 let id = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
                 return Ok(Val { id, ty: dst_ty });
             }
             (ScalarTy::Bool, ScalarTy::Int64) => {
-                let c1 = self.spv.const_i64(1);
-                let c0 = self.spv.const_i64(0);
+                let c1 = self.splat_const_i64(1, n)?;
+                let c0 = self.splat_const_i64(0, n)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Bool, ScalarTy::Double) => {
+                let c1 = self.splat_const_f64(1.0, n)?;
+                let c0 = self.splat_const_f64(0.0, n)?;
                 let id = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
                 return Ok(Val { id, ty: dst_ty });
             }
             (ScalarTy::Int64 | ScalarTy::Uint64, ScalarTy::Bool) => {
                 let c0 = if src == ScalarTy::Int64 {
-                    self.spv.const_i64(0)
+                    self.splat_const_i64(0, n)?
                 } else {
-                    self.spv.const_u64(0)
+                    self.splat_const_u64(0, n)?
                 };
                 let id = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_I_NOT_EQUAL, &[dst_spv, id, v.id, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Double, ScalarTy::Bool) => {
+                let c0 = self.splat_const_f64(0.0, n)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_F_UNORD_NOT_EQUAL,
+                    &[dst_spv, id, v.id, c0],
+                );
                 return Ok(Val { id, ty: dst_ty });
             }
             (ScalarTy::Bool, ScalarTy::Uint) => {
@@ -3087,6 +3292,48 @@ impl<'a> Compiler<'a> {
             return Ok(c);
         }
         let vt = self.spv.t_vec(self.spv.t_f32, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_f64(&mut self, v: f64, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_f64_bits(v.to_bits());
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_f64 = self.spv.ensure_f64();
+        let vt = self.spv.t_vec(t_f64, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_u64(&mut self, v: u64, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_u64(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_u64 = self.spv.ensure_u64();
+        let vt = self.spv.t_vec(t_u64, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_i64(&mut self, v: i64, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_i64(v);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_i64 = self.spv.ensure_i64();
+        let vt = self.spv.t_vec(t_i64, n);
         let id = self.spv.alloc();
         let mut ops = vec![vt, id];
         ops.resize(2 + n as usize, c);
@@ -4602,9 +4849,21 @@ impl<'a> Compiler<'a> {
                             id: self.spv.const_f32(1.0),
                             ty: Ty::Scalar(ScalarTy::Float),
                         },
+                        ScalarTy::Double => Val {
+                            id: self.spv.const_f64_bits(1.0f64.to_bits()),
+                            ty: Ty::Scalar(ScalarTy::Double),
+                        },
                         ScalarTy::Int => Val {
                             id: self.spv.const_i32(1),
                             ty: Ty::Scalar(ScalarTy::Int),
+                        },
+                        ScalarTy::Int64 => Val {
+                            id: self.spv.const_i64(1),
+                            ty: Ty::Scalar(ScalarTy::Int64),
+                        },
+                        ScalarTy::Uint64 => Val {
+                            id: self.spv.const_u64(1),
+                            ty: Ty::Scalar(ScalarTy::Uint64),
                         },
                         _ => Val {
                             id: self.spv.const_u32(1),
@@ -4629,11 +4888,12 @@ impl<'a> Compiler<'a> {
                     let v = self.emit_expr(inner)?;
                     let spv_ty = self.spv_type(&v.ty, false)?;
                     let out = self.spv.alloc();
-                    let opc = if v.ty.scalar_kind() == Some(ScalarTy::Float) {
-                        OP_F_NEGATE
-                    } else {
-                        OP_S_NEGATE
-                    };
+                    let opc =
+                        if matches!(v.ty.scalar_kind(), Some(ScalarTy::Float | ScalarTy::Double)) {
+                            OP_F_NEGATE
+                        } else {
+                            OP_S_NEGATE
+                        };
                     push_inst(&mut self.fn_body, opc, &[spv_ty, out, v.id]);
                     Ok(Val { id: out, ty: v.ty })
                 }
@@ -4861,39 +5121,39 @@ impl<'a> Compiler<'a> {
 
         let opc = match op {
             BinaryOp::Add => {
-                if cs == ScalarTy::Float {
+                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
                     OP_F_ADD
                 } else {
                     OP_I_ADD
                 }
             }
             BinaryOp::Sub => {
-                if cs == ScalarTy::Float {
+                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
                     OP_F_SUB
                 } else {
                     OP_I_SUB
                 }
             }
             BinaryOp::Mul => {
-                if cs == ScalarTy::Float {
+                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
                     OP_F_MUL
                 } else {
                     OP_I_MUL
                 }
             }
             BinaryOp::Div => match cs {
-                ScalarTy::Float => OP_F_DIV,
-                ScalarTy::Int => OP_S_DIV,
+                ScalarTy::Float | ScalarTy::Double => OP_F_DIV,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_DIV,
                 _ => OP_U_DIV,
             },
             BinaryOp::Rem => match cs {
-                ScalarTy::Float => OP_F_MOD,
-                ScalarTy::Int => OP_S_MOD,
+                ScalarTy::Float | ScalarTy::Double => OP_F_MOD,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_MOD,
                 _ => OP_U_MOD,
             },
             BinaryOp::Shl => OP_SHIFT_LEFT_LOGICAL,
             BinaryOp::Shr => {
-                if cs == ScalarTy::Int {
+                if matches!(cs, ScalarTy::Int | ScalarTy::Int64) {
                     OP_SHIFT_RIGHT_ARITHMETIC
                 } else {
                     OP_SHIFT_RIGHT_LOGICAL
@@ -4903,33 +5163,33 @@ impl<'a> Compiler<'a> {
             BinaryOp::BitOr => OP_BITWISE_OR,
             BinaryOp::BitXor => OP_BITWISE_XOR,
             BinaryOp::Eq => match cs {
-                ScalarTy::Float => OP_F_ORD_EQUAL,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_EQUAL,
                 ScalarTy::Bool => OP_LOGICAL_EQUAL,
                 _ => OP_I_EQUAL,
             },
             BinaryOp::Ne => match cs {
-                ScalarTy::Float => OP_F_ORD_NOT_EQUAL,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_NOT_EQUAL,
                 ScalarTy::Bool => OP_LOGICAL_NOT_EQUAL,
                 _ => OP_I_NOT_EQUAL,
             },
             BinaryOp::Lt => match cs {
-                ScalarTy::Float => OP_F_ORD_LESS_THAN,
-                ScalarTy::Int => OP_S_LESS_THAN,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN,
                 _ => OP_U_LESS_THAN,
             },
             BinaryOp::Le => match cs {
-                ScalarTy::Float => OP_F_ORD_LESS_THAN_EQUAL,
-                ScalarTy::Int => OP_S_LESS_THAN_EQUAL,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN_EQUAL,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN_EQUAL,
                 _ => OP_U_LESS_THAN_EQUAL,
             },
             BinaryOp::Gt => match cs {
-                ScalarTy::Float => OP_F_ORD_GREATER_THAN,
-                ScalarTy::Int => OP_S_GREATER_THAN,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN,
                 _ => OP_U_GREATER_THAN,
             },
             BinaryOp::Ge => match cs {
-                ScalarTy::Float => OP_F_ORD_GREATER_THAN_EQUAL,
-                ScalarTy::Int => OP_S_GREATER_THAN_EQUAL,
+                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN_EQUAL,
+                ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN_EQUAL,
                 _ => OP_U_GREATER_THAN_EQUAL,
             },
             BinaryOp::LogAnd | BinaryOp::LogOr => unreachable!(),
@@ -6485,7 +6745,61 @@ impl<'a> Compiler<'a> {
                 Ok(Val { id, ty: t.ty })
             }
             "asfloat" | "asuint" | "asint" => {
+                if name == "asuint" && args.len() == 3 {
+                    let x = self.emit_expr(&args[0])?;
+                    if x.ty != Ty::Scalar(ScalarTy::Double) {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3017",
+                            "3-argument `asuint(value, out lowbits, out highbits)` requires `double`",
+                        ));
+                    }
+                    // Bitcast f64 -> v2u32 directly so Float64 is gated independently of Int64.
+                    let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
+                    let v2 = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITCAST, &[v2u_spv, v2, x.id]);
+                    let lo = self.spv.alloc();
+                    let hi = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.spv.t_u32, lo, v2, 0],
+                    );
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.spv.t_u32, hi, v2, 1],
+                    );
+                    let lo_lv = self.emit_lvalue(&args[1])?;
+                    self.store_lvalue(
+                        &lo_lv,
+                        Val {
+                            id: lo,
+                            ty: Ty::Scalar(ScalarTy::Uint),
+                        },
+                        args[1].span,
+                    )?;
+                    let hi_lv = self.emit_lvalue(&args[2])?;
+                    self.store_lvalue(
+                        &hi_lv,
+                        Val {
+                            id: hi,
+                            ty: Ty::Scalar(ScalarTy::Uint),
+                        },
+                        args[2].span,
+                    )?;
+                    return Ok(void_val);
+                }
                 let x = self.emit_expr(&args[0])?;
+                if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "cannot 1-argument bitcast `double`; use `asuint(d, out lo, out hi)`",
+                    ));
+                }
                 let target_s = match name {
                     "asfloat" => ScalarTy::Float,
                     "asuint" => ScalarTy::Uint,
@@ -6500,6 +6814,44 @@ impl<'a> Compiler<'a> {
                 let id = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_BITCAST, &[rspv, id, x.id]);
                 Ok(Val { id, ty: rt })
+            }
+            "asdouble" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3014",
+                        "`asdouble(lowbits, highbits)` expects 2 arguments",
+                    ));
+                }
+                let lo_raw = self.emit_expr(&args[0])?;
+                let hi_raw = self.emit_expr(&args[1])?;
+                if lo_raw.ty.scalar_kind() == Some(ScalarTy::Double)
+                    || hi_raw.ty.scalar_kind() == Some(ScalarTy::Double)
+                {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        "`asdouble(lowbits, highbits)` expects 32-bit scalar operands",
+                    ));
+                }
+                let lo = self.coerce_val(lo_raw, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let hi = self.coerce_val(hi_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+                let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
+                let v2 = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v2u_spv, v2, lo.id, hi.id],
+                );
+                let f64_spv = self.spv.ensure_f64();
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITCAST, &[f64_spv, id, v2]);
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Double),
+                })
             }
             "countbits" | "reversebits" => {
                 let x = self.emit_expr(&args[0])?;
@@ -7540,6 +7892,234 @@ impl<'a> Compiler<'a> {
         if let ExprKind::Ident(rname) = &recv.kind {
             if let Some(res) = self.resources.get(rname).cloned() {
                 match res {
+                    ResourceBindingInfo::StructuredBuf {
+                        var_id,
+                        elem_ty,
+                        stride,
+                        rw,
+                        counter_var_id,
+                    } => match method {
+                        "Load" => {
+                            if args.is_empty() {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3014",
+                                    "StructuredBuffer.Load expects an index argument",
+                                ));
+                            }
+                            let idx_v = self.emit_expr(&args[0])?;
+                            let idx_u =
+                                self.coerce_val(idx_v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                            let c0 = self.spv.const_u32(0);
+                            let et_layout = self.spv_type(&elem_ty, true)?;
+                            let ptr_ty = self.spv.t_ptr(SC_STORAGE_BUFFER, et_layout);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, var_id, c0, idx_u.id],
+                            );
+                            let lv = LValue::Ptr {
+                                id: ac,
+                                ty: elem_ty,
+                                sc: SC_STORAGE_BUFFER,
+                            };
+                            return self.load_lvalue(&lv);
+                        }
+                        "GetDimensions" => {
+                            if args.len() < 2 {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3014",
+                                    "StructuredBuffer.GetDimensions expects (numStructs, stride)",
+                                ));
+                            }
+                            let arr_len = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ARRAY_LENGTH,
+                                &[self.spv.t_u32, arr_len, var_id, 0],
+                            );
+                            let num_lv = self.emit_lvalue(&args[0])?;
+                            self.store_lvalue(
+                                &num_lv,
+                                Val {
+                                    id: arr_len,
+                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                },
+                                args[0].span,
+                            )?;
+                            let stride_id = self.spv.const_u32(stride);
+                            let stride_lv = self.emit_lvalue(&args[1])?;
+                            self.store_lvalue(
+                                &stride_lv,
+                                Val {
+                                    id: stride_id,
+                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                },
+                                args[1].span,
+                            )?;
+                            return Ok(void_val);
+                        }
+                        "IncrementCounter" | "DecrementCounter" => {
+                            if !rw {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3020",
+                                    format!("cannot call `{method}` on read-only StructuredBuffer"),
+                                ));
+                            }
+                            let cvar = counter_var_id.ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    span,
+                                    "X3000",
+                                    format!("missing hidden UAV counter for `{rname}`"),
+                                )
+                            })?;
+                            let c0 = self.spv.const_u32(0);
+                            let ptr_u32 = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+                            let cptr = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, cptr, cvar, c0, c0],
+                            );
+                            let is_dec = method == "DecrementCounter";
+                            let scope = self.spv.const_u32(SCOPE_DEVICE);
+                            let sem = self.spv.const_u32(0);
+                            let delta = self.spv.const_u32(if is_dec { u32::MAX } else { 1 });
+                            let old = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ATOMIC_I_ADD,
+                                &[self.spv.t_u32, old, cptr, scope, sem, delta],
+                            );
+                            let out = if is_dec {
+                                let c1 = self.spv.const_u32(1);
+                                let sub = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_I_SUB,
+                                    &[self.spv.t_u32, sub, old, c1],
+                                );
+                                sub
+                            } else {
+                                old
+                            };
+                            return Ok(Val {
+                                id: out,
+                                ty: Ty::Scalar(ScalarTy::Uint),
+                            });
+                        }
+                        "Append" => {
+                            if args.len() != 1 {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3014",
+                                    "AppendStructuredBuffer.Append expects 1 argument",
+                                ));
+                            }
+                            let cvar = counter_var_id.ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    span,
+                                    "X3000",
+                                    format!("missing hidden UAV counter for `{rname}`"),
+                                )
+                            })?;
+                            let c0 = self.spv.const_u32(0);
+                            let ptr_u32 = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+                            let cptr = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, cptr, cvar, c0, c0],
+                            );
+                            let scope = self.spv.const_u32(SCOPE_DEVICE);
+                            let sem = self.spv.const_u32(0);
+                            let c1 = self.spv.const_u32(1);
+                            let idx = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ATOMIC_I_ADD,
+                                &[self.spv.t_u32, idx, cptr, scope, sem, c1],
+                            );
+                            let val = self.emit_expr(&args[0])?;
+                            let et_layout = self.spv_type(&elem_ty, true)?;
+                            let ptr_el = self.spv.t_ptr(SC_STORAGE_BUFFER, et_layout);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_el, ac, var_id, c0, idx],
+                            );
+                            let lv = LValue::Ptr {
+                                id: ac,
+                                ty: elem_ty,
+                                sc: SC_STORAGE_BUFFER,
+                            };
+                            self.store_lvalue(&lv, val, args[0].span)?;
+                            return Ok(void_val);
+                        }
+                        "Consume" => {
+                            if !args.is_empty() {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3014",
+                                    "ConsumeStructuredBuffer.Consume expects 0 arguments",
+                                ));
+                            }
+                            let cvar = counter_var_id.ok_or_else(|| {
+                                err(
+                                    self.source_name,
+                                    span,
+                                    "X3000",
+                                    format!("missing hidden UAV counter for `{rname}`"),
+                                )
+                            })?;
+                            let c0 = self.spv.const_u32(0);
+                            let ptr_u32 = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+                            let cptr = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_u32, cptr, cvar, c0, c0],
+                            );
+                            let scope = self.spv.const_u32(SCOPE_DEVICE);
+                            let sem = self.spv.const_u32(0);
+                            let neg1 = self.spv.const_u32(u32::MAX);
+                            let old = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ATOMIC_I_ADD,
+                                &[self.spv.t_u32, old, cptr, scope, sem, neg1],
+                            );
+                            let c1 = self.spv.const_u32(1);
+                            let idx = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_I_SUB, &[self.spv.t_u32, idx, old, c1]);
+                            let et_layout = self.spv_type(&elem_ty, true)?;
+                            let ptr_el = self.spv.t_ptr(SC_STORAGE_BUFFER, et_layout);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_el, ac, var_id, c0, idx],
+                            );
+                            let lv = LValue::Ptr {
+                                id: ac,
+                                ty: elem_ty,
+                                sc: SC_STORAGE_BUFFER,
+                            };
+                            return self.load_lvalue(&lv);
+                        }
+                        _ => {}
+                    },
                     ResourceBindingInfo::Texture2D { var_id, elem_ty } => {
                         let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                         let st = self.scalar_spv(sk);

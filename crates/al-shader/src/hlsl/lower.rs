@@ -8,6 +8,9 @@ use super::{HlslCompileError, ShaderTarget};
 use crate::dxbc::{
     build_dxbc_container, encode_dxbc_rdef_chunk, encode_dxbc_rdef_chunk_sm51,
     encode_dxbc_signature_chunk, DxbcConstantBufferDesc, DxbcResourceBindingDesc,
+    SM5_OP_F32_TO_F64, SM5_OP_F32_TO_I64, SM5_OP_F32_TO_U64, SM5_OP_F64_NE_ZERO, SM5_OP_F64_TO_F32,
+    SM5_OP_F64_TO_I32, SM5_OP_F64_TO_I64, SM5_OP_F64_TO_U32, SM5_OP_F64_TO_U64, SM5_OP_I32_TO_F64,
+    SM5_OP_I64_TO_F32, SM5_OP_I64_TO_F64, SM5_OP_U32_TO_F64, SM5_OP_U64_TO_F32, SM5_OP_U64_TO_F64,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -254,6 +257,10 @@ pub(crate) struct Lowerer<'a> {
     pub gs_stream_var: Option<(String, Ty)>,
     inline_stack: Vec<InlineFnCtx>,
     loop_continue_stack: Vec<LoopContinueAction>,
+}
+
+pub(crate) fn is_64bit_scalar(s: ScalarTy) -> bool {
+    matches!(s, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
 }
 
 pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
@@ -546,6 +553,7 @@ impl<'a> Lowerer<'a> {
     pub fn reg_count_for(&self, ty: &Ty) -> usize {
         match ty {
             Ty::Scalar(ScalarTy::Void) => 0,
+            Ty::Vec(s, n) if is_64bit_scalar(*s) && *n > 2 => 2,
             Ty::Scalar(_) | Ty::Vec(_, _) | Ty::SamplerState { .. } => 1,
             Ty::Mat { rows, .. } => usize::from(*rows),
             Ty::Struct(name) => self.structs.get(name).map_or(1, |st| {
@@ -2881,6 +2889,38 @@ impl<'a> Lowerer<'a> {
                 })
             }
             // Scalar -> Vector broadcast
+            (Ty::Scalar(es), Ty::Vec(ts, n)) if is_64bit_scalar(*es) || is_64bit_scalar(*ts) => {
+                let tmp = self.alloc_temp();
+                self.convert_scalar_to_temp(*es, val.regs[0], 0, *ts, tmp, 0, span)?;
+                let out_regs = self.alloc_temps_for(target_ty);
+                for lane in 0..*n {
+                    let dr = out_regs[usize::from(lane / 2)];
+                    let dl = (lane % 2) * if is_64bit_scalar(*ts) { 2 } else { 0 };
+                    if is_64bit_scalar(*ts) {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dr, 0x3 << dl), Op::src_r(tmp, [0, 1, 0, 1])],
+                        );
+                    } else {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(out_regs[0], 1 << lane),
+                                Op::src_r(tmp, [0, 0, 0, 0]),
+                            ],
+                        );
+                    }
+                }
+                self.free_regs(&[tmp]);
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: out_regs,
+                })
+            }
             (Ty::Scalar(es), Ty::Vec(ts, n)) => {
                 let dst = self.alloc_temp();
                 let tmp = self.alloc_temp();
@@ -2900,7 +2940,15 @@ impl<'a> Lowerer<'a> {
                     regs: vec![dst],
                 })
             }
-            // Vector -> Scalar or narrower/equal Vector
+            // Vector -> Scalar or narrower/equal Vector (64-bit aware)
+            (Ty::Vec(es, _), Ty::Scalar(ts)) if is_64bit_scalar(*es) || is_64bit_scalar(*ts) => {
+                let dst = self.alloc_temp();
+                self.convert_scalar_to_temp(*es, val.regs[0], 0, *ts, dst, 0, span)?;
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: vec![dst],
+                })
+            }
             (Ty::Vec(es, en), Ty::Scalar(ts)) => {
                 let dst = self.alloc_temp();
                 let _ = en;
@@ -2908,6 +2956,30 @@ impl<'a> Lowerer<'a> {
                 Ok(Val {
                     ty: target_ty.clone(),
                     regs: vec![dst],
+                })
+            }
+            (Ty::Vec(es, en), Ty::Vec(ts, tn))
+                if en >= tn && (is_64bit_scalar(*es) || is_64bit_scalar(*ts)) =>
+            {
+                let out_regs = self.alloc_temps_for(target_ty);
+                for lane in 0..*tn {
+                    let sr = if is_64bit_scalar(*es) {
+                        val.regs[usize::from(lane / 2)]
+                    } else {
+                        val.regs[0]
+                    };
+                    let sl = if is_64bit_scalar(*es) { lane % 2 } else { lane };
+                    let dr = if is_64bit_scalar(*ts) {
+                        out_regs[usize::from(lane / 2)]
+                    } else {
+                        out_regs[0]
+                    };
+                    let dl = if is_64bit_scalar(*ts) { lane % 2 } else { lane };
+                    self.convert_scalar_to_temp(*es, sr, sl, *ts, dr, dl, span)?;
+                }
+                Ok(Val {
+                    ty: target_ty.clone(),
+                    regs: out_regs,
                 })
             }
             (Ty::Vec(es, en), Ty::Vec(ts, tn)) if en >= tn => {
@@ -2918,179 +2990,9 @@ impl<'a> Lowerer<'a> {
                     regs: vec![dst],
                 })
             }
-            (Ty::Scalar(es), Ty::Scalar(ts))
-                if matches!(es, ScalarTy::Int64 | ScalarTy::Uint64)
-                    || matches!(ts, ScalarTy::Int64 | ScalarTy::Uint64) =>
-            {
+            (Ty::Scalar(es), Ty::Scalar(ts)) if is_64bit_scalar(*es) || is_64bit_scalar(*ts) => {
                 let dst = self.alloc_temp();
-                let is_from64 = matches!(es, ScalarTy::Int64 | ScalarTy::Uint64);
-                let is_to64 = matches!(ts, ScalarTy::Int64 | ScalarTy::Uint64);
-                if is_from64 && is_to64 {
-                    self.sm5.emit_body(
-                        OP_MOV,
-                        false,
-                        false,
-                        &[Op::dst_r(dst, 0x3), Op::src_r(val.regs[0], [0, 1, 2, 3])],
-                    );
-                } else if is_to64 {
-                    match es {
-                        ScalarTy::Int => {
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x1), Op::src_r(val.regs[0], [0, 0, 0, 0])],
-                            );
-                            self.sm5.emit_body(
-                                OP_ISHR,
-                                false,
-                                false,
-                                &[
-                                    Op::dst_r(dst, 0x2),
-                                    Op::src_r(val.regs[0], [0, 0, 0, 0]),
-                                    Op::imm1(31),
-                                ],
-                            );
-                        }
-                        ScalarTy::Uint => {
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x1), Op::src_r(val.regs[0], [0, 0, 0, 0])],
-                            );
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x2), Op::imm1(0)],
-                            );
-                        }
-                        ScalarTy::Bool => {
-                            self.sm5.emit_body(
-                                OP_MOVC,
-                                false,
-                                false,
-                                &[
-                                    Op::dst_r(dst, 0x1),
-                                    Op::src_r(val.regs[0], [0, 0, 0, 0]),
-                                    Op::imm1(1),
-                                    Op::imm1(0),
-                                ],
-                            );
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x2), Op::imm1(0)],
-                            );
-                        }
-                        ScalarTy::Float => {
-                            let tmp = self.alloc_temp();
-                            let op = if *ts == ScalarTy::Int64 {
-                                OP_FTOI
-                            } else {
-                                OP_FTOU
-                            };
-                            self.sm5.emit_body(
-                                op,
-                                false,
-                                false,
-                                &[Op::dst_r(tmp, 0x1), Op::src_r(val.regs[0], [0, 0, 0, 0])],
-                            );
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x1), Op::src_r(tmp, [0, 0, 0, 0])],
-                            );
-                            if *ts == ScalarTy::Int64 {
-                                self.sm5.emit_body(
-                                    OP_ISHR,
-                                    false,
-                                    false,
-                                    &[
-                                        Op::dst_r(dst, 0x2),
-                                        Op::src_r(tmp, [0, 0, 0, 0]),
-                                        Op::imm1(31),
-                                    ],
-                                );
-                            } else {
-                                self.sm5.emit_body(
-                                    OP_MOV,
-                                    false,
-                                    false,
-                                    &[Op::dst_r(dst, 0x2), Op::imm1(0)],
-                                );
-                            }
-                            self.free_regs(&[tmp]);
-                        }
-                        _ => {
-                            self.free_regs(&[dst]);
-                            return Err(self.err(
-                                span,
-                                "X3017",
-                                format!("cannot convert {es:?} to {ts:?}"),
-                            ));
-                        }
-                    }
-                } else {
-                    match ts {
-                        ScalarTy::Int | ScalarTy::Uint => {
-                            self.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x1), Op::src_r(val.regs[0], [0, 0, 0, 0])],
-                            );
-                        }
-                        ScalarTy::Bool => {
-                            let or_t = self.alloc_temp();
-                            self.sm5.emit_body(
-                                OP_OR,
-                                false,
-                                false,
-                                &[
-                                    Op::dst_r(or_t, 0x1),
-                                    Op::src_r(val.regs[0], [0, 0, 0, 0]),
-                                    Op::src_r(val.regs[0], [1, 1, 1, 1]),
-                                ],
-                            );
-                            self.sm5.emit_body(
-                                OP_INE,
-                                false,
-                                false,
-                                &[
-                                    Op::dst_r(dst, 0x1),
-                                    Op::src_r(or_t, [0, 0, 0, 0]),
-                                    Op::imm1(0),
-                                ],
-                            );
-                            self.free_regs(&[or_t]);
-                        }
-                        ScalarTy::Float => {
-                            let op = if *es == ScalarTy::Int64 {
-                                OP_ITOF
-                            } else {
-                                OP_UTOF
-                            };
-                            self.sm5.emit_body(
-                                op,
-                                false,
-                                false,
-                                &[Op::dst_r(dst, 0x1), Op::src_r(val.regs[0], [0, 0, 0, 0])],
-                            );
-                        }
-                        _ => {
-                            self.free_regs(&[dst]);
-                            return Err(self.err(
-                                span,
-                                "X3017",
-                                format!("cannot convert {es:?} to {ts:?}"),
-                            ));
-                        }
-                    }
-                }
+                self.convert_scalar_to_temp(*es, val.regs[0], 0, *ts, dst, 0, span)?;
                 Ok(Val {
                     ty: target_ty.clone(),
                     regs: vec![dst],
@@ -3111,6 +3013,272 @@ impl<'a> Lowerer<'a> {
                 format!("cannot convert {:?} to {:?}", val.ty, target_ty),
             )),
         }
+    }
+
+    /// Converts a single scalar lane (32-bit or 64-bit) from `(src_r, src_lane)` into
+    /// `(dst_r, dst_lane)`. For 64-bit types, lane 0 occupies `.xy` and lane 1 occupies `.zw`.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_scalar_to_temp(
+        &mut self,
+        from_s: ScalarTy,
+        src_r: u32,
+        src_lane: u8,
+        to_s: ScalarTy,
+        dst_r: u32,
+        dst_lane: u8,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let from_64 = is_64bit_scalar(from_s);
+        let to_64 = is_64bit_scalar(to_s);
+        let src_base = if from_64 { src_lane * 2 } else { src_lane };
+        let dst_mask = if to_64 {
+            0x3u8 << (dst_lane * 2)
+        } else {
+            1u8 << dst_lane
+        };
+        let src_swz64 = [src_base, src_base + 1, 0, 1];
+        let src_swz32 = [src_base; 4];
+
+        if from_s == to_s {
+            let swz = if from_64 {
+                if dst_lane == 1 {
+                    [0, 1, src_base, src_base + 1]
+                } else {
+                    src_swz64
+                }
+            } else {
+                src_swz32
+            };
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst_r, dst_mask), Op::src_r(src_r, swz)],
+            );
+            return Ok(());
+        }
+
+        if !from_64 && !to_64 {
+            let s_tmp = self.alloc_temp();
+            let d_tmp = self.alloc_temp();
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(s_tmp, 0x1), Op::src_r(src_r, src_swz32)],
+            );
+            self.convert_reg_vec(from_s, s_tmp, to_s, d_tmp, 1, span)?;
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst_r, dst_mask), Op::src_r(d_tmp, [0; 4])],
+            );
+            self.free_regs(&[s_tmp, d_tmp]);
+            return Ok(());
+        }
+
+        // Normalize into lane 0 of temporary registers so 64-bit extension opcodes always
+        // use `.x`/`.xy` cleanly for both input and output regardless of `src_lane`/`dst_lane`.
+        let s_tmp = self.alloc_temp();
+        if from_64 {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(s_tmp, 0x3), Op::src_r(src_r, src_swz64)],
+            );
+        } else {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(s_tmp, 0x1), Op::src_r(src_r, src_swz32)],
+            );
+        }
+        let d_tmp = self.alloc_temp();
+        let emit_u2 = |sm5: &mut Sm5Builder, op: u16, d: u32, dmask: u8, s: u32| {
+            sm5.emit_body(
+                op,
+                false,
+                false,
+                &[Op::dst_r(d, dmask), Op::src_r(s, [0, 1, 2, 3])],
+            );
+        };
+
+        match (from_s, to_s) {
+            // 64-bit integer <-> 64-bit integer (same width bit-preserving)
+            (ScalarTy::Int64, ScalarTy::Uint64) | (ScalarTy::Uint64, ScalarTy::Int64) => {
+                emit_u2(&mut self.sm5, OP_MOV, d_tmp, 0x3, s_tmp);
+            }
+            // 32-bit -> 64-bit float
+            (ScalarTy::Float, ScalarTy::Double) => {
+                emit_u2(&mut self.sm5, SM5_OP_F32_TO_F64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Int, ScalarTy::Double) => {
+                emit_u2(&mut self.sm5, SM5_OP_I32_TO_F64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Uint, ScalarTy::Double) => {
+                emit_u2(&mut self.sm5, SM5_OP_U32_TO_F64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Bool, ScalarTy::Double) => {
+                let u_tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOVC,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(u_tmp, 0x1),
+                        Op::src_r(s_tmp, [0; 4]),
+                        Op::imm1(1),
+                        Op::imm1(0),
+                    ],
+                );
+                emit_u2(&mut self.sm5, SM5_OP_U32_TO_F64, d_tmp, 0x3, u_tmp);
+                self.free_regs(&[u_tmp]);
+            }
+            // 64-bit float -> 32-bit
+            (ScalarTy::Double, ScalarTy::Float) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_TO_F32, d_tmp, 0x1, s_tmp);
+            }
+            (ScalarTy::Double, ScalarTy::Int) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_TO_I32, d_tmp, 0x1, s_tmp);
+            }
+            (ScalarTy::Double, ScalarTy::Uint) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_TO_U32, d_tmp, 0x1, s_tmp);
+            }
+            (ScalarTy::Double, ScalarTy::Bool) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_NE_ZERO, d_tmp, 0x1, s_tmp);
+            }
+            // 64-bit float <-> 64-bit integer
+            (ScalarTy::Double, ScalarTy::Int64) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_TO_I64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Double, ScalarTy::Uint64) => {
+                emit_u2(&mut self.sm5, SM5_OP_F64_TO_U64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Int64, ScalarTy::Double) => {
+                emit_u2(&mut self.sm5, SM5_OP_I64_TO_F64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Uint64, ScalarTy::Double) => {
+                emit_u2(&mut self.sm5, SM5_OP_U64_TO_F64, d_tmp, 0x3, s_tmp);
+            }
+            // 32-bit <-> 64-bit integer
+            (ScalarTy::Int, ScalarTy::Int64 | ScalarTy::Uint64) => {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(d_tmp, 0x1), Op::src_r(s_tmp, [0; 4])],
+                );
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d_tmp, 0x2),
+                        Op::src_r(s_tmp, [0; 4]),
+                        Op::imm1(31),
+                    ],
+                );
+            }
+            (ScalarTy::Uint, ScalarTy::Int64 | ScalarTy::Uint64) => {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(d_tmp, 0x1), Op::src_r(s_tmp, [0; 4])],
+                );
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(d_tmp, 0x2), Op::imm1(0)]);
+            }
+            (ScalarTy::Bool, ScalarTy::Int64 | ScalarTy::Uint64) => {
+                self.sm5.emit_body(
+                    OP_MOVC,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d_tmp, 0x1),
+                        Op::src_r(s_tmp, [0; 4]),
+                        Op::imm1(1),
+                        Op::imm1(0),
+                    ],
+                );
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(d_tmp, 0x2), Op::imm1(0)]);
+            }
+            (ScalarTy::Float, ScalarTy::Int64) => {
+                emit_u2(&mut self.sm5, SM5_OP_F32_TO_I64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Float, ScalarTy::Uint64) => {
+                emit_u2(&mut self.sm5, SM5_OP_F32_TO_U64, d_tmp, 0x3, s_tmp);
+            }
+            (ScalarTy::Int64 | ScalarTy::Uint64, ScalarTy::Int | ScalarTy::Uint) => {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(d_tmp, 0x1), Op::src_r(s_tmp, [0; 4])],
+                );
+            }
+            (ScalarTy::Int64 | ScalarTy::Uint64, ScalarTy::Bool) => {
+                let or_t = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_OR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(or_t, 0x1),
+                        Op::src_r(s_tmp, [0; 4]),
+                        Op::src_r(s_tmp, [1; 4]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_INE,
+                    false,
+                    false,
+                    &[Op::dst_r(d_tmp, 0x1), Op::src_r(or_t, [0; 4]), Op::imm1(0)],
+                );
+                self.free_regs(&[or_t]);
+            }
+            (ScalarTy::Int64, ScalarTy::Float) => {
+                emit_u2(&mut self.sm5, SM5_OP_I64_TO_F32, d_tmp, 0x1, s_tmp);
+            }
+            (ScalarTy::Uint64, ScalarTy::Float) => {
+                emit_u2(&mut self.sm5, SM5_OP_U64_TO_F32, d_tmp, 0x1, s_tmp);
+            }
+            _ => {
+                self.free_regs(&[s_tmp, d_tmp]);
+                return Err(self.err(
+                    span,
+                    "X3017",
+                    format!("cannot convert {from_s:?} to {to_s:?}"),
+                ));
+            }
+        }
+
+        if to_64 {
+            let swz = if dst_lane == 1 {
+                [0, 1, 0, 1]
+            } else {
+                [0, 1, 2, 3]
+            };
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst_r, dst_mask), Op::src_r(d_tmp, swz)],
+            );
+        } else {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst_r, dst_mask), Op::src_r(d_tmp, [0; 4])],
+            );
+        }
+        self.free_regs(&[s_tmp, d_tmp]);
+        Ok(())
     }
 
     pub fn convert_reg_vec(
@@ -5693,8 +5861,15 @@ impl<'a> Lowerer<'a> {
             self.free_val(&evaluated[0]);
             return res;
         }
-        // Single-scalar broadcast: `float3(0.0)`
+        // Single-scalar broadcast: `float3(0.0)`, `double4(1.0)`
         if evaluated.len() == 1 && matches!(evaluated[0].ty, Ty::Scalar(_)) && needed > 1 {
+            if matches!(ty, Ty::Vec(s, _) if is_64bit_scalar(*s))
+                || matches!(evaluated[0].ty, Ty::Scalar(s) if is_64bit_scalar(s))
+            {
+                let res = self.cast_val(&evaluated[0], ty, span);
+                self.free_val(&evaluated[0]);
+                return res;
+            }
             let tmp = self.alloc_temp();
             let es = evaluated[0].ty.scalar_kind().unwrap_or(ScalarTy::Float);
             self.convert_reg_vec(es, evaluated[0].regs[0], target_s, tmp, 1, span)?;
@@ -5733,6 +5908,75 @@ impl<'a> Lowerer<'a> {
             });
         }
 
+        // 64-bit vector construction (e.g. `double2(a, b)`, `double3(a, b, c)`, `double4(d2, e, f)`).
+        if matches!(ty, Ty::Vec(s, _) if is_64bit_scalar(*s)) {
+            let mut lanes64: Vec<u32> = Vec::new();
+            for v in &evaluated {
+                let es = v.ty.scalar_kind().ok_or_else(|| {
+                    self.err(span, "X3017", "non-numeric argument in constructor")
+                })?;
+                match &v.ty {
+                    Ty::Scalar(_) => {
+                        let tr = self.alloc_temp();
+                        self.convert_scalar_to_temp(es, v.regs[0], 0, target_s, tr, 0, span)?;
+                        lanes64.push(tr);
+                    }
+                    Ty::Vec(_, n) => {
+                        for c in 0..*n {
+                            let sr = if is_64bit_scalar(es) {
+                                v.regs[usize::from(c / 2)]
+                            } else {
+                                v.regs[0]
+                            };
+                            let sl = if is_64bit_scalar(es) { c % 2 } else { c };
+                            let tr = self.alloc_temp();
+                            self.convert_scalar_to_temp(es, sr, sl, target_s, tr, 0, span)?;
+                            lanes64.push(tr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for v in &evaluated {
+                self.free_val(v);
+            }
+            if lanes64.len() < needed {
+                self.free_regs(&lanes64);
+                return Err(self.err(
+                    span,
+                    "X3014",
+                    format!(
+                        "constructor needs {needed} components, got {}",
+                        lanes64.len()
+                    ),
+                ));
+            }
+            let out_regs = self.alloc_temps_for(ty);
+            for lane in 0..needed {
+                let dr = out_regs[lane / 2];
+                let slot = (lane % 2) as u8;
+                let swz = if slot == 1 {
+                    [0, 1, 0, 1]
+                } else {
+                    [0, 1, 2, 3]
+                };
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dr, 0x3u8 << (slot * 2)),
+                        Op::src_r(lanes64[lane], swz),
+                    ],
+                );
+            }
+            self.free_regs(&lanes64);
+            return Ok(Val {
+                ty: ty.clone(),
+                regs: out_regs,
+            });
+        }
+
         // Flatten all arguments into scalar regs converted to target_s
         for v in &evaluated {
             let es = v
@@ -5740,10 +5984,23 @@ impl<'a> Lowerer<'a> {
                 .scalar_kind()
                 .ok_or_else(|| self.err(span, "X3017", "non-numeric argument in constructor"))?;
             match &v.ty {
+                Ty::Scalar(_) if is_64bit_scalar(es) => {
+                    let tr = self.alloc_temp();
+                    self.convert_scalar_to_temp(es, v.regs[0], 0, target_s, tr, 0, span)?;
+                    flat_regs.push((tr, 0u8));
+                }
                 Ty::Scalar(_) => {
                     let tr = self.alloc_temp();
                     self.convert_reg_vec(es, v.regs[0], target_s, tr, 1, span)?;
                     flat_regs.push((tr, 0u8));
+                }
+                Ty::Vec(_, n) if is_64bit_scalar(es) => {
+                    let tr = self.alloc_temp();
+                    for c in 0..*n {
+                        let sr = v.regs[usize::from(c / 2)];
+                        self.convert_scalar_to_temp(es, sr, c % 2, target_s, tr, c, span)?;
+                        flat_regs.push((tr, c));
+                    }
                 }
                 Ty::Vec(_, n) => {
                     let tr = self.alloc_temp();
@@ -6090,6 +6347,31 @@ impl<'a> Lowerer<'a> {
                 } else {
                     Ty::Vec(*s, lanes.len() as u8)
                 };
+                if is_64bit_scalar(*s) {
+                    let out_regs = self.alloc_temps_for(&out_ty);
+                    for (dst_idx, &src_lane) in lanes.iter().enumerate() {
+                        let sr = bv.regs[usize::from(src_lane / 2)];
+                        let sb = (src_lane % 2) * 2;
+                        let dr = out_regs[dst_idx / 2];
+                        let db = ((dst_idx % 2) * 2) as u8;
+                        let swz = if db == 2 {
+                            [0, 1, sb, sb + 1]
+                        } else {
+                            [sb, sb + 1, 0, 1]
+                        };
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dr, 0x3u8 << db), Op::src_r(sr, swz)],
+                        );
+                    }
+                    self.free_val(&bv);
+                    return Ok(Val {
+                        ty: out_ty,
+                        regs: out_regs,
+                    });
+                }
                 let dst = self.alloc_temp();
                 self.sm5.emit_body(
                     OP_MOV,
