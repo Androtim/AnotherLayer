@@ -1,0 +1,87 @@
+{
+  "entry": 360,
+  "milestone": "M12 / RHI Hardware Verification",
+  "title": "Add live Vulkan GPU E2E tests verifying Entry #356 HLSL f16/math/barrier intrinsics, iced_wgpu gradient quad VS+PS rendering, and D3D12 sampler and comparison sampler parity across RTX 4060 Ti and Mesa Lavapipe",
+  "branch": "entry360-rhi-hlsl-f16-lit-sampler-cmp-gpu-e2e",
+  "base_commit": "331ea6e",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry360_rhi_hlsl_f16_lit_sampler_cmp_gpu_e2e.json"
+  ],
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry360_hlsl_f16_lit_sampler_cmp_gpu_e2e.rs",
+    "shader_pipeline": "Pure-Rust HLSL (vs_5_0/ps_5_0/cs_5_0) -> compile_hlsl_to_dxbc -> compile_dxbc_to_spirv -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv -> D3d12VkExecutor live draw/dispatch + readback",
+    "rhi_bugs_found": [],
+    "coverage": [
+      "f16tof32/f32tof16 bit-exact unpack, pack, vec4 roundtrip, and two-stage GPU roundtrip across normals (1.0, -2.5, 0.5, 65504.0, 2^-14), subnormals (2^-24, 2^-15, max subnormal, -2^-24), +0.0/-0.0, +Inf/-Inf, NaN bit patterns, and overflow saturation.",
+      "lit (4 edge cases), dst, D3DCOLORtoUBYTE4 (2 color tuples), split-exponent ldexp (11 cases including ldexp(0.5, 128.0)=2^127, ldexp(0.25, 129.0)=2^127, ldexp(2.0, -127.0)=2^-126, +0.0/-0.0, +Inf/-Inf, and NaN), and all 6 CS memory/group barriers with cross-lane groupshared verification.",
+      "iced_wgpu gradient quad VS+PS shader drawn live to an RGBA8_UNORM render target using full per-instance vertex input elements and pixel readback verification for both fill and border roundtrip paths.",
+      "SamplerComparisonState hardware parity: SampleCmp, SampleCmpLevelZero, and GatherCmp PCF shadow comparisons with LESS_EQUAL and GREATER (verifying D3D12/Vulkan Dref <cmp_op> Dtex semantics), point equality check, and comparison sampler combined with BORDER address mode (OPAQUE_WHITE vs OPAQUE_BLACK).",
+      "Dynamic sampler border colors (TRANSPARENT_BLACK, OPAQUE_BLACK, OPAQUE_WHITE, plus VK_EXT_custom_border_color RGBA), MipLODBias (positive and negative -2.0) + MinLOD/MaxLOD clamping across a 4-mip pyramid, MaxAnisotropy=16 vs isotropic filtering on a striped mipmapped quad, and Texture2D.Gather/GatherGreen/GatherBlue/GatherAlpha 4-texel component order readback."
+    ],
+    "hardware_observations": [
+      "Both NVIDIA GeForce RTX 4060 Ti and Mesa Lavapipe (llvmpipe LLVM 21.1.8, 256 bits) passed every strict assertion identically with zero driver carve-outs.",
+      "Anisotropy stripe contrast test measured iso_range=0 and aniso16_range=255 on both RTX 4060 Ti and Mesa Lavapipe.",
+      "Two-stage and single-dispatch f16tof32/f32tof16 roundtrips using dynamic buffer inputs passed bit-exact on both RTX 4060 Ti and Mesa Lavapipe (including subnormals, negative zero, Inf, and NaN).",
+      "No real bugs were discovered in crates/al-rhi/ during live hardware verification."
+    ],
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "capabilities": {
+        "sampler_anisotropy": true,
+        "max_sampler_anisotropy": 16.0,
+        "max_sampler_lod_bias": 15.0,
+        "custom_border_color": true
+      },
+      "results": {
+        "entry360_hlsl_f16_roundtrip_and_edge_cases_gpu_e2e": "PASS",
+        "entry360_hlsl_lit_dst_d3dcolor_ldexp_barriers_gpu_e2e": "PASS",
+        "entry360_iced_wgpu_gradient_quad_vs_ps_gpu_e2e": "PASS",
+        "entry360_sampler_comparison_pcf_and_border_colors_gpu_e2e": "PASS",
+        "entry360_sampler_lod_bias_clamp_aniso_and_gather_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 1.58
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "capabilities": {
+        "sampler_anisotropy": true,
+        "max_sampler_anisotropy": 16.0,
+        "max_sampler_lod_bias": 16.0,
+        "custom_border_color": true
+      },
+      "results": {
+        "entry360_hlsl_f16_roundtrip_and_edge_cases_gpu_e2e": "PASS",
+        "entry360_hlsl_lit_dst_d3dcolor_ldexp_barriers_gpu_e2e": "PASS",
+        "entry360_iced_wgpu_gradient_quad_vs_ps_gpu_e2e": "PASS",
+        "entry360_sampler_comparison_pcf_and_border_colors_gpu_e2e": "PASS",
+        "entry360_sampler_lod_bias_clamp_aniso_and_gather_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.27
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 32,
+      "passed": 418,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry360_test": {
+      "passed": 5,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo test -p al-rhi --no-fail-fast",
+      "wsl cargo test -p al-rhi --test entry360_hlsl_f16_lit_sampler_cmp_gpu_e2e -- --nocapture",
+      "cargo run -p xtask -- policy",
+      "cargo run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry360_rhi_hlsl_f16_lit_sampler_cmp_gpu_e2e.json only)."
+  }
+}
