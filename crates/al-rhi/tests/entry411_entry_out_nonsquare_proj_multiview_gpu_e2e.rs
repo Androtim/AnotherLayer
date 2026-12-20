@@ -1721,9 +1721,9 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
 /// and a distinct RGB color for each view index `0..4`.
 fn build_multiview_vs_spirv() -> Vec<u32> {
     let mut body = Vec::new();
-    // OpCapability Shader(1), MultiView(53)
+    // OpCapability Shader(1), MultiView(4439)
     spv_emit(&mut body, 17, &[1]);
-    spv_emit(&mut body, 17, &[53]);
+    spv_emit(&mut body, 17, &[4439]);
     // OpMemoryModel Logical GLSL450
     spv_emit(&mut body, 14, &[0, 1]);
     // OpEntryPoint Vertex %main(1) "main" %vid(20) %vidx(21) %out_pos(22) %out_col(23)
