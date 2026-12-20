@@ -1383,7 +1383,7 @@ fn d3d11_lavapipe_backbuffer0_present_resolve_and_structured_srv() {
         unmap(ctx, stg, 0);
         assert_eq!(readback, payload);
 
-        // Verify ResolveSubresource (slot 57): 1x->1x copies pixels; 4x->1x completes safely without error.
+        // Verify ResolveSubresource (slot 57): 1x->1x copies pixels; 4x->1x resolves MSAA render target pixels.
         let mk_tex = |samples: u32, bind: u32| {
             let td = D3d11Texture2dDesc {
                 width: 16,
@@ -1407,14 +1407,55 @@ fn d3d11_lavapipe_backbuffer0_present_resolve_and_structured_srv() {
         let src_1x = mk_tex(1, D3D11_BIND_RENDER_TARGET);
         let dst_1x = mk_tex(1, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SRV);
         let src_4x = mk_tex(4, D3D11_BIND_RENDER_TARGET);
+        let stg_tex = {
+            let td = D3d11Texture2dDesc {
+                width: 16,
+                height: 16,
+                mip_levels: 1,
+                array_size: 1,
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_STAGING,
+                bind_flags: 0,
+                cpu_access_flags: D3D11_CPU_ACCESS_READ,
+                misc_flags: 0,
+            };
+            let mut t: *mut D3d11ComObject = ptr::null_mut();
+            assert_eq!(create_tex(dev, &td, ptr::null(), &mut t), S_OK);
+            t
+        };
         let mut src_1x_rtv: *mut D3d11ComObject = ptr::null_mut();
+        let mut src_4x_rtv: *mut D3d11ComObject = ptr::null_mut();
         assert_eq!(create_rtv(dev, src_1x, ptr::null(), &mut src_1x_rtv), S_OK);
+        assert_eq!(create_rtv(dev, src_4x, ptr::null(), &mut src_4x_rtv), S_OK);
         clear_rtv(ctx, src_1x_rtv, [1.0, 0.25, 0.0, 1.0].as_ptr());
         resolve_sub(ctx, dst_1x, 0, src_1x, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        copy_res(ctx, stg_tex, dst_1x);
+        assert_eq!(map(ctx, stg_tex, 0, D3D11_MAP_READ, 0, &mut mapped), S_OK);
+        let px_1x = std::slice::from_raw_parts(mapped.p_data.cast::<u8>(), 4);
+        assert!(
+            px_1x[0] >= 250 && px_1x[1] >= 55 && px_1x[1] <= 75 && px_1x[2] <= 5 && px_1x[3] >= 250,
+            "1x->1x ResolveSubresource mismatch: {px_1x:?}"
+        );
+        unmap(ctx, stg_tex, 0);
+
+        clear_rtv(ctx, src_4x_rtv, [0.0, 0.75, 0.25, 1.0].as_ptr());
         resolve_sub(ctx, dst_1x, 0, src_4x, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        copy_res(ctx, stg_tex, dst_1x);
+        assert_eq!(map(ctx, stg_tex, 0, D3D11_MAP_READ, 0, &mut mapped), S_OK);
+        let px_4x = std::slice::from_raw_parts(mapped.p_data.cast::<u8>(), 4);
+        assert!(
+            px_4x[0] <= 5 && px_4x[1] >= 180 && px_4x[2] >= 55 && px_4x[2] <= 75 && px_4x[3] >= 250,
+            "4x->1x MSAA ResolveSubresource mismatch: {px_4x:?}"
+        );
+        unmap(ctx, stg_tex, 0);
 
         for obj in [
-            src_1x_rtv, src_4x, dst_1x, src_1x, stg, srv, sb, bb_rtv, bb_tex, ctx, dev,
+            src_4x_rtv, src_1x_rtv, stg_tex, src_4x, dst_1x, src_1x, stg, srv, sb, bb_rtv, bb_tex,
+            ctx, dev,
         ] {
             let rel: abi::Rel = vslot(obj, 2);
             rel(obj);

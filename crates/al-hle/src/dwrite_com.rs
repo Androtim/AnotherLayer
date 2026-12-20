@@ -336,6 +336,13 @@ pub const IID_IDWRITE_TEXT_FORMAT: Guid = Guid::new(
     0x4fd3,
     [0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a],
 );
+/// `IID_IDWriteTextFormat1` (`5f174b49-0d8b-4cfb-8bca-f1cce9d06c67`).
+pub const IID_IDWRITE_TEXT_FORMAT1: Guid = Guid::new(
+    0x5f17_4b49,
+    0x0d8b,
+    0x4cfb,
+    [0x8b, 0xca, 0xf1, 0xcc, 0xe9, 0xd0, 0x6c, 0x67],
+);
 /// `IID_IDWriteTextLayout` (`53737037-6d14-410b-9bfe-0b182bb70961`).
 pub const IID_IDWRITE_TEXT_LAYOUT: Guid = Guid::new(
     0x5373_7037,
@@ -4276,7 +4283,7 @@ fn vtable_for(payload: &DWritePayload) -> *const *const c_void {
         DWritePayload::RenderingParams(_) => rendering_params_vtable(),
         DWritePayload::Typography(_) => typography_vtable(),
         DWritePayload::InlineObject(..) => inline_object_vtable(),
-        DWritePayload::TextFormat(_) => text_format_vtable(),
+        DWritePayload::TextFormat(_) => text_format1_vtable(),
         DWritePayload::TextLayout(_) => text_layout_vtable(),
         DWritePayload::GlyphRunAnalysis(_) => glyph_run_analysis_vtable(),
     }
@@ -4357,7 +4364,9 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         }
         DWritePayload::Typography(_) => *iid == IID_IDWRITE_TYPOGRAPHY,
         DWritePayload::InlineObject(..) => *iid == IID_IDWRITE_INLINE_OBJECT,
-        DWritePayload::TextFormat(_) => *iid == IID_IDWRITE_TEXT_FORMAT,
+        DWritePayload::TextFormat(_) => {
+            *iid == IID_IDWRITE_TEXT_FORMAT || *iid == IID_IDWRITE_TEXT_FORMAT1
+        }
         DWritePayload::TextLayout(_) => {
             *iid == IID_IDWRITE_TEXT_FORMAT || *iid == IID_IDWRITE_TEXT_LAYOUT
         }
@@ -9654,6 +9663,45 @@ dwrite_com_fn!(dw_tf_get_size(this: *mut c_void) -> f32 => dw_tf_get_size_impl);
 dwrite_com_fn!(dw_tf_get_locale_len(this: *mut c_void) -> u32 => dw_tf_get_locale_len_impl);
 dwrite_com_fn!(dw_tf_get_locale_name(this: *mut c_void, buf: *mut u16, sz: u32) -> i32 => dw_tf_get_locale_name_impl);
 
+// ---- `IDWriteTextFormat1` (slots 28..=35) ----
+
+unsafe fn dw_tf1_set_vertical_glyph_orientation_impl(_this: *mut c_void, _ori: u32) -> i32 {
+    S_OK
+}
+unsafe fn dw_tf1_get_vertical_glyph_orientation_impl(_this: *mut c_void) -> u32 {
+    0 // DWRITE_VERTICAL_GLYPH_ORIENTATION_DEFAULT
+}
+unsafe fn dw_tf1_set_last_line_wrapping_impl(_this: *mut c_void, _enabled: i32) -> i32 {
+    S_OK
+}
+unsafe fn dw_tf1_get_last_line_wrapping_impl(_this: *mut c_void) -> i32 {
+    0
+}
+unsafe fn dw_tf1_set_optical_alignment_impl(_this: *mut c_void, _alignment: u32) -> i32 {
+    S_OK
+}
+unsafe fn dw_tf1_get_optical_alignment_impl(_this: *mut c_void) -> u32 {
+    0 // DWRITE_OPTICAL_ALIGNMENT_NONE
+}
+unsafe fn dw_tf1_set_font_fallback_impl(_this: *mut c_void, _fallback: *mut c_void) -> i32 {
+    S_OK
+}
+unsafe fn dw_tf1_get_font_fallback_impl(_this: *mut c_void, pp_fallback: *mut *mut c_void) -> i32 {
+    if is_valid_guest_mut_ptr(pp_fallback) {
+        unsafe { ptr::write_unaligned(pp_fallback, ptr::null_mut()) };
+    }
+    S_OK
+}
+
+dwrite_com_fn!(dw_tf1_set_vgo(this: *mut c_void, o: u32) -> i32 => dw_tf1_set_vertical_glyph_orientation_impl);
+dwrite_com_fn!(dw_tf1_get_vgo(this: *mut c_void) -> u32 => dw_tf1_get_vertical_glyph_orientation_impl);
+dwrite_com_fn!(dw_tf1_set_llw(this: *mut c_void, e: i32) -> i32 => dw_tf1_set_last_line_wrapping_impl);
+dwrite_com_fn!(dw_tf1_get_llw(this: *mut c_void) -> i32 => dw_tf1_get_last_line_wrapping_impl);
+dwrite_com_fn!(dw_tf1_set_oa(this: *mut c_void, a: u32) -> i32 => dw_tf1_set_optical_alignment_impl);
+dwrite_com_fn!(dw_tf1_get_oa(this: *mut c_void) -> u32 => dw_tf1_get_optical_alignment_impl);
+dwrite_com_fn!(dw_tf1_set_ff(this: *mut c_void, f: *mut c_void) -> i32 => dw_tf1_set_font_fallback_impl);
+dwrite_com_fn!(dw_tf1_get_ff(this: *mut c_void, pp: *mut *mut c_void) -> i32 => dw_tf1_get_font_fallback_impl);
+
 // ---- `IDWriteTextLayout` (slots 28..=66) ----
 
 fn with_layout<R>(this: *mut c_void, f: impl FnOnce(&mut TextLayoutState) -> R) -> Option<R> {
@@ -12063,9 +12111,22 @@ fn text_format_slots() -> [usize; 28] {
     ]
 }
 
-fn text_format_vtable() -> *const *const c_void {
-    static VTABLE: OnceLock<[usize; 28]> = OnceLock::new();
-    let table = VTABLE.get_or_init(text_format_slots);
+fn text_format1_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 36]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        let base = text_format_slots();
+        let mut t = [0usize; 36];
+        t[..28].copy_from_slice(&base);
+        t[28] = dw_tf1_set_vgo as *const () as usize; // 28 SetVerticalGlyphOrientation
+        t[29] = dw_tf1_get_vgo as *const () as usize; // 29 GetVerticalGlyphOrientation
+        t[30] = dw_tf1_set_llw as *const () as usize; // 30 SetLastLineWrapping
+        t[31] = dw_tf1_get_llw as *const () as usize; // 31 GetLastLineWrapping
+        t[32] = dw_tf1_set_oa as *const () as usize; // 32 SetOpticalAlignment
+        t[33] = dw_tf1_get_oa as *const () as usize; // 33 GetOpticalAlignment
+        t[34] = dw_tf1_set_ff as *const () as usize; // 34 SetFontFallback
+        t[35] = dw_tf1_get_ff as *const () as usize; // 35 GetFontFallback
+        t
+    });
     table.as_ptr().cast()
 }
 
@@ -17434,5 +17495,79 @@ mod tests {
             assert_eq!(unsafe { dw270_release(p) }, 0);
         }
         assert_none_tracked(&tracked);
+    }
+
+    #[test]
+    fn entry295_text_format1_qi_and_vtable_slots() {
+        let _os_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _dw_guard = DWRITE_TRACKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+        let create_tf: dw270_fn!(
+            fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { dw270_slot(fac, 15) };
+        let fam = wide_z("Segoe UI");
+        let loc = wide_z("en-us");
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    fac,
+                    fam.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    14.0,
+                    loc.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        let qi: dw270_fn!(fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32) =
+            unsafe { dw270_slot(tf, 0) };
+        let mut tf1: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { qi(tf, &IID_IDWRITE_TEXT_FORMAT1, &mut tf1) }, S_OK);
+        assert_eq!(tf1, tf);
+        let set_u32: dw270_fn!(fn(*mut c_void, u32) -> i32) = unsafe { dw270_slot(tf1, 28) };
+        let get_u32: dw270_fn!(fn(*mut c_void) -> u32) = unsafe { dw270_slot(tf1, 29) };
+        assert_eq!(unsafe { set_u32(tf1, 0) }, S_OK);
+        assert_eq!(unsafe { get_u32(tf1) }, 0);
+        let set_i32: dw270_fn!(fn(*mut c_void, i32) -> i32) = unsafe { dw270_slot(tf1, 30) };
+        let get_i32: dw270_fn!(fn(*mut c_void) -> i32) = unsafe { dw270_slot(tf1, 31) };
+        assert_eq!(unsafe { set_i32(tf1, 0) }, S_OK);
+        assert_eq!(unsafe { get_i32(tf1) }, 0);
+        let set_oa: dw270_fn!(fn(*mut c_void, u32) -> i32) = unsafe { dw270_slot(tf1, 32) };
+        let get_oa: dw270_fn!(fn(*mut c_void) -> u32) = unsafe { dw270_slot(tf1, 33) };
+        assert_eq!(unsafe { set_oa(tf1, 0) }, S_OK);
+        assert_eq!(unsafe { get_oa(tf1) }, 0);
+        let set_ff: dw270_fn!(fn(*mut c_void, *mut c_void) -> i32) = unsafe { dw270_slot(tf1, 34) };
+        let get_ff: dw270_fn!(fn(*mut c_void, *mut *mut c_void) -> i32) =
+            unsafe { dw270_slot(tf1, 35) };
+        let mut ff_out: *mut c_void = 1usize as *mut c_void;
+        assert_eq!(unsafe { set_ff(tf1, ptr::null_mut()) }, S_OK);
+        assert_eq!(unsafe { get_ff(tf1, &mut ff_out) }, S_OK);
+        assert!(ff_out.is_null());
+
+        assert_eq!(unsafe { dw270_release(tf1) }, 1);
+        assert_eq!(unsafe { dw270_release(tf) }, 0);
+        assert_eq!(unsafe { dw270_release(fac) }, 0);
+        assert_none_tracked(&[tf, fac]);
     }
 }

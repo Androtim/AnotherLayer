@@ -781,6 +781,266 @@ b2_abi_fn!(pub hle_create_stream_over_random_access_stream(
     E_NOTIMPL
 });
 
+// ---- Entry #295: user32/kernel32/cfgmgr32/gdiplus desktop GUI exports ----
+
+b2_abi_fn!(pub hle_register_power_setting_notification(
+    h_recipient: *mut c_void,
+    power_setting_guid: *const u8,
+    flags: u32,
+) -> *mut c_void {
+    let _ = (power_setting_guid, flags);
+    if h_recipient.is_null() {
+        return ptr::null_mut();
+    }
+    let id = NEXT_POWER_HANDLE.fetch_add(1, Ordering::Relaxed);
+    power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(id);
+    id as *mut c_void
+});
+
+b2_abi_fn!(pub hle_unregister_power_setting_notification(
+    handle: *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let removed = power_handles()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(handle as usize));
+    i32::from(removed)
+});
+
+b2_abi_fn!(pub hle_call_window_proc_a(
+    lp_prev_wnd_func: usize,
+    h_wnd: *mut c_void,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    if lp_prev_wnd_func < MIN_VALID_GUEST_PTR {
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    type WndProcFn = unsafe extern "win64" fn(*mut c_void, u32, usize, isize) -> isize;
+    #[cfg(not(target_arch = "x86_64"))]
+    type WndProcFn = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+    let proc_fn: WndProcFn = std::mem::transmute(lp_prev_wnd_func);
+    proc_fn(h_wnd, msg, w_param, l_param)
+});
+
+b2_abi_fn!(pub hle_get_long_path_name_a(
+    lpsz_short_path: *const u8,
+    lpsz_long_path: *mut u8,
+    cch_buffer: u32,
+) -> u32 {
+    if !is_valid_ptr(lpsz_short_path) {
+        return 0;
+    }
+    let mut len = 0usize;
+    while len < 4096 && *lpsz_short_path.add(len) != 0 {
+        len += 1;
+    }
+    let needed = (len + 1) as u32;
+    if cch_buffer < needed || !is_valid_mut_ptr(lpsz_long_path) {
+        return needed;
+    }
+    ptr::copy_nonoverlapping(lpsz_short_path, lpsz_long_path, len);
+    *lpsz_long_path.add(len) = 0;
+    len as u32
+});
+
+b2_abi_fn!(pub hle_cm_get_device_id_size(
+    pul_len: *mut u32,
+    dn_dev_inst: u32,
+    ul_flags: u32,
+) -> u32 {
+    let _ = (dn_dev_inst, ul_flags);
+    if !is_valid_mut_ptr(pul_len) {
+        return 0x0000_0003; // CR_INVALID_POINTER
+    }
+    ptr::write_unaligned(pul_len, 0);
+    0 // CR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_gdiplus_startup(
+    token: *mut usize,
+    input: *const c_void,
+    output: *mut c_void,
+) -> i32 {
+    let _ = (input, output);
+    if !is_valid_mut_ptr(token) {
+        return 2; // GpStatus::InvalidParameter
+    }
+    ptr::write_unaligned(token, 0x6764_6970);
+    0 // GpStatus::Ok
+});
+
+b2_abi_fn!(pub hle_gdiplus_shutdown(token: usize) -> () {
+    let _ = token;
+});
+
+b2_abi_fn!(pub hle_gdip_create_bitmap_from_stream(
+    stream: *mut c_void,
+    bitmap: *mut *mut c_void,
+) -> i32 {
+    let _ = stream;
+    if is_valid_mut_ptr(bitmap) {
+        ptr::write_unaligned(bitmap, ptr::null_mut());
+    }
+    10 // GpStatus::NotImplemented
+});
+
+b2_abi_fn!(pub hle_gdip_get_image_thumbnail(
+    image: *mut c_void,
+    thumb_width: u32,
+    thumb_height: u32,
+    thumb_image: *mut *mut c_void,
+    callback: usize,
+    callback_data: *mut c_void,
+) -> i32 {
+    let _ = (image, thumb_width, thumb_height, callback, callback_data);
+    if is_valid_mut_ptr(thumb_image) {
+        ptr::write_unaligned(thumb_image, ptr::null_mut());
+    }
+    10 // GpStatus::NotImplemented
+});
+
+b2_abi_fn!(pub hle_gdip_dispose_image(image: *mut c_void) -> i32 {
+    let _ = image;
+    0 // GpStatus::Ok
+});
+
+b2_abi_fn!(pub hle_gdip_create_hbitmap_from_bitmap(
+    bitmap: *mut c_void,
+    hbm_return: *mut *mut c_void,
+    background: u32,
+) -> i32 {
+    let _ = (bitmap, background);
+    if is_valid_mut_ptr(hbm_return) {
+        ptr::write_unaligned(hbm_return, ptr::null_mut());
+    }
+    10 // GpStatus::NotImplemented
+});
+
+// ---- Additional Entry #295 Win64 GUI exports (cyberapi, quiet-md, wake, ghostex, elyterminal, elegant_clipboard) ----
+
+b2_abi_fn!(pub hle_winhttp_get_proxy_for_url(
+    h_session: *mut c_void,
+    lpcwsz_url: *const u16,
+    p_auto_proxy_options: *const c_void,
+    p_proxy_info: *mut c_void,
+) -> i32 {
+    let _ = (h_session, lpcwsz_url, p_auto_proxy_options);
+    if is_valid_mut_ptr(p_proxy_info) {
+        // WINHTTP_PROXY_INFO: dwAccessType = WINHTTP_ACCESS_TYPE_NO_PROXY (1), null pointers
+        let out = p_proxy_info.cast::<u64>();
+        ptr::write_unaligned(out, 1);
+        ptr::write_unaligned(out.add(1), 0);
+        ptr::write_unaligned(out.add(2), 0);
+    }
+    1
+});
+
+b2_abi_fn!(pub hle_il_free(pidl: *mut c_void) -> () {
+    let _ = pidl;
+});
+
+b2_abi_fn!(pub hle_reg_set_value_w(
+    h_key: *mut c_void,
+    lp_sub_key: *const u16,
+    dw_type: u32,
+    lp_data: *const u16,
+    cb_data: u32,
+) -> u32 {
+    let _ = (h_key, lp_sub_key, dw_type, lp_data, cb_data);
+    ERROR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_discard_virtual_memory(
+    virtual_address: *mut c_void,
+    size: usize,
+) -> u32 {
+    let _ = (virtual_address, size);
+    ERROR_SUCCESS
+});
+
+b2_abi_fn!(pub hle_co_register_class_object(
+    rclsid: *const u8,
+    p_unk: *mut c_void,
+    dw_cls_context: u32,
+    flags: u32,
+    lpdw_register: *mut u32,
+) -> i32 {
+    let _ = (rclsid, p_unk, dw_cls_context, flags);
+    if !is_valid_mut_ptr(lpdw_register) {
+        return E_POINTER;
+    }
+    let id = NEXT_POWER_HANDLE.fetch_add(1, Ordering::Relaxed) as u32;
+    ptr::write_unaligned(lpdw_register, id);
+    S_OK
+});
+
+b2_abi_fn!(pub hle_get_window_info(
+    h_wnd: *mut c_void,
+    pwi: *mut c_void,
+) -> i32 {
+    let _ = h_wnd;
+    if !is_valid_mut_ptr(pwi) {
+        return 0;
+    }
+    // WINDOWINFO is 60 bytes on Win64.
+    let bytes = std::slice::from_raw_parts_mut(pwi.cast::<u8>(), 60);
+    bytes.fill(0);
+    bytes[0..4].copy_from_slice(&60u32.to_le_bytes()); // cbSize
+    // rcWindow & rcClient default to 1280x720
+    bytes[12..16].copy_from_slice(&1280i32.to_le_bytes());
+    bytes[16..20].copy_from_slice(&720i32.to_le_bytes());
+    bytes[28..32].copy_from_slice(&1280i32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&720i32.to_le_bytes());
+    1
+});
+
+b2_abi_fn!(pub hle_translate_accelerator_w(
+    h_wnd: *mut c_void,
+    h_acc_table: *mut c_void,
+    lp_msg: *const c_void,
+) -> i32 {
+    let _ = (h_wnd, h_acc_table, lp_msg);
+    0
+});
+
+b2_abi_fn!(pub hle_get_awareness_from_dpi_awareness_context(value: isize) -> i32 {
+    let _ = value;
+    2 // DPI_AWARENESS_PER_MONITOR_AWARE
+});
+
+b2_abi_fn!(pub hle_get_thread_dpi_awareness_context() -> isize {
+    -4 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+});
+
+b2_abi_fn!(pub hle_set_thread_dpi_awareness_context(dpi_context: isize) -> isize {
+    let _ = dpi_context;
+    -4 // previous context: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+});
+
+b2_abi_fn!(pub hle_get_icon_info(
+    h_icon: *mut c_void,
+    p_icon_info: *mut c_void,
+) -> i32 {
+    let _ = h_icon;
+    if !is_valid_mut_ptr(p_icon_info) {
+        return 0;
+    }
+    // ICONINFO is 32 bytes on Win64.
+    let bytes = std::slice::from_raw_parts_mut(p_icon_info.cast::<u8>(), 32);
+    bytes.fill(0);
+    bytes[0..4].copy_from_slice(&1i32.to_le_bytes()); // fIcon = TRUE
+    1
+});
+
 #[must_use]
 pub fn classify_export(canonical_dll: &str, name: &str) -> Option<ImportResolution> {
     if lookup_export(canonical_dll, name).is_some() {
@@ -908,6 +1168,56 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("shcore.dll", "CreateStreamOverRandomAccessStream") => {
             hle_create_stream_over_random_access_stream as *const () as usize
         }
+        ("user32.dll", "RegisterPowerSettingNotification") => {
+            hle_register_power_setting_notification as *const () as usize
+        }
+        ("user32.dll", "UnregisterPowerSettingNotification") => {
+            hle_unregister_power_setting_notification as *const () as usize
+        }
+        ("user32.dll", "CallWindowProcA") => hle_call_window_proc_a as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "GetLongPathNameA") => {
+            hle_get_long_path_name_a as *const () as usize
+        }
+        ("cfgmgr32.dll", "CM_Get_Device_ID_Size") => {
+            hle_cm_get_device_id_size as *const () as usize
+        }
+        ("gdiplus.dll", "GdiplusStartup") => hle_gdiplus_startup as *const () as usize,
+        ("gdiplus.dll", "GdiplusShutdown") => hle_gdiplus_shutdown as *const () as usize,
+        ("gdiplus.dll", "GdipCreateBitmapFromStream") => {
+            hle_gdip_create_bitmap_from_stream as *const () as usize
+        }
+        ("gdiplus.dll", "GdipGetImageThumbnail") => {
+            hle_gdip_get_image_thumbnail as *const () as usize
+        }
+        ("gdiplus.dll", "GdipDisposeImage") => hle_gdip_dispose_image as *const () as usize,
+        ("gdiplus.dll", "GdipCreateHBITMAPFromBitmap") => {
+            hle_gdip_create_hbitmap_from_bitmap as *const () as usize
+        }
+        ("winhttp.dll", "WinHttpGetProxyForUrl") => {
+            hle_winhttp_get_proxy_for_url as *const () as usize
+        }
+        ("shell32.dll", "ILFree") => hle_il_free as *const () as usize,
+        ("advapi32.dll", "RegSetValueW") => hle_reg_set_value_w as *const () as usize,
+        ("kernel32.dll" | "kernelbase.dll", "DiscardVirtualMemory") => {
+            hle_discard_virtual_memory as *const () as usize
+        }
+        ("ole32.dll" | "combase.dll", "CoRegisterClassObject") => {
+            hle_co_register_class_object as *const () as usize
+        }
+        ("user32.dll", "GetWindowInfo") => hle_get_window_info as *const () as usize,
+        ("user32.dll", "TranslateAcceleratorW") => {
+            hle_translate_accelerator_w as *const () as usize
+        }
+        ("user32.dll", "GetAwarenessFromDpiAwarenessContext") => {
+            hle_get_awareness_from_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "GetThreadDpiAwarenessContext") => {
+            hle_get_thread_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "SetThreadDpiAwarenessContext") => {
+            hle_set_thread_dpi_awareness_context as *const () as usize
+        }
+        ("user32.dll", "GetIconInfo") => hle_get_icon_info as *const () as usize,
         _ => return None,
     };
     Some(addr as u64)
@@ -975,6 +1285,28 @@ mod tests {
                 "api-ms-win-shcore-stream-winrt-l1-1-0.dll",
                 "CreateStreamOverRandomAccessStream",
             ),
+            ("user32.dll", "RegisterPowerSettingNotification"),
+            ("user32.dll", "UnregisterPowerSettingNotification"),
+            ("user32.dll", "CallWindowProcA"),
+            ("kernel32.dll", "GetLongPathNameA"),
+            ("cfgmgr32.dll", "CM_Get_Device_ID_Size"),
+            ("gdiplus.dll", "GdiplusStartup"),
+            ("gdiplus.dll", "GdiplusShutdown"),
+            ("gdiplus.dll", "GdipCreateBitmapFromStream"),
+            ("gdiplus.dll", "GdipGetImageThumbnail"),
+            ("gdiplus.dll", "GdipDisposeImage"),
+            ("gdiplus.dll", "GdipCreateHBITMAPFromBitmap"),
+            ("winhttp.dll", "WinHttpGetProxyForUrl"),
+            ("shell32.dll", "ILFree"),
+            ("advapi32.dll", "RegSetValueW"),
+            ("kernel32.dll", "DiscardVirtualMemory"),
+            ("ole32.dll", "CoRegisterClassObject"),
+            ("user32.dll", "GetWindowInfo"),
+            ("user32.dll", "TranslateAcceleratorW"),
+            ("user32.dll", "GetAwarenessFromDpiAwarenessContext"),
+            ("user32.dll", "GetThreadDpiAwarenessContext"),
+            ("user32.dll", "SetThreadDpiAwarenessContext"),
+            ("user32.dll", "GetIconInfo"),
         ];
         for (dll, sym) in pairs {
             assert_eq!(

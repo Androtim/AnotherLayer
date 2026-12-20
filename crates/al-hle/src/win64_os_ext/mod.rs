@@ -1797,6 +1797,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch4::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name)),
@@ -1839,7 +1840,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             xinput_ext::lookup_export(&canonical, sym_name)
         }
         "winhttp.dll" => winhttp_ext::lookup_export(sym_name)
-            .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
         "rpcrt4.dll" => gui_apps_ext::lookup_export(&canonical, sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name)
@@ -1873,6 +1875,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "msimg32.dll"
         | "mmdevapi.dll"
         | "d3d11.dll"
+        | "gdiplus.dll"
         | "winspool.drv.dll"
         | "prntvpt.dll"
         | "windows.data.pdf.dll" => gui_apps_batch2::lookup_export(&canonical, sym_name)

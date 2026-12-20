@@ -5530,29 +5530,55 @@ unsafe fn ctx_resolve_subresource_impl(
         return;
     };
     let s = obj.payload.state();
-    let samples_match = {
-        let inner = s
+    {
+        let mut inner = s
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sample_count = |id: u64| match inner.resources.get(&id).map(|r| &r.meta) {
-            Some(D3d11ResourceMeta::Texture2D { desc }) => desc.sample_desc.count.max(1),
-            _ => 1,
-        };
-        sample_count(src_id) == sample_count(dst_id)
-    };
-    if samples_match {
-        ctx_copy_subresource_region_impl(
-            this,
-            p_dst,
-            dst_sub,
-            0,
-            0,
-            0,
-            p_src,
-            src_sub,
-            ptr::null(),
-        );
+        let src_meta = inner.resources.get(&src_id).map(|r| r.meta.clone());
+        let dst_meta = inner.resources.get(&dst_id).map(|r| r.meta.clone());
+        if let (
+            Some(D3d11ResourceMeta::Texture2D { desc: sd }),
+            Some(D3d11ResourceMeta::Texture2D { desc: dd }),
+        ) = (src_meta, dst_meta)
+        {
+            if dst_id != src_id {
+                let (smip, sslice, sw, sh) = resolve_subresource_dims(
+                    sd.width,
+                    sd.height,
+                    sd.mip_levels,
+                    sd.format,
+                    src_sub,
+                );
+                let (dmip, dslice, dw, dh) = resolve_subresource_dims(
+                    dd.width,
+                    dd.height,
+                    dd.mip_levels,
+                    dd.format,
+                    dst_sub,
+                );
+                inner.pending.referenced_res_ids.insert(src_id);
+                inner.pending.referenced_res_ids.insert(dst_id);
+                if let Some(dst_res) = inner.resources.get_mut(&dst_id) {
+                    dst_res.gpu_dirty = true;
+                    dst_res.cpu_dirty = false;
+                }
+                inner
+                    .pending
+                    .commands
+                    .push(D3d12ExecCommand::ResolveSubresource {
+                        dst_id,
+                        dst_mip: dmip,
+                        dst_array_slice: dslice,
+                        dst_offset: [0, 0],
+                        src_id,
+                        src_mip: smip,
+                        src_array_slice: sslice,
+                        src_offset: [0, 0],
+                        extent: [sw.min(dw), sh.min(dh)],
+                    });
+            }
+        }
     }
     s.record_call("ID3D11DeviceContext::ResolveSubresource");
 }

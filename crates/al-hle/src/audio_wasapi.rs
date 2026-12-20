@@ -1122,6 +1122,12 @@ pub mod guest_wasapi {
         0x4E43,
         [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
     );
+    pub const IID_IMMENDPOINT: Guid = Guid::new(
+        0x1BE0_9788,
+        0x6894,
+        0x4089,
+        [0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5],
+    );
     pub const IID_IAUDIO_CLIENT: Guid = Guid::new(
         0x1CB9_AD4C,
         0xDBFA,
@@ -1164,6 +1170,7 @@ pub mod guest_wasapi {
         Enumerator,
         Collection { count: u32 },
         Device,
+        Endpoint,
         PropertyStore,
         AudioClient,
         RenderClient,
@@ -1427,6 +1434,7 @@ pub mod guest_wasapi {
             WasapiObjKind::Enumerator => *iid == IID_IMMDEVICE_ENUMERATOR,
             WasapiObjKind::Collection { .. } => *iid == IID_IMMDEVICE_COLLECTION,
             WasapiObjKind::Device => *iid == IID_IMMDEVICE,
+            WasapiObjKind::Endpoint => *iid == IID_IMMENDPOINT,
             WasapiObjKind::PropertyStore => *iid == IID_IPROPERTY_STORE,
             WasapiObjKind::AudioClient => *iid == IID_IAUDIO_CLIENT,
             WasapiObjKind::RenderClient => *iid == IID_IAUDIO_RENDER_CLIENT,
@@ -1449,6 +1457,11 @@ pub mod guest_wasapi {
             return E_POINTER;
         }
         let iid = unsafe { ptr::read_unaligned(riid) };
+        if matches!(obj.kind, WasapiObjKind::Device) && iid == IID_IMMENDPOINT {
+            let ep = WasapiComObj::alloc(ENDPOINT_VTBL.as_ptr(), WasapiObjKind::Endpoint, None);
+            unsafe { *ppv = ep.cast() };
+            return S_OK;
+        }
         if matches_iid(obj.kind, &iid) {
             obj.refs.fetch_add(1, Ordering::AcqRel);
             unsafe { *ppv = this };
@@ -1712,6 +1725,26 @@ pub mod guest_wasapi {
         dev_open_property_store as *const () as *const c_void,
         dev_get_id as *const () as *const c_void,
         dev_get_state as *const () as *const c_void,
+    ]);
+
+    // ---- IMMEndpoint vtable (4 slots) ----
+    extern "win64" fn endpoint_get_data_flow(this: *mut c_void, p_data_flow: *mut u32) -> i32 {
+        if !valid_mut_ptr(p_data_flow) {
+            return E_POINTER;
+        }
+        if unsafe { WasapiComObj::from_ptr(this) }.is_none() {
+            return E_INVALIDARG;
+        }
+        // eRender = 0
+        unsafe { *p_data_flow = 0 };
+        S_OK
+    }
+
+    static ENDPOINT_VTBL: SyncVtbl<4> = SyncVtbl([
+        com_query_interface as *const () as *const c_void,
+        com_add_ref as *const () as *const c_void,
+        com_release as *const () as *const c_void,
+        endpoint_get_data_flow as *const () as *const c_void,
     ]);
 
     // ---- IPropertyStore minimal vtable (8 slots) ----
@@ -3284,5 +3317,57 @@ mod tests {
         let (rms_l, rms_r) = capture.buffered_rms();
         assert!(rms_l > 0.1 && rms_r > 0.1);
         assert!((rms_l - rms_r).abs() < 1e-4);
+    }
+
+    #[test]
+    fn entry295_imm_device_qi_imm_endpoint_returns_render() {
+        let mut enum_ptr: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                try_co_create_mmdevice_enumerator(
+                    &CLSID_MMDEVICE_ENUMERATOR,
+                    std::ptr::null_mut(),
+                    &IID_IMMDEVICE_ENUMERATOR,
+                    &mut enum_ptr,
+                ),
+                Some(0)
+            );
+            let e_vtbl = *enum_ptr.cast::<*const *const c_void>();
+            let get_default: unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute_copy(&*e_vtbl.add(4));
+            let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(get_default(enum_ptr, 0, 0, &mut dev_ptr), 0);
+            let d_vtbl = *dev_ptr.cast::<*const *const c_void>();
+            let d_qi: unsafe extern "win64" fn(
+                *mut c_void,
+                *const crate::Guid,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute_copy(&*d_vtbl.add(0));
+            let mut ep_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                d_qi(dev_ptr, &guest_wasapi::IID_IMMENDPOINT, &mut ep_ptr),
+                0
+            );
+            assert!(!ep_ptr.is_null());
+            let ep_vtbl = *ep_ptr.cast::<*const *const c_void>();
+            let get_flow: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute_copy(&*ep_vtbl.add(3));
+            let mut flow = 99u32;
+            assert_eq!(get_flow(ep_ptr, &mut flow), 0);
+            assert_eq!(flow, 0); // eRender
+            let ep_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute_copy(&*ep_vtbl.add(2));
+            let d_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute_copy(&*d_vtbl.add(2));
+            let e_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute_copy(&*e_vtbl.add(2));
+            assert_eq!(ep_rel(ep_ptr), 0);
+            assert_eq!(d_rel(dev_ptr), 0);
+            assert_eq!(e_rel(enum_ptr), 0);
+        }
     }
 }

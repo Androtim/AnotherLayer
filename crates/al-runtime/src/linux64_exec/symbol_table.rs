@@ -871,7 +871,7 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "EnumDisplaySettingsW") => hle_enum_display_settings_w as *const () as usize,
         ("user32.dll", "IsIconic") => hle_is_iconic as *const () as usize,
         ("user32.dll", "SystemParametersInfoW") => {
-            hle_system_parameters_info_w as *const () as usize
+            hle_system_parameters_info_w_with_ncm as *const () as usize
         }
         ("user32.dll", "GetDC") => hle_get_dc as *const () as usize,
         ("user32.dll", "ReleaseDC") => hle_release_dc as *const () as usize,
@@ -1492,6 +1492,55 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         _ => return al_hle::win64_os_ext::lookup_win64_os_export(canonical_dll, sym_name),
     };
     Some(addr as u64)
+}
+
+unsafe extern "win64" fn hle_system_parameters_info_w_with_ncm(
+    ui_action: u32,
+    ui_param: u32,
+    pv_param: *mut c_void,
+    f_win_ini: u32,
+) -> i32 {
+    const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+    const NCM_MIN_BYTES: usize = 500;
+    if ui_action == SPI_GETNONCLIENTMETRICS && !pv_param.is_null() && (pv_param as usize) >= 0x10000
+    {
+        let sz = ui_param as usize;
+        if sz >= NCM_MIN_BYTES || sz == 0 {
+            let write_len = if sz == 0 { NCM_MIN_BYTES } else { sz.min(504) };
+            let out = std::slice::from_raw_parts_mut(pv_param.cast::<u8>(), write_len);
+            out.fill(0);
+            let cb_size = (write_len as u32).to_le_bytes();
+            out[0..4].copy_from_slice(&cb_size);
+            // Default border/scroll/caption metrics matching Windows 10 defaults.
+            out[4..8].copy_from_slice(&1i32.to_le_bytes()); // iBorderWidth
+            out[8..12].copy_from_slice(&17i32.to_le_bytes()); // iScrollWidth
+            out[12..16].copy_from_slice(&17i32.to_le_bytes()); // iScrollHeight
+            out[16..20].copy_from_slice(&36i32.to_le_bytes()); // iCaptionWidth
+            out[20..24].copy_from_slice(&22i32.to_le_bytes()); // iCaptionHeight
+            out[116..120].copy_from_slice(&22i32.to_le_bytes()); // iSmCaptionWidth
+            out[120..124].copy_from_slice(&22i32.to_le_bytes()); // iSmCaptionHeight
+            out[216..220].copy_from_slice(&19i32.to_le_bytes()); // iMenuWidth
+            out[220..224].copy_from_slice(&19i32.to_le_bytes()); // iMenuHeight
+            let face_u16: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            for lf_off in [24usize, 124, 224, 316, 408] {
+                if lf_off + 92 <= write_len {
+                    out[lf_off..lf_off + 4].copy_from_slice(&(-12i32).to_le_bytes()); // lfHeight
+                    out[lf_off + 16..lf_off + 20].copy_from_slice(&400i32.to_le_bytes()); // lfWeight
+                    let fn_off = lf_off + 28;
+                    for (i, ch) in face_u16.iter().enumerate() {
+                        let b = ch.to_le_bytes();
+                        out[fn_off + i * 2..fn_off + i * 2 + 2].copy_from_slice(&b);
+                    }
+                }
+            }
+            if write_len >= 504 {
+                out[500..504].copy_from_slice(&4i32.to_le_bytes()); // iPaddedBorderWidth
+            }
+            set_last_error(0);
+            return 1;
+        }
+    }
+    hle_system_parameters_info_w(ui_action, ui_param, pv_param, f_win_ini)
 }
 
 unsafe extern "win64" fn hle_try_submit_threadpool_callback_with_teb(
@@ -3665,6 +3714,30 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "EnumThreadWindows"),
     ("user32.dll", "GetPhysicalCursorPos"),
     ("user32.dll", "WindowFromPhysicalPoint"),
+    ("user32.dll", "RegisterPowerSettingNotification"),
+    ("user32.dll", "UnregisterPowerSettingNotification"),
+    ("user32.dll", "CallWindowProcA"),
+    ("kernel32.dll", "GetLongPathNameA"),
+    ("cfgmgr32.dll", "CM_Get_Device_ID_Size"),
+    ("gdiplus.dll", "GdiplusStartup"),
+    ("gdiplus.dll", "GdiplusShutdown"),
+    ("gdiplus.dll", "GdipCreateBitmapFromStream"),
+    ("gdiplus.dll", "GdipGetImageThumbnail"),
+    ("gdiplus.dll", "GdipDisposeImage"),
+    ("gdiplus.dll", "GdipCreateHBITMAPFromBitmap"),
+    ("iphlpapi.dll", "NotifyUnicastIpAddressChange"),
+    ("iphlpapi.dll", "NotifyRouteChange2"),
+    ("winhttp.dll", "WinHttpGetProxyForUrl"),
+    ("shell32.dll", "ILFree"),
+    ("advapi32.dll", "RegSetValueW"),
+    ("kernel32.dll", "DiscardVirtualMemory"),
+    ("ole32.dll", "CoRegisterClassObject"),
+    ("user32.dll", "GetWindowInfo"),
+    ("user32.dll", "TranslateAcceleratorW"),
+    ("user32.dll", "GetAwarenessFromDpiAwarenessContext"),
+    ("user32.dll", "GetThreadDpiAwarenessContext"),
+    ("user32.dll", "SetThreadDpiAwarenessContext"),
+    ("user32.dll", "GetIconInfo"),
     ("msimg32.dll", "AlphaBlend"),
     ("mmdevapi.dll", "ActivateAudioInterfaceAsync"),
     ("d3d11.dll", "D3D11CreateDevice"),

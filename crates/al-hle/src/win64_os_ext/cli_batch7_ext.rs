@@ -1295,6 +1295,56 @@ cli7_abi_fn!(pub hle_notify_ip_interface_change(
     ERROR_SUCCESS
 });
 
+cli7_abi_fn!(pub hle_notify_unicast_ip_address_change(
+    _family: u16,
+    _callback: *const c_void,
+    _caller_context: *const c_void,
+    _initial_notification: u8,
+    notification_handle: *mut *mut c_void,
+) -> u32 {
+    let st = &default_os_ext().cli_batch7_ext;
+    st.record_call(
+        IPHLPAPI_DLL,
+        "NotifyUnicastIpAddressChange",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(notification_handle) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let h = MIB_NOTIFY_HANDLE_BASE + st.next_handle.fetch_add(1, Ordering::Relaxed);
+    st.mib_notifies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h);
+    unsafe { ptr::write_unaligned(notification_handle, h as *mut c_void) };
+    ERROR_SUCCESS
+});
+
+cli7_abi_fn!(pub hle_notify_route_change2(
+    _family: u16,
+    _callback: *const c_void,
+    _caller_context: *const c_void,
+    _initial_notification: u8,
+    notification_handle: *mut *mut c_void,
+) -> u32 {
+    let st = &default_os_ext().cli_batch7_ext;
+    st.record_call(
+        IPHLPAPI_DLL,
+        "NotifyRouteChange2",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(notification_handle) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let h = MIB_NOTIFY_HANDLE_BASE + st.next_handle.fetch_add(1, Ordering::Relaxed);
+    st.mib_notifies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h);
+    unsafe { ptr::write_unaligned(notification_handle, h as *mut c_void) };
+    ERROR_SUCCESS
+});
+
 cli7_abi_fn!(pub hle_cancel_mib_change_notify2(notification_handle: *mut c_void) -> u32 {
     let st = &default_os_ext().cli_batch7_ext;
     st.record_call(
@@ -4422,6 +4472,8 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "ConvertInterfaceLuidToNameW"
             | "GetBestRoute2"
             | "NotifyIpInterfaceChange"
+            | "NotifyUnicastIpAddressChange"
+            | "NotifyRouteChange2"
             | "if_indextoname",
         )
         | (
@@ -4600,6 +4652,10 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (IPHLPAPI_DLL, "NotifyIpInterfaceChange") => {
             hle_notify_ip_interface_change as *const () as usize
         }
+        (IPHLPAPI_DLL, "NotifyUnicastIpAddressChange") => {
+            hle_notify_unicast_ip_address_change as *const () as usize
+        }
+        (IPHLPAPI_DLL, "NotifyRouteChange2") => hle_notify_route_change2 as *const () as usize,
         (IPHLPAPI_DLL, "if_indextoname") => hle_if_indextoname as *const () as usize,
 
         (USER32_DLL, "CharToOemA") => hle_char_to_oem_a as *const () as usize,
