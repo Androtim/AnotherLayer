@@ -2,9 +2,10 @@
 //! and Vulkan `VkPipelineCache` integration.
 
 use super::descriptors::{
-    extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
-    extract_texel_buffer_bindings_into, validate_spirv_declared_bindings, CompiledPsoSetLayout,
-    DescriptorArrayLen, StorageImageScalarKind,
+    extract_descriptor_array_counts_into, extract_spirv_entry_point_name,
+    extract_storage_image_kinds_into, extract_texel_buffer_bindings_into,
+    validate_spirv_declared_bindings, CompiledPsoSetLayout, DescriptorArrayLen,
+    StorageImageScalarKind,
 };
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_logic_op_to_vk,
@@ -650,7 +651,7 @@ fn compile_graphics_pipeline_raw(
         (info as *const VkSpecializationInfo).cast::<c_void>()
     });
     let entry = b"main\0";
-    let (stages, is_mesh) = build_graphics_pipeline_stages(
+    let (mut stages, is_mesh) = build_graphics_pipeline_stages(
         entry,
         vs_mod,
         hs_mod,
@@ -661,6 +662,43 @@ fn compile_graphics_pipeline_raw(
         ps_mod,
         ps_spec_ptr,
     );
+    // Direct HLSL->SPIR-V 1.5 stages (ms_6_x, as_6_x, etc.) keep their original HLSL entrypoint
+    // name in OpEntryPoint rather than renaming to "main". Keep the CStrings alive across the
+    // vkCreateGraphicsPipelines call.
+    let stage_entry_names: Vec<std::ffi::CString> = stages
+        .iter()
+        .map(|s| match s.stage {
+            VK_SHADER_STAGE_VERTEX_BIT => extract_spirv_entry_point_name(&spec.vs_spirv, Some(0)),
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT => ext.hull_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(1)),
+            ),
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT => ext.domain_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(2)),
+            ),
+            VK_SHADER_STAGE_GEOMETRY_BIT => spec.gs_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(3)),
+            ),
+            VK_SHADER_STAGE_FRAGMENT_BIT => spec.ps_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(4)),
+            ),
+            super::ffi::VK_SHADER_STAGE_TASK_BIT_EXT => spec.as_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(5364)),
+            ),
+            super::ffi::VK_SHADER_STAGE_MESH_BIT_EXT => spec.ms_spirv.as_deref().map_or_else(
+                || std::ffi::CString::from(c"main"),
+                |w| extract_spirv_entry_point_name(w, Some(5365)),
+            ),
+            _ => std::ffi::CString::from(c"main"),
+        })
+        .collect();
+    for (stage, name) in stages.iter_mut().zip(stage_entry_names.iter()) {
+        stage.p_name = name.as_ptr().cast();
+    }
     let has_tess = !is_mesh && (hs_mod.is_some() || ds_mod.is_some());
 
     let (binding_descs, attr_descs) =

@@ -268,6 +268,54 @@ impl DescriptorArrayLen {
     }
 }
 
+/// Scans a SPIR-V module for its `OpEntryPoint` name as a null-terminated `CString`.
+///
+/// Prefers an entry point matching `expected_exec_model` when supplied; otherwise falls back
+/// to the first `OpEntryPoint` string, and finally `"main"` if the module is empty or malformed.
+pub(super) fn extract_spirv_entry_point_name(
+    spirv: &[u32],
+    expected_exec_model: Option<u32>,
+) -> std::ffi::CString {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return std::ffi::CString::from(c"main");
+    }
+    let mut first: Option<std::ffi::CString> = None;
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > spirv.len() - idx {
+            break;
+        }
+        // OpEntryPoint (15): [exec_model, entry_fn_id, name_words..., interface_ids...]
+        if op == 15 && wc >= 4 {
+            let model = spirv[idx + 1];
+            let mut bytes = Vec::with_capacity((wc - 3) * 4);
+            for &w in &spirv[idx + 3..idx + wc] {
+                let le = w.to_le_bytes();
+                if let Some(nul) = le.iter().position(|&b| b == 0) {
+                    bytes.extend_from_slice(&le[..nul]);
+                    break;
+                }
+                bytes.extend_from_slice(&le);
+            }
+            if !bytes.is_empty() {
+                if let Ok(cs) = std::ffi::CString::new(bytes) {
+                    if expected_exec_model == Some(model) {
+                        return cs;
+                    }
+                    if first.is_none() {
+                        first = Some(cs);
+                    }
+                }
+            }
+        }
+        idx += wc;
+    }
+    first.unwrap_or_else(|| std::ffi::CString::from(c"main"))
+}
+
 /// Scans a SPIR-V module for Set 0 `OpTypeImage Dim=Buffer` bindings (scalar or array)
 /// and records `spirv_binding -> is_storage_texel_buffer` (`true` for `Sampled=2`, `false` for
 /// `Sampled=1`). This lets layout creation choose `UNIFORM_TEXEL_BUFFER` /

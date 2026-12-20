@@ -4,9 +4,9 @@
 
 use super::barriers::{direct_global_rw_stage_mask, transition_image_layout_for_queue};
 use super::descriptors::{
-    extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
-    extract_texel_buffer_bindings_into, for_each_storage_image_id, CompiledPsoSetLayout,
-    DescriptorArrayLen, DescriptorWriteScratch,
+    extract_descriptor_array_counts_into, extract_spirv_entry_point_name,
+    extract_storage_image_kinds_into, extract_texel_buffer_bindings_into,
+    for_each_storage_image_id, CompiledPsoSetLayout, DescriptorArrayLen, DescriptorWriteScratch,
 };
 use super::ffi::{
     VK_ACCESS_SHADER_READ_BIT,
@@ -439,6 +439,17 @@ fn rt_stage_to_vk(stage: D3d12ExecRtShaderStage) -> VkFlags {
         D3d12ExecRtShaderStage::Miss => VK_SHADER_STAGE_MISS_BIT_KHR,
         D3d12ExecRtShaderStage::Intersection => VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
         D3d12ExecRtShaderStage::Callable => VK_SHADER_STAGE_CALLABLE_BIT_KHR,
+    }
+}
+
+fn rt_stage_to_spv_exec_model(stage: D3d12ExecRtShaderStage) -> u32 {
+    match stage {
+        D3d12ExecRtShaderStage::RayGeneration => 5313,
+        D3d12ExecRtShaderStage::Intersection => 5314,
+        D3d12ExecRtShaderStage::AnyHit => 5315,
+        D3d12ExecRtShaderStage::ClosestHit => 5316,
+        D3d12ExecRtShaderStage::Miss => 5317,
+        D3d12ExecRtShaderStage::Callable => 5318,
     }
 }
 
@@ -1354,11 +1365,16 @@ impl D3d12VkExecutor {
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mut shader_modules: Vec<VkShaderModule> = Vec::with_capacity(spec.shaders.len());
+        let mut stage_entry_names: Vec<std::ffi::CString> = Vec::with_capacity(spec.shaders.len());
         let mut stages: Vec<VkPipelineShaderStageCreateInfo> =
             Vec::with_capacity(spec.shaders.len());
 
         for s in &spec.shaders {
             let remapped = layout.remap_spirv(&s.spirv);
+            let entry_name = extract_spirv_entry_point_name(
+                &remapped,
+                Some(rt_stage_to_spv_exec_model(s.stage)),
+            );
             let sm_ci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
                 p_next: ptr::null(),
@@ -1385,6 +1401,8 @@ impl D3d12VkExecutor {
                     ),
                 ));
             }
+            let p_name = entry_name.as_ptr().cast();
+            stage_entry_names.push(entry_name);
             shader_modules.push(sm);
             stages.push(VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
@@ -1392,10 +1410,11 @@ impl D3d12VkExecutor {
                 flags: 0,
                 stage: rt_stage_to_vk(s.stage),
                 module: sm,
-                p_name: c"main".as_ptr().cast(),
+                p_name,
                 p_specialization_info: ptr::null(),
             });
         }
+        let _keep_entry_names = &stage_entry_names;
 
         let mut groups: Vec<VkRayTracingShaderGroupCreateInfoKHR> =
             Vec::with_capacity(group_descs.len());
