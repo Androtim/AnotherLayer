@@ -108,12 +108,17 @@ fn splice_lines(src: &str) -> Vec<String> {
     while i < raw_lines.len() {
         let mut combined = raw_lines[i].to_owned();
         let mut extra_blank = 0usize;
-        while combined.ends_with('\\') && i + 1 < raw_lines.len() {
-            combined.pop();
-            i += 1;
-            combined.push(' ');
-            combined.push_str(raw_lines[i]);
-            extra_blank += 1;
+        while i + 1 < raw_lines.len() {
+            let trimmed_len = combined.trim_end_matches([' ', '\t']).len();
+            if trimmed_len > 0 && combined.as_bytes()[trimmed_len - 1] == b'\\' {
+                combined.truncate(trimmed_len - 1);
+                i += 1;
+                combined.push(' ');
+                combined.push_str(raw_lines[i]);
+                extra_blank += 1;
+            } else {
+                break;
+            }
         }
         out.push(combined);
         for _ in 0..extra_blank {
@@ -275,8 +280,13 @@ fn expand_macros_inner(
                                             budget,
                                         )?);
                                     }
-                                    let substituted =
-                                        substitute_fn_macro(params, body, &expanded_args, *budget)?;
+                                    let substituted = substitute_fn_macro(
+                                        params,
+                                        body,
+                                        &args,
+                                        &expanded_args,
+                                        *budget,
+                                    )?;
                                     let mut next_disabled = disabled.clone();
                                     next_disabled.insert(ident.to_owned());
                                     let expanded = expand_macros_inner(
@@ -357,19 +367,51 @@ fn parse_macro_call_args(text: &str, start: usize) -> Option<(Vec<String>, usize
 fn substitute_fn_macro(
     params: &[String],
     body: &str,
-    args: &[String],
+    raw_args: &[String],
+    expanded_args: &[String],
     max_bytes: usize,
 ) -> Result<String, &'static str> {
-    let mut param_map = BTreeMap::new();
+    let mut raw_map = BTreeMap::new();
+    let mut exp_map = BTreeMap::new();
     for (idx, name) in params.iter().enumerate() {
-        let val = args.get(idx).map(String::as_str).unwrap_or("");
-        param_map.insert(name.as_str(), val);
+        let rval = raw_args.get(idx).map(String::as_str).unwrap_or("");
+        let eval = expanded_args.get(idx).map(String::as_str).unwrap_or("");
+        raw_map.insert(name.as_str(), rval);
+        exp_map.insert(name.as_str(), eval);
+    }
+
+    // Tokenize body into alternating chunks preserving whitespace/punctuation so `##`
+    // can paste adjacent operands (using raw unexpanded args per C99 6.10.3.3) and
+    // `#param` stringizes raw args.
+    #[derive(Clone)]
+    struct Seg {
+        text: String,
+        is_ws: bool,
+        is_hash_hash: bool,
+        is_hash: bool,
+        is_ident: bool,
     }
     let bytes = body.as_bytes();
-    let mut out = String::with_capacity(body.len().min(max_bytes));
+    let mut segs: Vec<Seg> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'"' {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            segs.push(Seg {
+                text: body[start..i].to_owned(),
+                is_ws: true,
+                is_hash_hash: false,
+                is_hash: false,
+                is_ident: false,
+            });
+            continue;
+        }
+        if b == b'"' {
             let start = i;
             i += 1;
             while i < bytes.len() {
@@ -383,31 +425,192 @@ fn substitute_fn_macro(
                 }
                 i += 1;
             }
-            if out.len().saturating_add(i - start) > max_bytes {
-                return Err("macro expansion output exceeded safety limit");
-            }
-            out.push_str(&body[start..i]);
+            segs.push(Seg {
+                text: body[start..i].to_owned(),
+                is_ws: false,
+                is_hash_hash: false,
+                is_hash: false,
+                is_ident: false,
+            });
             continue;
         }
-        if is_ident_start(bytes[i]) {
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+            segs.push(Seg {
+                text: "##".to_owned(),
+                is_ws: false,
+                is_hash_hash: true,
+                is_hash: false,
+                is_ident: false,
+            });
+            i += 2;
+            continue;
+        }
+        if b == b'#' {
+            segs.push(Seg {
+                text: "#".to_owned(),
+                is_ws: false,
+                is_hash_hash: false,
+                is_hash: true,
+                is_ident: false,
+            });
+            i += 1;
+            continue;
+        }
+        if is_ident_start(b) {
             let start = i;
             i += 1;
             while i < bytes.len() && is_ident_cont(bytes[i]) {
                 i += 1;
             }
-            let ident = &body[start..i];
-            let chunk = param_map.get(ident).copied().unwrap_or(ident);
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err("macro expansion output exceeded safety limit");
-            }
-            out.push_str(chunk);
+            segs.push(Seg {
+                text: body[start..i].to_owned(),
+                is_ws: false,
+                is_hash_hash: false,
+                is_hash: false,
+                is_ident: true,
+            });
             continue;
         }
-        if out.len() >= max_bytes {
+        let start = i;
+        let ch_len = body[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+        segs.push(Seg {
+            text: body[start..i].to_owned(),
+            is_ws: false,
+            is_hash_hash: false,
+            is_hash: false,
+            is_ident: false,
+        });
+    }
+
+    let push_checked = |out: &mut String, s: &str| -> Result<(), &'static str> {
+        if out.len().saturating_add(s.len()) > max_bytes {
             return Err("macro expansion output exceeded safety limit");
         }
-        out.push(bytes[i] as char);
-        i += 1;
+        out.push_str(s);
+        Ok(())
+    };
+
+    let has_hash_hash = segs.iter().any(|s| s.is_hash_hash);
+    let mut out = String::with_capacity(body.len().min(max_bytes));
+    if !has_hash_hash && !segs.iter().any(|s| s.is_hash) {
+        for seg in &segs {
+            let chunk = if seg.is_ident {
+                exp_map
+                    .get(seg.text.as_str())
+                    .copied()
+                    .unwrap_or(seg.text.as_str())
+            } else {
+                seg.text.as_str()
+            };
+            push_checked(&mut out, chunk)?;
+        }
+        return Ok(out);
+    }
+
+    let next_non_ws = |from: usize| -> Option<usize> {
+        let mut k = from;
+        while k < segs.len() {
+            if !segs[k].is_ws {
+                return Some(k);
+            }
+            k += 1;
+        }
+        None
+    };
+
+    let mut idx = 0usize;
+    let mut pending_ws = String::new();
+    let mut prev_emitted_pasted = false;
+    while idx < segs.len() {
+        let seg = &segs[idx];
+        if seg.is_ws {
+            if prev_emitted_pasted {
+                // Hold whitespace until we see whether `##` follows.
+                pending_ws.push_str(&seg.text);
+            } else if next_non_ws(idx + 1).is_some_and(|n| segs[n].is_hash_hash) {
+                // Drop whitespace immediately before `##`.
+            } else {
+                push_checked(&mut out, &seg.text)?;
+            }
+            idx += 1;
+            continue;
+        }
+        if seg.is_hash_hash {
+            pending_ws.clear();
+            let rhs_idx = next_non_ws(idx + 1);
+            if let Some(ri) = rhs_idx {
+                let rseg = &segs[ri];
+                let rchunk = if rseg.is_ident {
+                    raw_map
+                        .get(rseg.text.as_str())
+                        .copied()
+                        .unwrap_or(rseg.text.as_str())
+                } else {
+                    rseg.text.as_str()
+                };
+                push_checked(&mut out, rchunk)?;
+                idx = ri + 1;
+                prev_emitted_pasted = true;
+            } else {
+                idx += 1;
+                prev_emitted_pasted = false;
+            }
+            continue;
+        }
+        if !pending_ws.is_empty() {
+            push_checked(&mut out, &pending_ws)?;
+            pending_ws.clear();
+        }
+        prev_emitted_pasted = false;
+        if seg.is_hash {
+            if let Some(ri) = next_non_ws(idx + 1) {
+                let rseg = &segs[ri];
+                if rseg.is_ident {
+                    if let Some(&rval) = raw_map.get(rseg.text.as_str()) {
+                        push_checked(&mut out, "\"")?;
+                        for ch in rval.chars() {
+                            match ch {
+                                '\\' => push_checked(&mut out, "\\\\")?,
+                                '"' => push_checked(&mut out, "\\\"")?,
+                                _ => {
+                                    let mut buf = [0u8; 4];
+                                    push_checked(&mut out, ch.encode_utf8(&mut buf))?;
+                                }
+                            }
+                        }
+                        push_checked(&mut out, "\"")?;
+                        idx = ri + 1;
+                        continue;
+                    }
+                }
+            }
+            push_checked(&mut out, "#")?;
+            idx += 1;
+            continue;
+        }
+        if seg.is_ident {
+            let adj_paste = next_non_ws(idx + 1).is_some_and(|n| segs[n].is_hash_hash);
+            let chunk = if adj_paste {
+                raw_map
+                    .get(seg.text.as_str())
+                    .copied()
+                    .unwrap_or(seg.text.as_str())
+            } else {
+                exp_map
+                    .get(seg.text.as_str())
+                    .copied()
+                    .unwrap_or(seg.text.as_str())
+            };
+            push_checked(&mut out, chunk)?;
+            prev_emitted_pasted = adj_paste;
+        } else {
+            push_checked(&mut out, &seg.text)?;
+        }
+        idx += 1;
+    }
+    if !pending_ws.is_empty() {
+        push_checked(&mut out, &pending_ws)?;
     }
     Ok(out)
 }
@@ -439,7 +642,7 @@ fn tokenize_pp_expr(s: &str) -> Vec<PpTok> {
                 while i < b.len() && b[i].is_ascii_hexdigit() {
                     i += 1;
                 }
-                let val = i64::from_str_radix(&s[start + 2..i], 16).unwrap_or(0);
+                let val = u64::from_str_radix(&s[start + 2..i], 16).unwrap_or(0) as i64;
                 while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                     i += 1;
                 }
@@ -787,6 +990,52 @@ fn parse_define_directive(rest: &str) -> Option<(String, MacroDef)> {
     Some((name, MacroDef::Object(body)))
 }
 
+fn has_unclosed_fn_macro_call(text: &str, macros: &BTreeMap<String, MacroDef>) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            if matches!(macros.get(ident), Some(MacroDef::Function { .. })) {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && bytes[j] == b'('
+                    && parse_macro_call_args(text, j + 1).is_none()
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn preprocess(
     source: &str,
     source_name: &str,
@@ -808,7 +1057,9 @@ pub(crate) fn preprocess(
     let mut cond_stack: Vec<CondFrame> = Vec::new();
     let mut out = String::with_capacity(stripped.len());
 
-    for (idx, line_str) in lines.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line_str = &lines[idx];
         let line_no = idx + 1;
         let parent_active = cond_stack.last().map_or(true, |f| f.active);
         let trimmed = line_str.trim_start();
@@ -952,7 +1203,16 @@ pub(crate) fn preprocess(
                         macros.remove(sym);
                     }
                 }
-                "pragma" | "line" | "" => {}
+                "error" if parent_active => {
+                    return Err(HlslCompileError::new(
+                        source_name,
+                        line_no,
+                        1,
+                        "X3000",
+                        format!("#error {}", rest.trim()),
+                    ));
+                }
+                "pragma" | "line" | "warning" | "" => {}
                 "include" if parent_active => {
                     return Err(HlslCompileError::new(
                         source_name,
@@ -974,15 +1234,36 @@ pub(crate) fn preprocess(
                 }
             }
             out.push('\n');
+            idx += 1;
             continue;
         }
 
         if parent_active {
-            let expanded = expand_macros(line_str, &macros, &BTreeSet::new(), false)
+            // Support multi-line function-like macro invocations while preserving line numbers.
+            let mut combined = line_str.clone();
+            let mut consumed_extra = 0usize;
+            while consumed_extra < 64
+                && has_unclosed_fn_macro_call(&combined, &macros)
+                && idx + consumed_extra + 1 < lines.len()
+            {
+                let next_line = &lines[idx + consumed_extra + 1];
+                if next_line.trim_start().starts_with('#') {
+                    break;
+                }
+                consumed_extra += 1;
+                combined.push(' ');
+                combined.push_str(next_line);
+            }
+            let expanded = expand_macros(&combined, &macros, &BTreeSet::new(), false)
                 .map_err(|msg| HlslCompileError::new(source_name, line_no, 1, "X3000", msg))?;
             out.push_str(&expanded);
+            for _ in 0..consumed_extra {
+                out.push('\n');
+            }
+            idx += consumed_extra;
         }
         out.push('\n');
+        idx += 1;
     }
 
     if !cond_stack.is_empty() {

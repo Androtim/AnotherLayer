@@ -129,6 +129,7 @@ pub(crate) struct FieldDecl {
     pub name: String,
     pub array_len: Option<usize>,
     pub semantic: Option<Semantic>,
+    pub packoffset: Option<(u32, u8)>,
     pub interp: InterpMode,
     pub _span: Span,
 }
@@ -343,6 +344,7 @@ pub(crate) enum ExprKind {
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
     Assign(AssignOp, Box<Expr>, Box<Expr>),
+    Comma(Vec<Expr>),
 }
 
 #[derive(Debug, Clone)]

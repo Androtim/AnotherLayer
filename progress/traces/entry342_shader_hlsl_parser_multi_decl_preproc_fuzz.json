@@ -1,0 +1,79 @@
+{
+  "entry": 342,
+  "milestone": "Phase 2",
+  "title": "Fix HLSL comma-separated multi-declarations, comma expressions, aggregate/zero brace initializers, preprocessor token pasting/multi-line calls, missing math intrinsics, and add 2,600 deterministic fuzz cases",
+  "branch": "entry342-shader-hlsl-parser-multi-decl-preproc-fuzz",
+  "base_commit": "5bf86f6",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry342_shader_hlsl_parser_multi_decl_preproc_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs, ast.rs, lower.rs",
+      "area": "Comma-Separated Declarations, Unsized Arrays, Packoffset, and Forward Declarations",
+      "issue": "Top-level GlobalVar declarations, Resource declarations, and struct/cbuffer field lists rejected comma-separated declarators with error X3000: expected ';', found 'Comma' (unblocking Koma-0.11.5 past Entry #336). parse_var_decl_core rejected local static/groupshared/extern qualifiers; unsized arrays with brace initializers (float w[] = { ... }) failed to parse; cbuffer packoffset(cN[.xyzw]) failed; forward function declarations ending in ';' and typedef constructors failed.",
+      "fix": "Added multi-declarator parsing loops for globals (static const, groupshared, extern), resources, and struct/cbuffer fields (while keeping per-declarator semantic validation strict, e.g. X3502 on missing semantics). Added constant tracking across multi-declarator static const ints (A = 2, B = A + 2). Added unsized array length inference from InitList, cbuffer packoffset(cN[.xyzw]) parsing and layout honoring (tracking max_vec4), forward function declaration skipping with unnamed parameter support, local static/groupshared/extern qualifier handling, and typedef constructor resolution in parse_primary."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, parser.rs, lower.rs",
+      "area": "Comma Expressions",
+      "issue": "parse_expr jumped straight to parse_assign, rejecting comma expressions in for-loop init/update clauses (for (int i = 0, j = 10; i < 4; i++, j--)), general expression statements, parenthesized expressions, array subscripts, and ternary true branches.",
+      "fix": "Added ExprKind::Comma(Vec<Expr>), parsed comma-separated assignment-expressions in parse_expr while keeping separator-delimited call sites (args, attrs, InitList, array dims, case) on parse_assign, and updated eval_expr (left-to-right, freeing intermediates, returning last), eval_const_i64_with, expr_has_call_or_mem, collect_expr_idents, expr_mutates_var, and subst_ident_expr."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "Aggregate / Zero / Brace Initializers and Scalar Constructor Safety",
+      "issue": "eval_init only supported InitList for arrays and structs directly by index, failing on scalars, vectors, matrices, empty {}, and flat/nested brace lists (e.g., float4 v = { 1, 2, 3, 4 }, float2x2 m = { 1, 0, 0, 1 }, float2 a[2] = { 1, 2, 3, 4 }). cast_val did not support scalar-to-matrix broadcast. eval_construct panicked with unreachable!() when a vector was passed to a scalar constructor like float(float2(1, 2)).",
+      "fix": "Replaced eval_init InitList handling with an InitCursor supporting empty {}, scalar, vector, matrix (row-major order), array (including 2D), and struct initializers in both flat and nested brace forms with partial zero-padding and proper temporary freeing. Added scalar-to-matrix broadcast in cast_val. Fixed eval_construct scalar path to handle multi-component inputs cleanly without panicking."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/preproc.rs",
+      "area": "Preprocessor Line Continuations, Token Pasting, Multi-Line Calls, and UTF-8 Safety",
+      "issue": "substitute_fn_macro lacked ## token pasting and #param stringizing, and initially sliced single bytes on non-ASCII characters (caught by entry333_deterministic_3200_dxil_dxbc_hlsl_fuzz). splice_lines did not tolerate trailing spaces/tabs before backslash continuations. Multi-line function-like macro invocations failed to expand. Hex literals above i64::MAX in #if collapsed to 0. #error and #warning were not handled explicitly.",
+      "fix": "Added ## token pasting (using raw unexpanded adjacent operands per C99 6.10.3.3, including chained pastes and empty args) and #param stringizing with UTF-8 char-boundary safety (char::len_utf8). Added trailing space/tab tolerance before line continuation backslashes, multi-line function-like macro invocation joining (capped at 64 lines, preserving line numbers), u64-backed hex literal parsing in #if, explicit #error diagnostic (X3000), and #warning ignoring."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "Missing HLSL Built-In Intrinsics",
+      "issue": "modf, faceforward, and determinant were missing from intrinsics.rs.",
+      "fix": "Added modf(x, out ip) using OP_ROUND_Z + OP_ADD with typed lvalue writeback (rejecting UAV texels cleanly), faceforward(n, i, ng) using emit_dot + OP_LT + OP_MOVC, and determinant(m) for 1x1, 2x2, 3x3, and 4x4 square matrices."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "breakdown": {
+      "valid_multi_decl_comma_brace_cf_and_builtins": 700,
+      "preprocessor_conditionals_paste_multiline_and_continuations": 650,
+      "structural_mutation_comma_brace_cast_packoffset": 650,
+      "raw_token_literal_operator_fuzz": 600
+    },
+    "targeted_new_tests": [
+      "entry342_multi_decls_globals_fields_resources_and_typedefs",
+      "entry342_groupshared_multi_decl_compute",
+      "entry342_comma_expressions_and_for_loops",
+      "entry342_brace_and_cast_zero_initializers",
+      "entry342_preprocessor_conditionals_macros_paste_and_continuations",
+      "entry342_control_flow_and_math_builtins",
+      "entry342_real_world_backend_style_shaders",
+      "entry342_fuzz_2600_deterministic_hlsl_and_preproc"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 285,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "total_passed": 316,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

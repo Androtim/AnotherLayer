@@ -11,6 +11,19 @@ use crate::dxbc::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+struct InitCursor<'a> {
+    elems: &'a [Expr],
+    idx: usize,
+    pending_lanes: Vec<(u32, u8, ScalarTy)>,
+    lane_pos: usize,
+}
+
+impl InitCursor<'_> {
+    fn has_pending_lanes(&self) -> bool {
+        self.lane_pos < self.pending_lanes.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CBufferField {
     pub ty: Ty,
@@ -1163,6 +1176,41 @@ impl<'a> Lowerer<'a> {
                     regs: out_regs,
                 })
             }
+            // Scalar -> Matrix broadcast (HLSL fills every element with the scalar)
+            (
+                Ty::Scalar(es),
+                Ty::Mat {
+                    elem: ts,
+                    rows: tr,
+                    cols: tc,
+                    row_major,
+                },
+            ) => {
+                let tmp = self.alloc_temp();
+                self.convert_reg_vec(*es, val.regs[0], *ts, tmp, 1, span)?;
+                let mask = ((1u32 << u32::from(*tc)) - 1) as u8;
+                let mut out_regs = Vec::with_capacity(usize::from(*tr));
+                for _ in 0..usize::from(*tr) {
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, mask), Op::src_r(tmp, [0, 0, 0, 0])],
+                    );
+                    out_regs.push(dst);
+                }
+                self.free_regs(&[tmp]);
+                Ok(Val {
+                    ty: Ty::Mat {
+                        elem: *ts,
+                        rows: *tr,
+                        cols: *tc,
+                        row_major: *row_major,
+                    },
+                    regs: out_regs,
+                })
+            }
             // Scalar -> Vector broadcast
             (Ty::Scalar(es), Ty::Vec(ts, n)) => {
                 let dst = self.alloc_temp();
@@ -1786,56 +1834,323 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn eval_init(&mut self, ty: &Ty, expr: &Expr) -> Result<Val, HlslCompileError> {
-        match (ty, &expr.kind) {
-            (Ty::Array(elem_ty, len), ExprKind::InitList(elems)) => {
-                let mut regs = Vec::new();
-                for i in 0..*len {
-                    if let Some(el_e) = elems.get(i) {
-                        let v = self.eval_init(elem_ty, el_e)?;
-                        regs.extend_from_slice(&v.regs);
-                    } else {
-                        let zv = self.make_zero_val(elem_ty);
-                        regs.extend_from_slice(&zv.regs);
+        if let ExprKind::InitList(elems) = &expr.kind {
+            if elems.is_empty() {
+                return Ok(self.make_zero_val(ty));
+            }
+            let mut cursor = InitCursor {
+                elems,
+                idx: 0,
+                pending_lanes: Vec::new(),
+                lane_pos: 0,
+            };
+            let res = self.eval_init_from_cursor(ty, &mut cursor, expr.span);
+            // Free any unused pending lane regs cleanly on both success and error.
+            let mut freed = BTreeSet::new();
+            for (r, _, _) in cursor.pending_lanes {
+                if freed.insert(r) {
+                    self.free_regs(&[r]);
+                }
+            }
+            return res;
+        }
+        let v = self.eval_expr(expr)?;
+        let c = self.cast_val(&v, ty, expr.span)?;
+        self.free_val(&v);
+        Ok(c)
+    }
+
+    fn eval_init_from_cursor(
+        &mut self,
+        ty: &Ty,
+        cursor: &mut InitCursor<'_>,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        // Check if next unconsumed item is a nested InitList matching a composite type directly.
+        if !cursor.has_pending_lanes() {
+            if let Some(next_expr) = cursor.elems.get(cursor.idx) {
+                if let ExprKind::InitList(sub) = &next_expr.kind {
+                    if !matches!(ty, Ty::Scalar(_)) {
+                        cursor.idx += 1;
+                        if sub.is_empty() {
+                            return Ok(self.make_zero_val(ty));
+                        }
+                        let mut sub_cursor = InitCursor {
+                            elems: sub,
+                            idx: 0,
+                            pending_lanes: Vec::new(),
+                            lane_pos: 0,
+                        };
+                        let res = self.eval_init_from_cursor(ty, &mut sub_cursor, next_expr.span);
+                        let mut freed = BTreeSet::new();
+                        for (r, _, _) in sub_cursor.pending_lanes {
+                            if freed.insert(r) {
+                                self.free_regs(&[r]);
+                            }
+                        }
+                        return res;
                     }
+                }
+            }
+        }
+
+        match ty {
+            Ty::Scalar(ts) => {
+                let dst = self.alloc_temp();
+                if let Some((sr, sc, es)) = self.init_cursor_next_lane(cursor)? {
+                    let src_v = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(src_v, 0x1), Op::src_r(sr, [sc; 4])],
+                    );
+                    self.convert_reg_vec(es, src_v, *ts, dst, 1, span)?;
+                    self.free_regs(&[src_v]);
+                } else {
+                    self.sm5
+                        .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(0)]);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            Ty::Vec(ts, n) => {
+                let dst = self.alloc_temp();
+                for lane in 0..*n {
+                    if let Some((sr, sc, es)) = self.init_cursor_next_lane(cursor)? {
+                        let tmp_in = self.alloc_temp();
+                        let tmp_out = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(tmp_in, 0x1), Op::src_r(sr, [sc; 4])],
+                        );
+                        self.convert_reg_vec(es, tmp_in, *ts, tmp_out, 1, span)?;
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dst, 1 << lane), Op::src_r(tmp_out, [0; 4])],
+                        );
+                        self.free_regs(&[tmp_in, tmp_out]);
+                    } else {
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(dst, 1 << lane), Op::imm1(0)],
+                        );
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            Ty::Mat {
+                elem: ts,
+                rows,
+                cols,
+                ..
+            } => {
+                // If next element is already a matching Mat value, consume it directly.
+                if !cursor.has_pending_lanes() {
+                    if let Some(el_e) = cursor.elems.get(cursor.idx) {
+                        if !matches!(el_e.kind, ExprKind::InitList(_)) {
+                            let v = self.eval_expr(el_e)?;
+                            cursor.idx += 1;
+                            if matches!(v.ty, Ty::Mat { .. }) {
+                                let c = self.cast_val(&v, ty, el_e.span)?;
+                                self.free_val(&v);
+                                return Ok(c);
+                            }
+                            self.push_val_lanes_to_cursor(&v, cursor);
+                            self.free_val(&v);
+                        }
+                    }
+                }
+                let mut regs = Vec::with_capacity(usize::from(*rows));
+                let row_ty = Ty::Vec(*ts, *cols);
+                for _ in 0..*rows {
+                    let rv = self.eval_init_from_cursor(&row_ty, cursor, span)?;
+                    regs.extend_from_slice(&rv.regs);
                 }
                 Ok(Val {
                     ty: ty.clone(),
                     regs,
                 })
             }
-            (Ty::Struct(sname), ExprKind::InitList(elems)) => {
+            Ty::Array(elem_ty, len) => {
+                let mut regs = Vec::new();
+                for _ in 0..*len {
+                    if !cursor.has_pending_lanes() {
+                        if let Some(el_e) = cursor.elems.get(cursor.idx) {
+                            if !matches!(el_e.kind, ExprKind::InitList(_)) {
+                                let v = self.eval_expr(el_e)?;
+                                cursor.idx += 1;
+                                if &v.ty == elem_ty.as_ref()
+                                    || matches!(
+                                        (&v.ty, elem_ty.as_ref()),
+                                        (Ty::Struct(_), Ty::Struct(_))
+                                            | (Ty::Array(_, _), Ty::Array(_, _))
+                                            | (Ty::Mat { .. }, Ty::Mat { .. })
+                                    )
+                                {
+                                    let c = self.cast_val(&v, elem_ty, el_e.span)?;
+                                    self.free_val(&v);
+                                    regs.extend_from_slice(&c.regs);
+                                    continue;
+                                }
+                                self.push_val_lanes_to_cursor(&v, cursor);
+                                self.free_val(&v);
+                            }
+                        }
+                    }
+                    let ev = self.eval_init_from_cursor(elem_ty, cursor, span)?;
+                    regs.extend_from_slice(&ev.regs);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            Ty::Struct(sname) => {
+                if !cursor.has_pending_lanes() {
+                    if let Some(el_e) = cursor.elems.get(cursor.idx) {
+                        if !matches!(el_e.kind, ExprKind::InitList(_)) {
+                            let v = self.eval_expr(el_e)?;
+                            cursor.idx += 1;
+                            if let Ty::Struct(vs) = &v.ty {
+                                if vs == sname {
+                                    return Ok(v);
+                                }
+                            }
+                            self.push_val_lanes_to_cursor(&v, cursor);
+                            self.free_val(&v);
+                        }
+                    }
+                }
                 let fields = self
                     .structs
                     .get(sname)
-                    .ok_or_else(|| self.err(expr.span, "X3000", "unknown struct"))?
+                    .ok_or_else(|| self.err(span, "X3000", "unknown struct"))?
                     .fields
                     .clone();
                 let mut regs = Vec::new();
-                for (i, f) in fields.iter().enumerate() {
+                for f in &fields {
                     let fty = if let Some(n) = f.array_len {
                         Ty::Array(Box::new(f.ty.clone()), n)
                     } else {
                         f.ty.clone()
                     };
-                    if let Some(el_e) = elems.get(i) {
-                        let v = self.eval_init(&fty, el_e)?;
-                        regs.extend_from_slice(&v.regs);
-                    } else {
-                        let zv = self.make_zero_val(&fty);
-                        regs.extend_from_slice(&zv.regs);
-                    }
+                    let fv = self.eval_init_from_cursor(&fty, cursor, span)?;
+                    regs.extend_from_slice(&fv.regs);
                 }
                 Ok(Val {
                     ty: ty.clone(),
                     regs,
                 })
             }
-            _ => {
-                let v = self.eval_expr(expr)?;
-                let c = self.cast_val(&v, ty, expr.span)?;
-                self.free_val(&v);
-                Ok(c)
+            _ => Ok(self.make_zero_val(ty)),
+        }
+    }
+
+    fn push_val_lanes_to_cursor(&mut self, v: &Val, cursor: &mut InitCursor<'_>) {
+        // Clone values into fresh temps owned by the cursor so caller can safely free `v`.
+        let copy_reg = |this: &mut Self, sr: u32, mask: u8| -> u32 {
+            let tr = this.alloc_temp();
+            this.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(tr, mask), Op::src_r(sr, [0, 1, 2, 3])],
+            );
+            tr
+        };
+        match &v.ty {
+            Ty::Scalar(s) => {
+                let tr = copy_reg(self, v.regs[0], 0x1);
+                cursor.pending_lanes.push((tr, 0, *s));
             }
+            Ty::Vec(s, n) => {
+                let tr = copy_reg(self, v.regs[0], ((1u32 << u32::from(*n)) - 1) as u8);
+                for c in 0..*n {
+                    cursor.pending_lanes.push((tr, c, *s));
+                }
+            }
+            Ty::Mat {
+                elem: s,
+                rows,
+                cols,
+                ..
+            } => {
+                let mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                for &vr in v.regs.iter().take(usize::from(*rows)) {
+                    let tr = copy_reg(self, vr, mask);
+                    for c in 0..*cols {
+                        cursor.pending_lanes.push((tr, c, *s));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn init_cursor_next_lane(
+        &mut self,
+        cursor: &mut InitCursor<'_>,
+    ) -> Result<Option<(u32, u8, ScalarTy)>, HlslCompileError> {
+        loop {
+            if cursor.lane_pos < cursor.pending_lanes.len() {
+                let item = cursor.pending_lanes[cursor.lane_pos];
+                cursor.lane_pos += 1;
+                return Ok(Some(item));
+            }
+            if !cursor.pending_lanes.is_empty() {
+                let mut freed = BTreeSet::new();
+                for (r, _, _) in cursor.pending_lanes.drain(..) {
+                    if freed.insert(r) {
+                        self.free_regs(&[r]);
+                    }
+                }
+                cursor.lane_pos = 0;
+            }
+            let Some(next_expr) = cursor.elems.get(cursor.idx) else {
+                return Ok(None);
+            };
+            cursor.idx += 1;
+            if let ExprKind::InitList(sub) = &next_expr.kind {
+                // Flatten nested braces when encountered in scalar/vector stream position.
+                let mut sub_cursor = InitCursor {
+                    elems: sub,
+                    idx: 0,
+                    pending_lanes: Vec::new(),
+                    lane_pos: 0,
+                };
+                while let Some(lane) = self.init_cursor_next_lane(&mut sub_cursor)? {
+                    let tr = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(tr, 0x1), Op::src_r(lane.0, [lane.1; 4])],
+                    );
+                    cursor.pending_lanes.push((tr, 0, lane.2));
+                }
+                let mut freed = BTreeSet::new();
+                for (r, _, _) in sub_cursor.pending_lanes {
+                    if freed.insert(r) {
+                        self.free_regs(&[r]);
+                    }
+                }
+                continue;
+            }
+            let v = self.eval_expr(next_expr)?;
+            self.push_val_lanes_to_cursor(&v, cursor);
+            self.free_val(&v);
         }
     }
 
@@ -1981,6 +2296,18 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary(op, lhs, rhs) => self.eval_binary(*op, lhs, rhs, expr.span),
             ExprKind::Ternary(cond, t, f) => self.eval_ternary(cond, t, f, expr.span),
             ExprKind::Assign(op, lhs, rhs) => self.eval_assign(*op, lhs, rhs, expr.span),
+            ExprKind::Comma(exprs) => {
+                let mut last = self.make_zero_val(&Ty::Scalar(ScalarTy::Void));
+                for (i, sub) in exprs.iter().enumerate() {
+                    let v = self.eval_expr(sub)?;
+                    if i + 1 < exprs.len() {
+                        self.free_val(&v);
+                    } else {
+                        last = v;
+                    }
+                }
+                Ok(last)
+            }
             ExprKind::InitList(_) => Err(self.err(
                 expr.span,
                 "X3000",
@@ -2427,7 +2754,7 @@ impl<'a> Lowerer<'a> {
             self.free_val(v);
         }
 
-        if flat_regs.len() == 1 && matches!(ty, Ty::Scalar(_)) {
+        if !flat_regs.is_empty() && matches!(ty, Ty::Scalar(_)) {
             let dst = self.alloc_temp();
             let (sr, sc) = flat_regs[0];
             self.sm5.emit_body(
@@ -2436,8 +2763,9 @@ impl<'a> Lowerer<'a> {
                 false,
                 &[Op::dst_r(dst, 0x1), Op::src_r(sr, [sc; 4])],
             );
-            for (r, c) in flat_regs {
-                if c == 0 {
+            let mut freed = BTreeSet::new();
+            for (r, _) in flat_regs {
+                if freed.insert(r) {
                     self.free_regs(&[r]);
                 }
             }
@@ -4708,6 +5036,7 @@ fn pack_cbuffer_field_decls(
 ) -> (BTreeMap<String, CBufferField>, u32) {
     let mut vec4_idx = 0u32;
     let mut comp = 0u8;
+    let mut max_vec4 = 0u32;
     let mut fields = BTreeMap::new();
     for f in field_decls {
         let f_ty = if let Some(len) = f.array_len {
@@ -4715,9 +5044,12 @@ fn pack_cbuffer_field_decls(
         } else {
             f.ty.clone()
         };
-        let (fv, fc, next_v, next_c) = pack_cbuffer_ty(&f_ty, struct_layouts, vec4_idx, comp);
+        let (start_v, start_c) = f.packoffset.unwrap_or((vec4_idx, comp));
+        let (fv, fc, next_v, next_c) = pack_cbuffer_ty(&f_ty, struct_layouts, start_v, start_c);
         vec4_idx = next_v;
         comp = next_c;
+        let end_v = if next_c > 0 { next_v + 1 } else { next_v };
+        max_vec4 = max_vec4.max(end_v);
         fields.insert(
             f.name.clone(),
             CBufferField {
@@ -4727,7 +5059,7 @@ fn pack_cbuffer_field_decls(
             },
         );
     }
-    let vec4_count = if comp > 0 { vec4_idx + 1 } else { vec4_idx }.max(1);
+    let vec4_count = max_vec4.max(1);
     (fields, vec4_count)
 }
 
@@ -4827,7 +5159,7 @@ fn expr_has_call_or_mem(e: &Expr) -> bool {
         ExprKind::Cast(_, x) | ExprKind::Unary(_, x) | ExprKind::Member(x, _) => {
             expr_has_call_or_mem(x)
         }
-        ExprKind::Construct(_, args) | ExprKind::InitList(args) => {
+        ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Comma(args) => {
             args.iter().any(expr_has_call_or_mem)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
@@ -4869,7 +5201,7 @@ fn collect_expr_idents(e: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_idents(b, out);
             collect_expr_idents(c, out);
         }
-        ExprKind::Construct(_, args) | ExprKind::InitList(args) => {
+        ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Comma(args) => {
             for a in args {
                 collect_expr_idents(a, out);
             }
@@ -5112,9 +5444,10 @@ fn expr_mutates_var(e: &Expr, var_name: &str) -> bool {
                 || expr_mutates_var(t, var_name)
                 || expr_mutates_var(f, var_name)
         }
-        ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Call(_, args) => {
-            args.iter().any(|a| expr_mutates_var(a, var_name))
-        }
+        ExprKind::Construct(_, args)
+        | ExprKind::InitList(args)
+        | ExprKind::Call(_, args)
+        | ExprKind::Comma(args) => args.iter().any(|a| expr_mutates_var(a, var_name)),
         ExprKind::MethodCall(obj, _, args) => {
             expr_mutates_var(obj, var_name) || args.iter().any(|a| expr_mutates_var(a, var_name))
         }
@@ -5147,6 +5480,11 @@ fn subst_ident_expr(e: &Expr, name: &str, val: i64) -> Expr {
                 .collect(),
         ),
         ExprKind::InitList(args) => ExprKind::InitList(
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::Comma(args) => ExprKind::Comma(
             args.iter()
                 .map(|a| subst_ident_expr(a, name, val))
                 .collect(),

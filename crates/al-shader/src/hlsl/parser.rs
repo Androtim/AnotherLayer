@@ -364,6 +364,8 @@ fn split_semantic(raw: &str) -> Semantic {
     }
 }
 
+type FieldBinding = (Option<Semantic>, Option<(u32, u8)>);
+
 const MAX_PARSE_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -479,7 +481,7 @@ impl<'a> Parser<'a> {
             if self.eat(&TokKind::LParen) {
                 if !matches!(self.cur().kind, TokKind::RParen) {
                     loop {
-                        let e = self.parse_expr()?;
+                        let e = self.parse_assign()?;
                         let v = eval_const_i64_with(&e, &self.const_ints).ok_or_else(|| {
                             self.err(
                                 e.span,
@@ -630,6 +632,52 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_optional_semantic_or_packoffset(&mut self) -> Result<FieldBinding, HlslCompileError> {
+        if !self.eat(&TokKind::Colon) {
+            return Ok((None, None));
+        }
+        let (raw, raw_span) = self.expect_ident("semantic or packoffset")?;
+        if raw == "packoffset" {
+            self.expect(&TokKind::LParen, "`(`")?;
+            let (reg_str, reg_span) = self.expect_ident("packoffset register (e.g. c0)")?;
+            let slot_str = reg_str.strip_prefix('c').ok_or_else(|| {
+                self.err(
+                    reg_span,
+                    "X3000",
+                    format!("invalid packoffset register `{reg_str}`"),
+                )
+            })?;
+            let slot: u32 = slot_str.parse().map_err(|_| {
+                self.err(
+                    reg_span,
+                    "X3000",
+                    format!("invalid packoffset register `{reg_str}`"),
+                )
+            })?;
+            let mut comp = 0u8;
+            if self.eat(&TokKind::Dot) {
+                let (swiz, swiz_span) = self.expect_ident("packoffset component (x, y, z, w)")?;
+                comp = match swiz.chars().next() {
+                    Some('x' | 'r') => 0,
+                    Some('y' | 'g') => 1,
+                    Some('z' | 'b') => 2,
+                    Some('w' | 'a') => 3,
+                    _ => {
+                        return Err(self.err(
+                            swiz_span,
+                            "X3000",
+                            format!("invalid packoffset component `{swiz}`"),
+                        ));
+                    }
+                };
+            }
+            self.expect(&TokKind::RParen, "`)`")?;
+            return Ok((None, Some((slot, comp))));
+        }
+        let _ = raw_span;
+        Ok((Some(split_semantic(&raw)), None))
+    }
+
     fn parse_optional_semantic(&mut self) -> Result<Option<Semantic>, HlslCompileError> {
         if !self.eat(&TokKind::Colon) {
             return Ok(None);
@@ -685,7 +733,7 @@ impl<'a> Parser<'a> {
         if !self.eat(&TokKind::LBracket) {
             return Ok(None);
         }
-        let e = self.parse_expr()?;
+        let e = self.parse_assign()?;
         let len = eval_const_i64_with(&e, &self.const_ints)
             .ok_or_else(|| self.err(e.span, "X3000", "array length must be constant integer"))?;
         if len <= 0 {
@@ -693,6 +741,77 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokKind::RBracket, "`]`")?;
         Ok(Some(len as usize))
+    }
+
+    fn parse_optional_array_dims_for_var(
+        &mut self,
+    ) -> Result<(Vec<usize>, bool), HlslCompileError> {
+        let mut dims = Vec::new();
+        let mut unsized_first = false;
+        if self.eat(&TokKind::LBracket) {
+            if self.eat(&TokKind::RBracket) {
+                unsized_first = true;
+            } else {
+                let e = self.parse_assign()?;
+                let len = eval_const_i64_with(&e, &self.const_ints).ok_or_else(|| {
+                    self.err(e.span, "X3000", "array length must be constant integer")
+                })?;
+                if len <= 0 {
+                    return Err(self.err(e.span, "X3000", "array length must be positive"));
+                }
+                self.expect(&TokKind::RBracket, "`]`")?;
+                dims.push(len as usize);
+            }
+        }
+        while let Some(len) = self.parse_optional_array_dim()? {
+            dims.push(len);
+        }
+        Ok((dims, unsized_first))
+    }
+
+    fn infer_unsized_array_len(
+        elem_ty: &Ty,
+        init: Option<&Expr>,
+        span: Span,
+    ) -> Result<usize, HlslCompileError> {
+        if let Some(Expr {
+            kind: ExprKind::InitList(elems),
+            ..
+        }) = init
+        {
+            if !elems.is_empty() {
+                let all_scalar_like = elems.iter().all(|e| {
+                    matches!(
+                        &e.kind,
+                        ExprKind::IntLit(_)
+                            | ExprKind::UintLit(_)
+                            | ExprKind::FloatLit(_)
+                            | ExprKind::BoolLit(_)
+                            | ExprKind::Unary(
+                                UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot | UnaryOp::LogNot,
+                                _
+                            )
+                    )
+                });
+                let len = match elem_ty {
+                    Ty::Vec(_, n) if all_scalar_like => elems.len().div_ceil(usize::from(*n)),
+                    Ty::Mat { rows, cols, .. } if all_scalar_like => elems
+                        .len()
+                        .div_ceil(usize::from(*rows) * usize::from(*cols)),
+                    _ => elems.len(),
+                };
+                if len > 0 {
+                    return Ok(len);
+                }
+            }
+        }
+        Err(HlslCompileError::new(
+            "",
+            span.line,
+            span.col,
+            "X3000",
+            "cannot infer length of unsized array without non-empty initializer",
+        ))
     }
 
     fn parse_optional_array_dims(&mut self) -> Result<Vec<usize>, HlslCompileError> {
@@ -750,7 +869,11 @@ impl<'a> Parser<'a> {
                             TokKind::Ident(s)
                                 if matches!(
                                     s.as_str(),
-                                    "globallycoherent" | "precise" | "volatile" | "coherent"
+                                    "globallycoherent"
+                                        | "precise"
+                                        | "volatile"
+                                        | "coherent"
+                                        | "extern"
                                 ) =>
                             {
                                 self.pos += 1;
@@ -761,9 +884,9 @@ impl<'a> Parser<'a> {
                     let ty = self.parse_type()?;
                     let (name, span) = self.expect_ident("declaration identifier")?;
                     if matches!(self.cur().kind, TokKind::LParen) {
-                        decls.push(TopDecl::Function(
-                            self.parse_function_tail(attrs, ty, name, span)?,
-                        ));
+                        if let Some(func) = self.parse_function_tail(attrs, ty, name, span)? {
+                            decls.push(TopDecl::Function(func));
+                        }
                     } else if !is_static
                         && !is_const
                         && !groupshared
@@ -784,52 +907,89 @@ impl<'a> Parser<'a> {
                                 | Ty::ByteAddressBuffer { .. }
                         )
                     {
-                        let array_len = self.parse_optional_array_dim()?;
-                        let register = self.parse_optional_register()?;
+                        let mut cur_name = name;
+                        let mut cur_span = span;
+                        loop {
+                            let array_len = self.parse_optional_array_dim()?;
+                            let register = self.parse_optional_register()?;
+                            decls.push(TopDecl::Resource(ResourceDecl {
+                                ty: ty.clone(),
+                                name: cur_name,
+                                array_len,
+                                register,
+                                span: cur_span,
+                            }));
+                            if !self.eat(&TokKind::Comma) {
+                                break;
+                            }
+                            let (next_name, next_span) =
+                                self.expect_ident("resource declaration identifier")?;
+                            cur_name = next_name;
+                            cur_span = next_span;
+                        }
                         self.expect(&TokKind::Semi, "`;`")?;
-                        decls.push(TopDecl::Resource(ResourceDecl {
-                            ty,
-                            name,
-                            array_len,
-                            register,
-                            span,
-                        }));
                     } else {
-                        let dims = self.parse_optional_array_dims()?;
-                        let (ty, array_len) = if dims.len() > 1 {
-                            (Self::wrap_array_dims(ty, &dims[1..]), Some(dims[0]))
-                        } else {
-                            (ty, dims.first().copied())
-                        };
-                        let init = if self.eat(&TokKind::Eq) {
-                            Some(self.parse_var_init_expr()?)
-                        } else {
-                            None
-                        };
-                        self.expect(&TokKind::Semi, "`;`")?;
-                        if is_const
-                            && array_len.is_none()
-                            && matches!(
-                                ty,
-                                Ty::Scalar(ScalarTy::Int | ScalarTy::Uint | ScalarTy::Bool)
-                            )
-                        {
-                            if let Some(ref ie) = init {
-                                if let Some(v) = eval_const_i64_with(ie, &self.const_ints) {
-                                    self.const_ints.insert(name.clone(), v);
+                        let mut cur_name = name;
+                        let mut cur_span = span;
+                        loop {
+                            let (dims, unsized_first) = self.parse_optional_array_dims_for_var()?;
+                            let init = if self.eat(&TokKind::Eq) {
+                                Some(self.parse_var_init_expr()?)
+                            } else {
+                                None
+                            };
+                            let (item_ty, array_len) = if unsized_first {
+                                let elem_ty = Self::wrap_array_dims(ty.clone(), &dims);
+                                let inferred = Self::infer_unsized_array_len(
+                                    &elem_ty,
+                                    init.as_ref(),
+                                    cur_span,
+                                )
+                                .map_err(|_| {
+                                    self.err(
+                                        cur_span,
+                                        "X3000",
+                                        "cannot infer length of unsized array without non-empty initializer",
+                                    )
+                                })?;
+                                (elem_ty, Some(inferred))
+                            } else if dims.len() > 1 {
+                                (Self::wrap_array_dims(ty.clone(), &dims[1..]), Some(dims[0]))
+                            } else {
+                                (ty.clone(), dims.first().copied())
+                            };
+                            if is_const
+                                && array_len.is_none()
+                                && matches!(
+                                    item_ty,
+                                    Ty::Scalar(ScalarTy::Int | ScalarTy::Uint | ScalarTy::Bool)
+                                )
+                            {
+                                if let Some(ref ie) = init {
+                                    if let Some(v) = eval_const_i64_with(ie, &self.const_ints) {
+                                        self.const_ints.insert(cur_name.clone(), v);
+                                    }
                                 }
                             }
+                            decls.push(TopDecl::GlobalVar(GlobalVarDecl {
+                                ty: item_ty,
+                                name: cur_name,
+                                array_len,
+                                groupshared,
+                                is_static,
+                                is_const,
+                                init,
+                                span: cur_span,
+                            }));
+                            if !self.eat(&TokKind::Comma) {
+                                break;
+                            }
+                            let (next_name, next_span) =
+                                self.expect_ident("variable declaration identifier")?;
+                            cur_name = next_name;
+                            cur_span = next_span;
                         }
-                        decls.push(TopDecl::GlobalVar(GlobalVarDecl {
-                            ty,
-                            name,
-                            array_len,
-                            groupshared,
-                            is_static,
-                            is_const,
-                            init,
-                            span,
-                        }));
+                        self.expect(&TokKind::Semi, "`;`")?;
                     }
                 }
             }
@@ -885,6 +1045,9 @@ impl<'a> Parser<'a> {
     fn parse_field_list(&mut self) -> Result<Vec<FieldDecl>, HlslCompileError> {
         let mut fields = Vec::new();
         while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
+            if self.eat(&TokKind::Semi) {
+                continue;
+            }
             let mut interp = InterpMode::Linear;
             while let TokKind::Ident(s) = &self.cur().kind {
                 match s.as_str() {
@@ -898,24 +1061,33 @@ impl<'a> Parser<'a> {
                     _ => break,
                 }
             }
-            let ty = self.parse_type()?;
-            let (name, span) = self.expect_ident("field name")?;
-            let dims = self.parse_optional_array_dims()?;
-            let (ty, array_len) = if dims.len() > 1 {
-                (Self::wrap_array_dims(ty, &dims[1..]), Some(dims[0]))
-            } else {
-                (ty, dims.first().copied())
-            };
-            let semantic = self.parse_optional_semantic()?;
+            let base_ty = self.parse_type()?;
+            loop {
+                let (name, span) = self.expect_ident("field name")?;
+                let dims = self.parse_optional_array_dims()?;
+                let (ty, array_len) = if dims.len() > 1 {
+                    (
+                        Self::wrap_array_dims(base_ty.clone(), &dims[1..]),
+                        Some(dims[0]),
+                    )
+                } else {
+                    (base_ty.clone(), dims.first().copied())
+                };
+                let (semantic, packoffset) = self.parse_optional_semantic_or_packoffset()?;
+                fields.push(FieldDecl {
+                    ty,
+                    name,
+                    array_len,
+                    semantic,
+                    packoffset,
+                    interp,
+                    _span: span,
+                });
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
             self.expect(&TokKind::Semi, "`;`")?;
-            fields.push(FieldDecl {
-                ty,
-                name,
-                array_len,
-                semantic,
-                interp,
-                _span: span,
-            });
         }
         Ok(fields)
     }
@@ -926,7 +1098,7 @@ impl<'a> Parser<'a> {
         ret_ty: Ty,
         name: String,
         span: Span,
-    ) -> Result<FunctionDecl, HlslCompileError> {
+    ) -> Result<Option<FunctionDecl>, HlslCompileError> {
         self.expect(&TokKind::LParen, "`(`")?;
         let mut params = Vec::new();
         if !matches!(self.cur().kind, TokKind::RParen) {
@@ -962,7 +1134,14 @@ impl<'a> Parser<'a> {
                 {
                     break;
                 }
-                let (p_name, p_span) = self.expect_ident("parameter name")?;
+                let (p_name, p_span) = if matches!(
+                    self.cur().kind,
+                    TokKind::Comma | TokKind::RParen | TokKind::Colon
+                ) {
+                    (format!("__unnamed_param_{}", params.len()), self.cur().span)
+                } else {
+                    self.expect_ident("parameter name")?
+                };
                 let _arr = self.parse_optional_array_dim()?;
                 let semantic = self.parse_optional_semantic()?;
                 params.push(ParamDecl {
@@ -980,9 +1159,13 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokKind::RParen, "`)`")?;
         let ret_semantic = self.parse_optional_semantic()?;
+        if self.eat(&TokKind::Semi) {
+            // Forward function declaration.
+            return Ok(None);
+        }
         self.expect(&TokKind::LBrace, "`{`")?;
         let body = self.parse_block_stmts()?;
-        Ok(FunctionDecl {
+        Ok(Some(FunctionDecl {
             attrs,
             ret_ty,
             name,
@@ -990,7 +1173,7 @@ impl<'a> Parser<'a> {
             ret_semantic,
             body,
             span,
-        })
+        }))
     }
 
     fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, HlslCompileError> {
@@ -1026,6 +1209,7 @@ impl<'a> Parser<'a> {
                         | "globallycoherent"
                         | "unorm"
                         | "snorm"
+                        | "extern"
                 ) {
                     idx += 1;
                     continue;
@@ -1056,21 +1240,42 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_var_decl_core(&mut self) -> Result<(Ty, Vec<VarInitItem>), HlslCompileError> {
+        while let TokKind::Ident(s) = &self.cur().kind {
+            if matches!(s.as_str(), "static" | "groupshared" | "extern") {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
         let ty = self.parse_type()?;
         let mut items = Vec::new();
         loop {
             let (name, span) = self.expect_ident("variable name")?;
-            let dims = self.parse_optional_array_dims()?;
-            let array_len = dims.first().copied();
-            let inner_dims = if dims.len() > 1 {
-                dims[1..].to_vec()
-            } else {
-                Vec::new()
-            };
+            let (dims, unsized_first) = self.parse_optional_array_dims_for_var()?;
             let init = if self.eat(&TokKind::Eq) {
                 Some(self.parse_var_init_expr()?)
             } else {
                 None
+            };
+            let (array_len, inner_dims) = if unsized_first {
+                let elem_ty = Self::wrap_array_dims(ty.clone(), &dims);
+                let inferred = Self::infer_unsized_array_len(&elem_ty, init.as_ref(), span)
+                    .map_err(|_| {
+                        self.err(
+                            span,
+                            "X3000",
+                            "cannot infer length of unsized array without non-empty initializer",
+                        )
+                    })?;
+                (Some(inferred), dims)
+            } else {
+                let array_len = dims.first().copied();
+                let inner_dims = if dims.len() > 1 {
+                    dims[1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                (array_len, inner_dims)
             };
             items.push(VarInitItem {
                 name,
@@ -1105,7 +1310,7 @@ impl<'a> Parser<'a> {
             self.leave_depth();
             res
         } else {
-            self.parse_expr()
+            self.parse_assign()
         }
     }
 
@@ -1229,7 +1434,7 @@ impl<'a> Parser<'a> {
                     let label = match &self.cur().kind {
                         TokKind::Ident(c) if c == "case" => {
                             self.pos += 1;
-                            let ce = self.parse_expr()?;
+                            let ce = self.parse_assign()?;
                             let val =
                                 eval_const_i64_with(&ce, &self.const_ints).ok_or_else(|| {
                                     self.err(
@@ -1311,7 +1516,20 @@ impl<'a> Parser<'a> {
     fn parse_expr(&mut self) -> Result<Expr, HlslCompileError> {
         let span = self.cur().span;
         self.enter_depth(span)?;
-        let res = self.parse_assign();
+        let res = (|| {
+            let first = self.parse_assign()?;
+            if !self.eat(&TokKind::Comma) {
+                return Ok(first);
+            }
+            let mut exprs = vec![first];
+            loop {
+                exprs.push(self.parse_assign()?);
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+            }
+            Ok(Expr::new(ExprKind::Comma(exprs), span))
+        })();
         self.leave_depth();
         res
     }
@@ -1579,7 +1797,7 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         if !matches!(self.cur().kind, TokKind::RParen) {
             loop {
-                args.push(self.parse_expr()?);
+                args.push(self.parse_assign()?);
                 if !self.eat(&TokKind::Comma) {
                     break;
                 }
@@ -1640,7 +1858,9 @@ impl<'a> Parser<'a> {
                 Ok(Expr::new(ExprKind::BoolLit(false), tok.span))
             }
             TokKind::Ident(s) => {
-                if let Some(ty) = parse_builtin_type_name(&s) {
+                if let Some(ty) =
+                    parse_builtin_type_name(&s).or_else(|| self.typedefs.get(&s).cloned())
+                {
                     if matches!(self.peek_at(1).kind, TokKind::LParen) {
                         self.pos += 1;
                         let args = self.parse_arg_list()?;
@@ -1682,6 +1902,9 @@ pub(crate) fn eval_const_i64_with(expr: &Expr, const_ints: &BTreeMap<String, i64
         ExprKind::BoolLit(b) => Some(i64::from(*b)),
         ExprKind::Ident(name) => const_ints.get(name).copied(),
         ExprKind::Cast(_, inner) => eval_const_i64_with(inner, const_ints),
+        ExprKind::Comma(exprs) => exprs
+            .last()
+            .and_then(|e| eval_const_i64_with(e, const_ints)),
         ExprKind::Unary(UnaryOp::Neg, a) => eval_const_i64_with(a, const_ints)?.checked_neg(),
         ExprKind::Unary(UnaryOp::Pos, a) => eval_const_i64_with(a, const_ints),
         ExprKind::Unary(UnaryOp::BitNot, a) => Some(!eval_const_i64_with(a, const_ints)?),

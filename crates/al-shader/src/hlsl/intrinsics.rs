@@ -2666,6 +2666,232 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        "faceforward" => {
+            expect_arg_count(l, name, args, 3, span)?;
+            let n = l.eval_expr(&args[0])?;
+            let i = l.eval_expr(&args[1])?;
+            let ng = l.eval_expr(&args[2])?;
+            let uty = l.unify_binary_types(&n.ty, &i.ty, span)?;
+            let uty2 = l.unify_binary_types(&uty, &ng.ty, span)?;
+            let (ft, _lanes) = float_or_vec_ty(&Val {
+                ty: uty2,
+                regs: Vec::new(),
+            })
+            .ok_or_else(|| l.err(span, "X3017", "faceforward expects float/vector"))?;
+            let fnv = l.cast_val(&n, &ft, span)?;
+            let fi = l.cast_val(&i, &ft, span)?;
+            let fng = l.cast_val(&ng, &ft, span)?;
+            l.free_val(&n);
+            l.free_val(&i);
+            l.free_val(&ng);
+            let d = emit_dot(l, &fi, &fng, span)?;
+            let lt0 = l.alloc_temp();
+            let dst = l.alloc_temp();
+            let mask = ty_mask(&ft);
+            l.sm5.emit_body(
+                OP_LT,
+                false,
+                false,
+                &[
+                    Op::dst_r(lt0, 0x1),
+                    Op::src_r(d.regs[0], [0, 0, 0, 0]),
+                    Op::imm_f(0.0),
+                ],
+            );
+            l.sm5.emit_body(
+                OP_MOVC,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, mask),
+                    Op::src_r(lt0, [0, 0, 0, 0]),
+                    Op::src_r(fnv.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(fnv.regs[0], [0, 1, 2, 3]).with_neg(),
+                ],
+            );
+            l.free_val(&fnv);
+            l.free_val(&fi);
+            l.free_val(&fng);
+            l.free_val(&d);
+            l.free_regs(&[lt0]);
+            Ok(Val {
+                ty: ft,
+                regs: vec![dst],
+            })
+        }
+        "determinant" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let m = l.eval_expr(&args[0])?;
+            let (rows, cols) = match &m.ty {
+                Ty::Mat { rows, cols, .. } if rows == cols => (*rows, *cols),
+                Ty::Scalar(_) => {
+                    let fv = l.cast_val(&m, &Ty::Scalar(ScalarTy::Float), span)?;
+                    l.free_val(&m);
+                    return Ok(fv);
+                }
+                _ => {
+                    l.free_val(&m);
+                    return Err(l.err(span, "X3017", "determinant expects square matrix"));
+                }
+            };
+            let fm_ty = Ty::Mat {
+                elem: ScalarTy::Float,
+                rows,
+                cols,
+                row_major: true,
+            };
+            let fm = l.cast_val(&m, &fm_ty, span)?;
+            l.free_val(&m);
+            let det2 = |l: &mut Lowerer<'_>, r0: u32, c0: u8, r1: u32, c1: u8| -> u32 {
+                let p0 = l.alloc_temp();
+                let p1 = l.alloc_temp();
+                let d = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_MUL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(p0, 0x1),
+                        Op::src_r(r0, [c0; 4]),
+                        Op::src_r(r1, [c1; 4]),
+                    ],
+                );
+                l.sm5.emit_body(
+                    OP_MUL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(p1, 0x1),
+                        Op::src_r(r0, [c1; 4]),
+                        Op::src_r(r1, [c0; 4]),
+                    ],
+                );
+                l.sm5.emit_body(
+                    OP_ADD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(d, 0x1),
+                        Op::src_r(p0, [0; 4]),
+                        Op::src_r(p1, [0; 4]).with_neg(),
+                    ],
+                );
+                l.free_regs(&[p0, p1]);
+                d
+            };
+            let det3 =
+                |l: &mut Lowerer<'_>, r0: u32, r1: u32, r2: u32, c0: u8, c1: u8, c2: u8| -> u32 {
+                    let m0 = det2(l, r1, c1, r2, c2);
+                    let m1 = det2(l, r1, c0, r2, c2);
+                    let m2 = det2(l, r1, c0, r2, c1);
+                    let t0 = l.alloc_temp();
+                    let t1 = l.alloc_temp();
+                    let t2 = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MUL,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t0, 0x1),
+                            Op::src_r(r0, [c0; 4]),
+                            Op::src_r(m0, [0; 4]),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t1, 0x1),
+                            Op::src_r(r0, [c1; 4]).with_neg(),
+                            Op::src_r(m1, [0; 4]),
+                            Op::src_r(t0, [0; 4]),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t2, 0x1),
+                            Op::src_r(r0, [c2; 4]),
+                            Op::src_r(m2, [0; 4]),
+                            Op::src_r(t1, [0; 4]),
+                        ],
+                    );
+                    l.free_regs(&[m0, m1, m2, t0, t1]);
+                    t2
+                };
+            let dst = match rows {
+                2 => det2(l, fm.regs[0], 0, fm.regs[1], 1),
+                3 => det3(l, fm.regs[0], fm.regs[1], fm.regs[2], 0, 1, 2),
+                4 => {
+                    let r0 = fm.regs[0];
+                    let r1 = fm.regs[1];
+                    let r2 = fm.regs[2];
+                    let r3 = fm.regs[3];
+                    let m0 = det3(l, r1, r2, r3, 1, 2, 3);
+                    let m1 = det3(l, r1, r2, r3, 0, 2, 3);
+                    let m2 = det3(l, r1, r2, r3, 0, 1, 3);
+                    let m3 = det3(l, r1, r2, r3, 0, 1, 2);
+                    let t0 = l.alloc_temp();
+                    let t1 = l.alloc_temp();
+                    let t2 = l.alloc_temp();
+                    let t3 = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MUL,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t0, 0x1),
+                            Op::src_r(r0, [0; 4]),
+                            Op::src_r(m0, [0; 4]),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t1, 0x1),
+                            Op::src_r(r0, [1; 4]).with_neg(),
+                            Op::src_r(m1, [0; 4]),
+                            Op::src_r(t0, [0; 4]),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t2, 0x1),
+                            Op::src_r(r0, [2; 4]),
+                            Op::src_r(m2, [0; 4]),
+                            Op::src_r(t1, [0; 4]),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_MAD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(t3, 0x1),
+                            Op::src_r(r0, [3; 4]).with_neg(),
+                            Op::src_r(m3, [0; 4]),
+                            Op::src_r(t2, [0; 4]),
+                        ],
+                    );
+                    l.free_regs(&[m0, m1, m2, m3, t0, t1, t2]);
+                    t3
+                }
+                _ => unreachable!(),
+            };
+            l.free_val(&fm);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Float),
+                regs: vec![dst],
+            })
+        }
         "mul" => {
             expect_arg_count(l, name, args, 2, span)?;
             let a = l.eval_expr(&args[0])?;
@@ -2871,6 +3097,56 @@ pub(crate) fn eval_builtin_call(
             Ok(Val {
                 ty: ut,
                 regs: vec![dst],
+            })
+        }
+        "modf" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let x = l.eval_expr(&args[0])?;
+            let (ft, _) = float_or_vec_ty(&x)
+                .ok_or_else(|| l.err(span, "X3017", "modf expects float/vector"))?;
+            let fx = l.cast_val(&x, &ft, span)?;
+            l.free_val(&x);
+            let mask = ty_mask(&ft);
+            let ip_r = l.alloc_temp();
+            let frac_r = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_ROUND_Z,
+                false,
+                false,
+                &[Op::dst_r(ip_r, mask), Op::src_r(fx.regs[0], [0, 1, 2, 3])],
+            );
+            l.sm5.emit_body(
+                OP_ADD,
+                false,
+                false,
+                &[
+                    Op::dst_r(frac_r, mask),
+                    Op::src_r(fx.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(ip_r, [0, 1, 2, 3]).with_neg(),
+                ],
+            );
+            l.free_val(&fx);
+            let lv_ip = l.resolve_lvalue(&args[1])?;
+            let ip_target_ty = match &lv_ip {
+                super::lower::LValue::Regs { ty, .. }
+                | super::lower::LValue::StructBuf { ty, .. }
+                | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
+                super::lower::LValue::UavTyped { .. } => {
+                    l.free_regs(&[ip_r, frac_r]);
+                    return Err(l.err(span, "X3025", "modf output cannot be a UAV texel"));
+                }
+            };
+            let ip_val = Val {
+                ty: ft.clone(),
+                regs: vec![ip_r],
+            };
+            let cast_ip = l.cast_val(&ip_val, &ip_target_ty, span)?;
+            l.write_lvalue(lv_ip, &cast_ip, span)?;
+            l.free_val(&ip_val);
+            l.free_val(&cast_ip);
+            Ok(Val {
+                ty: ft,
+                regs: vec![frac_r],
             })
         }
         "frexp" => {
