@@ -435,6 +435,22 @@ impl GodotMsvcrtGdiFinalState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(recorder);
     }
 
+    /// Returns a Win64 `BITMAP` struct (`32` bytes) for a tracked bitmap handle.
+    pub fn query_bitmap_object(&self, handle: usize) -> Option<[u8; 32]> {
+        let map = self
+            .bitmaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = map.get(&handle)?;
+        let mut buf = [0u8; 32];
+        buf[4..8].copy_from_slice(&(b.width as i32).to_le_bytes());
+        buf[8..12].copy_from_slice(&(b.height as i32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(b.word_stride as i32).to_le_bytes());
+        buf[16..18].copy_from_slice(&b.planes.to_le_bytes());
+        buf[18..20].copy_from_slice(&b.bit_count.to_le_bytes());
+        Some(buf)
+    }
+
     /// Attaches a sandboxed [`VfsRouter`] for standalone CRT file calls.
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         *self

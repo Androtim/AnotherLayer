@@ -578,13 +578,17 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         }
         ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSection")
         | ("ntdll.dll", "RtlInitializeCriticalSection") => hle_init_crit_sec as *const () as usize,
-        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionAndSpinCount")
-        | ("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount") => {
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionAndSpinCount") => {
             hle_init_crit_sec_spin as *const () as usize
         }
-        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionEx")
-        | ("ntdll.dll", "RtlInitializeCriticalSectionEx") => {
+        ("ntdll.dll", "RtlInitializeCriticalSectionAndSpinCount") => {
+            hle_rtl_init_crit_sec_spin as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "InitializeCriticalSectionEx") => {
             hle_init_crit_sec_ex as *const () as usize
+        }
+        ("ntdll.dll", "RtlInitializeCriticalSectionEx") => {
+            hle_rtl_init_crit_sec_ex as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "EnterCriticalSection")
         | ("ntdll.dll", "RtlEnterCriticalSection") => hle_enter_crit_sec as *const () as usize,
@@ -1665,10 +1669,10 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_vcrt_current_exception_context as *const () as usize
         }
         (
-            "vcruntime140.dll" | "vcruntime140_1.dll",
-            "__CxxFrameHandler3" | "__CxxFrameHandler4",
+            "msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll",
+            "__CxxFrameHandler" | "__CxxFrameHandler3" | "__CxxFrameHandler4",
         ) => hle_vcrt_cxx_frame_handler as *const () as usize,
-        ("vcruntime140.dll" | "vcruntime140_1.dll", "_CxxThrowException") => {
+        ("msvcrt.dll" | "vcruntime140.dll" | "vcruntime140_1.dll", "_CxxThrowException") => {
             hle_vcrt_cxx_throw_exception as *const () as usize
         }
         (
@@ -5038,4 +5042,90 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcp140.dll", "_Cnd_init"),
     ("msvcp140.dll", "_Cnd_destroy"),
     ("msvcp140.dll", "_Thrd_start"),
+    // Entry #387: human_cpp_batch4 (Notepad3 7.26.602.1 + Notepad4 v26.12r6496)
+    ("advapi32.dll", "IsTextUnicode"),
+    ("api-ms-win-core-path-l1-1-0.dll", "PathCchRemoveExtension"),
+    ("comctl32.dll", "CreateMappedBitmap"),
+    ("comctl32.dll", "ImageList_GetIcon"),
+    ("comctl32.dll", "ImageList_Draw"),
+    ("comctl32.dll", "InitMUILanguage"),
+    ("comctl32.dll", "CreateStatusWindowW"),
+    ("gdi32.dll", "SetDIBits"),
+    ("gdi32.dll", "SelectClipRgn"),
+    ("kernel32.dll", "GetSystemDefaultUILanguage"),
+    ("kernel32.dll", "SetThreadUILanguage"),
+    ("kernel32.dll", "lstrcmpiA"),
+    ("kernel32.dll", "lstrcpyW"),
+    ("kernel32.dll", "lstrcpynW"),
+    ("kernel32.dll", "GetStringTypeExW"),
+    ("kernel32.dll", "GetPrivateProfileSectionNamesW"),
+    ("kernel32.dll", "GetPrivateProfileSectionW"),
+    ("kernel32.dll", "WritePrivateProfileSectionW"),
+    ("shell32.dll", "SHGetNewLinkInfoW"),
+    ("shell32.dll", "SHCreateDirectoryExW"),
+    ("shell32.dll", "SHGetDataFromIDListW"),
+    ("shlwapi.dll", "StrCmpICA"),
+    ("shlwapi.dll", "SHAutoComplete"),
+    ("shlwapi.dll", "StrCmpW"),
+    ("shlwapi.dll", "StrCmpIW"),
+    ("shlwapi.dll", "StrCmpNA"),
+    ("shlwapi.dll", "StrCmpNW"),
+    ("shlwapi.dll", "StrCSpnA"),
+    ("shlwapi.dll", "StrSpnW"),
+    ("shlwapi.dll", "StrDupW"),
+    ("shlwapi.dll", "StrCatBuffW"),
+    ("shlwapi.dll", "StrTrimA"),
+    ("shlwapi.dll", "StrTrimW"),
+    ("shlwapi.dll", "StrToIntExW"),
+    ("shlwapi.dll", "StrFormatByteSizeW"),
+    ("shlwapi.dll", "StrFormatByteSizeEx"),
+    ("shlwapi.dll", "StrRetToBufW"),
+    ("shlwapi.dll", "UrlCreateFromPathW"),
+    ("shlwapi.dll", "PathAppendW"),
+    ("shlwapi.dll", "PathCommonPrefixW"),
+    ("shlwapi.dll", "PathCompactPathExW"),
+    ("shlwapi.dll", "PathGetDriveNumberW"),
+    ("shlwapi.dll", "PathIsPrefixW"),
+    ("shlwapi.dll", "PathIsRootW"),
+    ("shlwapi.dll", "PathQuoteSpacesW"),
+    ("shlwapi.dll", "PathUnquoteSpacesW"),
+    ("shlwapi.dll", "PathRemoveExtensionW"),
+    ("shlwapi.dll", "PathStripToRootW"),
+    ("shlwapi.dll", "PathRelativePathToW"),
+    ("shlwapi.dll", "PathUnExpandEnvStringsW"),
+    ("user32.dll", "CharLowerA"),
+    ("user32.dll", "CharPrevW"),
+    ("user32.dll", "CharUpperBuffW"),
+    ("user32.dll", "IsCharAlphaNumericA"),
+    ("user32.dll", "IsCharAlphaNumericW"),
+    ("user32.dll", "IsCharLowerW"),
+    ("user32.dll", "IsCharUpperW"),
+    ("user32.dll", "EqualRect"),
+    ("user32.dll", "ChildWindowFromPoint"),
+    ("user32.dll", "DrawAnimatedRects"),
+    ("user32.dll", "LockSetForegroundWindow"),
+    ("user32.dll", "ShowOwnedPopups"),
+    ("user32.dll", "GetComboBoxInfo"),
+    ("user32.dll", "GetMenuStringW"),
+    ("user32.dll", "MessageBoxExW"),
+    ("user32.dll", "CreateDialogIndirectParamW"),
+    ("user32.dll", "wvsprintfW"),
+    ("uxtheme.dll", "BeginBufferedPaint"),
+    ("uxtheme.dll", "EndBufferedPaint"),
+    ("uxtheme.dll", "GetBufferedPaintBits"),
+    ("uxtheme.dll", "BeginBufferedAnimation"),
+    ("uxtheme.dll", "EndBufferedAnimation"),
+    ("uxtheme.dll", "BufferedPaintRenderAnimation"),
+    ("uxtheme.dll", "BufferedPaintStopAllAnimations"),
+    ("uxtheme.dll", "DrawThemeTextEx"),
+    ("uxtheme.dll", "GetThemeTransitionDuration"),
+    // Entry #387: 7-Zip 26.06 (64-bit C++ standalone)
+    ("kernel32.dll", "DosDateTimeToFileTime"),
+    ("kernel32.dll", "FileTimeToDosDateTime"),
+    ("kernel32.dll", "MoveFileWithProgressW"),
+    ("kernel32.dll", "SetFileApisToOEM"),
+    ("msvcrt.dll", "??1type_info@@UEAA@XZ"),
+    ("msvcrt.dll", "?terminate@@YAXXZ"),
+    ("msvcrt.dll", "__CxxFrameHandler"),
+    ("msvcrt.dll", "_CxxThrowException"),
 ];

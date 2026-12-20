@@ -177,14 +177,6 @@ const KERNEL_NTDLL_FORWARDERS: &[(&str, &str)] = &[
         "InitializeCriticalSection",
         "NTDLL.RtlInitializeCriticalSection",
     ),
-    (
-        "InitializeCriticalSectionAndSpinCount",
-        "NTDLL.RtlInitializeCriticalSectionAndSpinCount",
-    ),
-    (
-        "InitializeCriticalSectionEx",
-        "NTDLL.RtlInitializeCriticalSectionEx",
-    ),
     ("InitializeSListHead", "NTDLL.RtlInitializeSListHead"),
     (
         "InterlockedPushEntrySList",

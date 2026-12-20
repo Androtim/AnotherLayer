@@ -1426,6 +1426,9 @@ fn paint_single_control(
             draw_hline(store, hdc, x0, x1, y0, CLR_BTNHIGHLIGHT);
             draw_hline(store, hdc, x0, x1, y1 - 1, CLR_BTNSHADOW);
             let mut bx = x0 + 6;
+            if h < 18 {
+                return;
+            }
             let btn_sz = (h - 6).clamp(14, 22);
             let by = y0 + (h - btn_sz) / 2;
             let mut idx = 0;

@@ -6319,10 +6319,11 @@ fn get_or_init_crit_sec(env: &LinuxExecEnv, addr: u64) -> Arc<ReentrantCritSec> 
     Arc::clone(map.entry(addr).or_insert_with(ReentrantCritSec::new))
 }
 
-unsafe extern "win64" fn hle_init_crit_sec(cs: *mut c_void) {
+unsafe extern "win64" fn hle_init_crit_sec(cs: *mut c_void) -> i32 {
     if let Some(env) = LinuxExecEnv::get_env() {
         let _ = get_or_init_crit_sec(&env, cs as usize as u64);
     }
+    0 // STATUS_SUCCESS for ntdll!RtlInitializeCriticalSection
 }
 
 unsafe extern "win64" fn hle_init_crit_sec_spin(cs: *mut c_void, _spin: u32) -> i32 {
@@ -6330,15 +6331,25 @@ unsafe extern "win64" fn hle_init_crit_sec_spin(cs: *mut c_void, _spin: u32) -> 
     1
 }
 
+unsafe extern "win64" fn hle_rtl_init_crit_sec_spin(cs: *mut c_void, _spin: u32) -> i32 {
+    hle_init_crit_sec(cs);
+    0 // STATUS_SUCCESS
+}
+
 unsafe extern "win64" fn hle_init_crit_sec_ex(cs: *mut c_void, _spin: u32, _flags: u32) -> i32 {
     hle_init_crit_sec(cs);
     1
 }
 
-unsafe extern "win64" fn hle_enter_crit_sec(cs: *mut c_void) {
+unsafe extern "win64" fn hle_rtl_init_crit_sec_ex(cs: *mut c_void, _spin: u32, _flags: u32) -> i32 {
+    hle_init_crit_sec(cs);
+    0 // STATUS_SUCCESS
+}
+
+unsafe extern "win64" fn hle_enter_crit_sec(cs: *mut c_void) -> i32 {
     let exited_code = {
         let Some(env) = LinuxExecEnv::get_env() else {
-            return;
+            return 0;
         };
         if let Some(code) = process_exit_code_if_exited(&env) {
             Some(code)
@@ -6351,6 +6362,7 @@ unsafe extern "win64" fn hle_enter_crit_sec(cs: *mut c_void) {
     if let Some(code) = exited_code {
         exit_current_guest_thread(code);
     }
+    0 // STATUS_SUCCESS for ntdll!RtlEnterCriticalSection
 }
 
 unsafe extern "win64" fn hle_try_enter_crit_sec(cs: *mut c_void) -> i32 {
@@ -6360,19 +6372,21 @@ unsafe extern "win64" fn hle_try_enter_crit_sec(cs: *mut c_void) -> i32 {
     i32::from(get_or_init_crit_sec(&env, cs as usize as u64).try_enter())
 }
 
-unsafe extern "win64" fn hle_leave_crit_sec(cs: *mut c_void) {
+unsafe extern "win64" fn hle_leave_crit_sec(cs: *mut c_void) -> i32 {
     if let Some(env) = LinuxExecEnv::get_env() {
         get_or_init_crit_sec(&env, cs as usize as u64).leave();
     }
+    0 // STATUS_SUCCESS for ntdll!RtlLeaveCriticalSection
 }
 
-unsafe extern "win64" fn hle_delete_crit_sec(cs: *mut c_void) {
+unsafe extern "win64" fn hle_delete_crit_sec(cs: *mut c_void) -> i32 {
     if let Some(env) = LinuxExecEnv::get_env() {
         env.crit_secs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(cs as usize as u64));
     }
+    0 // STATUS_SUCCESS for ntdll!RtlDeleteCriticalSection
 }
 
 unsafe extern "win64" fn hle_sleep_condition_variable_cs(

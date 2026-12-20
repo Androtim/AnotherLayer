@@ -1645,6 +1645,25 @@ batch4_abi_fn!(pub hle_gdi32_get_object_w(h: *mut c_void, c: i32, pv: *mut c_voi
             .copied()
     };
     let Some(obj) = obj else {
+        if let Some(bm) = default_os_ext()
+            .godot_msvcrt_gdi_final
+            .query_bitmap_object(key)
+        {
+            if pv.is_null() {
+                st.set_last_error(ERROR_SUCCESS);
+                return bm.len() as i32;
+            }
+            if c <= 0 {
+                st.set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            let copy_len = (c as usize).min(bm.len());
+            unsafe {
+                ptr::copy_nonoverlapping(bm.as_ptr(), pv.cast::<u8>(), copy_len);
+            }
+            st.set_last_error(ERROR_SUCCESS);
+            return copy_len as i32;
+        }
         st.set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
