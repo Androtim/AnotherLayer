@@ -630,6 +630,8 @@ pub(super) type FnCmdClearAttachments = unsafe extern "system" fn(
 pub(super) type FnCmdSetFragmentShadingRateKHR =
     unsafe extern "system" fn(VkCommandBuffer, *const VkExtent2D, *const u32);
 pub(super) type FnCmdSetBlendConstants = unsafe extern "system" fn(VkCommandBuffer, *const f32);
+pub(super) type FnCmdSetDepthBias = unsafe extern "system" fn(VkCommandBuffer, f32, f32, f32);
+pub(super) type FnCmdSetLineWidth = unsafe extern "system" fn(VkCommandBuffer, f32);
 pub(super) type FnCmdSetDepthBounds = unsafe extern "system" fn(VkCommandBuffer, f32, f32);
 pub(super) type FnCmdSetStencilReference = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
 pub(super) type FnCmdSetViewportWithCount =
@@ -698,6 +700,8 @@ pub(super) struct D3d12VkFns {
     pub cmd_clear_attachments: FnCmdClearAttachments,
     pub cmd_set_fragment_shading_rate_khr: Option<FnCmdSetFragmentShadingRateKHR>,
     pub cmd_set_blend_constants: FnCmdSetBlendConstants,
+    pub cmd_set_depth_bias: FnCmdSetDepthBias,
+    pub cmd_set_line_width: FnCmdSetLineWidth,
     pub cmd_set_depth_bounds: Option<FnCmdSetDepthBounds>,
     pub cmd_set_stencil_reference: FnCmdSetStencilReference,
     pub cmd_set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
@@ -811,6 +815,8 @@ impl D3d12VkFns {
                 None
             },
             cmd_set_blend_constants: device_proc(gdpa, dev, b"vkCmdSetBlendConstants\0")?,
+            cmd_set_depth_bias: device_proc(gdpa, dev, b"vkCmdSetDepthBias\0")?,
+            cmd_set_line_width: device_proc(gdpa, dev, b"vkCmdSetLineWidth\0")?,
             cmd_set_depth_bounds: if vk_dev.supports_depth_bounds() {
                 device_proc(gdpa, dev, b"vkCmdSetDepthBounds\0").ok()
             } else {

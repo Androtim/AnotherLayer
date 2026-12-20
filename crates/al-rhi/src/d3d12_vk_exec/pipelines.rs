@@ -34,7 +34,8 @@ use crate::vulkan::{
     VkSpecializationInfo, VkSpecializationMapEntry, VkStencilOpState,
     VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
     VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-    VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
+    VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_LINE_WIDTH,
     VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
     VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
     VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_NULL_HANDLE, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
@@ -555,7 +556,9 @@ fn compile_graphics_pipeline_raw(
         } else {
             VK_FRONT_FACE_CLOCKWISE
         },
-        depth_bias_enable: u32::from(spec.depth_bias != 0 || spec.slope_scaled_depth_bias != 0.0),
+        // Keep depthBiasEnable active so dynamic SetDepthBias works on every graphics PSO
+        // (core Vulkan 1.0 VK_DYNAMIC_STATE_DEPTH_BIAS). A (0.0, 0.0, 0.0) tuple produces zero offset.
+        depth_bias_enable: 1,
         depth_bias_constant_factor: spec.depth_bias as f32,
         depth_bias_clamp: 0.0,
         depth_bias_slope_factor: spec.slope_scaled_depth_bias,
@@ -644,7 +647,7 @@ fn compile_graphics_pipeline_raw(
         },
         blend_constants: [0.0; 4],
     };
-    let mut dyn_states = Vec::with_capacity(6);
+    let mut dyn_states = Vec::with_capacity(8);
     if dynamic_viewport_count_supported {
         dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT);
         dyn_states.push(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT);
@@ -652,6 +655,8 @@ fn compile_graphics_pipeline_raw(
         dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
         dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
     }
+    dyn_states.push(VK_DYNAMIC_STATE_LINE_WIDTH);
+    dyn_states.push(VK_DYNAMIC_STATE_DEPTH_BIAS);
     dyn_states.push(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
     dyn_states.push(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
     if fragment_shading_rate_supported {

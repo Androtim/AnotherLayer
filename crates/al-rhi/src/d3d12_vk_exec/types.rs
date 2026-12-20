@@ -1204,6 +1204,12 @@ pub enum D3d12ExecCommand {
         min: f32,
         max: f32,
     },
+    SetDepthBias {
+        constant_factor: f32,
+        clamp: f32,
+        slope_factor: f32,
+    },
+    SetLineWidth(f32),
     SetStencilRef(u32),
     SetBlendFactor([f32; 4]),
     SetTopology(u32),

@@ -3351,6 +3351,32 @@ impl D3d12VkExecutor {
         Ok(buf)
     }
 
+    /// Allocates a transient transfer bounce buffer retired with the current batch's fence.
+    pub(super) fn alloc_transient_bounce_buffer(
+        &mut self,
+        needed: u64,
+    ) -> Result<VkBuffer, AlError> {
+        let alloc_bytes = needed.max(256);
+        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        let preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let (buf, mem) =
+            self.vk_dev
+                .create_buffer_with_memory(alloc_bytes, usage, preferred, fallback)?;
+        self.inline_ubo_bufs.push(GpuBufferRes {
+            buffer: buf,
+            memory: mem,
+            memory_offset: 0,
+            owns_memory: true,
+            size_bytes: alloc_bytes,
+            host_visible: false,
+            mapped_addr: 0,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
+        });
+        Ok(buf)
+    }
+
     pub(super) fn alloc_inline_ubo_slice(
         &mut self,
         words: &[u32],

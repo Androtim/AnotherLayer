@@ -278,6 +278,8 @@ pub(crate) const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
 pub(crate) const VK_COMPARE_OP_LESS: u32 = 1;
 pub(crate) const VK_DYNAMIC_STATE_VIEWPORT: u32 = 0;
 pub(crate) const VK_DYNAMIC_STATE_SCISSOR: u32 = 1;
+pub(crate) const VK_DYNAMIC_STATE_LINE_WIDTH: u32 = 2;
+pub(crate) const VK_DYNAMIC_STATE_DEPTH_BIAS: u32 = 3;
 pub(crate) const VK_DYNAMIC_STATE_BLEND_CONSTANTS: u32 = 4;
 pub(crate) const VK_DYNAMIC_STATE_DEPTH_BOUNDS: u32 = 5;
 pub(crate) const VK_DYNAMIC_STATE_STENCIL_REFERENCE: u32 = 8;
@@ -2596,8 +2598,14 @@ pub struct VulkanDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    depth_bias_clamp_enabled: bool,
+    wide_lines_enabled: bool,
     shader_float16_enabled: bool,
     shader_int16_enabled: bool,
+    shader_int64_enabled: bool,
+    shader_buffer_int64_atomics_enabled: bool,
+    shader_shared_int64_atomics_enabled: bool,
+    shader_resource_min_lod_enabled: bool,
     storage_buffer_16bit_access_enabled: bool,
     uniform_and_storage_buffer_16bit_access_enabled: bool,
     shader_subgroup_extended_types_enabled: bool,
@@ -2696,8 +2704,14 @@ struct InitializedDevice {
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
     sampler_anisotropy_enabled: bool,
+    depth_bias_clamp_enabled: bool,
+    wide_lines_enabled: bool,
     shader_float16_enabled: bool,
     shader_int16_enabled: bool,
+    shader_int64_enabled: bool,
+    shader_buffer_int64_atomics_enabled: bool,
+    shader_shared_int64_atomics_enabled: bool,
+    shader_resource_min_lod_enabled: bool,
     storage_buffer_16bit_access_enabled: bool,
     uniform_and_storage_buffer_16bit_access_enabled: bool,
     shader_subgroup_extended_types_enabled: bool,
@@ -2862,8 +2876,14 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_bias_clamp_enabled,
+            wide_lines_enabled,
             shader_float16_enabled,
             shader_int16_enabled,
+            shader_int64_enabled,
+            shader_buffer_int64_atomics_enabled,
+            shader_shared_int64_atomics_enabled,
+            shader_resource_min_lod_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -2949,8 +2969,14 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_bias_clamp_enabled,
+            wide_lines_enabled,
             shader_float16_enabled,
             shader_int16_enabled,
+            shader_int64_enabled,
+            shader_buffer_int64_atomics_enabled,
+            shader_shared_int64_atomics_enabled,
+            shader_resource_min_lod_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -3226,6 +3252,8 @@ impl VulkanDevice {
         vk12_enable.buffer_device_address =
             VkBool32::from(adapter_info.capabilities.buffer_device_address);
         vk12_enable.draw_indirect_count = VkBool32::from(adapter_info.draw_indirect_count);
+        vk12_enable.shader_buffer_int64_atomics = vk12_avail.shader_buffer_int64_atomics;
+        vk12_enable.shader_shared_int64_atomics = vk12_avail.shader_shared_int64_atomics;
         vk12_enable.shader_float16 = vk12_avail.shader_float16;
         vk12_enable.shader_subgroup_extended_types = vk12_avail.shader_subgroup_extended_types;
         // Spec: VUID-VkSamplerCreateInfo-addressModeU-01079 requires samplerMirrorClampToEdge.
@@ -3256,6 +3284,7 @@ impl VulkanDevice {
             12, // depthBiasClamp
             13, // fillModeNonSolid
             14, // depthBounds
+            15, // wideLines
             18, // multiViewport
             19, // samplerAnisotropy
             22, // textureCompressionBC
@@ -3271,7 +3300,9 @@ impl VulkanDevice {
             34, // shaderSampledImageArrayDynamicIndexing
             35, // shaderStorageBufferArrayDynamicIndexing
             36, // shaderStorageImageArrayDynamicIndexing
+            40, // shaderInt64 (required for OpCapability Int64 / Int64Atomics)
             41, // shaderInt16
+            43, // shaderResourceMinLod (55-field core struct; index 51 is sparseResidency16Samples)
             44, // sparseBinding
             45, // sparseResidencyBuffer
             46, // sparseResidencyImage2D
@@ -3287,8 +3318,14 @@ impl VulkanDevice {
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
+        let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
+        let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
         let shader_int16_enabled = feats2_enable.features.features[41] != 0;
+        let shader_int64_enabled = feats2_enable.features.features[40] != 0;
+        let shader_buffer_int64_atomics_enabled = vk12_enable.shader_buffer_int64_atomics != 0;
+        let shader_shared_int64_atomics_enabled = vk12_enable.shader_shared_int64_atomics != 0;
+        let shader_resource_min_lod_enabled = feats2_enable.features.features[43] != 0;
         let storage_buffer_16bit_access_enabled = vk11_enable.storage_buffer_16bit_access != 0;
         let uniform_and_storage_buffer_16bit_access_enabled =
             vk11_enable.uniform_and_storage_buffer_16bit_access != 0;
@@ -3425,8 +3462,14 @@ impl VulkanDevice {
             dual_src_blend_enabled,
             multi_viewport_enabled,
             sampler_anisotropy_enabled,
+            depth_bias_clamp_enabled,
+            wide_lines_enabled,
             shader_float16_enabled,
             shader_int16_enabled,
+            shader_int64_enabled,
+            shader_buffer_int64_atomics_enabled,
+            shader_shared_int64_atomics_enabled,
+            shader_resource_min_lod_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -3691,6 +3734,16 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_depth_bias_clamp(&self) -> bool {
+        self.depth_bias_clamp_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_wide_lines(&self) -> bool {
+        self.wide_lines_enabled
+    }
+
+    #[must_use]
     pub const fn supports_shader_float16(&self) -> bool {
         self.shader_float16_enabled
     }
@@ -3698,6 +3751,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_shader_int16(&self) -> bool {
         self.shader_int16_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_int64(&self) -> bool {
+        self.shader_int64_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_buffer_int64_atomics(&self) -> bool {
+        self.shader_buffer_int64_atomics_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_shared_int64_atomics(&self) -> bool {
+        self.shader_shared_int64_atomics_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_resource_min_lod(&self) -> bool {
+        self.shader_resource_min_lod_enabled
     }
 
     #[must_use]
@@ -5385,6 +5458,8 @@ mod tests {
 
         // The 16-byte header precedes 47 VkBool32 fields and 4 bytes of tail padding.
         assert_eq!(size_of::<Features>(), 208);
+        assert_eq!(offset_of!(Features, shader_buffer_int64_atomics), 36);
+        assert_eq!(offset_of!(Features, shader_shared_int64_atomics), 40);
         assert_eq!(offset_of!(Features, descriptor_indexing), 52);
         assert_eq!(
             offset_of!(

@@ -1197,6 +1197,8 @@ impl D3d12VkExecutor {
         let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
         let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
         let mut cur_depth_bounds: (f32, f32) = (0.0, 1.0);
+        let mut cur_depth_bias: Option<(f32, f32, f32)> = None;
+        let mut cur_line_width: f32 = 1.0;
         let mut cur_stencil_ref: u32 = 0;
         let mut cur_blend_factor: [f32; 4] = [1.0; 4];
         let mut cur_topology: u32 = 4; // TRIANGLELIST
@@ -1221,6 +1223,8 @@ impl D3d12VkExecutor {
             1
         };
         let mut last_blend: Option<[u32; 4]> = None;
+        let mut last_depth_bias: Option<[u32; 3]> = None;
+        let mut last_line_width: Option<u32> = None;
         let mut last_stencil_ref: Option<u32> = None;
         let mut last_fsr: Option<(u32, u32, [u32; 2])> = None;
         let mut last_depth_bounds: Option<(u32, u32)> = None;
@@ -1518,6 +1522,16 @@ impl D3d12VkExecutor {
                 }
                 D3d12ExecCommand::SetDepthBounds { min, max } => {
                     cur_depth_bounds = (*min, *max);
+                }
+                D3d12ExecCommand::SetDepthBias {
+                    constant_factor,
+                    clamp,
+                    slope_factor,
+                } => {
+                    cur_depth_bias = Some((*constant_factor, *clamp, *slope_factor));
+                }
+                D3d12ExecCommand::SetLineWidth(width) => {
+                    cur_line_width = *width;
                 }
                 D3d12ExecCommand::SetStencilRef(ref_val) => {
                     cur_stencil_ref = *ref_val;
@@ -2195,24 +2209,74 @@ impl D3d12VkExecutor {
                         VkAccessFlags2::TRANSFER_WRITE_BIT,
                     );
                     self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, &mut vk_barriers);
-                    if let (Some(dst), Some(src)) =
+                    let copy_info = if let (Some(dst), Some(src)) =
                         (self.buffers.get(dst_id), self.buffers.get(src_id))
                     {
                         let avail_src = src.size_bytes.saturating_sub(*src_offset);
                         let avail_dst = dst.size_bytes.saturating_sub(*dst_offset);
                         let copy_sz = (*num_bytes).min(avail_src).min(avail_dst);
-                        if copy_sz > 0 {
-                            let region = [*src_offset, *dst_offset, copy_sz];
-                            unsafe {
-                                (self.vk_dev.device_fns().cmd_copy_buffer)(
-                                    vk_cmd, src.buffer, dst.buffer, 1, &region,
+                        let plan = classify_buffer_copy(
+                            src.buffer == dst.buffer,
+                            *src_offset,
+                            *dst_offset,
+                            copy_sz,
+                        );
+                        Some((src.buffer, dst.buffer, copy_sz, plan))
+                    } else {
+                        None
+                    };
+                    if let Some((src_vk, dst_vk, copy_sz, plan)) = copy_info {
+                        match plan {
+                            BufferCopyPlan::NoOp => {}
+                            BufferCopyPlan::Direct => {
+                                let region = [*src_offset, *dst_offset, copy_sz];
+                                unsafe {
+                                    (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                        vk_cmd, src_vk, dst_vk, 1, &region,
+                                    );
+                                }
+                                if let Some(d) = self.buffers.get_mut(dst_id) {
+                                    d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
+                                    d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                }
+                                wrote_gpu_work = true;
+                            }
+                            BufferCopyPlan::OverlapBounce => {
+                                // VUID-vkCmdCopyBuffer-pRegions-00117 forbids overlapping regions
+                                // within the same VkBuffer; bounce through a transient buffer for
+                                // exact memmove semantics.
+                                let bounce = self.alloc_transient_bounce_buffer(copy_sz)?;
+                                let r_to_bounce = [*src_offset, 0, copy_sz];
+                                unsafe {
+                                    (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                        vk_cmd,
+                                        src_vk,
+                                        bounce,
+                                        1,
+                                        &r_to_bounce,
+                                    );
+                                }
+                                self.emit_global_rw_barrier_for_queue(
+                                    vk_cmd,
+                                    queue_kind,
+                                    &mut vk_barriers,
                                 );
+                                let r_from_bounce = [0, *dst_offset, copy_sz];
+                                unsafe {
+                                    (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                        vk_cmd,
+                                        bounce,
+                                        dst_vk,
+                                        1,
+                                        &r_from_bounce,
+                                    );
+                                }
+                                if let Some(d) = self.buffers.get_mut(dst_id) {
+                                    d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
+                                    d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                }
+                                wrote_gpu_work = true;
                             }
-                            if let Some(d) = self.buffers.get_mut(dst_id) {
-                                d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
-                                d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
-                            }
-                            wrote_gpu_work = true;
                         }
                     }
                     if let Some(pr) = prof_rec.as_mut() {
@@ -4071,6 +4135,29 @@ impl D3d12VkExecutor {
                                 (d.cmd_set_scissor)(vk_cmd, 0, 1, vk_scs_scratch.as_ptr());
                             }
                         }
+                        let lw =
+                            sanitize_line_width(cur_line_width, self.vk_dev.supports_wide_lines());
+                        let lw_key = lw.to_bits();
+                        if last_line_width != Some(lw_key) {
+                            last_line_width = Some(lw_key);
+                            (self.fns.cmd_set_line_width)(vk_cmd, lw);
+                        }
+                        let (pso_db, pso_slope_db) =
+                            self.gfx_pso_data.get(pso_id).map_or((0.0, 0.0), |d| {
+                                (d.spec.depth_bias as f32, d.spec.slope_scaled_depth_bias)
+                            });
+                        let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
+                        let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
+                            raw_bias.0,
+                            raw_bias.1,
+                            raw_bias.2,
+                            self.vk_dev.supports_depth_bias_clamp(),
+                        );
+                        let bias_key = [db_const.to_bits(), db_clamp.to_bits(), db_slope.to_bits()];
+                        if last_depth_bias != Some(bias_key) {
+                            last_depth_bias = Some(bias_key);
+                            (self.fns.cmd_set_depth_bias)(vk_cmd, db_const, db_clamp, db_slope);
+                        }
                         let blend_key = cur_blend_factor.map(f32::to_bits);
                         if last_blend != Some(blend_key) {
                             last_blend = Some(blend_key);
@@ -5292,6 +5379,8 @@ impl D3d12VkExecutor {
                 }
                 D3d12ExecCommand::SetShadingRate { .. }
                 | D3d12ExecCommand::SetDepthBounds { .. }
+                | D3d12ExecCommand::SetDepthBias { .. }
+                | D3d12ExecCommand::SetLineWidth(_)
                 | D3d12ExecCommand::SetStencilRef(_)
                 | D3d12ExecCommand::SetBlendFactor(_)
                 | D3d12ExecCommand::SetTopology(_) => {}
@@ -5521,6 +5610,68 @@ impl PrePassHoist {
 
 /// Computes `render_area` for attachmentless dynamic rendering (UAV-only raster passes such as
 /// cluster light assignment), falling back to scissor rects when no viewport is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BufferCopyPlan {
+    NoOp,
+    Direct,
+    OverlapBounce,
+}
+
+#[must_use]
+pub(super) fn classify_buffer_copy(
+    same_vk_buffer: bool,
+    src_offset: u64,
+    dst_offset: u64,
+    copy_sz: u64,
+) -> BufferCopyPlan {
+    if copy_sz == 0 || (same_vk_buffer && src_offset == dst_offset) {
+        return BufferCopyPlan::NoOp;
+    }
+    if same_vk_buffer {
+        let src_end = src_offset.saturating_add(copy_sz);
+        let dst_end = dst_offset.saturating_add(copy_sz);
+        if src_offset < dst_end && dst_offset < src_end {
+            return BufferCopyPlan::OverlapBounce;
+        }
+    }
+    BufferCopyPlan::Direct
+}
+
+#[must_use]
+fn normalize_finite_zero(v: f32) -> f32 {
+    if !v.is_finite() || v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[must_use]
+pub(super) fn sanitize_depth_bias(
+    constant_factor: f32,
+    clamp: f32,
+    slope_factor: f32,
+    clamp_supported: bool,
+) -> (f32, f32, f32) {
+    let c = normalize_finite_zero(constant_factor);
+    let cl = if clamp_supported {
+        normalize_finite_zero(clamp)
+    } else {
+        0.0
+    };
+    let s = normalize_finite_zero(slope_factor);
+    (c, cl, s)
+}
+
+#[must_use]
+pub(super) fn sanitize_line_width(width: f32, wide_lines_supported: bool) -> f32 {
+    if !wide_lines_supported || !width.is_finite() || width <= 0.0 {
+        1.0
+    } else {
+        width
+    }
+}
+
 pub(super) fn attachmentless_render_area(
     viewports: &[[f32; 6]],
     scissors: &[[i32; 4]],
@@ -5737,5 +5888,65 @@ mod tests {
             (640, 360)
         );
         assert_eq!(attachmentless_render_area(&[], &[]), (1, 1));
+    }
+
+    #[test]
+    fn entry305_copy_buffer_plan_and_dynamic_state_sanitization() {
+        // Zero-size and identical self-copy are no-ops.
+        assert_eq!(classify_buffer_copy(false, 0, 0, 0), BufferCopyPlan::NoOp);
+        assert_eq!(classify_buffer_copy(true, 16, 16, 64), BufferCopyPlan::NoOp);
+        // Different buffers or disjoint same-buffer ranges copy directly.
+        assert_eq!(
+            classify_buffer_copy(false, 16, 16, 64),
+            BufferCopyPlan::Direct
+        );
+        assert_eq!(
+            classify_buffer_copy(true, 0, 64, 64),
+            BufferCopyPlan::Direct
+        );
+        assert_eq!(
+            classify_buffer_copy(true, 64, 0, 64),
+            BufferCopyPlan::Direct
+        );
+        // Overlapping same-buffer ranges require bounce copy.
+        assert_eq!(
+            classify_buffer_copy(true, 0, 32, 64),
+            BufferCopyPlan::OverlapBounce
+        );
+        assert_eq!(
+            classify_buffer_copy(true, 32, 0, 64),
+            BufferCopyPlan::OverlapBounce
+        );
+        assert_eq!(
+            classify_buffer_copy(true, 10, 11, 2),
+            BufferCopyPlan::OverlapBounce
+        );
+        // Overflow-safe upper bound checks.
+        assert_eq!(
+            classify_buffer_copy(true, u64::MAX - 8, u64::MAX - 4, 32),
+            BufferCopyPlan::OverlapBounce
+        );
+
+        // Depth bias sanitization handles non-finite values, -0.0 normalization, and clamp gating.
+        assert_eq!(
+            sanitize_depth_bias(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, true),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            sanitize_depth_bias(-2.0, 0.25, -1.5, true),
+            (-2.0, 0.25, -1.5)
+        );
+        assert_eq!(
+            sanitize_depth_bias(-2.0, 0.25, -1.5, false),
+            (-2.0, 0.0, -1.5)
+        );
+        assert_eq!(sanitize_depth_bias(-0.0, -0.0, -0.0, true).0.to_bits(), 0);
+
+        // Line width sanitization enforces 1.0 when wideLines is unavailable or input is invalid.
+        assert_eq!(sanitize_line_width(f32::NAN, true), 1.0);
+        assert_eq!(sanitize_line_width(0.0, true), 1.0);
+        assert_eq!(sanitize_line_width(-3.0, true), 1.0);
+        assert_eq!(sanitize_line_width(2.5, false), 1.0);
+        assert_eq!(sanitize_line_width(2.5, true), 2.5);
     }
 }
