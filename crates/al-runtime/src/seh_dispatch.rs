@@ -464,6 +464,7 @@ pub(crate) fn resolve_terminal_unwind_flags<M: GuestMemReader + ?Sized>(
     mut rf: RuntimeFunction,
 ) -> Option<u8> {
     let mut visited_chain = Vec::with_capacity(4);
+    let mut visited_info_rvas = Vec::with_capacity(4);
     for _ in 0..MAX_CHAININFO_DEPTH {
         let key = (rf.begin_rva, rf.end_rva, rf.unwind_info_rva);
         if visited_chain.contains(&key) {
@@ -472,24 +473,46 @@ pub(crate) fn resolve_terminal_unwind_flags<M: GuestMemReader + ?Sized>(
         visited_chain.push(key);
 
         let mut cur_rva = rf.unwind_info_rva;
+        let mut visited_indirect = Vec::with_capacity(4);
         for _ in 0..MAX_INDIRECTION_DEPTH {
             if (cur_rva & 1) == 0 {
                 break;
             }
-            let addr = image_base.checked_add(u64::from(cur_rva & !1))?;
+            let target_rva = cur_rva & !1;
+            if visited_indirect.contains(&target_rva) {
+                return None;
+            }
+            visited_indirect.push(target_rva);
+            let addr = image_base.checked_add(u64::from(target_rva))?;
             let next = read_runtime_function(mem, addr)?;
             cur_rva = next.unwind_info_rva;
         }
         if (cur_rva & 1) != 0 {
             return None;
         }
+        if visited_info_rvas.contains(&cur_rva) {
+            return None;
+        }
+        visited_info_rvas.push(cur_rva);
 
         let info_addr = image_base.checked_add(u64::from(cur_rva))?;
         let mut hdr = [0u8; 4];
         if !mem.read_bytes(info_addr, &mut hdr) {
             return None;
         }
+        let version = hdr[0] & 0x07;
+        if version != 1 && version != 2 {
+            return None;
+        }
         let flags = hdr[0] >> 3;
+        if (flags & !0x07) != 0 {
+            return None;
+        }
+        if (flags & UNW_FLAG_CHAININFO) != 0
+            && (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) != 0
+        {
+            return None;
+        }
         if (flags & UNW_FLAG_CHAININFO) == 0 {
             return Some(flags);
         }
@@ -504,6 +527,23 @@ pub(crate) fn resolve_terminal_unwind_flags<M: GuestMemReader + ?Sized>(
 struct PinnedEntryStore {
     by_key: BTreeMap<(u64, u32, u32, u32), Pin<Box<RuntimeFunctionEntry>>>,
     by_addr: BTreeMap<u64, RuntimeFunction>,
+}
+
+impl PinnedEntryStore {
+    fn prune_base(&mut self, image_base: u64) {
+        let mut removed_addrs = Vec::new();
+        self.by_key.retain(|key, entry| {
+            if key.0 == image_base {
+                removed_addrs.push(&raw const **entry as usize as u64);
+                false
+            } else {
+                true
+            }
+        });
+        for addr in removed_addrs {
+            self.by_addr.remove(&addr);
+        }
+    }
 }
 
 /// RAII guard that unregisters a PE64 image's static `.pdata` table on [`Drop`].
@@ -560,9 +600,17 @@ impl SehDispatcher {
             .register_image_table(image_base, size_of_image, functions)
     }
 
-    /// Unregisters a PE64 image's `.pdata` table by `image_base`.
+    /// Unregisters a PE64 image's `.pdata` table by `image_base` and prunes stale
+    /// pinned lookup entries when no remaining table references `image_base`.
     pub fn unregister_image_pdata(&self, image_base: u64) -> bool {
-        self.registry.unregister_image_table(image_base)
+        let removed = self.registry.unregister_image_table(image_base);
+        if removed && !self.registry.snapshot().has_base(image_base) {
+            self.pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prune_base(image_base);
+        }
+        removed
     }
 
     /// Registers a PE64 image's `.pdata` table and returns an RAII [`ImagePdataGuard`]
@@ -622,7 +670,22 @@ impl SehDispatcher {
 
     /// Runtime bridge for Win64 `RtlDeleteFunctionTable`.
     pub fn rtl_delete_function_table(&self, function_table_addr: u64) -> bool {
-        self.registry.rtl_delete_function_table(function_table_addr)
+        let base_opt = self
+            .registry
+            .snapshot()
+            .dynamic_table_base(function_table_addr);
+        let removed = self.registry.rtl_delete_function_table(function_table_addr);
+        if removed {
+            if let Some(base) = base_opt {
+                if !self.registry.snapshot().has_base(base) {
+                    self.pinned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .prune_base(base);
+                }
+            }
+        }
+        removed
     }
 
     fn pin_runtime_function(&self, base: u64, rf: RuntimeFunction) -> *const RuntimeFunctionEntry {

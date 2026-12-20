@@ -118,11 +118,16 @@ pub fn resolve_api_set(dll_name: &str) -> Option<ApiSetResolution> {
 }
 
 /// Normalizes a DLL name to lowercase and guarantees a `.dll` suffix when non-empty.
+///
+/// Honors the Windows trailing-dot convention (`"MyLib."` suppresses implicit `.dll`
+/// appending and normalizes to `"mylib"` rather than `"mylib..dll"`).
 #[must_use]
 pub fn normalize_dll_name(dll_name: &str) -> String {
     let trimmed = dll_name.trim().to_ascii_lowercase();
     if trimmed.is_empty() || trimmed.ends_with(".dll") {
         trimmed
+    } else if let Some(no_dot) = trimmed.strip_suffix('.') {
+        no_dot.to_owned()
     } else {
         format!("{trimmed}.dll")
     }

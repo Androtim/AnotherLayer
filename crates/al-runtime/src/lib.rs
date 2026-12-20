@@ -20,6 +20,7 @@ mod guest_tls;
 pub mod linux_abi;
 pub mod m7_full_stack;
 pub mod mapper;
+pub mod module_lifecycle;
 pub mod pe64_boot;
 pub mod plugin_host;
 pub mod plugin_loader;

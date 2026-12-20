@@ -232,7 +232,9 @@ impl FunctionTableRegistry {
             .copied()
             .filter(|rf| {
                 rf.begin_rva < rf.end_rva
-                    && (size_of_image == 0 || u64::from(rf.end_rva) <= size_of_image)
+                    && (size_of_image == 0
+                        || (u64::from(rf.end_rva) <= size_of_image
+                            && u64::from(rf.unwind_info_rva & !1) < size_of_image))
                     && image_base.checked_add(u64::from(rf.end_rva)).is_some()
             })
             .collect();
@@ -352,6 +354,27 @@ impl FunctionTableRegistry {
     #[must_use]
     pub fn table_count(&self) -> usize {
         self.static_tables.len() + self.dynamic_tables.len()
+    }
+
+    /// Returns `true` if any static or dynamic table is still registered for `base_address`.
+    #[must_use]
+    pub fn has_base(&self, base_address: u64) -> bool {
+        self.static_tables
+            .iter()
+            .any(|t| t.image_base == base_address)
+            || self
+                .dynamic_tables
+                .iter()
+                .any(|t| t.base_address == base_address)
+    }
+
+    /// Returns the base address currently associated with dynamic `table_id`, if any.
+    #[must_use]
+    pub fn dynamic_table_base(&self, table_id: u64) -> Option<u64> {
+        self.dynamic_tables
+            .iter()
+            .find(|t| t.table_id == table_id)
+            .map(|t| t.base_address)
     }
 
     /// Creates an immutable `Arc` snapshot for lock-free concurrent lookups.
@@ -687,6 +710,7 @@ fn resolve_guest_unwind_info<M: GuestMemReader + ?Sized>(
     rf: RuntimeFunction,
 ) -> Result<(u32, UnwindInfoHeader), AlError> {
     let mut hops: Vec<RuntimeFunction> = Vec::new();
+    let mut visited_indirect: Vec<u32> = Vec::new();
     let mut cur_rva = rf.unwind_info_rva;
     let mut exceeded = false;
 
@@ -696,6 +720,13 @@ fn resolve_guest_unwind_info<M: GuestMemReader + ?Sized>(
             break;
         }
         let target_rva = cur_rva & !1;
+        if visited_indirect.contains(&target_rva) {
+            return Err(AlError::parse(
+                "runtime::seh_unwind",
+                format!("cyclic indirect RUNTIME_FUNCTION at RVA 0x{target_rva:08x}"),
+            ));
+        }
+        visited_indirect.push(target_rva);
         let addr = image_base
             .checked_add(u64::from(target_rva))
             .ok_or_else(|| {
@@ -1006,17 +1037,22 @@ pub fn virtual_unwind_step<M: GuestMemReader + ?Sized>(
     let mut cur_info = primary_info;
     let mut cur_prolog_offset = primary_prolog_offset;
     let mut visited_chain: Vec<(u32, u32, u32)> = Vec::new();
+    let mut visited_info_rvas: Vec<u32> = Vec::new();
     let mut machine_frame_unwound = false;
 
     let (handler_rva, handler_data_rva) = loop {
         let key = (cur_rf.begin_rva, cur_rf.end_rva, cur_rf.unwind_info_rva);
-        if visited_chain.contains(&key) || visited_chain.len() >= MAX_CHAININFO_DEPTH {
+        if visited_chain.contains(&key)
+            || visited_info_rvas.contains(&cur_info_rva)
+            || visited_chain.len() >= MAX_CHAININFO_DEPTH
+        {
             return Err(AlError::parse(
                 "runtime::seh_unwind",
                 "UNW_FLAG_CHAININFO chain cycle or depth limit exceeded",
             ));
         }
         visited_chain.push(key);
+        visited_info_rvas.push(cur_info_rva);
 
         apply_unwind_codes(
             mem,
@@ -1042,10 +1078,28 @@ pub fn virtual_unwind_step<M: GuestMemReader + ?Sized>(
             cur_prolog_offset = u8::MAX;
         } else {
             let h_rva = cur_info.exception_handler_rva;
-            let hdata_rva = h_rva.map(|_| {
+            if h_rva == Some(0) {
+                return Err(AlError::parse(
+                    "runtime::seh_unwind",
+                    "UNWIND_INFO has null ExceptionHandler RVA",
+                ));
+            }
+            let hdata_rva = if h_rva.is_some() {
                 let codes_bytes = u32::from(cur_info.count_of_codes).div_ceil(2) * 4;
-                cur_info_rva.wrapping_add(4 + codes_bytes + 4)
-            });
+                let data_rva = cur_info_rva
+                    .checked_add(4)
+                    .and_then(|v| v.checked_add(codes_bytes))
+                    .and_then(|v| v.checked_add(4))
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "runtime::seh_unwind",
+                            "UNWIND_INFO HandlerData RVA overflow",
+                        )
+                    })?;
+                Some(data_rva)
+            } else {
+                None
+            };
             break (h_rva, hdata_rva);
         }
     };

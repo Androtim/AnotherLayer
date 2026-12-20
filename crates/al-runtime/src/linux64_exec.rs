@@ -1722,10 +1722,13 @@ fn find_loaded_guest_handle(env: &LinuxExecEnv, raw_name: &str, bump_ref: bool) 
     if trimmed.is_empty() {
         return None;
     }
-    let raw_lower = trimmed.replace('/', "\\").to_ascii_lowercase();
-    let (basename, has_dir, is_sys_dir) = split_module_query_name(trimmed);
-    let base_lower = basename.to_ascii_lowercase();
-    let norm_base = normalize_dll_name(basename);
+    let (norm_full, norm_base, has_dir, is_sys_dir) =
+        crate::module_lifecycle::normalize_module_query(trimmed);
+    if norm_base.is_empty() {
+        return None;
+    }
+    let api_canon =
+        al_loader::is_api_set_name(&norm_base).then(|| canonical_module_name(&norm_base));
 
     let mut mods = env
         .loaded_guest_modules
@@ -1734,20 +1737,25 @@ fn find_loaded_guest_handle(env: &LinuxExecEnv, raw_name: &str, bump_ref: bool) 
     let matched_base = mods
         .iter()
         .find(|(_, m)| {
-            if m.guest_path.replace('/', "\\").to_ascii_lowercase() == raw_lower {
+            let m_full = crate::module_lifecycle::normalize_module_query(&m.guest_path).0;
+            if !m_full.is_empty() && m_full == norm_full {
                 return true;
             }
             if !has_dir || is_sys_dir {
-                let m_lower = m.module_name.to_ascii_lowercase();
-                if m_lower == base_lower || normalize_dll_name(&m_lower) == norm_base {
+                let m_norm = normalize_dll_name(&m.module_name);
+                if m_norm == norm_base {
+                    return true;
+                }
+                if api_canon.as_deref() == Some(m_norm.as_str()) {
                     return true;
                 }
                 if let Some(ref exp) = m.export_record.exports {
-                    if !exp.dll_name.is_empty()
-                        && (exp.dll_name.to_ascii_lowercase() == base_lower
-                            || normalize_dll_name(&exp.dll_name) == norm_base)
-                    {
-                        return true;
+                    if !exp.dll_name.is_empty() {
+                        let exp_norm = normalize_dll_name(&exp.dll_name);
+                        if exp_norm == norm_base || api_canon.as_deref() == Some(exp_norm.as_str())
+                        {
+                            return true;
+                        }
                     }
                 }
             }
@@ -2864,7 +2872,10 @@ fn load_library_common(env: &LinuxExecEnv, raw_name: &str, wide: bool, flags: u3
     }
 
     if let Some((guest_path, host_path)) = find_guest_dll_on_disk(env, trimmed) {
-        let guard_key = host_path.to_string_lossy().into_owned();
+        let guard_key = fs::canonicalize(&host_path)
+            .unwrap_or_else(|_| host_path.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
         {
             let mut loading = env
                 .loading_guest_dlls
@@ -2959,7 +2970,7 @@ unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
     }
     if let Some(env) = LinuxExecEnv::get_env() {
         let key = h_module as usize as u64;
-        let removed = {
+        let (found_known, removed) = {
             let mut mods = env
                 .loaded_guest_modules
                 .lock()
@@ -2968,17 +2979,28 @@ unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
                 if !entry.is_primary_exe {
                     if entry.ref_count > 1 {
                         entry.ref_count -= 1;
-                        None
+                        (true, None)
                     } else {
-                        mods.remove(&key)
+                        (true, mods.remove(&key))
                     }
                 } else {
-                    None
+                    (true, None)
                 }
             } else {
-                None
+                (false, None)
             }
         };
+        if !found_known {
+            let is_synthetic = env
+                .hmod_to_canonical
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&key);
+            if !is_synthetic && key != env.guest_base {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                return 0;
+            }
+        }
         if let Some(mut mod_entry) = removed {
             let removed_tls_cbs: Vec<u64> = {
                 let mut templates = env

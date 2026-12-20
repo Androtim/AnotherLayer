@@ -35,7 +35,7 @@ pub use load_config::{
 pub use pdata_isa::{
     build_lowering_stub, emulate_clzero, emulate_extrq_imm, emulate_extrq_reg, emulate_insertq_imm,
     emulate_insertq_reg, lookup_runtime_function, normalize_runtime_functions,
-    parse_runtime_functions, parse_unwind_info, resolve_unwind_info,
+    parse_runtime_functions, parse_unwind_info, resolve_unwind_chain, resolve_unwind_info,
     rewrite_amd_isa_in_mapped_image, scan_code_buffer_amd_isa, scan_pdata_amd_isa, AmdIsaDetail,
     DetectedAmdInsn, IsaRewritePlan, PdataIsaScanReport, RewriteSite, RewriteStrategy,
     RuntimeFunction, UnwindCode, UnwindInfoHeader,

@@ -1,0 +1,94 @@
+{
+  "entry": 335,
+  "milestone": "Phase 2",
+  "title": "Audit and harden PE64 .pdata/RUNTIME_FUNCTION/UNWIND_INFO unwinding, dynamic multi-DLL lifecycle management, and add 4,200 deterministic fuzz cases",
+  "branch": "entry335-loader-runtime-dll-lifecycle-unwind-fuzz",
+  "base_commit": "159882a",
+  "ownership": [
+    "crates/al-loader/**",
+    "crates/al-runtime/** (excluding crates/al-runtime/src/linux64_exec/symbol_table.rs)",
+    "progress/traces/entry335_loader_runtime_dll_lifecycle_unwind_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-loader/src/pdata_isa.rs",
+      "area": "PE64 UNWIND_INFO & UNW_FLAG_CHAININFO Parsing",
+      "issue": "parse_unwind_info accepted unknown unwind opcodes (> 10), invalid UWOP_PUSH_MACHFRAME op_info (> 1), UWOP_SET_FPREG with frame_register == 0, null ExceptionHandler RVA (0), and direct self-referential CHAININFO entries; there was no full-image chain walker validating handler RVA bounds and indirect/chained cycles.",
+      "fix": "Tightened parse_unwind_info validation for opcodes, op_info, frame register, null handler RVAs, and direct self-cycles, and added resolve_unwind_chain (re-exported from al_loader) with full cycle detection (both RUNTIME_FUNCTION keys and UNWIND_INFO offsets), depth cap, and mapped-image handler RVA bounds checks."
+    },
+    {
+      "file": "crates/al-loader/src/apiset.rs",
+      "area": "DLL Name Normalization",
+      "issue": "normalize_dll_name appended .dll to Windows trailing-dot names (turning 'MyLib.' into 'mylib..dll') instead of honoring the trailing-dot convention that suppresses implicit .dll appending.",
+      "fix": "Stripped trailing '.' without appending '.dll' in normalize_dll_name so 'MyLib.' normalizes to 'mylib'."
+    },
+    {
+      "file": "crates/al-runtime/src/seh_unwind.rs",
+      "area": "x64 Virtual Unwinding & Function Table Registry",
+      "issue": "resolve_guest_unwind_info rewrote bit-0 indirect hops linearly without cycle detection (erasing short cycles <= 16 hops); virtual_unwind_step only keyed chain cycles by (begin_rva, end_rva, unwind_info_rva) instead of resolved UNWIND_INFO RVA, used wrapping_add for handler_data_rva, and allowed null handler RVAs; register_image_table did not verify unwind_info_rva < size_of_image.",
+      "fix": "Added visited_indirect cycle detection in resolve_guest_unwind_info, visited_info_rvas cycle detection plus checked_add and null-handler rejection in virtual_unwind_step, unwind_info_rva bounds filtering in register_image_table, and added has_base/dynamic_table_base helpers."
+    },
+    {
+      "file": "crates/al-runtime/src/seh_dispatch.rs",
+      "area": "SEH Dispatcher & Pinned .pdata Cleanup",
+      "issue": "resolve_terminal_unwind_flags lacked bit-0 indirection cycle checks, UNWIND_INFO RVA cycle tracking, and header version/flag validation; unregister_image_pdata and rtl_delete_function_table never pruned PinnedEntryStore, leaving stale lookup entries and leaking memory across load/unload cycles.",
+      "fix": "Hardened resolve_terminal_unwind_flags with cycle guards and version/flag validation, and added PinnedEntryStore::prune_base wired into unregister_image_pdata and rtl_delete_function_table when no remaining table references that base."
+    },
+    {
+      "file": "crates/al-runtime/src/export_forwarder.rs",
+      "area": "Module Lookup & Forwarder Cycle Detection",
+      "issue": "find_guest_module did not strip directory prefixes or handle trailing-dot normalization; resolve_runtime_export_detailed keyed visited_guest_slots by DLL name instead of unique base_addr.",
+      "fix": "Added path basename and trailing-dot normalization in find_guest_module and keyed visited_guest_slots by (guest_rec.base_addr, entry.ordinal)."
+    },
+    {
+      "file": "crates/al-runtime/src/module_lifecycle.rs",
+      "area": "Cross-Platform Multi-DLL Lifecycle Engine",
+      "issue": "There was no cross-platform, safe Rust multi-DLL lifecycle registry to test and enforce diamond/cycle dependency loading, DLL_PROCESS_ATTACH/DETACH reverse-dependency order, failed DllMain rollback, refcount saturation/underflow protection, and synchronized .pdata cleanup.",
+      "fix": "Added pure-Rust, unsafe-free ModuleLifecycleRegistry and normalize_module_query wired directly to SharedFunctionTableRegistry."
+    },
+    {
+      "file": "crates/al-runtime/src/linux64_exec.rs",
+      "area": "Linux Runtime LoadLibrary / FreeLibrary Lifecycle",
+      "issue": "find_loaded_guest_handle missed path normalization (., .., trailing dot) and API-Set aliases; load_library_common used a non-canonicalized/case-sensitive guard key; hle_free_library returned TRUE (1) with last_error=0 for unknown non-null handles.",
+      "fix": "Reused normalize_module_query and API-Set checks in find_loaded_guest_handle, canonicalized/lowercased the loading guard key in load_library_common, and returned FALSE (0) with ERROR_MOD_NOT_FOUND for unknown non-null handles in hle_free_library."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 4200,
+    "breakdown": {
+      "pdata_unwind_info_and_resolve_unwind_chain": 1200,
+      "pe64_export_forwarder_and_import_tables": 1000,
+      "multi_dll_lifecycle_graph_operations": 1500,
+      "runtime_unwind_and_function_table_registry": 500
+    },
+    "targeted_new_tests": [
+      "entry335_pdata_unwind_fuzz::entry335_parse_unwind_info_rejects_malformed_records",
+      "entry335_pdata_unwind_fuzz::entry335_resolve_unwind_chain_valid_cyclic_and_handler_bounds",
+      "entry335_pdata_unwind_fuzz::entry335_normalize_dll_name_trailing_dot_and_case",
+      "entry335_pdata_unwind_fuzz::entry335_deterministic_2200_pdata_unwind_export_import_fuzz",
+      "entry335_dll_lifecycle_unwind_fuzz::entry335_diamond_graph_attach_detach_refcount_and_pdata_cleanup",
+      "entry335_dll_lifecycle_unwind_fuzz::entry335_circular_imports_and_failed_dllmain_rollback",
+      "entry335_dll_lifecycle_unwind_fuzz::entry335_runtime_unwind_rejects_indirect_and_aliased_chaininfo_cycles",
+      "entry335_dll_lifecycle_unwind_fuzz::entry335_deterministic_2000_lifecycle_and_unwind_fuzz"
+    ],
+    "tests_passed": {
+      "al_loader_unit": 55,
+      "al_loader_integration": 16,
+      "al_runtime_unit": 68,
+      "al_runtime_al_run": 11,
+      "al_runtime_integration": 16,
+      "total_passed": 166,
+      "total_failed": 0,
+      "total_ignored": 1
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-loader -p al-runtime --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-loader -p al-runtime (CARGO_TARGET_DIR=D:\\AnotherLayer-cache\\target-cli)",
+      "cargo +1.98.1-x86_64-pc-windows-gnu check -p al-runtime --target x86_64-unknown-linux-gnu",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Did not touch crates/al-hle/**, crates/al-rhi/**, crates/al-shader/**, or crates/al-runtime/src/linux64_exec/symbol_table.rs."
+  }
+}

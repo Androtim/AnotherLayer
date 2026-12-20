@@ -296,13 +296,22 @@ const fn unwind_code_slot_count(unwind_op: u8, op_info: u8) -> usize {
 // Spec: https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
 pub fn resolve_unwind_info(
     mapped_image: &[u8],
-    mut rf: RuntimeFunction,
+    rf: RuntimeFunction,
 ) -> Result<UnwindInfoHeader, AlError> {
+    resolve_unwind_info_with_offset(mapped_image, rf).map(|(_, hdr)| hdr)
+}
+
+fn resolve_unwind_info_with_offset(
+    mapped_image: &[u8],
+    mut rf: RuntimeFunction,
+) -> Result<(usize, UnwindInfoHeader), AlError> {
     const MAX_INDIRECTION_DEPTH: usize = 16;
     let mut visited = [0usize; MAX_INDIRECTION_DEPTH];
     for hop in 0..MAX_INDIRECTION_DEPTH {
         if (rf.unwind_info_rva & 1) == 0 {
-            return parse_unwind_info(mapped_image, rf.unwind_info_rva as usize);
+            let offset = rf.unwind_info_rva as usize;
+            let hdr = parse_unwind_info(mapped_image, offset)?;
+            return Ok((offset, hdr));
         }
         let target_off = (rf.unwind_info_rva & !1) as usize;
         if visited[..hop].contains(&target_off) {
@@ -332,6 +341,73 @@ pub fn resolve_unwind_info(
     Err(AlError::parse(
         "pe64::pdata",
         "indirect RUNTIME_FUNCTION chain exceeded depth limit",
+    ))
+}
+
+/// Resolves an entire `UNW_FLAG_CHAININFO` chain inside a full mapped PE64 image buffer,
+/// following bit-0 indirections and chained `RUNTIME_FUNCTION` descriptors with strict
+/// cycle detection, depth limits, and `ExceptionHandler` RVA bounds checks.
+pub fn resolve_unwind_chain(
+    mapped_image: &[u8],
+    mut rf: RuntimeFunction,
+) -> Result<Vec<UnwindInfoHeader>, AlError> {
+    const MAX_CHAININFO_DEPTH: usize = 32;
+    let mut headers = Vec::new();
+    let mut visited_rfs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut visited_offsets: Vec<usize> = Vec::new();
+
+    for _ in 0..MAX_CHAININFO_DEPTH {
+        let rf_key = (rf.begin_rva, rf.end_rva, rf.unwind_info_rva);
+        if visited_rfs.contains(&rf_key) {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!(
+                    "cyclic UNW_FLAG_CHAININFO RUNTIME_FUNCTION [0x{:08x}..0x{:08x}) unwind=0x{:08x}",
+                    rf.begin_rva, rf.end_rva, rf.unwind_info_rva
+                ),
+            ));
+        }
+        visited_rfs.push(rf_key);
+
+        let (offset, info) = resolve_unwind_info_with_offset(mapped_image, rf)?;
+        if visited_offsets.contains(&offset) {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("cyclic UNW_FLAG_CHAININFO target UNWIND_INFO at 0x{offset:x}"),
+            ));
+        }
+        visited_offsets.push(offset);
+
+        if let Some(handler_rva) = info.exception_handler_rva {
+            if handler_rva == 0 || (handler_rva as usize) >= mapped_image.len() {
+                return Err(AlError::parse(
+                    "pe64::pdata",
+                    format!(
+                        "UNWIND_INFO ExceptionHandler RVA 0x{handler_rva:08x} out of mapped image bounds (len=0x{:x})",
+                        mapped_image.len()
+                    ),
+                ));
+            }
+        }
+
+        let next_rf = info.chained_function;
+        let is_chained = (info.flags & 0x04) != 0;
+        headers.push(info);
+
+        if !is_chained {
+            return Ok(headers);
+        }
+        rf = next_rf.ok_or_else(|| {
+            AlError::parse(
+                "pe64::pdata",
+                "UNW_FLAG_CHAININFO set without chained RUNTIME_FUNCTION",
+            )
+        })?;
+    }
+
+    Err(AlError::parse(
+        "pe64::pdata",
+        "UNW_FLAG_CHAININFO chain exceeded depth limit",
     ))
 }
 
@@ -389,11 +465,33 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
         let code_offset = codes_bytes[off];
         let unwind_op = codes_bytes[off + 1] & 0x0F;
         let op_info = codes_bytes[off + 1] >> 4;
+        if unwind_op > 10 {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("UNWIND_CODE has invalid opcode {unwind_op} at slot {idx}"),
+            ));
+        }
         // Spec: UWOP_ALLOC_LARGE (1) only defines OpInfo 0 (2 slots) and 1 (3 slots).
         if unwind_op == 1 && op_info > 1 {
             return Err(AlError::parse(
                 "pe64::pdata",
                 format!("UNWIND_CODE UWOP_ALLOC_LARGE has invalid op_info {op_info} at slot {idx}"),
+            ));
+        }
+        // Spec: UWOP_SET_FPREG (3) requires a non-zero FrameRegister in UNWIND_INFO.
+        if unwind_op == 3 && frame_register == 0 {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("UNWIND_CODE UWOP_SET_FPREG at slot {idx} used with frame_register == 0"),
+            ));
+        }
+        // Spec: UWOP_PUSH_MACHFRAME (10) only defines OpInfo 0 (no error code) and 1 (error code).
+        if unwind_op == 10 && op_info > 1 {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!(
+                    "UNWIND_CODE UWOP_PUSH_MACHFRAME has invalid op_info {op_info} at slot {idx}"
+                ),
             ));
         }
         let slots = unwind_code_slot_count(unwind_op, op_info);
@@ -436,7 +534,14 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
     let is_chained = (flags & 0x04) != 0;
     let has_handler = (flags & 0x03) != 0 && !is_chained;
     let exception_handler_rva = if has_handler {
-        Some(read_u32(bytes, aligned_after_codes)?)
+        let handler_rva = read_u32(bytes, aligned_after_codes)?;
+        if handler_rva == 0 {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("UNWIND_INFO at 0x{offset:x} has null ExceptionHandler RVA"),
+            ));
+        }
+        Some(handler_rva)
     } else {
         None
     };
@@ -461,6 +566,12 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
                 format!(
                     "UNWIND_INFO chained RUNTIME_FUNCTION has end_rva 0x{end_rva:08x} < begin_rva 0x{begin_rva:08x}"
                 ),
+            ));
+        }
+        if (unwind_info_rva & 1) == 0 && (unwind_info_rva as usize) == offset {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("UNWIND_INFO at 0x{offset:x} has self-referential CHAININFO"),
             ));
         }
         Some(RuntimeFunction {

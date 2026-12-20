@@ -306,7 +306,8 @@ pub fn synthetic_parent_dll_fallback(canonical_dll: &str) -> Option<&'static str
 }
 
 /// Finds a loaded guest module matching `dll_name` by raw name, `.dll`-normalized name,
-/// embedded PE export `dll_name`, or canonical API-Set target.
+/// path basename (with trailing-dot normalization), embedded PE export `dll_name`, or
+/// canonical API-Set target.
 #[must_use]
 pub fn find_guest_module<'a>(
     guest_modules: &'a [Arc<GuestModuleExportRecord>],
@@ -317,13 +318,25 @@ pub fn find_guest_module<'a>(
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
+    let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    let basename_lower = basename.to_ascii_lowercase();
     let normalized = normalize_dll_name(trimmed);
-    let api_canon = is_api_set_name(trimmed).then(|| canonical_module_name(trimmed));
+    let basename_norm = normalize_dll_name(basename);
+    let api_canon = is_api_set_name(basename).then(|| canonical_module_name(basename));
 
     let match_rec = |needle: &str| -> Option<&'a GuestModuleExportRecord> {
         guest_modules.iter().map(Arc::as_ref).find(|rec| {
             let rec_lower = rec.module_name.to_ascii_lowercase();
-            if rec_lower == needle || normalize_dll_name(&rec_lower) == needle {
+            let rec_base = rec_lower
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&rec_lower)
+                .trim();
+            if rec_lower == needle
+                || normalize_dll_name(&rec_lower) == needle
+                || rec_base == needle
+                || normalize_dll_name(rec_base) == needle
+            {
                 return true;
             }
             rec.exports.as_ref().is_some_and(|dir| {
@@ -343,8 +356,25 @@ pub fn find_guest_module<'a>(
             }
         })
         .or_else(|| {
+            if basename_lower != lower && basename_lower != normalized {
+                match_rec(&basename_lower)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if basename_norm != lower
+                && basename_norm != normalized
+                && basename_norm != basename_lower
+            {
+                match_rec(&basename_norm)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
             api_canon.as_deref().and_then(|canon| {
-                if canon != normalized {
+                if canon != normalized && canon != basename_norm {
                     match_rec(canon)
                 } else {
                     None
@@ -445,7 +475,7 @@ pub fn resolve_runtime_export_detailed<'a, H: HleExportLookup + ?Sized>(
         }
     };
     let mut current_symbol = symbol.clone();
-    let mut visited_guest_slots: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut visited_guest_slots: BTreeSet<(u64, u32)> = BTreeSet::new();
     let mut visited_hle_nodes: BTreeSet<(String, ForwardedSymbol)> = BTreeSet::new();
     let mut chain = Vec::new();
 
@@ -471,12 +501,7 @@ pub fn resolve_runtime_export_detailed<'a, H: HleExportLookup + ?Sized>(
                     .find_symbol(&current_symbol)
                     .ok_or(ExportResolveError::NotFound)?;
 
-                let slot_key_dll = if dir.dll_name.is_empty() {
-                    normalize_dll_name(&label)
-                } else {
-                    normalize_dll_name(&dir.dll_name)
-                };
-                if !visited_guest_slots.insert((slot_key_dll, entry.ordinal)) {
+                if !visited_guest_slots.insert((guest_rec.base_addr, entry.ordinal)) {
                     return Err(ExportResolveError::CycleDetected);
                 }
 
