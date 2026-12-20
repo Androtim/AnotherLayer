@@ -1387,7 +1387,7 @@ static VTBL_D3D11_ON_12_DEVICE: D11VTable<6> = D11VTable([
     d11on12_acquire_wrapped as *const () as *const c_void, // 5: AcquireWrappedResources
 ]);
 
-static VTBL_DXGI_DEVICE: D11VTable<14> = D11VTable([
+static VTBL_DXGI_DEVICE: D11VTable<18> = D11VTable([
     qi(),
     ar(),
     rl(),
@@ -1395,13 +1395,17 @@ static VTBL_DXGI_DEVICE: D11VTable<14> = D11VTable([
     s_hr(),
     s_hr(),
     s_ni(), // 0..6: IDXGIObject
-    s_ni(),
-    s_ni(),
-    s_hr(),
-    s_hr(),
-    s_hr(),
-    s_hr(),
-    s_hr(), // 7..13: IDXGIDevice1/2/3
+    s_ni(), // 7: GetAdapter
+    s_ni(), // 8: CreateSurface
+    s_hr(), // 9: QueryResourceResidency
+    s_hr(), // 10: SetGPUThreadPriority
+    s_hr(), // 11: GetGPUThreadPriority
+    s_hr(), // 12: IDXGIDevice1::SetMaximumFrameLatency
+    s_hr(), // 13: IDXGIDevice1::GetMaximumFrameLatency
+    s_hr(), // 14: IDXGIDevice2::OfferResources
+    s_hr(), // 15: IDXGIDevice2::ReclaimResources
+    s_hr(), // 16: IDXGIDevice2::EnqueueSetEvent
+    s_vd(), // 17: IDXGIDevice3::Trim
 ]);
 
 static VTBL_D3D11_DEVICE_CONTEXT: D11VTable<115> = {
@@ -1430,7 +1434,7 @@ static VTBL_D3D11_RESOURCE: D11VTable<10> = D11VTable([
     s_z(), // 7..9: ID3D11Resource
 ]);
 
-static VTBL_DXGI_SURFACE: D11VTable<11> = D11VTable([
+static VTBL_DXGI_SURFACE: D11VTable<14> = D11VTable([
     qi(),
     ar(),
     rl(),
@@ -1438,10 +1442,13 @@ static VTBL_DXGI_SURFACE: D11VTable<11> = D11VTable([
     s_hr(),
     s_hr(),
     s_ni(), // 0..6: IDXGIObject
-    s_ni(),
-    s_hr(),
-    s_ni(),
-    s_hr(), // 7: GetDevice, 8: GetDesc, 9: Map, 10: Unmap
+    s_ni(), // 7: GetDevice
+    s_hr(), // 8: GetDesc
+    s_ni(), // 9: Map
+    s_hr(), // 10: Unmap
+    s_ni(), // 11: IDXGISurface1::GetDC
+    s_ni(), // 12: IDXGISurface1::ReleaseDC
+    s_ni(), // 13: IDXGISurface2::GetResource
 ]);
 
 static VTBL_ID2D1_FACTORY3: D11VTable<29> = {
@@ -1456,8 +1463,8 @@ static VTBL_ID2D1_FACTORY3: D11VTable<29> = {
     D11VTable(t)
 };
 
-static VTBL_ID2D1_DEVICE2: D11VTable<16> = {
-    let mut t = [s_ni(); 16];
+static VTBL_ID2D1_DEVICE2: D11VTable<15> = {
+    let mut t = [s_ni(); 15];
     t[0] = qi();
     t[1] = ar();
     t[2] = rl();
@@ -1465,11 +1472,12 @@ static VTBL_ID2D1_DEVICE2: D11VTable<16> = {
     t[4] = d2d_device_create_dc as *const () as *const c_void; // ID2D1Device::CreateDeviceContext
     t[11] = d2d_device_create_dc as *const () as *const c_void; // ID2D1Device1::CreateDeviceContext
     t[12] = d2d_device_create_dc as *const () as *const c_void; // ID2D1Device2::CreateDeviceContext
+    t[13] = s_vd(); // FlushDeviceContexts
     D11VTable(t)
 };
 
-static VTBL_ID2D1_DEVICE_CONTEXT2: D11VTable<95> = {
-    let mut t = [s_vd(); 95];
+static VTBL_ID2D1_DEVICE_CONTEXT2: D11VTable<106> = {
+    let mut t = [s_vd(); 106];
     t[0] = qi();
     t[1] = ar();
     t[2] = rl();
@@ -1483,6 +1491,18 @@ static VTBL_ID2D1_DEVICE_CONTEXT2: D11VTable<95> = {
     t[49] = d2d_dc_end_draw as *const () as *const c_void; // 49: EndDraw
     t[62] = d2d_dc_create_bmp as *const () as *const c_void; // 62: CreateBitmapFromDxgiSurface
     t[74] = d2d_dc_set_target as *const () as *const c_void; // 74: SetTarget
+                                                             // ID2D1DeviceContext2 (slots 95..105)
+    t[95] = s_ni(); // CreateInk
+    t[96] = s_ni(); // CreateInkStyle
+    t[97] = s_ni(); // CreateGradientMesh
+    t[98] = s_ni(); // CreateImageSourceFromWic
+    t[99] = s_ni(); // CreateLookupTable3D
+    t[100] = s_ni(); // CreateImageSourceFromDxgi
+    t[101] = s_ni(); // GetGradientMeshWorldBounds
+    t[102] = s_vd(); // DrawInk
+    t[103] = s_vd(); // DrawGradientMesh
+    t[104] = s_vd(); // DrawGdiMetafile
+    t[105] = s_ni(); // CreateTransformedImageSource
     D11VTable(t)
 };
 
@@ -1499,22 +1519,23 @@ static VTBL_ID2D1_SOLID_COLOR_BRUSH: D11VTable<10> = D11VTable([
     s_z(),
 ]);
 
-static VTBL_ID2D1_BITMAP1: D11VTable<15> = D11VTable([
+static VTBL_ID2D1_BITMAP1: D11VTable<16> = D11VTable([
     qi(),
     ar(),
     rl(),
-    s_vd(),
-    s_z(),
-    s_z(),
-    s_z(),
-    s_z(),
-    s_hr(),
-    s_hr(),
-    s_hr(),
-    s_vd(),
-    s_z(),
-    s_hr(),
-    s_vd(),
+    s_vd(), // 3: GetFactory
+    s_z(),  // 4: GetSize
+    s_z(),  // 5: GetPixelSize
+    s_z(),  // 6: GetPixelFormat
+    s_vd(), // 7: GetDpi
+    s_hr(), // 8: CopyFromBitmap
+    s_hr(), // 9: CopyFromRenderTarget
+    s_hr(), // 10: CopyFromMemory
+    s_vd(), // 11: GetColorContext
+    s_z(),  // 12: GetOptions
+    s_hr(), // 13: GetSurface
+    s_ni(), // 14: Map
+    s_hr(), // 15: Unmap
 ]);
 
 static VTBL_IDWRITE_FACTORY: D11VTable<24> = {

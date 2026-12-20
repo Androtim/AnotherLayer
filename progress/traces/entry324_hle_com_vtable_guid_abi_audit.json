@@ -1,0 +1,179 @@
+{
+  "entry": 324,
+  "milestone": "M12",
+  "title": "Systematic Win64 COM GUID, vtable bounds, and repr(C) struct ABI audit across al-hle",
+  "branch": "entry324-hle-com-vtable-guid-abi-audit",
+  "base_commit": "e6bd9f6",
+  "header_reference": {
+    "windows_sdk": "10.0.22000.0",
+    "headers": [
+      "d3d12.h",
+      "d3d11.h..d3d11_4.h",
+      "d3d11on12.h",
+      "dxgi.h..dxgi1_6.h",
+      "dcomp.h",
+      "directmanipulation.h",
+      "dwrite.h..dwrite_3.h",
+      "d2d1.h..d2d1_3.h",
+      "audioclient.h",
+      "mmdeviceapi.h",
+      "propsys.h",
+      "xaudio2.h",
+      "mfobjects.h",
+      "mfreadwrite.h",
+      "mftransform.h",
+      "wincodec.h",
+      "mmreg.h"
+    ],
+    "post_22000_references": [
+      "Microsoft DirectX-Headers (d3d12.idl: ID3D12Device10, ID3D12SDKConfiguration1, ID3D12GraphicsCommandList7..12)",
+      "Microsoft DirectStorage (dstorage.h: IDStorageFactory, IDStorageQueue, IDStorageQueue1, IDStorageFile, IDStorageStatusArray)"
+    ],
+    "sdk_index_stats": {
+      "headers_scanned": 110,
+      "guid_names_indexed": 5443,
+      "unique_guids_indexed": 3548,
+      "midl_c_vtbl_structs_parsed": 665
+    }
+  },
+  "audit_coverage": {
+    "guid_constants_audited": 326,
+    "com_vtables_audited": 137,
+    "repr_c_structs_locked": 43,
+    "modules_audited": [
+      "crates/al-hle/src/d3d12_com.rs (18 vtables, 69 GUIDs)",
+      "crates/al-hle/src/d3d11_com.rs (18 vtables, 28 GUIDs)",
+      "crates/al-hle/src/d3d11on12_d2d.rs (13 vtables, 27 GUIDs)",
+      "crates/al-hle/src/dcomp_com.rs (7 vtables, 9 GUIDs)",
+      "crates/al-hle/src/win64_os_ext/dmanip_com.rs (5 vtables, 12 GUIDs)",
+      "crates/al-hle/src/dwrite_com.rs (24 vtables, 39 GUIDs)",
+      "crates/al-hle/src/d2d1_com.rs (21 vtables, 28 GUIDs)",
+      "crates/al-hle/src/audio_wasapi.rs (7 vtables, 14 GUIDs)",
+      "crates/al-hle/src/xaudio2_com.rs (4 vtables, 4 GUIDs)",
+      "crates/al-hle/src/mfplat_com.rs (9 vtables, 56 GUIDs)",
+      "crates/al-hle/src/wic_com.rs (7 vtables, 29 GUIDs)",
+      "crates/al-hle/src/dstorage_com.rs (4 vtables, 5 GUIDs)",
+      "crates/al-hle/src/d3dcompiler_com.rs (4 GUIDs)",
+      "crates/al-hle/src/oleaut32_com.rs (4 GUIDs)"
+    ]
+  },
+  "mismatches_fixed": [
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "symbol": "IID_ID3D11_TEXTURE2D1",
+      "category": "guid",
+      "before": "51218251-1e33-4617-9ccb-4d3a29297197",
+      "after": "51218251-1e33-4617-9ccb-4d3a4367e7bb",
+      "sdk_ref": "d3d11_3.h:268",
+      "impact": "QueryInterface(IID_ID3D11Texture2D1) previously returned E_NOINTERFACE."
+    },
+    {
+      "file": "crates/al-hle/src/dwrite_com.rs",
+      "symbol": "IID_IDWRITE_FONT_FAMILY (+ IID_IDWRITE_FONT_FAMILY1)",
+      "category": "guid",
+      "before": "da20d8ef-812a-4c43-9802-62ec4abd7adf",
+      "after": "da20d8ef-812a-4c43-9802-62ec4abd7add (Family) and ...4abd7adf (Family1)",
+      "sdk_ref": "dwrite.h:1544 and dwrite_3.h:825",
+      "impact": "IID_IDWRITE_FONT_FAMILY carried IDWriteFontFamily1's GUID, so QueryInterface(IID_IDWriteFontFamily) failed with E_NOINTERFACE. Added IID_IDWRITE_FONT_FAMILY1 and accepted both on DWritePayload::FontFamily (already 12 slots)."
+    },
+    {
+      "file": "crates/al-hle/src/wic_com.rs",
+      "symbol": "CLSID_WIC_IMAGING_FACTORY2",
+      "category": "guid",
+      "before": "317d06e8-5f24-433d-bd73-7af074f164e5",
+      "after": "317d06e8-5f24-433d-bdf7-79ce68d8abc2",
+      "sdk_ref": "wincodec.h:373",
+      "impact": "CoCreateInstance with the real SDK CLSID_WICImagingFactory2 failed to match."
+    },
+    {
+      "file": "crates/al-hle/src/wic_com.rs",
+      "symbol": "CLSID_WIC_TIFF_DECODER",
+      "category": "guid",
+      "before": "b54e85d9-fe23-499f-8b88-6acea713752c",
+      "after": "b54e85d9-fe23-499f-8b88-6acea713752b",
+      "sdk_ref": "wincodec.h:392",
+      "impact": "Off-by-one final byte caused CLSID_WICTiffDecoder lookups to fail."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "symbol": "VTBL_DEVICE1",
+      "category": "vtable_bounds",
+      "before": "50 slots (ID3D11Device1) while QI advertised ID3D11Device2..5 (69 slots)",
+      "after": "69 slots (full ID3D11Device..5 with matching void/E_NOTIMPL stubs)",
+      "sdk_ref": "d3d11_2.h..d3d11_4.h",
+      "impact": "Eliminates out-of-bounds vtable reads on slots 50..68 when callers QI ID3D11Device2..5."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "symbol": "VTBL_DXGI_DEVICE3",
+      "category": "vtable_bounds",
+      "before": "18 slots (IDXGIDevice3) while QI advertised IDXGIDevice4 (20 slots)",
+      "after": "20 slots (adds OfferResources1 slot 18 and ReclaimResources1 slot 19 returning E_NOTIMPL)",
+      "sdk_ref": "dxgi1_5.h",
+      "impact": "Eliminates out-of-bounds vtable reads on slots 18..19 when callers QI IDXGIDevice4."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "symbol": "VTBL_DXGI_SURFACE",
+      "category": "vtable_bounds",
+      "before": "11 slots (IDXGISurface) while QI advertised IDXGISurface1/2 (13/14 slots)",
+      "after": "14 slots (adds GetDC, ReleaseDC, GetResource returning E_NOTIMPL)",
+      "sdk_ref": "dxgi.h and dxgi1_2.h",
+      "impact": "Eliminates out-of-bounds vtable reads on slots 11..13 when callers QI IDXGISurface1 or IDXGISurface2."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11_com.rs",
+      "symbol": "VTBL_TEXTURE2D slot 11 (ID3D11Texture2D1::GetDesc1)",
+      "category": "struct_abi",
+      "before": "Aliased tex2d_get_desc_impl (44 bytes), leaving TextureLayout (bytes 44..48) unwritten",
+      "after": "Added D3d11Texture2dDesc1 (48 bytes) and tex2d_get_desc1_impl writing texture_layout = 0",
+      "sdk_ref": "d3d11_3.h",
+      "impact": "Prevents uninitialized TextureLayout reads when callers pass an unzeroed D3D11_TEXTURE2D_DESC1."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11on12_d2d.rs",
+      "symbol": "VTBL_DXGI_DEVICE and VTBL_DXGI_SURFACE",
+      "category": "vtable_bounds",
+      "before": "VTBL_DXGI_DEVICE had 14 slots while QI advertised IDXGIDevice2/3 (17/18); VTBL_DXGI_SURFACE had 11 slots while QI advertised IDXGISurface1/2 (13/14)",
+      "after": "VTBL_DXGI_DEVICE extended to 18 slots (Trim void at slot 17); VTBL_DXGI_SURFACE extended to 14 slots (GetDC/ReleaseDC/GetResource E_NOTIMPL)",
+      "sdk_ref": "dxgi.h..dxgi1_3.h",
+      "impact": "Eliminates out-of-bounds vtable reads on D3D11On12 device and wrapped surface tear-offs."
+    },
+    {
+      "file": "crates/al-hle/src/d3d11on12_d2d.rs",
+      "symbol": "VTBL_ID2D1_DEVICE2, VTBL_ID2D1_DEVICE_CONTEXT2, and VTBL_ID2D1_BITMAP1",
+      "category": "vtable_bounds",
+      "before": "Device2 had 16 slots (SDK 15); DeviceContext2 had 95 slots (SDK 106); Bitmap1 had 15 slots (SDK 16, missing Unmap)",
+      "after": "Device2 tightened to 15 slots (FlushDeviceContexts void at slot 13); DeviceContext2 extended to 106 slots (slots 95..105 matching void/E_NOTIMPL); Bitmap1 extended to 16 slots (Map E_NOTIMPL at slot 14, Unmap S_OK at slot 15)",
+      "sdk_ref": "d2d1_1.h and d2d1_3.h",
+      "impact": "Eliminates out-of-bounds vtable reads on ID2D1DeviceContext2 slots 95..105 and ID2D1Bitmap1::Unmap slot 15."
+    }
+  ],
+  "new_tests": [
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::guid_struct_is_little_endian_16_bytes",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::d3d12_and_dxgi_guids_match_windows_sdk",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::d3d11_dwrite_wic_dcomp_dmanip_d2d1_xaudio2_dstorage_mf_guids_match_sdk",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::critical_win64_struct_sizes_and_offsets_match_sdk",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::d3d11_advertised_vtable_bounds_and_tex2d1_desc_are_safe",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::d3d11on12_d2d_advertised_vtable_bounds_are_safe",
+    "crates/al-hle/tests/com_vtable_guid_abi_audit.rs::dwrite_font_family_and_family1_qi_both_succeed"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_hle_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_hle": {
+      "passed": 825,
+      "failed": 0,
+      "ignored": 1,
+      "lib_unit_tests": 777,
+      "al_evdev_probe_tests": 16,
+      "al_inspect_tests": 8,
+      "com_vtable_guid_abi_audit_tests": 7,
+      "d3d11_lavapipe_e2e_tests": 8,
+      "hle_fuzz_hardening_tests": 8,
+      "m1_boot_tracer_tests": 1
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

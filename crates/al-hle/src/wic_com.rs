@@ -64,12 +64,12 @@ pub const CLSID_WIC_IMAGING_FACTORY: Guid = Guid::new(
     0x4615,
     [0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A],
 );
-/// `CLSID_WICImagingFactory2` (`317D06E8-5F24-433D-BD73-7AF074F164E5`).
+/// `CLSID_WICImagingFactory2` (`317D06E8-5F24-433D-BDF7-79CE68D8ABC2`, `wincodec.h`).
 pub const CLSID_WIC_IMAGING_FACTORY2: Guid = Guid::new(
     0x317D_06E8,
     0x5F24,
     0x433D,
-    [0xBD, 0x73, 0x7A, 0xF0, 0x74, 0xF1, 0x64, 0xE5],
+    [0xBD, 0xF7, 0x79, 0xCE, 0x68, 0xD8, 0xAB, 0xC2],
 );
 /// `CLSID_WICGifDecoder` (`381DDA3C-9CE9-4834-A23E-1F98F8FC52BE`).
 pub const CLSID_WIC_GIF_DECODER: Guid = Guid::new(
@@ -85,12 +85,12 @@ pub const CLSID_WIC_ICO_DECODER: Guid = Guid::new(
     0x4AAD,
     [0xA8, 0xD7, 0xE0, 0x6B, 0xAF, 0xEB, 0xCD, 0xFE],
 );
-/// `CLSID_WICTiffDecoder` (`B54E85D9-FE23-499F-8B88-6ACEA713752C`).
+/// `CLSID_WICTiffDecoder` (`B54E85D9-FE23-499F-8B88-6ACEA713752B`, `wincodec.h`).
 pub const CLSID_WIC_TIFF_DECODER: Guid = Guid::new(
     0xB54E_85D9,
     0xFE23,
     0x499F,
-    [0x8B, 0x88, 0x6A, 0xCE, 0xA7, 0x13, 0x75, 0x2C],
+    [0x8B, 0x88, 0x6A, 0xCE, 0xA7, 0x13, 0x75, 0x2B],
 );
 /// `CLSID_WICWebpDecoder` (`7693E886-51C9-4070-8419-9F70738EC8FA`).
 pub const CLSID_WIC_WEBP_DECODER: Guid = Guid::new(

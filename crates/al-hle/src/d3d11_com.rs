@@ -169,7 +169,7 @@ pub const IID_ID3D11_TEXTURE2D1: Guid = Guid::new(
     0x5121_8251,
     0x1e33,
     0x4617,
-    [0x9c, 0xcb, 0x4d, 0x3a, 0x29, 0x29, 0x71, 0x97],
+    [0x9c, 0xcb, 0x4d, 0x3a, 0x43, 0x67, 0xe7, 0xbb],
 );
 pub const IID_ID3D11_VIEW: Guid = Guid::new(
     0x839d_1216,
@@ -294,6 +294,22 @@ pub struct D3d11Texture2dDesc {
     pub bind_flags: u32,
     pub cpu_access_flags: u32,
     pub misc_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3d11Texture2dDesc1 {
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u32,
+    pub array_size: u32,
+    pub format: u32,
+    pub sample_desc: DxgiSampleDesc,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
+    pub texture_layout: u32,
 }
 
 #[repr(C)]
@@ -2300,6 +2316,45 @@ unsafe fn tex2d_get_desc_impl(this: *mut D3d11ComObject, p_desc: *mut D3d11Textu
         .map(|r| &r.meta)
     {
         ptr::write_unaligned(p_desc, *desc);
+    }
+}
+
+unsafe fn tex2d_get_desc1_impl(this: *mut D3d11ComObject, p_desc: *mut D3d11Texture2dDesc1) {
+    if !is_valid_mut_ptr(p_desc) {
+        return;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(rid) = obj.payload.resource_id() else {
+        return;
+    };
+    if let Some(D3d11ResourceMeta::Texture2D { desc }) = obj
+        .payload
+        .state()
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .resources
+        .get(&rid)
+        .map(|r| &r.meta)
+    {
+        ptr::write_unaligned(
+            p_desc,
+            D3d11Texture2dDesc1 {
+                width: desc.width,
+                height: desc.height,
+                mip_levels: desc.mip_levels,
+                array_size: desc.array_size,
+                format: desc.format,
+                sample_desc: desc.sample_desc,
+                usage: desc.usage,
+                bind_flags: desc.bind_flags,
+                cpu_access_flags: desc.cpu_access_flags,
+                misc_flags: desc.misc_flags,
+                texture_layout: 0, // D3D11_TEXTURE_LAYOUT_UNDEFINED
+            },
+        );
     }
 }
 
@@ -6482,6 +6537,7 @@ d11p_abi_fn!(r_set_ev(this: *mut D3d11ComObject, v: u32) => res_set_eviction_imp
 d11p_abi_fn!(r_get_ev(this: *mut D3d11ComObject) -> u32 => res_get_eviction_impl);
 d11p_abi_fn!(b_desc(this: *mut D3d11ComObject, p: *mut D3d11BufferDesc) => buffer_get_desc_impl);
 d11p_abi_fn!(t2_desc(this: *mut D3d11ComObject, p: *mut D3d11Texture2dDesc) => tex2d_get_desc_impl);
+d11p_abi_fn!(t2_desc1(this: *mut D3d11ComObject, p: *mut D3d11Texture2dDesc1) => tex2d_get_desc1_impl);
 d11p_abi_fn!(sf_desc(this: *mut D3d11ComObject, p: *mut DxgiSurfaceDesc) -> i32 => dxgi_surface_get_desc_impl);
 d11p_abi_fn!(sf_dev(this: *mut D3d11ComObject, r: *const Guid, p: *mut *mut c_void) -> i32 => dxgi_surface_get_device_impl);
 d11p_abi_fn!(v_res(this: *mut D3d11ComObject, pp: *mut *mut c_void) => view_get_resource_impl);
@@ -6698,8 +6754,8 @@ const fn s_pdi() -> *const c_void {
     d_set_pdi as *const () as *const c_void
 }
 
-static VTBL_DEVICE1: VTable<50> = {
-    let mut t = [s_ni(); 50];
+static VTBL_DEVICE1: VTable<69> = {
+    let mut t = [s_ni(); 69];
     t[0] = qi();
     t[1] = ar();
     t[2] = rl();
@@ -6751,10 +6807,33 @@ static VTBL_DEVICE1: VTable<50> = {
     t[47] = s_ni(); // CreateDeviceContextState
     t[48] = s_ni(); // OpenSharedResource1
     t[49] = s_ni(); // OpenSharedResourceByName
+                    // ID3D11Device2 (slots 50..53)
+    t[50] = s_vd(); // GetImmediateContext2
+    t[51] = s_ni(); // CreateDeferredContext2
+    t[52] = s_vd(); // GetResourceTiling
+    t[53] = s_ni(); // CheckMultisampleQualityLevels1
+                    // ID3D11Device3 (slots 54..64)
+    t[54] = s_ni(); // CreateTexture2D1
+    t[55] = s_ni(); // CreateTexture3D1
+    t[56] = s_ni(); // CreateRasterizerState2
+    t[57] = s_ni(); // CreateShaderResourceView1
+    t[58] = s_ni(); // CreateUnorderedAccessView1
+    t[59] = s_ni(); // CreateRenderTargetView1
+    t[60] = s_ni(); // CreateQuery1
+    t[61] = s_vd(); // GetImmediateContext3
+    t[62] = s_ni(); // CreateDeferredContext3
+    t[63] = s_vd(); // WriteToSubresource
+    t[64] = s_vd(); // ReadFromSubresource
+                    // ID3D11Device4 (slots 65..66)
+    t[65] = s_ni(); // RegisterDeviceRemovedEvent
+    t[66] = s_vd(); // UnregisterDeviceRemoved
+                    // ID3D11Device5 (slots 67..68)
+    t[67] = s_ni(); // OpenSharedFence
+    t[68] = s_ni(); // CreateFence
     VTable(t)
 };
 
-static VTBL_DXGI_DEVICE3: VTable<18> = VTable([
+static VTBL_DXGI_DEVICE3: VTable<20> = VTable([
     qi(),
     ar(),
     rl(),
@@ -6773,6 +6852,8 @@ static VTBL_DXGI_DEVICE3: VTable<18> = VTable([
     s_hr(),                                    // 15: ReclaimResources
     s_hr(),                                    // 16: EnqueueSetEvent
     dx_trim as *const () as *const c_void,     // 17: Trim
+    s_ni(),                                    // 18: IDXGIDevice4::OfferResources1
+    s_ni(),                                    // 19: IDXGIDevice4::ReclaimResources1
 ]);
 
 static VTBL_DEVICE_CONTEXT1: VTable<134> = {
@@ -6865,10 +6946,10 @@ static VTBL_TEXTURE2D: VTable<12> = VTable([
     r_set_ev as *const () as *const c_void,
     r_get_ev as *const () as *const c_void,
     t2_desc as *const () as *const c_void,
-    t2_desc as *const () as *const c_void, // Texture2D1::GetDesc1 prefix matches
+    t2_desc1 as *const () as *const c_void, // 11: ID3D11Texture2D1::GetDesc1
 ]);
 
-static VTBL_DXGI_SURFACE: VTable<11> = VTable([
+static VTBL_DXGI_SURFACE: VTable<14> = VTable([
     qi(),
     ar(),
     rl(),
@@ -6878,8 +6959,11 @@ static VTBL_DXGI_SURFACE: VTable<11> = VTable([
     dx_parent as *const () as *const c_void,
     sf_dev as *const () as *const c_void,
     sf_desc as *const () as *const c_void,
-    s_ni(),
-    s_hr(),
+    s_ni(), // 9: Map
+    s_hr(), // 10: Unmap
+    s_ni(), // 11: IDXGISurface1::GetDC
+    s_ni(), // 12: IDXGISurface1::ReleaseDC
+    s_ni(), // 13: IDXGISurface2::GetResource
 ]);
 
 static VTBL_RTV: VTable<9> = VTable([

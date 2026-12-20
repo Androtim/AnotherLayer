@@ -210,8 +210,15 @@ pub const IID_IDWRITE_FONT_LIST: Guid = Guid::new(
     0x4ec1,
     [0xae, 0xf9, 0xa2, 0xfb, 0x86, 0xed, 0x6a, 0xcb],
 );
-/// `IID_IDWriteFontFamily` (`da20d8ef-812a-4c43-9802-62ec4abd7adf`).
+/// `IID_IDWriteFontFamily` (`da20d8ef-812a-4c43-9802-62ec4abd7add`, `dwrite.h`).
 pub const IID_IDWRITE_FONT_FAMILY: Guid = Guid::new(
+    0xda20_d8ef,
+    0x812a,
+    0x4c43,
+    [0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdd],
+);
+/// `IID_IDWriteFontFamily1` (`da20d8ef-812a-4c43-9802-62ec4abd7adf`, `dwrite_3.h`).
+pub const IID_IDWRITE_FONT_FAMILY1: Guid = Guid::new(
     0xda20_d8ef,
     0x812a,
     0x4c43,
@@ -4442,7 +4449,9 @@ fn supports_iid(payload: &DWritePayload, iid: &Guid) -> bool {
         }
         DWritePayload::FontList(_, _) => *iid == IID_IDWRITE_FONT_LIST,
         DWritePayload::FontFamily(_, _) => {
-            *iid == IID_IDWRITE_FONT_LIST || *iid == IID_IDWRITE_FONT_FAMILY
+            *iid == IID_IDWRITE_FONT_LIST
+                || *iid == IID_IDWRITE_FONT_FAMILY
+                || *iid == IID_IDWRITE_FONT_FAMILY1
         }
         DWritePayload::Font(_, _, _) => *iid == IID_IDWRITE_FONT,
         DWritePayload::FontFallback(_) => *iid == IID_IDWRITE_FONT_FALLBACK,
