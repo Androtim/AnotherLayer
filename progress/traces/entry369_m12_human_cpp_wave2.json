@@ -1,0 +1,261 @@
+{
+  "schema_version": 1,
+  "entry": 369,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry369-m12-human-cpp-wave2-tracy-shadered-love-raylib",
+  "base_commit": "73db393",
+  "title": "M12 Wave 2: Tracy Profiler v0.15.1 + rguilayout + rguistyler + riconpacker Live Wayland OpenGL Renders, Rerun/micro/zls/sokol-shdc Exit 0, and human_cpp_batch2 (101 Exports)",
+  "summary": "Following Entry #365, added 101 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/human_cpp_batch2.rs covering MSVC x64 C++ iostream/locale/facet/streambuf ABI (including valid static std::cout, std::cerr, _Locimp, ctype, collate, and vbtable layouts), all 17 WLDAP32.dll ordinals forwarded to existing cli_batch9_ext stubs, kernel32.dll timer queue/string/console/NUMA/profile APIs (CreateTimerQueueTimer, ChangeTimerQueueTimer, DeleteTimerQueueTimer, GlobalHandle, lstrcpyA, lstrcpynA, SetConsoleTitleA, GetNumaNodeProcessorMask, GetPrivateProfileStringW), shlwapi.dll!PathIsUNCW, and ucrtbase.dll!_i64tow_s. Strictly focused on established permissive C, C++, Go, Zig, and 3D software (zero small Rust egui sweeps). Unblocked Tracy Profiler v0.15.1 (BSD-3-Clause, 49 MB C++ ImGui/OpenGL) to 0 unresolved imports and a crisp visually verified 1650x960 live Wayland capture via AL_WGL_CAPTURE_PATH. Also visually verified live Wayland WGL captures for rguilayout v4.0 (1280x800), rguistyler v6.0 (1812x860, full color picker and 224-glyph font atlas), and riconpacker v3.0 (400x380). Unblocked SHADERed v1.5.6 (MIT, C++ ImGui/SDL2/GL) to 0 unresolved imports (runtime startup fault at +0x898c5), cleared the entire LOVE 11.5 MSVCR120/OpenAL32/SDL2/lua51 import cascade (runtime SIGSEGV), unblocked Rerun 0.22.1 (MIT/Apache-2.0, 75 MB 3D studio) to 423/423 imports with --version exit_code=0 and live re_renderer initialization (swap #3 capture visually rejected as solid dark frame), verified micro 2.0.14 (Go, MIT), zls 0.14.0 (Zig, MIT), and sokol-shdc (C, Zlib) cleanly exit 0, and cleared RenderDoc 1.47 down to renderdoc.dll!KERNEL32.dll!VirtualAllocEx.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/human_cpp_batch2.rs",
+    "progress/traces/entry369_m12_human_cpp_wave2.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "win64_exports_added": {
+    "human_cpp_batch2_count": 101,
+    "dll_groups": {
+      "msvcp140.dll": 73,
+      "wldap32.dll": 17,
+      "kernel32.dll": 9,
+      "shlwapi.dll": 1,
+      "ucrtbase.dll": 1
+    },
+    "wldap32_ordinal_aliases": [
+      "#22 -> ldap_err2string",
+      "#26 -> ldap_first_entry",
+      "#27 -> ldap_next_entry",
+      "#30 -> ldap_get_dn",
+      "#32 -> ldap_first_attribute",
+      "#33 -> ldap_next_attribute",
+      "#35 -> ldap_get_values_len",
+      "#41 -> ldap_msgfree",
+      "#46 -> ldap_unbind_s",
+      "#50 -> ldap_search_s",
+      "#60 -> ldap_simple_bind_s",
+      "#79 -> ldap_value_free_len",
+      "#143 -> ldap_init",
+      "#200 -> ldap_memfree",
+      "#211 -> ldap_set_option",
+      "#217 -> ldap_sslinit",
+      "#301 -> ber_free"
+    ],
+    "kernel32_exports": [
+      "CreateTimerQueueTimer",
+      "ChangeTimerQueueTimer",
+      "DeleteTimerQueueTimer",
+      "GlobalHandle",
+      "lstrcpyA",
+      "lstrcpynA",
+      "SetConsoleTitleA",
+      "GetNumaNodeProcessorMask",
+      "GetPrivateProfileStringW"
+    ],
+    "shlwapi_exports": [
+      "PathIsUNCW"
+    ],
+    "ucrtbase_exports": [
+      "_i64tow_s"
+    ],
+    "msvcp140_extras": [
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z",
+      "?_BADOFF@std@@3_JB"
+    ]
+  },
+  "live_verified_pass_apps": [
+    {
+      "app": "tracy-profiler.exe",
+      "repo": "https://github.com/wolfpld/tracy",
+      "version": "v0.15.1",
+      "spdx_license": "BSD-3-Clause",
+      "language": "C++",
+      "stack": "Dear ImGui + OpenGL 3.2 (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "resolution": "1650x960",
+      "unresolved_before": 46,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+      "resolved_gl_procs": 69,
+      "unresolved_gl_procs": 0,
+      "png_bytes": 4753388,
+      "sha256": "9bbbf8ecb48e3de88ad91f112bb342bd02c58fe739be87307aae0ba398b1979c",
+      "visual_audit": "PASS (inspected via read_file): Crisp Get started panel showing Tracy Profiler 0.15.1 with wrench icon, Manual/Web/Chat/Sponsor buttons, Client address 127.0.0.1, Connect and Open saved trace buttons, and the centered Achievements tutorial dialog with Yes/No buttons. Zero broken glyphs or artifacts."
+    },
+    {
+      "app": "rguilayout.exe",
+      "repo": "https://github.com/raysan5/rguilayout",
+      "version": "4.0",
+      "spdx_license": "Zlib",
+      "language": "C",
+      "stack": "Raylib + Raygui + OpenGL 3.3 (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "resolution": "1280x800",
+      "unresolved_before": 0,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+      "png_bytes": 3263184,
+      "sha256": "3066333877785442f30a8bdedf5b4488f54f49b17ad360f43d620e03d14aee50",
+      "visual_audit": "PASS (inspected via read_file): Crisp Raygui layout editor UI with top toolbar, snapped grid canvas, full right-side Controls Palette (WindowBox, GroupBox, Label, Button, LabelButton, Toggle, TextBox, sliders, StatusBar), and bottom status bar."
+    },
+    {
+      "app": "rguistyler.exe",
+      "repo": "https://github.com/raysan5/rguistyler",
+      "version": "6.0",
+      "spdx_license": "Zlib",
+      "language": "C",
+      "stack": "Raylib + Raygui + OpenGL 3.3 (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "resolution": "1812x860",
+      "unresolved_before": 0,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+      "png_bytes": 4931458,
+      "sha256": "3140eb2d386606aa2892514b02ac7dc02c9bbaf6b0b4441d5e5948e213457190",
+      "visual_audit": "PASS (inspected via read_file): Crisp full Raygui style editor with theme list, control properties editor, live HSV color picker and hue strip (E62937FF), 224-glyph Font Atlas Generation preview, font list, and bottom interactive state preview matrix."
+    },
+    {
+      "app": "riconpacker.exe",
+      "repo": "https://github.com/raysan5/riconpacker",
+      "version": "3.0",
+      "spdx_license": "Zlib",
+      "language": "C",
+      "stack": "Raylib + Raygui + OpenGL 3.3 (WGL -> EGL -> Mesa llvmpipe 4.5 -> Linux Wayland)",
+      "resolution": "400x380",
+      "unresolved_before": 0,
+      "unresolved_after": 0,
+      "capture_method": "AL_WGL_CAPTURE_PATH (SwapBuffers #5)",
+      "png_bytes": 488938,
+      "sha256": "796186948ae94b4919643d35f8d1edafbdb0343c128efc21cdcdd4dae6297773",
+      "visual_audit": "PASS (inspected via read_file): Crisp icon packer interface showing ALL and 256x256 down to 16x16 buckets, nested preview frames, Windows preset dropdown, toolbar icons, custom text field, and status bar (BUCKET COUNT: 0 | PACK COUNT: 8)."
+    }
+  ],
+  "tested_app_matrix": [
+    {
+      "app": "SHADERed.exe",
+      "repo": "https://github.com/dfranx/SHADERed",
+      "version": "v1.5.6",
+      "spdx_license": "MIT",
+      "language": "C++",
+      "stack": "Dear ImGui + SDL2 + OpenGL",
+      "unresolved_before": 69,
+      "unresolved_after": 0,
+      "status": "UNRESOLVED_0_RUNTIME_NULL_WRITE_0x898c5",
+      "notes": "Cleared all 69 MSVCP140.dll iostream/locale imports (SDL2.dll 346/346, glew32.dll 28/28, zlib1.dll 40/40). Executed 186 HLE calls across CRT/MSVCP140/WS2_32 in 96.34ms before hitting a startup null write at SHADERed.exe+0x898c5."
+    },
+    {
+      "app": "love.exe",
+      "repo": "https://github.com/love2d/love",
+      "version": "11.5",
+      "spdx_license": "Zlib",
+      "language": "C++",
+      "stack": "SDL2 + OpenGL + OpenAL + LuaJIT",
+      "unresolved_before": 64,
+      "unresolved_after": 0,
+      "status": "UNRESOLVED_0_RUNTIME_SIGSEGV",
+      "notes": "Cleared the entire MSVCR120.dll/MSVCP120.dll/OpenAL32.dll/SDL2.dll/mpg123.dll/lua51.dll/love.dll import cascade (CreateTimerQueueTimer, ChangeTimerQueueTimer, DeleteTimerQueueTimer, GlobalHandle, lstrcpyA, lstrcpynA, SetConsoleTitleA, PathIsUNCW). Hit runtime SIGSEGV (rc=139) on launch and lovec.exe --version."
+    },
+    {
+      "app": "rerun.exe",
+      "repo": "https://github.com/rerun-io/rerun",
+      "version": "0.22.1",
+      "spdx_license": "MIT/Apache-2.0",
+      "language": "Multi-language (3D viewer)",
+      "stack": "wgpu + OpenGL/EGL + native viewer",
+      "unresolved_before": 1,
+      "unresolved_after": 0,
+      "status": "CLI_PASS_EXIT_0_GUI_VISUAL_REJECT_DARK_CLEAR",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "a4ab476608b5d06ffd7c01b4a3fe68f5c43c763d3067d2c906d211428eb15544",
+      "notes": "GetNumaNodeProcessorMask cleared the lone missing import (423/423 handled). --version exited 0 cleanly (1913 HLE calls, 0 errors, 204.36ms). GUI booted through re_renderer::config, re_renderer::context, welcome banner, and re_sdk_comms::server; swap #3 capture visually rejected as solid dark #101618 frame on offscreen GL context (swap #10 never fired while idle-waiting)."
+    },
+    {
+      "app": "micro.exe",
+      "repo": "https://github.com/zyedidia/micro",
+      "version": "2.0.14",
+      "spdx_license": "MIT",
+      "language": "Go",
+      "stack": "Native Win64 Go runtime console app",
+      "unresolved_after": 0,
+      "status": "CLI_PASS_EXIT_0",
+      "notes": "Printed Version: 2.0.14, Commit hash: 04c57704, Compiled on August 27, 2024; 41/41 imports, 368 HLE calls, 0 errors, 60.76ms, ExitProcess(0)."
+    },
+    {
+      "app": "zls.exe",
+      "repo": "https://github.com/zigtools/zls",
+      "version": "0.14.0",
+      "spdx_license": "MIT",
+      "language": "Zig",
+      "stack": "Native Win64 Zig runtime CLI/LSP",
+      "unresolved_after": 0,
+      "status": "CLI_PASS_EXIT_0",
+      "notes": "Printed 0.14.0; 72/72 imports, 13 HLE calls, 0 errors, 48.87ms, ExitProcess(0)."
+    },
+    {
+      "app": "sokol-shdc.exe",
+      "repo": "https://github.com/floooh/sokol-tools-bin",
+      "version": "latest",
+      "spdx_license": "Zlib",
+      "language": "C/C++",
+      "stack": "GLSLang + SPIRV-Cross CLI shader compiler",
+      "unresolved_after": 0,
+      "status": "CLI_PASS_EXIT_0",
+      "notes": "Printed full --help usage and shader target language listing cleanly with rc=0."
+    },
+    {
+      "app": "renderdoccmd.exe",
+      "repo": "https://github.com/baldurk/renderdoc",
+      "version": "1.47",
+      "spdx_license": "MIT",
+      "language": "C++",
+      "stack": "RenderDoc native Win64 + renderdoc.dll",
+      "unresolved_before": 19,
+      "unresolved_after": 16,
+      "status": "BLOCKED_VIRTUALALLOCEX",
+      "notes": "Cleared MSVCP140 istream>>u32, _BADOFF, ucrtbase _i64tow_s, and KERNEL32 GetPrivateProfileStringW; remaining cascade inside renderdoc.dll is KERNEL32.dll!VirtualAllocEx."
+    },
+    {
+      "app": "qrenderdoc.exe",
+      "repo": "https://github.com/baldurk/renderdoc",
+      "version": "1.47",
+      "spdx_license": "MIT",
+      "language": "C++",
+      "stack": "Qt + OpenGL/D3D11/Vulkan UI",
+      "status": "TIMEOUT_NO_WGL_CAPTURE",
+      "notes": "Timed out at 20s without emitting a WGL SwapBuffers frame."
+    },
+    {
+      "app": "rfxgen.exe",
+      "repo": "https://github.com/raysan5/rfxgen",
+      "version": "5.0",
+      "spdx_license": "Zlib",
+      "language": "C",
+      "stack": "Raylib + OpenGL + miniaudio",
+      "unresolved_after": 0,
+      "status": "RUNTIME_SIGSEGV_AUDIO_INIT",
+      "notes": "960 opengl32.dll calls, dyn_load=16, dyn_proc=171; SIGSEGV reading 0x2 during miniaudio WASAPI fallback init."
+    },
+    {
+      "app": "lite-xl.exe",
+      "repo": "https://github.com/lite-xl/lite-xl",
+      "version": "2.1.8",
+      "spdx_license": "MIT",
+      "language": "C + Lua",
+      "stack": "SDL2 software renderer",
+      "unresolved_after": 0,
+      "status": "TIMEOUT_NO_WGL_CAPTURE",
+      "notes": "0 unresolved imports (442/442); timed out at 20s without emitting a WGL SwapBuffers frame (software GDI path)."
+    }
+  ],
+  "verification": {
+    "pre_emit_hle_catalog_duplicates": 0,
+    "human_cpp_batch2_unit_tests_passed": 5,
+    "cargo_fmt_check": "pass",
+    "cargo_clippy": "pass",
+    "temp_downloads_and_pngs_deleted": true
+  }
+}
