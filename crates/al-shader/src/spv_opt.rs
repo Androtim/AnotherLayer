@@ -836,11 +836,19 @@ impl SpvInst {
             | OP_MEMBER_NAME
             | OP_DECORATE
             | OP_MEMBER_DECORATE
-            | OP_DECORATE_ID
             | OP_DECORATE_STRING
             | OP_MEMBER_DECORATE_STRING => {
                 if let Some(target) = self.ops.get_mut(0) {
                     f(target);
+                }
+                true
+            }
+            OP_DECORATE_ID => {
+                if let Some(target) = self.ops.get_mut(0) {
+                    f(target);
+                }
+                for id in self.ops.iter_mut().skip(2) {
+                    f(id);
                 }
                 true
             }
@@ -2028,16 +2036,18 @@ impl ModuleTables {
                     consts.insert(id, ConstVal::Bool(false));
                     bool_consts.0.get_or_insert(id);
                 }
-                OP_CONSTANT if inst.ops.len() == 3 => {
+                OP_CONSTANT if inst.ops.len() >= 3 => {
                     let ty = inst.ops[0];
                     let id = inst.ops[1];
-                    let bits = inst.ops[2];
                     id_types.insert(id, ty);
-                    if types.get(&ty).is_some_and(|t| {
-                        matches!(t.op, OP_TYPE_INT | OP_TYPE_FLOAT) && t.width_or_count == 32
-                    }) {
-                        consts.insert(id, ConstVal::Scalar32 { ty, bits });
-                        const_lookup.entry((ty, bits)).or_insert(id);
+                    if inst.ops.len() == 3 {
+                        let bits = inst.ops[2];
+                        if types.get(&ty).is_some_and(|t| {
+                            matches!(t.op, OP_TYPE_INT | OP_TYPE_FLOAT) && t.width_or_count == 32
+                        }) {
+                            consts.insert(id, ConstVal::Scalar32 { ty, bits });
+                            const_lookup.entry((ty, bits)).or_insert(id);
+                        }
                     }
                 }
                 OP_CONSTANT_COMPOSITE if inst.ops.len() >= 3 => {
@@ -5478,6 +5488,7 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
             | OP_ATOMIC_XOR
             | OP_ATOMIC_FLAG_TEST_AND_SET
             | OP_ATOMIC_FLAG_CLEAR
+            | OP_ATOMIC_F_ADD_EXT
             | OP_TRACE_RAY_KHR
             | OP_EXECUTE_CALLABLE_KHR
             | OP_REPORT_INTERSECTION_KHR
@@ -6125,10 +6136,20 @@ fn compact_module(m: &mut SpvModule) -> usize {
         }
     }
 
-    // Propagate used_ids backwards through droppable OpType* / OpConstant* / OpUndef declarations.
+    // Propagate used_ids backwards through droppable OpType* / OpConstant* / OpUndef declarations
+    // and OpDecorateId secondary target IDs (e.g. CounterBuffer).
     let mut tc_changed = true;
     while tc_changed {
         tc_changed = false;
+        for d in &m.decorations {
+            if d.op == OP_DECORATE_ID && d.ops.first().is_some_and(|id| used_ids.contains(id)) {
+                for &ref_id in d.ops.iter().skip(2) {
+                    if used_ids.insert(ref_id) {
+                        tc_changed = true;
+                    }
+                }
+            }
+        }
         for inst in &m.types_globals {
             if is_droppable_type_or_const(inst.op) {
                 if let Some(r) = inst.result_id() {

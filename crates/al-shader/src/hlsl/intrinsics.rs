@@ -5812,6 +5812,13 @@ fn emit_texture_sample(
     match method {
         "Sample" => {
             let aoffimmi = parse_opt_offset(l, args.get(2))?;
+            let clamp_idx = if off_comps > 0 { 3 } else { 2 };
+            if let Some(clamp_expr) = args.get(clamp_idx) {
+                let cv = l.eval_expr(clamp_expr)?;
+                let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
+                l.free_val(&cv);
+                l.free_val(&cf);
+            }
             if let Some(sr) = status_reg {
                 l.sm5.emit_body_ext(
                     OP_SPARSE_SAMPLE,
@@ -5884,25 +5891,8 @@ fn emit_texture_sample(
             let ddy_v = l.eval_expr(&args[3])?;
             let ddy_f = l.cast_val(&ddy_v, &grad_ty, span)?;
             l.free_val(&ddy_v);
-            let aoffimmi = if let Some(off_expr) = args.get(4) {
-                if off_comps == 0 {
-                    if status_reg.is_some() {
-                        None
-                    } else {
-                        if let Some(sv) = &s_tmp_val {
-                            l.free_val(sv);
-                        }
-                        l.free_val(&uv);
-                        l.free_val(&ddx_f);
-                        l.free_val(&ddy_f);
-                        l.free_regs(&[dst]);
-                        return Err(l.err(
-                            off_expr.span,
-                            "X3017",
-                            format!("`{res_label}.SampleGrad` does not support texel offsets"),
-                        ));
-                    }
-                } else {
+            let aoffimmi = if off_comps > 0 {
+                if let Some(off_expr) = args.get(4) {
                     Some(try_const_ivec_offset(off_expr, off_comps).ok_or_else(|| {
                         l.err(
                             off_expr.span,
@@ -5912,10 +5902,19 @@ fn emit_texture_sample(
                             ),
                         )
                     })?)
+                } else {
+                    None
                 }
             } else {
                 None
             };
+            let clamp_idx = if off_comps > 0 { 5 } else { 4 };
+            if let Some(clamp_expr) = args.get(clamp_idx) {
+                let cv = l.eval_expr(clamp_expr)?;
+                let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
+                l.free_val(&cv);
+                l.free_val(&cf);
+            }
             if let Some(sr) = status_reg {
                 l.sm5.emit_body_ext(
                     OP_SPARSE_SAMPLE_D,
@@ -5973,6 +5972,15 @@ fn emit_texture_sample(
             let f1 = l.cast_val(&third_v, &Ty::Scalar(ScalarTy::Float), span)?;
             l.free_val(&third_v);
             let aoffimmi = parse_opt_offset(l, args.get(3))?;
+            if matches!(method, "Sample" | "SampleBias") {
+                let clamp_idx = if off_comps > 0 { 4 } else { 3 };
+                if let Some(clamp_expr) = args.get(clamp_idx) {
+                    let cv = l.eval_expr(clamp_expr)?;
+                    let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
+                    l.free_val(&cv);
+                    l.free_val(&cf);
+                }
+            }
             let (op, mask) = match (method, status_reg.is_some()) {
                 ("SampleLevel", false) => (OP_SAMPLE_L, 0xF),
                 ("SampleLevel", true) => (OP_SPARSE_SAMPLE_L, 0xF),
@@ -6542,6 +6550,9 @@ pub(crate) fn eval_method_call(
             match method {
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
                 "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0], true, span),
                 "Load" => {
                     expect_arg_count(l, "Texture1D.Load", args, 1, span)?;

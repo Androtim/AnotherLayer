@@ -9548,23 +9548,43 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sample_b missing bias")
                         })?;
                         let bias = self.eval_src_masked(s_bias, RegValKind::F32, 0x1)?[0];
-                        let texel = if let Some(off_id) = const_off {
+                        let texel = if self.stage == ShaderStage::Fragment {
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                    ret_vec4_ty,
+                                    &[
+                                        sampled_img,
+                                        uv,
+                                        IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET,
+                                        bias,
+                                        off_id,
+                                    ],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                    ret_vec4_ty,
+                                    &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                                )
+                            }
+                        } else if let Some(off_id) = const_off {
                             self.emit(
-                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                                 ret_vec4_ty,
                                 &[
                                     sampled_img,
                                     uv,
-                                    IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET,
+                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
                                     bias,
                                     off_id,
                                 ],
                             )
                         } else {
                             self.emit(
-                                OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                                 ret_vec4_ty,
-                                &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                                &[sampled_img, uv, IMAGE_OPERAND_LOD, bias],
                             )
                         };
                         (
@@ -9577,18 +9597,42 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sample_c missing dref")
                         })?;
                         let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
-                        let d = if let Some(off_id) = const_off {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-                                self.t_f32,
-                                &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
-                            )
+                        let d = if self.stage == ShaderStage::Fragment {
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                                    self.t_f32,
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                                    self.t_f32,
+                                    &[sampled_img, uv, dref],
+                                )
+                            }
                         } else {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-                                self.t_f32,
-                                &[sampled_img, uv, dref],
-                            )
+                            let f0 = self.const_f32_as_f32(0.0);
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                                    self.t_f32,
+                                    &[
+                                        sampled_img,
+                                        uv,
+                                        dref,
+                                        IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                        f0,
+                                        off_id,
+                                    ],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                                    self.t_f32,
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                                )
+                            }
                         };
                         ([d, d, d, d], RegValKind::F32)
                     }
