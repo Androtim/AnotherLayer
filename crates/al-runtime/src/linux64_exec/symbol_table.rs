@@ -81,6 +81,102 @@ unsafe extern "win64" fn hle_ws2_getsockname_entry336(
     hle_ws2_getsockname(s, addr, len)
 }
 
+// ---- Entry #341: Non-reentrant WndProc lifecycle dispatch guards (winit 0.30 RefCell safety) ----
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_create_window_ex_w_entry341(
+    ex_style: u32,
+    class_name: *const u16,
+    window_name: *const u16,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    h_parent: *mut c_void,
+    h_menu: *mut c_void,
+    h_instance: *mut c_void,
+    lp_param: *mut c_void,
+) -> *mut c_void {
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_create_window_ex_w(
+        ex_style,
+        class_name,
+        window_name,
+        style,
+        x,
+        y,
+        width,
+        height,
+        h_parent,
+        h_menu,
+        h_instance,
+        lp_param,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_create_window_ex_a_entry341(
+    ex_style: u32,
+    class_name: *const u8,
+    window_name: *const u8,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    h_parent: *mut c_void,
+    h_menu: *mut c_void,
+    h_instance: *mut c_void,
+    lp_param: *mut c_void,
+) -> *mut c_void {
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_create_window_ex_a(
+        ex_style,
+        class_name,
+        window_name,
+        style,
+        x,
+        y,
+        width,
+        height,
+        h_parent,
+        h_menu,
+        h_instance,
+        lp_param,
+    )
+}
+
+unsafe extern "win64" fn hle_dispatch_message_w_entry341(lp_msg: *const Win64Msg) -> isize {
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_dispatch_message_w(lp_msg)
+}
+
+unsafe extern "win64" fn hle_dispatch_message_a_entry341(lp_msg: *const Win64Msg) -> isize {
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_dispatch_message_a(lp_msg)
+}
+
+unsafe extern "win64" fn hle_send_message_w_entry341(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    if al_hle::window::is_in_wndproc_dispatch()
+        && al_hle::window::should_defer_wndproc_lifecycle_message(msg)
+    {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let _ = env
+                .windows
+                .post_message(hwnd as usize as u64, msg, wparam, lparam as u64);
+            return 0;
+        }
+    }
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_send_message_w(hwnd, msg, wparam, lparam)
+}
+
 pub(super) fn hle_crt_data_addr_for(env: &LinuxExecEnv, sym_name: &str) -> Option<u64> {
     let ptr: usize = match sym_name {
         "_commode" => (&raw const *env.crt_data.commode) as usize,
@@ -897,8 +993,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "RegisterClassExA") => hle_register_class_ex_a as *const () as usize,
         ("user32.dll", "UnregisterClassW") => hle_unregister_class_w as *const () as usize,
         ("user32.dll", "UnregisterClassA") => hle_unregister_class_a as *const () as usize,
-        ("user32.dll", "CreateWindowExW") => hle_create_window_ex_w as *const () as usize,
-        ("user32.dll", "CreateWindowExA") => hle_create_window_ex_a as *const () as usize,
+        ("user32.dll", "CreateWindowExW") => hle_create_window_ex_w_entry341 as *const () as usize,
+        ("user32.dll", "CreateWindowExA") => hle_create_window_ex_a_entry341 as *const () as usize,
         ("user32.dll", "DestroyWindow") => hle_destroy_window as *const () as usize,
         ("user32.dll", "IsWindow") => hle_is_window as *const () as usize,
         ("user32.dll", "ShowWindow") => hle_show_window as *const () as usize,
@@ -910,14 +1006,16 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "GetMessageW") => hle_get_message_w as *const () as usize,
         ("user32.dll", "GetMessageA") => hle_get_message_a as *const () as usize,
         ("user32.dll", "TranslateMessage") => hle_translate_message as *const () as usize,
-        ("user32.dll", "DispatchMessageW") => hle_dispatch_message_w as *const () as usize,
-        ("user32.dll", "DispatchMessageA") => hle_dispatch_message_a as *const () as usize,
+        ("user32.dll", "DispatchMessageW") => hle_dispatch_message_w_entry341 as *const () as usize,
+        ("user32.dll", "DispatchMessageA") => hle_dispatch_message_a_entry341 as *const () as usize,
         ("user32.dll", "DefWindowProcW") => hle_def_window_proc_w as *const () as usize,
         ("user32.dll", "DefWindowProcA") => hle_def_window_proc_a as *const () as usize,
         ("user32.dll", "PostQuitMessage") => hle_post_quit_message as *const () as usize,
         ("user32.dll", "PostMessageA") => hle_post_message_a as *const () as usize,
         ("user32.dll", "PostMessageW") => hle_post_message_w as *const () as usize,
-        ("user32.dll", "SendMessageW" | "SendMessageA") => hle_send_message_w as *const () as usize,
+        ("user32.dll", "SendMessageW" | "SendMessageA") => {
+            hle_send_message_w_entry341 as *const () as usize
+        }
         ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
         ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
@@ -4258,4 +4356,33 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("gdiplus.dll", "GdipCloneImage"),
     ("shell32.dll", "ILCombine"),
     ("shell32.dll", "#25"),
+    // Entry #341: gui_apps_batch11 (desktop GUI, GDI32, Kernel32, UCRT, and multi-DLL unblocks)
+    ("user32.dll", "CreateCursor"),
+    ("gdi32.dll", "FillRgn"),
+    ("gdi32.dll", "CreateRoundRectRgn"),
+    ("gdi32.dll", "EnumFontFamiliesW"),
+    ("kernel32.dll", "GetThreadPreferredUILanguages"),
+    ("kernel32.dll", "SetComputerNameExW"),
+    ("kernel32.dll", "GetProcessHandleCount"),
+    ("kernel32.dll", "GetProcessHeaps"),
+    ("kernel32.dll", "HeapSetInformation"),
+    ("kernel32.dll", "GetNamedPipeClientSessionId"),
+    ("kernel32.dll", "GetNamedPipeServerSessionId"),
+    ("user32.dll", "GetDlgCtrlID"),
+    ("user32.dll", "InternalGetWindowText"),
+    ("user32.dll", "LookupIconIdFromDirectoryEx"),
+    ("user32.dll", "SetWindowCompositionAttribute"),
+    ("user32.dll", "SwitchToThisWindow"),
+    ("user32.dll", "ShutdownBlockReasonCreate"),
+    ("user32.dll", "ShutdownBlockReasonDestroy"),
+    ("ucrtbase.dll", "erff"),
+    ("msvcrt.dll", "erff"),
+    ("shell32.dll", "SHAssocEnumHandlers"),
+    ("shell32.dll", "SHGetPropertyStoreFromParsingName"),
+    ("shell32.dll", "SHDoDragDrop"),
+    ("shell32.dll", "#88"),
+    ("kernel32.dll", "GetActiveProcessorGroupCount"),
+    ("kernel32.dll", "HeapWalk"),
+    ("powrprof.dll", "PowerGetActiveScheme"),
+    ("advapi32.dll", "QueryServiceStatus"),
 ];

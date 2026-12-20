@@ -1,0 +1,314 @@
+{
+  "schema_version": 1,
+  "entry": 341,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry341-hle-winit30-gdiplus-and-gui-230",
+  "base_commit": "6794314",
+  "title": "M12: Non-Reentrant WndProc Lifecycle Dispatch Guard, Tracked GDI+ Bitmap Disposal, gui_apps_batch11 (28 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 215 -> 232",
+  "summary": "Added a thread-local WndProcDispatchGuard and pointer-free lifecycle message deferral helper (WM_SIZE, WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, WM_SHOWWINDOW) in crates/al-hle/src/window.rs, wired into CreateWindowExW/A, DispatchMessageW/A, and SendMessageW/A wrappers in crates/al-runtime/src/linux64_exec/symbol_table.rs to prevent re-entrant WndProc delivery from triggering winit 0.30 RefCell<EventLoopRunner> already-borrowed panics (excluding stack-pointer messages WM_NCCREATE, WM_CREATE, and WM_DPICHANGED). Hardened GDI+ bitmap handle safety by tracking live SandboxGdipBitmap pointers in gui_apps_batch10.rs so GdipCloneImage rejects foreign/invalid pointers without dereferencing them and gui_apps_batch2.rs GdipDisposeImage safely frees bitmaps allocated by GdipCreateBitmapFromScan0. Root-caused Entry #336 follow-up items: sorahk.exe (MIT) now renders cleanly at 852x678 on Wayland both before and with the dispatch guard enabled; CactusViewer.exe hits an al-shader HLSL error (error X3000 initializer list); PaintFE.exe with WGPU_BACKEND=dx12 hits an al-shader HLSL error (error X3017 array conversion) while spinning ConnectNamedPipe; oneasr.exe (GPUI over D3D11 + DirectComposition) still produces a solid white 1360x760 frame and remains excluded. Added 28 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch11.rs (wired into mod.rs and symbol_table.rs), directly unlocking curosu.exe, wsl-proxy-desktop.exe, qview.exe, and fractadyne.exe. Visually inspected live PNG captures via read_file for 17 brand-new unmodified strictly permissive (MIT / Apache-2.0) Win64 desktop GUI apps on Linux Wayland (3 DXGI + 14 WGL), advancing 215 -> 232. Cleaned up all temporary /tmp downloads, PNGs, and traces before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch11.rs",
+    "progress/traces/entry341_hle_winit30_gdiplus_and_gui_230.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/window.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs",
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch10.rs",
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "core_fixes": [
+    {
+      "area": "Non-reentrant WndProc lifecycle dispatch guard (winit 0.30 RefCell safety)",
+      "files": [
+        "crates/al-hle/src/window.rs",
+        "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+      ],
+      "detail": "Added WndProcDispatchGuard, wndproc_dispatch_depth, is_in_wndproc_dispatch, and should_defer_wndproc_lifecycle_message (covering pointer-free WM_SIZE, WM_ACTIVATE, WM_SETFOCUS, WM_KILLFOCUS, and WM_SHOWWINDOW while excluding stack-pointer messages WM_NCCREATE, WM_CREATE, and WM_DPICHANGED). Wired entry341 wrappers into CreateWindowExW/A, DispatchMessageW/A, and SendMessageW/A in symbol_table.rs so nested lifecycle SendMessageW calls defer cleanly to the message queue instead of re-entering winit 0.30's RefCell<EventLoopRunner>. Verified with a unit test simulating an active mutable RefCell borrow and live sorahk.exe Wayland rendering."
+    },
+    {
+      "area": "Tracked GDI+ bitmap handle safety and disposal",
+      "files": [
+        "crates/al-hle/src/win64_os_ext/gui_apps_batch10.rs",
+        "crates/al-hle/src/win64_os_ext/gui_apps_batch2.rs"
+      ],
+      "detail": "Tracked live SandboxGdipBitmap allocations from GdipCreateBitmapFromScan0 and GdipCloneImage in a synchronized BTreeSet so GdipCloneImage rejects invalid/foreign pointers without dereferencing them, and routed gui_apps_batch2::hle_gdip_dispose_image through try_dispose_gdip_bitmap to avoid leaking tracked bitmaps."
+    }
+  ],
+  "win64_exports_added": {
+    "hle_count": 28,
+    "unique_export_names": 26,
+    "symbol_table_entries_added": 28,
+    "exports": [
+      "user32.dll!CreateCursor",
+      "gdi32.dll!FillRgn",
+      "gdi32.dll!CreateRoundRectRgn",
+      "gdi32.dll!EnumFontFamiliesW",
+      "kernel32.dll!GetThreadPreferredUILanguages",
+      "kernel32.dll!SetComputerNameExW",
+      "kernel32.dll!GetProcessHandleCount",
+      "kernel32.dll!GetProcessHeaps",
+      "kernel32.dll!HeapSetInformation",
+      "kernel32.dll!GetNamedPipeClientSessionId",
+      "kernel32.dll!GetNamedPipeServerSessionId",
+      "user32.dll!GetDlgCtrlID",
+      "user32.dll!InternalGetWindowText",
+      "user32.dll!LookupIconIdFromDirectoryEx",
+      "user32.dll!SetWindowCompositionAttribute",
+      "user32.dll!SwitchToThisWindow",
+      "user32.dll!ShutdownBlockReasonCreate",
+      "user32.dll!ShutdownBlockReasonDestroy",
+      "ucrtbase.dll!erff",
+      "msvcrt.dll!erff",
+      "shell32.dll!SHAssocEnumHandlers",
+      "shell32.dll!SHGetPropertyStoreFromParsingName",
+      "shell32.dll!SHDoDragDrop",
+      "shell32.dll!#88",
+      "kernel32.dll!GetActiveProcessorGroupCount",
+      "kernel32.dll!HeapWalk",
+      "powrprof.dll!PowerGetActiveScheme",
+      "advapi32.dll!QueryServiceStatus"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 215,
+  "live_rendered_gui_apps_count": 232,
+  "new_live_gui_apps": [
+    {
+      "app": "sorahk.exe",
+      "repo": "https://github.com/llnut/Sorahk",
+      "version": "0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "852x678",
+      "png_bytes": 1733844,
+      "sha256": "4645181bf419c35b9941cbafbdadc7032ab3af06301ca8b5d778fc8c96dbff2c",
+      "visual_audit": "Light pastel key automation utility showing 'Sorahk ~ Auto Key Press Tool ~', About/Devices/Settings/Light header buttons, Status Running (Worker Count: 24), Pause/Exit controls, Hotkey Settings, Config Settings, and Key Mappings table. Verified cleanly with WndProcDispatchGuard enabled."
+    },
+    {
+      "app": "Rigvane.exe",
+      "repo": "https://github.com/PericlesBogris/rigvane",
+      "version": "v2.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "280x276",
+      "png_bytes": 232199,
+      "sha256": "e0049bc2b78ee2cbdb47bd23826e7ed8c3244ec318b8e9de805bb841aac24f89",
+      "visual_audit": "Compact dark-mode system monitor widget rendering bandwidth counters (0 B/s), CPU and RAM cards, and PING 1.1.1.1 panel."
+    },
+    {
+      "app": "mpdbx.exe",
+      "repo": "https://github.com/Mihir-Choudhary/mpdbx",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1456x939",
+      "png_bytes": 4102869,
+      "sha256": "bdfc4e336ae0ab2112a203f7e71a0c15132c9842ae6d647ac008b5b3d2752954",
+      "visual_audit": "Dark-mode forensic database viewer displaying Open/Search/Export/Settings bar, Findings/Timeline/Files & processes/Evidence tabs, and mpenginedb.db drop prompt."
+    },
+    {
+      "app": "ez-wishlist-overlay-0.7.5-portable.exe",
+      "repo": "https://github.com/etiennechabert/ez-wishlist-overlay",
+      "version": "v0.7.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x878",
+      "png_bytes": 3246279,
+      "sha256": "1486b851b9170a702366d5407717383fe44d98d48e210ff451b1dfa3c4805ea8",
+      "visual_audit": "Dark-mode progression tracker overlay showing Hideout/Research/Containers/Items DB tabs, level checklist table, and Active items sidebar."
+    },
+    {
+      "app": "PromptPad.exe",
+      "repo": "https://github.com/aaravchour/PromptPad",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "792x698",
+      "png_bytes": 1659339,
+      "sha256": "2f48b323cf207750028bdf66007988ac275c9b5faeedb3c57b0ec58c98a655f0",
+      "visual_audit": "Light-theme Markdown prompt editor showing Untitled prompt header, Write/Preview/Split toggle, editor placeholder, and New draft status bar."
+    },
+    {
+      "app": "forhunt-viewer.exe",
+      "repo": "https://github.com/0xRD/forhunt-viewer",
+      "version": "v0.10.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1516x939",
+      "png_bytes": 4271904,
+      "sha256": "9d51456e72db95e4a8f737d9290fca4c9ee2668b0c6f053598d0852be7a9a292",
+      "visual_audit": "Dark-mode timeline viewer rendering File/Edit/View/Detection/forhunt/Help menu bar, supported evidence format guide, and footer hint."
+    },
+    {
+      "app": "monoryx-update.exe",
+      "repo": "https://github.com/DemonZ-Development/Monoryx",
+      "version": "v1.8.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "882x678",
+      "png_bytes": 1794869,
+      "sha256": "ed6aec2b4babb4f6b6e4c2d5564f5f9072868366a5c2dc67fcde5b1c4796c5e4",
+      "visual_audit": "Aurora-backdrop setup wizard showing MONORYX v1.8.0, Step 1 of 3 progress, feature cards, theme style selector, Classic/Studio toggle, and Continue button."
+    },
+    {
+      "app": "curosu.exe",
+      "repo": "https://github.com/yaki1210/Curosu",
+      "version": "v0.1.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "460x780",
+      "png_bytes": 1077328,
+      "sha256": "b4cc33dce688ba65f667f37b7cd715d7b8a4a5ea328f67a6f256376dd0d11704",
+      "visual_audit": "Unblocked by Entry #341 user32.dll!CreateCursor. Dark-mode pink-accented cursor customizer displaying size/opacity sliders (30 px, 100%), reset icon, and toggle switches (CJK text requires system CJK fonts)."
+    },
+    {
+      "app": "wsl-proxy-desktop.exe",
+      "repo": "https://github.com/JungleZy/dick-wsl-proxy",
+      "version": "v0.9.10",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "980x700",
+      "png_bytes": 67938,
+      "sha256": "caa95795a9693fa7042594544d127b625b8518cc4da647b5a3a825d5db4d4039",
+      "visual_audit": "Unblocked by Entry #341 gdi32.dll!CreateRoundRectRgn. Light-theme WSL2 proxy dashboard displaying sidebar nav, onboarding modal (1/9, WSL2, TCP, SOCKS5), and v0.9.10 status bar (CJK text requires system CJK fonts)."
+    },
+    {
+      "app": "qview.exe",
+      "repo": "https://github.com/Fan4Metal/qview",
+      "version": "v0.10.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1056x798",
+      "png_bytes": 2529120,
+      "sha256": "9b96040cbb76cf9ac0281e960471b721227e51ebf2267e993cae082dcbf84b30",
+      "visual_audit": "Unblocked by Entry #341 shell32.dll!SHAssocEnumHandlers and SHGetPropertyStoreFromParsingName. Dark-mode image viewer showing File/View/Favorites/Help menu bar, toolbar icons, landscape emblem, and 'qview Version 0.10.0'."
+    },
+    {
+      "app": "OniAnvil.exe",
+      "repo": "https://github.com/rbm13s/OniAnvil",
+      "version": "v1.5.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1408x937",
+      "png_bytes": 107675,
+      "sha256": "cbcda0ec3b9788e8b4ffac10e8329acfd35703f961a313751768076623c142c6",
+      "visual_audit": "Light-theme pixel sprite and onion-skin animation studio displaying menu bar, pixel emblem, Create New/Open/Import/Demo buttons, Recent Projects section, and sandboxed settings path."
+    },
+    {
+      "app": "fractadyne.exe",
+      "repo": "https://github.com/WindySnowOwl/fractadyne",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "b2245815bcea75a20fc2f383d8946623fe2ffa6f1297cd3d91c7ad5883ff98d8",
+      "visual_audit": "Unblocked by Entry #341 kernel32.dll!GetActiveProcessorGroupCount and powrprof.dll!PowerGetActiveScheme. Fractal explorer showing menu bar, Controls sidebar (Navigate/Coloring/Quality), and Welcome modal reporting llvmpipe (LLVM 21.1.8, 256 bits)."
+    },
+    {
+      "app": "Kriuk.exe",
+      "repo": "https://github.com/Ilhamaji/kriuk",
+      "version": "v0.3.8",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "380x780",
+      "png_bytes": 890113,
+      "sha256": "4639570bead0529554e80abb63aebb71207f0bacd48422b4c8ba975271cb0052",
+      "visual_audit": "Light-theme microphone noise cancellation utility displaying Audio/Activity/Settings tabs, device selectors, Reduction and Equalizer controls, toggles, level meter, and Start button."
+    },
+    {
+      "app": "cadence.exe",
+      "repo": "https://github.com/yoshik08/cadence",
+      "version": "v1.6.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1216x819",
+      "png_bytes": 2988824,
+      "sha256": "fe8cd481e375b177e631ba76bbde5137815650478abbf96585d59b51b5ce30a7",
+      "visual_audit": "Dark-mode Spotify client setup screen rendering 'Enter your Client ID' form, Paste/Continue/Open Spotify Dashboard buttons, and 10-step redirect URI instructions."
+    },
+    {
+      "app": "gashuu.exe",
+      "repo": "https://github.com/yasuflatland-lf/gashuu",
+      "version": "v1.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "916x1239",
+      "png_bytes": 3406334,
+      "sha256": "f20c23a7914b613d7f75ef652a997fbfdfa38a223ed0c77c926dcae7e3289eda",
+      "visual_audit": "Dark-mode digital book reader showing floating Search library pill bar with toolbar icons, empty library card with 'Select files to add' button, and footer status."
+    },
+    {
+      "app": "pcb-designer.exe",
+      "repo": "https://github.com/fabmax/pcb-designer",
+      "version": "v0.12.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1632x1078",
+      "png_bytes": 204742,
+      "sha256": "8cb510dd38e4ce5afb8241305240766262328ab3d4ce5746e2dd9768393d58be",
+      "visual_audit": "Dark-mode schematic and PCB CAD editor rendering File/Edit/View/Simulation/Tools/Help menu bar, Project tree, A4 dotted schematic sheet, Properties inspector, Parts library, and status bar."
+    },
+    {
+      "app": "xor-112.exe",
+      "repo": "https://github.com/MrDenlol/XOR-112",
+      "version": "v2.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "cd4cc2038a299b196e2000d560d6fd2606c0eece9f1e7352524ebfaf3f339dce",
+      "visual_audit": "Light-theme Russian digital logic circuit editor displaying ribbon toolbar, component library, wired half-adder schematic (A=1, B=0, XOR=1, AND=0), minimap, and Properties panel with crisp Cyrillic typography."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "CactusViewer.exe",
+      "repo": "https://github.com/Wassimulator/CactusViewer",
+      "detail": "Hits al-shader HLSL parser error during second D3DCompile call: <source>(136,2): error X3000: initializer list only valid in variable declaration (crates/al-shader is outside Entry #341 ownership), then faults reading the null output blob at CactusViewer.exe+0x3def3."
+    },
+    {
+      "app": "PaintFE.exe",
+      "repo": "https://github.com/kylejckson/PaintFE",
+      "detail": "With WGPU_BACKEND=dx12, reaches wgpu Device::create_compute_pipeline('blur_pipeline') and hits al-shader error: blur_compute_shader(32,9): error X3017: cannot convert Array(Vec(Float, 4), 512) to Vec(Float, 4) (crates/al-shader is outside Entry #341 ownership). With WGPU_BACKEND=gl, hits max_storage_buffers_per_shader_stage == 0. Also observed a 212k-call ConnectNamedPipe/DisconnectNamedPipe spin because synchronous ConnectNamedPipe returns 1 immediately without waiting."
+    },
+    {
+      "app": "oneasr.exe",
+      "repo": "https://github.com/eclipse005/OneAsr",
+      "detail": "GPUI app using D3D11CreateDevice + DCompositionCreateDevice + IDXGIFactory2::CreateSwapChainForComposition + DrawInstanced(22) -> IDXGISwapChain3::Present #1..#3; captured 1360x760 PNG (sha256=da4780ae8f722009c39b6d372d9bfeda525a82f1895c597addb582fd4fc08dcb) remains solid white (rejected, not counted)."
+    },
+    {
+      "app": "StableView.exe",
+      "repo": "https://github.com/Shubhamai/StableView",
+      "detail": "Entry #341 gdi32.dll!FillRgn unblocked loading Past FillRgn in opencv_world490.dll; next missing export is GDI32.dll!SetDIBColorTable plus MSVCP140/OpenCV C++ exports."
+    }
+  ],
+  "tests_added": [
+    "window::tests::entry341_wndproc_reentrancy_defers_lifecycle_messages",
+    "win64_os_ext::gui_apps_batch11::tests::entry341_lookup_covers_all_batch11_exports",
+    "win64_os_ext::gui_apps_batch11::tests::entry341_batch11_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 788,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 840,
+    "wsl_total_failed": 0,
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

@@ -27,11 +27,13 @@ pub const CW_USEDEFAULT: i32 = i32::MIN;
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
+pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -43,6 +45,59 @@ pub const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 /// Standard notch step for `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` deltas.
 pub const WHEEL_DELTA: i16 = 120;
+
+thread_local! {
+    static WNDPROC_DISPATCH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII scope guard tracking active synchronous `WndProc` execution on the current thread.
+///
+/// Used to prevent re-entrant lifecycle message delivery that breaks `winit` 0.30's
+/// `RefCell<EventLoopRunner>` borrow during window creation and event dispatch.
+#[derive(Debug)]
+pub struct WndProcDispatchGuard {
+    _private: (),
+}
+
+impl WndProcDispatchGuard {
+    /// Enters a synchronous `WndProc` dispatch scope on the current thread.
+    #[must_use]
+    pub fn enter() -> Self {
+        WNDPROC_DISPATCH_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self { _private: () }
+    }
+}
+
+impl Drop for WndProcDispatchGuard {
+    fn drop(&mut self) {
+        WNDPROC_DISPATCH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Returns the current thread's nested `WndProc` dispatch depth.
+#[must_use]
+pub fn wndproc_dispatch_depth() -> u32 {
+    WNDPROC_DISPATCH_DEPTH.with(std::cell::Cell::get)
+}
+
+/// Returns `true` when the current thread is already inside a synchronous `WndProc` call.
+#[must_use]
+pub fn is_in_wndproc_dispatch() -> bool {
+    wndproc_dispatch_depth() > 0
+}
+
+/// Returns `true` for pointer-free Win32 lifecycle messages that can safely be deferred
+/// to the message queue when a `WndProc` is already active on the current thread.
+///
+/// Messages carrying caller-stack pointers (`WM_NCCREATE`, `WM_CREATE`, `WM_DPICHANGED`)
+/// are intentionally excluded so queued `lParam` values never dangle.
+#[must_use]
+pub const fn should_defer_wndproc_lifecycle_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_SIZE | WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS | WM_SHOWWINDOW
+    )
+}
 
 // `WM_SIZE` `wParam` resize reason codes.
 pub const SIZE_RESTORED: u64 = 0;
@@ -1332,5 +1387,90 @@ mod tests {
         );
         assert!(rt.destroy_window(h1, &rec));
         assert!(!rt.post_close_request(h1));
+    }
+
+    #[test]
+    fn entry341_wndproc_reentrancy_defers_lifecycle_messages() {
+        use std::cell::RefCell;
+
+        let rt = WindowRuntime::new();
+        let rec = test_recorder();
+        let hwnd = rt
+            .create_window_ex(true, CreateWindowDesc::default(), &rec)
+            .expect("create window");
+
+        // Drain initial queued messages from CreateWindowExW.
+        while rt.peek_message_a(hwnd, 0, 0, PM_REMOVE, &rec).is_some() {}
+
+        // Simulate winit 0.30's RefCell<EventLoopRunner> held mutably during WndProc.
+        let runner = RefCell::new(Vec::<u32>::new());
+        let send_msg = |msg: u32, wparam: u64, lparam: u64| {
+            if is_in_wndproc_dispatch() && should_defer_wndproc_lifecycle_message(msg) {
+                assert!(rt.post_message(hwnd, msg, wparam, lparam));
+                return;
+            }
+            let _guard = WndProcDispatchGuard::enter();
+            let mut state = runner
+                .try_borrow_mut()
+                .expect("winit EventLoopRunner RefCell must not be re-entrantly borrowed");
+            state.push(msg);
+            if msg == WM_CREATE {
+                // Nested lifecycle notifications must defer instead of re-entering.
+                assert!(rt.post_message(hwnd, WM_ACTIVATE, 1, 0));
+            }
+        };
+
+        assert!(!is_in_wndproc_dispatch());
+        assert_eq!(wndproc_dispatch_depth(), 0);
+        assert!(!should_defer_wndproc_lifecycle_message(WM_NCCREATE));
+        assert!(!should_defer_wndproc_lifecycle_message(WM_CREATE));
+        assert!(!should_defer_wndproc_lifecycle_message(WM_DPICHANGED));
+        assert!(should_defer_wndproc_lifecycle_message(WM_SIZE));
+        assert!(should_defer_wndproc_lifecycle_message(WM_ACTIVATE));
+        assert!(should_defer_wndproc_lifecycle_message(WM_SETFOCUS));
+        assert!(should_defer_wndproc_lifecycle_message(WM_KILLFOCUS));
+        assert!(should_defer_wndproc_lifecycle_message(WM_SHOWWINDOW));
+
+        {
+            let _outer = WndProcDispatchGuard::enter();
+            assert!(is_in_wndproc_dispatch());
+            assert_eq!(wndproc_dispatch_depth(), 1);
+            // Inside active WndProc, these defer cleanly without double-borrowing `runner`.
+            let _borrowed = runner.borrow_mut();
+            send_msg(WM_SIZE, SIZE_RESTORED, ((720u64) << 16) | 1280u64);
+            send_msg(WM_ACTIVATE, 1, 0);
+            send_msg(WM_SETFOCUS, 0, 0);
+            send_msg(WM_KILLFOCUS, 0, 0);
+            send_msg(WM_SHOWWINDOW, 1, 0);
+        }
+        assert!(!is_in_wndproc_dispatch());
+        assert_eq!(wndproc_dispatch_depth(), 0);
+
+        // Once outside the outer WndProc, queued lifecycle messages drain in FIFO order.
+        let mut drained = Vec::new();
+        while let Some(m) = rt.peek_message_a(hwnd, 0, 0, PM_REMOVE, &rec) {
+            drained.push(m.message);
+            send_msg(m.message, m.wparam, m.lparam);
+        }
+        assert_eq!(
+            drained,
+            vec![
+                WM_SIZE,
+                WM_ACTIVATE,
+                WM_SETFOCUS,
+                WM_KILLFOCUS,
+                WM_SHOWWINDOW
+            ]
+        );
+        assert_eq!(
+            *runner.borrow(),
+            vec![
+                WM_SIZE,
+                WM_ACTIVATE,
+                WM_SETFOCUS,
+                WM_KILLFOCUS,
+                WM_SHOWWINDOW
+            ]
+        );
     }
 }

@@ -10,6 +10,7 @@
 use crate::resolver::ImportResolution;
 use al_loader::canonical_module_name;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,6 +84,48 @@ unsafe fn read_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String>
 
 static DLL_DIRECTORY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SHARED_PTR_SPIN_LOCK: AtomicBool = AtomicBool::new(false);
+static LIVE_GDIP_BITMAPS: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+
+fn live_gdip_bitmaps() -> &'static Mutex<BTreeSet<usize>> {
+    LIVE_GDIP_BITMAPS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn register_gdip_bitmap(ptr_val: *mut c_void) {
+    if !ptr_val.is_null() {
+        live_gdip_bitmaps()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ptr_val as usize);
+    }
+}
+
+fn is_live_gdip_bitmap(ptr_val: *mut c_void) -> bool {
+    !ptr_val.is_null()
+        && live_gdip_bitmaps()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&(ptr_val as usize))
+}
+
+/// Safely disposes a bitmap allocated by `GdipCreateBitmapFromScan0` or `GdipCloneImage`.
+/// Returns `true` if the pointer was tracked and freed.
+pub(crate) unsafe fn try_dispose_gdip_bitmap(image: *mut c_void) -> bool {
+    if image.is_null() {
+        return false;
+    }
+    let removed = live_gdip_bitmaps()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(image as usize));
+    if removed {
+        let bmp = image.cast::<SandboxGdipBitmap>();
+        if (*bmp).magic == GDIP_BITMAP_MAGIC {
+            drop(Box::from_raw(bmp));
+            return true;
+        }
+    }
+    false
+}
 
 fn dll_directory_cell() -> &'static Mutex<Option<String>> {
     DLL_DIRECTORY.get_or_init(|| Mutex::new(None))
@@ -283,7 +326,9 @@ b10_abi_fn!(pub hle_gdip_create_bitmap_from_scan0(
         pixel_format: format,
         pixels,
     });
-    *bitmap = Box::into_raw(bmp).cast::<c_void>();
+    let raw_bmp = Box::into_raw(bmp).cast::<c_void>();
+    register_gdip_bitmap(raw_bmp);
+    *bitmap = raw_bmp;
     GP_OK
 });
 
@@ -295,7 +340,7 @@ b10_abi_fn!(pub hle_gdip_clone_image(
         return GP_INVALID_PARAMETER;
     }
     *clone_image = ptr::null_mut();
-    if !is_valid_ptr(image) {
+    if !is_valid_ptr(image) || !is_live_gdip_bitmap(image) {
         return GP_INVALID_PARAMETER;
     }
     let src = &*(image.cast::<SandboxGdipBitmap>());
@@ -310,7 +355,9 @@ b10_abi_fn!(pub hle_gdip_clone_image(
         pixel_format: src.pixel_format,
         pixels: src.pixels.clone(),
     });
-    *clone_image = Box::into_raw(cloned).cast::<c_void>();
+    let raw_clone = Box::into_raw(cloned).cast::<c_void>();
+    register_gdip_bitmap(raw_clone);
+    *clone_image = raw_clone;
     GP_OK
 });
 
@@ -481,8 +528,25 @@ mod tests {
             assert_eq!(hle_gdip_clone_image(bmp, &mut cloned), GP_OK);
             assert!(!cloned.is_null());
             assert_ne!(bmp, cloned);
-            drop(Box::from_raw(bmp.cast::<SandboxGdipBitmap>()));
-            drop(Box::from_raw(cloned.cast::<SandboxGdipBitmap>()));
+            // Foreign/invalid pointer must be rejected without dereferencing.
+            assert_eq!(
+                hle_gdip_clone_image(0xDEAD_BEEFusize as *mut c_void, &mut cloned),
+                GP_INVALID_PARAMETER
+            );
+            assert!(cloned.is_null());
+            assert!(try_dispose_gdip_bitmap(bmp));
+            assert!(!try_dispose_gdip_bitmap(bmp));
+            assert_eq!(
+                super::super::gui_apps_batch2::hle_gdip_dispose_image(
+                    0xDEAD_BEEFusize as *mut c_void
+                ),
+                GP_OK
+            );
+            assert_eq!(
+                super::super::gui_apps_batch2::hle_gdip_dispose_image(cloned),
+                GP_OK
+            );
+            assert!(!try_dispose_gdip_bitmap(cloned));
 
             // ILCombine concatenates two minimal PIDLs
             let pidl1: [u8; 6] = [4, 0, 1, 2, 0, 0];

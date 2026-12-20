@@ -909,7 +909,7 @@ b2_abi_fn!(pub hle_gdip_get_image_thumbnail(
 });
 
 b2_abi_fn!(pub hle_gdip_dispose_image(image: *mut c_void) -> i32 {
-    let _ = image;
+    let _ = super::gui_apps_batch10::try_dispose_gdip_bitmap(image);
     0 // GpStatus::Ok
 });
 
