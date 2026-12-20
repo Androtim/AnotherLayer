@@ -225,6 +225,59 @@ b15_abi_fn!(pub hle_set_dc_brush_color(hdc: *mut c_void, _color: u32) -> u32 {
     0x00FF_FFFF
 });
 
+b15_abi_fn!(pub hle_set_dc_pen_color(hdc: *mut c_void, _color: u32) -> u32 {
+    if hdc.is_null() {
+        return CLR_INVALID;
+    }
+    0x0000_0000
+});
+
+b15_abi_fn!(pub hle_set_arc_direction(hdc: *mut c_void, dir: i32) -> i32 {
+    if hdc.is_null() || (dir != 1 && dir != 2) {
+        return 0;
+    }
+    // AD_COUNTERCLOCKWISE = 1 (Win32 default).
+    1
+});
+
+b15_abi_fn!(pub hle_pie(
+    hdc: *mut c_void,
+    _left: i32,
+    _top: i32,
+    _right: i32,
+    _bottom: i32,
+    _xr1: i32,
+    _yr1: i32,
+    _xr2: i32,
+    _yr2: i32,
+) -> i32 {
+    if hdc.is_null() {
+        return 0;
+    }
+    1
+});
+
+b15_abi_fn!(pub hle_poly_bezier(hdc: *mut c_void, apt: *const c_void, cpt: u32) -> i32 {
+    if hdc.is_null() || apt.is_null() || cpt < 4 || (cpt - 1) % 3 != 0 {
+        return 0;
+    }
+    1
+});
+
+b15_abi_fn!(pub hle_gdi_gradient_fill(
+    hdc: *mut c_void,
+    p_vertex: *const c_void,
+    n_vertex: u32,
+    p_mesh: *const c_void,
+    n_mesh: u32,
+    _ul_mode: u32,
+) -> i32 {
+    if hdc.is_null() || p_vertex.is_null() || p_mesh.is_null() || n_vertex == 0 || n_mesh == 0 {
+        return 0;
+    }
+    1
+});
+
 b15_abi_fn!(pub hle_create_ic_w(
     _psz_driver: *const u16,
     _psz_device: *const u16,
@@ -646,6 +699,11 @@ pub fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         ("gdi32.dll", "SaveDC") => hle_save_dc as *const () as usize,
         ("gdi32.dll", "RestoreDC") => hle_restore_dc as *const () as usize,
         ("gdi32.dll", "SetDCBrushColor") => hle_set_dc_brush_color as *const () as usize,
+        ("gdi32.dll", "SetDCPenColor") => hle_set_dc_pen_color as *const () as usize,
+        ("gdi32.dll", "SetArcDirection") => hle_set_arc_direction as *const () as usize,
+        ("gdi32.dll", "Pie") => hle_pie as *const () as usize,
+        ("gdi32.dll", "PolyBezier") => hle_poly_bezier as *const () as usize,
+        ("gdi32.dll", "GdiGradientFill") => hle_gdi_gradient_fill as *const () as usize,
         ("gdi32.dll", "CreateICW") => hle_create_ic_w as *const () as usize,
         ("gdi32.dll", "RectInRegion") => hle_rect_in_region as *const () as usize,
         ("user32.dll", "RealGetWindowClassW") => hle_real_get_window_class_w as *const () as usize,
@@ -745,6 +803,11 @@ mod tests {
             ("gdi32.dll", "SaveDC"),
             ("gdi32.dll", "RestoreDC"),
             ("gdi32.dll", "SetDCBrushColor"),
+            ("gdi32.dll", "SetDCPenColor"),
+            ("gdi32.dll", "SetArcDirection"),
+            ("gdi32.dll", "Pie"),
+            ("gdi32.dll", "PolyBezier"),
+            ("gdi32.dll", "GdiGradientFill"),
             ("gdi32.dll", "CreateICW"),
             ("gdi32.dll", "RectInRegion"),
             ("user32.dll", "RealGetWindowClassW"),
@@ -786,7 +849,7 @@ mod tests {
                 "CreateRandomAccessStreamOverStream",
             ),
         ];
-        assert_eq!(exports.len(), 49);
+        assert_eq!(exports.len(), 54);
         for (dll, sym) in exports {
             assert_eq!(
                 classify_export(dll, sym),

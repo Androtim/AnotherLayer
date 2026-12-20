@@ -1025,17 +1025,32 @@ pub fn render_win32_toplevel_surface(
         c.h = y1 - y0;
         Some(c)
     };
-    // Paint background/editor controls first (clipped and inset cleanly), then chrome.
+    // Paint non-chrome controls in Win32 bottom-to-top sibling Z-order (later-created
+    // siblings sit behind earlier-created ones, so Scintilla stays above sibling panes),
+    // with Editor panes inset away from top/bottom chrome strips. Paint chrome last.
     let editor_max_y = (ch - bottom_inset).max(top_inset);
-    for ctrl in controls {
-        if ctrl.kind == DialogControlKind::Editor {
-            if let Some(clipped) = clip_ctrl(ctrl, top_inset, editor_max_y) {
+    let is_chrome = |k: DialogControlKind| {
+        matches!(
+            k,
+            DialogControlKind::Toolbar
+                | DialogControlKind::TabControl
+                | DialogControlKind::StatusBar
+        )
+    };
+    for ctrl in controls.iter().rev() {
+        if !is_chrome(ctrl.kind) {
+            let (min_y, max_y) = if ctrl.kind == DialogControlKind::Editor {
+                (top_inset, editor_max_y)
+            } else {
+                (0, ch)
+            };
+            if let Some(clipped) = clip_ctrl(ctrl, min_y, max_y) {
                 paint_single_control(store, hdc, ox, oy, &clipped);
             }
         }
     }
     for ctrl in controls {
-        if ctrl.kind != DialogControlKind::Editor {
+        if is_chrome(ctrl.kind) {
             if let Some(clipped) = clip_ctrl(ctrl, 0, ch) {
                 paint_single_control(store, hdc, ox, oy, &clipped);
             }
@@ -1557,13 +1572,22 @@ fn paint_single_control(
             let gutter_w = 34.min((w / 5).max(16));
             store.fill_rect(hdc, x0 + 2, y0 + 2, x0 + gutter_w, y1 - 2, 0x00F4_F4F4);
             draw_vline(store, hdc, x0 + gutter_w, y0 + 2, y1 - 2, CLR_3DLIGHT);
-            let max_rows = ((y1 - y0 - 8) / (FONT_CELL_H + 2)).clamp(1, 200);
-            for r in 0..max_rows.min(1) {
-                let ry = y0 + 5 + r * (FONT_CELL_H + 2);
+            let line_step = FONT_CELL_H + 2;
+            let max_rows = ((y1 - y0 - 8) / line_step).clamp(1, 200) as usize;
+            let has_doc = !ctrl.text.is_empty() && ctrl.text != "Source" && ctrl.text != "Run";
+            let lines: Vec<&str> = if has_doc {
+                ctrl.text.lines().take(max_rows).collect()
+            } else {
+                Vec::new()
+            };
+            let gutter_rows = if lines.is_empty() { 1 } else { lines.len() };
+            for r in 0..gutter_rows {
+                let ry = y0 + 5 + r as i32 * line_step;
+                let num = (r + 1).to_string();
                 draw_text_in_rect(
                     store,
                     hdc,
-                    "1",
+                    &num,
                     x0 + 4,
                     ry,
                     x0 + gutter_w - 4,
@@ -1581,30 +1605,35 @@ fn paint_single_control(
                     x0 + gutter_w + 1,
                     y0 + 4,
                     x1 - 2,
-                    y0 + 4 + FONT_CELL_H + 2,
+                    y0 + 4 + line_step,
                     0x00FF_F8F0,
                 );
-                draw_vline(
-                    store,
-                    hdc,
-                    x0 + gutter_w + 6,
-                    y0 + 5,
-                    y0 + 5 + FONT_CELL_H,
-                    CLR_BLACK,
-                );
+                if lines.is_empty() {
+                    draw_vline(
+                        store,
+                        hdc,
+                        x0 + gutter_w + 6,
+                        y0 + 5,
+                        y0 + 5 + FONT_CELL_H,
+                        CLR_BLACK,
+                    );
+                }
             }
-            if !ctrl.text.is_empty() && ctrl.text != "Source" && ctrl.text != "Run" {
+            for (r, line) in lines.iter().enumerate() {
+                let ry = y0 + 5 + r as i32 * line_step;
+                let bg = if r == 0 { 0x00FF_F8F0 } else { CLR_WINDOW };
+                let clean = line.strip_suffix('\r').unwrap_or(line);
                 draw_text_in_rect(
                     store,
                     hdc,
-                    &ctrl.text,
-                    x0 + gutter_w + 9,
-                    y0 + 5,
+                    clean,
+                    x0 + gutter_w + 8,
+                    ry,
                     x1 - 4,
-                    y1 - 4,
-                    DT_LEFT | DT_NOPREFIX,
+                    ry + FONT_CELL_H,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     CLR_WINDOWTEXT,
-                    CLR_WINDOW,
+                    bg,
                     false,
                 );
             }
@@ -1907,6 +1936,60 @@ mod tests {
         let (_, _, px) = store.snapshot(hdc).expect("surface exists");
         let first = px[0];
         assert!(px.iter().any(|&p| p != first));
+        store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn toplevel_z_order_keeps_editor_above_later_sibling_and_draws_multiline_text() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x7777_0413usize;
+        store.clear_dc(hdc);
+        // Earlier sibling (index 0) sits above later sibling (index 1) in Win32 Z-order.
+        let controls = [
+            DialogPaintControl {
+                id: 100,
+                kind: DialogControlKind::Editor,
+                text: "First line\nSecond line".to_string(),
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 200,
+                checked: false,
+                visible: true,
+                multiline: true,
+            },
+            DialogPaintControl {
+                id: 101,
+                kind: DialogControlKind::ListView,
+                text: String::new(),
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 200,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+        ];
+        render_win32_toplevel_surface(store, hdc, "Editor Test", &[], 320, 200, &controls);
+        let (w, h, px) = store.snapshot(hdc).expect("toplevel surface exists");
+        assert!(w >= 320 && h >= 200);
+        let client_y0 = (DIALOG_FRAME_BORDER + DIALOG_CAPTION_HEIGHT) as usize;
+        let client_x0 = DIALOG_FRAME_BORDER as usize;
+        // Count dark text pixels inside the editor area (line 1 & line 2).
+        let mut dark_px = 0usize;
+        for y in (client_y0 + 4)..(client_y0 + 60) {
+            for x in (client_x0 + 38)..(client_x0 + 220) {
+                let p = px[y * w as usize + x];
+                if (p & 0x00FF_FFFF) == CLR_WINDOWTEXT {
+                    dark_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_px > 20,
+            "expected editor text pixels above overlapping sibling, got {dark_px}"
+        );
         store.clear_dc(hdc);
     }
 }

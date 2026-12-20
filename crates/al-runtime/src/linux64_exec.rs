@@ -13308,6 +13308,20 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     i32::from(prev_visible)
 }
 
+unsafe extern "win64" fn hle_show_window_async(hwnd: *mut c_void, cmd_show: i32) -> i32 {
+    let Some(env) =
+        LinuxExecEnv::get_env().filter(|env| GuestThreadGuard::owns(&env.input_runtime))
+    else {
+        return 0;
+    };
+    let h = hwnd as usize as u64;
+    if h == 0 || !env.windows.is_live_window(h) {
+        return 0;
+    }
+    let _ = hle_show_window(hwnd, cmd_show);
+    1
+}
+
 unsafe extern "win64" fn hle_update_window(hwnd: *mut c_void) -> i32 {
     let h = hwnd as usize as u64;
     if h != 0 {
@@ -14950,11 +14964,25 @@ fn collect_toplevel_controls_recursive(
             collect_toplevel_controls_recursive(root, c.hwnd, rx, ry, depth + 1, out);
             continue;
         }
-        let live_text = os_ext
-            .godot_user32_batch6
-            .window_title(c.hwnd)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| c.default_text.clone());
+        let live_text = if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::Editor
+            && cls_lower.contains("scintilla")
+        {
+            read_scintilla_text(&env, c.hwnd)
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    os_ext
+                        .godot_user32_batch6
+                        .window_title(c.hwnd)
+                        .filter(|t| !t.is_empty())
+                })
+                .unwrap_or_else(|| c.default_text.clone())
+        } else {
+            os_ext
+                .godot_user32_batch6
+                .window_title(c.hwnd)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| c.default_text.clone())
+        };
         let checked = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_check_state(
             root as usize,
             c.id as i32,
@@ -14971,6 +14999,56 @@ fn collect_toplevel_controls_recursive(
             visible: true,
             multiline: (c.style & 0x0000_0004) != 0,
         });
+    }
+}
+
+fn read_scintilla_text(env: &LinuxExecEnv, hwnd: u64) -> Option<String> {
+    const SCI_GETLENGTH: u32 = 2006;
+    const SCI_GETTEXT: u32 = 2182;
+    const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+    let wndproc = env
+        .hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hwnd)
+        .copied()
+        .unwrap_or(0);
+    if wndproc == 0 {
+        return None;
+    }
+    // SAFETY: Registered guest wndproc follows the Win64 WNDPROC signature, and
+    // SCI_GETLENGTH / SCI_GETTEXT are standard read-only Scintilla queries.
+    unsafe {
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            std::mem::transmute(wndproc);
+        let total = proc_fn(hwnd, SCI_GETLENGTH, 0, 0);
+        if total <= 0 {
+            return None;
+        }
+        let take = (total as usize).min(MAX_PREVIEW_BYTES);
+        let mut buf = vec![0u8; take + 1];
+        let written = proc_fn(
+            hwnd,
+            SCI_GETTEXT,
+            (take + 1) as u64,
+            buf.as_mut_ptr() as usize as i64,
+        );
+        let end = if written > 0 {
+            (written as usize).min(take)
+        } else {
+            buf.iter().position(|&b| b == 0).unwrap_or(0)
+        };
+        buf.truncate(end);
+        // Strip trailing NUL if Scintilla included it in the count.
+        if let Some(nul) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(nul);
+        }
+        let s = String::from_utf8_lossy(&buf).into_owned();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 }
 
