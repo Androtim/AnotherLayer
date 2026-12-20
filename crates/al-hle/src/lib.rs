@@ -5,6 +5,7 @@ pub mod async_io;
 #[cfg(target_os = "linux")]
 pub mod audio_alsa;
 pub mod audio_apu;
+pub mod audio_dsound;
 pub mod audio_input_com;
 pub mod audio_wasapi;
 pub mod bcrypt_crypt32;

@@ -718,6 +718,33 @@ pub struct DwriteGlyphRunDescription {
     pub text_position: u32,
 }
 
+/// `DWRITE_UNDERLINE` (`dwrite.h`, 40 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DwriteUnderline {
+    pub width: f32,
+    pub thickness: f32,
+    pub offset: f32,
+    pub run_height: f32,
+    pub reading_direction: u32,
+    pub flow_direction: u32,
+    pub locale_name: *const u16,
+    pub measuring_mode: u32,
+}
+
+/// `DWRITE_STRIKETHROUGH` (`dwrite.h`, 40 bytes on x64).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DwriteStrikethrough {
+    pub width: f32,
+    pub thickness: f32,
+    pub offset: f32,
+    pub reading_direction: u32,
+    pub flow_direction: u32,
+    pub locale_name: *const u16,
+    pub measuring_mode: u32,
+}
+
 /// Win32 `RECT` used by `IDWriteGlyphRunAnalysis` (16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2476,10 +2503,19 @@ struct FontCollectionData {
     cached_draw_faces: Mutex<BTreeMap<(Vec<u8>, u32), usize>>,
 }
 
+fn oblique_draw_faces() -> &'static Mutex<BTreeSet<usize>> {
+    static SET: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
 impl Drop for FontCollectionData {
     fn drop(&mut self) {
         if let Ok(mut map) = self.cached_draw_faces.lock() {
+            let mut obq = oblique_draw_faces()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (_, raw) in std::mem::take(&mut *map) {
+                obq.remove(&raw);
                 let ptr = raw as *mut c_void;
                 if is_valid_guest_mut_ptr(ptr) {
                     unsafe { dw_release_impl(ptr) };
@@ -2490,8 +2526,17 @@ impl Drop for FontCollectionData {
 }
 
 impl FontCollectionData {
-    fn get_or_create_draw_face(&self, font: &Arc<SfntFont>) -> *mut DWriteComObject {
-        let key = (font.resolved_ref_key(), font.face_index);
+    fn get_or_create_draw_face_with_sim(
+        &self,
+        font: &Arc<SfntFont>,
+        oblique_sim: bool,
+    ) -> *mut DWriteComObject {
+        let idx_key = if oblique_sim {
+            font.face_index | 0x8000_0000
+        } else {
+            font.face_index & 0x7FFF_FFFF
+        };
+        let key = (font.resolved_ref_key(), idx_key);
         let mut guard = self
             .cached_draw_faces
             .lock()
@@ -2500,6 +2545,12 @@ impl FontCollectionData {
             return raw as *mut DWriteComObject;
         }
         let obj = alloc_dwrite_com_untracked(DWritePayload::FontFace(Arc::clone(font)));
+        if oblique_sim {
+            oblique_draw_faces()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(obj as usize);
+        }
         guard.insert(key, obj as usize);
         obj
     }
@@ -3601,6 +3652,8 @@ struct TextRangeOverride {
     inline_object: Option<ComRefPtr>,
     inline_object_metrics: Option<DwriteInlineObjectMetrics>,
     is_inline_clear: bool,
+    drawing_effect: Option<ComRefPtr>,
+    is_drawing_effect_clear: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3618,6 +3671,10 @@ struct LayoutCluster {
     left: f32,
     inline_object: Option<ComRefPtr>,
     inline_metrics: Option<DwriteInlineObjectMetrics>,
+    drawing_effect: Option<ComRefPtr>,
+    oblique_sim: bool,
+    underline: bool,
+    strikethrough: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3665,7 +3722,7 @@ impl TextLayoutState {
         self.cached = None;
     }
 
-    fn effective_style_at(&self, pos: u32) -> (Arc<SfntFont>, f32) {
+    fn effective_style_and_requested_at(&self, pos: u32) -> (Arc<SfntFont>, f32, u32) {
         let mut family = self.format.font_family.as_str();
         let mut coll = &self.format.font_collection;
         let mut weight = self.format.font_weight;
@@ -3698,7 +3755,22 @@ impl TextLayoutState {
         (
             coll.resolve_font_or_fallback(family, weight, stretch, style),
             size,
+            style,
         )
+    }
+
+    fn effective_drawing_effect_at(&self, pos: u32) -> Option<ComRefPtr> {
+        let mut res: Option<ComRefPtr> = None;
+        for ov in &self.overrides {
+            if pos >= ov.start && pos < ov.end {
+                if ov.is_drawing_effect_clear {
+                    res = None;
+                } else if let Some(ref obj) = ov.drawing_effect {
+                    res = Some(obj.clone());
+                }
+            }
+        }
+        res
     }
 
     fn effective_inline_object_at(
@@ -3810,6 +3882,10 @@ impl TextLayoutState {
                         left: 0.0,
                         inline_object: Some(io_obj),
                         inline_metrics: Some(io_metrics),
+                        drawing_effect: self.effective_drawing_effect_at(start),
+                        oblique_sim: false,
+                        underline: false,
+                        strikethrough: false,
                     });
                     continue;
                 }
@@ -3837,24 +3913,40 @@ impl TextLayoutState {
             let is_whitespace =
                 is_newline || ch.is_some_and(|c| c == ' ' || c == '\t' || c.is_whitespace());
 
-            let (cluster_font, cluster_size, glyph_id, width) = if is_newline {
-                (Arc::clone(&base_font), self.format.font_size, 0, 0.0)
-            } else if !has_overrides {
-                let gid = base_font.glyph_index(cp);
-                let (adv, _) = base_font.h_metric(gid);
-                (
-                    Arc::clone(&base_font),
-                    self.format.font_size,
-                    gid,
-                    f32::from(adv) * base_scale,
-                )
-            } else {
-                let (f, sz) = self.effective_style_at(start);
-                let gid = f.glyph_index(cp);
-                let (adv, _) = f.h_metric(gid);
-                let w = f32::from(adv) * (sz / f32::from(f.units_per_em));
-                (f, sz, gid, w)
-            };
+            let (cluster_font, cluster_size, glyph_id, width, req_style, deco, effect) =
+                if is_newline {
+                    (
+                        Arc::clone(&base_font),
+                        self.format.font_size,
+                        0,
+                        0.0,
+                        self.format.font_style,
+                        (false, false),
+                        None,
+                    )
+                } else if !has_overrides {
+                    let gid = base_font.glyph_index(cp);
+                    let (adv, _) = base_font.h_metric(gid);
+                    (
+                        Arc::clone(&base_font),
+                        self.format.font_size,
+                        gid,
+                        f32::from(adv) * base_scale,
+                        self.format.font_style,
+                        (false, false),
+                        None,
+                    )
+                } else {
+                    let (f, sz, st) = self.effective_style_and_requested_at(start);
+                    let gid = f.glyph_index(cp);
+                    let (adv, _) = f.h_metric(gid);
+                    let w = f32::from(adv) * (sz / f32::from(f.units_per_em));
+                    let deco = self.effective_decorations_at(start);
+                    let eff = self.effective_drawing_effect_at(start);
+                    (f, sz, gid, w, st, deco, eff)
+                };
+            let oblique_sim = req_style != DWRITE_FONT_STYLE_NORMAL
+                && cluster_font.style == DWRITE_FONT_STYLE_NORMAL;
 
             clusters.push(LayoutCluster {
                 utf16_start: start,
@@ -3870,6 +3962,10 @@ impl TextLayoutState {
                 left: 0.0,
                 inline_object: None,
                 inline_metrics: None,
+                drawing_effect: effect,
+                oblique_sim,
+                underline: deco.0,
+                strikethrough: deco.1,
             });
         }
 
@@ -3946,6 +4042,13 @@ impl TextLayoutState {
                     if let Some(m) = c.inline_metrics {
                         asc = asc.max(m.baseline.max(0.0));
                         desc = desc.max((m.height - m.baseline).max(0.0));
+                    } else if !c.is_newline {
+                        let c_scale = c.font_size / f32::from(c.font.units_per_em.max(1));
+                        let c_asc = f32::from(c.font.metrics.ascent) * c_scale;
+                        let c_desc = f32::from(c.font.metrics.descent) * c_scale;
+                        let c_gap = f32::from(c.font.metrics.line_gap.max(0)) * c_scale;
+                        asc = asc.max(c_asc);
+                        desc = desc.max(c_desc + c_gap);
                     }
                 }
                 ((asc + desc).max(base_line_height), asc)
@@ -8384,8 +8487,16 @@ unsafe fn dw_face_get_index_impl(this: *mut c_void) -> u32 {
     f.face_index
 }
 
-unsafe fn dw_face_get_simulations_impl(_this: *mut c_void) -> u32 {
-    0
+unsafe fn dw_face_get_simulations_impl(this: *mut c_void) -> u32 {
+    if oblique_draw_faces()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(this as usize))
+    {
+        0x0002 // DWRITE_FONT_SIMULATIONS_OBLIQUE
+    } else {
+        0
+    }
 }
 
 unsafe fn dw_face_is_symbol_impl(this: *mut c_void) -> i32 {
@@ -10086,6 +10197,8 @@ unsafe fn dw_tl_set_font_collection_impl(
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10119,6 +10232,8 @@ unsafe fn dw_tl_set_family_name_impl(
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10145,6 +10260,8 @@ unsafe fn dw_tl_set_weight_impl(this: *mut c_void, w: u32, range: DwriteTextRang
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10170,6 +10287,8 @@ unsafe fn dw_tl_set_style_impl(this: *mut c_void, st: u32, range: DwriteTextRang
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10195,6 +10314,8 @@ unsafe fn dw_tl_set_stretch_impl(this: *mut c_void, sr: u32, range: DwriteTextRa
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10223,6 +10344,8 @@ unsafe fn dw_tl_set_size_impl(this: *mut c_void, sz: f32, range: DwriteTextRange
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10248,6 +10371,8 @@ unsafe fn dw_tl_set_underline_impl(this: *mut c_void, u: i32, range: DwriteTextR
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10273,6 +10398,8 @@ unsafe fn dw_tl_set_strikethrough_impl(this: *mut c_void, s: i32, range: DwriteT
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10313,10 +10440,80 @@ unsafe fn dw_tl_set_inline_object_impl(
                 inline_object: obj_opt,
                 inline_object_metrics: metrics_opt,
                 is_inline_clear: is_clear,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
     .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_set_drawing_effect_impl(
+    this: *mut c_void,
+    effect: *mut c_void,
+    range: DwriteTextRange,
+) -> i32 {
+    let (eff_opt, is_clear) = if effect.is_null() {
+        (None, true)
+    } else {
+        let Some(r) = (unsafe { ComRefPtr::from_raw_addref(effect) }) else {
+            return E_INVALIDARG;
+        };
+        (Some(r), false)
+    };
+    with_layout(this, |tl| {
+        push_range_override(
+            tl,
+            range,
+            TextRangeOverride {
+                start: 0,
+                end: 0,
+                font_family: None,
+                font_collection: None,
+                font_weight: None,
+                font_style: None,
+                font_stretch: None,
+                font_size: None,
+                underline: None,
+                strikethrough: None,
+                locale_name: None,
+                inline_object: None,
+                inline_object_metrics: None,
+                is_inline_clear: false,
+                drawing_effect: eff_opt,
+                is_drawing_effect_clear: is_clear,
+            },
+        );
+    })
+    .map_or(E_INVALIDARG, |_| S_OK)
+}
+unsafe fn dw_tl_get_drawing_effect_impl(
+    this: *mut c_void,
+    pos: u32,
+    pp_obj: *mut *mut c_void,
+    text_range: *mut DwriteTextRange,
+) -> i32 {
+    if !is_valid_guest_mut_ptr(pp_obj) {
+        return E_POINTER;
+    }
+    unsafe { ptr::write_unaligned(pp_obj, ptr::null_mut()) };
+    let Some((found, range)) = with_layout(this, |tl| {
+        let cur = tl.effective_drawing_effect_at(pos);
+        let range = tl.contiguous_override_range(pos, |p| {
+            tl.effective_drawing_effect_at(p).map(|o| o.as_ptr())
+        });
+        (cur, range)
+    }) else {
+        return E_INVALIDARG;
+    };
+    if let Some(s) = found {
+        let raw = s.as_ptr();
+        std::mem::forget(s);
+        unsafe { ptr::write_unaligned(pp_obj, raw) };
+    }
+    if is_valid_guest_mut_ptr(text_range) {
+        unsafe { ptr::write_unaligned(text_range, range) };
+    }
+    S_OK
 }
 unsafe fn dw_tl_set_noop_obj_impl(
     this: *mut c_void,
@@ -10352,6 +10549,8 @@ unsafe fn dw_tl_set_locale_impl(
                 inline_object: None,
                 inline_object_metrics: None,
                 is_inline_clear: false,
+                drawing_effect: None,
+                is_drawing_effect_clear: false,
             },
         );
     })
@@ -10756,12 +10955,63 @@ unsafe fn dw_tl_draw_impl(
         *mut c_void,
     ) -> i32;
 
+    #[cfg(target_arch = "x86_64")]
+    type FnDrawUnderline = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        *const DwriteUnderline,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnDrawUnderline = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        *const DwriteUnderline,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(target_arch = "x86_64")]
+    type FnDrawStrikethrough = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        *const DwriteStrikethrough,
+        *mut c_void,
+    ) -> i32;
+    #[cfg(not(target_arch = "x86_64"))]
+    type FnDrawStrikethrough = unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        *const DwriteStrikethrough,
+        *mut c_void,
+    ) -> i32;
+
     let draw_glyph_run: FnDrawGlyphRun = unsafe { std::mem::transmute_copy(&*r_vtbl.add(6)) };
+    let draw_underline_ptr = unsafe { *r_vtbl.add(7) };
+    let draw_underline: Option<FnDrawUnderline> = if !draw_underline_ptr.is_null() {
+        Some(unsafe { std::mem::transmute_copy(&draw_underline_ptr) })
+    } else {
+        None
+    };
+    let draw_strikethrough_ptr = unsafe { *r_vtbl.add(8) };
+    let draw_strikethrough: Option<FnDrawStrikethrough> = if !draw_strikethrough_ptr.is_null() {
+        Some(unsafe { std::mem::transmute_copy(&draw_strikethrough_ptr) })
+    } else {
+        None
+    };
 
     enum DrawItem {
         GlyphRun {
             font: Arc<SfntFont>,
             font_size: f32,
+            oblique_sim: bool,
+            effect: Option<ComRefPtr>,
             bx: f32,
             by: f32,
             text_pos: u32,
@@ -10771,10 +11021,28 @@ unsafe fn dw_tl_draw_impl(
             offsets: Vec<DwriteGlyphOffset>,
             cluster_map: Vec<u16>,
         },
+        Underline {
+            bx: f32,
+            by: f32,
+            width: f32,
+            thickness: f32,
+            offset: f32,
+            run_height: f32,
+            effect: Option<ComRefPtr>,
+        },
+        Strikethrough {
+            bx: f32,
+            by: f32,
+            width: f32,
+            thickness: f32,
+            offset: f32,
+            effect: Option<ComRefPtr>,
+        },
         InlineObj {
             obj: ComRefPtr,
             x: f32,
             y: f32,
+            effect: Option<ComRefPtr>,
         },
     }
 
@@ -10795,6 +11063,8 @@ unsafe fn dw_tl_draw_impl(
         let flush_run = |items: &mut Vec<DrawItem>,
                          cur_font: &mut Option<Arc<SfntFont>>,
                          cur_size: f32,
+                         cur_oblique: bool,
+                         cur_effect: &mut Option<ComRefPtr>,
                          bx: f32,
                          by: f32,
                          start_pos: u32,
@@ -10810,6 +11080,8 @@ unsafe fn dw_tl_draw_impl(
                 items.push(DrawItem::GlyphRun {
                     font: run_font,
                     font_size: cur_size,
+                    oblique_sim: cur_oblique,
+                    effect: cur_effect.take(),
                     bx,
                     by,
                     text_pos: start_pos,
@@ -10821,6 +11093,7 @@ unsafe fn dw_tl_draw_impl(
                 });
             } else {
                 *cur_font = None;
+                *cur_effect = None;
             }
         };
 
@@ -10835,6 +11108,8 @@ unsafe fn dw_tl_draw_impl(
             let emit_clusters = |items: &mut Vec<DrawItem>, clusters_slice: &[LayoutCluster]| {
                 let mut cur_font: Option<Arc<SfntFont>> = None;
                 let mut cur_size = tl.format.font_size;
+                let mut cur_oblique = false;
+                let mut cur_effect: Option<ComRefPtr> = None;
                 let mut indices = Vec::new();
                 let mut advances = Vec::new();
                 let mut offsets = Vec::new();
@@ -10851,6 +11126,8 @@ unsafe fn dw_tl_draw_impl(
                             items,
                             &mut cur_font,
                             cur_size,
+                            cur_oblique,
+                            &mut cur_effect,
                             run_x,
                             base_y,
                             run_start_pos,
@@ -10866,17 +11143,25 @@ unsafe fn dw_tl_draw_impl(
                             obj: io_obj.clone(),
                             x: origin_x + c.left,
                             y: base_y - io_baseline,
+                            effect: c.drawing_effect.clone(),
                         });
                         continue;
                     }
+                    let c_eff_ptr = c.drawing_effect.as_ref().map(ComRefPtr::as_ptr);
+                    let cur_eff_ptr = cur_effect.as_ref().map(ComRefPtr::as_ptr);
                     let style_changed = cur_font.as_ref().is_some_and(|rf| {
-                        !Arc::ptr_eq(rf, &c.font) || (cur_size - c.font_size).abs() >= 1e-4
+                        !Arc::ptr_eq(rf, &c.font)
+                            || (cur_size - c.font_size).abs() >= 1e-4
+                            || cur_oblique != c.oblique_sim
+                            || cur_eff_ptr != c_eff_ptr
                     });
                     if style_changed {
                         flush_run(
                             items,
                             &mut cur_font,
                             cur_size,
+                            cur_oblique,
+                            &mut cur_effect,
                             run_x,
                             base_y,
                             run_start_pos,
@@ -10891,6 +11176,8 @@ unsafe fn dw_tl_draw_impl(
                     if indices.is_empty() {
                         cur_font = Some(Arc::clone(&c.font));
                         cur_size = c.font_size;
+                        cur_oblique = c.oblique_sim;
+                        cur_effect = c.drawing_effect.clone();
                         run_x = origin_x + c.left;
                         run_start_pos = c.utf16_start;
                     }
@@ -10907,6 +11194,8 @@ unsafe fn dw_tl_draw_impl(
                     items,
                     &mut cur_font,
                     cur_size,
+                    cur_oblique,
+                    &mut cur_effect,
                     run_x,
                     base_y,
                     run_start_pos,
@@ -10916,6 +11205,106 @@ unsafe fn dw_tl_draw_impl(
                     &mut offsets,
                     &mut cluster_map,
                 );
+
+                // Emit contiguous underline and strikethrough spans matching this line slice.
+                let mut u_idx = 0usize;
+                while u_idx < clusters_slice.len() {
+                    let c = &clusters_slice[u_idx];
+                    if c.is_newline || !c.underline {
+                        u_idx += 1;
+                        continue;
+                    }
+                    let eff_ptr = c.drawing_effect.as_ref().map(ComRefPtr::as_ptr);
+                    let start_x = origin_x + c.left;
+                    let mut width = c.width;
+                    let mut max_size = c.font_size;
+                    let mut thickness = (c.font_size / 16.0).max(1.0);
+                    let mut offset = (c.font_size * 0.14).max(1.5);
+                    if c.font.units_per_em > 0 {
+                        let sc = c.font_size / f32::from(c.font.units_per_em);
+                        let ut = f32::from(c.font.metrics.underline_thickness) * sc;
+                        if ut.is_finite() && ut > 0.0 {
+                            thickness = ut.max(1.0);
+                        }
+                        let up = -f32::from(c.font.metrics.underline_position) * sc;
+                        if up.is_finite() && up > 0.0 {
+                            offset = up.max(c.font_size * 0.16).max(2.0);
+                        }
+                    }
+                    let mut j = u_idx + 1;
+                    while j < clusters_slice.len() {
+                        let nc = &clusters_slice[j];
+                        if nc.is_newline
+                            || !nc.underline
+                            || nc.drawing_effect.as_ref().map(ComRefPtr::as_ptr) != eff_ptr
+                        {
+                            break;
+                        }
+                        width += nc.width;
+                        max_size = max_size.max(nc.font_size);
+                        j += 1;
+                    }
+                    if width > 0.0 {
+                        items.push(DrawItem::Underline {
+                            bx: start_x,
+                            by: base_y,
+                            width,
+                            thickness,
+                            offset,
+                            run_height: max_size,
+                            effect: c.drawing_effect.clone(),
+                        });
+                    }
+                    u_idx = j;
+                }
+
+                let mut s_idx = 0usize;
+                while s_idx < clusters_slice.len() {
+                    let c = &clusters_slice[s_idx];
+                    if c.is_newline || !c.strikethrough {
+                        s_idx += 1;
+                        continue;
+                    }
+                    let eff_ptr = c.drawing_effect.as_ref().map(ComRefPtr::as_ptr);
+                    let start_x = origin_x + c.left;
+                    let mut width = c.width;
+                    let mut thickness = (c.font_size / 16.0).max(1.0);
+                    let mut offset = -(c.font_size * 0.28);
+                    if c.font.units_per_em > 0 {
+                        let sc = c.font_size / f32::from(c.font.units_per_em);
+                        let st = f32::from(c.font.metrics.strikethrough_thickness) * sc;
+                        if st.is_finite() && st > 0.0 {
+                            thickness = st.max(1.0);
+                        }
+                        let sp = -f32::from(c.font.metrics.strikethrough_position) * sc;
+                        if sp.is_finite() {
+                            offset = sp;
+                        }
+                    }
+                    let mut j = s_idx + 1;
+                    while j < clusters_slice.len() {
+                        let nc = &clusters_slice[j];
+                        if nc.is_newline
+                            || !nc.strikethrough
+                            || nc.drawing_effect.as_ref().map(ComRefPtr::as_ptr) != eff_ptr
+                        {
+                            break;
+                        }
+                        width += nc.width;
+                        j += 1;
+                    }
+                    if width > 0.0 {
+                        items.push(DrawItem::Strikethrough {
+                            bx: start_x,
+                            by: base_y,
+                            width,
+                            thickness,
+                            offset,
+                            effect: c.drawing_effect.clone(),
+                        });
+                    }
+                    s_idx = j;
+                }
             };
 
             emit_clusters(&mut items, &computed.clusters[line.cluster_start..vis_end]);
@@ -10925,6 +11314,7 @@ unsafe fn dw_tl_draw_impl(
                         obj: sign.clone(),
                         x: origin_x + line.trimming_sign_x,
                         y: base_y - trim_sign_baseline,
+                        effect: None,
                     });
                 }
             }
@@ -10949,6 +11339,8 @@ unsafe fn dw_tl_draw_impl(
             DrawItem::GlyphRun {
                 font,
                 font_size,
+                oblique_sim,
+                effect,
                 bx,
                 by,
                 text_pos,
@@ -10958,7 +11350,7 @@ unsafe fn dw_tl_draw_impl(
                 offsets,
                 cluster_map,
             } => {
-                let face_obj = draw_coll.get_or_create_draw_face(font);
+                let face_obj = draw_coll.get_or_create_draw_face_with_sim(font, *oblique_sim);
                 let run = DwriteGlyphRun {
                     font_face: face_obj.cast(),
                     font_em_size: *font_size,
@@ -10971,11 +11363,12 @@ unsafe fn dw_tl_draw_impl(
                 };
                 if dwrite_trace_enabled() {
                     eprintln!(
-                        "[dwrite] TL::DrawGlyphRun face={:p} fam='{}' w={} st={} em={:.1} n={} gids={:?}",
+                        "[dwrite] TL::DrawGlyphRun face={:p} fam='{}' w={} st={} obq={} em={:.1} n={} gids={:?}",
                         face_obj,
                         font.primary_family_name(),
                         font.weight,
                         font.style,
+                        oblique_sim,
                         font_size,
                         indices.len(),
                         &indices[..indices.len().min(8)]
@@ -10993,6 +11386,7 @@ unsafe fn dw_tl_draw_impl(
                     cluster_map: cluster_map.as_ptr(),
                     text_position: *text_pos,
                 };
+                let eff_ptr = effect.as_ref().map_or(ptr::null_mut(), ComRefPtr::as_ptr);
                 unsafe {
                     draw_glyph_run(
                         renderer,
@@ -11002,11 +11396,60 @@ unsafe fn dw_tl_draw_impl(
                         0,
                         &run,
                         &desc,
-                        ptr::null_mut(),
+                        eff_ptr,
                     )
                 }
             }
-            DrawItem::InlineObj { obj, x, y } => unsafe {
+            DrawItem::Underline {
+                bx,
+                by,
+                width,
+                thickness,
+                offset,
+                run_height,
+                effect,
+            } => {
+                if let Some(du) = draw_underline {
+                    let ul = DwriteUnderline {
+                        width: *width,
+                        thickness: *thickness,
+                        offset: *offset,
+                        run_height: *run_height,
+                        reading_direction: 0,
+                        flow_direction: 0,
+                        locale_name: locale.as_ptr(),
+                        measuring_mode: 0,
+                    };
+                    let eff_ptr = effect.as_ref().map_or(ptr::null_mut(), ComRefPtr::as_ptr);
+                    let _ = unsafe { du(renderer, client_drawing_context, *bx, *by, &ul, eff_ptr) };
+                }
+                S_OK
+            }
+            DrawItem::Strikethrough {
+                bx,
+                by,
+                width,
+                thickness,
+                offset,
+                effect,
+            } => {
+                if let Some(ds) = draw_strikethrough {
+                    let st = DwriteStrikethrough {
+                        width: *width,
+                        thickness: *thickness,
+                        offset: *offset,
+                        reading_direction: 0,
+                        flow_direction: 0,
+                        locale_name: locale.as_ptr(),
+                        measuring_mode: 0,
+                    };
+                    let eff_ptr = effect.as_ref().map_or(ptr::null_mut(), ComRefPtr::as_ptr);
+                    let _ = unsafe { ds(renderer, client_drawing_context, *bx, *by, &st, eff_ptr) };
+                }
+                S_OK
+            }
+            DrawItem::InlineObj { obj, x, y, effect } => unsafe {
+                let eff_ptr = effect.as_ref().map_or(ptr::null_mut(), ComRefPtr::as_ptr);
                 call_inline_object_draw(
                     obj.as_ptr(),
                     client_drawing_context,
@@ -11015,7 +11458,7 @@ unsafe fn dw_tl_draw_impl(
                     *y,
                     0,
                     0,
-                    ptr::null_mut(),
+                    eff_ptr,
                 )
             },
         };
@@ -11423,6 +11866,7 @@ dwrite_com_fn!(dw_tl_set_size(this: *mut c_void, sz: f32, r: DwriteTextRange) ->
 dwrite_com_fn!(dw_tl_set_underline(this: *mut c_void, u: i32, r: DwriteTextRange) -> i32 => dw_tl_set_underline_impl);
 dwrite_com_fn!(dw_tl_set_strikethrough(this: *mut c_void, s: i32, r: DwriteTextRange) -> i32 => dw_tl_set_strikethrough_impl);
 dwrite_com_fn!(dw_tl_set_inline_object(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_inline_object_impl);
+dwrite_com_fn!(dw_tl_set_drawing_effect(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_drawing_effect_impl);
 dwrite_com_fn!(dw_tl_set_noop_obj(this: *mut c_void, o: *mut c_void, r: DwriteTextRange) -> i32 => dw_tl_set_noop_obj_impl);
 dwrite_com_fn!(dw_tl_set_locale(this: *mut c_void, n: *const u16, r: DwriteTextRange) -> i32 => dw_tl_set_locale_impl);
 dwrite_com_fn!(dw_tl_get_max_width(this: *mut c_void) -> f32 => dw_tl_get_max_width_impl);
@@ -11437,6 +11881,7 @@ dwrite_com_fn!(dw_tl_get_size(this: *mut c_void, p: u32, o: *mut f32, r: *mut Dw
 dwrite_com_fn!(dw_tl_get_underline(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_underline_impl);
 dwrite_com_fn!(dw_tl_get_strikethrough(this: *mut c_void, p: u32, o: *mut i32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_strikethrough_impl);
 dwrite_com_fn!(dw_tl_get_inline_object(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_inline_object_impl);
+dwrite_com_fn!(dw_tl_get_drawing_effect(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_drawing_effect_impl);
 dwrite_com_fn!(dw_tl_get_null_obj(this: *mut c_void, p: u32, pp: *mut *mut c_void, r: *mut DwriteTextRange) -> i32 => dw_tl_get_null_obj_impl);
 dwrite_com_fn!(dw_tl_get_locale_len(this: *mut c_void, p: u32, l: *mut u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_len_impl);
 dwrite_com_fn!(dw_tl_get_locale_name(this: *mut c_void, p: u32, b: *mut u16, s: u32, r: *mut DwriteTextRange) -> i32 => dw_tl_get_locale_name_impl);
@@ -12150,6 +12595,7 @@ pub(crate) struct ExtractedGlyphRun {
     pub glyph_offsets: Vec<DwriteGlyphOffset>,
     pub fallback_chars: Vec<Option<char>>,
     pub is_sideways: bool,
+    pub oblique_sim: bool,
 }
 
 fn decode_utf16_cluster(units: &[u16], start: usize, len: usize) -> Option<char> {
@@ -12276,7 +12722,9 @@ fn extract_layout_from_state(
                     usize::from(c.utf16_len),
                 );
                 let same_run = current.as_ref().is_some_and(|r| {
-                    Arc::ptr_eq(&r.font, &font) && (r.font_em_size - em_size).abs() < 1e-4
+                    Arc::ptr_eq(&r.font, &font)
+                        && (r.font_em_size - em_size).abs() < 1e-4
+                        && r.oblique_sim == c.oblique_sim
                 });
                 if !same_run {
                     if let Some(prev) = current.take() {
@@ -12292,6 +12740,7 @@ fn extract_layout_from_state(
                         glyph_offsets: Vec::new(),
                         fallback_chars: Vec::new(),
                         is_sideways: false,
+                        oblique_sim: c.oblique_sim,
                     });
                 }
                 if let Some(ref mut r) = current {
@@ -12325,6 +12774,7 @@ fn extract_layout_from_state(
                     glyph_offsets: vec![DwriteGlyphOffset::default(); info.glyph_count],
                     fallback_chars: vec![info.fallback_char; info.glyph_count],
                     is_sideways: false,
+                    oblique_sim: false,
                 });
             }
         }
@@ -12377,6 +12827,19 @@ pub(crate) unsafe fn layout_text_format_runs(
         cached: None,
     };
     Some(extract_layout_from_state(&mut tl, origin_x, origin_y))
+}
+
+/// Safely returns the simulation bitmask for an `IDWriteFontFace` COM pointer.
+pub(crate) unsafe fn font_face_simulations(font_face: *mut c_void) -> u32 {
+    if oblique_draw_faces()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&(font_face as usize))
+    {
+        0x0002
+    } else {
+        0
+    }
 }
 
 /// Safely extracts the underlying `SfntFont` from an `IDWriteFontFace` COM pointer.
@@ -12487,7 +12950,7 @@ fn text_layout_vtable() -> *const *const c_void {
         t[35] = dw_tl_set_size as *const () as usize; // 35 SetFontSize
         t[36] = dw_tl_set_underline as *const () as usize; // 36 SetUnderline
         t[37] = dw_tl_set_strikethrough as *const () as usize; // 37 SetStrikethrough
-        t[38] = dw_tl_set_noop_obj as *const () as usize; // 38 SetDrawingEffect
+        t[38] = dw_tl_set_drawing_effect as *const () as usize; // 38 SetDrawingEffect
         t[39] = dw_tl_set_inline_object as *const () as usize; // 39 SetInlineObject
         t[40] = dw_tl_set_noop_obj as *const () as usize; // 40 SetTypography
         t[41] = dw_tl_set_locale as *const () as usize; // 41 SetLocaleName
@@ -12502,7 +12965,7 @@ fn text_layout_vtable() -> *const *const c_void {
         t[50] = dw_tl_get_size as *const () as usize; // 50 GetFontSize
         t[51] = dw_tl_get_underline as *const () as usize; // 51 GetUnderline
         t[52] = dw_tl_get_strikethrough as *const () as usize; // 52 GetStrikethrough
-        t[53] = dw_tl_get_null_obj as *const () as usize; // 53 GetDrawingEffect
+        t[53] = dw_tl_get_drawing_effect as *const () as usize; // 53 GetDrawingEffect
         t[54] = dw_tl_get_inline_object as *const () as usize; // 54 GetInlineObject
         t[55] = dw_tl_get_null_obj as *const () as usize; // 55 GetTypography
         t[56] = dw_tl_get_locale_len as *const () as usize; // 56 GetLocaleNameLength
@@ -18770,6 +19233,268 @@ mod tests {
             for p in [tl, tf, coll_ptr, fac] {
                 assert_eq!(dw270_release(p), 0);
             }
+            assert_none_tracked(&[tl, tf, coll_ptr, fac]);
+        }
+    }
+
+    #[test]
+    fn entry429_rich_typography_effect_underline_line_height_and_oblique() {
+        let _tracker_guard = lock_dwrite_tracker_for_test();
+        let parsed = Arc::new(
+            parse_sfnt_font(
+                Arc::new(build_custom_ttf_entry233(
+                    "TypoSans",
+                    None,
+                    "Regular",
+                    400,
+                    5,
+                    0x00C0,
+                    false,
+                    &[(0x0061, 0x0064, 1)],
+                )),
+                0,
+            )
+            .expect("parse TypoSans"),
+        );
+        let coll_data = FontCollectionData::from_entries(vec![SystemFontEntry::from_sfnt(parsed)]);
+        let coll_ptr = alloc_dwrite_com(DWritePayload::FontCollection(Arc::clone(&coll_data)))
+            .cast::<c_void>();
+
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { hle_dwrite_create_factory(0, &IID_IDWRITE_FACTORY, &mut fac) },
+            S_OK
+        );
+
+        #[repr(C)]
+        struct DummyEffect {
+            vtbl: *const *const c_void,
+            refs: AtomicU32,
+        }
+        unsafe fn eff_qi_impl(_t: *mut c_void, _riid: *const Guid, pp: *mut *mut c_void) -> i32 {
+            if !pp.is_null() {
+                unsafe { *pp = ptr::null_mut() };
+            }
+            E_NOINTERFACE
+        }
+        unsafe fn eff_add_ref_impl(t: *mut c_void) -> u32 {
+            unsafe {
+                (*t.cast::<DummyEffect>())
+                    .refs
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1
+            }
+        }
+        unsafe fn eff_release_impl(t: *mut c_void) -> u32 {
+            unsafe {
+                (*t.cast::<DummyEffect>())
+                    .refs
+                    .fetch_sub(1, Ordering::Relaxed)
+                    - 1
+            }
+        }
+        dwrite_com_fn!(eff_qi(t: *mut c_void, riid: *const Guid, pp: *mut *mut c_void) -> i32 => eff_qi_impl);
+        dwrite_com_fn!(eff_add_ref(t: *mut c_void) -> u32 => eff_add_ref_impl);
+        dwrite_com_fn!(eff_release(t: *mut c_void) -> u32 => eff_release_impl);
+        let eff_vtbl = [
+            eff_qi as *const () as usize,
+            eff_add_ref as *const () as usize,
+            eff_release as *const () as usize,
+        ];
+        let mut eff = DummyEffect {
+            vtbl: eff_vtbl.as_ptr().cast(),
+            refs: AtomicU32::new(1),
+        };
+        let eff_ptr = (&mut eff as *mut DummyEffect).cast::<c_void>();
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct RichRenderer {
+            _vtbl: usize,
+            glyph_effects: Vec<usize>,
+            oblique_faces: Vec<bool>,
+            underline_count: usize,
+            underline_effects: Vec<usize>,
+        }
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn r_dgr_impl(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _bx: f32,
+            _by: f32,
+            _mm: u32,
+            run: *const DwriteGlyphRun,
+            _desc: *const DwriteGlyphRunDescription,
+            eff: *mut c_void,
+        ) -> i32 {
+            let rr = unsafe { &mut *this.cast::<RichRenderer>() };
+            let r = unsafe { &*run };
+            rr.glyph_effects.push(eff as usize);
+            let sim = unsafe { font_face_simulations(r.font_face) };
+            rr.oblique_faces.push((sim & 0x0002) != 0);
+            S_OK
+        }
+        unsafe fn r_dul_impl(
+            this: *mut c_void,
+            _ctx: *mut c_void,
+            _bx: f32,
+            _by: f32,
+            ul: *const DwriteUnderline,
+            eff: *mut c_void,
+        ) -> i32 {
+            let rr = unsafe { &mut *this.cast::<RichRenderer>() };
+            let u = unsafe { &*ul };
+            assert!(u.width > 0.0 && u.offset >= 2.0);
+            rr.underline_count += 1;
+            rr.underline_effects.push(eff as usize);
+            S_OK
+        }
+        dwrite_com_fn!(r_dgr(
+            this: *mut c_void,
+            ctx: *mut c_void,
+            bx: f32,
+            by: f32,
+            mm: u32,
+            run: *const DwriteGlyphRun,
+            desc: *const DwriteGlyphRunDescription,
+            eff: *mut c_void
+        ) -> i32 => r_dgr_impl);
+        dwrite_com_fn!(r_dul(
+            this: *mut c_void,
+            ctx: *mut c_void,
+            bx: f32,
+            by: f32,
+            ul: *const DwriteUnderline,
+            eff: *mut c_void
+        ) -> i32 => r_dul_impl);
+        let r_vtbl: [usize; 10] = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            r_dgr as *const () as usize,
+            r_dul as *const () as usize,
+            0,
+            0,
+        ];
+        let mut renderer = RichRenderer {
+            _vtbl: r_vtbl.as_ptr() as usize,
+            ..RichRenderer::default()
+        };
+
+        unsafe {
+            let create_tf: dw270_fn!(
+                fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    f32,
+                    *const u16,
+                    *mut *mut c_void,
+                ) -> i32
+            ) = dw270_slot(fac, 15);
+            let create_tl: dw270_fn!(
+                fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+            ) = dw270_slot(fac, 18);
+            let fam = wide_z("TypoSans");
+            let loc = wide_z("en-us");
+            let mut tf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tf(
+                    fac,
+                    fam.as_ptr(),
+                    coll_ptr,
+                    400,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    5,
+                    12.0,
+                    loc.as_ptr(),
+                    &mut tf
+                ),
+                S_OK
+            );
+            let txt: Vec<u16> = "abbc".encode_utf16().collect();
+            let mut tl: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                create_tl(
+                    fac,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    400.0,
+                    200.0,
+                    &mut tl
+                ),
+                S_OK
+            );
+            let set_style: dw270_fn!(fn(*mut c_void, u32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 33);
+            let set_size: dw270_fn!(fn(*mut c_void, f32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 35);
+            let set_ul: dw270_fn!(fn(*mut c_void, i32, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 36);
+            let set_eff: dw270_fn!(fn(*mut c_void, *mut c_void, DwriteTextRange) -> i32) =
+                dw270_slot(tl, 38);
+            let get_eff: dw270_fn!(
+                fn(*mut c_void, u32, *mut *mut c_void, *mut DwriteTextRange) -> i32
+            ) = dw270_slot(tl, 53);
+            let draw_tl: dw270_fn!(fn(*mut c_void, *mut c_void, *mut c_void, f32, f32) -> i32) =
+                dw270_slot(tl, 58);
+            let get_metrics: dw270_fn!(fn(*mut c_void, *mut DwriteTextMetrics) -> i32) =
+                dw270_slot(tl, 60);
+
+            let mut m_small = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut m_small), S_OK);
+            let span = DwriteTextRange {
+                start_position: 1,
+                length: 2,
+            };
+            assert_eq!(set_size(tl, 24.0, span), S_OK);
+            assert_eq!(set_style(tl, DWRITE_FONT_STYLE_ITALIC, span), S_OK);
+            assert_eq!(set_ul(tl, 1, span), S_OK);
+            assert_eq!(set_eff(tl, eff_ptr, span), S_OK);
+
+            let mut m_big = DwriteTextMetrics::default();
+            assert_eq!(get_metrics(tl, &mut m_big), S_OK);
+            assert!(
+                m_big.height > m_small.height * 1.5,
+                "mixed 24pt span must expand line height ({} -> {})",
+                m_small.height,
+                m_big.height
+            );
+
+            let mut got_eff: *mut c_void = ptr::null_mut();
+            let mut got_range = DwriteTextRange::default();
+            assert_eq!(get_eff(tl, 1, &mut got_eff, &mut got_range), S_OK);
+            assert_eq!(got_eff, eff_ptr);
+            assert_eq!(got_range.start_position, 1);
+            assert_eq!(got_range.length, 2);
+            assert!(eff_release(got_eff) >= 1);
+
+            assert_eq!(
+                draw_tl(
+                    tl,
+                    ptr::null_mut(),
+                    (&mut renderer as *mut RichRenderer).cast(),
+                    0.0,
+                    0.0
+                ),
+                S_OK
+            );
+            assert_eq!(renderer.glyph_effects, vec![0, eff_ptr as usize, 0]);
+            assert_eq!(renderer.oblique_faces, vec![false, true, false]);
+            assert_eq!(renderer.underline_count, 1);
+            assert_eq!(renderer.underline_effects, vec![eff_ptr as usize]);
+
+            for p in [tl, tf, coll_ptr, fac] {
+                assert_eq!(dw270_release(p), 0);
+            }
+            assert_eq!(eff.refs.load(Ordering::Relaxed), 1);
             assert_none_tracked(&[tl, tf, coll_ptr, fac]);
         }
     }

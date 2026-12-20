@@ -1372,6 +1372,28 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             "xaudio2_9.dll" | "xaudio2_8.dll" | "xaudio2_9redist.dll" | "x3daudio1_7.dll",
             "X3DAudioCalculate",
         ) => al_hle::xaudio2_com::hle_x3daudio_calculate as *const () as usize,
+        // Entry #429: built-from-scratch dsound.dll (DirectSound 8 playback & capture COM)
+        ("dsound.dll", "DirectSoundCreate" | "DirectSoundCreate8") => {
+            al_hle::audio_dsound::hle_direct_sound_create as *const () as usize
+        }
+        ("dsound.dll", "DirectSoundCaptureCreate" | "DirectSoundCaptureCreate8") => {
+            al_hle::audio_dsound::hle_direct_sound_capture_create as *const () as usize
+        }
+        ("dsound.dll", "DirectSoundEnumerateW") => {
+            al_hle::audio_dsound::hle_direct_sound_enumerate_w as *const () as usize
+        }
+        ("dsound.dll", "DirectSoundEnumerateA") => {
+            al_hle::audio_dsound::hle_direct_sound_enumerate_a as *const () as usize
+        }
+        ("dsound.dll", "DirectSoundCaptureEnumerateW") => {
+            al_hle::audio_dsound::hle_direct_sound_capture_enumerate_w as *const () as usize
+        }
+        ("dsound.dll", "DirectSoundCaptureEnumerateA") => {
+            al_hle::audio_dsound::hle_direct_sound_capture_enumerate_a as *const () as usize
+        }
+        ("dsound.dll", "GetDeviceID") => {
+            al_hle::audio_dsound::hle_get_device_id as *const () as usize
+        }
         // Entry #203: built-from-scratch oleaut32.dll (BSTR, SAFEARRAY, VARIANT, Date/Time, ErrorInfo)
         ("oleaut32.dll", "SysAllocStringByteLen") => {
             al_hle::oleaut32_com::hle_sys_alloc_string_byte_len as *const () as usize
@@ -2223,6 +2245,15 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("xaudio2_9redist.dll", "X3DAudioCalculate"),
     ("x3daudio1_7.dll", "X3DAudioInitialize"),
     ("x3daudio1_7.dll", "X3DAudioCalculate"),
+    ("dsound.dll", "DirectSoundCreate"),
+    ("dsound.dll", "DirectSoundCreate8"),
+    ("dsound.dll", "DirectSoundCaptureCreate"),
+    ("dsound.dll", "DirectSoundCaptureCreate8"),
+    ("dsound.dll", "DirectSoundEnumerateW"),
+    ("dsound.dll", "DirectSoundEnumerateA"),
+    ("dsound.dll", "DirectSoundCaptureEnumerateW"),
+    ("dsound.dll", "DirectSoundCaptureEnumerateA"),
+    ("dsound.dll", "GetDeviceID"),
     ("gameinput.dll", "GameInputCreate"),
     ("kernel32.dll", "InitializeSListHead"),
     ("kernel32.dll", "InterlockedPushEntrySList"),
@@ -4274,7 +4305,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "IsChild"),
     ("gdi32.dll", "CreateRectRgnIndirect"),
     ("shell32.dll", "SHCreateShellItemArrayFromDataObject"),
-    ("dsound.dll", "DirectSoundCreate"),
     // Entry #268: gui_apps_batch6 (M12 50+ live Win64 desktop GUI apps on Linux)
     ("cfgmgr32.dll", "CM_MapCrToWin32Err"),
     ("cfgmgr32.dll", "CM_Register_Notification"),

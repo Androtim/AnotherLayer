@@ -1716,7 +1716,13 @@ impl GodotUser32Batch6State {
     pub fn get_window_text_length_w(&self, h_wnd: *mut c_void) -> i32 {
         self.record_call("GetWindowTextLengthW", HleCallDisposition::Handled);
         let h = h_wnd as usize as u64;
-        let Some(title) = self.window_title(h) else {
+        let title = self.window_title(h).or_else(|| {
+            self.windows()
+                .and_then(|wins| wins.window_state(h))
+                .filter(|st| !st.destroyed)
+                .map(|st| st.title)
+        });
+        let Some(title) = title else {
             self.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         };
@@ -1740,7 +1746,13 @@ impl GodotUser32Batch6State {
             return 0;
         }
         let h = h_wnd as usize as u64;
-        let Some(title) = self.window_title(h) else {
+        let title = self.window_title(h).or_else(|| {
+            self.windows()
+                .and_then(|wins| wins.window_state(h))
+                .filter(|st| !st.destroyed)
+                .map(|st| st.title)
+        });
+        let Some(title) = title else {
             self.set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             return 0;
         };

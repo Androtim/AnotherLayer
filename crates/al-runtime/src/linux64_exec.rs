@@ -22734,6 +22734,7 @@ fn build_default_synthetic_hmods() -> (BTreeMap<String, u64>, BTreeMap<u64, Stri
         "comdlg32.dll",
         "uiautomationcore.dll",
         "winmm.dll",
+        "dsound.dll",
         "dbghelp.dll",
         "imm32.dll",
         "crypt32.dll",

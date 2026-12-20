@@ -6603,7 +6603,7 @@ fn composite_extracted_glyph_runs(
                     (
                         scale,
                         0.0,
-                        0.0,
+                        if run.oblique_sim { scale * 0.25 } else { 0.0 },
                         -scale,
                         pen_x + off.advance_offset,
                         base_y - off.ascender_offset,
@@ -6906,6 +6906,8 @@ unsafe fn rt_draw_glyph_run_impl(
         fallback_chars.push(None);
     }
 
+    let oblique_sim =
+        (unsafe { crate::dwrite_com::font_face_simulations(gr.font_face) } & 0x0002) != 0;
     let run = crate::dwrite_com::ExtractedGlyphRun {
         font,
         font_em_size: gr.font_em_size,
@@ -6916,6 +6918,7 @@ unsafe fn rt_draw_glyph_run_impl(
         glyph_offsets: offsets,
         fallback_chars,
         is_sideways: gr.is_sideways != 0,
+        oblique_sim,
     };
     composite_extracted_glyph_runs(&state, &brush_snap, &[run], &[], None);
 }
