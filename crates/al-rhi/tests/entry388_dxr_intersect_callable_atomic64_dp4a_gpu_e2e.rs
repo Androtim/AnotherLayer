@@ -1382,27 +1382,23 @@ fn entry388_hlsl_int64_atomics_buffer_and_structured_overflow() {
             g_raw.InterlockedAdd64(0u, 0x0000000100000002ULL, old_u);
 
             // RWByteAddressBuffer InterlockedMin64 / Max64 with high-word discrimination:
-            // thread 0 passes 0x00000002_FFFFFFFF, others pass 0x00000003_00000001 / _00000004.
+            // thread 0 passes 0x00000002_FFFFFFFF, others pass 0x00000003_00000001..=0x00000003_00000004.
             // A broken 32-bit min would pick 0x00000001; exact 64-bit min picks 0x00000002_FFFFFFFF.
-            // Note: we use direct 64-bit literals inside if/else and explicit two's-complement
-            // bitcasts for negative int64_t values because al-shader's cs_6_6 SM5 lower.rs
-            // currently has two tracked follow-up bugs: UnaryOp::Neg uses per-component 32-bit
-            // OP_INEG on (lo, hi) pairs (missing borrow on -0x0000000200000020LL), and uint64_t
-            // ternary/high-word inference drops the upper 32 bits in some expressions.
+            // Uses natural 64-bit ternary and natural negative int64_t negation (fixed in Entry #392).
+            uint64_t cand_min = (tid == 0u) ? 0x2FFFFFFFFULL : (0x300000001ULL + (uint64_t)(tid & 3u));
+            uint64_t cand_max = (tid == 0u) ? 0x2FFFFFFFFULL : (0x300000001ULL + (uint64_t)(tid & 3u));
+            g_raw.InterlockedMin64(8u, cand_min);
+            g_raw.InterlockedMax64(16u, cand_max);
+            InterlockedMin64(g_u64[1], cand_min);
+            InterlockedMax64(g_u64[2], cand_max);
+            int64_t neg_lo = -0x0000000200000020LL;
+            int64_t neg_hi = -0x0000000100000050LL;
             if (tid == 0u) {
-                g_raw.InterlockedMin64(8u, 0x00000002FFFFFFFFULL);
-                g_raw.InterlockedMax64(16u, 0x00000002FFFFFFFFULL);
-                InterlockedMin64(g_u64[1], 0x00000002FFFFFFFFULL);
-                InterlockedMax64(g_u64[2], 0x00000002FFFFFFFFULL);
-                InterlockedMin64(g_i64[0], (int64_t)0xFFFFFFFDFFFFFFE0ULL);
+                InterlockedMin64(g_i64[0], neg_lo);
                 InterlockedMax64(g_i64[1], 0x0000000200000010LL);
             } else {
-                g_raw.InterlockedMin64(8u, 0x0000000300000001ULL);
-                g_raw.InterlockedMax64(16u, 0x0000000300000004ULL);
-                InterlockedMin64(g_u64[1], 0x0000000300000001ULL);
-                InterlockedMax64(g_u64[2], 0x0000000300000004ULL);
-                InterlockedMin64(g_i64[0], (int64_t)0xFFFFFFFEFFFFFFB0ULL);
-                InterlockedMax64(g_i64[1], (int64_t)0xFFFFFFFEFFFFFFB0ULL);
+                InterlockedMin64(g_i64[0], neg_hi);
+                InterlockedMax64(g_i64[1], neg_hi);
             }
 
             // RWByteAddressBuffer InterlockedCompareExchange64: exactly one thread wins
@@ -1747,13 +1743,9 @@ fn entry388_hlsl_int64_atomics_groupshared_overflow() {
             uint64_t old_u;
             InterlockedAdd64(s_add, 0x0000000100000003ULL, old_u);
 
-            if (gtid == 0u) {
-                InterlockedMin64(s_min, 0x00000002FFFFFFFFULL);
-                InterlockedMax64(s_max, 0x00000002FFFFFFFFULL);
-            } else {
-                InterlockedMin64(s_min, 0x0000000300000001ULL);
-                InterlockedMax64(s_max, 0x0000000300000004ULL);
-            }
+            uint64_t cand = (gtid == 0u) ? 0x2FFFFFFFFULL : (0x300000001ULL + (uint64_t)(gtid & 3u));
+            InterlockedMin64(s_min, cand);
+            InterlockedMax64(s_max, cand);
 
             InterlockedCompareExchange64(s_cas, 0x0000000200000007ULL, 0x0000000A00000055ULL, old_u);
             if (old_u == 0x0000000200000007ULL) {
