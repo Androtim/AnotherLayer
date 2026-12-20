@@ -1,0 +1,84 @@
+{
+  "entry": 297,
+  "milestone": "M11",
+  "branch": "entry297-rhi-hull-native-dualsrc-queries",
+  "base_commit": "7917413",
+  "scope": [
+    "crates/al-rhi/src/lib.rs",
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/timestamps.rs",
+    "crates/al-rhi/tests/dualsrc_queries_depth_bounds_lavapipe_e2e.rs",
+    "progress/traces/entry297_rhi_hull_native_dualsrc_queries.json"
+  ],
+  "changes": {
+    "native_dxil_hull_tessellation": {
+      "removed_workaround": "strip_mismatched_tcs_array_output_stores in crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+      "upstream_fix_commit": "7917413",
+      "result": "dxil_sm60_quad_tessellation_end_to_end_on_lavapipe passed natively without any SPIR-V rewriting"
+    },
+    "dual_source_blending": {
+      "feature_index": 7,
+      "feature": "dualSrcBlend",
+      "getters": [
+        "VulkanDevice::supports_dual_src_blend"
+      ],
+      "blend_factor_mapping": "d3d12_blend_to_vk_checked maps D3D12 SRC1_COLOR (16), INV_SRC1_COLOR (17), SRC1_ALPHA (18), INV_SRC1_ALPHA (19) to VK_BLEND_FACTOR_SRC1_COLOR/ONE_MINUS_SRC1_COLOR/SRC1_ALPHA/ONE_MINUS_SRC1_ALPHA when enabled, with safe fallback to single-source SRC_* factors when unavailable"
+    },
+    "occlusion_and_pipeline_statistics_queries": {
+      "feature_index": 24,
+      "feature": "pipelineStatisticsQuery",
+      "getters": [
+        "VulkanDevice::supports_geometry_shader",
+        "VulkanDevice::supports_pipeline_statistics_query"
+      ],
+      "constants": [
+        "D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS",
+        "D3D12_QUERY_TYPE_PIPELINE_STATISTICS",
+        "D3D12_PIPELINE_STATISTICS_FIELD_COUNT",
+        "D3D12_PIPELINE_STATISTICS_STRIDE_BYTES"
+      ],
+      "details": "Enabled pipelineStatisticsQuery (and tracked geometryShader/tessellationShader for dynamic statistic masks), wired VK_QUERY_TYPE_PIPELINE_STATISTICS (88-byte stride matching D3D12_QUERY_DATA_PIPELINE_STATISTICS fields 0..=10) through query heap creation, resets, render pass and compute dispatch BeginQuery/EndQuery lifecycles, direct GPU ResolveQueryData copy, and host scatter fallback when GS/TS are absent. Hardened exact and binary occlusion query readback on Mesa Lavapipe."
+    },
+    "depth_bounds_testing": {
+      "details": "Hardened dynamic SetDepthBounds handling in submit.rs by guarding NaN bounds with is_finite() and invalidating cached last_depth_bounds whenever a graphics PSO without depth_bounds_test_enable is bound, matching Vulkan dynamic state invalidation rules."
+    }
+  },
+  "lavapipe_e2e": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "headless_ci_safe": true,
+    "tests": [
+      {
+        "suite": "tessellation_vrs_lavapipe_e2e",
+        "name": "dxil_sm60_quad_tessellation_end_to_end_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "dualsrc_queries_depth_bounds_lavapipe_e2e",
+        "name": "dual_source_blending_exact_rgb_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "dualsrc_queries_depth_bounds_lavapipe_e2e",
+        "name": "occlusion_and_pipeline_statistics_queries_exact_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "dualsrc_queries_depth_bounds_lavapipe_e2e",
+        "name": "depth_bounds_testing_discards_outside_range_on_lavapipe",
+        "result": "pass"
+      }
+    ]
+  },
+  "verification": {
+    "rustfmt_check": "pass",
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 359,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_tessellation_vrs_e2e_passed": 4,
+    "wsl_dualsrc_queries_depth_bounds_e2e_passed": 3
+  }
+}

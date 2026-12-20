@@ -2519,7 +2519,10 @@ pub struct VulkanDevice {
     adapter_info: VulkanAdapterInfo,
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
+    geometry_shader_enabled: bool,
+    dual_src_blend_enabled: bool,
     occlusion_query_precise_enabled: bool,
+    pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
@@ -2608,7 +2611,10 @@ struct InitializedDevice {
     command_pool: VkCommandPool,
     compute_command_pool: VkCommandPool,
     swapchain_extension_enabled: bool,
+    geometry_shader_enabled: bool,
+    dual_src_blend_enabled: bool,
     occlusion_query_precise_enabled: bool,
+    pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
@@ -2763,7 +2769,10 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            geometry_shader_enabled,
+            dual_src_blend_enabled,
             occlusion_query_precise_enabled,
+            pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
@@ -2839,7 +2848,10 @@ impl VulkanDevice {
             adapter_info,
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
+            geometry_shader_enabled,
+            dual_src_blend_enabled,
             occlusion_query_precise_enabled,
+            pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
@@ -3121,6 +3133,7 @@ impl VulkanDevice {
             3,  // independentBlend
             4,  // geometryShader
             5,  // tessellationShader
+            7,  // dualSrcBlend
             9,  // multiDrawIndirect
             10, // drawIndirectFirstInstance
             11, // depthClamp
@@ -3130,6 +3143,7 @@ impl VulkanDevice {
             19, // samplerAnisotropy
             22, // textureCompressionBC
             23, // occlusionQueryPrecise (VUID-vkCmdBeginQuery-queryType-00800)
+            24, // pipelineStatisticsQuery
             25, // vertexPipelineStoresAndAtomics
             26, // fragmentStoresAndAtomics
             28, // shaderImageGatherExtended
@@ -3150,7 +3164,10 @@ impl VulkanDevice {
         for &idx in CORE_D3D12_FEATURE_INDICES {
             feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
         }
+        let geometry_shader_enabled = feats2_enable.features.features[4] != 0;
+        let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
+        let pipeline_statistics_query_enabled = feats2_enable.features.features[24] != 0;
         let storage_buffer_update_after_bind_enabled =
             vk12_enable.descriptor_binding_storage_buffer_update_after_bind != 0;
         let storage_image_update_after_bind_enabled =
@@ -3275,7 +3292,10 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            geometry_shader_enabled,
+            dual_src_blend_enabled,
             occlusion_query_precise_enabled,
+            pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
@@ -3507,6 +3527,21 @@ impl VulkanDevice {
         self.adapter_info
             .async_transfer_queue_family
             .unwrap_or(self.adapter_info.graphics_queue_family)
+    }
+
+    #[must_use]
+    pub const fn supports_geometry_shader(&self) -> bool {
+        self.geometry_shader_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_dual_src_blend(&self) -> bool {
+        self.dual_src_blend_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_pipeline_statistics_query(&self) -> bool {
+        self.pipeline_statistics_query_enabled
     }
 
     pub(crate) const fn supports_occlusion_query_precise(&self) -> bool {

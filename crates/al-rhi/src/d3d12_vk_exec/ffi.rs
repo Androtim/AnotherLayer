@@ -39,10 +39,27 @@ pub(super) const VK_BORDER_COLOR_FLOAT_CUSTOM_EXT: u32 = 1_000_287_003;
 pub(super) const VK_INCOMPLETE: i32 = 5;
 
 pub(super) const VK_QUERY_TYPE_OCCLUSION: u32 = 0;
+pub(super) const VK_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 1;
 pub(super) const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
 pub(super) const VK_QUERY_CONTROL_PRECISE_BIT: VkFlags = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_64_BIT: u32 = 0x0000_0001;
 pub(super) const VK_QUERY_RESULT_WAIT_BIT: u32 = 0x0000_0002;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkQueryPipelineStatisticFlagBits.html
+// Bits 0..=10 match D3D12_QUERY_DATA_PIPELINE_STATISTICS field order exactly.
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT: VkFlags = 0x0001;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT: VkFlags = 0x0002;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT: VkFlags = 0x0004;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT: VkFlags = 0x0008;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT: VkFlags = 0x0010;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT: VkFlags = 0x0020;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT: VkFlags = 0x0040;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT: VkFlags = 0x0080;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT: VkFlags =
+    0x0100;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT:
+    VkFlags = 0x0200;
+pub(super) const VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT: VkFlags = 0x0400;
+pub(super) const D3D12_PIPELINE_STATS_VK_MASK: VkFlags = 0x07FF;
 
 pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR: VkFlags = 0x0000_0001;
 pub(super) const VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT: VkFlags = 0x0000_0002;
@@ -1103,7 +1120,9 @@ pub(super) fn d3d12_cmp_to_vk(func: u32) -> u32 {
     func.saturating_sub(1).min(7)
 }
 
-pub(super) fn d3d12_blend_to_vk(blend: u32) -> u32 {
+/// Maps a D3D12 `D3D12_BLEND` enum value to a Vulkan `VkBlendFactor`, falling back from
+/// `SRC1_*` dual-source factors to single-source `SRC_*` factors when `dualSrcBlend` is unavailable.
+pub(super) fn d3d12_blend_to_vk_checked(blend: u32, dual_src_blend_supported: bool) -> u32 {
     match blend {
         1 => 0,   // ZERO
         2 => 1,   // ONE
@@ -1118,10 +1137,34 @@ pub(super) fn d3d12_blend_to_vk(blend: u32) -> u32 {
         11 => 14, // SRC_ALPHA_SAT
         14 => 10, // BLEND_FACTOR -> CONSTANT_COLOR
         15 => 11, // INV_BLEND_FACTOR -> ONE_MINUS_CONSTANT_COLOR
-        16 => 15, // SRC1_COLOR
-        17 => 16, // INV_SRC1_COLOR
-        18 => 17, // SRC1_ALPHA
-        19 => 18, // INV_SRC1_ALPHA
+        16 => {
+            if dual_src_blend_supported {
+                15 // VK_BLEND_FACTOR_SRC1_COLOR
+            } else {
+                2 // fallback: SRC_COLOR
+            }
+        }
+        17 => {
+            if dual_src_blend_supported {
+                16 // VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
+            } else {
+                3 // fallback: INV_SRC_COLOR
+            }
+        }
+        18 => {
+            if dual_src_blend_supported {
+                17 // VK_BLEND_FACTOR_SRC1_ALPHA
+            } else {
+                6 // fallback: SRC_ALPHA
+            }
+        }
+        19 => {
+            if dual_src_blend_supported {
+                18 // VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+            } else {
+                7 // fallback: INV_SRC_ALPHA
+            }
+        }
         20 => 12, // ALPHA_FACTOR -> CONSTANT_ALPHA
         21 => 13, // INV_ALPHA_FACTOR -> ONE_MINUS_CONSTANT_ALPHA
         _ => 1,

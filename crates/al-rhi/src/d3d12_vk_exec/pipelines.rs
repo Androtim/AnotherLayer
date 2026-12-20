@@ -6,7 +6,7 @@ use super::descriptors::{
     StorageImageScalarKind,
 };
 use super::ffi::{
-    d3d12_blend_op_to_vk, d3d12_blend_to_vk, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
+    d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
     d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format, dxgi_to_vk_vertex_format,
     resolve_tessellation_patch_control_points, vk_format_has_stencil, VkComputePipelineCreateInfo,
     VkDescriptorSetLayout, VkPipelineCache, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT,
@@ -127,6 +127,7 @@ pub(super) struct ExecGfxPsoCompiler {
     pub create_graphics_pipelines: FnCreateGraphicsPipelines,
     pub pipeline_cache: VkPipelineCache,
     pub depth_bounds_supported: bool,
+    pub dual_src_blend_supported: bool,
     pub fragment_shading_rate_supported: bool,
     pub max_tessellation_patch_size: u32,
     pub conservative_raster_supported: bool,
@@ -148,6 +149,7 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.create_graphics_pipelines,
             self.pipeline_cache,
             self.depth_bounds_supported,
+            self.dual_src_blend_supported,
             self.fragment_shading_rate_supported,
             self.max_tessellation_patch_size,
             self.conservative_raster_supported,
@@ -267,87 +269,6 @@ impl MsaaSpecConstant {
 /// Constructs `VkPipelineShaderStageCreateInfo` entries for either Mesh (`[Task] + Mesh + [Frag]`)
 /// or traditional (`Vert + [Hull + Domain] + [Geom] + [Frag]`) graphics pipelines.
 /// Returns `(stages, is_mesh)`.
-/// Strips invalid `OpStore` instructions targeting a whole arrayed `Output` variable
-/// when the stored value's type does not match the array type (observed in `hs_6_0`
-/// epilogue shadow flushes from `al-shader/src/dxil.rs` lines 8711-8717).
-/// Valid whole-array stores and indexed `OpAccessChain` stores are preserved unchanged.
-fn strip_mismatched_tcs_array_output_stores(words: &[u32]) -> std::borrow::Cow<'_, [u32]> {
-    if words.len() < 5 {
-        return std::borrow::Cow::Borrowed(words);
-    }
-    const OP_TYPE_ARRAY: u32 = 28;
-    const OP_TYPE_POINTER: u32 = 32;
-    const OP_VARIABLE: u32 = 59;
-    const OP_STORE: u32 = 62;
-    const SC_OUTPUT: u32 = 3;
-
-    let mut array_types = std::collections::BTreeSet::new();
-    let mut ptr_to_array = std::collections::BTreeMap::new();
-    let mut var_array_type = std::collections::BTreeMap::new();
-    let mut result_types = std::collections::BTreeMap::new();
-
-    let mut i = 5usize;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        let op = words[i] & 0xFFFF;
-        if wc == 0 || i + wc > words.len() {
-            return std::borrow::Cow::Borrowed(words);
-        }
-        if op == OP_TYPE_ARRAY && wc == 4 {
-            array_types.insert(words[i + 1]);
-        } else if op == OP_TYPE_POINTER && wc == 4 && array_types.contains(&words[i + 3]) {
-            ptr_to_array.insert(words[i + 1], words[i + 3]);
-        } else if op == OP_VARIABLE && wc >= 4 && words[i + 3] == SC_OUTPUT {
-            if let Some(&arr_ty) = ptr_to_array.get(&words[i + 1]) {
-                var_array_type.insert(words[i + 2], arr_ty);
-            }
-        } else if wc >= 3 && matches!(op, 43 | 44 | 61 | 80 | 81 | 124) {
-            result_types.insert(words[i + 2], words[i + 1]);
-        }
-        i += wc;
-    }
-
-    if var_array_type.is_empty() {
-        return std::borrow::Cow::Borrowed(words);
-    }
-
-    let is_bad_store = |slice: &[u32]| {
-        (slice[0] & 0xFFFF) == OP_STORE
-            && slice.len() >= 3
-            && var_array_type.get(&slice[1]).is_some_and(|&arr_ty| {
-                result_types
-                    .get(&slice[2])
-                    .is_some_and(|&val_ty| val_ty != arr_ty)
-            })
-    };
-
-    let mut drop_any = false;
-    i = 5;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        if is_bad_store(&words[i..i + wc]) {
-            drop_any = true;
-            break;
-        }
-        i += wc;
-    }
-    if !drop_any {
-        return std::borrow::Cow::Borrowed(words);
-    }
-
-    let mut out = Vec::with_capacity(words.len());
-    out.extend_from_slice(&words[..5]);
-    i = 5;
-    while i < words.len() {
-        let wc = (words[i] >> 16) as usize;
-        if !is_bad_store(&words[i..i + wc]) {
-            out.extend_from_slice(&words[i..i + wc]);
-        }
-        i += wc;
-    }
-    std::borrow::Cow::Owned(out)
-}
-
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub(super) fn build_graphics_pipeline_stages(
@@ -504,6 +425,7 @@ fn compile_graphics_pipeline_raw(
     create_graphics_pipelines: FnCreateGraphicsPipelines,
     pipeline_cache: VkPipelineCache,
     depth_bounds_supported: bool,
+    dual_src_blend_supported: bool,
     fragment_shading_rate_supported: bool,
     max_tessellation_patch_size: u32,
     conservative_raster_supported: bool,
@@ -676,11 +598,23 @@ fn compile_graphics_pipeline_raw(
         let wm = u32::from(spec.write_mask[slot] & 0xF);
         blend_atts.push(VkPipelineColorBlendAttachmentState {
             blend_enable: u32::from(spec.blend_enable[slot]),
-            src_color_blend_factor: d3d12_blend_to_vk(spec.src_blend[slot]),
-            dst_color_blend_factor: d3d12_blend_to_vk(spec.dst_blend[slot]),
+            src_color_blend_factor: d3d12_blend_to_vk_checked(
+                spec.src_blend[slot],
+                dual_src_blend_supported,
+            ),
+            dst_color_blend_factor: d3d12_blend_to_vk_checked(
+                spec.dst_blend[slot],
+                dual_src_blend_supported,
+            ),
             color_blend_op: d3d12_blend_op_to_vk(spec.blend_op[slot]),
-            src_alpha_blend_factor: d3d12_blend_to_vk(spec.src_blend_alpha[slot]),
-            dst_alpha_blend_factor: d3d12_blend_to_vk(spec.dst_blend_alpha[slot]),
+            src_alpha_blend_factor: d3d12_blend_to_vk_checked(
+                spec.src_blend_alpha[slot],
+                dual_src_blend_supported,
+            ),
+            dst_alpha_blend_factor: d3d12_blend_to_vk_checked(
+                spec.dst_blend_alpha[slot],
+                dual_src_blend_supported,
+            ),
             alpha_blend_op: d3d12_blend_op_to_vk(spec.blend_op_alpha[slot]),
             color_write_mask: wm,
         });
@@ -1115,8 +1049,7 @@ impl D3d12VkExecutor {
                 };
                 let hs = match &ext.hull_spirv {
                     Some(words) => {
-                        let remapped = layout.remap_spirv(words);
-                        let hs_words = strip_mismatched_tcs_array_output_stores(&remapped);
+                        let hs_words = layout.remap_spirv(words);
                         match self.create_shader_module(&hs_words) {
                             Ok(m) => {
                                 created_mods.push(m);
@@ -1420,6 +1353,7 @@ impl D3d12VkExecutor {
                     self.vk_dev.device_fns().create_graphics_pipelines,
                     self.pipeline_cache,
                     self.vk_dev.supports_depth_bounds(),
+                    self.vk_dev.supports_dual_src_blend(),
                     self.vk_dev.supports_fragment_shading_rate(),
                     self.vk_dev.max_tessellation_patch_size(),
                     self.vk_dev.supports_conservative_rasterization(),
@@ -1446,6 +1380,7 @@ impl D3d12VkExecutor {
                 self.vk_dev.device_fns().create_graphics_pipelines,
                 self.pipeline_cache,
                 self.vk_dev.supports_depth_bounds(),
+                self.vk_dev.supports_dual_src_blend(),
                 self.vk_dev.supports_fragment_shading_rate(),
                 self.vk_dev.max_tessellation_patch_size(),
                 self.vk_dev.supports_conservative_rasterization(),

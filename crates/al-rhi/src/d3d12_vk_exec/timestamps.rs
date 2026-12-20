@@ -2,11 +2,22 @@
 //! D3D12 `CreateQueryHeap`, `EndQuery`, `ResolveQueryData`, and `GetTimestampFrequency`.
 
 use super::ffi::{
-    VkMemoryBarrierRaw, VkQueryPool, VkQueryPoolCreateInfo,
+    VkMemoryBarrierRaw, VkQueryPool, VkQueryPoolCreateInfo, D3D12_PIPELINE_STATS_VK_MASK,
     VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT, VK_ACCESS_SHADER_READ_BIT,
     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT,
-    VK_QUERY_CONTROL_PRECISE_BIT, VK_QUERY_RESULT_64_BIT, VK_QUERY_RESULT_WAIT_BIT,
-    VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_TIMESTAMP, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    VK_QUERY_CONTROL_PRECISE_BIT, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT,
+    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT, VK_QUERY_RESULT_64_BIT,
+    VK_QUERY_RESULT_WAIT_BIT, VK_QUERY_TYPE_OCCLUSION, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+    VK_QUERY_TYPE_TIMESTAMP, VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
 };
 use super::types::{D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecResolvedQuery};
@@ -28,6 +39,8 @@ use std::ptr;
 pub const D3D12_QUERY_HEAP_TYPE_OCCLUSION: u32 = 0;
 /// D3D12 `D3D12_QUERY_HEAP_TYPE_TIMESTAMP`.
 pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
+/// D3D12 `D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS`.
+pub const D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2;
 /// D3D12 `D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP`.
 pub const D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP: u32 = 5;
 
@@ -37,10 +50,19 @@ pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
 pub const D3D12_QUERY_TYPE_BINARY_OCCLUSION: u32 = 1;
 /// D3D12 `D3D12_QUERY_TYPE_TIMESTAMP`.
 pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
+/// D3D12 `D3D12_QUERY_TYPE_PIPELINE_STATISTICS`.
+pub const D3D12_QUERY_TYPE_PIPELINE_STATISTICS: u32 = 3;
+
+/// Number of `u64` counters in D3D12 `D3D12_QUERY_DATA_PIPELINE_STATISTICS`.
+pub const D3D12_PIPELINE_STATISTICS_FIELD_COUNT: usize = 11;
+/// Byte stride of one resolved `D3D12_QUERY_DATA_PIPELINE_STATISTICS` record (`11 * 8 = 88` bytes).
+pub const D3D12_PIPELINE_STATISTICS_STRIDE_BYTES: u64 =
+    (D3D12_PIPELINE_STATISTICS_FIELD_COUNT * std::mem::size_of::<u64>()) as u64;
 
 pub(super) struct GpuQueryHeapRes {
     pub pool: VkQueryPool,
     pub heap_type: u32,
+    pub pipeline_stats_mask: u32,
     pub count: u32,
     pub written: Vec<bool>,
     pub fallback_ns: Vec<u64>,
@@ -125,11 +147,65 @@ fn is_occlusion_heap_type(heap_type: u32) -> bool {
     heap_type == D3D12_QUERY_HEAP_TYPE_OCCLUSION
 }
 
+fn is_pipeline_statistics_heap_type(heap_type: u32) -> bool {
+    heap_type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+}
+
 fn is_occlusion_query_type(query_type: u32) -> bool {
     matches!(
         query_type,
         D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION
     )
+}
+
+fn is_pipeline_statistics_query_type(query_type: u32) -> bool {
+    query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS
+}
+
+fn is_scoped_query_type(query_type: u32) -> bool {
+    is_occlusion_query_type(query_type) || is_pipeline_statistics_query_type(query_type)
+}
+
+fn pipeline_statistics_mask_for_device(has_gs: bool, has_ts: bool) -> u32 {
+    let mut mask = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
+        | VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+    if has_gs {
+        mask |= VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT
+            | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT;
+    }
+    if has_ts {
+        mask |= VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT
+            | VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT;
+    }
+    mask
+}
+
+fn query_heap_type_for_query_type(query_type: u32) -> u32 {
+    if is_occlusion_query_type(query_type) {
+        D3D12_QUERY_HEAP_TYPE_OCCLUSION
+    } else if is_pipeline_statistics_query_type(query_type) {
+        D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+    } else {
+        D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+    }
+}
+
+fn scatter_pipeline_stats_to_d3d12(raw: &[u64], mask: u32, dst: &mut [u64; 11]) {
+    *dst = [0u64; 11];
+    let mut src_idx = 0usize;
+    for (bit, slot) in dst.iter_mut().enumerate() {
+        if (mask & (1u32 << bit)) != 0 {
+            if let Some(&val) = raw.get(src_idx) {
+                *slot = val;
+            }
+            src_idx += 1;
+        }
+    }
 }
 
 impl D3d12VkExecutor {
@@ -213,14 +289,26 @@ impl D3d12VkExecutor {
         let graphics_bits = self.vk_dev.adapter_info().graphics_timestamp_valid_bits;
         let ts_period = self.vk_dev.adapter_info().timestamp_period_ns();
         let is_occ = is_occlusion_heap_type(heap_type);
+        let is_stats = is_pipeline_statistics_heap_type(heap_type);
         let is_ts = is_timestamp_heap_type(heap_type);
+        let pipeline_stats_mask = if is_stats {
+            pipeline_statistics_mask_for_device(
+                self.vk_dev.supports_geometry_shader(),
+                self.vk_dev.supports_tessellation_shader(),
+            )
+        } else {
+            0
+        };
         let vk_query_type = if is_occ {
             VK_QUERY_TYPE_OCCLUSION
+        } else if is_stats {
+            VK_QUERY_TYPE_PIPELINE_STATISTICS
         } else {
             VK_QUERY_TYPE_TIMESTAMP
         };
-        let can_create_vk_pool =
-            is_occ || (is_ts && graphics_bits > 0 && ts_period.is_finite() && ts_period > 0.0);
+        let can_create_vk_pool = is_occ
+            || (is_stats && self.vk_dev.supports_pipeline_statistics_query())
+            || (is_ts && graphics_bits > 0 && ts_period.is_finite() && ts_period > 0.0);
 
         let pool = if can_create_vk_pool {
             let ci = VkQueryPoolCreateInfo {
@@ -229,7 +317,7 @@ impl D3d12VkExecutor {
                 flags: 0,
                 query_type: vk_query_type,
                 query_count: needed,
-                pipeline_statistics: 0,
+                pipeline_statistics: pipeline_stats_mask,
             };
             let mut handle: VkQueryPool = VK_NULL_HANDLE;
             let res = unsafe {
@@ -252,6 +340,7 @@ impl D3d12VkExecutor {
             GpuQueryHeapRes {
                 pool,
                 heap_type,
+                pipeline_stats_mask,
                 count: needed,
                 written: vec![false; needed as usize],
                 fallback_ns: vec![0; needed as usize],
@@ -279,14 +368,10 @@ impl D3d12VkExecutor {
                     query_type,
                     index,
                 } if *query_type == D3D12_QUERY_TYPE_TIMESTAMP
-                    || is_occlusion_query_type(*query_type) =>
+                    || is_scoped_query_type(*query_type) =>
                 {
                     if !self.query_heaps.contains_key(query_heap_id) {
-                        let ht = if is_occlusion_query_type(*query_type) {
-                            D3D12_QUERY_HEAP_TYPE_OCCLUSION
-                        } else {
-                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP
-                        };
+                        let ht = query_heap_type_for_query_type(*query_type);
                         self.ensure_query_heap_capacity(
                             *query_heap_id,
                             ht,
@@ -305,16 +390,12 @@ impl D3d12VkExecutor {
                     num_queries,
                     ..
                 } if (*query_type == D3D12_QUERY_TYPE_TIMESTAMP
-                    || is_occlusion_query_type(*query_type))
+                    || is_scoped_query_type(*query_type))
                     && *num_queries > 0 =>
                 {
                     let end = start_index.saturating_add(*num_queries);
                     if !self.query_heaps.contains_key(query_heap_id) {
-                        let ht = if is_occlusion_query_type(*query_type) {
-                            D3D12_QUERY_HEAP_TYPE_OCCLUSION
-                        } else {
-                            D3D12_QUERY_HEAP_TYPE_TIMESTAMP
-                        };
+                        let ht = query_heap_type_for_query_type(*query_type);
                         self.ensure_query_heap_capacity(*query_heap_id, ht, end)?;
                     }
                 }
@@ -336,8 +417,10 @@ impl D3d12VkExecutor {
                 .query_heaps
                 .get(&heap_id)
                 .map_or(VK_NULL_HANDLE, |h| h.pool);
-            let can_reset =
-                pool != VK_NULL_HANDLE && (is_occlusion_heap_type(heap_type) || valid_bits > 0);
+            let can_reset = pool != VK_NULL_HANDLE
+                && (is_occlusion_heap_type(heap_type)
+                    || is_pipeline_statistics_heap_type(heap_type)
+                    || valid_bits > 0);
             if can_reset && !indices.is_empty() {
                 // Coalesce contiguous indices into minimal vkCmdResetQueryPool calls outside any render pass.
                 let mut run_start = indices[0];
@@ -386,6 +469,59 @@ impl D3d12VkExecutor {
         *in_render_pass = false;
     }
 
+    pub(super) fn query_heap_supports_direct_stats_copy(&self, heap_id: u64) -> bool {
+        self.query_heaps.get(&heap_id).is_some_and(|qh| {
+            qh.pool != VK_NULL_HANDLE
+                && is_pipeline_statistics_heap_type(qh.heap_type)
+                && qh.pipeline_stats_mask == D3D12_PIPELINE_STATS_VK_MASK
+        })
+    }
+
+    pub(super) fn flush_deferred_pipeline_stats_for_dispatch(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        pre_reset_unused: &mut BTreeSet<(u64, u32)>,
+        deferred: &mut Vec<(u64, u32, u32)>,
+        active: &mut Vec<(u64, u32, u32)>,
+    ) {
+        let mut keep = Vec::new();
+        for (hid, qtype, idx) in deferred.drain(..) {
+            if !is_pipeline_statistics_query_type(qtype) {
+                keep.push((hid, qtype, idx));
+                continue;
+            }
+            if let Some(qh) = self.query_heaps.get(&hid) {
+                let slot = idx as usize;
+                if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                    pre_reset_unused.remove(&(hid, idx));
+                    unsafe { (self.fns.cmd_begin_query)(vk_cmd, qh.pool, idx, 0) };
+                    active.push((hid, qtype, idx));
+                }
+            }
+        }
+        *deferred = keep;
+    }
+
+    pub(super) fn end_active_outside_pass_queries(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        in_render_pass: bool,
+        active: &mut Vec<(u64, u32, u32)>,
+    ) {
+        if in_render_pass || active.is_empty() {
+            return;
+        }
+        for (hid, _qt, idx) in active.drain(..) {
+            if let Some(qh) = self.query_heaps.get_mut(&hid) {
+                let slot = idx as usize;
+                if qh.pool != VK_NULL_HANDLE && slot < qh.count as usize {
+                    unsafe { (self.fns.cmd_end_query)(vk_cmd, qh.pool, idx) };
+                    qh.written[slot] = true;
+                }
+            }
+        }
+    }
+
     pub(super) fn flush_deferred_occlusion_queries_in_pass(
         &mut self,
         vk_cmd: VkCommandBuffer,
@@ -424,7 +560,7 @@ impl D3d12VkExecutor {
         query_type: u32,
         index: u32,
     ) {
-        if !is_occlusion_query_type(query_type) {
+        if !is_scoped_query_type(query_type) {
             return;
         }
         let Some(qh) = self.query_heaps.get(&query_heap_id) else {
@@ -474,7 +610,7 @@ impl D3d12VkExecutor {
         index: u32,
         valid_bits: u32,
     ) {
-        if is_occlusion_query_type(query_type) {
+        if is_scoped_query_type(query_type) {
             let slot = index as usize;
             if let Some(pos) = deferred
                 .iter()
@@ -615,6 +751,11 @@ impl D3d12VkExecutor {
         if !all_written {
             return;
         }
+        let stride = if is_pipeline_statistics_heap_type(qh.heap_type) {
+            D3D12_PIPELINE_STATISTICS_STRIDE_BYTES
+        } else {
+            std::mem::size_of::<u64>() as u64
+        };
         unsafe {
             (self.fns.cmd_copy_query_pool_results)(
                 vk_cmd,
@@ -623,7 +764,7 @@ impl D3d12VkExecutor {
                 num_queries,
                 dst_buf.buffer,
                 aligned_dst_offset,
-                std::mem::size_of::<u64>() as u64,
+                stride,
                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
             );
         }
@@ -673,6 +814,51 @@ impl D3d12VkExecutor {
         for req in pending {
             let count = req.num_queries as usize;
             let mut timestamps = vec![0u64; count];
+            if req.query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS && count > 0 {
+                let mut bytes =
+                    Vec::with_capacity(count * D3D12_PIPELINE_STATISTICS_STRIDE_BYTES as usize);
+                if let Some(qh) = self.query_heaps.get(&req.query_heap_id) {
+                    let mask = qh.pipeline_stats_mask;
+                    let raw_per_query = mask.count_ones() as usize;
+                    for i in 0..count {
+                        let q_idx = (req.start_index as usize).saturating_add(i);
+                        let mut d3d12_stats = [0u64; D3D12_PIPELINE_STATISTICS_FIELD_COUNT];
+                        let written = qh.written.get(q_idx).copied().unwrap_or(false);
+                        if written && qh.pool != VK_NULL_HANDLE && raw_per_query > 0 {
+                            let mut raw = vec![0u64; raw_per_query];
+                            let res = unsafe {
+                                (self.fns.get_query_pool_results)(
+                                    dev,
+                                    qh.pool,
+                                    q_idx as u32,
+                                    1,
+                                    std::mem::size_of_val(raw.as_slice()),
+                                    raw.as_mut_ptr().cast::<c_void>(),
+                                    (raw_per_query * std::mem::size_of::<u64>()) as u64,
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+                                )
+                            };
+                            if res == VK_SUCCESS {
+                                scatter_pipeline_stats_to_d3d12(&raw, mask, &mut d3d12_stats);
+                            }
+                        }
+                        for &val in &d3d12_stats {
+                            bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                } else {
+                    bytes.resize(count * D3D12_PIPELINE_STATISTICS_STRIDE_BYTES as usize, 0);
+                }
+                if !bytes.is_empty() {
+                    self.write_bytes_to_buffer(req.dst_res_id, req.aligned_dst_offset, &bytes)?;
+                }
+                out.push(D3d12ExecResolvedQuery {
+                    dst_res_id: req.dst_res_id,
+                    aligned_dst_offset: req.aligned_dst_offset,
+                    timestamps,
+                });
+                continue;
+            }
             if req.query_type == D3D12_QUERY_TYPE_TIMESTAMP && count > 0 {
                 if let Some(qh) = self.query_heaps.get(&req.query_heap_id) {
                     let mask = valid_timestamp_mask(req.valid_bits);
@@ -753,6 +939,35 @@ mod tests {
     };
     use crate::vulkan::VulkanDevice;
     use al_shader::{build_m8_dxil_compute_dxbc, compile_dxbc_to_spirv, WaveTarget};
+
+    #[test]
+    fn pipeline_stats_mask_scatter_and_dual_src_blend_fallback_are_exact() {
+        let full = pipeline_statistics_mask_for_device(true, true);
+        assert_eq!(full, D3D12_PIPELINE_STATS_VK_MASK);
+        assert_eq!(
+            full.count_ones() as usize,
+            D3D12_PIPELINE_STATISTICS_FIELD_COUNT
+        );
+
+        // Device lacking geometryShader and tessellationShader skips bits 3, 4, 8, 9 (7 fields left)
+        let minimal = pipeline_statistics_mask_for_device(false, false);
+        assert_eq!(minimal.count_ones(), 7);
+        let raw = [10u64, 5, 10, 4, 4, 256, 0];
+        let mut dst = [99u64; 11];
+        scatter_pipeline_stats_to_d3d12(&raw, minimal, &mut dst);
+        assert_eq!(dst, [10, 5, 10, 0, 0, 4, 4, 256, 0, 0, 0]);
+
+        // Dual-source blend factor mapping with and without dualSrcBlend feature
+        use super::super::ffi::d3d12_blend_to_vk_checked;
+        assert_eq!(d3d12_blend_to_vk_checked(16, true), 15);
+        assert_eq!(d3d12_blend_to_vk_checked(17, true), 16);
+        assert_eq!(d3d12_blend_to_vk_checked(18, true), 17);
+        assert_eq!(d3d12_blend_to_vk_checked(19, true), 18);
+        assert_eq!(d3d12_blend_to_vk_checked(16, false), 2);
+        assert_eq!(d3d12_blend_to_vk_checked(17, false), 3);
+        assert_eq!(d3d12_blend_to_vk_checked(18, false), 6);
+        assert_eq!(d3d12_blend_to_vk_checked(19, false), 7);
+    }
 
     #[test]
     fn timestamp_math_and_frequency_conversion_are_exact() {

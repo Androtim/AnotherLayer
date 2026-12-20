@@ -22,7 +22,7 @@ use super::memory::{GpuBufferRes, InlineUboChunk};
 use super::profile::{ProfBatchQueries, ProfBatchRecorder, ProfSpanKind, RhiProfiler};
 use super::timestamps::{
     PendingQueryResolve, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
-    D3D12_QUERY_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_TIMESTAMP,
 };
 use super::types::{
     D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecQueueKind, D3d12ExecRenderTarget,
@@ -1616,6 +1616,11 @@ impl D3d12VkExecutor {
                                 prof_rec,
                             );
                         }
+                        self.end_active_outside_pass_queries(
+                            vk_cmd,
+                            in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                         self.record_resolve_queries_to_buffer(
                             vk_cmd,
                             *query_heap_id,
@@ -1625,6 +1630,44 @@ impl D3d12VkExecutor {
                             &mut vk_barriers,
                         );
                         wrote_gpu_work = true;
+                    } else if *query_type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS {
+                        if in_render_pass {
+                            if let Some(prof) = self.profiler.as_mut() {
+                                prof.counters.render_pass_breaks_by_query += 1;
+                            }
+                            self.end_render_pass_and_prof(
+                                vk_cmd,
+                                &mut in_render_pass,
+                                &mut active_occlusion_queries,
+                                prof_rec,
+                            );
+                        }
+                        self.end_active_outside_pass_queries(
+                            vk_cmd,
+                            in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
+                        if self.query_heap_supports_direct_stats_copy(*query_heap_id) {
+                            self.record_resolve_queries_to_buffer(
+                                vk_cmd,
+                                *query_heap_id,
+                                (*start_index, *num_queries),
+                                *dst_res_id,
+                                *aligned_dst_offset,
+                                &mut vk_barriers,
+                            );
+                            wrote_gpu_work = true;
+                        } else {
+                            pending_query_resolves.push(PendingQueryResolve {
+                                query_heap_id: *query_heap_id,
+                                query_type: *query_type,
+                                start_index: *start_index,
+                                num_queries: *num_queries,
+                                dst_res_id: *dst_res_id,
+                                aligned_dst_offset: *aligned_dst_offset,
+                                valid_bits: ts_valid_bits,
+                            });
+                        }
                     } else if *query_type == D3D12_QUERY_TYPE_TIMESTAMP {
                         if self.can_resolve_queries_on_gpu(
                             *query_heap_id,
@@ -2832,6 +2875,12 @@ impl D3d12VkExecutor {
                         &mut buf_hazards_scratch,
                         &mut vk_barriers,
                     )?;
+                    self.flush_deferred_pipeline_stats_for_dispatch(
+                        vk_cmd,
+                        &mut pre_reset_unused,
+                        &mut deferred_occlusion_begins,
+                        &mut active_occlusion_queries,
+                    );
                     unsafe {
                         (self.fns.cmd_dispatch)(vk_cmd, (*x).max(1), (*y).max(1), (*z).max(1));
                     }
@@ -2903,6 +2952,12 @@ impl D3d12VkExecutor {
                         &mut buf_hazards_scratch,
                         &mut vk_barriers,
                     )?;
+                    self.flush_deferred_pipeline_stats_for_dispatch(
+                        vk_cmd,
+                        &mut pre_reset_unused,
+                        &mut deferred_occlusion_begins,
+                        &mut active_occlusion_queries,
+                    );
                     self.record_dispatch_indirect(vk_cmd, *arg_buf_id, *arg_offset);
                     self.mark_compute_uav_writes(bindings);
                     if let Some(pr) = prof_rec.as_mut() {
@@ -3796,6 +3851,11 @@ impl D3d12VkExecutor {
                                 (s as *const VkRenderingAttachmentInfo).cast::<c_void>()
                             }),
                         };
+                        self.end_active_outside_pass_queries(
+                            vk_cmd,
+                            in_render_pass,
+                            &mut active_occlusion_queries,
+                        );
                         unsafe { (self.vk_dev.device_fns().cmd_begin_rendering)(vk_cmd, &ri) };
                         in_render_pass = true;
                         self.flush_deferred_occlusion_queries_in_pass(
@@ -3954,16 +4014,32 @@ impl D3d12VkExecutor {
                                 set_fsr(vk_cmd, &extent, combiners.as_ptr());
                             }
                         }
-                        if self.vk_dev.supports_depth_bounds() {
+                        let pso_uses_depth_bounds = self
+                            .gfx_pso_data
+                            .get(pso_id)
+                            .is_some_and(|d| d.spec.depth_bounds_test_enable);
+                        if self.vk_dev.supports_depth_bounds() && pso_uses_depth_bounds {
                             if let Some(set_db) = self.fns.cmd_set_depth_bounds {
-                                let lo = cur_depth_bounds.0.clamp(0.0, 1.0);
-                                let hi = cur_depth_bounds.1.clamp(lo, 1.0);
+                                let lo = if cur_depth_bounds.0.is_finite() {
+                                    cur_depth_bounds.0.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let hi = if cur_depth_bounds.1.is_finite() {
+                                    cur_depth_bounds.1.clamp(lo, 1.0)
+                                } else {
+                                    1.0
+                                };
                                 let db_key = (lo.to_bits(), hi.to_bits());
                                 if last_depth_bounds != Some(db_key) {
                                     last_depth_bounds = Some(db_key);
                                     set_db(vk_cmd, lo, hi);
                                 }
                             }
+                        } else {
+                            // Binding a PSO without VK_DYNAMIC_STATE_DEPTH_BOUNDS invalidates
+                            // prior dynamic depth bounds state per Vulkan spec.
+                            last_depth_bounds = None;
                         }
                         let t_desc0 = if prof_on {
                             Some(std::time::Instant::now())
@@ -4214,6 +4290,7 @@ impl D3d12VkExecutor {
             &mut active_occlusion_queries,
             prof_rec,
         );
+        self.end_active_outside_pass_queries(vk_cmd, in_render_pass, &mut active_occlusion_queries);
         self.flush_all_pending_clears(
             vk_cmd,
             queue_kind,

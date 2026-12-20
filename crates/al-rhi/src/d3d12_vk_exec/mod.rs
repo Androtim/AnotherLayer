@@ -43,9 +43,11 @@ pub use rt::{
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{
     ticks_to_ms, ticks_to_ns, ticks_to_seconds, timestamp_delta_ticks, timestamp_frequency_hz,
-    valid_timestamp_mask, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
-    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-    D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
+    valid_timestamp_mask, D3D12_PIPELINE_STATISTICS_FIELD_COUNT,
+    D3D12_PIPELINE_STATISTICS_STRIDE_BYTES, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_TIMESTAMP,
 };
 pub use types::{
     compile_shader_container_to_spirv, compute_resource_tiling, detect_shader_container_kind,
@@ -250,6 +252,7 @@ impl D3d12VkExecutor {
             create_graphics_pipelines: vk_dev.device_fns().create_graphics_pipelines,
             pipeline_cache,
             depth_bounds_supported: vk_dev.supports_depth_bounds(),
+            dual_src_blend_supported: vk_dev.supports_dual_src_blend(),
             fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
             max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),
