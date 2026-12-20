@@ -2121,6 +2121,217 @@ fn ws_async_upgrade_is_rejected_before_connecting() {
 }
 
 #[test]
+fn pr3_review2_f1_recorder_distinguishes_blocked_send() {
+    const DATA: &str = "synthetic-websocket-diagnostic-body";
+    let _global = Global::acquire();
+    let recorder = diagnostic_recorder();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let mut cases = Vec::new();
+    for secure in [false, true] {
+        let server = peer(secure, b"", |mut wire| {
+            wire.expect_frame(0x82, DATA.as_bytes());
+            wire.expect_frame(0x88, b"\x03\xE8");
+            wire.send(b"\x88\x02\x03\xE9");
+            wire.eof();
+        });
+        let socket = upgrade(http, ws, server.address.port(), secure);
+        let internal = state().websocket(socket).unwrap();
+        let pending = thread::scope(|scope| {
+            let writer = internal.hold_transport_writer_for_test();
+            let started = internal.observe_send_for_test();
+            let first = scope.spawn(|| ws.send_data(socket, BINARY, DATA.as_bytes()));
+            started.recv_timeout(SERVER_TIMEOUT).unwrap();
+            let (attempted, result) = mpsc::channel();
+            scope.spawn(move || {
+                attempted
+                    .send(ws.send_data(socket, BINARY, DATA.as_bytes()))
+                    .unwrap();
+            });
+            let pending = result.recv_timeout(SERVER_TIMEOUT);
+            drop(writer);
+            assert_eq!(first.join().unwrap(), 0);
+            pending.unwrap()
+        });
+        cases.push((secure, socket, pending, "send_busy"));
+        assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
+        let local = ws.send_data(socket, BINARY, DATA.as_bytes());
+        cases.push((secure, socket, local, "local_close"));
+        ws.expect(socket, 1, CLOSE, b"");
+        assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+        server.finish();
+        http.release(socket);
+
+        let server = peer(secure, b"\x88\x02\x03\xE9", |mut wire| {
+            wire.expect_frame(0x88, b"\x03\xE8");
+            wire.eof();
+        });
+        let socket = upgrade(http, ws, server.address.port(), secure);
+        ws.expect(socket, 1, CLOSE, b"");
+        let remote = ws.send_data(socket, BINARY, DATA.as_bytes());
+        cases.push((secure, socket, remote, "peer_close"));
+        assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+        server.finish();
+        http.release(socket);
+        assert_eq!(state().open_handle_count(), 0);
+    }
+
+    assert_ws_diagnostics(
+        &recorder,
+        "WinHttpWebSocketSend",
+        INVALID_OPERATION,
+        "cause",
+        &cases,
+    );
+    assert!(recorder
+        .events()
+        .iter()
+        .all(|event| !event.to_json_line().contains(DATA)));
+}
+
+#[derive(Clone, Copy)]
+enum CloseTimeoutPhase {
+    CloseWrite,
+    PeerWait,
+    TlsFinish,
+}
+
+#[test]
+fn pr3_review2_f2_recorder_distinguishes_close_timeout_phase() {
+    use CloseTimeoutPhase::{CloseWrite, PeerWait, TlsFinish};
+
+    const REASON: &str = "synthetic-websocket-diagnostic-reason";
+    let _global = Global::acquire();
+    let recorder = diagnostic_recorder();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let mut cases = Vec::new();
+    for (secure, phase) in [
+        (false, CloseWrite),
+        (false, PeerWait),
+        (true, CloseWrite),
+        (true, PeerWait),
+        (true, TlsFinish),
+    ] {
+        let server = peer(secure, b"", move |mut wire| {
+            if !matches!(phase, CloseWrite) {
+                let mut payload = NORMAL_CLOSURE.to_be_bytes().to_vec();
+                payload.extend_from_slice(REASON.as_bytes());
+                wire.expect_frame(0x88, &payload);
+            }
+            if matches!(phase, TlsFinish) {
+                wire.send(b"\x88\x02\x03\xE9");
+            }
+            wire.eof();
+        });
+        let request = http.request(server.address.port(), secure);
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
+        // SAFETY: The timeout fields and opaque request handle are passed by value.
+        assert_eq!(
+            unsafe { (http.set_timeouts)(request.request, 2000, 2000, 200, 2000) },
+            1
+        );
+        http.exchange(request.request);
+        let socket = ws.upgrade(request.request);
+        http.release_parent_handles(request);
+        configure_close_timeout(http, socket, Some(5));
+        if matches!(phase, TlsFinish) {
+            assert_eq!(ws.end(socket, NORMAL_CLOSURE, REASON.as_bytes(), true), 0);
+            ws.expect(socket, 1, CLOSE, b"");
+            assert_eq!(ws.query_reason(socket, &mut []), (0, 1001, 0));
+        }
+        let result = if matches!(phase, PeerWait) {
+            ws.end(socket, NORMAL_CLOSURE, REASON.as_bytes(), false)
+        } else {
+            let internal = state().websocket(socket).unwrap();
+            let (closed, outcome) = mpsc::channel();
+            thread::scope(|scope| {
+                let writer = internal.hold_transport_writer_for_test();
+                scope.spawn(move || {
+                    let code = ws.end(socket, NORMAL_CLOSURE, REASON.as_bytes(), false);
+                    closed.send(code).unwrap();
+                });
+                let result = outcome.recv_timeout(SERVER_TIMEOUT);
+                drop(writer);
+                result.unwrap()
+            })
+        };
+        let category = match phase {
+            CloseWrite => "close_write",
+            PeerWait => "peer_wait",
+            TlsFinish => "tls_finish",
+        };
+        cases.push((secure, socket, result, category));
+        server.finish();
+        http.release(socket);
+        assert_eq!(state().open_handle_count(), 0);
+    }
+
+    assert_ws_diagnostics(&recorder, "WinHttpWebSocketClose", TIMEOUT, "phase", &cases);
+    assert!(recorder
+        .events()
+        .iter()
+        .all(|event| !event.to_json_line().contains(REASON)));
+}
+
+fn diagnostic_recorder() -> Arc<FlightRecorder> {
+    let recorder = Arc::new(FlightRecorder::new(ProvenanceMetadata::new(
+        "winhttp-websocket-diagnostic-test",
+        "AnotherLayer",
+        "dev",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    )));
+    state().attach_recorder(Arc::clone(&recorder));
+    recorder
+}
+
+fn assert_ws_diagnostics(
+    recorder: &FlightRecorder,
+    symbol: &str,
+    code: u32,
+    field: &str,
+    cases: &[(bool, usize, u32, &str)],
+) {
+    let symbol_field = TelemetryValue::Str(symbol.to_owned());
+    let success = TelemetryValue::U64(0);
+    let events = recorder.events();
+    let observed: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "hle.winhttp"
+                && event.fields.get("symbol") == Some(&symbol_field)
+                && event.fields.get("error_code") != Some(&success)
+        })
+        .collect();
+    for (index, (secure, socket, result, category)) in cases.iter().enumerate() {
+        let event = observed.get(index);
+        eprintln!(
+            "{symbol} TLS={secure} socket=0x{socket:x} result={result} expected_{field}={category} \
+             recorded_error={:?} recorded_{field}={:?}",
+            event.and_then(|event| event.fields.get("error_code")),
+            event.and_then(|event| event.fields.get(field))
+        );
+    }
+    assert_eq!(observed.len(), cases.len());
+    for (event, (secure, socket, result, category)) in observed.iter().zip(cases) {
+        assert_eq!(*result, code, "TLS={secure}, {field}={category}");
+        assert_eq!(
+            event.message,
+            format!("{symbol}(socket=0x{socket:x}) -> {code}")
+        );
+        let fields = BTreeMap::from([
+            ("symbol".to_owned(), symbol_field.clone()),
+            ("error_code".to_owned(), TelemetryValue::U64(code.into())),
+            (
+                field.to_owned(),
+                TelemetryValue::Str((*category).to_owned()),
+            ),
+        ]);
+        assert_eq!(event.fields, fields, "TLS={secure}, {field}={category}");
+    }
+}
+
+#[test]
 fn ws_pending_send_rejects_another_send_and_close() {
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
