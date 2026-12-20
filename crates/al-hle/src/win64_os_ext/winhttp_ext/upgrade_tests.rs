@@ -1,0 +1,605 @@
+use super::*;
+use crate::tls13::test_support::{LoopbackTlsServer, TestCaAndLeaf};
+use crate::win64_os_ext::{bcrypt::Sha1, crypt32_ext};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CLIENT_TIMEOUT_MS: i32 = 1500;
+const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+// Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
+const HI: &[u8] = b"\x81\x02Hi";
+const NEXT: &[u8] = b"\x82\x03\x00\x01\x00";
+// Test-only masked binary frame. The first mask byte transforms 0x21 into 0x33.
+const CLIENT_FRAME: &[u8] = b"\x82\x81\x12\x34\x56\x78\x33";
+
+struct Peer {
+    address: SocketAddr,
+    done: mpsc::Receiver<()>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Peer {
+    fn start(tls: Option<LoopbackTlsServer>, serve: impl FnOnce(PeerIo) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_sender, done) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _done = done_sender;
+            let (socket, _) = listener.accept().unwrap();
+            drop(listener);
+            socket.set_read_timeout(Some(SERVER_TIMEOUT)).unwrap();
+            socket.set_write_timeout(Some(SERVER_TIMEOUT)).unwrap();
+            serve(PeerIo { socket, tls });
+        });
+        Self {
+            address,
+            done,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) {
+        assert_eq!(
+            self.done.recv_timeout(SERVER_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "loopback peer did not finish"
+        );
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            // Wake accept if the client assertion failed before opening its socket.
+            let _ = TcpStream::connect_timeout(&self.address, SERVER_TIMEOUT);
+            if self.done.recv_timeout(SERVER_TIMEOUT) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+struct PeerIo {
+    socket: TcpStream,
+    tls: Option<LoopbackTlsServer>,
+}
+
+impl PeerIo {
+    fn read_app(&mut self, deadline: Instant) -> Vec<u8> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "loopback peer read timed out");
+            self.socket.set_read_timeout(Some(remaining)).unwrap();
+            let mut buffer = [0; 4096];
+            let count = self.socket.read(&mut buffer).unwrap();
+            if count == 0 {
+                return Vec::new();
+            }
+            if let Some(tls) = &mut self.tls {
+                let (records, data) = tls.process_client_bytes(&buffer[..count]);
+                self.socket.write_all(&records).unwrap();
+                if !data.is_empty() {
+                    return data;
+                }
+            } else {
+                return buffer[..count].to_vec();
+            }
+        }
+    }
+
+    fn read_request(&mut self) -> String {
+        let deadline = Instant::now() + SERVER_TIMEOUT;
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let data = self.read_app(deadline);
+            assert!(!data.is_empty(), "EOF before request headers");
+            bytes.extend_from_slice(&data);
+            assert!(bytes.len() <= 8192, "oversized request");
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn send(&mut self, data: &[u8]) {
+        if let Some(tls) = &mut self.tls {
+            self.socket.write_all(&tls.send_app_data(data)).unwrap();
+        } else {
+            self.socket.write_all(data).unwrap();
+        }
+    }
+
+    fn expect_bytes(&mut self, expected: &[u8]) {
+        let deadline = Instant::now() + SERVER_TIMEOUT;
+        let mut bytes = Vec::new();
+        while bytes.len() < expected.len() {
+            let data = self.read_app(deadline);
+            assert!(!data.is_empty(), "EOF before client data");
+            bytes.extend_from_slice(&data);
+        }
+        assert_eq!(bytes, expected);
+    }
+
+    fn expect_eof(&mut self) {
+        assert!(self.read_app(Instant::now() + SERVER_TIMEOUT).is_empty());
+    }
+}
+
+fn tls_peer() -> (Tls13TrustStore, LoopbackTlsServer) {
+    let chain = TestCaAndLeaf::new("localhost", &[IpAddr::V4(Ipv4Addr::LOCALHOST)], 0x67);
+    let server = LoopbackTlsServer::new(chain.leaf_priv, chain.leaf_cert, vec![chain.root_cert]);
+    (chain.trust_store, server)
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn client_request(state: &WinHttpState, port: u16, secure: bool) -> (usize, usize, usize) {
+    let host = wide("127.0.0.1");
+    let path = wide("/test");
+    let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
+    // SAFETY: Host and path are readable, NUL-terminated UTF-16. The other pointers are optional.
+    let (session, connection, request) = unsafe {
+        let session = state.open(
+            ptr::null(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        );
+        let connection = state.connect(session, host.as_ptr(), port, 0);
+        let request = state.open_request(
+            connection,
+            ptr::null(),
+            path.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        );
+        (session, connection, request)
+    };
+    assert_ne!(request, 0);
+    assert_eq!(
+        state.set_timeouts(
+            request,
+            CLIENT_TIMEOUT_MS,
+            CLIENT_TIMEOUT_MS,
+            CLIENT_TIMEOUT_MS,
+            CLIENT_TIMEOUT_MS,
+        ),
+        1
+    );
+    (session, connection, request)
+}
+
+fn set_upgrade(state: &WinHttpState, request: usize) {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
+    // SAFETY: The upgrade option takes a null buffer and size zero.
+    assert_eq!(
+        unsafe {
+            state.set_option(
+                request,
+                WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+                ptr::null(),
+                0,
+            )
+        },
+        1
+    );
+}
+
+fn send_request(state: &WinHttpState, request: usize, headers: &str) -> i32 {
+    let headers = wide(headers);
+    // SAFETY: The header is NUL-terminated UTF-16. No request body is supplied.
+    unsafe { state.send_request(request, headers.as_ptr(), u32::MAX, ptr::null(), 0, 0, 0) }
+}
+
+fn query_status(state: &WinHttpState, request: usize) -> u32 {
+    let mut status = 0u32;
+    let mut size = 4;
+    // SAFETY: The status and length outputs each point to a writable u32.
+    assert_eq!(
+        unsafe {
+            state.query_headers(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                ptr::null(),
+                (&raw mut status).cast(),
+                &mut size,
+                ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(size, 4);
+    status
+}
+
+fn assert_query_header(state: &WinHttpState, request: usize, name: &str, expected: &str) {
+    let name = wide(name);
+    let mut buffer = [0u16; 64];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY: The header name is NUL-terminated and the output buffers have the stated sizes.
+    assert_eq!(
+        unsafe {
+            state.query_headers(
+                request,
+                WINHTTP_QUERY_CUSTOM,
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(
+        String::from_utf16(&buffer[..size as usize / 2]).unwrap(),
+        expected
+    );
+}
+
+fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case(field))
+        .map(|(_, value)| value.trim())
+        .collect()
+}
+
+fn request_accept(head: &str) -> String {
+    // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
+    assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+    let upgrade = header_values(head, "Upgrade");
+    assert_eq!(upgrade.len(), 1);
+    assert!(upgrade[0].eq_ignore_ascii_case("websocket"));
+    let connection = header_values(head, "Connection");
+    assert_eq!(connection.len(), 1);
+    assert!(connection[0].eq_ignore_ascii_case("Upgrade"));
+    assert_eq!(header_values(head, "Sec-WebSocket-Version"), ["13"]);
+    let key = header_values(head, "Sec-WebSocket-Key");
+    assert_eq!(key.len(), 1);
+    let decoded = crypt32_ext::decode_base64_str(key[0]).unwrap();
+    assert_eq!(decoded.len(), 16);
+    assert_eq!(crypt32_ext::encode_base64_bytes(&decoded), key[0]);
+    let mut sha1 = Sha1::new();
+    sha1.update(key[0].as_bytes());
+    sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    crypt32_ext::encode_base64_bytes(&sha1.finalize())
+}
+
+fn switching_protocols(accept: &str) -> String {
+    // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.2
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrAdE\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: {accept}\r\n"
+    )
+}
+
+fn read_exact(transport: &Transport, mut buffer: &mut [u8]) {
+    while !buffer.is_empty() {
+        let count = transport.read(buffer).unwrap();
+        assert_ne!(count, 0);
+        buffer = &mut buffer[count..];
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FirstFrame {
+    Coalesced,
+    Split,
+}
+
+fn exchange(secure: bool, placement: FirstFrame) {
+    let state = WinHttpState::new();
+    let tls = if secure {
+        let (trust, server) = tls_peer();
+        state.enable_loopback_tls(trust);
+        Some(server)
+    } else {
+        None
+    };
+    let (client_ready, wait_for_client) = mpsc::channel();
+    let peer = Peer::start(tls, move |mut io| {
+        let request = io.read_request();
+        let accept = request_accept(&request);
+        assert_eq!(header_values(&request, "X-Added"), ["added"]);
+        assert_eq!(header_values(&request, "X-Sent"), ["sent"]);
+        assert_eq!(
+            header_values(&request, "Sec-WebSocket-Protocol"),
+            ["al.first, al.second"]
+        );
+        let mut wire = switching_protocols(&accept).into_bytes();
+        wire.extend_from_slice(b"Sec-WebSocket-Protocol: al.second\r\n\r\n");
+        // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+        match placement {
+            FirstFrame::Coalesced => {
+                wire.extend_from_slice(HI);
+                io.send(&wire);
+            }
+            FirstFrame::Split => {
+                let split = wire.len() - 1;
+                io.send(&wire[..split]);
+                io.send(&wire[split..]);
+                wait_for_client.recv_timeout(SERVER_TIMEOUT).unwrap();
+                io.send(HI);
+            }
+        }
+        io.expect_bytes(CLIENT_FRAME);
+        io.send(NEXT);
+        if let Some(tls) = &mut io.tls {
+            io.socket.write_all(&tls.send_close_notify()).unwrap();
+            wait_for_client.recv_timeout(SERVER_TIMEOUT).unwrap();
+        }
+    });
+
+    let (session, connection, request) = client_request(&state, peer.address.port(), secure);
+    set_upgrade(&state, request);
+    let headers = wide("X-Added: added\r\nSec-WebSocket-Protocol: al.first, al.second\r\n");
+    // SAFETY: The headers are a readable, NUL-terminated UTF-16 string.
+    assert_eq!(
+        unsafe {
+            state.add_request_headers(request, headers.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD)
+        },
+        1
+    );
+    assert_eq!(
+        send_request(&state, request, "X-Sent: sent\r\n"),
+        1,
+        "WinHTTP error {}",
+        state.last_error()
+    );
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+    );
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 101);
+    assert_query_header(&state, request, "Sec-WebSocket-Protocol", "al.second");
+    let transport = state.take_upgrade(request).unwrap();
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+    );
+    assert_eq!(state.close_handle(request), 1);
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_INVALID_HANDLE)
+    );
+    if matches!(placement, FirstFrame::Split) {
+        client_ready.send(()).unwrap();
+    }
+
+    let mut first = [0; HI.len()];
+    read_exact(&transport, &mut first);
+    assert_eq!(first, HI);
+
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut next = [0; NEXT.len()];
+            read_exact(&transport, &mut next);
+            assert_eq!(next, NEXT);
+        });
+        let deadline = Instant::now() + Duration::from_millis(CLIENT_TIMEOUT_MS as u64);
+        while !transport.is_read_pending() {
+            assert!(Instant::now() < deadline, "client reader did not start");
+            thread::yield_now();
+        }
+        assert_eq!(state.open_handle_count(), 2);
+        transport.write_all(CLIENT_FRAME).unwrap();
+        reader.join().unwrap();
+    });
+    if secure {
+        assert_eq!(transport.read(&mut [0]).unwrap(), 0);
+        client_ready.send(()).unwrap();
+    }
+    assert_eq!(state.close_handle(connection), 1);
+    assert_eq!(state.close_handle(session), 1);
+    assert_eq!(state.open_handle_count(), 0);
+    peer.finish();
+}
+
+#[test]
+fn ws_coalesced_open_peer_returns_101_without_waiting_for_eof() {
+    exchange(false, FirstFrame::Coalesced);
+}
+
+#[test]
+fn ws_split_last_lf_and_first_frame() {
+    exchange(false, FirstFrame::Split);
+}
+
+#[test]
+fn wss_coalesced_header_and_first_frame_in_one_record() {
+    exchange(true, FirstFrame::Coalesced);
+}
+
+#[test]
+fn wss_split_last_lf_and_first_frame_across_records() {
+    exchange(true, FirstFrame::Split);
+}
+
+#[test]
+fn invalid_upgrade_replies_keep_status_but_drop_socket() {
+    for case in [
+        "missing accept",
+        "duplicate accept",
+        "invalid accept",
+        "connection",
+        "upgrade",
+        "protocol",
+    ] {
+        let peer = Peer::start(None, move |mut io| {
+            let accept = request_accept(&io.read_request());
+            let mut response = switching_protocols(&accept);
+            match case {
+                "missing accept" => {
+                    response = response.replace(&format!("Sec-WebSocket-Accept: {accept}\r\n"), "")
+                }
+                "duplicate accept" => {
+                    response.push_str(&format!("sec-websocket-accept: {accept}\r\n"))
+                }
+                "invalid accept" => {
+                    let different = if accept.starts_with('A') { 'B' } else { 'A' };
+                    response = response.replace(&accept, &format!("{different}{}", &accept[1..]));
+                }
+                "connection" => {
+                    response = response.replace("keep-alive, UpGrAdE", "keep-alive, NopeUpgrade")
+                }
+                "upgrade" => response = response.replace("WebSocket", "h2c"),
+                "protocol" => response.push_str("Sec-WebSocket-Protocol: unsupported\r\n"),
+                _ => unreachable!(),
+            }
+            response.push_str("\r\n");
+            io.send(response.as_bytes());
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_request(&state, request, ""), 1, "{case}");
+        assert_eq!(
+            state.receive_response(request, ptr::null_mut()),
+            1,
+            "{case}"
+        );
+        assert_eq!(query_status(&state, request), 101, "{case}");
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
+            "{case}"
+        );
+        peer.finish();
+    }
+}
+
+#[test]
+fn closing_request_before_takeover_drops_socket() {
+    let peer = Peer::start(None, |mut io| {
+        let accept = request_accept(&io.read_request());
+        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (_, _, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(state.close_handle(request), 1);
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_INVALID_HANDLE)
+    );
+    peer.finish();
+}
+
+#[test]
+fn conflicting_request_headers_and_body_never_connect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = WinHttpState::new();
+
+    let (_, _, request) = client_request(&state, port, false);
+    set_upgrade(&state, request);
+    let key = wide("Sec-WebSocket-Key: app-supplied-key\r\n");
+    // SAFETY: The headers are a readable, NUL-terminated UTF-16 string.
+    assert_eq!(
+        unsafe {
+            state.add_request_headers(request, key.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD)
+        },
+        1
+    );
+    assert_eq!(send_request(&state, request, ""), 0);
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+
+    let (_, _, request) = client_request(&state, port, false);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, "Connection: close\r\n"), 0);
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+
+    let (_, _, request) = client_request(&state, port, false);
+    set_upgrade(&state, request);
+    let body = [0x21u8];
+    // SAFETY: The optional body is readable for one byte. There are no explicit headers.
+    assert_eq!(
+        unsafe { state.send_request(request, ptr::null(), 0, body.as_ptr().cast(), 1, 1, 0) },
+        0
+    );
+    assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn normal_http_200_and_refused_upgrade_403_have_readable_bodies() {
+    for (upgrade, status) in [(false, 200), (true, 403)] {
+        let peer = Peer::start(None, move |mut io| {
+            let request = io.read_request();
+            if upgrade {
+                request_accept(&request);
+            } else {
+                assert!(request.starts_with("GET /test HTTP/1.1\r\n"));
+                assert!(header_values(&request, "Upgrade").is_empty());
+                assert!(header_values(&request, "Sec-WebSocket-Key").is_empty());
+            }
+            let reason = if upgrade { "Forbidden" } else { "OK" };
+            io.send(
+                format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 3\r\n\r\nhey").as_bytes(),
+            );
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        if upgrade {
+            set_upgrade(&state, request);
+        }
+        assert_eq!(send_request(&state, request, ""), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), status);
+        let mut bytes = 0;
+        let mut body = [0; 3];
+        // SAFETY: The body and byte count point to writable buffers of the stated sizes.
+        assert_eq!(
+            unsafe { state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes) },
+            1
+        );
+        assert_eq!(bytes, 3);
+        assert_eq!(&body, b"hey");
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+        );
+        peer.finish();
+    }
+}
+
+#[test]
+fn wss_requires_tls_opt_in_and_trusted_peer() {
+    let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    unused_listener.set_nonblocking(true).unwrap();
+    let state = WinHttpState::new();
+    let (_, _, request) =
+        client_request(&state, unused_listener.local_addr().unwrap().port(), true);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 0);
+    assert_eq!(state.last_error(), ERROR_WINHTTP_CANNOT_CONNECT);
+    assert_eq!(
+        unused_listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    let (_, server) = tls_peer();
+    let peer = Peer::start(Some(server), |mut io| io.expect_eof());
+    state.enable_loopback_tls(Tls13TrustStore::empty());
+    let (_, _, request) = client_request(&state, peer.address.port(), true);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 0);
+    assert_eq!(state.last_error(), ERROR_WINHTTP_SECURE_FAILURE);
+    peer.finish();
+}
