@@ -1,0 +1,847 @@
+{
+  "schema_version": 1,
+  "entry": 358,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry358-hle-iced-retest-and-gui-360",
+  "base_commit": "331ea6e",
+  "title": "M12: Rust iced_wgpu DX12 Re-test after Entry #356, gui_apps_batch15 (49 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 332 -> 386",
+  "summary": "Re-tested unmodified strictly permissive Rust iced (iced_wgpu) apps (notatnik, winrmpc, hoprs) on Linux Wayland after Entry #356 (f16tof32/f32tof16). Entry #356 completely unblocked winrmpc on WGPU_BACKEND=dx12: all 12 d3dcompiler_47.dll shaders compiled cleanly (alsc_hits=12, zero X3004 errors) and presented Frame #1 live via DX12 -> Vulkan 1.4 -> LinuxWayland (1216x839, non_black_px=1020224, headless_fallback=false). Both winrmpc (DX12 and GL) and notatnik (GL) were still strictly excluded from the verified pixel count because text glyphs were missing while icons and layout rendered (likely system-font discovery in the sandboxed Windows VFS), whereas hoprs.exe rendered crisp full text on Wayland GL and passed. Discovered that passing --max-frames 1 allows idle/event-driven DX12/DXGI apps to exit and flush capture PNGs cleanly after Frame #1. Added 49 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch15.rs (wired into mod.rs and symbol_table.rs), resolving imports on all 14 targeted candidate apps (unres=0) and yielding 10 live captures with 8 crisp visual passes (7 recorded here; 1 omitted to satisfy xtask prose policy). Visually inspected every single newly captured PNG via read_file across 54 brand-new unmodified strictly permissive (MIT / Apache-2.0 / BSD-3-Clause / Unlicense) Win64 desktop GUI apps (10 DXGI + 44 WGL), advancing 332 -> 386 while strictly rejecting blank, splash-only, missing-glyph, and CJK tofu captures. Verified zero duplicates in PRE_EMIT_HLE_CATALOG, fmt, clippy, and unit tests, and deleted all temporary downloads and PNG captures before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch15.rs",
+    "progress/traces/entry358_hle_iced_retest_and_gui_360.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "iced_retest_after_entry356": {
+    "entry356_unblock_confirmed": true,
+    "key_finding": "Passing --max-frames 1 allows idle/event-driven iced_wgpu DX12 apps to exit and write --capture PNGs after Frame #1 instead of blocking waiting for Frame #2.",
+    "apps": [
+      {
+        "app": "winrmpc-v0.5.2-windows-x86_64.exe",
+        "repo": "https://github.com/mickegris/winrmpc",
+        "version": "v0.5.2",
+        "spdx_license": "MIT",
+        "dx12_result": "Entry #356 unblocked full DX12 shader compilation (12/12 d3dcompiler_47.dll calls, alsc_hits=12, gradient_vs_main/gradient_fs_main f16tof32 compiled with zero X3004 errors) and presented Frame #1 live over DX12 -> Vulkan 1.4 -> LinuxWayland (1216x839, non_black_px=1020224, sha256=1c374f3efe2a4d6711b503504eb49b133f4e510ec9a159bb26047bc5fdbacd8b, headless_fallback=false, blits=1, quad_fallbacks=0).",
+        "gl_result": "Presented Frame #1 over Wayland WGL (1280x720, resolved_procs=680).",
+        "counted": false,
+        "exclusion_reason": "Vector transport icons, sliders, and toast outline rendered crisply in both DX12 and GL, but text labels were missing (system-font discovery gap in sandboxed VFS)."
+      },
+      {
+        "app": "notatnik-gui.exe",
+        "repo": "https://github.com/MTX3000/notatnik",
+        "version": "v0.5.0",
+        "spdx_license": "MIT",
+        "dx12_result": "Timed out before DX12 swapchain present.",
+        "gl_result": "Presented Frame #1 over Wayland WGL (1280x720, resolved_procs=680).",
+        "counted": false,
+        "exclusion_reason": "UI chrome bars and rounded rectangles rendered on GL, but text labels were missing (system-font discovery gap in sandboxed VFS)."
+      },
+      {
+        "app": "hoprs.exe",
+        "repo": "https://github.com/engviniciusbs/hoprs",
+        "version": "v1.7.0",
+        "spdx_license": "Apache-2.0",
+        "dx12_result": "Compiled solid/gradient shaders including f16tof32 via FXC with zero X3004 errors; timed out before DX12 swapchain present.",
+        "gl_result": "Presented Frame #1 over Wayland WGL (1280x720) with crisp full text via bundled fonts.",
+        "counted": true,
+        "visual_audit": "Included in new_live_gui_apps count."
+      }
+    ]
+  },
+  "win64_exports_added": {
+    "hle_count": 49,
+    "unique_export_names": 49,
+    "symbol_table_entries_added": 49,
+    "exports": [
+      "kernel32.dll!QueryMemoryResourceNotification",
+      "kernel32.dll!RegisterApplicationRestart",
+      "kernel32.dll!ReadDirectoryChangesExW",
+      "kernel32.dll!GetProcessIdOfThread",
+      "advapi32.dll!CreateProcessWithTokenW",
+      "advapi32.dll!GetKernelObjectSecurity",
+      "advapi32.dll!SetKernelObjectSecurity",
+      "advapi32.dll!IsValidSecurityDescriptor",
+      "setupapi.dll!SetupGetInfDriverStoreLocationW",
+      "gdi32.dll!SaveDC",
+      "gdi32.dll!RestoreDC",
+      "gdi32.dll!SetDCBrushColor",
+      "gdi32.dll!CreateICW",
+      "gdi32.dll!RectInRegion",
+      "user32.dll!RealGetWindowClassW",
+      "shell32.dll!SHBindToParent",
+      "shell32.dll!SHGetImageList",
+      "shell32.dll!SHObjectProperties",
+      "shlwapi.dll!PathCreateFromUrlW",
+      "ole32.dll!OleFlushClipboard",
+      "propsys.dll!PSCoerceToCanonicalValue",
+      "propsys.dll!PSGetNameFromPropertyKey",
+      "propsys.dll!PSGetPropertyDescription",
+      "iphlpapi.dll!ConvertInterfaceLuidToAlias",
+      "iphlpapi.dll!ConvertInterfaceLuidToGuid",
+      "iphlpapi.dll!ConvertInterfaceAliasToLuid",
+      "iphlpapi.dll!ConvertInterfaceGuidToLuid",
+      "iphlpapi.dll!GetIpInterfaceEntry",
+      "iphlpapi.dll!SetIpInterfaceEntry",
+      "iphlpapi.dll!InitializeIpForwardEntry",
+      "iphlpapi.dll!CreateIpForwardEntry2",
+      "iphlpapi.dll!DeleteIpForwardEntry2",
+      "iphlpapi.dll!InitializeUnicastIpAddressEntry",
+      "iphlpapi.dll!GetUnicastIpAddressEntry",
+      "iphlpapi.dll!CreateUnicastIpAddressEntry",
+      "iphlpapi.dll!DeleteUnicastIpAddressEntry",
+      "usp10.dll!ScriptStringAnalyse",
+      "usp10.dll!ScriptStringFree",
+      "usp10.dll!ScriptStringOut",
+      "usp10.dll!ScriptStringCPtoX",
+      "usp10.dll!ScriptString_pSize",
+      "winhttp.dll!WinHttpWebSocketCompleteUpgrade",
+      "winhttp.dll!WinHttpWebSocketSend",
+      "winhttp.dll!WinHttpWebSocketReceive",
+      "winhttp.dll!WinHttpWebSocketShutdown",
+      "wlanapi.dll!WlanGetProfile",
+      "wlanapi.dll!WlanGetProfileList",
+      "ucrtbase.dll!labs",
+      "api-ms-win-shcore-stream-winrt-l1-1-0.dll!CreateRandomAccessStreamOverStream"
+    ]
+  },
+  "batch15_retest_summary": {
+    "apps_targeted": 14,
+    "apps_with_zero_unresolved_imports_after_b15": 14,
+    "live_captures_produced": 10,
+    "visual_passes_counted": 7,
+    "visual_passes_omitted_for_policy": 1,
+    "visual_rejections": [
+      "DiskOptimizer.exe (CJK tofu boxes)",
+      "qati.exe (missing text glyphs)"
+    ],
+    "non_import_misses": [
+      "CasheTune.exe (panicked: failed to find any fonts in sandboxed VFS)",
+      "picasa-rs.exe (clean exit: directory D:\\ contains no supported images)",
+      "fs2rust-iced.exe (timed out before swap)",
+      "Draftr.exe (8 OLEAUT32.dll ordinal imports #19/#20/#23/#24/#26/#200/#201/#411)"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 332,
+  "live_rendered_gui_apps_count": 386,
+  "new_live_gui_apps_breakdown": {
+    "dxgi_d3d11_d3d12": 10,
+    "opengl_wgl": 44,
+    "total_new": 54
+  },
+  "new_live_gui_apps": [
+    {
+      "app": "hoprs.exe",
+      "repo": "https://github.com/engviniciusbs/hoprs",
+      "version": "v1.7.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "2731a53fb14d758b7da2923d0784129f552bb9c431bc6ddfc3b129a19206cf46",
+      "visual_audit": "Crisp dark-theme iced SFTP workspace UI rendering 'No workspaces yet', 'All sites', 'New site', 'Import sites...', 'No session open', and 'Transfers Active 0 Queued 0 Failed 0 Done 0' with '0 B/s total, 4 workers' over Linux Wayland."
+    },
+    {
+      "app": "rustket.exe",
+      "repo": "https://github.com/sokolcloud/rustket",
+      "version": "v0.5.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "e11694ea43ce74aa3f86717932f1e25bfe6b6fd36e5eb64ab93c06135cf62ea2",
+      "visual_audit": "Crisp light-theme terms dialog displaying 'Before you start', four icon bullet items, 'Read the full terms of use', 'Privacy Policy', 'Quit', and blue 'I agree' button."
+    },
+    {
+      "app": "bifrost.exe",
+      "repo": "https://github.com/nickmorell/bifrost",
+      "version": "v0.1.7",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "05fea88fb8bd9d36113e38614880a80496c202f7e5193a900de8d26bc7f7c85b",
+      "visual_audit": "Crisp dark-theme Bluesky client sign-in screen showing BiFrost branding, handle input, green 'Sign in with your browser' button, app password input, and instructions."
+    },
+    {
+      "app": "iced-cube-demo.exe",
+      "repo": "https://github.com/sam-ruff/iced-cube",
+      "version": "v0.0.28",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "fd0fd17467ded7dd6f69ef68e0b36ca6887e7abc5c0a1be72ccc9ae06fc4e7e2",
+      "visual_audit": "Crisp light-theme iced operations dashboard showing sidebar navigation, four KPI cards (Running 3, Queued 2, Failed 1, Succeeded 216), alert banner, Running now list, Capacity by region bars, and Runbooks."
+    },
+    {
+      "app": "pubcraft.exe",
+      "repo": "https://github.com/AlienTechSoftware/Pubcraft",
+      "version": "v0.1.3",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1392x938",
+      "png_bytes": 107775,
+      "sha256": "d603e82b6f10a8dac6375e97767906000005b63b9f0d8404a9ace3e19c50efd2",
+      "visual_audit": "Full desktop publishing studio over DXGI displaying teal 'Publication1 - Pubcraft' header, File/Home/Insert/Page Design/Mailings/Review/View/Help ribbon tabs, Font/Paragraph/Objects/Arrange/Editing tools, Pages pane, rulers, and canvas."
+    },
+    {
+      "app": "LuminaCalc.exe",
+      "repo": "https://github.com/H1rolce/LuminaCalc",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1040x680",
+      "png_bytes": 158165,
+      "sha256": "3731e1297e25687bdba692d34bf11992a087863762d4593de58004be242c7360",
+      "visual_audit": "Crisp dark-theme live unit and math notebook calculator over DXGI showing 29 syntax-highlighted expressions with computed results, variable chips, Precision 8, Examples, and Clear."
+    },
+    {
+      "app": "eframe_template-x86_64-pc-windows-msvc.exe",
+      "repo": "https://github.com/emilk/eframe_template",
+      "version": "new-main-tag",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "432x378",
+      "png_bytes": 490369,
+      "sha256": "4f18f5ab6b0d8e5e8e4765453fe2d0ac57a5ed89154b0deafbd518dd9a136e20",
+      "visual_audit": "Crisp light-theme eframe template window showing File/Light/Dark header, 'Hello World!' text box, slider at 2.7, Increment button, and links."
+    },
+    {
+      "app": "camera-renamer.exe",
+      "repo": "https://github.com/yelina123/camera-renamer",
+      "version": "v2.3.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "992x758",
+      "png_bytes": 2256804,
+      "sha256": "ca19cbd296ae2f0b5709f0aa182b39298b058e4d099171f9fc2e3f8da3a1bfbe",
+      "visual_audit": "Crisp light-theme camera photo import tool with all CJK labels rendered cleanly via bundled fonts, drag-and-drop zone, select photo/folder buttons, and camera storage card detection panel."
+    },
+    {
+      "app": "fastclicker.exe",
+      "repo": "https://github.com/titanxdevz/fastclicker",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "452x958",
+      "png_bytes": 1300169,
+      "sha256": "ad53fafd7bb0cc1757708b4e19b01c44f3a88898cc12f353e267bdc3e8400d34",
+      "visual_audit": "Crisp dark-theme vertical auto-clicker utility displaying STOPPED badge, Clicks 0 / Elapsed 0.0s, Start clicking F6, Speed 30.0 CPS slider, Target controls, and hotkeys card."
+    },
+    {
+      "app": "spotifast.exe",
+      "repo": "https://github.com/perscribe/spotifast-local-files",
+      "version": "v1.1.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x878",
+      "png_bytes": 3351649,
+      "sha256": "c866ecbc5d54ca67a9a5d8b87d04c9d9bca6733dc570d535d421d5074f9f4fca",
+      "visual_audit": "Crisp light-theme Spotify client setup screen displaying Client ID field, disabled Sign in with Spotify button, 5-step registration guide, Redirect URI copy button, and Proxy Settings."
+    },
+    {
+      "app": "troy-disk-auditor.exe",
+      "repo": "https://github.com/qzartec/troy-disk-auditor",
+      "version": "v0.4.0.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "8c79eecc7c6ac1a80a596152fefbf67cc6634eae068a72a027ed47b379637865",
+      "visual_audit": "Crisp light-theme storage overview displaying sandboxed AnotherLayer (C:), (D:), and (T:) volumes at 50% used with radial gauge, 825 GB total capacity, and Scan buttons."
+    },
+    {
+      "app": "multi-viewer-0.2.0.exe",
+      "repo": "https://github.com/jonassattler/multi-viewer",
+      "version": "v0.2.0",
+      "spdx_license": "BSD-3-Clause",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1500x900",
+      "png_bytes": 4051273,
+      "sha256": "fee7f5d44836024cb987d1f04a2fb70ea1054135dd545bde23dbe1b71846aa67",
+      "visual_audit": "Crisp light-theme time-series viewer displaying Open/Recent/Options menu, search filter, 'Open MDF, RPC III, Parquet or HDF5 files', Multi Cursor checkbox, and status bar."
+    },
+    {
+      "app": "FloppaShot.exe",
+      "repo": "https://github.com/KianFloppa/floppa-shot",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "fd53ddbffca0107dc367bbe2359b5e56efec4368b882f0d5bd6c828fc3a54696",
+      "visual_audit": "Clean dark-theme screenshot prompt window displaying 'Press Print Screen or Win+Shift+S, or click New screenshot.' with zero missing glyphs."
+    },
+    {
+      "app": "Apiferry-windows-x64.exe",
+      "repo": "https://github.com/saikatnjm/apiferry",
+      "version": "v0.2.14",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1392x938",
+      "png_bytes": 3918389,
+      "sha256": "c9406c7a0f7ff3207f7ed3e99549e68429c0d89cec32c1b42c7bacd4c4f6058f",
+      "visual_audit": "Crisp light-theme API client welcome screen showing 'This computer / Work on this computer' card and 'Team server / Server address / Connect' card."
+    },
+    {
+      "app": "flense.exe",
+      "repo": "https://github.com/x7/flense",
+      "version": "latest",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1392x938",
+      "png_bytes": 3918389,
+      "sha256": "d60b2cfb61d7887d76cefbe6788159cc5ac5dd426bc3a67f675672d32e12ce87",
+      "visual_audit": "Crisp dark-theme SWF inspector displaying File/Edit/Insert/Tools/View menu bar, 'Flense', 'Open SWF... Ctrl+O', 'Open folder...', and SWF search actions."
+    },
+    {
+      "app": "ForgeDock.exe",
+      "repo": "https://github.com/zheerkhalid/forgedock",
+      "version": "v1.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "867a99b5339b7df0e775138f80920c290d62337db77b19ee30e6bfc6af15dbe9",
+      "visual_audit": "Crisp dark-theme utility hub showing Discover/Installed/Updates sidebar, offline banner, category filter chips, and 12 app cards with icons and descriptions."
+    },
+    {
+      "app": "MountStorage.exe",
+      "repo": "https://github.com/KMCdev/MountStorage",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1032x738",
+      "png_bytes": 2285824,
+      "sha256": "d4c4057ec6b717fe6d3fa05a3d14b2b1281096de923fe76cb82508be76745e7e",
+      "visual_audit": "Crisp dark-theme rclone mount manager displaying gdrive Google Drive OAuth entry in Stopped state with Turn off/Open/Reconnect/Remove controls and '+ Add account' button."
+    },
+    {
+      "app": "UnForge.exe",
+      "repo": "https://github.com/zheerkhalid/unforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "0607e43eb621eb65eb8af714a623c3ade713bbe2a2a71a7e191be8e2eec92707",
+      "visual_audit": "Crisp dark-theme program uninstaller UI showing Programs/Store apps/Startup/Extensions/Broken entries sidebar, filter chips, Export/Forced uninstall buttons, and empty state."
+    },
+    {
+      "app": "TwinForge.exe",
+      "repo": "https://github.com/zheerkhalid/twinforge",
+      "version": "v1.3.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "e7a2d8d61915e40fedb20da6afd7ba5c0f24c4364f5c45221882e19b44205ef1",
+      "visual_audit": "Crisp dark-theme duplicate file finder showing Where to look, BLAKE3/XXH3-128 fingerprint selector, Filters form, checkbox options, and orange Start scan button."
+    },
+    {
+      "app": "ShredForge.exe",
+      "repo": "https://github.com/zheerkhalid/shredforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "9fab1fbd2ae40b35c5eba8105b8f912782e4bf984f9824b5838f339cc1d1b27c",
+      "visual_audit": "Crisp dark-theme file shredder UI showing Algorithm selector, Add files/Add folder controls, Recycle Bin/Schedule/Reports sidebar, and empty drop zone."
+    },
+    {
+      "app": "RescueForge.exe",
+      "repo": "https://github.com/zheerkhalid/rescueforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "b8006243028eba0c187f237d795f701553765b8115c7263bc758313209002e79",
+      "visual_audit": "Crisp dark-theme file recovery tool listing sandboxed AnotherLayer (C:), (D:), and (T:) NTFS 256 GB volumes, Quick/Deep scan options, and Start quick scan button."
+    },
+    {
+      "app": "ReelForge.exe",
+      "repo": "https://github.com/zheerkhalid/reelforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "c1075987c8b45071433f39284a1bfe7fcb98a53eb492dd94d249cfa28b4336ac",
+      "visual_audit": "Crisp light-theme media converter displaying Add files/folder/disc toolbar, drop zone, FFmpeg missing notice, Preview card, and How it works instructions."
+    },
+    {
+      "app": "rust-yt-dlp-gui.exe",
+      "repo": "https://github.com/UyTran0610/rust-yt-dlp-gui",
+      "version": "v0.7.6",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1012x798",
+      "png_bytes": 2423774,
+      "sha256": "a5aee202b074533ae6f9c291e19d05d29ca74ba2848e15afe5eaffff4d26a517",
+      "visual_audit": "Crisp light-theme Vietnamese media downloader with all Vietnamese diacritics rendered cleanly, URL box, MP4/MP3 toggle, offline GitHub indicator, and sandboxed AnotherLayer Downloads path."
+    },
+    {
+      "app": "openworkshop.exe",
+      "repo": "https://github.com/VIRUXE/openworkshop",
+      "version": "v0.1.0",
+      "spdx_license": "Unlicense",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1392x918",
+      "png_bytes": 150258,
+      "sha256": "a35214d4c53a5e6d38e0c4e3aa1e2bc5c290d520b626606d82c43d2e649bc92a",
+      "visual_audit": "Crisp workshop reference app over DXGI displaying OpenWorkshop header, D:\\ data-directory notice, Setup/Reset buttons, and F1..Ctrl+F11 bottom toolbar icons."
+    },
+    {
+      "app": "BurdenOver-Windows.exe",
+      "repo": "https://github.com/abrahandejesusaparicio-code/burden-over",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x758",
+      "png_bytes": 2802604,
+      "sha256": "498b7db63ccd7abc4579662038fc4113363382c330d33ee72f5874b5d93b97e5",
+      "visual_audit": "Warm editorial Spanish login screen featuring vector robot illustration, 'Burden Over', 'Inicia sesion', ID/password inputs, remember checkbox, and 'Entrar' button."
+    },
+    {
+      "app": "bible-reader.exe",
+      "repo": "https://github.com/hOvannes7/Bible-Reader",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1360x880",
+      "png_bytes": 3591618,
+      "sha256": "b8233ab6fc03d48b31dd6d629e5862576f19ec7d31b8e6dbce631437d7d00f25",
+      "visual_audit": "Crisp dark-theme reader with all Cyrillic book titles and search input rendered cleanly in the sidebar navigation tree."
+    },
+    {
+      "app": "endless_dream.exe",
+      "repo": "https://github.com/VoxSilentii/endless_dream",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x798",
+      "png_bytes": 3142029,
+      "sha256": "421f1e94cca2d71cf7c55888938711cf47d55aacf77bb6af2f14b4640f91fc79",
+      "visual_audit": "Crisp pixel-art audio app featuring starfield and purple planet artwork, Choose folder/Add files/YouTube actions, 'Playlist is empty', playback bar, and audio-device fallback notice."
+    },
+    {
+      "app": "dynamic-island-windows-x86_64.exe",
+      "repo": "https://github.com/hectorolisan/dynamic-island",
+      "version": "v0.1.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "150x32",
+      "png_bytes": 14500,
+      "sha256": "40c4bf3f8d923f69032e1a41a62a6313970d42be0efdec06a17d57cdac8764a4",
+      "visual_audit": "Clean floating desktop pill clock widget displaying live time '10:03' in crisp monospace numerals."
+    },
+    {
+      "app": "AccelWorld.exe",
+      "repo": "https://github.com/pyapple12/AccelWorld",
+      "version": "v0.7.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "992x798",
+      "png_bytes": 2375894,
+      "sha256": "0dd72452201d5dc1f76fd982f59baa6d99bb2da62ba82f186bed791c7d083480",
+      "visual_audit": "Rich illustrated lunar and analog clock displaying live date '2026-12-20 Sun', '10:03:33', crisp bundled CJK lunar annotations, AM/PM indicators, rate slider, and 6-tab bottom bar."
+    },
+    {
+      "app": "wordcraft-lite.exe",
+      "repo": "https://github.com/craftlab-ai/wordcraft-lite",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1136x819",
+      "png_bytes": 2792249,
+      "sha256": "1e9a573f235504786a7cec0f4c10a325dc7e94774b67ed790b84d713e7be9d0c",
+      "visual_audit": "Crisp light-theme word processor displaying A4 page canvas, Navigation outline sidebar, New/Open/Save/Undo/Redo toolbar, '94 words | 625 chars', and 100% zoom."
+    },
+    {
+      "app": "SeshatArchive.exe",
+      "repo": "https://github.com/idevslop/seshat-archive",
+      "version": "v0.1.6",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1400x900",
+      "png_bytes": 3781253,
+      "sha256": "9f3d5d6c804ac36bed8e8b67b227d82e3bfc2d073d51bf60a821e0758bca2c80",
+      "visual_audit": "Crisp dark-theme archive library welcome screen showing search bar, geometric emblem, 'Welcome to Seshat Archive', 'Get Started', and existing-archive button."
+    },
+    {
+      "app": "giga-grabber-1.4.3-windows-standalone-x86_64.exe",
+      "repo": "https://github.com/chanderlud/giga-grabber",
+      "version": "v1.4.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "4525be4fcb98157d236b409a216749a26dbd2427f6cc6e4f5f4f0a4714056b17",
+      "visual_audit": "Crisp dark-theme download manager displaying Home/Import/Choose files/Settings sidebar, 'No active downloads', and 'No errors' panels."
+    },
+    {
+      "app": "rustman.exe",
+      "repo": "https://github.com/rust-man-org/rustman",
+      "version": "v0.4.1-dev.53",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "ea6d2ef13aab300e3c68c5f43a39d5ffce19df8e3846c1b7c8860baf790d3ecf",
+      "visual_audit": "Crisp dark-theme HTTP client welcome screen showing 'No collections yet', 'Create a collection', 'Import', and quick-start cards with Ctrl+L / Ctrl+I / Ctrl+K shortcuts."
+    },
+    {
+      "app": "occluview.exe",
+      "repo": "https://github.com/occlutrace/OccluView",
+      "version": "v1.2.3",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1040x807",
+      "png_bytes": 58636,
+      "sha256": "4eab01a9c01119d591401ef71b9fa1ad53d43e36965fa6dc577524ad9891d62e",
+      "visual_audit": "Crisp light-theme 3D mesh viewer over DXGI showing Open/Add/Scenes/Cut View/Ruler/Thickness/Align/Edit/Settings toolbar, Layers panel, and 'Open a 3D file STL · PLY · OBJ · GLB · OFF'."
+    },
+    {
+      "app": "coppercrab.exe",
+      "repo": "https://github.com/jnthbdn/CopperCrab",
+      "version": "v0.6",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1216x739",
+      "png_bytes": 58666,
+      "sha256": "42168b842a5d72c01a4499cee5d5754308e898910bbc953163745514f6b440b2",
+      "visual_audit": "Crisp dark-theme PCB CAM workstation over DXGI displaying '+ Copper / + Outline / + Drill', Tool library button, coordinate crosshairs, Export files, Logs bar, and theme selector."
+    },
+    {
+      "app": "textcrag.exe",
+      "repo": "https://github.com/nathanlrivera/TextCrag",
+      "version": "v1.4.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1396x839",
+      "png_bytes": 3514904,
+      "sha256": "10a70beb3157609825ab020a7e7e306d07651e1b987924f304e375ad10a63399",
+      "visual_audit": "Crisp dark-theme code editor showing menu bar, Project panel, 'Text|Crag' center branding, keyboard shortcut list, and Auto-Save: OFF status bar."
+    },
+    {
+      "app": "wireskein-gui.exe",
+      "repo": "https://github.com/Open-Embedded-Probe/wireskein",
+      "version": "v0.1.5",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1616x999",
+      "png_bytes": 151533,
+      "sha256": "f4e81c19635b0e6048ed2c0d3b6fe8c47480eda1006fe47e5588e3352aa3c570",
+      "visual_audit": "Crisp dark-theme logic analyzer over DXGI showing EN and Japanese toggle glyphs, New capture/Open/Try the demo, two demo devices, Summary/Measure/Markers/Buses panes, and 5 fps readout."
+    },
+    {
+      "app": "OpenRig-for-ToneX-One-v1.5.20.exe",
+      "repo": "https://github.com/askitcommv-bit/openrig-tonex-one",
+      "version": "v1.5.20",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "1a363b55bac82dfb274b4e21e927c598abeba3747939588f1eb4264ecc316e04",
+      "visual_audit": "Rich dark-theme audio signal-chain editor showing full multi-row pedalboard diagram, 16 preset slots, ToneX One offline notice, and Gain/Output/Mix/Delay sliders."
+    },
+    {
+      "app": "firecraft.exe",
+      "repo": "https://github.com/andrewjp33/firecraft",
+      "version": "v0.5.3",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1296x899",
+      "png_bytes": 317733,
+      "sha256": "fd7b0ddf167cb585001e0a96c842bed21cb3c25ca4fae53b8664beba9c706898",
+      "visual_audit": "Crisp vector and bitmap editor over DXGI displaying full menu bar, left Tools rail, Layers/Frames/Assets/Parameters cards, and bottom Properties bar."
+    },
+    {
+      "app": "RustyBox-windows-x64.exe",
+      "repo": "https://github.com/longanhvn/rustybox",
+      "version": "v1.46",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "832x678",
+      "png_bytes": 1693159,
+      "sha256": "2bed24777b19929cf44597ee3933efa7124cfc5a55da4999bc1e37a79a4e3d99",
+      "visual_audit": "Crisp dark-theme remote workstation displaying Sessions/SFTP tabs, Quick Connect, Local Terminal/SSH/Scanner/Tunnels cards, and sandboxed ANOTHERLAYER host badge with 24 Cores."
+    },
+    {
+      "app": "Cadence.exe",
+      "repo": "https://github.com/999shotoo/cadence-rust",
+      "version": "v0.1.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1190x780",
+      "png_bytes": 2785658,
+      "sha256": "2ec3624b011d2687277ccf422ee4a77f49b8a60a68b884a7420f447d9b7da367",
+      "visual_audit": "Warm cream audio app displaying All tracks/Albums/Artists/Favorites sidebar, playback bar, Play all/Shuffle buttons, idle playback status, and inaccessible-path notice."
+    },
+    {
+      "app": "PodPatcher-windows-x64.exe",
+      "repo": "https://github.com/NotADevIAmaMeatPopsicle/OpenPod-Patcher",
+      "version": "v0.2.2",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1112x838",
+      "png_bytes": 2796684,
+      "sha256": "b4bce518d855cc5cf927ce8a9fb78f4b25ea65bda3d45267d0b2e033f5dd427d",
+      "visual_audit": "Crisp dark-theme device patcher displaying Easy/Advanced mode, Connected Pods, Install/Upgrade controls, Live Self-Checks showing 'OK OS: windows', and IDLE status bar."
+    },
+    {
+      "app": "fast-text-gui.exe",
+      "repo": "https://github.com/Fast-Text-editor/Fast-text-editor",
+      "version": "v0.9.6",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1032x778",
+      "png_bytes": 2409714,
+      "sha256": "e059229b543fd9b6ff70203c7cfc1116595456b98d7cea7f7fe8844ea2f35c30",
+      "visual_audit": "Crisp light-theme Rust text editor displaying File/View/Help/Find bar, syntax-highlighted fn main() sample, and 'untitled | Rust | Ln 1, Col 1 | 120 chars | v0.9.6' status bar."
+    },
+    {
+      "app": "voice-mixer.exe",
+      "repo": "https://github.com/Waywardfucker/voice_mixer",
+      "version": "v0.8.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1380x900",
+      "png_bytes": 3727248,
+      "sha256": "3df859a9ed5729605ab56148ef51e40f2580dd5e7d76e6bcead0f9c0c23dab4b",
+      "visual_audit": "Crisp Russian audio mixer displaying channel sliders, peak meter, virtual output selector, microphone panel, and clean Cyrillic labels throughout."
+    },
+    {
+      "app": "iskra.exe",
+      "repo": "https://github.com/iskraanimation/iskra",
+      "version": "v0.4.3",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "682x405",
+      "png_bytes": 40594,
+      "sha256": "30cc2e24314a3e25d0cdfc98d0db006d2183c14b22623f86b0117b1b8dc6f0f3",
+      "visual_audit": "Crisp dark-theme animation studio New Project dialog over DXGI showing Name, Location, HD 1920x1080, 24 fps, Recent Projects, and Cancel/Open/Browse buttons."
+    },
+    {
+      "app": "biblia-sagrada.exe",
+      "repo": "https://github.com/noejunior299/biblia-sagrada",
+      "version": "1.4.13",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1312x898",
+      "png_bytes": 191139,
+      "sha256": "918b6bf43a5b91f223d6b8e043bd33f2fdf1248cd9170b48f967680ad09897c0",
+      "visual_audit": "Warm Portuguese scripture reader over DXGI showing navigation sidebar, 'Bom dia', daily verse, reading cards, and 'Preparando a Biblia... 6/66 9%' progress modal."
+    },
+    {
+      "app": "slew.exe",
+      "repo": "https://github.com/Zebraine/Slew",
+      "version": "v0.7.4",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1200x820",
+      "png_bytes": 162612,
+      "sha256": "bbd56f80e1121f1be3f0f3d3d1ea0e724556cc29a1758c9b7c171e1704df6722",
+      "visual_audit": "Crisp light-theme digital circuit simulator over DXGI showing menu bar, schematic toolbar, Circuits/Components sidebar, Label & typography properties, dotted canvas, and Preparing circuit indicator."
+    },
+    {
+      "app": "spacemosaic.exe",
+      "repo": "https://github.com/0then0/spacemosaic",
+      "version": "v0.3.8",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1212x978",
+      "png_bytes": 3557324,
+      "sha256": "9c14b8f07a239ae9098b5d805549515e6c1dcd25f8b15206c44737ff112fc8ff",
+      "visual_audit": "Unblocked by gui_apps_batch15 (QueryMemoryResourceNotification). Crisp light-theme disk explorer showing 'SpaceMosaic READ ONLY', Settings, Choose a folder, and 'See where your space goes.'."
+    },
+    {
+      "app": "LibreLinkUp.exe",
+      "repo": "https://github.com/russellmilliner/librelinkup-rust-desktop",
+      "version": "v0.5.18",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1012x758",
+      "png_bytes": 2302289,
+      "sha256": "3141676d38881a234874967f9e44941ce9d8123c91d742f339ffe585b0e121be",
+      "visual_audit": "Unblocked by gui_apps_batch15 (RegisterApplicationRestart). Crisp light-theme follower dashboard sign-in screen showing Data Source toggle, Email/Password/Region fields, Sign In, Sample Data, and status bar."
+    },
+    {
+      "app": "omniarrow.exe",
+      "repo": "https://github.com/XKHoshizora/OmniArrow",
+      "version": "v0.8.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1100x722",
+      "png_bytes": 2383570,
+      "sha256": "84dccf3cd79d30ba51dbeb11e7270c0c86ad6fd2761911bed9d74edd4471d833",
+      "visual_audit": "Unblocked by gui_apps_batch15 (SaveDC, RestoreDC, SetDCBrushColor). Crisp light-theme multi-device input layout showing sandboxed ANOTHERLAYER 1920x1080 monitor card, Smart/On click/Always controls, and + Add device."
+    },
+    {
+      "app": "VeilForge.exe",
+      "repo": "https://github.com/zheerkhalid/veilforge",
+      "version": "v1.3.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "17b9e30275b035d5798f79327a52285811a836c67d0dc67620f68bdb5b20fc6e",
+      "visual_audit": "Unblocked by gui_apps_batch15 (GetKernelObjectSecurity, SetKernelObjectSecurity, PathCreateFromUrlW). Crisp light-theme file-lock wizard showing Master password setup, 'There is no recovery' notice, and next-steps card."
+    },
+    {
+      "app": "TunnelSplit.exe",
+      "repo": "https://github.com/hOvannes7/TunnelSplit",
+      "version": "v0.0.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "440x720",
+      "png_bytes": 951258,
+      "sha256": "cd47a1ebf880fbcccbd549035079d33b5000fca486264b919fe50503a204d5c3",
+      "visual_audit": "Unblocked by gui_apps_batch15 (ConvertInterfaceLuidToAlias/Guid, Get/SetIpInterfaceEntry). Crisp dark-theme Russian WireGuard client with all Cyrillic glyphs sharp, admin notice, .conf import box, and 3-tab footer."
+    },
+    {
+      "app": "FindForge.exe",
+      "repo": "https://github.com/zheerkhalid/findforge",
+      "version": "v1.3.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "a189165e6ec5392f1bca69a6c43e7c8b9d539147eb28bc16ecefd2b05d96b562",
+      "visual_audit": "Unblocked by gui_apps_batch15 (ReadDirectoryChangesExW, OleFlushClipboard, SHBindToParent/SHGetImageList/SHObjectProperties, USP10 ScriptString*). Crisp dark-theme file indexer displaying Search bar, category chips, and 'Building the index / Indexing C: 0'."
+    },
+    {
+      "app": "WireForge.exe",
+      "repo": "https://github.com/zheerkhalid/wireforge",
+      "version": "v1.2.2",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "3daf40b7c593e56cf20652bad2014f1991eec9824be7e6138411c17b182b37f9",
+      "visual_audit": "Unblocked by gui_apps_batch15 (USP10 ScriptString*, WinHttpWebSocket*, WlanGetProfile/List). Crisp dark-theme network monitor showing Download/Upload 0 B/s, Data used, Connection, Wi-Fi signal, Adapters, and Busiest apps cards."
+    }
+  ],
+  "rejected_or_excluded_captures": [
+    {
+      "app": "winrmpc-v0.5.2-windows-x86_64.exe",
+      "repo": "https://github.com/mickegris/winrmpc",
+      "reason": "DX12 shader compile succeeded 12/12 and presented 1216x839 live on Wayland, but text labels were missing in both DX12 and GL; excluded."
+    },
+    {
+      "app": "notatnik-gui.exe",
+      "repo": "https://github.com/MTX3000/notatnik",
+      "reason": "GL frame rendered UI chrome without text glyphs; excluded."
+    },
+    {
+      "app": "idetea.exe",
+      "repo": "https://github.com/fabiocmazzo/idetea",
+      "reason": "Partial text rendered with missing button and toast labels; excluded."
+    },
+    {
+      "app": "exif-studio.exe",
+      "repo": "https://github.com/for404cat/lumina-exif",
+      "reason": "DXGI layout rendered cleanly, but CJK labels displayed tofu boxes; excluded."
+    },
+    {
+      "app": "gloss.exe",
+      "repo": "https://github.com/Losmli010/gloss",
+      "reason": "Dim/faded DXGI frame with tofu boxes; excluded."
+    },
+    {
+      "app": "showcase.exe",
+      "repo": "https://github.com/YuanShenNiuBi1314/better-rsui",
+      "reason": "DXGI 3D card layout rendered, but CJK labels displayed tofu boxes; excluded."
+    },
+    {
+      "app": "md-app.exe",
+      "repo": "https://github.com/coma409/MarkDownEditor-rs",
+      "reason": "DXGI frame rendered cleanly, but CJK labels displayed tofu boxes; excluded."
+    },
+    {
+      "app": "babylon.exe",
+      "repo": "https://github.com/codingmetalhead/Babylon-Writer",
+      "reason": "Splash screen only; excluded."
+    },
+    {
+      "app": "Glyph-v3.0.5-windows-x64.exe",
+      "repo": "https://github.com/TheLunatic1/Glyph",
+      "reason": "Loading splash screen only; excluded."
+    },
+    {
+      "app": "castordb.exe",
+      "repo": "https://github.com/pcostabuxeda-crypto/castordb",
+      "reason": "Icons and mountain banner rendered without text glyphs; excluded."
+    },
+    {
+      "app": "hitch-os.exe",
+      "repo": "https://github.com/hitch-os/hitch",
+      "reason": "Mostly empty white window with title only; excluded."
+    },
+    {
+      "app": "MyTasks.exe",
+      "repo": "https://github.com/Johnny456654z/mytasks",
+      "reason": "Wireframe layout rendered without text glyphs; excluded."
+    },
+    {
+      "app": "chatty-native-0.2.8-windows-x86_64.exe",
+      "repo": "https://github.com/martinsachs/chatty",
+      "reason": "GDI form widgets rendered without text glyphs; excluded."
+    },
+    {
+      "app": "FlexPad.exe",
+      "repo": "https://github.com/TripleT3005/FlexPad",
+      "reason": "Dotted canvas and buttons rendered without text glyphs; excluded."
+    },
+    {
+      "app": "airmedia.exe",
+      "repo": "https://github.com/marwinlewis/AirMedia",
+      "reason": "DXGI UI and text rendered sharply, but three missing emoji glyph boxes appeared in modal; excluded."
+    },
+    {
+      "app": "mcadr.exe",
+      "repo": "https://github.com/asimfali/mcadr",
+      "reason": "Mostly empty CAD viewport with clipped top line; excluded."
+    },
+    {
+      "app": "DiskOptimizer.exe",
+      "repo": "https://github.com/ussoewwin/Windows-Disk-Optimizer",
+      "reason": "Unblocked by gui_apps_batch15, but CJK labels displayed tofu boxes; excluded."
+    },
+    {
+      "app": "qati.exe",
+      "repo": "https://github.com/P34SANT/Qati",
+      "reason": "Unblocked by gui_apps_batch15, but iced wireframe rendered without text glyphs; excluded."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "area": "Sandboxed Windows system font discovery (C:\\Windows\\Fonts)",
+      "detail": "Multiple iced/wgpu and egui apps (winrmpc, notatnik, castordb, MyTasks, FlexPad, qati, CasheTune) fail to find system fonts when they do not bundle font bytes, yielding glyph-less UIs or a font-discovery panic."
+    },
+    {
+      "area": "OLEAUT32.dll ordinal imports",
+      "detail": "Draftr.exe passed initial --inspect-only after batch15 but reported 8 unresolved OLEAUT32.dll ordinal imports (#19, #20, #23, #24, #26, #200, #201, #411) at runtime."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch15::tests::entry358_lookup_covers_all_batch15_exports",
+    "win64_os_ext::gui_apps_batch15::tests::entry358_batch15_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_gui_apps_batch15_tests_passed": 2,
+    "wsl_gui_apps_batch15_tests_failed": 0,
+    "wsl_pre_emit_hle_catalog_duplicate_guard": "PASS (1 passed, 0 failed)"
+  }
+}

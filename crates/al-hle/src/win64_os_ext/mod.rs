@@ -76,6 +76,7 @@ pub mod gui_apps_batch11;
 pub mod gui_apps_batch12;
 pub mod gui_apps_batch13;
 pub mod gui_apps_batch14;
+pub mod gui_apps_batch15;
 pub mod gui_apps_batch2;
 pub mod gui_apps_batch3;
 pub mod gui_apps_batch4;
@@ -1596,6 +1597,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| gui_apps_batch12::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch13::classify_export(&canonical, name))
             .or_else(|| gui_apps_batch14::classify_export(&canonical, name))
+            .or_else(|| gui_apps_batch15::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -1632,7 +1634,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch11::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch13::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "bcrypt.dll" => bcrypt::lookup_export(sym_name),
         "bcryptprimitives.dll" => bcrypt::lookup_bcryptprimitives_export(sym_name),
         "ole32.dll" | "combase.dll" => ole32::lookup_export(&canonical, sym_name)
@@ -1649,7 +1652,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch5::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "shell32.dll" | "shlwapi.dll" => shell32::lookup_export(&canonical, sym_name)
             .or_else(|| shlwapi_ext::lookup_export(&canonical, sym_name))
             .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
@@ -1671,7 +1675,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch11::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "msvcrt.dll" | "ucrtbase.dll" | "gdi32.dll" => {
             wgl_linux_bridge::lookup_export(&canonical, sym_name)
                 .or_else(|| crt_gdi_ext::lookup_export(&canonical, sym_name))
@@ -1709,6 +1714,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch13::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
         }
         "ws2_32.dll" | "wsock32.dll" => godot_batch4::lookup_export(&canonical, sym_name)
             .or_else(|| godot_msvcrt_gdi_final::lookup_export(&canonical, sym_name))
@@ -1763,7 +1769,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "comdlg32.dll" => comctl_comdlg_imm_ext::lookup_export(&canonical, sym_name)
             .or_else(|| engine_ui_sys::lookup_export(&canonical, sym_name)),
         "uiautomationcore.dll" | "shcore.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
-            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "dwmapi.dll" => engine_ui_sys::lookup_export(&canonical, sym_name)
             .or_else(|| dwm_uxtheme_ext::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
@@ -1828,6 +1835,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch13::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
                 .or_else(|| uv_ext::lookup_export(&canonical, sym_name))
         }
         "setupapi.dll" | "vcruntime140.dll" | "vcruntime140_1.dll" => {
@@ -1843,6 +1851,7 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
                 .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch3::lookup_export(&canonical, sym_name))
                 .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
         }
         "rstrtmgr.dll" => cli_batch_ext::lookup_export(&canonical, sym_name),
         "cfgmgr32.dll" => sdl3_raylib_wgpu::lookup_export(&canonical, sym_name)
@@ -1873,7 +1882,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch7::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "crypt32.dll" => crypt32_ext::lookup_export(sym_name)
             .or_else(|| godot_batch2::lookup_export(&canonical, sym_name))
             .or_else(|| cli_batch5_ext::lookup_export(&canonical, sym_name))
@@ -1897,7 +1907,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         }
         "winhttp.dll" => winhttp_ext::lookup_export(sym_name)
             .or_else(|| gui_apps_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "rpcrt4.dll" => gui_apps_ext::lookup_export(&canonical, sym_name),
         "wininet.dll" => wininet_ext::lookup_export(sym_name),
         "secur32.dll" | "sspicli.dll" => secur32_ext::lookup_export(sym_name)
@@ -1906,7 +1917,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "normaliz.dll" | "wldap32.dll" => cli_batch9_ext::lookup_export(&canonical, sym_name),
         "propsys.dll" => cli_batch10_ext::lookup_export(&canonical, sym_name)
             .or_else(|| cli_batch14_ext::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch2::lookup_export(&canonical, sym_name))
+            .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name)),
         "userenv.dll" | "netapi32.dll" | "dnsapi.dll" => {
             userenv_net_ext::lookup_export(&canonical, sym_name)
                 .or_else(|| cli_batch20_ext::lookup_export(&canonical, sym_name))
@@ -1954,6 +1966,10 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
         "mswsock.dll" | "wlanapi.dll" | "httpapi.dll" | "coremessaging.dll" | "tdh.dll" => {
             gui_apps_batch12::lookup_export(&canonical, sym_name)
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
+                .or_else(|| gui_apps_batch15::lookup_export(&canonical, sym_name))
+        }
+        "usp10.dll" | "api-ms-win-shcore-stream-winrt-l1-1-0.dll" => {
+            gui_apps_batch15::lookup_export(&canonical, sym_name)
         }
         "cabinet.dll" | "cldapi.dll" | "sfc.dll" | "wofutil.dll" => {
             gui_apps_batch13::lookup_export(&canonical, sym_name)
