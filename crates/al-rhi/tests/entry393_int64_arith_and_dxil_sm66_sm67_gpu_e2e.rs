@@ -379,6 +379,7 @@ fn emit_vst(w: &mut BitcodeWriter, entries: &[(u64, &str)]) {
     w.end_subblock(4, vst);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_cs_entry_metadata(
     w: &mut BitcodeWriter,
     major_val_id: u64,
@@ -891,7 +892,7 @@ fn entry393_hlsl_int64_uint64_full_arith_gpu_e2e() {
         let lit_sh = (1u64 << 32) | (1u64 << 40);
 
         let base = tid * OPS_PER_LANE;
-        assert_eq!(out_u[base + 0], neg_a as u64, "tid={tid} neg_a");
+        assert_eq!(out_u[base], neg_a as u64, "tid={tid} neg_a");
         assert_eq!(out_u[base + 1], neg_lit as u64, "tid={tid} neg_lit");
         assert_eq!(out_u[base + 2], add_u, "tid={tid} add_u");
         assert_eq!(out_u[base + 3], sub_u, "tid={tid} sub_u");
@@ -908,7 +909,7 @@ fn entry393_hlsl_int64_uint64_full_arith_gpu_e2e() {
         assert_eq!(out_u[base + 14], b_cast, "tid={tid} b_cast");
         assert_eq!(out_u[base + 15], lit_sh, "tid={tid} lit_sh");
 
-        assert_eq!(out_i[tid * 2 + 0], neg_a, "tid={tid} rw_i64 neg_a");
+        assert_eq!(out_i[tid * 2], neg_a, "tid={tid} rw_i64 neg_a");
         assert_eq!(out_i[tid * 2 + 1], ashr_i, "tid={tid} rw_i64 ashr_i");
     }
     eprintln!(
@@ -1552,12 +1553,11 @@ fn entry393_dxil_sm66_sm67_dp4a_quad_wave_multiprefix_gpu_e2e() {
         "unexpected lane_cnt={lane_cnt}"
     );
 
-    for tid in 0..8usize {
+    for (tid, &(a, b, uacc, iacc)) in vecs.iter().enumerate() {
         let base = tid * 16;
-        let (a, b, uacc, iacc) = vecs[tid];
         let exp_udot = ref_dot4add_u8packed(a, b, uacc);
         let exp_idot = ref_dot4add_i8packed(a, b, iacc) as u32;
-        assert_eq!(out[base + 0], exp_udot, "tid={tid} dot4AddU8Packed");
+        assert_eq!(out[base], exp_udot, "tid={tid} dot4AddU8Packed");
         assert_eq!(out[base + 1], exp_idot, "tid={tid} dot4AddI8Packed");
 
         let qbase = (tid / 4) * 4;
@@ -2497,8 +2497,8 @@ fn entry393_dxil_sm66_bindless_heap_annotate_and_residency_gpu_e2e() {
         };
         let mut tex_pixels = Vec::with_capacity(4 * 4 * 4);
         for _y in 0..4 {
-            for x in 0..4 {
-                tex_pixels.extend_from_slice(&[tex_vals[x], 0.0, 0.0, 1.0]);
+            for &val in &tex_vals {
+                tex_pixels.extend_from_slice(&[val, 0.0, 0.0, 1.0]);
             }
         }
         let tex_bytes = f32s_to_bytes(&tex_pixels);
@@ -2577,7 +2577,7 @@ fn entry393_dxil_sm66_bindless_heap_annotate_and_residency_gpu_e2e() {
     );
     for (i, &(a, b)) in src_vals.iter().enumerate() {
         let base = i * 4;
-        assert_eq!(out[base + 0], a + 77, "tid={i} bindless buffer read+add");
+        assert_eq!(out[base], a + 77, "tid={i} bindless buffer read+add");
         assert_eq!(out[base + 1], b, "tid={i} bindless buffer read");
         if with_residency {
             let got_f = f32::from_bits(out[base + 2]);
