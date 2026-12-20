@@ -235,6 +235,7 @@ impl WebSocket {
         let _ = self.transport.shutdown();
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags#winhttp_option_web_socket_close_timeout
     fn close_deadline(&self) -> Instant {
         Instant::now() + Duration::from_millis(self.close_timeout.load(Ordering::Relaxed).into())
     }
@@ -503,7 +504,6 @@ impl WebSocket {
             .map_err(encode_code)?;
         let mut sender = try_direction(&self.sender)?;
         self.check_phase(OPEN, false)?;
-        let deadline = Some(self.close_deadline());
         let phase = if close {
             self.phase
                 .compare_exchange(OPEN, CLOSING, Ordering::AcqRel, Ordering::Acquire)
@@ -517,6 +517,7 @@ impl WebSocket {
         };
 
         if !sender.closed {
+            let deadline = Some(self.transport.bounded_send_deadline());
             self.finish_write(self.transport.write_until(&wire, deadline), phase)?;
             sender.closed = true;
         }
@@ -525,6 +526,9 @@ impl WebSocket {
         if close {
             let result = (|| {
                 if lock(&self.peer_close).is_none() {
+                    // Start waiting once the Close frame has been sent. Locally,
+                    // zero expires before the first attempt to acquire the receiver.
+                    let deadline = Some(self.close_deadline());
                     let mut rx =
                         lock_until(&self.receiver, deadline).map_err(|error| io_code(&error))?;
                     while lock(&self.peer_close).is_none() {
@@ -533,7 +537,7 @@ impl WebSocket {
                 }
                 self.check_phase(CLOSING, true)?;
                 self.transport
-                    .finish_tls_until(deadline)
+                    .finish_tls_until(Some(self.transport.bounded_send_deadline()))
                     .map_err(|error| io_code(&error))
             })();
             let cancelled = self.phase.load(Ordering::Acquire) == RELEASED;

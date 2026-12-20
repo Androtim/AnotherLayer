@@ -488,6 +488,16 @@ impl Transport {
         self.receive_timeout
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
+    pub(super) fn bounded_send_deadline(&self) -> Instant {
+        // Close writes also bound lock acquisition. An unlimited request uses the
+        // existing default request send timeout for this bounded operation.
+        let timeout = self
+            .send_timeout
+            .unwrap_or_else(|| Duration::from_millis(WinHttpTimeouts::default().send_ms as u64));
+        Instant::now() + timeout
+    }
+
     pub(super) fn finish_tls(&self) -> io::Result<()> {
         self.finish_tls_until(None)
     }
