@@ -217,6 +217,7 @@ pub(crate) struct TranslationUnit {
 pub(crate) struct VarInitItem {
     pub name: String,
     pub array_len: Option<usize>,
+    pub inner_dims: Vec<usize>,
     pub init: Option<Expr>,
     pub span: Span,
 }

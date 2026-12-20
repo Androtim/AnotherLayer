@@ -299,9 +299,9 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
     match name {
         "void" => Some(Ty::Scalar(ScalarTy::Void)),
         "bool" => Some(Ty::Scalar(ScalarTy::Bool)),
-        "int" | "min16int" => Some(Ty::Scalar(ScalarTy::Int)),
+        "int" | "min16int" | "min12int" => Some(Ty::Scalar(ScalarTy::Int)),
         "uint" | "dword" | "min16uint" => Some(Ty::Scalar(ScalarTy::Uint)),
-        "float" | "half" | "min16float" => Some(Ty::Scalar(ScalarTy::Float)),
+        "float" | "half" | "min16float" | "min10float" => Some(Ty::Scalar(ScalarTy::Float)),
         "SamplerState" => Some(Ty::SamplerState { comparison: false }),
         "SamplerComparisonState" => Some(Ty::SamplerState { comparison: true }),
         "ByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: false }),
@@ -310,10 +310,14 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
             for (prefix, scalar) in [
                 ("bool", ScalarTy::Bool),
                 ("int", ScalarTy::Int),
+                ("min16int", ScalarTy::Int),
+                ("min12int", ScalarTy::Int),
                 ("uint", ScalarTy::Uint),
+                ("min16uint", ScalarTy::Uint),
                 ("float", ScalarTy::Float),
                 ("half", ScalarTy::Float),
                 ("min16float", ScalarTy::Float),
+                ("min10float", ScalarTy::Float),
             ] {
                 if let Some(rest) = name.strip_prefix(prefix) {
                     if let Ok(n) = rest.parse::<u8>() {
@@ -368,6 +372,7 @@ struct Parser<'a> {
     pos: usize,
     struct_names: BTreeSet<String>,
     typedefs: BTreeMap<String, Ty>,
+    const_ints: BTreeMap<String, i64>,
     default_row_major: bool,
     depth: usize,
 }
@@ -474,7 +479,7 @@ impl<'a> Parser<'a> {
                 if !matches!(self.cur().kind, TokKind::RParen) {
                     loop {
                         let e = self.parse_expr()?;
-                        let v = eval_const_i64(&e).ok_or_else(|| {
+                        let v = eval_const_i64_with(&e, &self.const_ints).ok_or_else(|| {
                             self.err(
                                 e.span,
                                 "X3000",
@@ -511,7 +516,19 @@ impl<'a> Parser<'a> {
                     row_major = false;
                     self.pos += 1;
                 }
-                TokKind::Ident(s) if matches!(s.as_str(), "const" | "uniform") => {
+                TokKind::Ident(s)
+                    if matches!(
+                        s.as_str(),
+                        "const"
+                            | "uniform"
+                            | "precise"
+                            | "volatile"
+                            | "coherent"
+                            | "globallycoherent"
+                            | "unorm"
+                            | "snorm"
+                    ) =>
+                {
                     self.pos += 1;
                 }
                 _ => break,
@@ -574,7 +591,9 @@ impl<'a> Parser<'a> {
                 let elem = self.parse_type()?;
                 self.expect(&TokKind::Comma, "`,`")?;
                 let n_expr = self.parse_expr()?;
-                let n = eval_const_i64(&n_expr).unwrap_or(4).clamp(1, 4) as u8;
+                let n = eval_const_i64_with(&n_expr, &self.const_ints)
+                    .unwrap_or(4)
+                    .clamp(1, 4) as u8;
                 self.expect(&TokKind::Gt, "`>`")?;
                 let s = elem.scalar_kind().unwrap_or(ScalarTy::Float);
                 Ok(if n == 1 { Ty::Scalar(s) } else { Ty::Vec(s, n) })
@@ -587,8 +606,12 @@ impl<'a> Parser<'a> {
                 self.expect(&TokKind::Comma, "`,`")?;
                 let c_e = self.parse_expr()?;
                 self.expect(&TokKind::Gt, "`>`")?;
-                let r = eval_const_i64(&r_e).unwrap_or(4).clamp(2, 4) as u8;
-                let c = eval_const_i64(&c_e).unwrap_or(4).clamp(2, 4) as u8;
+                let r = eval_const_i64_with(&r_e, &self.const_ints)
+                    .unwrap_or(4)
+                    .clamp(2, 4) as u8;
+                let c = eval_const_i64_with(&c_e, &self.const_ints)
+                    .unwrap_or(4)
+                    .clamp(2, 4) as u8;
                 let s = elem.scalar_kind().unwrap_or(ScalarTy::Float);
                 Ok(Ty::Mat {
                     elem: s,
@@ -659,13 +682,28 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         let e = self.parse_expr()?;
-        let len = eval_const_i64(&e)
+        let len = eval_const_i64_with(&e, &self.const_ints)
             .ok_or_else(|| self.err(e.span, "X3000", "array length must be constant integer"))?;
         if len <= 0 {
             return Err(self.err(e.span, "X3000", "array length must be positive"));
         }
         self.expect(&TokKind::RBracket, "`]`")?;
         Ok(Some(len as usize))
+    }
+
+    fn parse_optional_array_dims(&mut self) -> Result<Vec<usize>, HlslCompileError> {
+        let mut dims = Vec::new();
+        while let Some(len) = self.parse_optional_array_dim()? {
+            dims.push(len);
+        }
+        Ok(dims)
+    }
+
+    fn wrap_array_dims(mut ty: Ty, dims: &[usize]) -> Ty {
+        for &len in dims.iter().rev() {
+            ty = Ty::Array(Box::new(ty), len);
+        }
+        ty
     }
 
     fn parse_translation_unit(&mut self) -> Result<TranslationUnit, HlslCompileError> {
@@ -703,6 +741,14 @@ impl<'a> Parser<'a> {
                             }
                             TokKind::Ident(s) if s == "const" => {
                                 is_const = true;
+                                self.pos += 1;
+                            }
+                            TokKind::Ident(s)
+                                if matches!(
+                                    s.as_str(),
+                                    "globallycoherent" | "precise" | "volatile" | "coherent"
+                                ) =>
+                            {
                                 self.pos += 1;
                             }
                             _ => break,
@@ -744,13 +790,31 @@ impl<'a> Parser<'a> {
                             span,
                         }));
                     } else {
-                        let array_len = self.parse_optional_array_dim()?;
+                        let dims = self.parse_optional_array_dims()?;
+                        let (ty, array_len) = if dims.len() > 1 {
+                            (Self::wrap_array_dims(ty, &dims[1..]), Some(dims[0]))
+                        } else {
+                            (ty, dims.first().copied())
+                        };
                         let init = if self.eat(&TokKind::Eq) {
                             Some(self.parse_var_init_expr()?)
                         } else {
                             None
                         };
                         self.expect(&TokKind::Semi, "`;`")?;
+                        if is_const
+                            && array_len.is_none()
+                            && matches!(
+                                ty,
+                                Ty::Scalar(ScalarTy::Int | ScalarTy::Uint | ScalarTy::Bool)
+                            )
+                        {
+                            if let Some(ref ie) = init {
+                                if let Some(v) = eval_const_i64_with(ie, &self.const_ints) {
+                                    self.const_ints.insert(name.clone(), v);
+                                }
+                            }
+                        }
                         decls.push(TopDecl::GlobalVar(GlobalVarDecl {
                             ty,
                             name,
@@ -773,12 +837,8 @@ impl<'a> Parser<'a> {
         let base_ty = self.parse_type()?;
         loop {
             let (alias_name, _) = self.expect_ident("typedef alias name")?;
-            let array_len = self.parse_optional_array_dim()?;
-            let resolved = if let Some(len) = array_len {
-                Ty::Array(Box::new(base_ty.clone()), len)
-            } else {
-                base_ty.clone()
-            };
+            let dims = self.parse_optional_array_dims()?;
+            let resolved = Self::wrap_array_dims(base_ty.clone(), &dims);
             self.typedefs.insert(alias_name, resolved);
             if !self.eat(&TokKind::Comma) {
                 break;
@@ -835,7 +895,12 @@ impl<'a> Parser<'a> {
             }
             let ty = self.parse_type()?;
             let (name, span) = self.expect_ident("field name")?;
-            let array_len = self.parse_optional_array_dim()?;
+            let dims = self.parse_optional_array_dims()?;
+            let (ty, array_len) = if dims.len() > 1 {
+                (Self::wrap_array_dims(ty, &dims[1..]), Some(dims[0]))
+            } else {
+                (ty, dims.first().copied())
+            };
             let semantic = self.parse_optional_semantic()?;
             self.expect(&TokKind::Semi, "`;`")?;
             fields.push(FieldDecl {
@@ -944,7 +1009,18 @@ impl<'a> Parser<'a> {
             if let TokKind::Ident(s) = &tok.kind {
                 if matches!(
                     s.as_str(),
-                    "const" | "static" | "row_major" | "column_major" | "uniform" | "groupshared"
+                    "const"
+                        | "static"
+                        | "row_major"
+                        | "column_major"
+                        | "uniform"
+                        | "groupshared"
+                        | "precise"
+                        | "volatile"
+                        | "coherent"
+                        | "globallycoherent"
+                        | "unorm"
+                        | "snorm"
                 ) {
                     idx += 1;
                     continue;
@@ -979,7 +1055,13 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let (name, span) = self.expect_ident("variable name")?;
-            let array_len = self.parse_optional_array_dim()?;
+            let dims = self.parse_optional_array_dims()?;
+            let array_len = dims.first().copied();
+            let inner_dims = if dims.len() > 1 {
+                dims[1..].to_vec()
+            } else {
+                Vec::new()
+            };
             let init = if self.eat(&TokKind::Eq) {
                 Some(self.parse_var_init_expr()?)
             } else {
@@ -988,6 +1070,7 @@ impl<'a> Parser<'a> {
             items.push(VarInitItem {
                 name,
                 array_len,
+                inner_dims,
                 init,
                 span,
             });
@@ -1142,9 +1225,14 @@ impl<'a> Parser<'a> {
                         TokKind::Ident(c) if c == "case" => {
                             self.pos += 1;
                             let ce = self.parse_expr()?;
-                            let val = eval_const_i64(&ce).ok_or_else(|| {
-                                self.err(ce.span, "X3000", "switch case must be constant integer")
-                            })?;
+                            let val =
+                                eval_const_i64_with(&ce, &self.const_ints).ok_or_else(|| {
+                                    self.err(
+                                        ce.span,
+                                        "X3000",
+                                        "switch case must be constant integer",
+                                    )
+                                })?;
                             self.expect(&TokKind::Colon, "`:`")?;
                             Some(val)
                         }
@@ -1435,8 +1523,19 @@ impl<'a> Parser<'a> {
             self.pos = saved;
             return Ok(None);
         }
-        if let Ok(ty) = self.parse_type() {
-            if self.eat(&TokKind::RParen) {
+        if let Ok(base_ty) = self.parse_type() {
+            let mut dims = Vec::new();
+            let mut dims_ok = true;
+            while matches!(self.cur().kind, TokKind::LBracket) {
+                if let Ok(Some(len)) = self.parse_optional_array_dim() {
+                    dims.push(len);
+                } else {
+                    dims_ok = false;
+                    break;
+                }
+            }
+            if dims_ok && self.eat(&TokKind::RParen) {
+                let ty = Self::wrap_array_dims(base_ty, &dims);
                 let expr = self.parse_unary()?;
                 return Ok(Some(Expr::new(ExprKind::Cast(ty, Box::new(expr)), span)));
             }
@@ -1567,15 +1666,23 @@ impl<'a> Parser<'a> {
 }
 
 pub(crate) fn eval_const_i64(expr: &Expr) -> Option<i64> {
+    let empty = BTreeMap::new();
+    eval_const_i64_with(expr, &empty)
+}
+
+pub(crate) fn eval_const_i64_with(expr: &Expr, const_ints: &BTreeMap<String, i64>) -> Option<i64> {
     match &expr.kind {
         ExprKind::IntLit(v) => Some(*v),
         ExprKind::UintLit(v) => Some(*v as i64),
         ExprKind::BoolLit(b) => Some(i64::from(*b)),
-        ExprKind::Unary(UnaryOp::Neg, a) => eval_const_i64(a)?.checked_neg(),
-        ExprKind::Unary(UnaryOp::Pos, a) => eval_const_i64(a),
+        ExprKind::Ident(name) => const_ints.get(name).copied(),
+        ExprKind::Cast(_, inner) => eval_const_i64_with(inner, const_ints),
+        ExprKind::Unary(UnaryOp::Neg, a) => eval_const_i64_with(a, const_ints)?.checked_neg(),
+        ExprKind::Unary(UnaryOp::Pos, a) => eval_const_i64_with(a, const_ints),
+        ExprKind::Unary(UnaryOp::BitNot, a) => Some(!eval_const_i64_with(a, const_ints)?),
         ExprKind::Binary(op, a, b) => {
-            let l = eval_const_i64(a)?;
-            let r = eval_const_i64(b)?;
+            let l = eval_const_i64_with(a, const_ints)?;
+            let r = eval_const_i64_with(b, const_ints)?;
             match op {
                 BinaryOp::Add => Some(l.wrapping_add(r)),
                 BinaryOp::Sub => Some(l.wrapping_sub(r)),
@@ -1584,6 +1691,9 @@ pub(crate) fn eval_const_i64(expr: &Expr) -> Option<i64> {
                 BinaryOp::Rem if r != 0 => Some(l.wrapping_rem(r)),
                 BinaryOp::Shl => Some(l.wrapping_shl((r as u32) & 63)),
                 BinaryOp::Shr => Some(l.wrapping_shr((r as u32) & 63)),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitXor => Some(l ^ r),
                 _ => None,
             }
         }
@@ -1603,6 +1713,7 @@ pub(crate) fn parse_hlsl(
         pos: 0,
         struct_names: BTreeSet::new(),
         typedefs: BTreeMap::new(),
+        const_ints: BTreeMap::new(),
         default_row_major,
         depth: 0,
     };

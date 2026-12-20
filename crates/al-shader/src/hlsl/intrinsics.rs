@@ -3258,29 +3258,13 @@ fn emit_interlocked(
     args: &[Expr],
     span: Span,
 ) -> Result<Val, HlslCompileError> {
-    let is_cmp_store = name == "InterlockedCompareStore";
-    let is_cmp_exch = name == "InterlockedCompareExchange";
-    let is_exch = name == "InterlockedExchange";
-    let has_orig = if is_cmp_store {
-        expect_arg_count(l, name, args, 3, span)?;
-        false
-    } else if is_cmp_exch {
-        expect_arg_count(l, name, args, 4, span)?;
-        true
-    } else if is_exch {
-        expect_arg_count(l, name, args, 3, span)?;
-        true
-    } else {
-        if args.len() != 2 && args.len() != 3 {
-            return Err(l.err(
-                span,
-                "X3013",
-                format!("`{name}` expects 2 or 3 argument(s), got {}", args.len()),
-            ));
-        }
-        args.len() == 3
-    };
-
+    if args.is_empty() {
+        return Err(l.err(
+            span,
+            "X3013",
+            format!("`{name}` expects destination argument"),
+        ));
+    }
     let dest_lv = l.resolve_lvalue(&args[0])?;
     let (res_op, addr_reg, free_addr, elem_ty) = match dest_lv {
         super::lower::LValue::StructBuf {
@@ -3327,6 +3311,54 @@ fn emit_interlocked(
             ));
         }
     };
+    emit_interlocked_op(
+        l,
+        name,
+        res_op,
+        addr_reg,
+        free_addr,
+        elem_ty,
+        &args[1..],
+        span,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_interlocked_op(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    res_op: Op,
+    addr_reg: u32,
+    free_addr: bool,
+    elem_ty: Ty,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let is_cmp_store = name == "InterlockedCompareStore";
+    let is_cmp_exch = name == "InterlockedCompareExchange";
+    let is_exch = name == "InterlockedExchange";
+    let has_orig = if is_cmp_store {
+        expect_arg_count(l, name, args, 2, span)?;
+        false
+    } else if is_cmp_exch {
+        expect_arg_count(l, name, args, 3, span)?;
+        true
+    } else if is_exch {
+        expect_arg_count(l, name, args, 2, span)?;
+        true
+    } else {
+        if args.len() != 1 && args.len() != 2 {
+            return Err(l.err(
+                span,
+                "X3013",
+                format!(
+                    "`{name}` expects 2 or 3 argument(s), got {}",
+                    args.len() + 1
+                ),
+            ));
+        }
+        args.len() == 2
+    };
 
     let is_signed = elem_ty.scalar_kind() == Some(ScalarTy::Int);
     let val_ty = if is_signed {
@@ -3334,13 +3366,13 @@ fn emit_interlocked(
     } else {
         Ty::Scalar(ScalarTy::Uint)
     };
-    let v0_raw = l.eval_expr(&args[1])?;
-    let v0 = l.cast_val(&v0_raw, &val_ty, args[1].span)?;
+    let v0_raw = l.eval_expr(&args[0])?;
+    let v0 = l.cast_val(&v0_raw, &val_ty, args[0].span)?;
     l.free_val(&v0_raw);
 
     let v1_opt = if is_cmp_store || is_cmp_exch {
-        let v1_raw = l.eval_expr(&args[2])?;
-        let v1 = l.cast_val(&v1_raw, &val_ty, args[2].span)?;
+        let v1_raw = l.eval_expr(&args[1])?;
+        let v1 = l.cast_val(&v1_raw, &val_ty, args[1].span)?;
         l.free_val(&v1_raw);
         Some(v1)
     } else {
@@ -3388,7 +3420,7 @@ fn emit_interlocked(
                 ],
             );
         }
-        let orig_idx = if is_cmp_exch { 3 } else { 2 };
+        let orig_idx = if is_cmp_exch { 2 } else { 1 };
         let orig_lv = l.resolve_lvalue(&args[orig_idx])?;
         let orig_val = Val {
             ty: val_ty,
@@ -4451,6 +4483,42 @@ pub(crate) fn eval_method_call(
                     },
                     None,
                     args,
+                    span,
+                );
+            }
+            if rw
+                && matches!(
+                    method,
+                    "InterlockedAdd"
+                        | "InterlockedAnd"
+                        | "InterlockedOr"
+                        | "InterlockedXor"
+                        | "InterlockedMin"
+                        | "InterlockedMax"
+                        | "InterlockedExchange"
+                        | "InterlockedCompareStore"
+                        | "InterlockedCompareExchange"
+                )
+            {
+                if args.is_empty() {
+                    return Err(l.err(
+                        span,
+                        "X3013",
+                        format!("`RWByteAddressBuffer.{method}` expects byte address argument"),
+                    ));
+                }
+                let addr = l.eval_expr(&args[0])?;
+                let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&addr);
+                let res_op = l.op_u_dst(t_sym_id, t_slot, 0x1);
+                return emit_interlocked_op(
+                    l,
+                    method,
+                    res_op,
+                    addr_u.regs[0],
+                    true,
+                    Ty::Scalar(ScalarTy::Uint),
+                    &args[1..],
                     span,
                 );
             }

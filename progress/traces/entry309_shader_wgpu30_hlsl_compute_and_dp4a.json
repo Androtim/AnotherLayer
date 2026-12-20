@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "entry": 309,
+  "date": "2026-12-20",
+  "mode": "cpu_only",
+  "branch": "entry309-shader-wgpu30-hlsl-compute-and-dp4a",
+  "base_commit": "5e225cf",
+  "title": "Fix Naga/wgpu 30 HLSL compute array zero-value casts, RWByteAddressBuffer atomics, and vector indexing; harden DXIL SM 6.4/6.6 dp4a/dot2AddHalf/pack4x8/unpack4x8",
+  "scope": "crates/al-shader/** and progress/traces/entry309_shader_wgpu30_hlsl_compute_and_dp4a.json only (zero external crates, zero Cargo.lock changes, zero al-hle/al-rhi edits)",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modules_modified": [
+    "crates/al-shader/src/hlsl/ast.rs",
+    "crates/al-shader/src/hlsl/parser.rs",
+    "crates/al-shader/src/hlsl/lower.rs",
+    "crates/al-shader/src/hlsl/intrinsics.rs",
+    "crates/al-shader/src/hlsl/mod.rs",
+    "crates/al-shader/src/dxil.rs",
+    "crates/al-shader/src/dxil_mesh_sm66_tests.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry309_shader_wgpu30_hlsl_compute_and_dp4a.json"
+  ],
+  "changes": {
+    "hlsl_wgpu30_naga_compute_parser_and_lowering": [
+      "parser.rs (try_parse_cast): parsed 1D and multi-dimensional array cast suffixes such as (float[4])0, (uint[4])0, (MyPair[2])0, and (float[2][3])0 so Naga zero-value array casts no longer backtrack into parenthesized index expressions and fail with X3000: expected ';', found 'IntLit(0)' (spotted on fashioncraft.exe VBD + OGC compute(128,30)).",
+      "ast.rs, parser.rs, lower.rs: added multi-dimensional array dimension parsing (parse_optional_array_dims, wrap_array_dims, VarInitItem::inner_dims) across globals, locals, for-init declarations, struct/cbuffer fields, and typedefs.",
+      "parser.rs: tracked top-level static const/const scalar integer definitions in const_ints and added eval_const_i64_with (supporting identifiers, casts, bitwise &, |, ^, ~) for array dimensions, array casts, [numthreads(...)], and switch cases.",
+      "parser.rs: accepted globallycoherent, precise, volatile, coherent, unorm, and snorm qualifiers in type/global/local parsing (keeping globallycoherent resources as TopDecl::Resource) and recognized min10float/min12int/min16int/min16uint vector/matrix type names.",
+      "lower.rs: added scalar groupshared TGSM read/write/atomic support in eval_expr and resolve_lvalue, and added constant + dynamic vector component indexing (vec[i] / mat[r][c]) in eval_index.",
+      "intrinsics.rs: factored emit_interlocked_op and wired RWByteAddressBuffer InterlockedAdd, InterlockedAnd, InterlockedOr, InterlockedXor, InterlockedMin, InterlockedMax, InterlockedExchange, InterlockedCompareStore, and InterlockedCompareExchange into the existing SM5 raw UAV atomic lowering path (and kept read-only ByteAddressBuffer returning X3020)."
+    ],
+    "dxil_sm66_dp4a_dot2_half_and_pack_unpack_audit": [
+      "Confirmed Dot2AddHalf (162), Dot4AddI8Packed (163), Dot4AddU8Packed (164), Unpack4x8 (219), and Pack4x8 (220) already lower to portable pure core SPIR-V 1.5 bitwise unpack + multiply-accumulate with zero optional dot-product extensions.",
+      "dxil.rs (resolve_val_scalar): sign-extended sub-32-bit LlvmConstant::Int values (such as negative i16 constants) when widening to signed t_i32 so Pack4x8 UClamp/SClamp clamp negative i16 inputs accurately to 0 / [-128, 127].",
+      "dxil.rs (resolve_val_scalar): fixed HalfBits fallback to call ensure_f16_type() instead of const_f16_global() when self.t_f16 was uninitialized.",
+      "dxil.rs (DXOP_UNPACK_4X8): respected 16-bit return element types (dx.types.fouri16 and <4 x i16>) by enabling Int16 and narrowing extracted lanes with OpSConvert / OpUConvert."
+    ]
+  },
+  "new_tests": [
+    "hlsl::tests::entry309_wgpu30_naga_compute_array_zero_cast_and_rw_bab_atomics_compile",
+    "dxil::tests::mesh_sm66_tests::entry309_dp4a_dot2_half_pack4x8_unpack4x8_i16_and_signed_const_edge_cases"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_al_shader_all_targets_deny_warnings": "PASS",
+    "wsl_al_shader_unit_tests_passed": 251,
+    "wsl_al_shader_unit_tests_failed": 0,
+    "wsl_al_shader_fuzz_tests_passed": 11,
+    "wsl_al_shader_fuzz_tests_failed": 0
+  }
+}

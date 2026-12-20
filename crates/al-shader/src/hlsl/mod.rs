@@ -1650,4 +1650,156 @@ mod tests {
             "expected X3000 for non-resource arg, got: {err}"
         );
     }
+
+    #[test]
+    fn entry309_wgpu30_naga_compute_array_zero_cast_and_rw_bab_atomics_compile() {
+        // Mirrors Naga / wgpu 30 compute shader idioms:
+        // - array zero-value casts `(float[4])0`, `(uint[4])0`, `(MyPair[2])0`, `(float[2][3])0`
+        //   (previously failed with X3000: expected `;`, found `IntLit(0)` on fashioncraft.exe)
+        // - static const integer sizing groupshared arrays and [numthreads(...)]
+        // - scalar and array groupshared variables + barriers
+        // - globallycoherent RWByteAddressBuffer Load/Store/Interlocked*
+        // - bit intrinsics (firstbithigh, firstbitlow, countbits, reversebits)
+        // - precise / unorm / snorm qualifiers
+        let src = r#"
+            static const uint BLOCK_X = 64u;
+            static const uint PAIR_COUNT = 2u;
+
+            struct MyPair {
+                uint a;
+                float b;
+            };
+
+            struct Params {
+                uint count;
+                uint flags;
+                uint2 pad;
+            };
+
+            ConstantBuffer<Params> params : register(b0, space0);
+            globallycoherent RWByteAddressBuffer state_buf : register(u0, space0);
+            ByteAddressBuffer ro_buf : register(t0, space0);
+            Texture2D<unorm float4> unorm_tex : register(t1, space0);
+            groupshared uint s_scratch[BLOCK_X];
+            groupshared uint s_total;
+            groupshared float s_tile[2][3];
+
+            MyPair make_zero_pair(uint seed) {
+                uint local_arr[4] = (uint[4])0;
+                float f_arr[4] = (float[4])0;
+                float2x2 mat_z = (float2x2)0;
+                MyPair pairs[PAIR_COUNT] = (MyPair[PAIR_COUNT])0;
+                float nested[2][3] = (float[2][3])0;
+                local_arr = (uint[4])0;
+                f_arr[0] = nested[1][2] + mat_z[0][0];
+                pairs[0].a = seed + local_arr[0];
+                pairs[0].b = f_arr[0];
+                return pairs[0];
+            }
+
+            [numthreads(BLOCK_X, 1, 1)]
+            void cs_main(
+                uint3 gid : SV_GroupID,
+                uint3 gtid : SV_GroupThreadID,
+                uint3 dtid : SV_DispatchThreadID,
+                uint gidx : SV_GroupIndex
+            ) {
+                if (gidx == 0u) {
+                    s_total = 0u;
+                }
+                s_scratch[gidx] = ro_buf.Load(dtid.x * 4u);
+                GroupMemoryBarrierWithGroupSync();
+
+                precise uint bits = s_scratch[gidx];
+                uint pop = countbits(bits);
+                uint rev = reversebits(bits);
+                uint lo = firstbitlow(bits);
+                uint hi = firstbithigh(bits);
+                uint tag = (pop ^ rev ^ lo ^ hi) + uint(unorm_tex.Load(int3(0, 0, 0)).x * 255.0f);
+
+                uint prev = 0u;
+                InterlockedAdd(s_total, tag, prev);
+                AllMemoryBarrierWithGroupSync();
+
+                uint byte_off = (dtid.x & 63u) * 16u;
+                uint old_v = 0u;
+                state_buf.InterlockedAdd(byte_off, tag);
+                state_buf.InterlockedAdd(byte_off, s_total, old_v);
+                state_buf.InterlockedOr(byte_off + 4u, prev, old_v);
+                state_buf.InterlockedMin(byte_off + 4u, old_v, prev);
+                state_buf.InterlockedMax(byte_off + 4u, prev, old_v);
+                state_buf.InterlockedExchange(byte_off + 8u, tag, old_v);
+                state_buf.InterlockedCompareExchange(byte_off + 8u, tag, old_v, prev);
+                state_buf.InterlockedCompareStore(byte_off + 12u, 0u, params.count + params.flags);
+                DeviceMemoryBarrierWithGroupSync();
+
+                MyPair p = make_zero_pair(prev + gid.x + gtid.x);
+                uint4 loaded4 = state_buf.Load4(byte_off);
+                uint2 loaded2 = state_buf.Load2(byte_off);
+                state_buf.Store(byte_off, loaded4.x + p.a);
+                state_buf.Store2(byte_off + 4u, loaded2);
+                state_buf.Store4(byte_off, uint4(p.a, asuint(p.b), s_total, loaded4.w));
+            }
+        "#;
+        let compiled = compile_and_validate_spirv(src, "cs_main", "cs_5_1", &[]);
+        assert!(compiled
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::dxbc::DxbcBindingKind::StructuredUav));
+        assert!(compiled
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::dxbc::DxbcBindingKind::StructuredSrv));
+        assert!(compiled
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::dxbc::DxbcBindingKind::TextureSrv));
+
+        // Verify SPIR-V contains OpAtomicIAdd (234), OpAtomicOr (241), OpAtomicUMin (237),
+        // OpAtomicUMax (239), OpAtomicExchange (229), OpAtomicCompareExchange (230),
+        // and OpControlBarrier (224).
+        let ops: Vec<u16> = {
+            let mut v = Vec::new();
+            let mut i = 5usize;
+            while i < compiled.spirv.words.len() {
+                let hdr = compiled.spirv.words[i];
+                let wc = (hdr >> 16) as usize;
+                v.push((hdr & 0xFFFF) as u16);
+                i += wc.max(1);
+            }
+            v
+        };
+        assert!(ops.contains(&224), "expected OpControlBarrier");
+        assert!(ops.contains(&234), "expected OpAtomicIAdd");
+        assert!(ops.contains(&241), "expected OpAtomicOr");
+        assert!(ops.contains(&237), "expected OpAtomicUMin");
+        assert!(ops.contains(&239), "expected OpAtomicUMax");
+        assert!(ops.contains(&229), "expected OpAtomicExchange");
+        assert!(ops.contains(&230), "expected OpAtomicCompareExchange");
+
+        // Read-only ByteAddressBuffer must reject InterlockedAdd with X3020.
+        let ro_atomic = r#"
+            ByteAddressBuffer ro_buf : register(t0, space0);
+            [numthreads(1, 1, 1)]
+            void cs_main() {
+                uint old_v = 0u;
+                ro_buf.InterlockedAdd(0u, 1u, old_v);
+            }
+        "#;
+        let err = compile_hlsl_to_dxbc(
+            ro_atomic,
+            &HlslCompileOptions {
+                source_name: "ro_bab_atomic.hlsl",
+                entry_point: "cs_main",
+                target: "cs_5_1",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("X3020"),
+            "expected X3020 for InterlockedAdd on read-only ByteAddressBuffer, got: {err}"
+        );
+    }
 }

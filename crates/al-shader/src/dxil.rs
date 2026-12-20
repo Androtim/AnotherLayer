@@ -6437,17 +6437,25 @@ impl<'a> DxilSpirvCtx<'a> {
                             let c16 = self.const_u16_global(*iv as u16);
                             self.bitcast_to(spv_ty, c16, self.t_u16.unwrap())
                         } else {
-                            let cu = self.const_u32(*iv as u32);
+                            let bits32 = match (spv_ty == self.t_i32, self.module.types.get(*ty)) {
+                                (true, Some(LlvmType::Integer(bits)))
+                                    if *bits > 0 && *bits < 32 =>
+                                {
+                                    let shift = 64 - *bits;
+                                    (((*iv) << shift) as i64 >> shift) as u32
+                                }
+                                _ => *iv as u32,
+                            };
+                            let cu = self.const_u32(bits32);
                             self.bitcast_to(spv_ty, cu, self.t_u32)
                         }
                     }
                     LlvmConstant::HalfBits(bits) => {
-                        let f16_ty = self.t_f16.unwrap_or_else(|| self.const_f16_global(*bits));
+                        let native_f16 = self.ensure_f16_type();
                         let cf16 = self.const_f16_global(*bits);
-                        if spv_ty == f16_ty || Some(spv_ty) == self.t_f16 {
+                        if spv_ty == native_f16 {
                             cf16
                         } else {
-                            let native_f16 = self.t_f16.unwrap();
                             self.bitcast_to(spv_ty, cf16, native_f16)
                         }
                     }
@@ -14888,6 +14896,30 @@ impl<'a> DxilSpirvCtx<'a> {
                     } else {
                         OP_BIT_FIELD_U_EXTRACT
                     };
+                    let ret_elem_bits = match self.module.types.get(ret_ty) {
+                        Some(LlvmType::Struct { fields, .. }) => fields
+                            .first()
+                            .and_then(|&ft| match self.module.types.get(ft) {
+                                Some(LlvmType::Integer(bits)) => Some(*bits),
+                                _ => None,
+                            })
+                            .unwrap_or(32),
+                        Some(LlvmType::Vector { elem, .. }) => match self.module.types.get(*elem) {
+                            Some(LlvmType::Integer(bits)) => *bits,
+                            _ => 32,
+                        },
+                        _ => 32,
+                    };
+                    let out_lane_ty = if ret_elem_bits == 16 {
+                        let u16_ty = self.ensure_u16_type();
+                        if is_signed {
+                            self.t_i16.unwrap_or(u16_ty)
+                        } else {
+                            u16_ty
+                        }
+                    } else {
+                        lane_ty
+                    };
                     let (pk, _) = self.resolve_val_scalar(
                         args.get(2).copied().unwrap_or(0),
                         func_values,
@@ -14903,7 +14935,23 @@ impl<'a> DxilSpirvCtx<'a> {
                             extract_op,
                             &[lane_ty, lane, pk, off, c8],
                         );
-                        lanes.push(lane);
+                        let out_lane = if out_lane_ty != lane_ty {
+                            let cvt_op = if is_signed {
+                                OP_S_CONVERT
+                            } else {
+                                OP_U_CONVERT
+                            };
+                            let narrowed = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                cvt_op,
+                                &[out_lane_ty, narrowed, lane],
+                            );
+                            narrowed
+                        } else {
+                            lane
+                        };
+                        lanes.push(out_lane);
                         self.body_ops += 1;
                     }
                     if matches!(self.module.types.get(ret_ty), Some(LlvmType::Struct { .. })) {
@@ -14911,12 +14959,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             .into_iter()
                             .map(|spv_id| DxilLoweredVal::Scalar {
                                 spv_id,
-                                spv_ty: lane_ty,
+                                spv_ty: out_lane_ty,
                             })
                             .collect();
                         self.val_map.insert(rid, DxilLoweredVal::Struct(fields));
                     } else {
-                        let v4_ty = self.vector_type(lane_ty, 4);
+                        let v4_ty = self.vector_type(out_lane_ty, 4);
                         let vec_id = self.spv.alloc();
                         SpvEmitter::inst(
                             &mut self.spv.body,

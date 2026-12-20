@@ -1426,11 +1426,13 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::VarDecl { ty, items } => {
                 for item in items {
-                    let full_ty = if let Some(len) = item.array_len {
-                        Ty::Array(Box::new(ty.clone()), len)
-                    } else {
-                        ty.clone()
-                    };
+                    let mut full_ty = ty.clone();
+                    for &len in item.inner_dims.iter().rev() {
+                        full_ty = Ty::Array(Box::new(full_ty), len);
+                    }
+                    if let Some(len) = item.array_len {
+                        full_ty = Ty::Array(Box::new(full_ty), len);
+                    }
                     if full_ty.is_handle_resource() {
                         if let Some(init_expr) = &item.init {
                             if let ExprKind::Ident(rname) = &init_expr.kind {
@@ -1509,11 +1511,13 @@ impl<'a> Lowerer<'a> {
                     }
                     ForInit::VarDecl { ty, items } => {
                         for item in items {
-                            let full_ty = if let Some(len) = item.array_len {
-                                Ty::Array(Box::new(ty.clone()), len)
-                            } else {
-                                ty.clone()
-                            };
+                            let mut full_ty = ty.clone();
+                            for &len in item.inner_dims.iter().rev() {
+                                full_ty = Ty::Array(Box::new(full_ty), len);
+                            }
+                            if let Some(len) = item.array_len {
+                                full_ty = Ty::Array(Box::new(full_ty), len);
+                            }
                             let val = if let Some(init_e) = &item.init {
                                 self.eval_init(&full_ty, init_e)?
                             } else {
@@ -1915,6 +1919,23 @@ impl<'a> Lowerer<'a> {
                 if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(name).cloned() {
                     let (sym_id, slot) = (self.cbuffers[cb_idx].sym_id, self.cbuffers[cb_idx].slot);
                     return self.load_from_cb(sym_id, slot, 0, 0, &elem_ty, expr.span);
+                }
+                if let Some(tg) = self.tgsms.get(name).cloned() {
+                    let z = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_MOV, false, false, &[Op::dst_r(z, 0x1), Op::imm1(0)]);
+                    let out = self.load_from_structured(
+                        false,
+                        true,
+                        0,
+                        tg.slot,
+                        z,
+                        0,
+                        &tg.elem_ty,
+                        expr.span,
+                    )?;
+                    self.free_regs(&[z]);
+                    return Ok(out);
                 }
                 Err(self.err(
                     expr.span,
@@ -2777,6 +2798,64 @@ impl<'a> Lowerer<'a> {
                 self.free_val(&bv);
                 Ok(copied)
             }
+            Ty::Vec(elem, n) => {
+                let lane_ty = Ty::Scalar(*elem);
+                if let Some(const_i) = eval_const_i64(idx_expr) {
+                    let lane = const_i.clamp(0, i64::from(*n) - 1) as u8;
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(bv.regs[0], [lane, lane, lane, lane]),
+                        ],
+                    );
+                    self.free_val(&bv);
+                    return Ok(Val {
+                        ty: lane_ty,
+                        regs: vec![dst],
+                    });
+                }
+                let iv = self.eval_expr(idx_expr)?;
+                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                self.free_val(&iv);
+                let dst = self.alloc_temp();
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(0)]);
+                for lane in 0..*n {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(u32::from(lane)),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(bv.regs[0], [lane, lane, lane, lane]),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                self.free_val(&iu);
+                self.free_val(&bv);
+                Ok(Val {
+                    ty: lane_ty,
+                    regs: vec![dst],
+                })
+            }
             _ => Err(self.err(span, "X3000", format!("cannot index into {:?}", bv.ty))),
         }
     }
@@ -2789,6 +2868,20 @@ impl<'a> Lowerer<'a> {
                         ty: v.ty,
                         regs: v.regs,
                         mask: None,
+                    });
+                }
+                if let Some(tg) = self.tgsms.get(name).cloned() {
+                    let z = self.alloc_temp();
+                    self.sm5
+                        .emit_body(OP_MOV, false, false, &[Op::dst_r(z, 0x1), Op::imm1(0)]);
+                    return Ok(LValue::StructBuf {
+                        is_uav: false,
+                        is_tgsm: true,
+                        sym_id: 0,
+                        slot: tg.slot,
+                        idx_reg: z,
+                        byte_off: 0,
+                        ty: tg.elem_ty,
                     });
                 }
                 Err(self.err(
@@ -4870,6 +4963,7 @@ fn subst_ident_stmt(s: &Stmt, name: &str, val: i64) -> Stmt {
                 .map(|it| VarInitItem {
                     name: it.name.clone(),
                     array_len: it.array_len,
+                    inner_dims: it.inner_dims.clone(),
                     init: it.init.as_ref().map(|e| subst_ident_expr(e, name, val)),
                     span: it.span,
                 })
@@ -4908,6 +5002,7 @@ fn subst_ident_stmt(s: &Stmt, name: &str, val: i64) -> Stmt {
                         .map(|it| VarInitItem {
                             name: it.name.clone(),
                             array_len: it.array_len,
+                            inner_dims: it.inner_dims.clone(),
                             init: it.init.as_ref().map(|e| subst_ident_expr(e, name, val)),
                             span: it.span,
                         })

@@ -1284,4 +1284,235 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
             assert!(ds_rep.execution_modes.contains(&expected_dom_mode));
         }
     }
+
+    #[test]
+    fn entry309_dp4a_dot2_half_pack4x8_unpack4x8_i16_and_signed_const_edge_cases() {
+        let mut vals = Vec::new();
+        let mut mk_c = |ty: usize, v: u64| {
+            let id = vals.len();
+            vals.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty,
+                    val: LlvmConstant::Int(v),
+                },
+            });
+            id
+        };
+        let mk_half = |vals: &mut Vec<LlvmValue>, bits: u16| {
+            let id = vals.len();
+            vals.push(LlvmValue {
+                ty: 5,
+                name: None,
+                kind: LlvmValueKind::Constant {
+                    ty: 5,
+                    val: LlvmConstant::HalfBits(bits),
+                },
+            });
+            id
+        };
+        let op_d2h = mk_c(1, u64::from(DXOP_DOT2_ADD_HALF));
+        let op_d4i = mk_c(1, u64::from(DXOP_DOT4_ADD_I8_PACKED));
+        let op_d4u = mk_c(1, u64::from(DXOP_DOT4_ADD_U8_PACKED));
+        let op_pack = mk_c(1, u64::from(DXOP_PACK_4X8));
+        let op_unpack = mk_c(1, u64::from(DXOP_UNPACK_4X8));
+        let mode_trunc = mk_c(7, 0);
+        let mode_uclamp = mk_c(7, 1);
+        let mode_sclamp = mk_c(7, 2);
+        let c_acc = mk_c(1, 0xFFFF_FFF6); // -10i32
+        let c_pa = mk_c(1, 0x80_FF_7F_01);
+        let c_pb = mk_c(1, 0x01_FE_02_80);
+        // Signed i16 constants: -16 (0xFFF0), 300 (0x012C), -200 (0xFF38), 127 (0x007F)
+        let h_neg16 = mk_c(6, 0xFFF0);
+        let h_300 = mk_c(6, 0x012C);
+        let h_neg200 = mk_c(6, 0xFF38);
+        let h_127 = mk_c(6, 0x007F);
+        let c_facc = vals.len();
+        vals.push(LlvmValue {
+            ty: 2,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 2,
+                val: LlvmConstant::FloatBits(0.25f32.to_bits()),
+            },
+        });
+        let c_h1 = mk_half(&mut vals, 0x3E00); // 1.5h
+        let c_h2 = mk_half(&mut vals, 0xC000); // -2.0h
+        let c_h3 = mk_half(&mut vals, 0x3C00); // 1.0h
+
+        let mut mk_inst = |ty: usize| {
+            let id = vals.len();
+            vals.push(LlvmValue {
+                ty,
+                name: None,
+                kind: LlvmValueKind::Inst { ty },
+            });
+            id
+        };
+        let r_d4i = mk_inst(1);
+        let r_d4u = mk_inst(1);
+        let r_d2h = mk_inst(2);
+        let r_pk_t = mk_inst(1);
+        let r_pk_u = mk_inst(1);
+        let r_pk_s = mk_inst(1);
+        let r_unp_s16 = mk_inst(8);
+        let r_unp_u16_v = mk_inst(9);
+        let r_unp_s32 = mk_inst(4);
+        let r_unp_u32_v = mk_inst(3);
+
+        let types = vec![
+            LlvmType::Void,                       // 0
+            LlvmType::Integer(32),                // 1
+            LlvmType::Float,                      // 2
+            LlvmType::Vector { len: 4, elem: 1 }, // 3: <4 x i32>
+            LlvmType::Struct {
+                // 4: dx.types.fouri32
+                name: Some("dx.types.fouri32".to_owned()),
+                fields: vec![1, 1, 1, 1],
+                is_packed: false,
+            },
+            LlvmType::Half,                       // 5
+            LlvmType::Integer(16),                // 6
+            LlvmType::Integer(8),                 // 7
+            LlvmType::Struct {
+                // 8: dx.types.fouri16
+                name: Some("dx.types.fouri16".to_owned()),
+                fields: vec![6, 6, 6, 6],
+                is_packed: false,
+            },
+            LlvmType::Vector { len: 4, elem: 6 }, // 9: <4 x i16>
+        ];
+        let mk_call =
+            |res_id: Option<usize>, ret_ty: usize, name: &str, args: Vec<usize>| {
+                IrInstruction::Call {
+                    res_id,
+                    ret_ty,
+                    callee_id: 0,
+                    callee_name: name.to_owned(),
+                    args,
+                }
+            };
+        let blk = vec![
+            mk_call(
+                Some(r_d4i),
+                1,
+                "dx.op.dot4AddPacked.i32",
+                vec![op_d4i, c_acc, c_pa, c_pb],
+            ),
+            mk_call(
+                Some(r_d4u),
+                1,
+                "dx.op.dot4AddPacked.i32",
+                vec![op_d4u, r_d4i, c_pa, c_pb],
+            ),
+            mk_call(
+                Some(r_d2h),
+                2,
+                "dx.op.dot2AddHalf.f32",
+                vec![op_d2h, c_facc, c_h1, c_h2, c_h3, c_h1],
+            ),
+            mk_call(
+                Some(r_pk_t),
+                1,
+                "dx.op.pack4x8.i16",
+                vec![op_pack, mode_trunc, h_neg16, h_300, h_neg200, h_127],
+            ),
+            mk_call(
+                Some(r_pk_u),
+                1,
+                "dx.op.pack4x8.i16",
+                vec![op_pack, mode_uclamp, h_neg16, h_300, h_neg200, h_127],
+            ),
+            mk_call(
+                Some(r_pk_s),
+                1,
+                "dx.op.pack4x8.i16",
+                vec![op_pack, mode_sclamp, h_neg16, h_300, h_neg200, h_127],
+            ),
+            mk_call(
+                Some(r_unp_s16),
+                8,
+                "dx.op.unpack4x8.i16",
+                vec![op_unpack, mode_uclamp, r_pk_s],
+            ),
+            mk_call(
+                Some(r_unp_u16_v),
+                9,
+                "dx.op.unpack4x8.v4i16",
+                vec![op_unpack, mode_trunc, r_pk_u],
+            ),
+            mk_call(
+                Some(r_unp_s32),
+                4,
+                "dx.op.unpack4x8.i32",
+                vec![op_unpack, mode_uclamp, r_pk_t],
+            ),
+            mk_call(
+                Some(r_unp_u32_v),
+                3,
+                "dx.op.unpack4x8.v4i32",
+                vec![op_unpack, mode_trunc, r_pk_t],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = ParsedDxilModule {
+            stage: ShaderStage::Compute,
+            sm_major: 6,
+            sm_minor: 6,
+            workgroup_size: [1, 1, 1],
+            gs_state: None,
+            hs_state: None,
+            ds_state: None,
+            ms_state: None,
+            as_state: None,
+            types,
+            module_values: Vec::new(),
+            metadata: Vec::new(),
+            named_metadata: BTreeMap::new(),
+            resources: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prim_outputs: Vec::new(),
+            patch_constant_function: None,
+            entry_function: Some(ParsedFunction {
+                fn_val_id: 0,
+                name: "main".to_owned(),
+                fn_ty: 0,
+                values: vals,
+                blocks: vec![blk],
+            }),
+        };
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func)
+            .expect("lower dp4a + dot2half f16 + i16 pack/unpack");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SM 6.6 dp4a/pack/unpack i16 SPIR-V");
+        let insts = decode_spv_insts(&words);
+
+        // Must remain 100% portable core SPIR-V with zero dot-product extensions.
+        assert!(!insts.iter().any(|(op, _)| *op == 10));
+        // Signed i16 constants (-16 = 0xFFFF_FFF0, -200 = 0xFFFF_FF38) must be sign-extended
+        // before UClamp/SClamp so they clamp to 0 / -16 / -128 instead of +255 / +127.
+        let const_u32: Vec<u32> = insts
+            .iter()
+            .filter(|(op, ops)| *op == 43 && ops.len() == 3)
+            .map(|(_, ops)| ops[2])
+            .collect();
+        assert!(
+            const_u32.contains(&0xFFFF_FFF0),
+            "expected sign-extended -16i32 constant for i16 pack4x8 clamping"
+        );
+        assert!(
+            const_u32.contains(&0xFFFF_FF38),
+            "expected sign-extended -200i32 constant for i16 pack4x8 clamping"
+        );
+        // Unpack4x8 returning fouri16 / <4 x i16> must emit OpSConvert (114) and OpUConvert (113).
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 114).count(), 4);
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 113).count(), 4);
+        // Dot2AddHalf with HalfBits constants must emit OpFConvert (115) for each half operand.
+        assert_eq!(insts.iter().filter(|(op, _)| *op == 115).count(), 4);
+        let _ = (r_d4u, r_d2h, r_unp_s16, r_unp_u16_v, r_unp_s32, r_unp_u32_v);
+    }
 }
