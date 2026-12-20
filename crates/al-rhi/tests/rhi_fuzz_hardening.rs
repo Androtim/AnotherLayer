@@ -692,3 +692,341 @@ fn tiling_allocator_and_render_graph_overflow_and_mutation_fuzz() {
         start.elapsed()
     );
 }
+
+#[test]
+fn entry337_root_sig_push_const_descriptor_and_dynamic_state_fuzz_2400_cases() {
+    use al_rhi::cmd_translate::{
+        preclamp_indirect_compute_args_cpu, preclamp_indirect_draw_args_cpu, DispatchIndirectArgs,
+        IndirectComputeBounds, IndirectDrawBounds,
+    };
+    use al_rhi::d3d12_vk_exec::{
+        d3d12_patch_topology_control_points, d3d12_shading_rate_combiner_to_vk,
+        d3d12_shading_rate_enum_to_size, d3d12_shading_rate_to_vk_extent,
+        map_sbt_region_to_vk_aligned, pack_sbt_buffer, resolve_tessellation_patch_control_points,
+        SbtAlignment, SbtRecord,
+    };
+    use al_rhi::{
+        DrawIndexedIndirectArgs, RootSpillRing, INLINE_SPILL_PREFIX_BYTES,
+        INLINE_SPILL_PREFIX_DWORDS, PUSH_CONSTANT_BUDGET_BYTES, PUSH_CONSTANT_BUDGET_DWORDS,
+        ROOT_SPILL_ALIGN_BYTES, ROOT_SPILL_FLAG_ACTIVE,
+    };
+
+    let start = Instant::now();
+    let mut rng = SplitMix64::new(0x0337_F005_DEAD_CAFE);
+
+    // 1. Push-constant ranges & RootSpillRing BDA overflow fuzzing (600 cases).
+    let edge_caps = [0u64, 1, 15, 16, 255, 256, 260, 512, 1024, 4096, u64::MAX];
+    let edge_bases = [0u64, 1, 4, 8, 15, 16, 0x1000, 0xFFFF_FFFF_FFFF_FFF0];
+    for case in 0..600usize {
+        if case < 150 {
+            let base = if case % 2 == 0 {
+                edge_bases[rng.next_usize(edge_bases.len())]
+            } else {
+                rng.next_u64()
+            };
+            let cap = if case % 3 == 0 {
+                edge_caps[rng.next_usize(edge_caps.len())]
+            } else {
+                rng.next_u64()
+            };
+            let res = RootSpillRing::new(base, cap);
+            let valid = base != 0
+                && base % ROOT_SPILL_ALIGN_BYTES == 0
+                && cap >= 256
+                && cap % ROOT_SPILL_ALIGN_BYTES == 0
+                && cap <= 64 * 1024 * 1024;
+            if valid {
+                assert!(
+                    res.is_ok(),
+                    "expected valid ring for base={base:#x} cap={cap}"
+                );
+            } else if base == 0
+                || base % ROOT_SPILL_ALIGN_BYTES != 0
+                || cap < 256
+                || cap % ROOT_SPILL_ALIGN_BYTES != 0
+            {
+                assert!(
+                    res.is_err(),
+                    "expected invalid ring error for base={base:#x} cap={cap}"
+                );
+            }
+            continue;
+        }
+
+        let cap = [256u64, 320, 512, 1024][case % 4];
+        let base = 0x0000_0001_0000_0000u64 + ((case as u64) * 16);
+        let mut ring = RootSpillRing::new(base, cap).expect("valid RootSpillRing");
+        let dword_counts = [
+            0usize,
+            1,
+            16,
+            27,
+            INLINE_SPILL_PREFIX_DWORDS,
+            31,
+            PUSH_CONSTANT_BUDGET_DWORDS,
+            PUSH_CONSTANT_BUDGET_DWORDS + 1,
+            40,
+            64,
+            96,
+            160,
+            320,
+        ];
+        let n_dw = if case % 3 == 0 {
+            dword_counts[rng.next_usize(dword_counts.len())]
+        } else {
+            rng.next_usize(180)
+        };
+        let payload: Vec<u32> = (0..n_dw).map(|_| rng.next_u32()).collect();
+        let alloc = ring.allocate_and_stage(&payload);
+        if n_dw <= PUSH_CONSTANT_BUDGET_DWORDS {
+            let a = alloc.expect("inline push-constant fast path must succeed");
+            assert!(!a.is_spilled);
+            assert_eq!(a.spill_bda_addr, 0);
+            assert_eq!(a.spill_dword_count, 0);
+            assert_eq!(a.flags, 0);
+            assert_eq!(a.inline_bytes, n_dw * 4);
+            assert!(a.inline_bytes <= PUSH_CONSTANT_BUDGET_BYTES);
+            for (i, &dw) in payload.iter().enumerate() {
+                let got =
+                    u32::from_le_bytes(a.push_constant_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                assert_eq!(got, dw);
+            }
+        } else {
+            let overflow_len = (n_dw - INLINE_SPILL_PREFIX_DWORDS) as u64;
+            let raw_bytes = overflow_len * 4;
+            let aligned_bytes = (raw_bytes + 15) & !15;
+            if aligned_bytes > cap {
+                assert!(
+                    alloc.is_err(),
+                    "oversized spill {aligned_bytes} > {cap} must fail cleanly"
+                );
+            } else {
+                let a = alloc.expect("bounded spill must succeed");
+                assert!(a.is_spilled);
+                assert_eq!(a.flags, ROOT_SPILL_FLAG_ACTIVE);
+                assert_eq!(a.inline_bytes, INLINE_SPILL_PREFIX_BYTES);
+                assert_eq!(a.spill_dword_count as u64, overflow_len);
+                assert_eq!(a.spill_bda_addr % ROOT_SPILL_ALIGN_BYTES, 0);
+                assert!(a.spill_bda_addr >= base && a.spill_bda_addr + aligned_bytes <= base + cap);
+                for (i, &dw) in payload[..INLINE_SPILL_PREFIX_DWORDS].iter().enumerate() {
+                    let got = u32::from_le_bytes(
+                        a.push_constant_bytes[i * 4..i * 4 + 4].try_into().unwrap(),
+                    );
+                    assert_eq!(got, dw);
+                }
+                let shadow = ring.shadow_bytes();
+                let ring_off = a.ring_offset.expect("spilled allocation has ring_offset") as usize;
+                for (i, &dw) in payload[INLINE_SPILL_PREFIX_DWORDS..].iter().enumerate() {
+                    let got = u32::from_le_bytes(
+                        shadow[ring_off + i * 4..ring_off + i * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    assert_eq!(got, dw);
+                }
+            }
+        }
+    }
+
+    // 2. Descriptor-table binding bounds & SPIR-V declared-binding validation (600 cases).
+    let storage_classes = [0u32, 2, 12, 1, 3, 7, 11, u32::MAX];
+    for case in 0..600usize {
+        let var_count = 1 + rng.next_usize(6);
+        let mut spv = vec![0x0723_0203u32, 0x0001_0500, 0, 128, 0];
+        let mut declared = Vec::new();
+        let mut desc_vars: Vec<(u32, u32)> = Vec::new();
+        for v in 0..var_count {
+            let var_id = 10 + v as u32;
+            let set = match rng.next_usize(5) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => u32::MAX,
+                _ => 0,
+            };
+            let binding = match rng.next_usize(5) {
+                0 => v as u32,
+                1 => 80 + (v as u32 % 4),
+                2 => 100 + v as u32,
+                3 => u32::MAX,
+                _ => rng.next_u32() % 512,
+            };
+            let sc = storage_classes[rng.next_usize(storage_classes.len())];
+            // OpDecorate var_id Binding binding
+            spv.push(spv_op(4, 71));
+            spv.push(var_id);
+            spv.push(33);
+            spv.push(binding);
+            // OpDecorate var_id DescriptorSet set
+            spv.push(spv_op(4, 71));
+            spv.push(var_id);
+            spv.push(34);
+            spv.push(set);
+            // OpVariable
+            spv.push(spv_op(4, 59));
+            spv.push(1);
+            spv.push(var_id);
+            spv.push(sc);
+
+            if matches!(sc, 0 | 2 | 12) {
+                desc_vars.push((set, binding));
+            }
+            if rng.next_usize(3) != 0 {
+                declared.push(D3d12ExecShaderBindingSpec {
+                    kind: (rng.next_u32() % 16),
+                    register: rng.next_u32() % 32,
+                    space: rng.next_u32() % 4,
+                    spirv_binding: binding,
+                });
+            }
+        }
+        let expect_err = desc_vars.iter().any(|&(set, binding)| {
+            set != 0 || !declared.iter().any(|d| d.spirv_binding == binding)
+        });
+        // Randomly corrupt word count on a few cases to verify zero-panic bailout.
+        if case % 29 == 0 {
+            let cut = 5 + rng.next_usize(spv.len().saturating_sub(5).max(1));
+            spv.truncate(cut);
+            let _ = validate_spirv_declared_bindings("cs", case as u64, &spv, &declared);
+        } else {
+            let res = validate_spirv_declared_bindings("cs", case as u64, &spv, &declared);
+            if expect_err {
+                assert!(
+                    res.is_err(),
+                    "case {case}: expected missing/non-zero-set descriptor binding error"
+                );
+            } else {
+                assert!(
+                    res.is_ok(),
+                    "case {case}: expected valid declared bindings, got {res:?}"
+                );
+            }
+        }
+    }
+
+    // 3. RT descriptor/SBT table alignment, stride, and overflow bounds (600 cases).
+    for case in 0..600usize {
+        let h_size = [0u32, 16, 32, 64, 128, u32::MAX][rng.next_usize(6)];
+        let h_align = [0u32, 1, 16, 32, 64, u32::MAX][rng.next_usize(6)];
+        let b_align = [0u32, 1, 32, 64, 128, u32::MAX][rng.next_usize(6)];
+        let align = SbtAlignment::from_adapter_props(h_size, h_align, b_align);
+        let base_addr = if case % 5 == 0 {
+            u64::MAX - (rng.next_u64() % 128)
+        } else {
+            rng.next_u64() & !63u64
+        };
+        let offset = rng.next_u64();
+        let stride = rng.next_u64() % 512;
+        let count = rng.next_u64() % 64;
+        let _ =
+            map_sbt_region_to_vk_aligned(base_addr, offset, stride, count, align, case % 2 == 0);
+        if case % 4 == 0 && h_size <= 64 && h_align <= 64 && b_align <= 128 {
+            let handle = vec![0xAAu8; h_size.min(64) as usize];
+            let rec = SbtRecord::handle_only(&handle);
+            let miss = if rng.next_usize(2) == 0 {
+                vec![rec]
+            } else {
+                Vec::new()
+            };
+            let hits = if rng.next_usize(2) == 0 {
+                vec![rec]
+            } else {
+                Vec::new()
+            };
+            let _ = pack_sbt_buffer(align, rec, &miss, &hits, &[]);
+        }
+    }
+
+    // 4. Dynamic state & indirect draw/compute bounds pre-clamping (600 cases).
+    for case in 0..600usize {
+        let rate = if case % 2 == 0 {
+            rng.next_u32() % 20
+        } else {
+            rng.next_u32()
+        };
+        let (rw, rh) = d3d12_shading_rate_enum_to_size(rate);
+        let max_w = 1u32 << (rng.next_usize(3));
+        let max_h = 1u32 << (rng.next_usize(3));
+        let (ew, eh) = d3d12_shading_rate_to_vk_extent(rw, rh, [max_w, max_h]);
+        assert!(ew >= 1 && ew <= max_w && eh >= 1 && eh <= max_h);
+        let comb =
+            d3d12_shading_rate_combiner_to_vk(rng.next_u32() % 8, case % 3 != 0, case % 5 != 0);
+        assert!(comb <= 4);
+        let topo = if case % 2 == 0 {
+            rng.next_u32() % 70
+        } else {
+            rng.next_u32()
+        };
+        let cps = d3d12_patch_topology_control_points(topo);
+        if let Some(c) = cps {
+            assert!((1..=32).contains(&c));
+        }
+        let eff_cp = resolve_tessellation_patch_control_points(
+            rng.next_u32() % 40,
+            topo,
+            1 + (rng.next_u32() % 40),
+        );
+        assert!((1..=32).contains(&eff_cp));
+
+        let draw_count = rng.next_usize(8);
+        let raw_draws: Vec<DrawIndexedIndirectArgs> = (0..draw_count)
+            .map(|_| DrawIndexedIndirectArgs {
+                index_count: rng.next_u32(),
+                instance_count: rng.next_u32(),
+                first_index: rng.next_u32(),
+                vertex_offset: rng.next_u32() as i32,
+                first_instance: rng.next_u32(),
+            })
+            .collect();
+        let draw_bounds = IndirectDrawBounds {
+            max_index_count: rng.next_u32(),
+            max_vertex_count: rng.next_u32(),
+            max_instance_count: rng.next_u32(),
+            max_draw_count: rng.next_u32() % 16,
+        };
+        let (clamped_draws, drep) =
+            preclamp_indirect_draw_args_cpu(&raw_draws, rng.next_u32(), draw_bounds);
+        assert_eq!(clamped_draws.len(), drep.total_entries as usize);
+        assert_eq!(
+            drep.clamped_entries + drep.passed_entries,
+            drep.total_entries
+        );
+        for d in &clamped_draws {
+            if d.index_count > 0 {
+                assert!(d.first_index <= draw_bounds.max_index_count);
+                assert!(d.index_count <= draw_bounds.max_index_count - d.first_index);
+                assert!(d.instance_count <= draw_bounds.max_instance_count);
+            }
+        }
+
+        let disp_count = rng.next_usize(8);
+        let raw_disps: Vec<DispatchIndirectArgs> = (0..disp_count)
+            .map(|_| DispatchIndirectArgs {
+                x: rng.next_u32(),
+                y: rng.next_u32(),
+                z: rng.next_u32(),
+            })
+            .collect();
+        let comp_bounds = IndirectComputeBounds::from_device_and_cap(
+            [rng.next_u32(), rng.next_u32(), rng.next_u32()],
+            [rng.next_u32(), rng.next_u32(), rng.next_u32()],
+        );
+        let (clamped_disps, crep) = preclamp_indirect_compute_args_cpu(&raw_disps, comp_bounds);
+        assert_eq!(clamped_disps.len(), crep.total_dispatches as usize);
+        assert_eq!(
+            crep.clamped_dispatches + crep.passed_dispatches,
+            crep.total_dispatches
+        );
+        for d in &clamped_disps {
+            assert!(d.x <= comp_bounds.max_work_group_count[0]);
+            assert!(d.y <= comp_bounds.max_work_group_count[1]);
+            assert!(d.z <= comp_bounds.max_work_group_count[2]);
+        }
+    }
+
+    assert!(
+        start.elapsed().as_secs_f64() < HANG_GUARD_SECS,
+        "entry337 root/descriptor/dynamic-state fuzz exceeded {HANG_GUARD_SECS}s: {:?}",
+        start.elapsed()
+    );
+}

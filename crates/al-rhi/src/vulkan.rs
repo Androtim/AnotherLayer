@@ -3347,6 +3347,8 @@ impl VulkanDevice {
         vk12_enable.p_next = (&raw mut vk13_enable).cast();
         vk12_enable.descriptor_indexing =
             VkBool32::from(adapter_info.capabilities.descriptor_indexing);
+        vk12_enable.shader_uniform_buffer_array_non_uniform_indexing =
+            vk12_avail.shader_uniform_buffer_array_non_uniform_indexing;
         vk12_enable.shader_sampled_image_array_non_uniform_indexing =
             vk12_avail.shader_sampled_image_array_non_uniform_indexing;
         vk12_enable.shader_storage_buffer_array_non_uniform_indexing =

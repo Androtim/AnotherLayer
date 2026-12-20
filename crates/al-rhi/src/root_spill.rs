@@ -37,6 +37,8 @@ pub const ROOT_SPILL_ALIGN_BYTES: u64 = 16;
 pub const ROOT_SPILL_FLAG_ACTIVE: u32 = 1;
 /// Default bounded BDA staging ring capacity (`64 KiB`).
 pub const DEFAULT_ROOT_SPILL_RING_BYTES: u64 = 64 * 1024;
+/// Upper safety cap for a single BDA staging ring allocation (`64 MiB`).
+pub const MAX_ROOT_SPILL_RING_BYTES: u64 = 64 * 1024 * 1024;
 
 const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 0x0002_0000;
 const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: VkFlags = 0x0000_0002;
@@ -121,11 +123,13 @@ impl RootSpillRing {
                 ),
             ));
         }
-        if capacity_bytes < 256 || (capacity_bytes % ROOT_SPILL_ALIGN_BYTES) != 0 {
+        if !(256..=MAX_ROOT_SPILL_RING_BYTES).contains(&capacity_bytes)
+            || (capacity_bytes % ROOT_SPILL_ALIGN_BYTES) != 0
+        {
             return Err(AlError::invalid_input(
                 "rhi::root_spill",
                 format!(
-                    "BDA ring capacity {capacity_bytes} must be >= 256 and a multiple of {ROOT_SPILL_ALIGN_BYTES}"
+                    "BDA ring capacity {capacity_bytes} must be in [256, {MAX_ROOT_SPILL_RING_BYTES}] and a multiple of {ROOT_SPILL_ALIGN_BYTES}"
                 ),
             ));
         }

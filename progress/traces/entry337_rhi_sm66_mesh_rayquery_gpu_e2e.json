@@ -1,0 +1,98 @@
+{
+  "entry": 337,
+  "milestone": "Phase 2",
+  "title": "Live GPU E2E tests for SM 6.6 bindless, Mesh SV_CullPrimitive (PerPrimitiveEXT), DXR 1.1 RayQuery (spv_opt ON), RootSpillRing/non-uniform descriptor fixes, and 2,400 fuzz cases",
+  "branch": "entry337-rhi-sm66-mesh-rayquery-gpu-e2e",
+  "base_commit": "019bc57",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry337_rhi_sm66_mesh_rayquery_gpu_e2e.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-rhi/src/root_spill.rs",
+      "area": "Push-Constant / BDA Root-Argument Spill Ring",
+      "issue": "RootSpillRing::new checked only the minimum capacity (256 B) and alignment without an upper bound, causing an immediate OOM abort (STATUS_STACK_BUFFER_OVERRUN) when fuzzed with huge capacity_bytes values.",
+      "fix": "Added MAX_ROOT_SPILL_RING_BYTES (64 MiB) and validated capacity_bytes with (256..=MAX_ROOT_SPILL_RING_BYTES).contains(&capacity_bytes), returning AlError::invalid_input cleanly."
+    },
+    {
+      "file": "crates/al-rhi/src/vulkan.rs",
+      "area": "Vulkan 1.2 Descriptor Indexing Features",
+      "issue": "vk12_enable did not enable shader_uniform_buffer_array_non_uniform_indexing from vk12_avail even though sampled image, storage buffer, and storage image non-uniform indexing were enabled.",
+      "fix": "Enabled vk12_enable.shader_uniform_buffer_array_non_uniform_indexing = vk12_avail.shader_uniform_buffer_array_non_uniform_indexing during device creation."
+    }
+  ],
+  "driver_findings": [
+    {
+      "adapter": "Mesa Lavapipe (llvmpipe LLVM 21.1.8, Mesa 26.0.8, 8-lane warp)",
+      "area": "SM 6.6 Bindless CBuffer GetDimensions (OpArrayLength)",
+      "observation": "With identical SPIR-V 1.5 carrying OpDecorate NonUniform, NVIDIA RTX 4060 Ti returns exact per-lane divergent buffer byte sizes [256, 512, 256, 512], whereas Mesa 26.0.8 llvmpipe returns lane 0's size for all active lanes ([256, 256, 256, 256], and [512, 512, 512, 512] when slots 0 and 1 are swapped). Re-verified even after adding NonUniform decorations to both the OpAccessChain index and OpArrayLength result. Test asserts exact divergent sizes on non-llvmpipe hardware and verifies live lane-0 byte size on llvmpipe while keeping all Phi/NonUniform sampling and StorageImage atomic assertions identical on both."
+    },
+    {
+      "adapter": "Mesa Lavapipe (llvmpipe LLVM 21.1.8, Mesa 26.0.8, 8-lane warp)",
+      "area": "DXR 1.1 RayQuery Committed* Getters",
+      "observation": "Calling Committed* intersection getters on miss rays (committed_status == 0) is undefined behavior in Vulkan/DXR; RTX 4060 Ti returned harmless values while llvmpipe SIGSEGV'd in its JIT thread. Guarding Committed* queries inside a hit branch (status == 1) with Phi merge makes RayQuery pass cleanly with exact hit/miss and barycentric readback on both adapters."
+    }
+  ],
+  "new_tests_and_fuzz": {
+    "gpu_e2e_file": "crates/al-rhi/tests/entry337_sm66_mesh_rayquery_gpu_e2e.rs",
+    "gpu_e2e_tests": [
+      "entry337_sm66_bindless_select_nonuniform_cbuf_dims_and_storage_img_atomic_live",
+      "entry337_mesh_shader_cull_primitive_per_primitive_ext_live",
+      "entry337_dxr11_ray_query_getters_spv_opt_live"
+    ],
+    "fuzz_file": "crates/al-rhi/tests/rhi_fuzz_hardening.rs",
+    "fuzz_test": "entry337_root_sig_push_const_descriptor_and_dynamic_state_fuzz_2400_cases",
+    "new_deterministic_fuzz_cases": 2400,
+    "fuzz_breakdown": {
+      "push_constant_and_root_spill_ring": 600,
+      "descriptor_table_binding_and_spirv_validation": 600,
+      "rt_sbt_region_alignment_and_packing": 600,
+      "dynamic_state_vrs_tessellation_and_indirect_preclamp": 600
+    }
+  },
+  "verification": {
+    "windows_rtx_4060_ti_32_lane": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "target_dir": "D:\\AnotherLayer-cache\\target-rhi",
+      "al_rhi_lib_unit_passed": 292,
+      "al_gpu_probe_bin_passed": 18,
+      "al_rhi_integration_passed": 79,
+      "total_passed": 389,
+      "total_failed": 0,
+      "total_ignored": 0,
+      "entry337_readbacks": {
+        "sm66_atomic_texel": 10,
+        "sm66_old_vals": [0, 1, 3, 6],
+        "sm66_cbuf_dims_bytes": [256, 512, 256, 512],
+        "mesh_left_visible_rgba": [255, 64, 32, 255],
+        "mesh_right_culled_rgba": [16, 32, 64, 255],
+        "ray_query_rays": "4 rays (2 hits with exact t=2.0, bary=(0.25,0.125) and (0.1,0.5), instanceCustomIndex=42, prim=0; 2 misses)"
+      }
+    },
+    "wsl_mesa_lavapipe_8_lane": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits) / Mesa 26.0.8",
+      "target_dir": "/tmp/al-wsl-rhi",
+      "entry337_e2e_passed": 3,
+      "entry337_e2e_failed": 0,
+      "duration_secs": 0.15,
+      "entry337_readbacks": {
+        "sm66_atomic_texel": 10,
+        "sm66_old_vals": [0, 1, 3, 6],
+        "sm66_cbuf_dims_bytes": [256, 256, 256, 256],
+        "mesh_left_visible_rgba": [255, 64, 32, 255],
+        "mesh_right_culled_rgba": [16, 32, 64, 255],
+        "ray_query_rays": "4 rays (2 hits with exact t=2.0, bary=(0.25,0.125) and (0.1,0.5), instanceCustomIndex=42, prim=0; 2 misses)"
+      }
+    },
+    "commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-rhi",
+      "wsl cargo test -p al-rhi --test entry337_sm66_mesh_rayquery_gpu_e2e -- --nocapture",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes."
+  }
+}
