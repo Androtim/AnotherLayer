@@ -652,6 +652,26 @@ impl D3d12VkExecutor {
         ),
         AlError,
     > {
+        let (outcome, cap, metrics, _wait) =
+            self.present_swapchain_with_sync(swapchain_id, backbuffer_res_id, capture_rgba8, 0)?;
+        Ok((outcome, cap, metrics))
+    }
+
+    pub fn present_swapchain_with_sync(
+        &mut self,
+        swapchain_id: u64,
+        backbuffer_res_id: u64,
+        capture_rgba8: bool,
+        sync_interval: u32,
+    ) -> Result<
+        (
+            SwapchainPresentOutcome,
+            Option<CapturedSwapchainRgba8>,
+            LiveSwapchainMetrics,
+            std::time::Duration,
+        ),
+        AlError,
+    > {
         if backbuffer_res_id != 0 {
             let gfx_qf = self.vk_dev.graphics_queue_family();
             let cur_layout = self.images.get(&backbuffer_res_id).and_then(|img| {
@@ -737,8 +757,13 @@ impl D3d12VkExecutor {
             )
         })?;
         let (outcome, cap) = sc.present_vk_image(&self.vk_dev, src, capture_rgba8)?;
+        let sync_wait = if outcome == SwapchainPresentOutcome::Minimized {
+            std::time::Duration::ZERO
+        } else {
+            sc.compute_sync_interval_wait(sync_interval)
+        };
         let metrics = sc.metrics();
-        Ok((outcome, cap, metrics))
+        Ok((outcome, cap, metrics, sync_wait))
     }
 
     #[must_use]

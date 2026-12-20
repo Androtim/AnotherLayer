@@ -10022,6 +10022,12 @@ unsafe fn dxgi_swapchain_present_impl(
     // Wait for prior Direct queue submissions outside `vk_exec.lock()` so a concurrent
     // async-compute thread calling `CommandQueue::Signal` cannot deadlock on `vk_exec.lock()`.
     wait_exec_queue_lockfree(&obj.bridge, D3d12ExecQueueKind::Direct);
+    const DXGI_PRESENT_TEST: u32 = 0x0000_0001;
+    let effective_sync_interval = if (flags & DXGI_PRESENT_TEST) != 0 {
+        0
+    } else {
+        sync_interval.min(4)
+    };
     let live_res = {
         let mut vk_guard = obj
             .bridge
@@ -10029,16 +10035,20 @@ unsafe fn dxgi_swapchain_present_impl(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(exec) = vk_guard.as_mut() {
-            Some(
-                exec.0
-                    .present_swapchain(obj.id, presented_bb_res_id, want_capture),
-            )
+            Some(exec.0.present_swapchain_with_sync(
+                obj.id,
+                presented_bb_res_id,
+                want_capture,
+                effective_sync_interval,
+            ))
         } else {
             None
         }
     };
+    let mut pending_sync_wait = std::time::Duration::ZERO;
     match live_res {
-        Some(Ok((outcome, cap, metrics))) => {
+        Some(Ok((outcome, cap, metrics, sync_wait))) => {
+            pending_sync_wait = sync_wait;
             if let Some(pixels) = cap {
                 if want_explicit_capture {
                     *obj.bridge
@@ -10157,6 +10167,8 @@ unsafe fn dxgi_swapchain_present_impl(
             .is_some_and(|max_p| global_present_idx == max_p);
     if should_auto_close {
         post_wm_close_to_hwnd(hwnd);
+    } else if !pending_sync_wait.is_zero() {
+        std::thread::sleep(pending_sync_wait);
     }
     S_OK
 }

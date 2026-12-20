@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "entry": 368,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "wsl_lavapipe_wayland",
+  "branch": "entry368-d3d11-tic80-clear-only-rootcause",
+  "base_commit": "73db393",
+  "title": "D3D11/DXGI Root-Cause Fix: Honor Present(sync_interval) Vblank Pacing on Mailbox/Lavapipe Swapchains (Unblocking TIC-80 v1.4.1 Live Console Render)",
+  "summary": "Reproduced TIC-80 v1.4.1 (MIT, C + D3D11) live on Linux Wayland under WSL Lavapipe and traced its complete D3D11 call sequence and uploaded GPU payloads. Confirmed that TIC-80's D3D11 pipeline (CreateTexture2D 256x144 RGBA8 dynamic, CreateBuffer 64B VB + 48B CB, CreateVertexShader/CreatePixelShader DXBC -> SPIR-V, CreateInputLayout, Map(WRITE_DISCARD)/Unmap, ClearRenderTargetView, ClearDepthStencilView, UpdateSubresource, and Draw(4, 0) triangle strip) was rendering accurately end-to-end. Pinpointed the exact root cause of Entry #365's VISUAL_REJECT_CLEAR_ONLY at frame 30: IDXGISwapChain3::Present(sync_interval, flags) in crates/al-hle/src/d3d12_com.rs dropped sync_interval without forwarding it to D3d12VkExecutor / LiveVkSwapchain, and LiveVkSwapchain defaulted to VK_PRESENT_MODE_MAILBOX_KHR which does not block on vblank on WSLg Wayland / Lavapipe. Consequently, TIC-80's Present(1, 0) calls spun uncapped at ~325-400 FPS (~2.5-3.0 ms/frame), executing 30 frames in ~75 ms instead of ~500 ms; because TIC-80 drives its 60 Hz boot sequence from QueryPerformanceCounter wall-clock time, its own CPU framebuffer remained solid #1a1c2c during the initial ~350 ms power-on pause. Implemented general lock-free DXGI sync_interval vblank pacing (60 Hz = 16.666667 ms per interval, clamped to 0..=4 per DXGI spec, bypassed for sync_interval=0 or DXGI_PRESENT_TEST, and zero extra wait when hardware FIFO already blocked for >= 1 interval) in LiveVkSwapchain::compute_sync_interval_wait, D3d12VkExecutor::present_swapchain_with_sync, and dxgi_swapchain_present_impl. Re-verified unmodified TIC-80 v1.4.1 live on Linux Wayland: at --max-frames 30 (wall=892.70 ms, 31 presents) it now displays its retro red-and-yellow striped boot animation, and at --max-frames 150 (wall=2887.78 ms, 151 presents instead of 1201 uncapped frames) it renders the crisp full rainbow TIC-80 v1.4.1 console banner and interactive prompt.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "modules_modified": [
+    "crates/al-rhi/src/wsi_presenter.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-hle/src/d3d12_com.rs"
+  ],
+  "modules_added": [
+    "progress/traces/entry368_d3d11_tic80_clear_only_rootcause.json"
+  ],
+  "root_cause": {
+    "symptom_in_entry_365": "TIC-80 v1.4.1 ran with 0 unresolved imports, compiled its shaders (pso_compiled=1), called Map/Unmap/UpdateSubresource + Draw, and presented 31 frames on Linux Wayland, yet frame 2 and frame 30 captures showed only solid #1a1c2c (VISUAL_REJECT_CLEAR_ONLY).",
+    "traced_d3d11_sequence": [
+      "D3D11CreateDeviceAndSwapChain (1024x576 DXGI_FORMAT_B8G8R8A8_UNORM + D32_FLOAT DSV)",
+      "CreateTexture2D (256x144 DXGI_FORMAT_R8G8B8A8_UNORM dynamic) + CreateShaderResourceView + CreateSamplerState",
+      "CreateBuffer (64 B quad VB, 48 B CB) + CreateVertexShader + CreatePixelShader + CreateInputLayout (TEXCOORD0/TEXCOORD1) + RS/DS/Blend states",
+      "Per frame: Map(WRITE_DISCARD) -> Unmap -> ClearRenderTargetView([0.1, 0.11, 0.17, 1.0]) -> ClearDepthStencilView(1.0, 0) -> UpdateSubresource(CB) -> Draw(4, 0) TRIANGLESTRIP -> IDXGISwapChain::Present(sync_interval=1, flags=0)"
+    ],
+    "exact_diagnosis": "Live payload inspection showed that TIC-80's own 147,456-byte CPU texture buffer uploaded via Map/Unmap contained only #1a1c2c pixels during the first ~350 ms of wall-clock time because TIC-80 steps its 60 Hz boot animation from QueryPerformanceCounter. Because dxgi_swapchain_present_impl ignored sync_interval=1 and LiveVkSwapchain ran VK_PRESENT_MODE_MAILBOX_KHR without vblank pacing, Present(1, 0) spun uncapped at ~325-400 FPS, so 30 presents elapsed in ~75 ms instead of 500 ms (and 1,201 uncapped presents were needed to reach the console prompt instead of ~150)."
+  },
+  "fix": {
+    "wsi_presenter": "Added last_sync_present_at: Option<Instant> and LiveVkSwapchain::compute_sync_interval_wait(&mut self, sync_interval: u32) -> Duration (backed by deterministic compute_sync_interval_wait_at) using 16.666667 ms (60 Hz) per interval clamped to 1..=4. Returns Duration::ZERO when sync_interval == 0 or when hardware FIFO already blocked for >= target interval.",
+    "d3d12_vk_exec": "Added D3d12VkExecutor::present_swapchain_with_sync returning (SwapchainPresentOutcome, Option<CapturedSwapchainRgba8>, LiveSwapchainMetrics, Duration), keeping present_swapchain backwards-compatible with sync_interval = 0.",
+    "d3d12_com": "Updated dxgi_swapchain_present_impl to forward effective_sync_interval (0 when DXGI_PRESENT_TEST flag is set, else sync_interval.min(4)) to present_swapchain_with_sync and sleep the returned duration outside vk_exec.lock() (skipping sleep on final auto-close frame)."
+  },
+  "live_verified_tic80": {
+    "app": "tic80.exe",
+    "repo": "https://github.com/nesbox/TIC-80",
+    "version": "v1.4.1",
+    "spdx_license": "MIT",
+    "language": "C",
+    "stack": "D3D11 (DXBC -> SPIR-V -> Vulkan 1.4 -> LinuxWayland)",
+    "gpu": "llvmpipe (LLVM 21.1.8, 256 bits) (1.4.335)",
+    "wsi_platform": "LinuxWayland",
+    "headless_fallback": false,
+    "resolution": "1024x576",
+    "unresolved_imports": 0,
+    "pso_compiled": 1,
+    "live_com_leaked": 0,
+    "exit_code": 0,
+    "before_fix_frame_3": {
+      "presented": 4,
+      "wall_ms": 475.35,
+      "capture_sha256": "885009b9d48be47f9db7e094c7ee8667e9b99f45a3d98b18f40885613bcb1b9e",
+      "visual_audit": "Solid #1a1c2c (identical to Entry #365 sha256; CPU upload buffer had only 1 unique RGBA color because < 350 ms elapsed after init)."
+    },
+    "after_fix_frame_30": {
+      "presented": 31,
+      "wall_ms": 892.70,
+      "capture_sha256": "8be885fe8fa0dc3528537c1fbbe36ab7b4825b9a4c00884dda69218a06380876",
+      "visual_audit": "PASS (inspected via read_file): Crisp retro red-and-yellow vertical boot stripes centered inside the #1a1c2c border at 60 Hz pacing."
+    },
+    "after_fix_frame_150": {
+      "presented": 151,
+      "wall_ms": 2887.78,
+      "capture_sha256": "24165b1fefd551d46014795893c7053c2829163e973c45a72d66c8fa5372f15d",
+      "visual_audit": "PASS (inspected via read_file): Crisp full rainbow TIC-80 tiny computer v1.4.1 (b3dbd59) banner, https://tic80.com (C) 2017-2026, 'hello! type help for help', and '>' console prompt on #1a1c2c background."
+    }
+  },
+  "verification": {
+    "regression_test": "al_rhi::wsi_presenter::tests::live_vk_swapchain_sync_interval_vblank_pacing",
+    "regression_test_backend": "WSL Lavapipe (llvmpipe)",
+    "cargo_fmt_check": "pass",
+    "cargo_clippy": "pass",
+    "temp_downloads_and_pngs_deleted": true
+  }
+}

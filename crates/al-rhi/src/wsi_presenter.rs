@@ -79,7 +79,12 @@ use std::mem::size_of;
 use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Standard 60 Hz display vertical-blank period in nanoseconds (`16.666667 ms`),
+/// used to pace DXGI `Present(sync_interval, flags)` when Vulkan present modes
+/// (such as `MAILBOX` or headless/software Lavapipe) do not block on hardware vblank.
+const DXGI_VBLANK_PERIOD_NS: u64 = 16_666_667;
 
 /// Number of frames kept in flight simultaneously by the Vulkan swapchain loop (`3`).
 pub const SWAPCHAIN_FRAMES_IN_FLIGHT: usize = 3;
@@ -9159,6 +9164,7 @@ pub struct LiveVkSwapchain {
     zero_extent_resize_survivals: u64,
     blit_count: u64,
     graphics_fallback_count: u64,
+    last_sync_present_at: Option<Instant>,
     cleaned_up: bool,
 }
 
@@ -9372,6 +9378,7 @@ impl LiveVkSwapchain {
             zero_extent_resize_survivals: 0,
             blit_count: 0,
             graphics_fallback_count: 0,
+            last_sync_present_at: None,
             cleaned_up: false,
         })
     }
@@ -10614,6 +10621,49 @@ impl LiveVkSwapchain {
         ))
     }
 
+    /// Computes the remaining DXGI `Present(sync_interval, flags)` vblank wait duration
+    /// and advances the swapchain's pacing anchor.
+    ///
+    /// Per DXGI semantics:
+    /// - `sync_interval == 0` disables vblank pacing and returns `Duration::ZERO`.
+    /// - `sync_interval` in `1..=4` synchronizes to `sync_interval` 60 Hz vblanks
+    ///   (`16.666667 ms` per interval).
+    /// - If the underlying Vulkan present already blocked for at least the target
+    ///   interval (for example hardware `VK_PRESENT_MODE_FIFO_KHR`), the remaining wait
+    ///   is `Duration::ZERO`, avoiding double-waiting.
+    ///
+    /// Callers holding a mutex around `LiveVkSwapchain` should drop the lock before
+    /// sleeping for the returned duration.
+    pub fn compute_sync_interval_wait(&mut self, sync_interval: u32) -> Duration {
+        self.compute_sync_interval_wait_at(sync_interval, Instant::now())
+    }
+
+    fn compute_sync_interval_wait_at(&mut self, sync_interval: u32, now: Instant) -> Duration {
+        if sync_interval == 0 {
+            self.last_sync_present_at = None;
+            return Duration::ZERO;
+        }
+        let intervals = u64::from(sync_interval.min(4));
+        let target = Duration::from_nanos(DXGI_VBLANK_PERIOD_NS.saturating_mul(intervals));
+        match self.last_sync_present_at {
+            None => {
+                self.last_sync_present_at = Some(now);
+                Duration::ZERO
+            }
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed < target {
+                    let wait = target - elapsed;
+                    self.last_sync_present_at = Some(now + wait);
+                    wait
+                } else {
+                    self.last_sync_present_at = Some(now);
+                    Duration::ZERO
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn metrics(&self) -> LiveSwapchainMetrics {
         LiveSwapchainMetrics {
@@ -11104,6 +11154,68 @@ mod tests {
                 .map(|c| (c.1, c.2)),
             Some((320, 180))
         );
+        live.destroy();
+    }
+
+    #[test]
+    fn live_vk_swapchain_sync_interval_vblank_pacing() {
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut live = LiveVkSwapchain::create(
+            &vk_dev,
+            &LiveSwapchainConfig {
+                target: SwapchainSurfaceTarget::ExternalWin32Hwnd(0xDEAD_BEEF_3680),
+                width: 128,
+                height: 72,
+                buffer_count: 3,
+                preferred_present_mode: PresentMode::Mailbox,
+            },
+        )
+        .expect("create headless swapchain for sync_interval test");
+
+        let t0 = Instant::now();
+        let one_vblank = Duration::from_nanos(DXGI_VBLANK_PERIOD_NS);
+
+        // sync_interval == 0 is uncapped and returns zero wait.
+        assert_eq!(live.compute_sync_interval_wait_at(0, t0), Duration::ZERO);
+
+        // First paced present establishes the vblank anchor with zero wait.
+        assert_eq!(live.compute_sync_interval_wait_at(1, t0), Duration::ZERO);
+
+        // Fast Mailbox/Lavapipe present (2 ms elapsed) sleeps the remaining ~14.67 ms.
+        let t1 = t0 + Duration::from_millis(2);
+        let w1 = live.compute_sync_interval_wait_at(1, t1);
+        assert_eq!(w1, one_vblank - Duration::from_millis(2));
+
+        // Hardware FIFO present that already blocked >= 1 vblank sleeps 0 ns (no double-wait).
+        let t2 = t0 + one_vblank + Duration::from_millis(18);
+        assert_eq!(live.compute_sync_interval_wait_at(1, t2), Duration::ZERO);
+
+        // sync_interval == 2 targets 2 vblanks (~33.33 ms); > 4 clamps to 4 vblanks.
+        let t3 = t2 + Duration::from_millis(3);
+        assert_eq!(
+            live.compute_sync_interval_wait_at(2, t3),
+            Duration::from_nanos(DXGI_VBLANK_PERIOD_NS * 2) - Duration::from_millis(3)
+        );
+        let anchor3 = t2 + Duration::from_nanos(DXGI_VBLANK_PERIOD_NS * 2);
+        let t4 = anchor3 + Duration::from_millis(5);
+        assert_eq!(
+            live.compute_sync_interval_wait_at(9, t4),
+            Duration::from_nanos(DXGI_VBLANK_PERIOD_NS * 4) - Duration::from_millis(5)
+        );
+
+        // Switching back to sync_interval == 0 clears the anchor.
+        assert_eq!(
+            live.compute_sync_interval_wait_at(0, t4 + Duration::from_millis(1)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            live.compute_sync_interval_wait_at(1, t4 + Duration::from_millis(2)),
+            Duration::ZERO
+        );
+
         live.destroy();
     }
 }
