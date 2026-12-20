@@ -892,7 +892,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokKind::Lt, "`<`")?;
                 let elem = self.parse_type()?;
                 self.expect(&TokKind::Comma, "`,`")?;
-                let n_expr = self.parse_expr()?;
+                let n_expr = self.parse_add()?;
                 let n = eval_const_i64_with(&n_expr, &self.const_ints)
                     .unwrap_or(4)
                     .clamp(1, 4) as u8;
@@ -904,9 +904,9 @@ impl<'a> Parser<'a> {
                 self.expect(&TokKind::Lt, "`<`")?;
                 let elem = self.parse_type()?;
                 self.expect(&TokKind::Comma, "`,`")?;
-                let r_e = self.parse_expr()?;
+                let r_e = self.parse_add()?;
                 self.expect(&TokKind::Comma, "`,`")?;
-                let c_e = self.parse_expr()?;
+                let c_e = self.parse_add()?;
                 self.expect(&TokKind::Gt, "`>`")?;
                 let r = eval_const_i64_with(&r_e, &self.const_ints)
                     .unwrap_or(4)
@@ -2310,6 +2310,8 @@ impl<'a> Parser<'a> {
         if let TokKind::Ident(s) = &self.cur().kind {
             if matches!(s.as_str(), "row_major" | "column_major" | "const")
                 || self.is_type_keyword(s)
+                || (matches!(s.as_str(), "vector" | "matrix")
+                    && matches!(self.peek_at(1).kind, TokKind::Lt))
             {
                 is_type = true;
             }
@@ -2463,6 +2465,18 @@ impl<'a> Parser<'a> {
                 Ok(Expr::new(ExprKind::BoolLit(false), tok.span))
             }
             TokKind::Ident(s) => {
+                if matches!(s.as_str(), "vector" | "matrix")
+                    && matches!(self.peek_at(1).kind, TokKind::Lt)
+                {
+                    let saved = self.pos;
+                    if let Ok(ty) = self.parse_type() {
+                        if matches!(self.cur().kind, TokKind::LParen) {
+                            let args = self.parse_arg_list()?;
+                            return Ok(Expr::new(ExprKind::Construct(ty, args), tok.span));
+                        }
+                    }
+                    self.pos = saved;
+                }
                 if let Some(ty) =
                     parse_builtin_type_name(&s).or_else(|| self.typedefs.get(&s).cloned())
                 {

@@ -170,6 +170,14 @@ pub(crate) fn sm5_res_ret_info(elem_ty: &Ty, norm: NormKind) -> (u32, u32) {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct EntryOutParam {
+    pub name: String,
+    #[allow(dead_code)]
+    pub ty: Ty,
+    pub fields: Vec<SigField>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct SigField {
     ty: Ty,
     semantic: Semantic,
@@ -231,6 +239,7 @@ pub(crate) struct Lowerer<'a> {
     scopes: Vec<BTreeMap<String, Val>>,
     resource_scopes: Vec<BTreeMap<String, String>>,
     pub entry_outputs: Vec<SigField>,
+    pub entry_out_params: Vec<EntryOutParam>,
     pub entry_ret_ty: Ty,
     /// Maps `(param_name, field_path)` of entry-point PS inputs to `(v_reg, mask, ty)` for `EvaluateAttribute*`.
     pub entry_input_regs: BTreeMap<(String, Vec<String>), (u32, u8, Ty)>,
@@ -1142,6 +1151,7 @@ impl<'a> Lowerer<'a> {
             scopes: vec![BTreeMap::new()],
             resource_scopes: vec![BTreeMap::new()],
             entry_outputs: Vec::new(),
+            entry_out_params: Vec::new(),
             entry_ret_ty: Ty::Scalar(ScalarTy::Void),
             entry_input_regs: BTreeMap::new(),
             compute_sys_regs: BTreeMap::new(),
@@ -1305,14 +1315,15 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Ty::Array(elem_ty, len) => {
-                let is_clip_or_cull = sem.is_some_and(|s| {
+                let is_indexed_sv = sem.is_some_and(|s| {
                     s.name.eq_ignore_ascii_case("SV_ClipDistance")
                         || s.name.eq_ignore_ascii_case("SV_CullDistance")
+                        || s.name.eq_ignore_ascii_case("SV_Target")
                 });
                 for i in 0..*len {
                     let mut p = path.clone();
                     p.push(i.to_string());
-                    let elem_sem = if is_clip_or_cull {
+                    let elem_sem = if is_indexed_sv {
                         sem.map(|s| Semantic {
                             name: s.name.clone(),
                             index: s.index.saturating_add(i as u32),
@@ -1345,6 +1356,10 @@ impl<'a> Lowerer<'a> {
                 let is_regless_sv = matches!(sysval, 65..=69);
                 let reg = if is_regless_sv {
                     u32::MAX
+                } else if sysval == 64 {
+                    let r = sem.index;
+                    *next_reg = (*next_reg).max(r + 1);
+                    r
                 } else {
                     let r = *next_reg;
                     *next_reg += 1;
@@ -3685,6 +3700,7 @@ impl<'a> Lowerer<'a> {
                     self.emit_return_value_writes(&ev, *span)?;
                     self.free_val(&ev);
                 }
+                self.emit_entry_out_param_writes(*span)?;
                 self.sm5.emit_body(OP_RET, false, false, &[]);
                 Ok(())
             }
@@ -3717,12 +3733,12 @@ impl<'a> Lowerer<'a> {
         Some((cur_ty, cur_reg))
     }
 
-    pub fn emit_return_value_writes(
+    fn emit_val_to_sig_fields(
         &mut self,
         ev: &Val,
+        outputs: &[SigField],
         span: Span,
     ) -> Result<(), HlslCompileError> {
-        let outputs = self.entry_outputs.clone();
         if outputs.len() == 1 && outputs[0].path.is_empty() {
             let out_f = &outputs[0];
             let cv = self.cast_val(ev, &out_f.ty, span)?;
@@ -3737,7 +3753,7 @@ impl<'a> Lowerer<'a> {
             return Ok(());
         }
         if matches!(&ev.ty, Ty::Struct(_) | Ty::Array(_, _)) {
-            for out_f in &outputs {
+            for out_f in outputs {
                 if out_f.path.is_empty() {
                     continue;
                 }
@@ -3761,6 +3777,28 @@ impl<'a> Lowerer<'a> {
             }
         }
         Ok(())
+    }
+
+    pub fn emit_entry_out_param_writes(&mut self, span: Span) -> Result<(), HlslCompileError> {
+        if self.entry_out_params.is_empty() {
+            return Ok(());
+        }
+        let out_params = self.entry_out_params.clone();
+        for op in &out_params {
+            if let Some(val) = self.lookup_var(&op.name).cloned() {
+                self.emit_val_to_sig_fields(&val, &op.fields, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn emit_return_value_writes(
+        &mut self,
+        ev: &Val,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let outputs = self.entry_outputs.clone();
+        self.emit_val_to_sig_fields(ev, &outputs, span)
     }
 
     pub fn eval_init(&mut self, ty: &Ty, expr: &Expr) -> Result<Val, HlslCompileError> {
@@ -3891,16 +3929,21 @@ impl<'a> Lowerer<'a> {
                 cols,
                 ..
             } => {
-                // If next element is already a matching Mat value, consume it directly.
-                if !cursor.has_pending_lanes() {
+                // If single element is a matching or larger Mat value, cast it directly.
+                if !cursor.has_pending_lanes() && cursor.idx == 0 && cursor.elems.len() == 1 {
                     if let Some(el_e) = cursor.elems.get(cursor.idx) {
                         if !matches!(el_e.kind, ExprKind::InitList(_)) {
                             let v = self.eval_expr(el_e)?;
                             cursor.idx += 1;
-                            if matches!(v.ty, Ty::Mat { .. }) {
-                                let c = self.cast_val(&v, ty, el_e.span)?;
-                                self.free_val(&v);
-                                return Ok(c);
+                            if let Ty::Mat {
+                                rows: er, cols: ec, ..
+                            } = &v.ty
+                            {
+                                if er >= rows && ec >= cols {
+                                    let c = self.cast_val(&v, ty, el_e.span)?;
+                                    self.free_val(&v);
+                                    return Ok(c);
+                                }
                             }
                             self.push_val_lanes_to_cursor(&v, cursor);
                             self.free_val(&v);
@@ -4459,10 +4502,10 @@ impl<'a> Lowerer<'a> {
                 })
             }
             Ty::Mat {
+                elem,
                 rows,
                 cols,
                 row_major,
-                ..
             } => {
                 let mut regs = Vec::with_capacity(usize::from(*rows));
                 if *row_major {
@@ -4518,7 +4561,12 @@ impl<'a> Lowerer<'a> {
                     self.free_regs(&tmp_cols);
                 }
                 Ok(Val {
-                    ty: ty.clone(),
+                    ty: Ty::Mat {
+                        elem: *elem,
+                        rows: *rows,
+                        cols: *cols,
+                        row_major: true,
+                    },
                     regs,
                 })
             }
@@ -4551,28 +4599,13 @@ impl<'a> Lowerer<'a> {
             }
             Ty::Array(elem, len) => {
                 let mut regs = Vec::new();
-                let mut cur_v = vec4_idx;
-                let cur_c = comp;
+                let mut cur_v = if comp > 0 { vec4_idx + 1 } else { vec4_idx };
                 for _ in 0..*len {
-                    let ev =
-                        self.load_from_cb_dyn(sym_id, slot, cur_v, cur_c, elem, rel_reg, span)?;
+                    let (_, _, nv, nc) =
+                        pack_cbuffer_ty(elem, &self.structs, &self.struct_layouts, cur_v, 0);
+                    let ev = self.load_from_cb_dyn(sym_id, slot, cur_v, 0, elem, rel_reg, span)?;
                     regs.extend_from_slice(&ev.regs);
-                    let stride_v = match elem.as_ref() {
-                        Ty::Mat {
-                            rows,
-                            cols,
-                            row_major,
-                            ..
-                        } => {
-                            if *row_major {
-                                u32::from(*rows)
-                            } else {
-                                u32::from(*cols)
-                            }
-                        }
-                        _ => (self.byte_size_for(elem).div_ceil(16)).max(1),
-                    };
-                    cur_v += stride_v;
+                    cur_v = if nc > 0 { nv + 1 } else { nv };
                 }
                 Ok(Val {
                     ty: ty.clone(),
@@ -7627,46 +7660,70 @@ impl<'a> Lowerer<'a> {
                     | "sign" | "step" | "smoothstep" | "fma" | "mad" | "ddx" | "ddy" => {
                         args.first().and_then(|a| self.infer_expr_ty(a))
                     }
+                    "transpose" if args.len() == 1 => match self.infer_expr_ty(&args[0])? {
+                        Ty::Mat {
+                            elem, rows, cols, ..
+                        } => Some(Ty::Mat {
+                            elem,
+                            rows: cols,
+                            cols: rows,
+                            row_major: true,
+                        }),
+                        other => Some(other),
+                    },
+                    "tex2Dproj" | "tex3Dproj" | "texCUBEproj" => Some(Ty::Vec(ScalarTy::Float, 4)),
                     "mul" if args.len() == 2 => {
                         let a = self.infer_expr_ty(&args[0])?;
                         let b = self.infer_expr_ty(&args[1])?;
+                        let promote = |s1: ScalarTy, s2: ScalarTy| {
+                            if s1 == ScalarTy::Double || s2 == ScalarTy::Double {
+                                ScalarTy::Double
+                            } else if s1 == ScalarTy::Float || s2 == ScalarTy::Float {
+                                ScalarTy::Float
+                            } else if s1 == ScalarTy::Uint || s2 == ScalarTy::Uint {
+                                ScalarTy::Uint
+                            } else {
+                                ScalarTy::Int
+                            }
+                        };
                         match (a, b) {
-                            (Ty::Vec(vs, _), Ty::Mat { elem: ms, cols, .. }) => {
-                                let e = if vs == ScalarTy::Float || ms == ScalarTy::Float {
-                                    ScalarTy::Float
-                                } else {
-                                    vs
-                                };
-                                Some(Ty::Vec(e, cols))
-                            }
-                            (Ty::Mat { elem: ms, rows, .. }, Ty::Vec(vs, _)) => {
-                                let e = if vs == ScalarTy::Float || ms == ScalarTy::Float {
-                                    ScalarTy::Float
-                                } else {
-                                    vs
-                                };
-                                Some(Ty::Vec(e, rows))
-                            }
+                            (
+                                Ty::Vec(vs, vn),
+                                Ty::Mat {
+                                    elem: ms,
+                                    rows,
+                                    cols,
+                                    ..
+                                },
+                            ) if vn == rows => Some(Ty::Vec(promote(vs, ms), cols)),
                             (
                                 Ty::Mat {
-                                    elem: s1, rows: r1, ..
+                                    elem: ms,
+                                    rows,
+                                    cols,
+                                    ..
+                                },
+                                Ty::Vec(vs, vn),
+                            ) if cols == vn => Some(Ty::Vec(promote(vs, ms), rows)),
+                            (
+                                Ty::Mat {
+                                    elem: s1,
+                                    rows: r1,
+                                    cols: c1,
+                                    ..
                                 },
                                 Ty::Mat {
-                                    elem: s2, cols: c2, ..
-                                },
-                            ) => {
-                                let e = if s1 == ScalarTy::Float || s2 == ScalarTy::Float {
-                                    ScalarTy::Float
-                                } else {
-                                    s1
-                                };
-                                Some(Ty::Mat {
-                                    elem: e,
-                                    rows: r1,
+                                    elem: s2,
+                                    rows: r2,
                                     cols: c2,
-                                    row_major: true,
-                                })
-                            }
+                                    ..
+                                },
+                            ) if c1 == r2 => Some(Ty::Mat {
+                                elem: promote(s1, s2),
+                                rows: r1,
+                                cols: c2,
+                                row_major: true,
+                            }),
                             _ => None,
                         }
                     }
@@ -10220,7 +10277,7 @@ impl<'a> Lowerer<'a> {
                     );
                 }
 
-                // Output declarations from stream element type
+                // Output declarations from stream element type and any non-stream out/inout params
                 let mut out_reg = 0u32;
                 l.flatten_sig_type(
                     &stream_elem_ty,
@@ -10232,8 +10289,50 @@ impl<'a> Lowerer<'a> {
                     &mut osgn_elems,
                     stream_p.span,
                 )?;
+                let mut gs_extra_out_fields: Vec<SigField> = Vec::new();
+                for p in &entry.params {
+                    if matches!(
+                        p.ty,
+                        Ty::PointStream(_)
+                            | Ty::LineStream(_)
+                            | Ty::TriangleStream(_)
+                            | Ty::Array(_, _)
+                    ) {
+                        continue;
+                    }
+                    if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut out_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        if p.dir == ParamDir::Out {
+                            let zv = l.make_zero_val(&p.ty);
+                            l.insert_var(p.name.clone(), zv);
+                        }
+                        gs_extra_out_fields.extend(fields.clone());
+                        osgn_elems.extend(fields.clone());
+                        l.entry_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                    }
+                }
                 for f in &osgn_elems {
-                    if matches!(f.sysval, 1..=5 | 7) {
+                    if matches!(f.sysval, 65..=69) {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT),
+                            &[ps_output_dst_op(f.sysval, f.reg, f.mask)],
+                            &[],
+                        );
+                    } else if matches!(f.sysval, 1..=5 | 7) {
                         l.sm5.emit_decl_words(
                             u32::from(OP_DCL_OUTPUT_SIV),
                             &[Op::dst_o(f.reg, f.mask)],
@@ -10247,7 +10346,8 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
-                l.entry_outputs = osgn_elems.clone();
+                l.entry_outputs =
+                    osgn_elems[..osgn_elems.len() - gs_extra_out_fields.len()].to_vec();
                 l.gs_stream_var = Some((stream_p.name.clone(), stream_elem_ty));
             }
             3 => {
@@ -10494,6 +10594,7 @@ impl<'a> Lowerer<'a> {
                 }
 
                 let mut out_reg = 0u32;
+                let mut ret_osgn = Vec::new();
                 l.flatten_sig_type(
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
@@ -10501,18 +10602,47 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     false,
                     &mut out_reg,
-                    &mut osgn_elems,
+                    &mut ret_osgn,
                     entry.span,
                 )?;
+                osgn_elems.extend(ret_osgn.clone());
+                for p in &entry.params {
+                    if matches!(p.ty, Ty::InputPatch(_, _) | Ty::OutputPatch(_, _)) {
+                        continue;
+                    }
+                    if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut out_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        if p.dir == ParamDir::Out {
+                            let zv = l.make_zero_val(&p.ty);
+                            l.insert_var(p.name.clone(), zv);
+                        }
+                        osgn_elems.extend(fields.clone());
+                        l.entry_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                    }
+                }
                 for f in &osgn_elems {
-                    if f.sysval == 1 {
+                    if matches!(f.sysval, 1..=5 | 7) {
                         l.sm5.emit_body(
                             OP_DCL_OUTPUT_SIV,
                             false,
                             false,
                             &[Op::dst_o(f.reg, f.mask)],
                         );
-                        l.sm5.body.push(1);
+                        l.sm5.body.push(f.sysval);
                         let last = l.sm5.body.len() - 4;
                         let len_old = (l.sm5.body[last] >> 24) & 0x7F;
                         l.sm5.body[last] = (l.sm5.body[last] & 0x80FF_FFFF) | ((len_old + 1) << 24);
@@ -10521,12 +10651,14 @@ impl<'a> Lowerer<'a> {
                             .emit_body(OP_DCL_OUTPUT, false, false, &[Op::dst_o(f.reg, f.mask)]);
                     }
                 }
-                l.entry_outputs = osgn_elems.clone();
+                l.entry_outputs = ret_osgn;
                 l.lower_stmt_list(&entry.body)?;
                 let ret_tok = u32::from(OP_RET) | (1 << 24);
-                if entry.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+                if l.sm5.body.last().copied() != Some(ret_tok) {
+                    l.emit_entry_out_param_writes(entry.span)?;
                     l.sm5.emit_body(OP_RET, false, false, &[]);
                 }
+                l.entry_out_params.clear();
 
                 // Fork phase: patch constant function
                 l.sm5.emit_body(OP_HS_FORK_PHASE, false, false, &[]);
@@ -10543,6 +10675,36 @@ impl<'a> Lowerer<'a> {
                     &mut pc_fields,
                     pcf.span,
                 )?;
+                let mut pcf_ret_fields = pc_fields.clone();
+                let mut pcf_out_params: Vec<EntryOutParam> = Vec::new();
+                for p in &pcf.params {
+                    if matches!(p.ty, Ty::InputPatch(_, _) | Ty::OutputPatch(_, _)) {
+                        continue;
+                    }
+                    if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut pc_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        if p.dir == ParamDir::Out {
+                            let zv = l.make_zero_val(&p.ty);
+                            l.insert_var(p.name.clone(), zv);
+                        }
+                        pc_fields.extend(fields.clone());
+                        pcf_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                    }
+                }
                 let mut outer_idx = 0usize;
                 let mut inner_idx = 0usize;
                 for f in &mut pc_fields {
@@ -10584,6 +10746,15 @@ impl<'a> Lowerer<'a> {
                     }
                     l.sm5
                         .emit_body(OP_DCL_OUTPUT, false, false, &[Op::dst_o(f.reg, f.mask)]);
+                }
+                // Update ret/out_param field sysvals after tess factor SIV assignment.
+                let ret_cnt = pcf_ret_fields.len();
+                pcf_ret_fields = pc_fields[..ret_cnt].to_vec();
+                let mut cursor = ret_cnt;
+                for op in &mut pcf_out_params {
+                    let n = op.fields.len();
+                    op.fields = pc_fields[cursor..cursor + n].to_vec();
+                    cursor += n;
                 }
 
                 for p in &pcf.params {
@@ -10677,11 +10848,14 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 l.entry_ret_ty = pcf.ret_ty.clone();
-                l.entry_outputs = pc_fields;
+                l.entry_outputs = pcf_ret_fields;
+                l.entry_out_params = pcf_out_params;
                 l.lower_stmt_list(&pcf.body)?;
-                if pcf.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+                if l.sm5.body.last().copied() != Some(ret_tok) {
+                    l.emit_entry_out_param_writes(pcf.span)?;
                     l.sm5.emit_body(OP_RET, false, false, &[]);
                 }
+                l.entry_out_params.clear();
                 l.pop_scope();
 
                 // Skip trailing entry-body lowering below by finishing container directly.
@@ -10718,7 +10892,30 @@ impl<'a> Lowerer<'a> {
 
                 let mut pc_reg = 0u32;
                 let mut cp_reg = 0u32;
+                let mut out_reg = 0u32;
+                let mut ds_out_params: Vec<EntryOutParam> = Vec::new();
                 for p in &entry.params {
+                    if p.dir == ParamDir::Out && !matches!(p.ty, Ty::OutputPatch(_, _)) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut out_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        let zv = l.make_zero_val(&p.ty);
+                        l.insert_var(p.name.clone(), zv);
+                        ds_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                        continue;
+                    }
                     if let Ty::OutputPatch(elem, n) = &p.ty {
                         let in_cp = (*n as u32).clamp(1, 32);
                         l.sm5.emit_decl_words(
@@ -10885,9 +11082,27 @@ impl<'a> Lowerer<'a> {
                             },
                         );
                     }
+                    if p.dir == ParamDir::InOut && !matches!(p.ty, Ty::OutputPatch(_, _)) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut out_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        ds_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                    }
                 }
 
-                let mut out_reg = 0u32;
+                let mut ret_osgn = Vec::new();
                 l.flatten_sig_type(
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
@@ -10895,9 +11110,13 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     false,
                     &mut out_reg,
-                    &mut osgn_elems,
+                    &mut ret_osgn,
                     entry.span,
                 )?;
+                osgn_elems.extend(ret_osgn.clone());
+                for op in &ds_out_params {
+                    osgn_elems.extend(op.fields.clone());
+                }
                 for f in &osgn_elems {
                     if matches!(f.sysval, 1..=5 | 7) {
                         l.sm5.emit_decl_words(
@@ -10913,7 +11132,8 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
-                l.entry_outputs = osgn_elems.clone();
+                l.entry_outputs = ret_osgn;
+                l.entry_out_params = ds_out_params;
             }
             5 => {
                 // Compute
@@ -10949,23 +11169,12 @@ impl<'a> Lowerer<'a> {
             prog_stage => {
                 let is_vs = prog_stage == 1;
                 let mut in_reg = 0u32;
-                let mut param_sigs = Vec::new();
-                for p in &entry.params {
-                    let mut fields = Vec::new();
-                    l.flatten_sig_type(
-                        &p.ty,
-                        p.semantic.as_ref(),
-                        p.interp,
-                        Vec::new(),
-                        is_vs,
-                        &mut in_reg,
-                        &mut fields,
-                        p.span,
-                    )?;
-                    param_sigs.push((p, fields.clone()));
-                    isgn_elems.extend(fields);
-                }
                 let mut out_reg = 0u32;
+                let mut param_in_sigs: Vec<(&ParamDecl, Vec<SigField>)> = Vec::new();
+                let mut param_out_only: Vec<&ParamDecl> = Vec::new();
+
+                // Flatten return value first so explicit SV_Target0 return claims o0 before out params.
+                let mut ret_osgn = Vec::new();
                 l.flatten_sig_type(
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
@@ -10973,10 +11182,51 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     false,
                     &mut out_reg,
-                    &mut osgn_elems,
+                    &mut ret_osgn,
                     entry.span,
                 )?;
-                l.entry_outputs = osgn_elems.clone();
+                osgn_elems.extend(ret_osgn.clone());
+                l.entry_outputs = ret_osgn;
+
+                for p in &entry.params {
+                    if matches!(p.dir, ParamDir::In | ParamDir::InOut) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            is_vs,
+                            &mut in_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        param_in_sigs.push((p, fields.clone()));
+                        isgn_elems.extend(fields);
+                    }
+                    if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut out_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        osgn_elems.extend(fields.clone());
+                        l.entry_out_params.push(EntryOutParam {
+                            name: p.name.clone(),
+                            ty: p.ty.clone(),
+                            fields,
+                        });
+                        if p.dir == ParamDir::Out {
+                            param_out_only.push(p);
+                        }
+                    }
+                }
 
                 // Pixel shader [earlydepthstencil] attribute (D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL = 1 << 13).
                 if !is_vs
@@ -11067,7 +11317,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
 
-                for (p, fields) in param_sigs {
+                for (p, fields) in param_in_sigs {
                     let regs: Vec<u32> = fields
                         .iter()
                         .map(|f| {
@@ -11095,6 +11345,10 @@ impl<'a> Lowerer<'a> {
                             regs,
                         },
                     );
+                }
+                for p in param_out_only {
+                    let zv = l.make_zero_val(&p.ty);
+                    l.insert_var(p.name.clone(), zv);
                 }
             }
         }
@@ -11139,7 +11393,8 @@ impl<'a> Lowerer<'a> {
         l.lower_stmt_list(&entry.body)?;
         // Always ensure a terminating `ret` instruction (e.g. void fallthrough or if/else returns)
         let ret_tok = u32::from(OP_RET) | (1 << 24);
-        if entry.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+        if l.sm5.body.last().copied() != Some(ret_tok) {
+            l.emit_entry_out_param_writes(entry.span)?;
             l.sm5.emit_body(OP_RET, false, false, &[]);
         }
 

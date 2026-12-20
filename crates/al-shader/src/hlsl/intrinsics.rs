@@ -983,7 +983,10 @@ fn emit_mul_intrinsic(
             let ca = l.cast_val(a, &uty, span)?;
             let cb = l.cast_val(b, &uty, span)?;
             let scalar = uty.scalar_kind().unwrap_or(ScalarTy::Float);
-            let mask = ty_mask(&uty);
+            let mask = match &uty {
+                Ty::Mat { cols, .. } => ((1u32 << u32::from(*cols)) - 1) as u8,
+                _ => ty_mask(&uty),
+            };
             let mut regs = Vec::with_capacity(ca.regs.len());
             for (ra, rb) in ca.regs.iter().zip(cb.regs.iter()) {
                 let dst = l.alloc_temp();
@@ -4125,10 +4128,9 @@ pub(crate) fn eval_builtin_call(
             })
         }
         "tex1D" | "tex1Dlod" | "tex1Dbias" | "tex1Dgrad" | "tex2D" | "tex2Dlod" | "tex2Dbias"
-        | "tex2Dgrad" | "tex3D" | "tex3Dlod" | "tex3Dbias" | "tex3Dgrad" | "texCUBE"
-        | "texCUBElod" | "texCUBEbias" | "texCUBEgrad" => {
-            eval_legacy_tex_sample(l, name, args, span)
-        }
+        | "tex2Dgrad" | "tex2Dproj" | "tex3D" | "tex3Dlod" | "tex3Dbias" | "tex3Dgrad"
+        | "tex3Dproj" | "texCUBE" | "texCUBElod" | "texCUBEbias" | "texCUBEgrad"
+        | "texCUBEproj" => eval_legacy_tex_sample(l, name, args, span),
         "NonUniformResourceIndex" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -4164,6 +4166,7 @@ fn eval_legacy_tex_sample(
         Lod,
         Bias,
         Grad,
+        Proj,
     }
     let (dim, mode, coord_comps): (LegacySamplerDim, Mode, u8) = match name {
         "tex1D" => (LegacySamplerDim::D1, Mode::AutoOrGrad, 1),
@@ -4174,14 +4177,17 @@ fn eval_legacy_tex_sample(
         "tex2Dlod" => (LegacySamplerDim::D2, Mode::Lod, 2),
         "tex2Dbias" => (LegacySamplerDim::D2, Mode::Bias, 2),
         "tex2Dgrad" => (LegacySamplerDim::D2, Mode::Grad, 2),
+        "tex2Dproj" => (LegacySamplerDim::D2, Mode::Proj, 2),
         "tex3D" => (LegacySamplerDim::D3, Mode::AutoOrGrad, 3),
         "tex3Dlod" => (LegacySamplerDim::D3, Mode::Lod, 3),
         "tex3Dbias" => (LegacySamplerDim::D3, Mode::Bias, 3),
         "tex3Dgrad" => (LegacySamplerDim::D3, Mode::Grad, 3),
+        "tex3Dproj" => (LegacySamplerDim::D3, Mode::Proj, 3),
         "texCUBE" => (LegacySamplerDim::Cube, Mode::AutoOrGrad, 3),
         "texCUBElod" => (LegacySamplerDim::Cube, Mode::Lod, 3),
         "texCUBEbias" => (LegacySamplerDim::Cube, Mode::Bias, 3),
         "texCUBEgrad" => (LegacySamplerDim::Cube, Mode::Grad, 3),
+        "texCUBEproj" => (LegacySamplerDim::Cube, Mode::Proj, 3),
         _ => unreachable!(),
     };
     let use_grad = match mode {
@@ -4195,7 +4201,7 @@ fn eval_legacy_tex_sample(
             }
             args.len() == 4
         }
-        Mode::Lod | Mode::Bias => {
+        Mode::Lod | Mode::Bias | Mode::Proj => {
             expect_arg_count(l, name, args, 2, span)?;
             false
         }
@@ -4343,6 +4349,42 @@ fn eval_legacy_tex_sample(
     };
     let dst = l.alloc_temp();
     let res = match mode {
+        Mode::Proj => {
+            let uv_v = l.eval_expr(&args[1])?;
+            let uv4 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 4), args[1].span)?;
+            l.free_val(&uv_v);
+            let proj_coord = l.alloc_temp();
+            let coord_mask = ((1u32 << u32::from(coord_comps)) - 1) as u8;
+            l.sm5.emit_body(
+                OP_DIV,
+                false,
+                false,
+                &[
+                    Op::dst_r(proj_coord, coord_mask),
+                    Op::src_r(uv4.regs[0], coord_swz),
+                    Op::src_r(uv4.regs[0], [3, 3, 3, 3]),
+                ],
+            );
+            l.free_val(&uv4);
+            l.sm5.emit_body_ext(
+                OP_SAMPLE,
+                0,
+                false,
+                false,
+                None,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(proj_coord, coord_swz),
+                    l.op_t_rel(tex_res.sym_id, t_slot, [0, 1, 2, 3], rel_reg),
+                    l.op_s_rel(samp_res.sym_id, s_slot, rel_reg),
+                ],
+            );
+            l.free_regs(&[proj_coord]);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 4),
+                regs: vec![dst],
+            })
+        }
         Mode::Lod | Mode::Bias => {
             let uv_v = l.eval_expr(&args[1])?;
             let uv4 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 4), args[1].span)?;
