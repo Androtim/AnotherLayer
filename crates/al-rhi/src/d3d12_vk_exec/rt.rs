@@ -5,7 +5,8 @@
 use super::barriers::{direct_global_rw_stage_mask, transition_image_layout_for_queue};
 use super::descriptors::{
     extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
-    for_each_storage_image_id, CompiledPsoSetLayout, DescriptorArrayLen, DescriptorWriteScratch,
+    extract_texel_buffer_bindings_into, for_each_storage_image_id, CompiledPsoSetLayout,
+    DescriptorArrayLen, DescriptorWriteScratch,
 };
 use super::ffi::{
     VK_ACCESS_SHADER_READ_BIT,
@@ -1332,14 +1333,17 @@ impl D3d12VkExecutor {
             merged_bindings.extend_from_slice(&s.bindings);
         }
         let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
         for s in &spec.shaders {
             extract_descriptor_array_counts_into(&s.spirv, &mut array_counts);
+            extract_texel_buffer_bindings_into(&s.spirv, &mut texel_bindings);
         }
         let mut layout = self.build_layout_for_bindings_with_arrays(
             &merged_bindings,
             VK_SHADER_STAGE_ALL_RT_KHR,
             false,
             &array_counts,
+            &texel_bindings,
         )?;
         let mut storage_kinds = BTreeMap::new();
         for s in &spec.shaders {

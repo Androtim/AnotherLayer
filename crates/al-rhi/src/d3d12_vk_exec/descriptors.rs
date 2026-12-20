@@ -44,8 +44,11 @@ use std::hash::{Hash, Hasher};
 use std::ptr;
 use std::sync::Arc;
 
+// Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingUniformTexelBufferUpdateAfterBind-03006
+// Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageTexelBufferUpdateAfterBind-03007
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageBufferUpdateAfterBind-03009
 // Spec: VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-descriptorBindingStorageImageUpdateAfterBind-03008
+#[allow(clippy::too_many_arguments)]
 fn bindless_binding_flags(
     bindings: impl Iterator<Item = (u32, u32)>,
     any_bindless: bool,
@@ -54,6 +57,8 @@ fn bindless_binding_flags(
     sampled_image_update_after_bind: bool,
     storage_buffer_update_after_bind: bool,
     storage_image_update_after_bind: bool,
+    uniform_texel_buffer_update_after_bind: bool,
+    storage_texel_buffer_update_after_bind: bool,
 ) -> Vec<crate::vulkan::VkFlags> {
     if !any_bindless || !descriptor_indexing || !partially_bound {
         return Vec::new();
@@ -68,6 +73,10 @@ fn bindless_binding_flags(
                     storage_buffer_update_after_bind
                 } else if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE {
                     storage_image_update_after_bind
+                } else if vk_ty == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER {
+                    uniform_texel_buffer_update_after_bind
+                } else if vk_ty == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER {
+                    storage_texel_buffer_update_after_bind
                 } else {
                     sampled_image_update_after_bind
                 };
@@ -255,6 +264,83 @@ impl DescriptorArrayLen {
         match (self, other) {
             (Self::Runtime, _) | (_, Self::Runtime) => Self::Runtime,
             (Self::Fixed(a), Self::Fixed(b)) => Self::Fixed(a.max(b)),
+        }
+    }
+}
+
+/// Scans a SPIR-V module for Set 0 `OpTypeImage Dim=Buffer` bindings (scalar or array)
+/// and records `spirv_binding -> is_storage_texel_buffer` (`true` for `Sampled=2`, `false` for
+/// `Sampled=1`). This lets layout creation choose `UNIFORM_TEXEL_BUFFER` /
+/// `STORAGE_TEXEL_BUFFER` directly from the SPIR-V declaration even when an upstream reflection
+/// table tags a `Buffer<T> arr[N]` binding as `TextureSrvArray`.
+pub(super) fn extract_texel_buffer_bindings_into(spirv: &[u32], out: &mut BTreeMap<u32, bool>) {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return;
+    }
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut texel_imgs: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut array_elems: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ptr_pointee: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vars: Vec<(u32, u32, u32)> = Vec::new();
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > spirv.len() - idx {
+            break;
+        }
+        match op {
+            71 if wc >= 4 => {
+                let target = spirv[idx + 1];
+                let dec = spirv[idx + 2];
+                if dec == 33 {
+                    bindings.insert(target, spirv[idx + 3]);
+                } else if dec == 34 {
+                    dsets.insert(target, spirv[idx + 3]);
+                }
+            }
+            25 if wc >= 9 => {
+                // OpTypeImage: result, sampled_type, dim, depth, arrayed, ms, sampled, format
+                let res_id = spirv[idx + 1];
+                let dim = spirv[idx + 3];
+                let sampled = spirv[idx + 7];
+                if dim == 5 && (sampled == 1 || sampled == 2) {
+                    texel_imgs.insert(res_id, sampled == 2);
+                }
+            }
+            28 if wc >= 4 => {
+                array_elems.insert(spirv[idx + 1], spirv[idx + 2]);
+            }
+            29 if wc >= 3 => {
+                array_elems.insert(spirv[idx + 1], spirv[idx + 2]);
+            }
+            32 if wc >= 4 => {
+                ptr_pointee.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            59 if wc >= 4 => {
+                vars.push((spirv[idx + 2], spirv[idx + 1], spirv[idx + 3]));
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    for (var_id, ptr_ty_id, storage_class) in vars {
+        if storage_class != 0 || dsets.get(&var_id).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let Some(&binding) = bindings.get(&var_id) else {
+            continue;
+        };
+        let Some(&val_ty) = ptr_pointee.get(&ptr_ty_id) else {
+            continue;
+        };
+        let img_ty = array_elems.get(&val_ty).copied().unwrap_or(val_ty);
+        if let Some(&is_storage) = texel_imgs.get(&img_ty) {
+            out.entry(binding)
+                .and_modify(|cur| *cur |= is_storage)
+                .or_insert(is_storage);
         }
     }
 }
@@ -720,6 +806,18 @@ impl BatchDescriptorPoolBudget {
                 }
                 10 => self.storage_img_cnt = self.storage_img_cnt.saturating_add(1),
                 11 => self.as_cnt = self.as_cnt.saturating_add(1),
+                12 if matches!(s.payload, D3d12ExecResolvedBinding::DescriptorArray(_)) => {
+                    self.needs_update_after_bind = true;
+                    self.utb_cnt = self
+                        .utb_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
+                13 if matches!(s.payload, D3d12ExecResolvedBinding::DescriptorArray(_)) => {
+                    self.needs_update_after_bind = true;
+                    self.stb_cnt = self
+                        .stb_cnt
+                        .saturating_add(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY);
+                }
                 12 => self.utb_cnt = self.utb_cnt.saturating_add(1),
                 13 => self.stb_cnt = self.stb_cnt.saturating_add(1),
                 5 | 8 => {
@@ -1264,8 +1362,15 @@ impl D3d12VkExecutor {
         bindings: &[D3d12ExecShaderBindingSpec],
         default_stages: u32,
     ) -> Result<CompiledPsoSetLayout, AlError> {
-        let empty = BTreeMap::new();
-        self.build_layout_for_bindings_with_arrays(bindings, default_stages, true, &empty)
+        let empty_arr = BTreeMap::new();
+        let empty_texel = BTreeMap::new();
+        self.build_layout_for_bindings_with_arrays(
+            bindings,
+            default_stages,
+            true,
+            &empty_arr,
+            &empty_texel,
+        )
     }
 
     pub(super) fn build_layout_for_bindings_with_arrays(
@@ -1274,6 +1379,7 @@ impl D3d12VkExecutor {
         default_stages: u32,
         allow_push_descriptor: bool,
         array_counts: &BTreeMap<u32, DescriptorArrayLen>,
+        texel_bindings: &BTreeMap<u32, bool>,
     ) -> Result<CompiledPsoSetLayout, AlError> {
         let mut seen: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
         let mut any_bindless = false;
@@ -1281,6 +1387,11 @@ impl D3d12VkExecutor {
         let allow_bindless = self.vk_dev.adapter_info().capabilities.descriptor_indexing;
         for b in bindings {
             let spv_arr_len = array_counts.get(&b.spirv_binding).copied();
+            let eff_kind = match texel_bindings.get(&b.spirv_binding).copied() {
+                Some(false) if matches!(b.kind, 1 | 5 | 8) => 12,
+                Some(true) if b.kind == 10 => 13,
+                _ => b.kind,
+            };
             let resolve_scalar_or_array = |base_count: u32| -> (u32, bool) {
                 match spv_arr_len {
                     Some(DescriptorArrayLen::Runtime) => (
@@ -1297,7 +1408,7 @@ impl D3d12VkExecutor {
                     _ => (base_count, base_count > 1),
                 }
             };
-            let (vk_ty, count) = match b.kind {
+            let (vk_ty, count) = match eff_kind {
                 0 => {
                     let (c, is_arr) = resolve_scalar_or_array(1);
                     any_bindless |= is_arr;
@@ -1418,6 +1529,12 @@ impl D3d12VkExecutor {
         let caps = &self.vk_dev.adapter_info().capabilities;
         let ssbo_uab = self.vk_dev.supports_storage_buffer_update_after_bind();
         let simg_uab = self.vk_dev.supports_storage_image_update_after_bind();
+        let utb_uab = self
+            .vk_dev
+            .supports_uniform_texel_buffer_update_after_bind();
+        let stb_uab = self
+            .vk_dev
+            .supports_storage_texel_buffer_update_after_bind();
         let bind_flags = bindless_binding_flags(
             dsl_bindings
                 .iter()
@@ -1428,6 +1545,8 @@ impl D3d12VkExecutor {
             caps.update_after_bind,
             ssbo_uab,
             simg_uab,
+            utb_uab,
+            stb_uab,
         );
         let has_binding_flags = !bind_flags.is_empty();
         let any_uab_flag = bind_flags
@@ -1997,6 +2116,28 @@ impl D3d12VkExecutor {
                                 }),
                             ));
                         }
+                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                        | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                            let fixed_count =
+                                binding_counts.and_then(|m| m.get(&logical_binding).copied());
+                            let fill_count = match fixed_count {
+                                Some(c)
+                                    if c <= 64
+                                        || !self
+                                            .vk_dev
+                                            .adapter_info()
+                                            .capabilities
+                                            .partially_bound =>
+                                {
+                                    c.max(1)
+                                }
+                                _ => 1,
+                            };
+                            let fallback_bv = self.resolve_texel_buffer_view(0, 0, 0, 0)?;
+                            for slot in 0..fill_count {
+                                infos.push((binding, slot, vk_ty, InfoKind::TexelBuf(fallback_bv)));
+                            }
+                        }
                         VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
                             let h = self.resolve_accel_handle_for_res(0, 0);
                             if h != 0 {
@@ -2018,17 +2159,47 @@ impl D3d12VkExecutor {
                     }
                 } else {
                     let caps = &self.vk_dev.adapter_info().capabilities;
-                    let max_arr_idx =
-                        match binding_counts.and_then(|m| m.get(&logical_binding).copied()) {
-                            Some(c) => c.saturating_sub(1),
-                            None if caps.descriptor_indexing
-                                && caps.partially_bound
-                                && caps.runtime_descriptor_array =>
-                            {
-                                BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1
-                            }
-                            None => 0,
+                    let fixed_count = binding_counts.and_then(|m| m.get(&logical_binding).copied());
+                    let max_arr_idx = match fixed_count {
+                        Some(c) => c.saturating_sub(1),
+                        None if caps.descriptor_indexing
+                            && caps.partially_bound
+                            && caps.runtime_descriptor_array =>
+                        {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1
+                        }
+                        None => 0,
+                    };
+                    let is_texel_array = matches!(
+                        vk_ty,
+                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                            | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                    );
+                    let texel_fallback_fmt =
+                        if is_texel_array {
+                            entries
+                                .iter()
+                                .find_map(|(_, sub)| match sub {
+                                    D3d12ExecResolvedBinding::TexelBuffer {
+                                        dxgi_format, ..
+                                    } if *dxgi_format != 0 => Some(*dxgi_format),
+                                    _ => None,
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
                         };
+                    let fill_count = if is_texel_array {
+                        match fixed_count {
+                            Some(c) if c <= 64 || !caps.partially_bound => c,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    let mut texel_written_mask: u64 = 0;
+                    let mut texel_written_vec: Option<Vec<bool>> =
+                        (fill_count > 64).then(|| vec![false; fill_count as usize]);
                     for (arr_idx, sub) in entries {
                         let dst_idx = (*arr_idx).min(max_arr_idx);
                         match (vk_ty, sub) {
@@ -2154,6 +2325,76 @@ impl D3d12VkExecutor {
                                 ));
                             }
                             (
+                                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                                | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                D3d12ExecResolvedBinding::TexelBuffer {
+                                    resource_id,
+                                    dxgi_format,
+                                    offset,
+                                    size,
+                                },
+                            ) => {
+                                let eff_fmt = if *dxgi_format == 0 {
+                                    texel_fallback_fmt
+                                } else {
+                                    *dxgi_format
+                                };
+                                let bv = self.resolve_texel_buffer_view(
+                                    *resource_id,
+                                    eff_fmt,
+                                    *offset,
+                                    *size,
+                                )?;
+                                if fill_count > 0 && dst_idx < fill_count {
+                                    if let Some(v) = texel_written_vec.as_mut() {
+                                        v[dst_idx as usize] = true;
+                                    } else {
+                                        texel_written_mask |= 1u64 << dst_idx;
+                                    }
+                                }
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::TexelBuf(bv)));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                                | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                D3d12ExecResolvedBinding::StorageBuffer {
+                                    resource_id,
+                                    offset,
+                                    size,
+                                },
+                            ) => {
+                                let bv = self.resolve_texel_buffer_view(
+                                    *resource_id,
+                                    texel_fallback_fmt,
+                                    *offset,
+                                    *size,
+                                )?;
+                                if fill_count > 0 && dst_idx < fill_count {
+                                    if let Some(v) = texel_written_vec.as_mut() {
+                                        v[dst_idx as usize] = true;
+                                    } else {
+                                        texel_written_mask |= 1u64 << dst_idx;
+                                    }
+                                }
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::TexelBuf(bv)));
+                            }
+                            (
+                                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                                | VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                _,
+                            ) => {
+                                let bv =
+                                    self.resolve_texel_buffer_view(0, texel_fallback_fmt, 0, 0)?;
+                                if fill_count > 0 && dst_idx < fill_count {
+                                    if let Some(v) = texel_written_vec.as_mut() {
+                                        v[dst_idx as usize] = true;
+                                    } else {
+                                        texel_written_mask |= 1u64 << dst_idx;
+                                    }
+                                }
+                                infos.push((binding, dst_idx, vk_ty, InfoKind::TexelBuf(bv)));
+                            }
+                            (
                                 VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
                                 D3d12ExecResolvedBinding::AccelerationStructure {
                                     resource_id,
@@ -2174,6 +2415,32 @@ impl D3d12VkExecutor {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    if fill_count > 0 {
+                        let mut fallback_bv: Option<VkBufferView> = None;
+                        for slot in 0..fill_count {
+                            let is_written = if let Some(v) = texel_written_vec.as_ref() {
+                                v[slot as usize]
+                            } else {
+                                (texel_written_mask & (1u64 << slot)) != 0
+                            };
+                            if !is_written {
+                                let bv = match fallback_bv {
+                                    Some(v) => v,
+                                    None => {
+                                        let v = self.resolve_texel_buffer_view(
+                                            0,
+                                            texel_fallback_fmt,
+                                            0,
+                                            0,
+                                        )?;
+                                        fallback_bv = Some(v);
+                                        v
+                                    }
+                                };
+                                infos.push((binding, slot, vk_ty, InfoKind::TexelBuf(bv)));
+                            }
                         }
                     }
                 }
@@ -2544,7 +2811,8 @@ mod tests {
     use super::{
         bindless_binding_flags, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
     };
 
     #[test]
@@ -2563,6 +2831,8 @@ mod tests {
                 update,
                 update,
                 update,
+                update,
+                update,
             )
         };
         assert_eq!(flags(&[1], false), [0x00]);
@@ -2571,19 +2841,55 @@ mod tests {
         assert_eq!(flags(&[n, 1, n], true), [0x05, 0x00, 0x05]);
         assert_eq!(flags(&[1, n], false), [0x00, 0x04]);
 
-        // StorageBuffer / StorageImage must not set UPDATE_AFTER_BIND_BIT when their feature bit is false.
+        // StorageBuffer / StorageImage / TexelBuffer must not set UPDATE_AFTER_BIND_BIT when their feature bit is false.
         let mixed = [
             (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n),
             (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n),
             (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n),
+            (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, n),
+            (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, n),
         ];
         assert_eq!(
-            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false, false),
-            [0x05, 0x04, 0x04]
+            bindless_binding_flags(
+                mixed.into_iter(),
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ),
+            [0x05, 0x04, 0x04, 0x04, 0x04]
         );
         assert_eq!(
-            bindless_binding_flags(mixed.into_iter(), true, true, true, true, false, true),
-            [0x05, 0x04, 0x05]
+            bindless_binding_flags(
+                mixed.into_iter(),
+                true,
+                true,
+                true,
+                true,
+                false,
+                true,
+                true,
+                false,
+            ),
+            [0x05, 0x04, 0x05, 0x05, 0x04]
+        );
+        assert_eq!(
+            bindless_binding_flags(
+                mixed.into_iter(),
+                true,
+                true,
+                true,
+                true,
+                false,
+                false,
+                false,
+                true,
+            ),
+            [0x05, 0x04, 0x04, 0x04, 0x05]
         );
     }
 
@@ -2593,14 +2899,30 @@ mod tests {
             VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
             BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
         )];
-        assert!(
-            bindless_binding_flags(counts.into_iter(), true, false, true, true, true, true)
-                .is_empty()
-        );
-        assert!(
-            bindless_binding_flags(counts.into_iter(), true, true, false, true, true, true)
-                .is_empty()
-        );
+        assert!(bindless_binding_flags(
+            counts.into_iter(),
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .is_empty());
+        assert!(bindless_binding_flags(
+            counts.into_iter(),
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            true,
+        )
+        .is_empty());
         assert!(bindless_binding_flags(
             [(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1)].into_iter(),
             false,
@@ -2608,7 +2930,9 @@ mod tests {
             true,
             true,
             true,
-            true
+            true,
+            true,
+            true,
         )
         .is_empty());
     }
@@ -2900,5 +3224,43 @@ mod tests {
         assert_eq!(counts.get(&17), None);
         assert_eq!(counts.get(&64), Some(&DescriptorArrayLen::Fixed(2)));
         assert_eq!(counts.get(&82), Some(&DescriptorArrayLen::Runtime));
+    }
+
+    #[test]
+    fn extract_texel_buffer_bindings_distinguishes_sampled_and_storage_buffers() {
+        use super::extract_texel_buffer_bindings_into;
+        let mut spv = vec![0x0723_0203, 0x0001_0400, 0, 32, 0];
+        let mut push = |op: u16, ops: &[u32]| {
+            spv.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+            spv.extend_from_slice(ops);
+        };
+        // Decorations: var 10 -> binding 16, var 11 -> binding 64, var 12 -> binding 17.
+        push(71, &[10, 33, 16]);
+        push(71, &[11, 33, 64]);
+        push(71, &[12, 33, 17]);
+        // Types: 1 = uint, 2 = float, 3 = const 3u
+        push(21, &[1, 32, 0]);
+        push(22, &[2, 32]);
+        push(43, &[1, 3, 3]);
+        // OpTypeImage: result, sampled_type, dim, depth, arrayed, ms, sampled, format
+        push(25, &[4, 1, 5, 0, 0, 0, 1, 0]); // Dim=Buffer, Sampled=1 (uniform texel buffer)
+        push(25, &[5, 1, 5, 0, 0, 0, 2, 33]); // Dim=Buffer, Sampled=2 (storage texel buffer)
+        push(25, &[6, 2, 1, 0, 0, 0, 1, 0]); // Dim=2D, Sampled=1 (ignored)
+                                             // Arrays and pointers
+        push(28, &[7, 4, 3]); // OpTypeArray(uniform texel buf, 3)
+        push(28, &[8, 5, 3]); // OpTypeArray(storage texel buf, 3)
+        push(32, &[9, 0, 7]); // ptr UniformConstant -> arr[3] uniform texel buf
+        push(32, &[13, 0, 8]); // ptr UniformConstant -> arr[3] storage texel buf
+        push(32, &[14, 0, 6]); // ptr UniformConstant -> scalar 2D sampled image
+                               // Variables
+        push(59, &[9, 10, 0]);
+        push(59, &[13, 11, 0]);
+        push(59, &[14, 12, 0]);
+
+        let mut out = std::collections::BTreeMap::new();
+        extract_texel_buffer_bindings_into(&spv, &mut out);
+        assert_eq!(out.get(&16), Some(&false));
+        assert_eq!(out.get(&64), Some(&true));
+        assert_eq!(out.get(&17), None);
     }
 }

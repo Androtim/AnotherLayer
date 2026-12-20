@@ -1,0 +1,135 @@
+{
+  "entry": 375,
+  "milestone": "M12",
+  "title": "Texel-buffer descriptor arrays, Vulkan 1.2 texel-buffer indexing/UAB feature enables, adaptive SPIR-V Dim=Buffer detection, and live GPU E2E tests for texel-buffer arrays, RWTexture3D mip slices, TextureCubeArray, and ExecuteIndirect",
+  "branch": "entry375-rhi-texel-buffer-arrays-3d-uav-indirect-gpu-e2e",
+  "base_commit": "0eb0b79",
+  "mode": "live_gpu_rtx4060ti_and_wsl_lavapipe",
+  "ownership": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/rt.rs",
+    "crates/al-rhi/tests/entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e.rs",
+    "progress/traces/entry375_rhi_texel_buffer_arrays_3d_uav_indirect_gpu_e2e.json"
+  ],
+  "gpu_availability_check": {
+    "adapter": "NVIDIA GeForce RTX 4060 Ti",
+    "utilization_gpu_percent": 32,
+    "memory_used_mib": 1519,
+    "memory_total_mib": 8188,
+    "temperature_c": 45,
+    "power_watts": 9,
+    "pstate": "P8",
+    "active_benchmarks": false
+  },
+  "rhi_bugs_discovered_and_fixed": [
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "issue": "Descriptor-array write path did not populate pTexelBufferView entries for VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER or VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER (both empty and non-empty DescriptorArray branches fell through).",
+      "fix": "Added texel-buffer descriptor-array writes covering TexelBuffer, StorageBuffer fallback, and unbound/mismatched slots. Fixed-size arrays (count <= 64, or any fixed count when partially_bound is false) fill sparse/unbound slots with a format-matched fallback buffer view from dummy_buf via resolve_texel_buffer_view."
+    },
+    {
+      "file": "crates/al-rhi/src/vulkan.rs",
+      "issue": "Vulkan 1.2 feature flags shader_uniform_texel_buffer_array_dynamic_indexing, shader_storage_texel_buffer_array_dynamic_indexing, shader_uniform_texel_buffer_array_non_uniform_indexing, shader_storage_texel_buffer_array_non_uniform_indexing, descriptor_binding_uniform_texel_buffer_update_after_bind, and descriptor_binding_storage_texel_buffer_update_after_bind were not enabled from vk12_avail.",
+      "fix": "Enabled all six Vulkan 1.2 texel-buffer indexing and update-after-bind features when available, and exposed supports_uniform_texel_buffer_update_after_bind() and supports_storage_texel_buffer_update_after_bind() on VulkanDevice."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+      "issue": "bindless_binding_flags fell through to sampled_image_update_after_bind for UNIFORM_TEXEL_BUFFER and STORAGE_TEXEL_BUFFER, risking invalid UPDATE_AFTER_BIND_BIT flags when those feature bits are disabled; BatchDescriptorPoolBudget::add_fallback_slots also reserved only 1 slot for kind 12/13 descriptor arrays.",
+      "fix": "Split uniform_texel_buffer_update_after_bind and storage_texel_buffer_update_after_bind checks in bindless_binding_flags (with updated unit tests) and mod.rs descriptor pool creation, and reserved BINDLESS_DESCRIPTOR_ARRAY_CAPACITY in add_fallback_slots for kind 12/13 DescriptorArrays."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs, pipelines.rs, rt.rs",
+      "issue": "Upstream reflection (al-shader sm5_spirv.rs:1895) tags Buffer<T> SRV arrays as kind=8 (TextureSrvArray), causing al-rhi to build VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE instead of VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER.",
+      "fix": "Added extract_texel_buffer_bindings_into to inspect Set 0 OpTypeImage Dim=Buffer declarations directly from SPIR-V in compute, graphics, and raytracing layout compilation, adaptively selecting VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER / VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER."
+    }
+  ],
+  "upstream_findings_not_modified_out_of_ownership": [
+    "crates/al-shader/src/sm5_spirv.rs:1895 always emits DxbcBindingKind::TextureSrvArray (8) for tex_srv_arrays even when decl.dim == Sm5ResDim::Buffer (unlike uav_img_arrays at line 1928 which emits TexelBufferUav).",
+    "crates/al-shader/src/sm5_spirv.rs:2884-2886 and 2952-2954 emit SampledImage/StorageImage array indexing capabilities instead of UniformTexelBuffer/StorageTexelBuffer dynamic and non-uniform indexing capabilities (5304, 5305, 5308, 5309).",
+    "crates/al-shader/src/sm5_spirv.rs:9520 does not decorate the OpImageTexelPointer result with NonUniform (5300) when fed by a NonUniform OpAccessChain pointer. On Mesa Lavapipe (llvmpipe LLVM 21.1.8), omitting 5309 and 5300 on OpImageTexelPointer caused divergent InterlockedAdd lanes to broadcast lane 0 (dst_tbuf[0][16] = 1136 instead of 1064). Patching those capabilities/decorations inside the entry375 test helper makes both RTX 4060 Ti and Lavapipe pass with exact 1064 / 2072 interval partitions.",
+    "Pure-Rust HLSL frontend does not yet declare RWTexture3D (error X3000: unknown type RWTexture3D), so CSWrite in the 3D mip-slice test uses minimal validated SPIR-V 1.4 while CSRead uses the full HLSL -> DXBC -> SPIR-V -> spv_opt pipeline.",
+    "Mesa Lavapipe (llvmpipe LLVM 21.1.8) hit a JIT SIGSEGV at 0x0 on a single-thread [numthreads(1,1,1)] triple-nested loop reading Texture3D; switching CSRead to parallel [numthreads(8,8,4)] passes cleanly across all 292 voxels (mips 0, 1, 2) and all 3 SampleLevel checks in 0.08s."
+  ],
+  "new_unit_tests": [
+    "d3d12_vk_exec::descriptors::tests::extract_texel_buffer_bindings_distinguishes_sampled_and_storage_buffers"
+  ],
+  "new_e2e_tests": [
+    "entry375_texel_buffer_arrays_const_and_nonuniform_atomics_gpu",
+    "entry375_sparse_and_empty_texel_buffer_arrays_gpu",
+    "entry375_texture3d_uav_mip_slice_writes_and_srv_readback_gpu",
+    "entry375_texture_cube_array_sampling_gpu",
+    "entry375_execute_indirect_draw_indexed_count_and_dispatch_indirect_gpu"
+  ],
+  "adapters_and_results": {
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+      "cargo_target_dir": "D:\\AnotherLayer-cache\\target-rhi",
+      "entry375_passed": 5,
+      "entry375_failed": 0,
+      "entry375_runtime_seconds": 0.85,
+      "full_al_rhi_passed": 450,
+      "full_al_rhi_failed": 0,
+      "full_al_rhi_ignored": 0,
+      "notes_on_retry": "mt_pso_cache_descriptor_growth_and_timeline_stress_lavapipe hit a transient mock-pool ordering flake once during the sequential sweep and passed on immediate rerun (2/2 ok in 4.67s).",
+      "per_target_passed": {
+        "al_rhi_lib": 298,
+        "al_gpu_probe": 18,
+        "adaptive_vram_budget_lavapipe_e2e": 2,
+        "compute_derivs_dp4a_ring_swapchain_lavapipe_e2e": 4,
+        "d3d12_vk_bindless_sync_stress": 3,
+        "dualsrc_queries_depth_bounds_lavapipe_e2e": 3,
+        "entry337_sm66_mesh_rayquery_gpu_e2e": 3,
+        "entry339_hdr10_scrgb_and_subbox_copy_e2e": 2,
+        "entry343_counters_demote_sparse_gpu_e2e": 3,
+        "entry347_depthclip_vrs_multiqueue_e2e": 4,
+        "entry349_wireframe_alpha2cov_depth_resolve_e2e": 3,
+        "entry352_barycentrics_coverage_interp_e2e": 3,
+        "entry353_hlsl_gs_tess_logicop_e2e": 3,
+        "entry357_dxil_bitops_f16_quadvote_gpu_e2e": 3,
+        "entry360_hlsl_f16_lit_sampler_cmp_gpu_e2e": 5,
+        "entry361_indexed_resource_arrays_gpu_e2e": 5,
+        "entry364_cbuffer_spaces_switch_luts_gpu_e2e": 6,
+        "entry367_dualsrc_blend_primrestart_topology_gpu_e2e": 7,
+        "entry373_wave_interlocked_msaa_append_bab_gpu_e2e": 6,
+        "entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e": 5,
+        "fp16_quad_wave_timestamps_lavapipe_e2e": 5,
+        "frame_arena_zero_alloc": 1,
+        "indirect_count_subresource_ds_lavapipe_e2e": 4,
+        "int64_atomics_minlod_depth_bias_lavapipe_e2e": 5,
+        "msaa_resolve_clear_uav_predication_lavapipe_e2e": 3,
+        "mt_concurrency_and_queue_stress_lavapipe_e2e": 2,
+        "multi_queue_timeline_lavapipe_e2e": 1,
+        "multi_viewport_mrt_minlod_lavapipe_e2e": 3,
+        "rhi_cpu_fuzz_hardening": 8,
+        "rhi_fuzz_hardening": 4,
+        "rt_pipeline_lavapipe_e2e": 3,
+        "sm5_dxil_lavapipe_e2e": 10,
+        "sm66_dxil_bindless_wave_gpu": 4,
+        "sparse_and_secondary_bundles_lavapipe_e2e": 4,
+        "tessellation_vrs_lavapipe_e2e": 4,
+        "wave_rawbuf_barrier_coalescing_lavapipe_e2e": 3
+      }
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "cargo_target_dir": "$HOME/.cache/al-wsl-rhi",
+      "entry375_passed": 5,
+      "entry375_failed": 0,
+      "entry375_ignored": 0,
+      "runtime_seconds": 0.16
+    }
+  },
+  "verification_commands": [
+    "cargo fmt --check",
+    "cargo clippy -p al-rhi --all-targets -- -D warnings",
+    "cargo test -p al-rhi -- --test-threads=1",
+    "wsl CARGO_TARGET_DIR=$HOME/.cache/al-wsl-rhi cargo test -p al-rhi --test entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e -- --nocapture --test-threads=1"
+  ],
+  "notes": "Zero external crates added. Strictly scoped to crates/al-rhi/ and progress/traces/entry375_rhi_texel_buffer_arrays_3d_uav_indirect_gpu_e2e.json. No push performed."
+}

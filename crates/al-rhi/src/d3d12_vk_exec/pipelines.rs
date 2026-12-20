@@ -3,8 +3,8 @@
 
 use super::descriptors::{
     extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
-    validate_spirv_declared_bindings, CompiledPsoSetLayout, DescriptorArrayLen,
-    StorageImageScalarKind,
+    extract_texel_buffer_bindings_into, validate_spirv_declared_bindings, CompiledPsoSetLayout,
+    DescriptorArrayLen, StorageImageScalarKind,
 };
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_logic_op_to_vk,
@@ -1053,11 +1053,14 @@ impl D3d12VkExecutor {
         validate_spirv_declared_bindings("cs", spec.id, &spec.cs_spirv, &spec.bindings)?;
         let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
         extract_descriptor_array_counts_into(&spec.cs_spirv, &mut array_counts);
+        let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
+        extract_texel_buffer_bindings_into(&spec.cs_spirv, &mut texel_bindings);
         let mut layout = self.build_layout_for_bindings_with_arrays(
             &spec.bindings,
             VK_SHADER_STAGE_COMPUTE_BIT,
             true,
             &array_counts,
+            &texel_bindings,
         )?;
         let mut storage_kinds = BTreeMap::new();
         extract_storage_image_kinds_into(&spec.cs_spirv, &mut storage_kinds);
@@ -1234,31 +1237,40 @@ impl D3d12VkExecutor {
             VK_SHADER_STAGE_ALL_GRAPHICS
         };
         let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
         if let Some(ms_words) = &spec.ms_spirv {
             extract_descriptor_array_counts_into(ms_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(ms_words, &mut texel_bindings);
         } else {
             extract_descriptor_array_counts_into(&spec.vs_spirv, &mut array_counts);
+            extract_texel_buffer_bindings_into(&spec.vs_spirv, &mut texel_bindings);
         }
         if let Some(hs_words) = &ext.hull_spirv {
             extract_descriptor_array_counts_into(hs_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(hs_words, &mut texel_bindings);
         }
         if let Some(ds_words) = &ext.domain_spirv {
             extract_descriptor_array_counts_into(ds_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(ds_words, &mut texel_bindings);
         }
         if let Some(as_words) = &spec.as_spirv {
             extract_descriptor_array_counts_into(as_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(as_words, &mut texel_bindings);
         }
         if let Some(gs_words) = &spec.gs_spirv {
             extract_descriptor_array_counts_into(gs_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(gs_words, &mut texel_bindings);
         }
         if let Some(ps_words) = &spec.ps_spirv {
             extract_descriptor_array_counts_into(ps_words, &mut array_counts);
+            extract_texel_buffer_bindings_into(ps_words, &mut texel_bindings);
         }
         let mut layout = self.build_layout_for_bindings_with_arrays(
             &spec.bindings,
             stage_flags,
             true,
             &array_counts,
+            &texel_bindings,
         )?;
         let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
         if let Some(ms_words) = &spec.ms_spirv {
