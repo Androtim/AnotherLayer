@@ -52,6 +52,7 @@ pub mod veh;
 pub mod vfs;
 pub mod video_bridge;
 pub mod vmem;
+pub mod websocket;
 pub mod wic_com;
 pub mod wic_encode;
 pub mod wic_gif;
