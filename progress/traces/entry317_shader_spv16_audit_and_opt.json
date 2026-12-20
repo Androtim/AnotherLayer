@@ -1,0 +1,143 @@
+{
+  "entry": 317,
+  "milestone": "M14",
+  "title": "Systematic Khronos SPIR-V 1.6 specification audit across al-shader and IEEE-754-safe composite/vector/bitwise folding in spv_opt",
+  "branch": "entry317-shader-spv16-audit-and-opt",
+  "base_commit": "8e84f7d",
+  "spec_reference": {
+    "source": "KhronosGroup/SPIRV-Headers unified1",
+    "grammars": [
+      "spirv.core.grammar.json (899 opcodes, 59 operand kinds)",
+      "extinst.glsl.std.450.grammar.json (81 extended instructions)"
+    ]
+  },
+  "audit_coverage": {
+    "total_spv_constants_locked_by_unit_tests": 1247,
+    "per_file_locked_assertions": {
+      "spirv.rs": 271,
+      "sm5_spirv.rs": 238,
+      "dxil.rs": 394,
+      "spv_opt.rs": 280,
+      "tessellation.rs": 64
+    },
+    "op_comment_annotations_checked": 73,
+    "glsl_std_450_consts_checked": 99,
+    "memory_semantics_consts_checked": 10
+  },
+  "mismatches_fixed": [
+    {
+      "file": "crates/al-shader/src/spirv.rs",
+      "line": 239,
+      "symbol": "CAP_DERIVATIVE_CONTROL",
+      "before": 49,
+      "after": 51,
+      "impact": "49 is Capability::StorageImageExtendedFormats, not Capability::DerivativeControl (51). The SPIR-V validator checked cap == 49 when tracking derivative-control capability usage."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "line": 196,
+      "symbol": "CAP_IMAGE_GATHER_EXTENDED",
+      "before": 51,
+      "after": 25,
+      "impact": "51 is Capability::DerivativeControl, not Capability::ImageGatherExtended (25). SM5 gather4_po/gather4_po_c lowering emitted the wrong capability."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs",
+      "line": 679,
+      "symbol": "DEC_INVARIANT",
+      "before": 43,
+      "after": 18,
+      "impact": "43 is Decoration::InputAttachmentIndex (which requires a literal operand), not Decoration::Invariant (18). DXIL position outputs emitted invalid zero-operand OpDecorate InputAttachmentIndex."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "line": 157,
+      "symbol": "OP_DPDX_COARSE",
+      "before": 212,
+      "after": 213,
+      "impact": "Rotated derivative opcode value: 212 is OpFwidthFine, whereas OpDPdxCoarse is 213."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "line": 158,
+      "symbol": "OP_DPDY_COARSE",
+      "before": 213,
+      "after": 214,
+      "impact": "Rotated derivative opcode value: 213 is OpDPdxCoarse, whereas OpDPdyCoarse is 214."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "line": 159,
+      "symbol": "OP_FWIDTH_FINE",
+      "before": 214,
+      "after": 212,
+      "impact": "Rotated derivative opcode value: 214 is OpDPdyCoarse, whereas OpFwidthFine is 212."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "line": 260,
+      "symbol": "DEC_COHERENT",
+      "before": 24,
+      "after": 23,
+      "impact": "24 is Decoration::NonWritable, not Decoration::Coherent (23). Read-only buffers were falsely treated as coherent/volatile, blocking memory optimizations, while actual Coherent decorations were missed."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "line": 261,
+      "symbol": "DEC_VOLATILE",
+      "before": 25,
+      "after": 21,
+      "impact": "25 is Decoration::NonReadable, not Decoration::Volatile (21). NonReadable decorations falsely disabled memory optimizations, while actual Volatile decorations were missed."
+    }
+  ],
+  "optimizer_improvements": {
+    "file": "crates/al-shader/src/spv_opt.rs",
+    "changes": [
+      "Tracked OpConstantComposite and OpConstantNull in ModuleTables with safe get_or_create_const_composite and get_or_create_scalar_zero helpers (never inserting OpUndef).",
+      "Extended OpCompositeExtract folding to OpConstantComposite, OpConstantNull vectors, type-checked OpCompositeConstruct, OpCompositeInsert (same-lane -> object, other-lane -> direct extract from base), and OpVectorShuffle (direct extract from source vector or direct element).",
+      "Added OpCompositeInsert simplifications: round-trip extract+insert identity -> base, same-lane overwrite bypass, and constant-composite insert folding.",
+      "Added OpVectorShuffle simplifications: duplicate source selector canonicalization, first/second-operand identity folding, constant-vector shuffle -> OpConstantComposite, and construct-source shuffle -> OpCompositeConstruct.",
+      "Added OpCompositeConstruct vector folding: all-constant vector -> OpConstantComposite and identity reconstruction vec(v.0, v.1, ...) -> v (verified live in real HLSL ps_5_0 texel load lowering).",
+      "Added pure 32-bit integer/bitwise constant folding and identities: OpNot (and double-not), OpSNegate (and double-negate), OpBitReverse, OpBitCount, OpBitFieldUExtract, OpBitFieldSExtract, OpBitFieldInsert, overflow-guarded OpSDiv/OpSRem, and OpBitwiseOr with 0xFFFF_FFFF."
+    ],
+    "metrics": {
+      "composite_shuffle_test_insts_before": 29,
+      "composite_shuffle_test_insts_after": 13,
+      "composite_shuffle_reduction_pct": 55.2,
+      "composite_shuffle_op_counts_after": {
+        "OpVectorShuffle": 0,
+        "OpCompositeConstruct": 0,
+        "OpCompositeInsert": 0,
+        "OpCompositeExtract": 1
+      },
+      "integer_bitwise_test_insts_before": 24,
+      "integer_bitwise_test_insts_after": 13,
+      "integer_bitwise_reduction_pct": 45.8,
+      "fuzz_cases_validated": 40
+    }
+  },
+  "new_tests": [
+    "spirv::spv16_spec_audit_tests::spirv_constants_match_khronos_spv16_spec (271 assertions)",
+    "sm5_spirv::spv16_spec_audit_tests::sm5_spirv_constants_match_khronos_spv16_spec (238 assertions)",
+    "dxil::spv16_spec_audit_tests::dxil_constants_match_khronos_spv16_spec (394 assertions)",
+    "spv_opt::spv16_spec_audit_tests::spv_opt_constants_match_khronos_spv16_spec (280 assertions)",
+    "tessellation::spv16_spec_audit_tests::tessellation_constants_match_khronos_spv16_spec (64 assertions)",
+    "spv_opt::tests::folds_composite_extract_insert_shuffle_and_const_vectors_ieee_safe",
+    "spv_opt::tests::folds_scalar_pure_integer_and_bitwise_ops_safely",
+    "spv_opt::tests::non_writable_dec_no_longer_masquerades_as_coherent_volatile",
+    "spv_opt::tests::fuzz_composite_shuffle_extract_insert_dags_remain_valid"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_shader_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_shader": {
+      "passed": 271,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 260,
+      "integration_and_fuzz_tests": 11
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

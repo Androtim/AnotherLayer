@@ -193,7 +193,7 @@ const CAP_SAMPLED_BUFFER: u32 = 46;
 const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_IMAGE_QUERY: u32 = 50;
-const CAP_IMAGE_GATHER_EXTENDED: u32 = 51;
+const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -8961,9 +8961,15 @@ mod tests {
             let binding = |slot| find(OP_DECORATE, &|a| a[1..] == [DEC_BINDING, slot])[0];
             let constant = |ty, value| find(OP_CONSTANT, &|a| a[0] == ty && a[2] == value)[1];
             let int = find(OP_TYPE_INT, &|a| a[1..] == [32, 1])[0];
-            let coords = find(OP_COMPOSITE_CONSTRUCT, &|a| {
-                a[2..] == [constant(int, 2), constant(int, 0)]
-            })[1];
+            let coords = insts
+                .iter()
+                .find_map(|&(op, a)| {
+                    (matches!(op, OP_CONSTANT_COMPOSITE | OP_COMPOSITE_CONSTRUCT)
+                        && a.len() == 4
+                        && a[2..] == [constant(int, 2), constant(int, 0)])
+                    .then(|| a[1])
+                })
+                .unwrap_or_else(|| panic!("{target}: missing folded/constructed coord (2, 0)"));
             // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpImageFetch
             let image = find(OP_LOAD, &|a| a[2] == binding(16 + 5))[1];
             let texel = find(OP_IMAGE_FETCH, &|a| {
@@ -8972,8 +8978,8 @@ mod tests {
             let channel = |i| find(OP_COMPOSITE_EXTRACT, &|a| a[2..] == [texel, i])[1];
             let (ptr, value) = if target == "ps_5_0" {
                 let output = find(OP_DECORATE, &|a| a[1..] == [DEC_LOCATION, 0])[0];
-                let rgba = [0, 1, 2, 3].map(channel);
-                (output, find(OP_COMPOSITE_CONSTRUCT, &|a| a[2..] == rgba)[1])
+                // spv_opt folds identity vec4(texel.0, texel.1, texel.2, texel.3) straight to texel.
+                (output, texel)
             } else {
                 let uint = find(OP_TYPE_INT, &|a| a[1..] == [32, 0])[0];
                 let zero = constant(uint, 0);
@@ -11194,5 +11200,353 @@ mod tests {
             insts.iter().any(|&(op, _)| op == OP_LOGICAL_NOT) || select_count >= 3,
             "expected OpLogicalNot or folded swapped OpSelect arms (select_count={select_count})"
         );
+    }
+}
+
+#[cfg(test)]
+mod spv16_spec_audit_tests {
+    use super::*;
+
+    /// Locks down all SPIR-V 1.6 opcodes, enums, and GLSL.std.450 IDs against
+    /// official Khronos SPIRV-Headers unified1 grammar JSONs.
+    #[test]
+    fn sm5_spirv_constants_match_khronos_spv16_spec() {
+        assert_eq!(OP_EXTENSION, 10, "Opcode::OpExtension");
+        assert_eq!(OP_EXT_INST_IMPORT, 11, "Opcode::OpExtInstImport");
+        assert_eq!(OP_EXT_INST, 12, "Opcode::OpExtInst");
+        assert_eq!(OP_MEMORY_MODEL, 14, "Opcode::OpMemoryModel");
+        assert_eq!(OP_ENTRY_POINT, 15, "Opcode::OpEntryPoint");
+        assert_eq!(OP_EXECUTION_MODE, 16, "Opcode::OpExecutionMode");
+        assert_eq!(OP_CAPABILITY, 17, "Opcode::OpCapability");
+        assert_eq!(OP_TYPE_VOID, 19, "Opcode::OpTypeVoid");
+        assert_eq!(OP_TYPE_BOOL, 20, "Opcode::OpTypeBool");
+        assert_eq!(OP_TYPE_INT, 21, "Opcode::OpTypeInt");
+        assert_eq!(OP_TYPE_FLOAT, 22, "Opcode::OpTypeFloat");
+        assert_eq!(OP_TYPE_VECTOR, 23, "Opcode::OpTypeVector");
+        assert_eq!(OP_TYPE_IMAGE, 25, "Opcode::OpTypeImage");
+        assert_eq!(OP_TYPE_SAMPLER, 26, "Opcode::OpTypeSampler");
+        assert_eq!(OP_TYPE_SAMPLED_IMAGE, 27, "Opcode::OpTypeSampledImage");
+        assert_eq!(OP_TYPE_ARRAY, 28, "Opcode::OpTypeArray");
+        assert_eq!(OP_TYPE_RUNTIME_ARRAY, 29, "Opcode::OpTypeRuntimeArray");
+        assert_eq!(OP_TYPE_STRUCT, 30, "Opcode::OpTypeStruct");
+        assert_eq!(OP_TYPE_POINTER, 32, "Opcode::OpTypePointer");
+        assert_eq!(OP_TYPE_FUNCTION, 33, "Opcode::OpTypeFunction");
+        assert_eq!(OP_CONSTANT_TRUE, 41, "Opcode::OpConstantTrue");
+        assert_eq!(OP_CONSTANT_FALSE, 42, "Opcode::OpConstantFalse");
+        assert_eq!(OP_CONSTANT, 43, "Opcode::OpConstant");
+        assert_eq!(OP_CONSTANT_COMPOSITE, 44, "Opcode::OpConstantComposite");
+        assert_eq!(OP_FUNCTION, 54, "Opcode::OpFunction");
+        assert_eq!(OP_FUNCTION_END, 56, "Opcode::OpFunctionEnd");
+        assert_eq!(OP_VARIABLE, 59, "Opcode::OpVariable");
+        assert_eq!(OP_IMAGE_TEXEL_POINTER, 60, "Opcode::OpImageTexelPointer");
+        assert_eq!(OP_LOAD, 61, "Opcode::OpLoad");
+        assert_eq!(OP_STORE, 62, "Opcode::OpStore");
+        assert_eq!(OP_ACCESS_CHAIN, 65, "Opcode::OpAccessChain");
+        assert_eq!(OP_ARRAY_LENGTH, 68, "Opcode::OpArrayLength");
+        assert_eq!(OP_DECORATE, 71, "Opcode::OpDecorate");
+        assert_eq!(OP_MEMBER_DECORATE, 72, "Opcode::OpMemberDecorate");
+        assert_eq!(OP_COMPOSITE_CONSTRUCT, 80, "Opcode::OpCompositeConstruct");
+        assert_eq!(OP_COMPOSITE_EXTRACT, 81, "Opcode::OpCompositeExtract");
+        assert_eq!(OP_SAMPLED_IMAGE, 86, "Opcode::OpSampledImage");
+        assert_eq!(
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD, 87,
+            "Opcode::OpImageSampleImplicitLod"
+        );
+        assert_eq!(
+            OP_IMAGE_SAMPLE_EXPLICIT_LOD, 88,
+            "Opcode::OpImageSampleExplicitLod"
+        );
+        assert_eq!(
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, 89,
+            "Opcode::OpImageSampleDrefImplicitLod"
+        );
+        assert_eq!(
+            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, 90,
+            "Opcode::OpImageSampleDrefExplicitLod"
+        );
+        assert_eq!(OP_IMAGE_FETCH, 95, "Opcode::OpImageFetch");
+        assert_eq!(OP_IMAGE_GATHER, 96, "Opcode::OpImageGather");
+        assert_eq!(OP_IMAGE_DREF_GATHER, 97, "Opcode::OpImageDrefGather");
+        assert_eq!(OP_IMAGE_READ, 98, "Opcode::OpImageRead");
+        assert_eq!(OP_IMAGE_WRITE, 99, "Opcode::OpImageWrite");
+        assert_eq!(OP_IMAGE_QUERY_SIZE_LOD, 103, "Opcode::OpImageQuerySizeLod");
+        assert_eq!(OP_IMAGE_QUERY_SIZE, 104, "Opcode::OpImageQuerySize");
+        assert_eq!(OP_IMAGE_QUERY_LOD, 105, "Opcode::OpImageQueryLod");
+        assert_eq!(OP_IMAGE_QUERY_LEVELS, 106, "Opcode::OpImageQueryLevels");
+        assert_eq!(OP_IMAGE_QUERY_SAMPLES, 107, "Opcode::OpImageQuerySamples");
+        assert_eq!(OP_CONVERT_F_TO_U, 109, "Opcode::OpConvertFToU");
+        assert_eq!(OP_CONVERT_F_TO_S, 110, "Opcode::OpConvertFToS");
+        assert_eq!(OP_CONVERT_S_TO_F, 111, "Opcode::OpConvertSToF");
+        assert_eq!(OP_CONVERT_U_TO_F, 112, "Opcode::OpConvertUToF");
+        assert_eq!(OP_BITCAST, 124, "Opcode::OpBitcast");
+        assert_eq!(OP_S_NEGATE, 126, "Opcode::OpSNegate");
+        assert_eq!(OP_F_NEGATE, 127, "Opcode::OpFNegate");
+        assert_eq!(OP_I_ADD, 128, "Opcode::OpIAdd");
+        assert_eq!(OP_F_ADD, 129, "Opcode::OpFAdd");
+        assert_eq!(OP_I_SUB, 130, "Opcode::OpISub");
+        assert_eq!(OP_I_MUL, 132, "Opcode::OpIMul");
+        assert_eq!(OP_F_MUL, 133, "Opcode::OpFMul");
+        assert_eq!(OP_U_DIV, 134, "Opcode::OpUDiv");
+        assert_eq!(OP_F_DIV, 136, "Opcode::OpFDiv");
+        assert_eq!(OP_U_MOD, 137, "Opcode::OpUMod");
+        assert_eq!(OP_I_ADD_CARRY, 149, "Opcode::OpIAddCarry");
+        assert_eq!(OP_I_SUB_BORROW, 150, "Opcode::OpISubBorrow");
+        assert_eq!(OP_U_MUL_EXTENDED, 151, "Opcode::OpUMulExtended");
+        assert_eq!(OP_S_MUL_EXTENDED, 152, "Opcode::OpSMulExtended");
+        assert_eq!(OP_LOGICAL_NOT_EQUAL, 165, "Opcode::OpLogicalNotEqual");
+        assert_eq!(OP_LOGICAL_OR, 166, "Opcode::OpLogicalOr");
+        assert_eq!(OP_LOGICAL_AND, 167, "Opcode::OpLogicalAnd");
+        assert_eq!(OP_LOGICAL_NOT, 168, "Opcode::OpLogicalNot");
+        assert_eq!(OP_SELECT, 169, "Opcode::OpSelect");
+        assert_eq!(OP_I_EQUAL, 170, "Opcode::OpIEqual");
+        assert_eq!(OP_I_NOT_EQUAL, 171, "Opcode::OpINotEqual");
+        assert_eq!(OP_U_GREATER_THAN_EQUAL, 174, "Opcode::OpUGreaterThanEqual");
+        assert_eq!(OP_S_GREATER_THAN_EQUAL, 175, "Opcode::OpSGreaterThanEqual");
+        assert_eq!(OP_U_LESS_THAN, 176, "Opcode::OpULessThan");
+        assert_eq!(OP_S_LESS_THAN, 177, "Opcode::OpSLessThan");
+        assert_eq!(OP_F_ORD_EQUAL, 180, "Opcode::OpFOrdEqual");
+        assert_eq!(OP_F_UNORD_NOT_EQUAL, 183, "Opcode::OpFUnordNotEqual");
+        assert_eq!(OP_F_ORD_LESS_THAN, 184, "Opcode::OpFOrdLessThan");
+        assert_eq!(
+            OP_F_ORD_GREATER_THAN_EQUAL, 190,
+            "Opcode::OpFOrdGreaterThanEqual"
+        );
+        assert_eq!(OP_SHIFT_RIGHT_LOGICAL, 194, "Opcode::OpShiftRightLogical");
+        assert_eq!(
+            OP_SHIFT_RIGHT_ARITHMETIC, 195,
+            "Opcode::OpShiftRightArithmetic"
+        );
+        assert_eq!(OP_SHIFT_LEFT_LOGICAL, 196, "Opcode::OpShiftLeftLogical");
+        assert_eq!(OP_BITWISE_OR, 197, "Opcode::OpBitwiseOr");
+        assert_eq!(OP_BITWISE_XOR, 198, "Opcode::OpBitwiseXor");
+        assert_eq!(OP_BITWISE_AND, 199, "Opcode::OpBitwiseAnd");
+        assert_eq!(OP_NOT, 200, "Opcode::OpNot");
+        assert_eq!(OP_BIT_FIELD_INSERT, 201, "Opcode::OpBitFieldInsert");
+        assert_eq!(OP_BIT_FIELD_S_EXTRACT, 202, "Opcode::OpBitFieldSExtract");
+        assert_eq!(OP_BIT_FIELD_U_EXTRACT, 203, "Opcode::OpBitFieldUExtract");
+        assert_eq!(OP_BIT_REVERSE, 204, "Opcode::OpBitReverse");
+        assert_eq!(OP_BIT_COUNT, 205, "Opcode::OpBitCount");
+        assert_eq!(OP_DPDX, 207, "Opcode::OpDPdx");
+        assert_eq!(OP_DPDY, 208, "Opcode::OpDPdy");
+        assert_eq!(OP_CONTROL_BARRIER, 224, "Opcode::OpControlBarrier");
+        assert_eq!(OP_MEMORY_BARRIER, 225, "Opcode::OpMemoryBarrier");
+        assert_eq!(OP_ATOMIC_EXCHANGE, 229, "Opcode::OpAtomicExchange");
+        assert_eq!(
+            OP_ATOMIC_COMPARE_EXCHANGE, 230,
+            "Opcode::OpAtomicCompareExchange"
+        );
+        assert_eq!(OP_ATOMIC_I_ADD, 234, "Opcode::OpAtomicIAdd");
+        assert_eq!(OP_ATOMIC_S_MIN, 236, "Opcode::OpAtomicSMin");
+        assert_eq!(OP_ATOMIC_U_MIN, 237, "Opcode::OpAtomicUMin");
+        assert_eq!(OP_ATOMIC_S_MAX, 238, "Opcode::OpAtomicSMax");
+        assert_eq!(OP_ATOMIC_U_MAX, 239, "Opcode::OpAtomicUMax");
+        assert_eq!(OP_ATOMIC_AND, 240, "Opcode::OpAtomicAnd");
+        assert_eq!(OP_ATOMIC_OR, 241, "Opcode::OpAtomicOr");
+        assert_eq!(OP_ATOMIC_XOR, 242, "Opcode::OpAtomicXor");
+        assert_eq!(OP_EMIT_VERTEX, 218, "Opcode::OpEmitVertex");
+        assert_eq!(OP_END_PRIMITIVE, 219, "Opcode::OpEndPrimitive");
+        assert_eq!(OP_LOOP_MERGE, 246, "Opcode::OpLoopMerge");
+        assert_eq!(OP_SELECTION_MERGE, 247, "Opcode::OpSelectionMerge");
+        assert_eq!(OP_LABEL, 248, "Opcode::OpLabel");
+        assert_eq!(OP_BRANCH, 249, "Opcode::OpBranch");
+        assert_eq!(OP_BRANCH_CONDITIONAL, 250, "Opcode::OpBranchConditional");
+        assert_eq!(OP_SWITCH, 251, "Opcode::OpSwitch");
+        assert_eq!(OP_KILL, 252, "Opcode::OpKill");
+        assert_eq!(OP_RETURN, 253, "Opcode::OpReturn");
+        assert_eq!(GLSL_ROUND_EVEN, 2, "GLSL.std.450::RoundEven");
+        assert_eq!(GLSL_TRUNC, 3, "GLSL.std.450::Trunc");
+        assert_eq!(GLSL_F_ABS, 4, "GLSL.std.450::FAbs");
+        assert_eq!(GLSL_FLOOR, 8, "GLSL.std.450::Floor");
+        assert_eq!(GLSL_CEIL, 9, "GLSL.std.450::Ceil");
+        assert_eq!(GLSL_FRACT, 10, "GLSL.std.450::Fract");
+        assert_eq!(GLSL_SIN, 13, "GLSL.std.450::Sin");
+        assert_eq!(GLSL_COS, 14, "GLSL.std.450::Cos");
+        assert_eq!(GLSL_EXP2, 29, "GLSL.std.450::Exp2");
+        assert_eq!(GLSL_LOG2, 30, "GLSL.std.450::Log2");
+        assert_eq!(GLSL_SQRT, 31, "GLSL.std.450::Sqrt");
+        assert_eq!(GLSL_INVERSE_SQRT, 32, "GLSL.std.450::InverseSqrt");
+        assert_eq!(GLSL_F_MIN, 37, "GLSL.std.450::FMin");
+        assert_eq!(GLSL_U_MIN, 38, "GLSL.std.450::UMin");
+        assert_eq!(GLSL_S_MIN, 39, "GLSL.std.450::SMin");
+        assert_eq!(GLSL_F_MAX, 40, "GLSL.std.450::FMax");
+        assert_eq!(GLSL_U_MAX, 41, "GLSL.std.450::UMax");
+        assert_eq!(GLSL_S_MAX, 42, "GLSL.std.450::SMax");
+        assert_eq!(GLSL_F_CLAMP, 43, "GLSL.std.450::FClamp");
+        assert_eq!(GLSL_FMA, 50, "GLSL.std.450::Fma");
+        assert_eq!(GLSL_PACK_HALF_2X16, 58, "GLSL.std.450::PackHalf2x16");
+        assert_eq!(GLSL_UNPACK_HALF_2X16, 62, "GLSL.std.450::UnpackHalf2x16");
+        assert_eq!(GLSL_FIND_I_LSB, 73, "GLSL.std.450::FindILsb");
+        assert_eq!(GLSL_FIND_S_MSB, 74, "GLSL.std.450::FindSMsb");
+        assert_eq!(GLSL_FIND_U_MSB, 75, "GLSL.std.450::FindUMsb");
+        assert_eq!(GLSL_N_MIN, 79, "GLSL.std.450::NMin");
+        assert_eq!(GLSL_N_MAX, 80, "GLSL.std.450::NMax");
+        assert_eq!(GLSL_N_CLAMP, 81, "GLSL.std.450::NClamp");
+        assert_eq!(CAP_SHADER, 1, "Capability::Shader");
+        assert_eq!(CAP_GEOMETRY, 2, "Capability::Geometry");
+        assert_eq!(CAP_TESSELLATION, 3, "Capability::Tessellation");
+        assert_eq!(
+            CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING, 29,
+            "Capability::SampledImageArrayDynamicIndexing"
+        );
+        assert_eq!(CAP_SAMPLED_1D, 43, "Capability::Sampled1D");
+        assert_eq!(CAP_IMAGE_1D, 44, "Capability::Image1D");
+        assert_eq!(CAP_SAMPLED_CUBE_ARRAY, 45, "Capability::SampledCubeArray");
+        assert_eq!(CAP_SAMPLED_BUFFER, 46, "Capability::SampledBuffer");
+        assert_eq!(CAP_IMAGE_BUFFER, 47, "Capability::ImageBuffer");
+        assert_eq!(CAP_IMAGE_MS_ARRAY, 48, "Capability::ImageMSArray");
+        assert_eq!(CAP_IMAGE_QUERY, 50, "Capability::ImageQuery");
+        assert_eq!(
+            CAP_IMAGE_GATHER_EXTENDED, 25,
+            "Capability::ImageGatherExtended"
+        );
+        assert_eq!(
+            CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT, 55,
+            "Capability::StorageImageReadWithoutFormat"
+        );
+        assert_eq!(
+            CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT, 56,
+            "Capability::StorageImageWriteWithoutFormat"
+        );
+        assert_eq!(CAP_SHADER_NON_UNIFORM, 5301, "Capability::ShaderNonUniform");
+        assert_eq!(
+            CAP_RUNTIME_DESCRIPTOR_ARRAY, 5302,
+            "Capability::RuntimeDescriptorArray"
+        );
+        assert_eq!(
+            CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING, 5307,
+            "Capability::SampledImageArrayNonUniformIndexing"
+        );
+        assert_eq!(EXEC_MODEL_VERTEX, 0, "ExecutionModel::Vertex");
+        assert_eq!(
+            EXEC_MODEL_TESSELLATION_CONTROL, 1,
+            "ExecutionModel::TessellationControl"
+        );
+        assert_eq!(
+            EXEC_MODEL_TESSELLATION_EVALUATION, 2,
+            "ExecutionModel::TessellationEvaluation"
+        );
+        assert_eq!(EXEC_MODEL_GEOMETRY, 3, "ExecutionModel::Geometry");
+        assert_eq!(EXEC_MODEL_FRAGMENT, 4, "ExecutionModel::Fragment");
+        assert_eq!(EXEC_MODEL_GL_COMPUTE, 5, "ExecutionModel::GLCompute");
+        assert_eq!(EXEC_MODE_INVOCATIONS, 0, "ExecutionMode::Invocations");
+        assert_eq!(EXEC_MODE_SPACING_EQUAL, 1, "ExecutionMode::SpacingEqual");
+        assert_eq!(
+            EXEC_MODE_SPACING_FRACTIONAL_EVEN, 2,
+            "ExecutionMode::SpacingFractionalEven"
+        );
+        assert_eq!(
+            EXEC_MODE_SPACING_FRACTIONAL_ODD, 3,
+            "ExecutionMode::SpacingFractionalOdd"
+        );
+        assert_eq!(EXEC_MODE_VERTEX_ORDER_CW, 4, "ExecutionMode::VertexOrderCw");
+        assert_eq!(
+            EXEC_MODE_VERTEX_ORDER_CCW, 5,
+            "ExecutionMode::VertexOrderCcw"
+        );
+        assert_eq!(
+            EXEC_MODE_ORIGIN_UPPER_LEFT, 7,
+            "ExecutionMode::OriginUpperLeft"
+        );
+        assert_eq!(EXEC_MODE_POINT_MODE, 10, "ExecutionMode::PointMode");
+        assert_eq!(
+            EXEC_MODE_DEPTH_REPLACING, 12,
+            "ExecutionMode::DepthReplacing"
+        );
+        assert_eq!(EXEC_MODE_LOCAL_SIZE, 17, "ExecutionMode::LocalSize");
+        assert_eq!(EXEC_MODE_INPUT_POINTS, 19, "ExecutionMode::InputPoints");
+        assert_eq!(EXEC_MODE_INPUT_LINES, 20, "ExecutionMode::InputLines");
+        assert_eq!(
+            EXEC_MODE_INPUT_LINES_ADJACENCY, 21,
+            "ExecutionMode::InputLinesAdjacency"
+        );
+        assert_eq!(EXEC_MODE_TRIANGLES, 22, "ExecutionMode::Triangles");
+        assert_eq!(
+            EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, 23,
+            "ExecutionMode::InputTrianglesAdjacency"
+        );
+        assert_eq!(EXEC_MODE_QUADS, 24, "ExecutionMode::Quads");
+        assert_eq!(EXEC_MODE_ISOLINES, 25, "ExecutionMode::Isolines");
+        assert_eq!(
+            EXEC_MODE_OUTPUT_VERTICES, 26,
+            "ExecutionMode::OutputVertices"
+        );
+        assert_eq!(EXEC_MODE_OUTPUT_POINTS, 27, "ExecutionMode::OutputPoints");
+        assert_eq!(
+            EXEC_MODE_OUTPUT_LINE_STRIP, 28,
+            "ExecutionMode::OutputLineStrip"
+        );
+        assert_eq!(
+            EXEC_MODE_OUTPUT_TRIANGLE_STRIP, 29,
+            "ExecutionMode::OutputTriangleStrip"
+        );
+        assert_eq!(SC_UNIFORM_CONSTANT, 0, "StorageClass::UniformConstant");
+        assert_eq!(SC_INPUT, 1, "StorageClass::Input");
+        assert_eq!(SC_UNIFORM, 2, "StorageClass::Uniform");
+        assert_eq!(SC_OUTPUT, 3, "StorageClass::Output");
+        assert_eq!(SC_WORKGROUP, 4, "StorageClass::Workgroup");
+        assert_eq!(SC_FUNCTION, 7, "StorageClass::Function");
+        assert_eq!(SC_STORAGE_BUFFER, 12, "StorageClass::StorageBuffer");
+        assert_eq!(DEC_BLOCK, 2, "Decoration::Block");
+        assert_eq!(DEC_ARRAY_STRIDE, 6, "Decoration::ArrayStride");
+        assert_eq!(DEC_BUILTIN, 11, "Decoration::BuiltIn");
+        assert_eq!(DEC_FLAT, 14, "Decoration::Flat");
+        assert_eq!(DEC_LOCATION, 30, "Decoration::Location");
+        assert_eq!(DEC_INDEX, 32, "Decoration::Index");
+        assert_eq!(DEC_PATCH, 15, "Decoration::Patch");
+        assert_eq!(DEC_BINDING, 33, "Decoration::Binding");
+        assert_eq!(DEC_DESCRIPTOR_SET, 34, "Decoration::DescriptorSet");
+        assert_eq!(DEC_OFFSET, 35, "Decoration::Offset");
+        assert_eq!(DEC_NON_UNIFORM, 5300, "Decoration::NonUniform");
+        assert_eq!(BUILTIN_POSITION, 0, "BuiltIn::Position");
+        assert_eq!(BUILTIN_PRIMITIVE_ID, 7, "BuiltIn::PrimitiveId");
+        assert_eq!(BUILTIN_INVOCATION_ID, 8, "BuiltIn::InvocationId");
+        assert_eq!(BUILTIN_TESS_LEVEL_OUTER, 11, "BuiltIn::TessLevelOuter");
+        assert_eq!(BUILTIN_TESS_LEVEL_INNER, 12, "BuiltIn::TessLevelInner");
+        assert_eq!(BUILTIN_TESS_COORD, 13, "BuiltIn::TessCoord");
+        assert_eq!(BUILTIN_FRAG_COORD, 15, "BuiltIn::FragCoord");
+        assert_eq!(BUILTIN_FRAG_DEPTH, 22, "BuiltIn::FragDepth");
+        assert_eq!(BUILTIN_WORKGROUP_ID, 26, "BuiltIn::WorkgroupId");
+        assert_eq!(
+            BUILTIN_LOCAL_INVOCATION_ID, 27,
+            "BuiltIn::LocalInvocationId"
+        );
+        assert_eq!(
+            BUILTIN_GLOBAL_INVOCATION_ID, 28,
+            "BuiltIn::GlobalInvocationId"
+        );
+        assert_eq!(
+            BUILTIN_LOCAL_INVOCATION_INDEX, 29,
+            "BuiltIn::LocalInvocationIndex"
+        );
+        assert_eq!(BUILTIN_VERTEX_INDEX, 42, "BuiltIn::VertexIndex");
+        assert_eq!(BUILTIN_INSTANCE_INDEX, 43, "BuiltIn::InstanceIndex");
+        assert_eq!(SCOPE_DEVICE, 1, "Scope::Device");
+        assert_eq!(SCOPE_WORKGROUP, 2, "Scope::Workgroup");
+        assert_eq!(SEMANTICS_RELAXED, 0x0000, "MemorySemantics::MaskNone");
+        assert_eq!(
+            SEMANTICS_ACQUIRE_RELEASE, 0x0008,
+            "MemorySemantics::AcquireRelease"
+        );
+        assert_eq!(
+            SEMANTICS_UNIFORM_MEMORY, 0x0040,
+            "MemorySemantics::UniformMemory"
+        );
+        assert_eq!(
+            SEMANTICS_WORKGROUP_MEMORY, 0x0100,
+            "MemorySemantics::WorkgroupMemory"
+        );
+        assert_eq!(
+            SEMANTICS_ACQUIRE_RELEASE_WORKGROUP, 0x0108,
+            "MemorySemantics::AcquireRelease|WorkgroupMemory"
+        );
+        assert_eq!(IMAGE_OPERAND_BIAS, 0x0001, "ImageOperands::Bias");
+        assert_eq!(IMAGE_OPERAND_LOD, 0x0002, "ImageOperands::Lod");
+        assert_eq!(IMAGE_OPERAND_GRAD, 0x0004, "ImageOperands::Grad");
+        assert_eq!(
+            IMAGE_OPERAND_CONST_OFFSET, 0x0008,
+            "ImageOperands::ConstOffset"
+        );
+        assert_eq!(IMAGE_OPERAND_OFFSET, 0x0010, "ImageOperands::Offset");
+        assert_eq!(IMAGE_OPERAND_SAMPLE, 0x0040, "ImageOperands::Sample");
     }
 }

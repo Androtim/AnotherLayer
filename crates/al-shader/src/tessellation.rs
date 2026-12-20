@@ -168,6 +168,7 @@ pub const BUILTIN_TESS_COORD: u32 = 13;
 pub const BUILTIN_PATCH_VERTICES: u32 = 14;
 
 const GENERATOR_ID_AL_SHADER: u32 = 0x5258_5331;
+// Encodes SPIR-V AddressingModel::Logical (0) for OpMemoryModel.
 const MEMORY_MODEL_LOGICAL: u32 = 0;
 const MEMORY_MODEL_GLSL450: u32 = 1;
 
@@ -3082,5 +3083,98 @@ mod tests {
             idx += wc;
         }
         assert!(validate_tessellation_spirv(&bad_iso_ds).is_err());
+    }
+}
+
+#[cfg(test)]
+mod spv16_spec_audit_tests {
+    use super::*;
+
+    /// Locks down all SPIR-V 1.6 opcodes, enums, and GLSL.std.450 IDs against
+    /// official Khronos SPIRV-Headers unified1 grammar JSONs.
+    #[test]
+    fn tessellation_constants_match_khronos_spv16_spec() {
+        assert_eq!(OP_MEMORY_MODEL, 14, "Opcode::OpMemoryModel");
+        assert_eq!(OP_ENTRY_POINT, 15, "Opcode::OpEntryPoint");
+        assert_eq!(OP_EXECUTION_MODE, 16, "Opcode::OpExecutionMode");
+        assert_eq!(OP_CAPABILITY, 17, "Opcode::OpCapability");
+        assert_eq!(OP_TYPE_VOID, 19, "Opcode::OpTypeVoid");
+        assert_eq!(OP_TYPE_BOOL, 20, "Opcode::OpTypeBool");
+        assert_eq!(OP_TYPE_INT, 21, "Opcode::OpTypeInt");
+        assert_eq!(OP_TYPE_FLOAT, 22, "Opcode::OpTypeFloat");
+        assert_eq!(OP_TYPE_VECTOR, 23, "Opcode::OpTypeVector");
+        assert_eq!(OP_TYPE_ARRAY, 28, "Opcode::OpTypeArray");
+        assert_eq!(OP_TYPE_STRUCT, 30, "Opcode::OpTypeStruct");
+        assert_eq!(OP_TYPE_POINTER, 32, "Opcode::OpTypePointer");
+        assert_eq!(OP_TYPE_FUNCTION, 33, "Opcode::OpTypeFunction");
+        assert_eq!(OP_CONSTANT, 43, "Opcode::OpConstant");
+        assert_eq!(OP_FUNCTION, 54, "Opcode::OpFunction");
+        assert_eq!(OP_FUNCTION_END, 56, "Opcode::OpFunctionEnd");
+        assert_eq!(OP_VARIABLE, 59, "Opcode::OpVariable");
+        assert_eq!(OP_LOAD, 61, "Opcode::OpLoad");
+        assert_eq!(OP_STORE, 62, "Opcode::OpStore");
+        assert_eq!(OP_ACCESS_CHAIN, 65, "Opcode::OpAccessChain");
+        assert_eq!(OP_DECORATE, 71, "Opcode::OpDecorate");
+        assert_eq!(OP_MEMBER_DECORATE, 72, "Opcode::OpMemberDecorate");
+        assert_eq!(OP_COMPOSITE_CONSTRUCT, 80, "Opcode::OpCompositeConstruct");
+        assert_eq!(OP_COMPOSITE_EXTRACT, 81, "Opcode::OpCompositeExtract");
+        assert_eq!(OP_F_ADD, 129, "Opcode::OpFAdd");
+        assert_eq!(OP_F_SUB, 131, "Opcode::OpFSub");
+        assert_eq!(OP_F_MUL, 133, "Opcode::OpFMul");
+        assert_eq!(OP_SELECT, 169, "Opcode::OpSelect");
+        assert_eq!(OP_I_EQUAL, 170, "Opcode::OpIEqual");
+        assert_eq!(OP_U_LESS_THAN, 176, "Opcode::OpULessThan");
+        assert_eq!(OP_SELECTION_MERGE, 247, "Opcode::OpSelectionMerge");
+        assert_eq!(OP_LABEL, 248, "Opcode::OpLabel");
+        assert_eq!(OP_BRANCH, 249, "Opcode::OpBranch");
+        assert_eq!(OP_BRANCH_CONDITIONAL, 250, "Opcode::OpBranchConditional");
+        assert_eq!(OP_RETURN, 253, "Opcode::OpReturn");
+        assert_eq!(CAP_SHADER, 1, "Capability::Shader");
+        assert_eq!(CAP_TESSELLATION, 3, "Capability::Tessellation");
+        assert_eq!(
+            EXEC_MODEL_TESSELLATION_CONTROL, 1,
+            "ExecutionModel::TessellationControl"
+        );
+        assert_eq!(
+            EXEC_MODEL_TESSELLATION_EVALUATION, 2,
+            "ExecutionModel::TessellationEvaluation"
+        );
+        assert_eq!(EXEC_MODE_SPACING_EQUAL, 1, "ExecutionMode::SpacingEqual");
+        assert_eq!(
+            EXEC_MODE_SPACING_FRACTIONAL_EVEN, 2,
+            "ExecutionMode::SpacingFractionalEven"
+        );
+        assert_eq!(
+            EXEC_MODE_SPACING_FRACTIONAL_ODD, 3,
+            "ExecutionMode::SpacingFractionalOdd"
+        );
+        assert_eq!(EXEC_MODE_VERTEX_ORDER_CW, 4, "ExecutionMode::VertexOrderCw");
+        assert_eq!(
+            EXEC_MODE_VERTEX_ORDER_CCW, 5,
+            "ExecutionMode::VertexOrderCcw"
+        );
+        assert_eq!(EXEC_MODE_POINT_MODE, 10, "ExecutionMode::PointMode");
+        assert_eq!(EXEC_MODE_TRIANGLES, 22, "ExecutionMode::Triangles");
+        assert_eq!(EXEC_MODE_QUADS, 24, "ExecutionMode::Quads");
+        assert_eq!(EXEC_MODE_ISOLINES, 25, "ExecutionMode::Isolines");
+        assert_eq!(
+            EXEC_MODE_OUTPUT_VERTICES, 26,
+            "ExecutionMode::OutputVertices"
+        );
+        assert_eq!(SC_INPUT, 1, "StorageClass::Input");
+        assert_eq!(SC_OUTPUT, 3, "StorageClass::Output");
+        assert_eq!(DEC_BLOCK, 2, "Decoration::Block");
+        assert_eq!(DEC_BUILTIN, 11, "Decoration::BuiltIn");
+        assert_eq!(DEC_PATCH, 15, "Decoration::Patch");
+        assert_eq!(DEC_LOCATION, 30, "Decoration::Location");
+        assert_eq!(BUILTIN_POSITION, 0, "BuiltIn::Position");
+        assert_eq!(BUILTIN_PRIMITIVE_ID, 7, "BuiltIn::PrimitiveId");
+        assert_eq!(BUILTIN_INVOCATION_ID, 8, "BuiltIn::InvocationId");
+        assert_eq!(BUILTIN_TESS_LEVEL_OUTER, 11, "BuiltIn::TessLevelOuter");
+        assert_eq!(BUILTIN_TESS_LEVEL_INNER, 12, "BuiltIn::TessLevelInner");
+        assert_eq!(BUILTIN_TESS_COORD, 13, "BuiltIn::TessCoord");
+        assert_eq!(BUILTIN_PATCH_VERTICES, 14, "BuiltIn::PatchVertices");
+        assert_eq!(MEMORY_MODEL_LOGICAL, 0, "AddressingModel::Logical");
+        assert_eq!(MEMORY_MODEL_GLSL450, 1, "MemoryModel::GLSL450");
     }
 }
