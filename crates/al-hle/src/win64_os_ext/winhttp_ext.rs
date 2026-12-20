@@ -1326,6 +1326,17 @@ impl WinHttpState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match table.entries.get_mut(&h_request) {
             Some(HandleEntry::Request(req)) => {
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+                // ADD_IF_NEW must check the complete field block for duplicates.
+                if dw_modifiers & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW != 0 && !complete {
+                    drop(table);
+                    return self.fail_with(
+                        "WinHttpAddRequestHeaders",
+                        ERROR_INVALID_PARAMETER,
+                        "incomplete ADD_IF_NEW request headers".into(),
+                        0,
+                    );
+                }
                 if let Err((code, detail)) = transport::check_new_request_headers(
                     &req.metadata.headers,
                     dw_modifiers,
@@ -1434,21 +1445,24 @@ impl WinHttpState {
                     return Err((ERROR_INVALID_HANDLE, "request was closed".into()));
                 };
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsendrequest#remarks
-                let upgrade_ready = match &req.state {
-                    RequestState::Open => true,
-                    RequestState::Received(exchange) => {
-                        let response = &exchange.response;
-                        response.status_code != 101 && response.read_pos == response.body.len()
+                let retry_blocked = match (&req.state, req.metadata.upgrade) {
+                    (RequestState::Exchanging(_), _) => Some("request exchange in progress"),
+                    (RequestState::Writing { .. }, true) => Some("request body write in progress"),
+                    (RequestState::Sent(_), true) => Some("receive response before retrying"),
+                    (RequestState::Received(exchange), true)
+                        if exchange.response.status_code == 101 =>
+                    {
+                        Some("request already switched protocols")
                     }
-                    _ => false,
+                    (RequestState::Received(exchange), true)
+                        if exchange.response.read_pos != exchange.response.body.len() =>
+                    {
+                        Some("read remaining response body before retrying")
+                    }
+                    _ => None,
                 };
-                if matches!(req.state, RequestState::Exchanging(_))
-                    || (req.metadata.upgrade && !upgrade_ready)
-                {
-                    return Err((
-                        ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
-                        "request already sent".into(),
-                    ));
+                if let Some(detail) = retry_blocked {
+                    return Err((ERROR_WINHTTP_INCORRECT_HANDLE_STATE, detail.into()));
                 }
                 if req.metadata.upgrade
                     && (req.metadata.verb != "GET"
@@ -1842,12 +1856,14 @@ impl WinHttpState {
                     return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                 }
             },
+            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpqueryheaders
+            // Treat a synthesized body length as one occurrence if the field is absent.
             WINHTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
                 Some(pair) => pair,
-                None if status_code == 101 => {
+                None if start_idx == 0 && status_code != 101 => (body_len.to_string(), 1),
+                None => {
                     return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                 }
-                None => (body_len.to_string(), start_idx),
             },
             WINHTTP_QUERY_RAW_HEADERS => {
                 let mut raw = format!("{version} {status_code} {status_text}\0");
