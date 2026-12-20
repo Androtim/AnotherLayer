@@ -9,7 +9,77 @@ use crate::vulkan::{
     VK_SHADER_STAGE_FRAGMENT_BIT, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
 };
 use al_core::{AlError, ErrorKind};
+use std::borrow::Cow;
 use std::ptr;
+
+const SPV_MAGIC: u32 = 0x0723_0203;
+const SPV_OP_DECORATE: u16 = 71;
+const SPV_OP_MEMBER_DECORATE: u16 = 72;
+const SPV_DECORATION_INVARIANT: u32 = 15;
+
+#[inline]
+#[must_use]
+pub(super) fn is_llvmpipe_mesh_adapter(vendor_id: u32, device_name: &str) -> bool {
+    if vendor_id == 0x10005 {
+        return true;
+    }
+    let lower = device_name.to_ascii_lowercase();
+    lower.contains("llvmpipe") || lower.contains("lavapipe")
+}
+
+/// Removes `OpDecorate %id Invariant` and `OpMemberDecorate %id %m Invariant`
+/// from a `MeshEXT` SPIR-V module.
+///
+/// Mesa `llvmpipe` (LLVM 21.1.8, `mesa-vulkan-drivers 26.0.8-1ubuntu0.3`) leaves
+/// `Location 0` vertex attributes as non-deterministic uninitialized memory when
+/// `BuiltIn Position` in a `MeshEXT` shader carries the `Invariant` decoration
+/// (either on the output array variable or on the `Block` struct member).
+/// Zero-allocation fast path when no `Invariant` decoration is present.
+#[must_use]
+pub(super) fn strip_invariant_decorations(spirv: &[u32]) -> Cow<'_, [u32]> {
+    if spirv.len() < 5 || spirv[0] != SPV_MAGIC {
+        return Cow::Borrowed(spirv);
+    }
+    let is_invariant_dec = |words: &[u32], idx: usize, wc: usize, op: u16| -> bool {
+        (op == SPV_OP_DECORATE && wc == 3 && words[idx + 2] == SPV_DECORATION_INVARIANT)
+            || (op == SPV_OP_MEMBER_DECORATE
+                && wc == 4
+                && words[idx + 3] == SPV_DECORATION_INVARIANT)
+    };
+    let mut found = false;
+    let mut i = 5usize;
+    while i < spirv.len() {
+        let wc = (spirv[i] >> 16) as usize;
+        let op = (spirv[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > spirv.len() {
+            break;
+        }
+        if is_invariant_dec(spirv, i, wc, op) {
+            found = true;
+            break;
+        }
+        i += wc;
+    }
+    if !found {
+        return Cow::Borrowed(spirv);
+    }
+    let mut out = Vec::with_capacity(spirv.len());
+    out.extend_from_slice(&spirv[..5]);
+    let mut j = 5usize;
+    while j < spirv.len() {
+        let wc = (spirv[j] >> 16) as usize;
+        let op = (spirv[j] & 0xFFFF) as u16;
+        if wc == 0 || j + wc > spirv.len() {
+            out.extend_from_slice(&spirv[j..]);
+            break;
+        }
+        if !is_invariant_dec(spirv, j, wc, op) {
+            out.extend_from_slice(&spirv[j..j + wc]);
+        }
+        j += wc;
+    }
+    Cow::Owned(out)
+}
 
 /// Returns descriptor set layout stage flags compatible with Mesh (+ optional Task) + Fragment
 /// graphics pipelines (`VK_SHADER_STAGE_ALL_GRAPHICS` omits Task/Mesh stage bits).
@@ -50,7 +120,13 @@ pub(super) fn create_mesh_modules(
         None
     };
     let remapped_ms = layout.remap_spirv(ms_spirv);
-    let ms_mod = match exec.create_shader_module(&remapped_ms) {
+    let info = exec.vk_dev.adapter_info();
+    let final_ms = if is_llvmpipe_mesh_adapter(info.vendor_id, &info.device_name) {
+        strip_invariant_decorations(&remapped_ms)
+    } else {
+        Cow::Borrowed(&remapped_ms[..])
+    };
+    let ms_mod = match exec.create_shader_module(&final_ms) {
         Ok(m) => m,
         Err(err) => {
             if let Some(am) = as_mod {
@@ -124,11 +200,11 @@ pub(super) fn record_draw_mesh_tasks_indirect(
         ));
     }
     // VkDrawMeshTasksIndirectCommandEXT is 3 x u32 = 12 bytes.
-    let eff_stride = stride.max(12);
-    if (eff_stride & 3) != 0 {
+    let eff_stride = if stride == 0 { 12 } else { stride };
+    if eff_stride < 12 || (eff_stride & 3) != 0 {
         return Err(AlError::invalid_input(
             "rhi::d3d12_vk_exec::mesh",
-            format!("indirect mesh draw stride {eff_stride} is not 4-byte aligned"),
+            format!("indirect mesh draw stride {eff_stride} must be 4-byte aligned and >= 12"),
         ));
     }
     let Some(arg_b) = exec.buffers.get(&arg_buf_id) else {
@@ -1482,6 +1558,12 @@ mod tests {
                     .kind(),
                 ErrorKind::InvalidInput
             );
+            assert_eq!(
+                record_draw_mesh_tasks_indirect(&exec, ptr::null_mut(), 999_999, 0, 1, 8)
+                    .expect_err("too-small stride")
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
         } else {
             assert_eq!(
                 indirect_res.expect_err("unsupported").kind(),
@@ -1537,5 +1619,49 @@ mod tests {
                 ErrorKind::Unsupported
             );
         }
+    }
+
+    #[test]
+    fn strip_invariant_decorations_removes_only_invariant_for_llvmpipe() {
+        assert!(is_llvmpipe_mesh_adapter(0x10005, "software"));
+        assert!(is_llvmpipe_mesh_adapter(
+            0,
+            "llvmpipe (LLVM 21.1.8, 256 bits)"
+        ));
+        assert!(!is_llvmpipe_mesh_adapter(
+            0x10de,
+            "NVIDIA GeForce RTX 4060 Ti"
+        ));
+
+        let mut spv = vec![SPV_MAGIC, 0x0001_0500, 0, 32, 0];
+        // OpDecorate %14 Location 0 (must stay)
+        spv_inst(&mut spv, SPV_OP_DECORATE, &[14, 30, 0]);
+        // OpDecorate %14 Invariant (must be removed)
+        spv_inst(&mut spv, SPV_OP_DECORATE, &[14, SPV_DECORATION_INVARIANT]);
+        // OpMemberDecorate %10 0 BuiltIn Position (must stay)
+        spv_inst(&mut spv, SPV_OP_MEMBER_DECORATE, &[10, 0, 11, 0]);
+        // OpMemberDecorate %10 0 Invariant (must be removed)
+        spv_inst(
+            &mut spv,
+            SPV_OP_MEMBER_DECORATE,
+            &[10, 0, SPV_DECORATION_INVARIANT],
+        );
+        // OpDecorate %15 NoPerspective (decoration 13, must stay)
+        spv_inst(&mut spv, SPV_OP_DECORATE, &[15, 13]);
+
+        let stripped = strip_invariant_decorations(&spv);
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.len(), spv.len() - 7);
+
+        // Calling again hits the zero-alloc borrowed fast path.
+        let again = strip_invariant_decorations(&stripped);
+        assert!(matches!(again, Cow::Borrowed(_)));
+
+        // Non-SPIR-V input passes through unchanged.
+        let raw = [1u32, 2, 3];
+        assert!(matches!(
+            strip_invariant_decorations(&raw),
+            Cow::Borrowed(_)
+        ));
     }
 }
