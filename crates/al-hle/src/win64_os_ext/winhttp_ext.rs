@@ -250,7 +250,7 @@ struct ConnectHandle {
     options: BTreeMap<u32, Vec<u8>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HttpResponseData {
     version: String,
     status_code: u32,
@@ -1792,14 +1792,23 @@ impl WinHttpState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match table.entries.get(&h_request) {
                 Some(HandleEntry::Request(req)) => match &req.state {
-                    RequestState::Received(exchange) => Ok(exchange.response.clone()),
+                    RequestState::Received(exchange) => {
+                        let response = &exchange.response;
+                        Ok((
+                            response.version.clone(),
+                            response.status_code,
+                            response.status_text.clone(),
+                            response.headers.clone(),
+                            response.body.len(),
+                        ))
+                    }
                     _ => Err(ERROR_WINHTTP_HEADER_NOT_FOUND),
                 },
                 _ => Err(ERROR_INVALID_HANDLE),
             }
         };
-        let response = match response {
-            Ok(response) => response,
+        let (version, status_code, status_text, headers, body_len) = match response {
+            Ok(head) => head,
             Err(error) => return fail(error),
         };
 
@@ -1812,7 +1821,7 @@ impl WinHttpState {
 
         let find_header = |target: &str| -> Option<(String, usize)> {
             let mut match_count = 0usize;
-            for (k, v) in &response.headers {
+            for (k, v) in &headers {
                 if k.eq_ignore_ascii_case(target) {
                     if match_count == start_idx {
                         return Some((v.clone(), match_count + 1));
@@ -1824,9 +1833,9 @@ impl WinHttpState {
         };
 
         let (value_str, next_idx) = match query_id {
-            WINHTTP_QUERY_STATUS_CODE => (response.status_code.to_string(), start_idx),
-            WINHTTP_QUERY_STATUS_TEXT => (response.status_text.clone(), start_idx),
-            WINHTTP_QUERY_VERSION => (response.version.clone(), start_idx),
+            WINHTTP_QUERY_STATUS_CODE => (status_code.to_string(), start_idx),
+            WINHTTP_QUERY_STATUS_TEXT => (status_text, start_idx),
+            WINHTTP_QUERY_VERSION => (version, start_idx),
             WINHTTP_QUERY_CONTENT_TYPE => match find_header("content-type") {
                 Some(pair) => pair,
                 None => {
@@ -1835,17 +1844,14 @@ impl WinHttpState {
             },
             WINHTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
                 Some(pair) => pair,
-                None if response.status_code == 101 => {
+                None if status_code == 101 => {
                     return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                 }
-                None => (response.body.len().to_string(), start_idx),
+                None => (body_len.to_string(), start_idx),
             },
             WINHTTP_QUERY_RAW_HEADERS => {
-                let mut raw = format!(
-                    "{} {} {}\0",
-                    response.version, response.status_code, response.status_text
-                );
-                for (k, v) in &response.headers {
+                let mut raw = format!("{version} {status_code} {status_text}\0");
+                for (k, v) in &headers {
                     raw.push_str(k);
                     raw.push_str(": ");
                     raw.push_str(v);
@@ -1854,11 +1860,8 @@ impl WinHttpState {
                 (raw, start_idx)
             }
             WINHTTP_QUERY_RAW_HEADERS_CRLF => {
-                let mut raw = format!(
-                    "{} {} {}\r\n",
-                    response.version, response.status_code, response.status_text
-                );
-                for (k, v) in &response.headers {
+                let mut raw = format!("{version} {status_code} {status_text}\r\n");
+                for (k, v) in &headers {
                     raw.push_str(k);
                     raw.push_str(": ");
                     raw.push_str(v);
