@@ -299,7 +299,6 @@ struct RequestMetadata {
     flags: u32,
     timeouts: WinHttpTimeouts,
     headers: Vec<(u32, String)>,
-    truncated_headers: bool,
     upgrade: bool,
 }
 
@@ -902,7 +901,6 @@ impl WinHttpState {
                 flags: dw_flags,
                 timeouts: connect_timeouts,
                 headers: Vec::new(),
-                truncated_headers: false,
                 upgrade: false,
             },
             options: BTreeMap::new(),
@@ -1327,26 +1325,25 @@ impl WinHttpState {
         match table.entries.get_mut(&h_request) {
             Some(HandleEntry::Request(req)) => {
                 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
-                // ADD_IF_NEW must check the complete field block for duplicates.
-                if dw_modifiers & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW != 0 && !complete {
+                let validation = if complete {
+                    transport::check_new_request_headers(
+                        &req.metadata.headers,
+                        dw_modifiers,
+                        &header_str,
+                    )
+                } else {
+                    Err((ERROR_INVALID_PARAMETER, "incomplete request headers".into()))
+                };
+                if let Err((code, detail)) = validation {
                     drop(table);
                     return self.fail_with(
                         "WinHttpAddRequestHeaders",
-                        ERROR_INVALID_PARAMETER,
-                        "incomplete ADD_IF_NEW request headers".into(),
+                        code,
+                        format!("WinHttpAddRequestHeaders(0x{h_request:x}, mod=0x{dw_modifiers:x}) -> {code} ({detail})"),
                         0,
                     );
                 }
-                if let Err((code, detail)) = transport::check_new_request_headers(
-                    &req.metadata.headers,
-                    dw_modifiers,
-                    &header_str,
-                ) {
-                    drop(table);
-                    return self.fail_with("WinHttpAddRequestHeaders", code, detail, 0);
-                }
                 req.metadata.headers.push((dw_modifiers, header_str));
-                req.metadata.truncated_headers |= !complete;
             }
             Some(_) => {
                 return self.fail_with(
@@ -1452,7 +1449,12 @@ impl WinHttpState {
                     (RequestState::Received(exchange), true)
                         if exchange.response.status_code == 101 =>
                     {
-                        Some("request already switched protocols")
+                        // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
+                        Some(if exchange.upgrade_rejection.is_some() {
+                            "upgrade rejected after 101, open a new request"
+                        } else {
+                            "request already switched protocols"
+                        })
                     }
                     (RequestState::Received(exchange), true)
                         if exchange.response.read_pos != exchange.response.body.len() =>
@@ -1475,7 +1477,7 @@ impl WinHttpState {
                         "upgrade requires GET HTTP/1.1 with no body".into(),
                     ));
                 }
-                if req.metadata.upgrade && (!complete || req.metadata.truncated_headers) {
+                if req.metadata.upgrade && !complete {
                     return Err((
                         ERROR_INVALID_PARAMETER,
                         "incomplete WebSocket request headers".into(),
