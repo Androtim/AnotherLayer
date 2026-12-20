@@ -98,6 +98,7 @@ const OP_F_NEGATE: u16 = 127;
 const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
 const OP_I_SUB: u16 = 130;
+const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_U_DIV: u16 = 134;
@@ -121,6 +122,8 @@ const OP_S_LESS_THAN: u16 = 177;
 const OP_F_ORD_EQUAL: u16 = 180;
 const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
 const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
 const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
@@ -8605,6 +8608,224 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
+            Sm5Opcode::Dneg
+            | Sm5Opcode::Dabs
+            | Sm5Opcode::Drcp
+            | Sm5Opcode::Dsqrt
+            | Sm5Opcode::Dfloor
+            | Sm5Opcode::Dceil
+            | Sm5Opcode::Dtrunc
+            | Sm5Opcode::Dfrac => {
+                let (dst, s0) = ops2(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let glsl = match insn.opcode {
+                    Sm5Opcode::Dabs
+                    | Sm5Opcode::Dsqrt
+                    | Sm5Opcode::Dfloor
+                    | Sm5Opcode::Dceil
+                    | Sm5Opcode::Dtrunc
+                    | Sm5Opcode::Dfrac => self.glsl_id,
+                    _ => 0,
+                };
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let v2 = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[a[comp * 2], a[comp * 2 + 1]],
+                        );
+                        let da = self.bitcast(t_f64, v2);
+                        let res = match insn.opcode {
+                            Sm5Opcode::Dneg => self.emit(OP_F_NEGATE, t_f64, &[da]),
+                            Sm5Opcode::Drcp => {
+                                let one = self.const_f64_bits(1.0f64.to_bits());
+                                self.emit(OP_F_DIV, t_f64, &[one, da])
+                            }
+                            Sm5Opcode::Dabs => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_F_ABS, da])
+                            }
+                            Sm5Opcode::Dsqrt => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_SQRT, da])
+                            }
+                            Sm5Opcode::Dfloor => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_FLOOR, da])
+                            }
+                            Sm5Opcode::Dceil => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_CEIL, da])
+                            }
+                            Sm5Opcode::Dtrunc => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_TRUNC, da])
+                            }
+                            _ => self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_FRACT, da]),
+                        };
+                        let rv2 = self.bitcast(t_v2u32, res);
+                        out[comp * 2] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 0]);
+                        out[comp * 2 + 1] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 1]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Dadd
+            | Sm5Opcode::Dsub
+            | Sm5Opcode::Dmul
+            | Sm5Opcode::Ddiv
+            | Sm5Opcode::Drem
+            | Sm5Opcode::Dmin
+            | Sm5Opcode::Dmax => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let glsl = self.glsl_id;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let va = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[a[comp * 2], a[comp * 2 + 1]],
+                        );
+                        let vb = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[b[comp * 2], b[comp * 2 + 1]],
+                        );
+                        let da = self.bitcast(t_f64, va);
+                        let db = self.bitcast(t_f64, vb);
+                        let res = match insn.opcode {
+                            Sm5Opcode::Dadd => self.emit(OP_F_ADD, t_f64, &[da, db]),
+                            Sm5Opcode::Dsub => self.emit(OP_F_SUB, t_f64, &[da, db]),
+                            Sm5Opcode::Dmul => self.emit(OP_F_MUL, t_f64, &[da, db]),
+                            Sm5Opcode::Ddiv => self.emit(OP_F_DIV, t_f64, &[da, db]),
+                            Sm5Opcode::Drem => {
+                                let q = self.emit(OP_F_DIV, t_f64, &[da, db]);
+                                let qt = self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_TRUNC, q]);
+                                let prod = self.emit(OP_F_MUL, t_f64, &[qt, db]);
+                                self.emit(OP_F_SUB, t_f64, &[da, prod])
+                            }
+                            Sm5Opcode::Dmin => {
+                                self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_F_MIN, da, db])
+                            }
+                            _ => self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_F_MAX, da, db]),
+                        };
+                        let rv2 = self.bitcast(t_v2u32, res);
+                        out[comp * 2] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 0]);
+                        out[comp * 2 + 1] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 1]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Dfma => {
+                let (dst, s0, s1, s2) = ops4(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, mask)?;
+                let c = self.eval_src_masked(s2, RegValKind::U32Raw, mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let glsl = self.glsl_id;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let va = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[a[comp * 2], a[comp * 2 + 1]],
+                        );
+                        let vb = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[b[comp * 2], b[comp * 2 + 1]],
+                        );
+                        let vc = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[c[comp * 2], c[comp * 2 + 1]],
+                        );
+                        let da = self.bitcast(t_f64, va);
+                        let db = self.bitcast(t_f64, vb);
+                        let dc = self.bitcast(t_f64, vc);
+                        let res = self.emit(OP_EXT_INST, t_f64, &[glsl, GLSL_FMA, da, db, dc]);
+                        let rv2 = self.bitcast(t_v2u32, res);
+                        out[comp * 2] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 0]);
+                        out[comp * 2 + 1] = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[rv2, 1]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::Deq
+            | Sm5Opcode::Dne
+            | Sm5Opcode::Dlt
+            | Sm5Opcode::Dle
+            | Sm5Opcode::Dge
+            | Sm5Opcode::Dgt => {
+                let (dst, s0, s1) = ops3(insn)?;
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let src_mask = (if (mask & 0x1) != 0 { 0x3u8 } else { 0 })
+                    | (if (mask & 0x2) != 0 { 0xCu8 } else { 0 });
+                let a = self.eval_src_masked(s0, RegValKind::U32Raw, src_mask)?;
+                let b = self.eval_src_masked(s1, RegValKind::U32Raw, src_mask)?;
+                let t_f64 = self.ensure_f64_type();
+                let t_v2u32 = self.ensure_v2u32_type();
+                let cmp_op = match insn.opcode {
+                    Sm5Opcode::Deq => OP_F_ORD_EQUAL,
+                    Sm5Opcode::Dne => OP_F_UNORD_NOT_EQUAL,
+                    Sm5Opcode::Dlt => OP_F_ORD_LESS_THAN,
+                    Sm5Opcode::Dle => OP_F_ORD_LESS_THAN_EQUAL,
+                    Sm5Opcode::Dge => OP_F_ORD_GREATER_THAN_EQUAL,
+                    _ => OP_F_ORD_GREATER_THAN,
+                };
+                let c_all1 = self.const_u32(0xFFFF_FFFF);
+                let c_zero = self.const_u32(0);
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    if (mask & (1 << comp)) != 0 {
+                        let va = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[a[comp * 2], a[comp * 2 + 1]],
+                        );
+                        let vb = self.emit(
+                            OP_COMPOSITE_CONSTRUCT,
+                            t_v2u32,
+                            &[b[comp * 2], b[comp * 2 + 1]],
+                        );
+                        let da = self.bitcast(t_f64, va);
+                        let db = self.bitcast(t_f64, vb);
+                        let bv = self.emit(cmp_op, self.t_bool, &[da, db]);
+                        out[comp] = self.emit(OP_SELECT, self.t_u32, &[bv, c_all1, c_zero]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
             Sm5Opcode::Iadd => {
                 let (dst, s0, s1) = ops3(insn)?;
                 let mask = dst_mask(dst);
@@ -15993,6 +16214,7 @@ mod spv16_spec_audit_tests {
         assert_eq!(OP_I_ADD, 128, "Opcode::OpIAdd");
         assert_eq!(OP_F_ADD, 129, "Opcode::OpFAdd");
         assert_eq!(OP_I_SUB, 130, "Opcode::OpISub");
+        assert_eq!(OP_F_SUB, 131, "Opcode::OpFSub");
         assert_eq!(OP_I_MUL, 132, "Opcode::OpIMul");
         assert_eq!(OP_F_MUL, 133, "Opcode::OpFMul");
         assert_eq!(OP_U_DIV, 134, "Opcode::OpUDiv");
@@ -16016,6 +16238,8 @@ mod spv16_spec_audit_tests {
         assert_eq!(OP_F_ORD_EQUAL, 180, "Opcode::OpFOrdEqual");
         assert_eq!(OP_F_UNORD_NOT_EQUAL, 183, "Opcode::OpFUnordNotEqual");
         assert_eq!(OP_F_ORD_LESS_THAN, 184, "Opcode::OpFOrdLessThan");
+        assert_eq!(OP_F_ORD_GREATER_THAN, 186, "Opcode::OpFOrdGreaterThan");
+        assert_eq!(OP_F_ORD_LESS_THAN_EQUAL, 188, "Opcode::OpFOrdLessThanEqual");
         assert_eq!(
             OP_F_ORD_GREATER_THAN_EQUAL, 190,
             "Opcode::OpFOrdGreaterThanEqual"

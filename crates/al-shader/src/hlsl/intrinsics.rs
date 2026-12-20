@@ -1,9 +1,34 @@
 //! Built-in HLSL intrinsics and texture/buffer object methods -> SM5 lowering.
 
 use super::ast::*;
-use super::lower::{parse_swizzle_str, ty_lanes, ty_mask, Lowerer, Val};
+use super::lower::{f64_reg_mask, parse_swizzle_str, ty_lanes, ty_mask, Lowerer, Val};
 use super::sm5_emit::*;
 use super::HlslCompileError;
+use crate::dxbc::{
+    SM5_OP_DABS, SM5_OP_DCEIL, SM5_OP_DFLOOR, SM5_OP_DFMA, SM5_OP_DFRAC, SM5_OP_DMAX, SM5_OP_DMIN,
+    SM5_OP_DRCP, SM5_OP_DSQRT, SM5_OP_DTRUNC,
+};
+
+fn emit_unary_f64_op(l: &mut Lowerer<'_>, op: u16, v: &Val) -> Val {
+    let mut regs = Vec::with_capacity(v.regs.len());
+    for (i, &r) in v.regs.iter().enumerate() {
+        let dst = l.alloc_temp();
+        l.sm5.emit_body(
+            op,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, f64_reg_mask(&v.ty, i)),
+                Op::src_r(r, [0, 1, 2, 3]),
+            ],
+        );
+        regs.push(dst);
+    }
+    Val {
+        ty: v.ty.clone(),
+        regs,
+    }
+}
 
 fn float_or_vec_ty(val: &Val) -> Option<(Ty, u8)> {
     match &val.ty {
@@ -1688,7 +1713,7 @@ pub(crate) fn eval_builtin_call(
             let sk = v.ty.scalar_kind().unwrap_or(ScalarTy::Float);
             let mask = ty_mask(&v.ty);
             let mut regs = Vec::with_capacity(v.regs.len());
-            for &r in &v.regs {
+            for (i, &r) in v.regs.iter().enumerate() {
                 let dst = l.alloc_temp();
                 match sk {
                     ScalarTy::Float => {
@@ -1697,6 +1722,17 @@ pub(crate) fn eval_builtin_call(
                             false,
                             false,
                             &[Op::dst_r(dst, mask), Op::src_r(r, [0, 1, 2, 3]).with_abs()],
+                        );
+                    }
+                    ScalarTy::Double => {
+                        l.sm5.emit_body(
+                            SM5_OP_DABS,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst, f64_reg_mask(&v.ty, i)),
+                                Op::src_r(r, [0, 1, 2, 3]),
+                            ],
                         );
                     }
                     ScalarTy::Int => {
@@ -1744,7 +1780,11 @@ pub(crate) fn eval_builtin_call(
         "sqrt" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_SQRT, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DSQRT, &v)
+            } else {
+                emit_unary_f32_op(l, OP_SQRT, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
@@ -1758,7 +1798,11 @@ pub(crate) fn eval_builtin_call(
         "rcp" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_RCP, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DRCP, &v)
+            } else {
+                emit_unary_f32_op(l, OP_RCP, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
@@ -1810,21 +1854,33 @@ pub(crate) fn eval_builtin_call(
         "frac" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_FRC, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DFRAC, &v)
+            } else {
+                emit_unary_f32_op(l, OP_FRC, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
         "floor" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_ROUND_NI, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DFLOOR, &v)
+            } else {
+                emit_unary_f32_op(l, OP_ROUND_NI, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
         "ceil" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_ROUND_PI, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DCEIL, &v)
+            } else {
+                emit_unary_f32_op(l, OP_ROUND_PI, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
@@ -1838,7 +1894,11 @@ pub(crate) fn eval_builtin_call(
         "trunc" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
-            let res = emit_unary_f32_op(l, OP_ROUND_Z, false, &v, span)?;
+            let res = if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                emit_unary_f64_op(l, SM5_OP_DTRUNC, &v)
+            } else {
+                emit_unary_f32_op(l, OP_ROUND_Z, false, &v, span)?
+            };
             l.free_val(&v);
             Ok(res)
         }
@@ -2288,6 +2348,8 @@ pub(crate) fn eval_builtin_call(
             let opcode = match (name, sk) {
                 ("min", ScalarTy::Float) => OP_MIN,
                 ("max", ScalarTy::Float) => OP_MAX,
+                ("min", ScalarTy::Double) => SM5_OP_DMIN,
+                ("max", ScalarTy::Double) => SM5_OP_DMAX,
                 ("min", ScalarTy::Int) => OP_IMIN,
                 ("max", ScalarTy::Int) => OP_IMAX,
                 ("min", _) => OP_UMIN,
@@ -2296,14 +2358,19 @@ pub(crate) fn eval_builtin_call(
             };
             let mask = ty_mask(&uty);
             let mut regs = Vec::with_capacity(ca.regs.len());
-            for (ra, rb) in ca.regs.iter().zip(cb.regs.iter()) {
+            for (i, (ra, rb)) in ca.regs.iter().zip(cb.regs.iter()).enumerate() {
                 let dst = l.alloc_temp();
+                let rmask = if sk == ScalarTy::Double {
+                    f64_reg_mask(&uty, i)
+                } else {
+                    mask
+                };
                 l.sm5.emit_body(
                     opcode,
                     false,
                     false,
                     &[
-                        Op::dst_r(dst, mask),
+                        Op::dst_r(dst, rmask),
                         Op::src_r(*ra, [0, 1, 2, 3]),
                         Op::src_r(*rb, [0, 1, 2, 3]),
                     ],
@@ -2330,6 +2397,7 @@ pub(crate) fn eval_builtin_call(
             let sk = uty.scalar_kind().unwrap_or(ScalarTy::Float);
             let (max_op, min_op) = match sk {
                 ScalarTy::Float => (OP_MAX, OP_MIN),
+                ScalarTy::Double => (SM5_OP_DMAX, SM5_OP_DMIN),
                 ScalarTy::Int => (OP_IMAX, OP_IMIN),
                 _ => (OP_UMAX, OP_UMIN),
             };
@@ -2338,12 +2406,17 @@ pub(crate) fn eval_builtin_call(
             for i in 0..cx.regs.len() {
                 let t = l.alloc_temp();
                 let dst = l.alloc_temp();
+                let rmask = if sk == ScalarTy::Double {
+                    f64_reg_mask(&uty, i)
+                } else {
+                    mask
+                };
                 l.sm5.emit_body(
                     max_op,
                     false,
                     false,
                     &[
-                        Op::dst_r(t, mask),
+                        Op::dst_r(t, rmask),
                         Op::src_r(cx.regs[i], [0, 1, 2, 3]),
                         Op::src_r(clo.regs[i], [0, 1, 2, 3]),
                     ],
@@ -2353,7 +2426,7 @@ pub(crate) fn eval_builtin_call(
                     false,
                     false,
                     &[
-                        Op::dst_r(dst, mask),
+                        Op::dst_r(dst, rmask),
                         Op::src_r(t, [0, 1, 2, 3]),
                         Op::src_r(chi.regs[i], [0, 1, 2, 3]),
                     ],
@@ -2433,6 +2506,7 @@ pub(crate) fn eval_builtin_call(
             let sk = uty.scalar_kind().unwrap_or(ScalarTy::Float);
             let mad_op = match sk {
                 ScalarTy::Float => OP_MAD,
+                ScalarTy::Double => SM5_OP_DFMA,
                 ScalarTy::Int => OP_IMAD,
                 _ => OP_UMAD,
             };
@@ -2440,12 +2514,17 @@ pub(crate) fn eval_builtin_call(
             let mut regs = Vec::with_capacity(ca.regs.len());
             for i in 0..ca.regs.len() {
                 let dst = l.alloc_temp();
+                let rmask = if sk == ScalarTy::Double {
+                    f64_reg_mask(&uty, i)
+                } else {
+                    mask
+                };
                 l.sm5.emit_body(
                     mad_op,
                     false,
                     false,
                     &[
-                        Op::dst_r(dst, mask),
+                        Op::dst_r(dst, rmask),
                         Op::src_r(ca.regs[i], [0, 1, 2, 3]),
                         Op::src_r(cb.regs[i], [0, 1, 2, 3]),
                         Op::src_r(cc.regs[i], [0, 1, 2, 3]),

@@ -338,6 +338,29 @@ pub(crate) const SM5_OP_F32_TO_U64: u16 = 0x37B;
 pub(crate) const SM5_OP_I64_TO_F32: u16 = 0x37C;
 pub(crate) const SM5_OP_U64_TO_F32: u16 = 0x37D;
 pub(crate) const SM5_OP_F64_NE_ZERO: u16 = 0x37E;
+// Internal SM5.1/6.x extension opcodes for IEEE-754 f64 arithmetic, comparisons, and math (0x380..=0x395).
+pub(crate) const SM5_OP_DADD: u16 = 0x380;
+pub(crate) const SM5_OP_DSUB: u16 = 0x381;
+pub(crate) const SM5_OP_DMUL: u16 = 0x382;
+pub(crate) const SM5_OP_DDIV: u16 = 0x383;
+pub(crate) const SM5_OP_DREM: u16 = 0x384;
+pub(crate) const SM5_OP_DNEG: u16 = 0x385;
+pub(crate) const SM5_OP_DEQ: u16 = 0x386;
+pub(crate) const SM5_OP_DNE: u16 = 0x387;
+pub(crate) const SM5_OP_DLT: u16 = 0x388;
+pub(crate) const SM5_OP_DLE: u16 = 0x389;
+pub(crate) const SM5_OP_DGE: u16 = 0x38A;
+pub(crate) const SM5_OP_DGT: u16 = 0x38B;
+pub(crate) const SM5_OP_DFMA: u16 = 0x38C;
+pub(crate) const SM5_OP_DMIN: u16 = 0x38D;
+pub(crate) const SM5_OP_DMAX: u16 = 0x38E;
+pub(crate) const SM5_OP_DABS: u16 = 0x38F;
+pub(crate) const SM5_OP_DRCP: u16 = 0x390;
+pub(crate) const SM5_OP_DSQRT: u16 = 0x391;
+pub(crate) const SM5_OP_DFLOOR: u16 = 0x392;
+pub(crate) const SM5_OP_DCEIL: u16 = 0x393;
+pub(crate) const SM5_OP_DTRUNC: u16 = 0x394;
+pub(crate) const SM5_OP_DFRAC: u16 = 0x395;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -874,6 +897,28 @@ pub enum Sm5Opcode {
     I64ToF32,
     U64ToF32,
     F64NeZero,
+    Dadd,
+    Dsub,
+    Dmul,
+    Ddiv,
+    Drem,
+    Dneg,
+    Deq,
+    Dne,
+    Dlt,
+    Dle,
+    Dge,
+    Dgt,
+    Dfma,
+    Dmin,
+    Dmax,
+    Dabs,
+    Drcp,
+    Dsqrt,
+    Dfloor,
+    Dceil,
+    Dtrunc,
+    Dfrac,
     RayQueryTraceRayInline,
     RayQueryProceed,
     RayQueryAbort,
@@ -1878,6 +1923,28 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_I64_TO_F32 => Sm5Opcode::I64ToF32,
         SM5_OP_U64_TO_F32 => Sm5Opcode::U64ToF32,
         SM5_OP_F64_NE_ZERO => Sm5Opcode::F64NeZero,
+        SM5_OP_DADD => Sm5Opcode::Dadd,
+        SM5_OP_DSUB => Sm5Opcode::Dsub,
+        SM5_OP_DMUL => Sm5Opcode::Dmul,
+        SM5_OP_DDIV => Sm5Opcode::Ddiv,
+        SM5_OP_DREM => Sm5Opcode::Drem,
+        SM5_OP_DNEG => Sm5Opcode::Dneg,
+        SM5_OP_DEQ => Sm5Opcode::Deq,
+        SM5_OP_DNE => Sm5Opcode::Dne,
+        SM5_OP_DLT => Sm5Opcode::Dlt,
+        SM5_OP_DLE => Sm5Opcode::Dle,
+        SM5_OP_DGE => Sm5Opcode::Dge,
+        SM5_OP_DGT => Sm5Opcode::Dgt,
+        SM5_OP_DFMA => Sm5Opcode::Dfma,
+        SM5_OP_DMIN => Sm5Opcode::Dmin,
+        SM5_OP_DMAX => Sm5Opcode::Dmax,
+        SM5_OP_DABS => Sm5Opcode::Dabs,
+        SM5_OP_DRCP => Sm5Opcode::Drcp,
+        SM5_OP_DSQRT => Sm5Opcode::Dsqrt,
+        SM5_OP_DFLOOR => Sm5Opcode::Dfloor,
+        SM5_OP_DCEIL => Sm5Opcode::Dceil,
+        SM5_OP_DTRUNC => Sm5Opcode::Dtrunc,
+        SM5_OP_DFRAC => Sm5Opcode::Dfrac,
         SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
         SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
         SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,

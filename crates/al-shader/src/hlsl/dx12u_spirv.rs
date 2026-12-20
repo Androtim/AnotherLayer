@@ -25,9 +25,13 @@ const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
+const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
+const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
 const CAP_SAMPLED_BUFFER: u32 = 46;
 const CAP_IMAGE_BUFFER: u32 = 47;
+const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
@@ -67,6 +71,7 @@ const SC_OUTPUT: u32 = 3;
 const SC_WORKGROUP: u32 = 4;
 const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_IMAGE: u32 = 11;
 const SC_CALLABLE_DATA_KHR: u32 = 5328;
 const SC_INCOMING_CALLABLE_DATA_KHR: u32 = 5329;
 const SC_RAY_PAYLOAD_KHR: u32 = 5338;
@@ -123,11 +128,15 @@ const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
 const DIM_1D: u32 = 0;
 const DIM_2D: u32 = 1;
 const DIM_3D: u32 = 2;
+const DIM_CUBE: u32 = 3;
 const DIM_BUFFER: u32 = 5;
 const IMAGE_FORMAT_UNKNOWN: u32 = 0;
 const IMAGE_FORMAT_RGBA32F: u32 = 1;
+const IMAGE_FORMAT_R32F: u32 = 3;
 const IMAGE_FORMAT_RGBA32I: u32 = 17;
 const IMAGE_FORMAT_RGBA32UI: u32 = 22;
+const IMAGE_FORMAT_R32I: u32 = 24;
+const IMAGE_FORMAT_R32UI: u32 = 33;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
@@ -140,6 +149,7 @@ const MEM_SEM_WORKGROUP_MEM: u32 = 0x100;
 const MEM_SEM_IMAGE_MEM: u32 = 0x800;
 
 const IMAGE_OPERAND_LOD: u32 = 0x2;
+const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
 
 // Core SPIR-V opcodes
 const OP_EXTENSION: u16 = 10;
@@ -171,6 +181,7 @@ const OP_CONSTANT_NULL: u16 = 46;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
+const OP_IMAGE_TEXEL_POINTER: u16 = 60;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
@@ -183,12 +194,16 @@ const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
 const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE_GATHER: u16 = 96;
+const OP_IMAGE_DREF_GATHER: u16 = 97;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
 const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
 const OP_IMAGE_QUERY_SIZE: u16 = 104;
 const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -384,7 +399,7 @@ struct SpvBuilder {
     ptr_types: BTreeMap<(u32, u32), u32>,
     fn_types: BTreeMap<(u32, Vec<u32>), u32>,
     struct_types: BTreeMap<(String, bool), u32>,
-    image_types: BTreeMap<(u32, u32, u32, u32, u32), u32>,
+    image_types: BTreeMap<(u32, u32, u32, u32, u32, u32), u32>,
     t_sampler: Option<u32>,
     sampled_img_types: BTreeMap<u32, u32>,
     c_true: Option<u32>,
@@ -603,15 +618,41 @@ impl SpvBuilder {
         sampled_flag: u32,
         fmt: u32,
     ) -> u32 {
-        let key = (sampled_ty, dim, arrayed, sampled_flag, fmt);
+        self.t_image_ms(sampled_ty, dim, arrayed, 0, sampled_flag, fmt)
+    }
+
+    fn t_image_ms(
+        &mut self,
+        sampled_ty: u32,
+        dim: u32,
+        arrayed: u32,
+        ms: u32,
+        sampled_flag: u32,
+        fmt: u32,
+    ) -> u32 {
+        let key = (sampled_ty, dim, arrayed, ms, sampled_flag, fmt);
         if let Some(&id) = self.image_types.get(&key) {
             return id;
+        }
+        if dim == DIM_1D && sampled_flag == 1 {
+            self.caps.insert(CAP_SAMPLED_1D);
+        } else if dim == DIM_1D && sampled_flag == 2 {
+            self.caps.insert(CAP_IMAGE_1D);
+        }
+        if dim == DIM_CUBE && arrayed == 1 {
+            self.caps.insert(CAP_SAMPLED_CUBE_ARRAY);
+            if sampled_flag == 2 {
+                self.caps.insert(CAP_IMAGE_CUBE_ARRAY);
+            }
+        }
+        if ms == 1 && arrayed == 1 {
+            self.caps.insert(CAP_IMAGE_MS_ARRAY);
         }
         let id = self.alloc();
         push_inst(
             &mut self.types_globals,
             OP_TYPE_IMAGE,
-            &[id, sampled_ty, dim, 0, arrayed, 0, sampled_flag, fmt],
+            &[id, sampled_ty, dim, 0, arrayed, ms, sampled_flag, fmt],
         );
         self.image_types.insert(key, id);
         id
@@ -864,6 +905,36 @@ struct StructInfo {
     fields: Vec<StructFieldInfo>,
 }
 
+fn rw_image_format(elem_ty: &Ty) -> u32 {
+    match elem_ty {
+        Ty::Scalar(ScalarTy::Uint) => IMAGE_FORMAT_R32UI,
+        Ty::Scalar(ScalarTy::Int) => IMAGE_FORMAT_R32I,
+        Ty::Scalar(ScalarTy::Float) => IMAGE_FORMAT_R32F,
+        _ => match elem_ty.scalar_kind().unwrap_or(ScalarTy::Float) {
+            ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+            ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+            _ => IMAGE_FORMAT_RGBA32F,
+        },
+    }
+}
+
+fn tex_sample_coord_comps(dim: u32, arrayed: u32) -> u8 {
+    match (dim, arrayed) {
+        (DIM_1D, 0) => 1,
+        (DIM_1D, _) | (DIM_2D, 0) => 2,
+        (DIM_2D, _) | (DIM_3D, _) | (DIM_CUBE, 0) => 3,
+        _ => 4,
+    }
+}
+
+fn tex_size_comps(dim: u32, arrayed: u32) -> u8 {
+    match (dim, arrayed) {
+        (DIM_1D, 0) => 1,
+        (DIM_1D, _) | (DIM_2D, 0) | (DIM_CUBE, 0) => 2,
+        _ => 3,
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ResourceBindingInfo {
     CBuffer {
@@ -883,9 +954,12 @@ enum ResourceBindingInfo {
         space: u32,
         spv_bind: u32,
     },
-    Texture2D {
+    Texture {
         var_id: u32,
         elem_ty: Ty,
+        dim: u32,
+        arrayed: u32,
+        ms: u32,
     },
     RwTexture {
         var_id: u32,
@@ -2215,12 +2289,31 @@ impl<'a> Compiler<'a> {
                         vec4_count_or_stride: 4,
                     });
                 }
-                Ty::Texture2D(elem) => {
+                Ty::Texture1D(elem)
+                | Ty::Texture1DArray(elem)
+                | Ty::Texture2D(elem)
+                | Ty::Texture2DArray(elem)
+                | Ty::Texture3D(elem)
+                | Ty::TextureCube(elem)
+                | Ty::TextureCubeArray(elem)
+                | Ty::Texture2DMS(elem)
+                | Ty::Texture2DMSArray(elem) => {
+                    let (dim, arrayed, ms) = match &r.ty {
+                        Ty::Texture1D(_) => (DIM_1D, 0u32, 0u32),
+                        Ty::Texture1DArray(_) => (DIM_1D, 1, 0),
+                        Ty::Texture2D(_) => (DIM_2D, 0, 0),
+                        Ty::Texture2DArray(_) => (DIM_2D, 1, 0),
+                        Ty::Texture3D(_) => (DIM_3D, 0, 0),
+                        Ty::TextureCube(_) => (DIM_CUBE, 0, 0),
+                        Ty::TextureCubeArray(_) => (DIM_CUBE, 1, 0),
+                        Ty::Texture2DMS(_) => (DIM_2D, 0, 1),
+                        _ => (DIM_2D, 1, 1),
+                    };
                     let (slot, space) = alloc_slot(&mut used_t, &r.register);
                     let sampled_ty = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
-                    let img_ty = self
-                        .spv
-                        .t_image(sampled_ty, DIM_2D, 0, 1, IMAGE_FORMAT_UNKNOWN);
+                    let img_ty =
+                        self.spv
+                            .t_image_ms(sampled_ty, dim, arrayed, ms, 1, IMAGE_FORMAT_UNKNOWN);
                     let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
                     let spv_bind = spirv_binding_for_srv(slot);
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
@@ -2228,9 +2321,12 @@ impl<'a> Compiler<'a> {
                     self.interface_vars.insert(var_id);
                     self.resources.insert(
                         r.name.clone(),
-                        ResourceBindingInfo::Texture2D {
+                        ResourceBindingInfo::Texture {
                             var_id,
                             elem_ty: (**elem).clone(),
+                            dim,
+                            arrayed,
+                            ms,
                         },
                     );
                     self.bindings.push(DxbcSpirvBinding {
@@ -2253,17 +2349,10 @@ impl<'a> Compiler<'a> {
                         Ty::RwTexture2DArray(_) => (DIM_2D, 1, 3),
                         _ => (DIM_3D, 0, 3),
                     };
-                    if dim == DIM_1D {
-                        self.spv.caps.insert(CAP_IMAGE_1D);
-                    }
                     let (slot, space) = alloc_slot(&mut used_u, &r.register);
                     let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
                     let sampled_ty = self.scalar_spv(sk);
-                    let fmt = match sk {
-                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
-                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
-                        _ => IMAGE_FORMAT_RGBA32F,
-                    };
+                    let fmt = rw_image_format(elem);
                     let img_ty = self.spv.t_image(sampled_ty, dim, arrayed, 2, fmt);
                     let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
                     let spv_bind = spirv_binding_for_uav(slot);
@@ -4653,17 +4742,9 @@ impl<'a> Compiler<'a> {
                 let v4_ty = Ty::Vec(sk, 4);
                 let v4_spv = self.spv_type(&v4_ty, false)?;
                 let st = self.scalar_spv(sk);
-                let img_spv = self.spv.t_image(
-                    st,
-                    *dim,
-                    *arrayed,
-                    2,
-                    match sk {
-                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
-                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
-                        _ => IMAGE_FORMAT_RGBA32F,
-                    },
-                );
+                let img_spv = self
+                    .spv
+                    .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
                 let img_val = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
                 let out = self.spv.alloc();
@@ -5004,17 +5085,9 @@ impl<'a> Compiler<'a> {
                 let v4_ty = Ty::Vec(sk, 4);
                 let v4_spv = self.spv_type(&v4_ty, false)?;
                 let st = self.scalar_spv(sk);
-                let img_spv = self.spv.t_image(
-                    st,
-                    *dim,
-                    *arrayed,
-                    2,
-                    match sk {
-                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
-                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
-                        _ => IMAGE_FORMAT_RGBA32F,
-                    },
-                );
+                let img_spv = self
+                    .spv
+                    .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
                 let img_val = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
                 let write_id = if let Some(comps) = mask {
@@ -5730,7 +5803,8 @@ impl<'a> Compiler<'a> {
                 _ => OP_I_EQUAL,
             },
             BinaryOp::Ne => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_NOT_EQUAL,
+                ScalarTy::Float => OP_F_ORD_NOT_EQUAL,
+                ScalarTy::Double => OP_F_UNORD_NOT_EQUAL,
                 ScalarTy::Bool => OP_LOGICAL_NOT_EQUAL,
                 _ => OP_I_NOT_EQUAL,
             },
@@ -6951,6 +7025,25 @@ impl<'a> Compiler<'a> {
                 let lv = self.emit_lvalue(&args[0])?;
                 let (ptr_id, ty, sc) = match lv {
                     LValue::Ptr { id, ty, sc } => (id, ty, sc),
+                    LValue::ImageElem {
+                        img_var,
+                        elem_ty,
+                        coord_id,
+                        ..
+                    } => {
+                        let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+                        let scalar_ty = Ty::Scalar(sk);
+                        let st = self.scalar_spv(sk);
+                        let img_ptr_ty = self.spv.t_ptr(SC_IMAGE, st);
+                        let c0 = self.spv.const_i32(0);
+                        let tp = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_IMAGE_TEXEL_POINTER,
+                            &[img_ptr_ty, tp, img_var, coord_id, c0],
+                        );
+                        (tp, scalar_ty, SC_IMAGE)
+                    }
                     _ => {
                         return Err(err(
                             self.source_name,
@@ -7027,7 +7120,7 @@ impl<'a> Compiler<'a> {
             // Common math intrinsics
             "abs" => {
                 let x = self.emit_expr(&args[0])?;
-                let op = if x.ty.scalar_kind() == Some(ScalarTy::Float) {
+                let op = if matches!(x.ty.scalar_kind(), Some(ScalarTy::Float | ScalarTy::Double)) {
                     GLSL_F_ABS
                 } else {
                     GLSL_S_ABS
@@ -7048,8 +7141,8 @@ impl<'a> Compiler<'a> {
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let op = match s {
-                    ScalarTy::Float => GLSL_F_MIN,
-                    ScalarTy::Int => GLSL_S_MIN,
+                    ScalarTy::Float | ScalarTy::Double => GLSL_F_MIN,
+                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MIN,
                     _ => GLSL_U_MIN,
                 };
                 self.emit_glsl(op, rt, &[ac.id, bc.id])
@@ -7068,8 +7161,8 @@ impl<'a> Compiler<'a> {
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let op = match s {
-                    ScalarTy::Float => GLSL_F_MAX,
-                    ScalarTy::Int => GLSL_S_MAX,
+                    ScalarTy::Float | ScalarTy::Double => GLSL_F_MAX,
+                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MAX,
                     _ => GLSL_U_MAX,
                 };
                 self.emit_glsl(op, rt, &[ac.id, bc.id])
@@ -7078,15 +7171,24 @@ impl<'a> Compiler<'a> {
                 let x = self.emit_expr(&args[0])?;
                 let lo = self.emit_expr(&args[1])?;
                 let hi = self.emit_expr(&args[2])?;
-                let s = x.ty.scalar_kind().unwrap_or(ScalarTy::Float);
-                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let s = common_scalar(
+                    common_scalar(
+                        x.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                        lo.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                    ),
+                    hi.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                );
+                let n = vec_elem_ty(&x.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&lo.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&hi.ty).map_or(1, |p| p.1));
                 let rt = make_vec_ty(s, n);
                 let xc = self.coerce_val(x, &rt, args[0].span)?;
                 let lc = self.coerce_val(lo, &rt, args[1].span)?;
                 let hc = self.coerce_val(hi, &rt, args[2].span)?;
                 let op = match s {
-                    ScalarTy::Float => GLSL_F_CLAMP,
-                    ScalarTy::Int => GLSL_S_CLAMP,
+                    ScalarTy::Float | ScalarTy::Double => GLSL_F_CLAMP,
+                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_CLAMP,
                     _ => GLSL_U_CLAMP,
                 };
                 self.emit_glsl(op, rt, &[xc.id, lc.id, hc.id])
@@ -7209,22 +7311,42 @@ impl<'a> Compiler<'a> {
             "rcp" => {
                 let x = self.emit_expr(&args[0])?;
                 let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
-                let rt = make_vec_ty(ScalarTy::Float, n);
-                let xc = self.coerce_val(x, &rt, args[0].span)?;
-                let one = Val {
-                    id: self.splat_const_f32(1.0, n)?,
-                    ty: rt,
+                let s = if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
                 };
+                let rt = make_vec_ty(s, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let one_id = if s == ScalarTy::Double {
+                    self.splat_const_f64(1.0, n)?
+                } else {
+                    self.splat_const_f32(1.0, n)?
+                };
+                let one = Val { id: one_id, ty: rt };
                 self.emit_binary(BinaryOp::Div, one, xc, span)
             }
             "mad" | "fma" => {
                 let a = self.emit_expr(&args[0])?;
                 let b = self.emit_expr(&args[1])?;
                 let c = self.emit_expr(&args[2])?;
+                let s = common_scalar(
+                    common_scalar(
+                        a.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                        b.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                    ),
+                    c.ty.scalar_kind().unwrap_or(ScalarTy::Float),
+                );
+                let fsk = if s == ScalarTy::Double {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
                 let n = vec_elem_ty(&a.ty)
                     .map_or(1, |p| p.1)
-                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1));
-                let rt = make_vec_ty(ScalarTy::Float, n);
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&c.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(fsk, n);
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let cc = self.coerce_val(c, &rt, args[2].span)?;
@@ -7234,7 +7356,17 @@ impl<'a> Compiler<'a> {
             | "exp2" | "log" | "log2" | "floor" | "ceil" | "round" | "trunc" | "frac" | "sign" => {
                 let x = self.emit_expr(&args[0])?;
                 let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
-                let rt = make_vec_ty(ScalarTy::Float, n);
+                let preserve_f64 = x.ty.scalar_kind() == Some(ScalarTy::Double)
+                    && matches!(
+                        name,
+                        "sqrt" | "rsqrt" | "floor" | "ceil" | "round" | "trunc" | "frac" | "sign"
+                    );
+                let fsk = if preserve_f64 {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
+                let rt = make_vec_ty(fsk, n);
                 let xc = self.coerce_val(x, &rt, args[0].span)?;
                 let op = match name {
                     "sqrt" => GLSL_SQRT,
@@ -8709,14 +8841,25 @@ impl<'a> Compiler<'a> {
                         }
                         _ => {}
                     },
-                    ResourceBindingInfo::Texture2D { var_id, elem_ty } => {
+                    ResourceBindingInfo::Texture {
+                        var_id,
+                        elem_ty,
+                        dim,
+                        arrayed,
+                        ms,
+                    } => {
                         let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                         let st = self.scalar_spv(sk);
-                        let img_spv = self.spv.t_image(st, DIM_2D, 0, 1, IMAGE_FORMAT_UNKNOWN);
+                        let img_spv =
+                            self.spv
+                                .t_image_ms(st, dim, arrayed, ms, 1, IMAGE_FORMAT_UNKNOWN);
                         let v4_ty = Ty::Vec(sk, 4);
                         let v4_spv = self.spv_type(&v4_ty, false)?;
+                        let samp_comps = tex_sample_coord_comps(dim, arrayed);
+                        let samp_coord_ty = make_vec_ty(ScalarTy::Float, samp_comps);
                         match method {
-                            "SampleLevel" => {
+                            "SampleLevel" | "SampleCmpLevelZero" => {
+                                let is_cmp = method == "SampleCmpLevelZero";
                                 let samp_name = match &args[0].kind {
                                     ExprKind::Ident(n) => n.clone(),
                                     _ => {
@@ -8724,7 +8867,7 @@ impl<'a> Compiler<'a> {
                                             self.source_name,
                                             args[0].span,
                                             "X3013",
-                                            "SampleLevel expects SamplerState identifier",
+                                            format!("{method} expects SamplerState identifier"),
                                         ))
                                     }
                                 };
@@ -8740,17 +8883,102 @@ impl<'a> Compiler<'a> {
                                     }
                                 };
                                 let uv = self.emit_expr(&args[1])?;
-                                let uvc = self.coerce_val(
-                                    uv,
-                                    &Ty::Vec(ScalarTy::Float, 2),
-                                    args[1].span,
-                                )?;
-                                let lod = self.emit_expr(&args[2])?;
-                                let lodc = self.coerce_val(
-                                    lod,
-                                    &Ty::Scalar(ScalarTy::Float),
-                                    args[2].span,
-                                )?;
+                                let uvc = self.coerce_val(uv, &samp_coord_ty, args[1].span)?;
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let samp_ty = self.spv.t_sampler();
+                                let samp_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[samp_ty, samp_v, samp_var]);
+                                let si_ty = self.spv.t_sampled_img(img_spv);
+                                let si_v = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_SAMPLED_IMAGE,
+                                    &[si_ty, si_v, img_v, samp_v],
+                                );
+                                if is_cmp {
+                                    let dref = self.emit_expr(&args[2])?;
+                                    let drefc = self.coerce_val(
+                                        dref,
+                                        &Ty::Scalar(ScalarTy::Float),
+                                        args[2].span,
+                                    )?;
+                                    let z = self.spv.const_f32(0.0);
+                                    let out = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                                        &[
+                                            self.spv.t_f32,
+                                            out,
+                                            si_v,
+                                            uvc.id,
+                                            drefc.id,
+                                            IMAGE_OPERAND_LOD,
+                                            z,
+                                        ],
+                                    );
+                                    return Ok(Val {
+                                        id: out,
+                                        ty: Ty::Scalar(ScalarTy::Float),
+                                    });
+                                } else {
+                                    let lod = self.emit_expr(&args[2])?;
+                                    let lodc = self.coerce_val(
+                                        lod,
+                                        &Ty::Scalar(ScalarTy::Float),
+                                        args[2].span,
+                                    )?;
+                                    let out = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                        &[v4_spv, out, si_v, uvc.id, IMAGE_OPERAND_LOD, lodc.id],
+                                    );
+                                    return self.coerce_val(
+                                        Val { id: out, ty: v4_ty },
+                                        &elem_ty,
+                                        span,
+                                    );
+                                }
+                            }
+                            "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue"
+                            | "GatherAlpha" | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen"
+                            | "GatherCmpBlue" | "GatherCmpAlpha" => {
+                                let is_cmp = method.starts_with("GatherCmp");
+                                let comp = if method.ends_with("Green") {
+                                    1i32
+                                } else if method.ends_with("Blue") {
+                                    2i32
+                                } else if method.ends_with("Alpha") {
+                                    3i32
+                                } else {
+                                    0i32
+                                };
+                                let samp_name = match &args[0].kind {
+                                    ExprKind::Ident(n) => n.clone(),
+                                    _ => {
+                                        return Err(err(
+                                            self.source_name,
+                                            args[0].span,
+                                            "X3013",
+                                            format!("{method} expects SamplerState identifier"),
+                                        ))
+                                    }
+                                };
+                                let samp_var = match self.lookup_resource(&samp_name) {
+                                    Some(ResourceBindingInfo::Sampler { var_id: sv }) => sv,
+                                    _ => {
+                                        return Err(err(
+                                            self.source_name,
+                                            args[0].span,
+                                            "X3013",
+                                            format!("`{samp_name}` is not a SamplerState"),
+                                        ))
+                                    }
+                                };
+                                let uv = self.emit_expr(&args[1])?;
+                                let uvc = self.coerce_val(uv, &samp_coord_ty, args[1].span)?;
                                 let img_v = self.spv.alloc();
                                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
                                 let samp_ty = self.spv.t_sampler();
@@ -8764,117 +8992,214 @@ impl<'a> Compiler<'a> {
                                     &[si_ty, si_v, img_v, samp_v],
                                 );
                                 let out = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                    &[v4_spv, out, si_v, uvc.id, IMAGE_OPERAND_LOD, lodc.id],
-                                );
-                                return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
+                                if is_cmp {
+                                    let dref = self.emit_expr(&args[2])?;
+                                    let drefc = self.coerce_val(
+                                        dref,
+                                        &Ty::Scalar(ScalarTy::Float),
+                                        args[2].span,
+                                    )?;
+                                    let v4f_ty = Ty::Vec(ScalarTy::Float, 4);
+                                    let v4f_spv = self.spv_type(&v4f_ty, false)?;
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_DREF_GATHER,
+                                        &[v4f_spv, out, si_v, uvc.id, drefc.id],
+                                    );
+                                    return Ok(Val {
+                                        id: out,
+                                        ty: v4f_ty,
+                                    });
+                                } else {
+                                    let comp_id = self.spv.const_i32(comp);
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_GATHER,
+                                        &[v4_spv, out, si_v, uvc.id, comp_id],
+                                    );
+                                    return Ok(Val { id: out, ty: v4_ty });
+                                }
                             }
                             "Load" => {
-                                let coord3 = self.emit_expr(&args[0])?;
-                                let c3i = self.coerce_val(
-                                    coord3,
-                                    &Ty::Vec(ScalarTy::Int, 3),
-                                    args[0].span,
-                                )?;
-                                let v2i_spv = self.spv.t_vec(self.spv.t_i32, 2);
-                                let xy = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_VECTOR_SHUFFLE,
-                                    &[v2i_spv, xy, c3i.id, c3i.id, 0, 1],
-                                );
-                                let mip = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_COMPOSITE_EXTRACT,
-                                    &[self.spv.t_i32, mip, c3i.id, 2],
-                                );
                                 let img_v = self.spv.alloc();
                                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
                                 let out = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_IMAGE_FETCH,
-                                    &[v4_spv, out, img_v, xy, IMAGE_OPERAND_LOD, mip],
-                                );
+                                if ms == 1 {
+                                    let c_comps = tex_size_comps(dim, arrayed);
+                                    let coord_ty = make_vec_ty(ScalarTy::Int, c_comps);
+                                    let cv = self.emit_expr(&args[0])?;
+                                    let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
+                                    let si = if let Some(sa) = args.get(1) {
+                                        let sv = self.emit_expr(sa)?;
+                                        self.coerce_val(sv, &Ty::Scalar(ScalarTy::Int), sa.span)?.id
+                                    } else {
+                                        self.spv.const_i32(0)
+                                    };
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_FETCH,
+                                        &[v4_spv, out, img_v, ci.id, IMAGE_OPERAND_SAMPLE, si],
+                                    );
+                                } else {
+                                    let c_comps = tex_size_comps(dim, arrayed);
+                                    let full_ty = make_vec_ty(ScalarTy::Int, c_comps + 1);
+                                    let cv = self.emit_expr(&args[0])?;
+                                    let ci = self.coerce_val(cv, &full_ty, args[0].span)?;
+                                    let coord = if c_comps == 1 {
+                                        let x = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.spv.t_i32, x, ci.id, 0],
+                                        );
+                                        x
+                                    } else {
+                                        let vc_spv = self.spv.t_vec(self.spv.t_i32, c_comps);
+                                        let xy = self.spv.alloc();
+                                        let mut ops = vec![vc_spv, xy, ci.id, ci.id];
+                                        for k in 0..c_comps as u32 {
+                                            ops.push(k);
+                                        }
+                                        push_inst(&mut self.fn_body, OP_VECTOR_SHUFFLE, &ops);
+                                        xy
+                                    };
+                                    let mip = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.spv.t_i32, mip, ci.id, c_comps as u32],
+                                    );
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_IMAGE_FETCH,
+                                        &[v4_spv, out, img_v, coord, IMAGE_OPERAND_LOD, mip],
+                                    );
+                                }
                                 return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
                             }
                             "GetDimensions" => {
                                 self.spv.caps.insert(CAP_IMAGE_QUERY);
                                 let img_v = self.spv.alloc();
                                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
-                                let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
-                                let sz = self.spv.alloc();
-                                let (w_idx, h_idx, lvl_opt) = if args.len() == 4 {
-                                    let mip = self.emit_expr(&args[0])?;
-                                    let mc = self.coerce_val(
-                                        mip,
-                                        &Ty::Scalar(ScalarTy::Int),
-                                        args[0].span,
-                                    )?;
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_IMAGE_QUERY_SIZE_LOD,
-                                        &[v2u_spv, sz, img_v, mc.id],
-                                    );
-                                    (1, 2, Some(3))
+                                let sz_comps = tex_size_comps(dim, arrayed);
+                                let sc = sz_comps as usize;
+                                let sz_ty = if sz_comps == 1 {
+                                    self.spv.t_u32
                                 } else {
-                                    let z = self.spv.const_i32(0);
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_IMAGE_QUERY_SIZE_LOD,
-                                        &[v2u_spv, sz, img_v, z],
-                                    );
-                                    (0, 1, None)
+                                    self.spv.t_vec(self.spv.t_u32, sz_comps)
                                 };
-                                let wx = self.spv.alloc();
-                                let wy = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_COMPOSITE_EXTRACT,
-                                    &[self.spv.t_u32, wx, sz, 0],
-                                );
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_COMPOSITE_EXTRACT,
-                                    &[self.spv.t_u32, wy, sz, 1],
-                                );
-                                let wl = self.emit_lvalue(&args[w_idx])?;
-                                self.store_lvalue(
-                                    &wl,
-                                    Val {
-                                        id: wx,
-                                        ty: Ty::Scalar(ScalarTy::Uint),
-                                    },
-                                    args[w_idx].span,
-                                )?;
-                                let hl = self.emit_lvalue(&args[h_idx])?;
-                                self.store_lvalue(
-                                    &hl,
-                                    Val {
-                                        id: wy,
-                                        ty: Ty::Scalar(ScalarTy::Uint),
-                                    },
-                                    args[h_idx].span,
-                                )?;
-                                if let Some(li) = lvl_opt {
-                                    let lv = self.spv.alloc();
+                                let sz = self.spv.alloc();
+                                if ms == 1 {
                                     push_inst(
                                         &mut self.fn_body,
-                                        OP_IMAGE_QUERY_LEVELS,
-                                        &[self.spv.t_u32, lv, img_v],
+                                        OP_IMAGE_QUERY_SIZE,
+                                        &[sz_ty, sz, img_v],
                                     );
-                                    let ll = self.emit_lvalue(&args[li])?;
-                                    self.store_lvalue(
-                                        &ll,
-                                        Val {
-                                            id: lv,
-                                            ty: Ty::Scalar(ScalarTy::Uint),
-                                        },
-                                        args[li].span,
-                                    )?;
+                                    for (ci, arg) in args.iter().enumerate().take(sc) {
+                                        let comp = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.spv.t_u32, comp, sz, ci as u32],
+                                        );
+                                        let lv = self.emit_lvalue(arg)?;
+                                        self.store_lvalue(
+                                            &lv,
+                                            Val {
+                                                id: comp,
+                                                ty: Ty::Scalar(ScalarTy::Uint),
+                                            },
+                                            arg.span,
+                                        )?;
+                                    }
+                                    if let Some(sarg) = args.get(sc) {
+                                        let ns = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_QUERY_SAMPLES,
+                                            &[self.spv.t_u32, ns, img_v],
+                                        );
+                                        let sl = self.emit_lvalue(sarg)?;
+                                        self.store_lvalue(
+                                            &sl,
+                                            Val {
+                                                id: ns,
+                                                ty: Ty::Scalar(ScalarTy::Uint),
+                                            },
+                                            sarg.span,
+                                        )?;
+                                    }
+                                } else {
+                                    let with_mip = args.len() == sc + 2;
+                                    let (base_idx, lvl_opt) = if with_mip {
+                                        let mip = self.emit_expr(&args[0])?;
+                                        let mc = self.coerce_val(
+                                            mip,
+                                            &Ty::Scalar(ScalarTy::Int),
+                                            args[0].span,
+                                        )?;
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_QUERY_SIZE_LOD,
+                                            &[sz_ty, sz, img_v, mc.id],
+                                        );
+                                        (1usize, Some(sc + 1))
+                                    } else {
+                                        let z = self.spv.const_i32(0);
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_QUERY_SIZE_LOD,
+                                            &[sz_ty, sz, img_v, z],
+                                        );
+                                        (0usize, None)
+                                    };
+                                    if sz_comps == 1 {
+                                        let wl = self.emit_lvalue(&args[base_idx])?;
+                                        self.store_lvalue(
+                                            &wl,
+                                            Val {
+                                                id: sz,
+                                                ty: Ty::Scalar(ScalarTy::Uint),
+                                            },
+                                            args[base_idx].span,
+                                        )?;
+                                    } else {
+                                        for ci in 0..sc {
+                                            let comp = self.spv.alloc();
+                                            push_inst(
+                                                &mut self.fn_body,
+                                                OP_COMPOSITE_EXTRACT,
+                                                &[self.spv.t_u32, comp, sz, ci as u32],
+                                            );
+                                            let arg = &args[base_idx + ci];
+                                            let lv = self.emit_lvalue(arg)?;
+                                            self.store_lvalue(
+                                                &lv,
+                                                Val {
+                                                    id: comp,
+                                                    ty: Ty::Scalar(ScalarTy::Uint),
+                                                },
+                                                arg.span,
+                                            )?;
+                                        }
+                                    }
+                                    if let Some(li) = lvl_opt {
+                                        let lv_id = self.spv.alloc();
+                                        push_inst(
+                                            &mut self.fn_body,
+                                            OP_IMAGE_QUERY_LEVELS,
+                                            &[self.spv.t_u32, lv_id, img_v],
+                                        );
+                                        let ll = self.emit_lvalue(&args[li])?;
+                                        self.store_lvalue(
+                                            &ll,
+                                            Val {
+                                                id: lv_id,
+                                                ty: Ty::Scalar(ScalarTy::Uint),
+                                            },
+                                            args[li].span,
+                                        )?;
+                                    }
                                 }
                                 return Ok(void_val);
                             }
@@ -8889,21 +9214,34 @@ impl<'a> Compiler<'a> {
                         coord_comps,
                     } => {
                         let cc = coord_comps as usize;
+                        if method == "Load" && !args.is_empty() {
+                            let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                            let st = self.scalar_spv(sk);
+                            let v4_ty = Ty::Vec(sk, 4);
+                            let v4_spv = self.spv_type(&v4_ty, false)?;
+                            let img_spv =
+                                self.spv
+                                    .t_image(st, dim, arrayed, 2, rw_image_format(&elem_ty));
+                            let img_v = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                            let coord_ty = make_vec_ty(ScalarTy::Int, coord_comps);
+                            let cv = self.emit_expr(&args[0])?;
+                            let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
+                            let out = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_IMAGE_READ,
+                                &[v4_spv, out, img_v, ci.id],
+                            );
+                            return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
+                        }
                         if method == "GetDimensions" && args.len() >= cc {
                             self.spv.caps.insert(CAP_IMAGE_QUERY);
                             let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                             let st = self.scalar_spv(sk);
-                            let img_spv = self.spv.t_image(
-                                st,
-                                dim,
-                                arrayed,
-                                2,
-                                match sk {
-                                    ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
-                                    ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
-                                    _ => IMAGE_FORMAT_RGBA32F,
-                                },
-                            );
+                            let img_spv =
+                                self.spv
+                                    .t_image(st, dim, arrayed, 2, rw_image_format(&elem_ty));
                             let img_v = self.spv.alloc();
                             push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
                             let sz_ty = if coord_comps == 1 {

@@ -7,10 +7,12 @@ use super::sm5_emit::*;
 use super::{HlslCompileError, ShaderTarget};
 use crate::dxbc::{
     build_dxbc_container, encode_dxbc_rdef_chunk, encode_dxbc_rdef_chunk_sm51,
-    encode_dxbc_signature_chunk, DxbcConstantBufferDesc, DxbcResourceBindingDesc,
-    SM5_OP_F32_TO_F64, SM5_OP_F32_TO_I64, SM5_OP_F32_TO_U64, SM5_OP_F64_NE_ZERO, SM5_OP_F64_TO_F32,
-    SM5_OP_F64_TO_I32, SM5_OP_F64_TO_I64, SM5_OP_F64_TO_U32, SM5_OP_F64_TO_U64, SM5_OP_I32_TO_F64,
-    SM5_OP_I64_TO_F32, SM5_OP_I64_TO_F64, SM5_OP_U32_TO_F64, SM5_OP_U64_TO_F32, SM5_OP_U64_TO_F64,
+    encode_dxbc_signature_chunk, DxbcConstantBufferDesc, DxbcResourceBindingDesc, SM5_OP_DADD,
+    SM5_OP_DDIV, SM5_OP_DEQ, SM5_OP_DGE, SM5_OP_DGT, SM5_OP_DLE, SM5_OP_DLT, SM5_OP_DMUL,
+    SM5_OP_DNE, SM5_OP_DNEG, SM5_OP_DREM, SM5_OP_DSUB, SM5_OP_F32_TO_F64, SM5_OP_F32_TO_I64,
+    SM5_OP_F32_TO_U64, SM5_OP_F64_NE_ZERO, SM5_OP_F64_TO_F32, SM5_OP_F64_TO_I32, SM5_OP_F64_TO_I64,
+    SM5_OP_F64_TO_U32, SM5_OP_F64_TO_U64, SM5_OP_I32_TO_F64, SM5_OP_I64_TO_F32, SM5_OP_I64_TO_F64,
+    SM5_OP_U32_TO_F64, SM5_OP_U64_TO_F32, SM5_OP_U64_TO_F64,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -261,6 +263,24 @@ pub(crate) struct Lowerer<'a> {
 
 pub(crate) fn is_64bit_scalar(s: ScalarTy) -> bool {
     matches!(s, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
+}
+
+/// Write mask for register `reg_idx` of a 64-bit scalar or vector value (`xy` per component).
+pub(crate) fn f64_reg_mask(ty: &Ty, reg_idx: usize) -> u8 {
+    match ty {
+        Ty::Scalar(_) => 0x3,
+        Ty::Vec(_, n) => {
+            let rem = (*n as usize).saturating_sub(reg_idx * 2);
+            if rem >= 2 {
+                0xF
+            } else if rem == 1 {
+                0x3
+            } else {
+                0
+            }
+        }
+        _ => 0xF,
+    }
 }
 
 pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
@@ -8498,63 +8518,90 @@ impl<'a> Lowerer<'a> {
                 let lv = self.resolve_lvalue(inner)?;
                 let old = self.read_lvalue(&lv, span)?;
                 let s = old.ty.scalar_kind().unwrap_or(ScalarTy::Int);
-                let delta = if matches!(op, UnaryOp::PreInc | UnaryOp::PostInc) {
+                let delta: i32 = if matches!(op, UnaryOp::PreInc | UnaryOp::PostInc) {
                     1
                 } else {
                     -1
                 };
-                let next = self.alloc_temp();
+                let next_regs = self.alloc_temps_for(&old.ty);
                 let mask = ty_mask(&old.ty);
-                match s {
-                    ScalarTy::Float => {
-                        self.sm5.emit_body(
-                            OP_ADD,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(next, mask),
-                                Op::src_r(old.regs[0], [0, 1, 2, 3]),
-                                Op::imm_f(delta as f32),
-                            ],
-                        );
-                    }
-                    ScalarTy::Int64 | ScalarTy::Uint64 => {
-                        let one = self.alloc_temp();
-                        self.sm5.emit_body(
-                            OP_MOV,
-                            false,
-                            false,
-                            &[Op::dst_r(one, 0x1), Op::imm1(1)],
-                        );
-                        self.sm5.emit_body(
-                            OP_MOV,
-                            false,
-                            false,
-                            &[Op::dst_r(one, 0x2), Op::imm1(0)],
-                        );
-                        if delta > 0 {
-                            self.emit_add_i64(next, old.regs[0], one);
-                        } else {
-                            self.emit_sub_i64(next, old.regs[0], one);
+                for (i, &next) in next_regs.iter().enumerate() {
+                    match s {
+                        ScalarTy::Float => {
+                            self.sm5.emit_body(
+                                OP_ADD,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(next, mask),
+                                    Op::src_r(old.regs[i], [0, 1, 2, 3]),
+                                    Op::imm_f(delta as f32),
+                                ],
+                            );
                         }
-                        self.free_regs(&[one]);
-                    }
-                    _ => {
-                        self.sm5.emit_body(
-                            OP_IADD,
-                            false,
-                            false,
-                            &[
-                                Op::dst_r(next, mask),
-                                Op::src_r(old.regs[0], [0, 1, 2, 3]),
-                                Op::imm1(delta as u32),
-                            ],
-                        );
+                        ScalarTy::Double => {
+                            let rmask = f64_reg_mask(&old.ty, i);
+                            let bits = 1.0f64.to_bits();
+                            let lo = bits as u32;
+                            let hi = (bits >> 32) as u32;
+                            let one = self.alloc_temp();
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(one, rmask), Op::imm4([lo, hi, lo, hi])],
+                            );
+                            let fop = if delta > 0 { SM5_OP_DADD } else { SM5_OP_DSUB };
+                            self.sm5.emit_body(
+                                fop,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(next, rmask),
+                                    Op::src_r(old.regs[i], [0, 1, 2, 3]),
+                                    Op::src_r(one, [0, 1, 2, 3]),
+                                ],
+                            );
+                            self.free_regs(&[one]);
+                        }
+                        ScalarTy::Int64 | ScalarTy::Uint64 => {
+                            let one = self.alloc_temp();
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(one, 0x1), Op::imm1(1)],
+                            );
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(one, 0x2), Op::imm1(0)],
+                            );
+                            if delta > 0 {
+                                self.emit_add_i64(next, old.regs[i], one);
+                            } else {
+                                self.emit_sub_i64(next, old.regs[i], one);
+                            }
+                            self.free_regs(&[one]);
+                        }
+                        _ => {
+                            self.sm5.emit_body(
+                                OP_IADD,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(next, mask),
+                                    Op::src_r(old.regs[i], [0, 1, 2, 3]),
+                                    Op::imm1(delta as u32),
+                                ],
+                            );
+                        }
                     }
                 }
                 let next_val = Val {
                     ty: old.ty.clone(),
-                    regs: vec![next],
+                    regs: next_regs,
                 };
                 self.write_lvalue(lv, &next_val, span)?;
                 if matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
@@ -8571,13 +8618,22 @@ impl<'a> Lowerer<'a> {
                 let s = v.ty.scalar_kind().unwrap_or(ScalarTy::Float);
                 let out_regs = self.alloc_temps_for(&v.ty);
                 let mask = ty_mask(&v.ty);
-                for (&d, &sr) in out_regs.iter().zip(v.regs.iter()) {
+                for (i, (&d, &sr)) in out_regs.iter().zip(v.regs.iter()).enumerate() {
                     match s {
                         ScalarTy::Float => self.sm5.emit_body(
                             OP_MOV,
                             false,
                             false,
                             &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3]).with_neg()],
+                        ),
+                        ScalarTy::Double => self.sm5.emit_body(
+                            SM5_OP_DNEG,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(d, f64_reg_mask(&v.ty, i)),
+                                Op::src_r(sr, [0, 1, 2, 3]),
+                            ],
                         ),
                         ScalarTy::Int64 | ScalarTy::Uint64 => self.emit_neg_i64(d, sr),
                         _ => self.sm5.emit_body(
@@ -8723,6 +8779,65 @@ impl<'a> Lowerer<'a> {
         let mask = ty_mask(&out_ty);
         let out_regs = self.alloc_temps_for(&out_ty);
 
+        if scalar == ScalarTy::Double && is_cmp {
+            let cmp_op = match op {
+                BinaryOp::Eq => SM5_OP_DEQ,
+                BinaryOp::Ne => SM5_OP_DNE,
+                BinaryOp::Lt => SM5_OP_DLT,
+                BinaryOp::Le => SM5_OP_DLE,
+                BinaryOp::Ge => SM5_OP_DGE,
+                BinaryOp::Gt => SM5_OP_DGT,
+                _ => unreachable!(),
+            };
+            let lanes = match &unified {
+                Ty::Vec(_, n) => usize::from(*n).max(1),
+                _ => 1,
+            };
+            let r0_mask = if lanes >= 2 { 0x3 } else { 0x1 };
+            self.sm5.emit_body(
+                cmp_op,
+                false,
+                false,
+                &[
+                    Op::dst_r(out_regs[0], r0_mask),
+                    Op::src_r(a.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(b.regs[0], [0, 1, 2, 3]),
+                ],
+            );
+            if lanes > 2 {
+                let r1_lanes = lanes - 2;
+                let r1_mask = if r1_lanes >= 2 { 0x3 } else { 0x1 };
+                let dst_hi_mask = if r1_lanes >= 2 { 0xC } else { 0x4 };
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    cmp_op,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, r1_mask),
+                        Op::src_r(a.regs[1], [0, 1, 2, 3]),
+                        Op::src_r(b.regs[1], [0, 1, 2, 3]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(out_regs[0], dst_hi_mask),
+                        Op::src_r(tmp, [0, 0, 0, 1]),
+                    ],
+                );
+                self.free_regs(&[tmp]);
+            }
+            self.free_val(&a);
+            self.free_val(&b);
+            return Ok(Val {
+                ty: out_ty,
+                regs: out_regs,
+            });
+        }
+
         for (idx, &d) in out_regs.iter().enumerate() {
             let ra = a.regs[idx];
             let rb = b.regs[idx];
@@ -8732,6 +8847,11 @@ impl<'a> Lowerer<'a> {
 
             if is_i64 {
                 self.emit_binary_i64(op, scalar == ScalarTy::Int64, d, ra, rb, span)?;
+                continue;
+            }
+
+            if scalar == ScalarTy::Double {
+                self.emit_binary_f64(op, f64_reg_mask(&unified, idx), d, ra, rb, span)?;
                 continue;
             }
 
@@ -8860,6 +8980,42 @@ impl<'a> Lowerer<'a> {
             ty: out_ty,
             regs: out_regs,
         })
+    }
+
+    fn emit_binary_f64(
+        &mut self,
+        op: BinaryOp,
+        rmask: u8,
+        dst: u32,
+        a: u32,
+        b: u32,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let fop = match op {
+            BinaryOp::Add => SM5_OP_DADD,
+            BinaryOp::Sub => SM5_OP_DSUB,
+            BinaryOp::Mul => SM5_OP_DMUL,
+            BinaryOp::Div => SM5_OP_DDIV,
+            BinaryOp::Rem => SM5_OP_DREM,
+            _ => {
+                return Err(self.err(
+                    span,
+                    "X3000",
+                    format!("unsupported binary op {op:?} on ScalarTy::Double"),
+                ));
+            }
+        };
+        self.sm5.emit_body(
+            fop,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, rmask),
+                Op::src_r(a, [0, 1, 2, 3]),
+                Op::src_r(b, [0, 1, 2, 3]),
+            ],
+        );
+        Ok(())
     }
 
     fn emit_neg_i64(&mut self, dst: u32, src: u32) {
@@ -9849,14 +10005,29 @@ impl<'a> Lowerer<'a> {
         } else {
             [0, 0, 0, 0]
         };
+        let is_64 = out_ty.scalar_kind().is_some_and(is_64bit_scalar);
         for (i, &d) in out_regs.iter().enumerate() {
+            let (rmask, cswz) = if is_64 {
+                let swz = if vec_cond_lanes.is_some() {
+                    if i == 0 {
+                        [0, 0, 1, 1]
+                    } else {
+                        [2, 2, 3, 3]
+                    }
+                } else {
+                    [0, 0, 0, 0]
+                };
+                (f64_reg_mask(&out_ty, i), swz)
+            } else {
+                (mask, cond_swz)
+            };
             self.sm5.emit_body(
                 OP_MOVC,
                 false,
                 false,
                 &[
-                    Op::dst_r(d, mask),
-                    Op::src_r(cb.regs[0], cond_swz),
+                    Op::dst_r(d, rmask),
+                    Op::src_r(cb.regs[0], cswz),
                     Op::src_r(tc.regs[i], [0, 1, 2, 3]),
                     Op::src_r(fc.regs[i], [0, 1, 2, 3]),
                 ],
@@ -9935,14 +10106,29 @@ impl<'a> Lowerer<'a> {
         } else {
             [0, 0, 0, 0]
         };
+        let is_64 = target_ty.scalar_kind().is_some_and(is_64bit_scalar);
         for (i, &d) in out_regs.iter().enumerate() {
+            let (rmask, cswz) = if is_64 {
+                let swz = if vec_cond_lanes.is_some() {
+                    if i == 0 {
+                        [0, 0, 1, 1]
+                    } else {
+                        [2, 2, 3, 3]
+                    }
+                } else {
+                    [0, 0, 0, 0]
+                };
+                (f64_reg_mask(target_ty, i), swz)
+            } else {
+                (mask, cond_swz)
+            };
             self.sm5.emit_body(
                 OP_MOVC,
                 false,
                 false,
                 &[
-                    Op::dst_r(d, mask),
-                    Op::src_r(cb.regs[0], cond_swz),
+                    Op::dst_r(d, rmask),
+                    Op::src_r(cb.regs[0], cswz),
                     Op::src_r(tc.regs[i], [0, 1, 2, 3]),
                     Op::src_r(fc.regs[i], [0, 1, 2, 3]),
                 ],
@@ -10157,6 +10343,17 @@ impl<'a> Lowerer<'a> {
                 self.emit_binary_i64(
                     bin_op,
                     scalar == ScalarTy::Int64,
+                    res_reg,
+                    a.regs[i],
+                    b.regs[i],
+                    span,
+                )?;
+                continue;
+            }
+            if scalar == ScalarTy::Double {
+                self.emit_binary_f64(
+                    bin_op,
+                    f64_reg_mask(&unified, i),
                     res_reg,
                     a.regs[i],
                     b.regs[i],
