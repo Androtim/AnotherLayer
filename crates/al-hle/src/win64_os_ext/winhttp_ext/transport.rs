@@ -95,7 +95,7 @@ impl UpgradeCancellation {
 #[derive(Debug)]
 struct ControlWrite {
     wire: Vec<u8>,
-    deadline: Option<Instant>,
+    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -324,8 +324,8 @@ impl Transport {
                     expired.store(true, Ordering::Relaxed);
                 }
             }
-            // A committed TLS reply keeps wire order and the operation budget
-            // even if the read poll expires.
+            // A committed TLS reply can outlive the poll slice. Use the receive
+            // operation budget to start handling it.
             self.write_control_ordered(tls_state, out.outbound_records, reply_deadline)?;
             reader.encrypted.clear();
             if out.close_notify_received {
@@ -393,7 +393,12 @@ impl Transport {
                     pending.clear();
                     return Err(io::Error::other(ControlQueueFull));
                 }
-                pending.push_back(ControlWrite { wire, deadline });
+                // A deferred reply can outlive the read that queued it, so start
+                // its own send budget at enqueue time.
+                pending.push_back(ControlWrite {
+                    wire,
+                    deadline: self.bounded_send_deadline(),
+                });
                 return Ok(());
             }
         };
@@ -443,11 +448,9 @@ impl Transport {
                 return result;
             };
             drop(pending);
-            let deadline = match (deadline, reply.deadline) {
-                (Some(writer), Some(reply)) => Some(writer.min(reply)),
-                _ => deadline.or(reply.deadline),
-            };
-            result = self.write_wire(&reply.wire, deadline);
+            let reply_deadline =
+                deadline.map_or(reply.deadline, |writer| writer.min(reply.deadline));
+            result = self.write_wire(&reply.wire, Some(reply_deadline));
         }
     }
 
@@ -490,8 +493,7 @@ impl Transport {
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
     pub(super) fn bounded_send_deadline(&self) -> Instant {
-        // Close writes also bound lock acquisition. An unlimited request uses the
-        // existing default request send timeout for this bounded operation.
+        // Use the default request send timeout for bounded writes on an unlimited request.
         let timeout = self
             .send_timeout
             .unwrap_or_else(|| Duration::from_millis(WinHttpTimeouts::default().send_ms as u64));
