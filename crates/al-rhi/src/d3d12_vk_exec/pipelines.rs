@@ -11,8 +11,8 @@ use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_logic_op_to_vk,
     d3d12_stencil_op_to_vk, d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format,
     dxgi_to_vk_vertex_format, resolve_tessellation_patch_control_points, vk_format_has_stencil,
-    VkComputePipelineCreateInfo, VkDescriptorSetLayout, VkPipelineCache, VK_CULL_MODE_BACK_BIT,
-    VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
+    vk_format_is_integer, VkComputePipelineCreateInfo, VkDescriptorSetLayout, VkPipelineCache,
+    VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
     VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE,
     VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -853,7 +853,7 @@ fn compile_graphics_pipeline_raw(
 
     let eff_logic_op_enable = ext.logic_op_enable && logic_op_supported;
     let mut blend_atts = Vec::with_capacity(rt_formats.len());
-    for i in 0..rt_formats.len() {
+    for (i, &rt_fmt) in rt_formats.iter().enumerate() {
         let slot = if independent_blend_supported {
             i.min(7)
         } else {
@@ -861,8 +861,11 @@ fn compile_graphics_pipeline_raw(
         };
         let wm = u32::from(spec.write_mask[slot] & 0xF);
         blend_atts.push(VkPipelineColorBlendAttachmentState {
-            // D3D12 forbids enabling both color blending and logic ops simultaneously.
-            blend_enable: u32::from(!eff_logic_op_enable && spec.blend_enable[slot]),
+            // D3D12 forbids enabling both color blending and logic ops simultaneously, and
+            // Vulkan forbids blendEnable on integer formats without COLOR_ATTACHMENT_BLEND_BIT.
+            blend_enable: u32::from(
+                !eff_logic_op_enable && spec.blend_enable[slot] && !vk_format_is_integer(rt_fmt),
+            ),
             src_color_blend_factor: d3d12_blend_to_vk_checked(
                 spec.src_blend[slot],
                 dual_src_blend_supported,

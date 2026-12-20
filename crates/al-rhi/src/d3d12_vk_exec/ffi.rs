@@ -937,6 +937,25 @@ pub(super) const fn vk_format_has_stencil(vk_format: u32) -> bool {
     matches!(vk_format, 127..=130)
 }
 
+/// Returns `true` for integer color Vulkan formats that do not support color blending
+/// (`VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT` is absent in Vulkan core).
+pub(super) const fn vk_format_is_integer(vk_format: u32) -> bool {
+    matches!(
+        vk_format,
+        13 | 14 // R8_UINT, R8_SINT
+            | 20 | 21 // R8G8_UINT, R8G8_SINT
+            | 41 | 42 // R8G8B8A8_UINT, R8G8B8A8_SINT
+            | 68 | 69 // A2B10G10R10_UINT_PACK32, A2B10G10R10_SINT_PACK32
+            | 74 | 75 // R16_UINT, R16_SINT
+            | 81 | 82 // R16G16_UINT, R16G16_SINT
+            | 95 | 96 // R16G16B16A16_UINT, R16G16B16A16_SINT
+            | 98 | 99 // R32_UINT, R32_SINT
+            | 101 | 102 // R32G32_UINT, R32G32_SINT
+            | 104 | 105 // R32G32B32_UINT, R32G32B32_SINT
+            | 107 | 108 // R32G32B32A32_UINT, R32G32B32A32_SINT
+    )
+}
+
 pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {
     match op {
         2 => 1, // ZERO
@@ -1644,6 +1663,13 @@ mod tests {
         assert_eq!(vk_format_texel_bytes(104), 12); // R32G32B32_UINT
         assert_eq!(vk_format_texel_bytes(124), 2); // D16_UNORM
         assert_eq!(vk_format_texel_bytes(130), 8); // D32_SFLOAT_S8_UINT
+        assert!(vk_format_is_integer(VK_FORMAT_R32_UINT));
+        assert!(vk_format_is_integer(99)); // R32_SINT
+        assert!(vk_format_is_integer(68)); // A2B10G10R10_UINT_PACK32
+        assert!(vk_format_is_integer(95)); // R16G16B16A16_UINT
+        assert!(!vk_format_is_integer(VK_FORMAT_R8G8B8A8_UNORM));
+        assert!(!vk_format_is_integer(VK_FORMAT_R16G16B16A16_SFLOAT));
+        assert!(!vk_format_is_integer(64)); // A2B10G10R10_UNORM_PACK32
     }
 
     #[test]
