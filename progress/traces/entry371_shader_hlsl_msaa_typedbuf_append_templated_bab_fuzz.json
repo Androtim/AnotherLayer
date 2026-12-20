@@ -1,0 +1,81 @@
+{
+  "entry": 371,
+  "milestone": "M12",
+  "title": "Audit and harden pure-Rust HLSL -> DXBC -> SPIR-V compiler for multisampled textures (Texture2DMS and Texture2DMSArray with Load, GetDimensions, and GetSamplePosition), typed buffers (Buffer and RWBuffer with Load, subscript reads/writes, GetDimensions, and Interlocked* atomics on uint/int), counter-backed structured buffers (AppendStructuredBuffer and ConsumeStructuredBuffer), SM 6.2 templated raw buffer access (ByteAddressBuffer.Load<T> and RWByteAddressBuffer.Load<T>/Store<T> for scalar, vector, matrix, array, and struct types), and 2,600 deterministic fuzz cases",
+  "branch": "entry371-shader-hlsl-msaa-typedbuf-append-templated-bab-fuzz",
+  "base_commit": "c371055",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry371_shader_hlsl_msaa_typedbuf_append_templated_bab_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/hlsl/sm5_emit.rs, crates/al-shader/src/dxbc.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "Multisampled textures (Texture2DMS<T>, Texture2DMSArray<T>, and GetSamplePosition)",
+      "issue": "Texture2DMSArray<T> was missing from the HLSL AST, parser, lowerer, and intrinsics dispatch. SM5 opcode samplepos (0x6E) was missing from sm5_emit.rs, dxbc.rs, and sm5_spirv.rs so GetSamplePosition(sampleIndex) was unsupported. Additionally, sm5_spirv.rs emitted invalid OpTypeSampledImage types referencing MS=1 OpTypeImage types, and used Depth=2 on Dim=Buffer images.",
+      "fix": "Added Ty::Texture2DMSArray with optional sample count parsing, SRV slot/sym_id assignment, SM5 dcl_resource dim_code=9, RDEF dimension=7, Load(int3, int[, const int2]), GetDimensions(w, h, elements, numSamples), and GetSamplePosition(sampleIndex). Added OP_SAMPLE_POS / SM5_OP_SAMPLE_POS (0x6E) and lowered Sm5Opcode::SamplePos via live OpImageQuerySamples plus the standard D3D11/D3D12 2x/4x/8x/16x MSAA sample pattern table. Suppressed OpTypeSampledImage emission for Buffer, Tex2DMS, and Tex2DMSArray, and set Depth=0 for Dim=Buffer images."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "Typed buffers (Buffer<T>, RWBuffer<T>), GetDimensions swizzled out-args, and atomic image formats",
+      "issue": "write_u32_out_arg ignored lvalue write masks so swizzled GetDimensions outputs (such as dims.x, dims.y, dims.z) resolved to the full vector type instead of the scalar lane. emit_interlocked rejected `.x` swizzles on typed UAVs and did not validate that typed UAV atomic elements are int or uint. sm5_spirv.rs emitted ImageFormat=Unknown (0) for typed UAVs targeted by OpImageTexelPointer atomics instead of R32ui (33) or R32i (24).",
+      "fix": "Made Lowerer::lvalue_target_ty pub(crate) and used it in write_u32_out_arg. Allowed `.x` swizzles and rejected non-.x swizzles or non-int/uint element types on typed UAV Interlocked* calls with X3025, and updated the diagnostic message to include RWBuffer. Tracked atomic_uav_imgs and atomic_uav_img_arrays during pre-scan and emitted ImageFormat R32ui (33) or R32i (24) in get_image_type (emitting WithoutFormat capabilities only for img_fmt == 0 UAVs)."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/hlsl/lower.rs",
+      "area": "Counter-backed structured buffers (AppendStructuredBuffer<T> and ConsumeStructuredBuffer<T>)",
+      "issue": "AppendStructuredBuffer.Append used eval_expr + cast_val instead of eval_init, preventing brace initializer lists such as dst.Append({ ... }). Lowerer::infer_expr_ty also returned None for MethodCall, preventing accurate return-type inference for Consume(), Load(), and GetSamplePosition().",
+      "fix": "Switched AppendStructuredBuffer.Append to l.eval_init(&elem, &args[0]) so brace initializer lists work cleanly alongside typed expressions. Added MethodCall and TemplatedMethodCall arms to Lowerer::infer_expr_ty covering MSAA, typed buffer, structured buffer, append/consume, and byte-address buffer methods. Verified end-to-end SM 5.0 and SM 5.1 (including non-zero register spaces) emission of ImmAtomicAlloc, ImmAtomicConsume, hidden UavCounter bindings, OpAtomicIAdd, OpISub, and OpArrayLength."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "SM 6.2 templated raw buffer access (ByteAddressBuffer.Load<T> and RWByteAddressBuffer.Load<T>/Store<T>)",
+      "issue": "The HLSL parser had no support for templated method calls (`obj.Method<T>(args)`), misparsing `<T>` after `.Load` or `.Store` as a less-than comparison operator.",
+      "fix": "Added ExprKind::TemplatedMethodCall with speculative backtrack parsing in parse_postfix_from (preserving `<` comparisons when not followed by a valid type, `>`, and `(`). Added eval_templated_method_call, Lowerer::load_from_raw_typed, and Lowerer::store_to_raw_typed supporting scalar (including bool and double), vector (including bool2..4 and double2), row_major and column_major matrices, fixed arrays, and nested structs while preserving raw IEEE-754 bit patterns without ftou truncation. Rejected Store<T> on read-only ByteAddressBuffer with X3020. Updated side-effect, identifier-collection, mutation, and substitution traversals."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spv_opt.rs",
+      "area": "Pre- and post-spv_opt validation audit",
+      "issue": "Verified all newly emitted OpImageFetch (Sample), OpImageRead, OpImageWrite, OpImageQuerySize, OpImageQuerySamples, OpImageTexelPointer, OpAtomic*, OpArrayLength, and OpISub instructions before and after spv_opt::optimize_spirv_with_stats. spirv-val is not installed in WSL or on Windows in this environment, so verification used internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V structural assertions for MSAA OpTypeSampledImage absence, Dim=Buffer Depth=0, and atomic image format/type matching.",
+      "fix": "No spv_opt regressions found; all instructions, capabilities, image formats, and atomic type bindings survived optimization cleanly."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry371_msaa_texture2dms_and_texture2dms_array_load_dims_samplepos",
+      "entry371_typed_buffers_load_subscript_dims_and_rwbuffer_atomics",
+      "entry371_append_consume_structured_buffers_end_to_end",
+      "entry371_sm62_templated_byte_address_buffer_load_and_store",
+      "entry371_sm51_resource_arrays_and_spaces",
+      "entry371_deterministic_fuzz_2600_msaa_typedbuf_append_templated_bab"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "al_shader_entry366_integration": 6,
+      "al_shader_entry371_integration": 6,
+      "total_passed": 372,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry371_shader_hlsl_msaa_typedbuf_append_templated_bab_fuzz.json modified."
+  }
+}

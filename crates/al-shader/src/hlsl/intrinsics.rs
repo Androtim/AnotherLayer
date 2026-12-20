@@ -4077,15 +4077,10 @@ fn write_u32_out_arg(
     span: Span,
 ) -> Result<(), HlslCompileError> {
     let lv = l.resolve_lvalue(arg)?;
-    let target_ty = match &lv {
-        super::lower::LValue::Regs { ty, .. }
-        | super::lower::LValue::StructBuf { ty, .. }
-        | super::lower::LValue::DynArray { elem_ty: ty, .. }
-        | super::lower::LValue::UavTyped { elem_ty: ty, .. } => ty.clone(),
-        super::lower::LValue::TgsmArray { .. } => {
-            return Err(l.err(span, "X3025", "output cannot be a groupshared array"));
-        }
-    };
+    if matches!(lv, super::lower::LValue::TgsmArray { .. }) {
+        return Err(l.err(span, "X3025", "output cannot be a groupshared array"));
+    }
+    let target_ty = l.lvalue_target_ty(&lv);
     let tmp = l.alloc_temp();
     l.sm5.emit_body(
         OP_MOV,
@@ -4389,19 +4384,37 @@ fn emit_interlocked(
             rel_reg,
             coord_reg,
             elem_ty,
-            mask: None,
-        } => (
-            l.op_u_dst_rel(sym_id, slot, 0x1, rel_reg),
-            rel_reg,
-            coord_reg,
-            true,
-            elem_ty,
-        ),
+            mask,
+        } => {
+            if let Some(ref lanes) = mask {
+                if lanes.len() != 1 || lanes[0] != 0 {
+                    return Err(l.err(
+                        args[0].span,
+                        "X3025",
+                        format!("`{name}` destination swizzle on typed UAV must select `.x`"),
+                    ));
+                }
+            }
+            if !matches!(elem_ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Uint)) {
+                return Err(l.err(
+                    args[0].span,
+                    "X3025",
+                    format!("`{name}` on typed UAV requires int or uint element type"),
+                ));
+            }
+            (
+                l.op_u_dst_rel(sym_id, slot, 0x1, rel_reg),
+                rel_reg,
+                coord_reg,
+                true,
+                elem_ty,
+            )
+        }
         _ => {
             return Err(l.err(
                 args[0].span,
                 "X3025",
-                format!("`{name}` destination must be a RWStructuredBuffer, groupshared array, or RWTexture2D element"),
+                format!("`{name}` destination must be a RWStructuredBuffer, groupshared array, RWBuffer, or RWTexture2D element"),
             ));
         }
     };
@@ -5506,10 +5519,126 @@ pub(crate) fn eval_method_call(
                 false,
                 span,
             ),
+            "GetSamplePosition" => {
+                expect_arg_count(l, "Texture2DMS.GetSamplePosition", args, 1, span)?;
+                let sv = l.eval_expr(&args[0])?;
+                let sample_idx = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                l.free_val(&sv);
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_SAMPLE_POS,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x3),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+                l.free_val(&sample_idx);
+                Ok(Val {
+                    ty: Ty::Vec(ScalarTy::Float, 2),
+                    regs: vec![dst],
+                })
+            }
             _ => Err(l.err(
                 span,
                 "X3020",
                 format!("unsupported Texture2DMS method `{method}`"),
+            )),
+        },
+        Ty::Texture2DMSArray(elem) => match method {
+            "Load" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(l.err(
+                        span,
+                        "X3013",
+                        format!(
+                            "`Texture2DMSArray.Load` expects 2 or 3 argument(s), got {}",
+                            args.len()
+                        ),
+                    ));
+                }
+                validate_tex_elem_ty(l, &elem, "Texture2DMSArray.Load", span)?;
+                let cv = l.eval_expr(&args[0])?;
+                let coord = l.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 3), args[0].span)?;
+                l.free_val(&cv);
+                let sv = l.eval_expr(&args[1])?;
+                let sample_idx = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), args[1].span)?;
+                l.free_val(&sv);
+                let aoffimmi = if let Some(off_expr) = args.get(2) {
+                    Some(try_const_ivec_offset(off_expr, 2).ok_or_else(|| {
+                        l.err(
+                            off_expr.span,
+                            "X3017",
+                            "Texture2DMSArray.Load offset must be a constant int2",
+                        )
+                    })?)
+                } else {
+                    None
+                };
+                let dst = l.alloc_temp();
+                l.sm5.emit_body_ext(
+                    OP_LD_MS,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, ty_mask(&elem)),
+                        Op::src_r(coord.regs[0], [0, 1, 2, 0]),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+                l.free_val(&coord);
+                l.free_val(&sample_idx);
+                Ok(Val {
+                    ty: *elem,
+                    regs: vec![dst],
+                })
+            }
+            "GetDimensions" => emit_resinfo_get_dimensions(
+                l,
+                &ResTarget {
+                    label: "Texture2DMSArray",
+                    sym_id: t_sym_id,
+                    slot: t_slot,
+                    rel_reg: t_rel,
+                    coord_comps: 3,
+                    is_uav: false,
+                },
+                args,
+                &[0, 1, 2, 3],
+                false,
+                span,
+            ),
+            "GetSamplePosition" => {
+                expect_arg_count(l, "Texture2DMSArray.GetSamplePosition", args, 1, span)?;
+                let sv = l.eval_expr(&args[0])?;
+                let sample_idx = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                l.free_val(&sv);
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_SAMPLE_POS,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x3),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+                l.free_val(&sample_idx);
+                Ok(Val {
+                    ty: Ty::Vec(ScalarTy::Float, 2),
+                    regs: vec![dst],
+                })
+            }
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported Texture2DMSArray method `{method}`"),
             )),
         },
         Ty::RwTexture2D(elem) => match method {
@@ -5770,9 +5899,7 @@ pub(crate) fn eval_method_call(
         Ty::AppendStructuredBuffer(elem) => match method {
             "Append" => {
                 expect_arg_count(l, "AppendStructuredBuffer.Append", args, 1, span)?;
-                let val = l.eval_expr(&args[0])?;
-                let cv = l.cast_val(&val, &elem, args[0].span)?;
-                l.free_val(&val);
+                let cv = l.eval_init(&elem, &args[0])?;
                 let idx_r = l.alloc_temp();
                 l.sm5.emit_body(
                     OP_IMM_ATOMIC_ALLOC,
@@ -5993,6 +6120,87 @@ pub(crate) fn eval_method_call(
             span,
             "X3020",
             format!("method `{method}` not supported on resource `{res_ty:?}`"),
+        )),
+    };
+    if let Some(tv) = &t_tmp_val {
+        l.free_val(tv);
+    }
+    result
+}
+
+pub(crate) fn eval_templated_method_call(
+    l: &mut Lowerer<'_>,
+    obj: &Expr,
+    method: &str,
+    ty_arg: &Ty,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    let res = resolve_resource_by_expr(l, obj, span)?;
+    let res_ty = res.ty;
+    let t_slot = res.slot;
+    let t_sym_id = res.sym_id;
+    let t_rel = res.rel_reg;
+    let t_tmp_val = res.tmp_val;
+    let result = match res_ty {
+        Ty::ByteAddressBuffer { rw } => match method {
+            "Load" => {
+                expect_arg_count(l, "ByteAddressBuffer.Load<T>", args, 1, span)?;
+                let addr = l.eval_expr(&args[0])?;
+                let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&addr);
+                let out = l.load_from_raw_typed(
+                    rw,
+                    t_sym_id,
+                    t_slot,
+                    t_rel,
+                    addr_u.regs[0],
+                    0,
+                    ty_arg,
+                    span,
+                );
+                l.free_val(&addr_u);
+                out
+            }
+            "Store" if rw => {
+                expect_arg_count(l, "RWByteAddressBuffer.Store<T>", args, 2, span)?;
+                let addr = l.eval_expr(&args[0])?;
+                let addr_u = l.cast_val(&addr, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&addr);
+                let val = l.eval_init(ty_arg, &args[1])?;
+                let out = l.store_to_raw_typed(
+                    t_sym_id,
+                    t_slot,
+                    t_rel,
+                    addr_u.regs[0],
+                    0,
+                    &val,
+                    ty_arg,
+                    span,
+                );
+                l.free_val(&val);
+                l.free_val(&addr_u);
+                out?;
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Void),
+                    regs: Vec::new(),
+                })
+            }
+            "Store" => Err(l.err(
+                span,
+                "X3020",
+                "cannot call Store<T> on read-only ByteAddressBuffer",
+            )),
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported templated ByteAddressBuffer method `{method}<T>`"),
+            )),
+        },
+        _ => Err(l.err(
+            span,
+            "X3020",
+            format!("templated method `{method}<T>` not supported on resource `{res_ty:?}`"),
         )),
     };
     if let Some(tv) = &t_tmp_val {

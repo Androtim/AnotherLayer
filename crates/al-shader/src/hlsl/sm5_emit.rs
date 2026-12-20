@@ -964,6 +964,7 @@ pub(crate) const OP_DCL_OUTPUT: u16 = 0x65;
 pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
 pub(crate) const OP_LOD: u16 = 0x6C;
 pub(crate) const OP_GATHER4: u16 = 0x6D;
+pub(crate) const OP_SAMPLE_POS: u16 = 0x6E;
 pub(crate) const OP_HS_DECLS: u16 = 0x71;
 pub(crate) const OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
 pub(crate) const OP_HS_FORK_PHASE: u16 = 0x73;

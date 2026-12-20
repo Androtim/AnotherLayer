@@ -496,6 +496,8 @@ struct ProgramDecls {
     raw_uavs: BTreeSet<(u32, u32)>,
     uav_typed: BTreeMap<(u32, u32), Sm5TexDecl>,
     uav_img_arrays: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)>, // sym_id -> (space, lo, hi, decl)
+    atomic_uav_imgs: BTreeSet<(u32, u32)>,
+    atomic_uav_img_arrays: BTreeSet<u32>,
     cb_id_space: BTreeMap<u32, u32>,
     srv_id_space: BTreeMap<u32, u32>,
     sampler_id_space: BTreeMap<u32, u32>,
@@ -612,6 +614,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut raw_uavs = BTreeSet::new();
     let mut uav_typed = BTreeMap::new();
     let mut uav_img_arrays_all: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)> = BTreeMap::new();
+    let mut atomic_uav_imgs = BTreeSet::new();
+    let mut atomic_uav_img_arrays = BTreeSet::new();
     let mut dyn_srv_syms: BTreeSet<u32> = BTreeSet::new();
     let mut dyn_uav_syms: BTreeSet<u32> = BTreeSet::new();
     let mut cb_id_space = BTreeMap::new();
@@ -1465,6 +1469,61 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         }
         if matches!(
             insn.opcode,
+            Sm5Opcode::AtomicAnd
+                | Sm5Opcode::AtomicOr
+                | Sm5Opcode::AtomicXor
+                | Sm5Opcode::AtomicCmpStore
+                | Sm5Opcode::AtomicIadd
+                | Sm5Opcode::AtomicImax
+                | Sm5Opcode::AtomicImin
+                | Sm5Opcode::AtomicUmax
+                | Sm5Opcode::AtomicUmin
+                | Sm5Opcode::ImmAtomicIadd
+                | Sm5Opcode::ImmAtomicAnd
+                | Sm5Opcode::ImmAtomicOr
+                | Sm5Opcode::ImmAtomicXor
+                | Sm5Opcode::ImmAtomicExch
+                | Sm5Opcode::ImmAtomicCmpExch
+                | Sm5Opcode::ImmAtomicImax
+                | Sm5Opcode::ImmAtomicImin
+                | Sm5Opcode::ImmAtomicUmax
+                | Sm5Opcode::ImmAtomicUmin
+        ) {
+            let res_op_idx = if matches!(
+                insn.opcode,
+                Sm5Opcode::ImmAtomicIadd
+                    | Sm5Opcode::ImmAtomicAnd
+                    | Sm5Opcode::ImmAtomicOr
+                    | Sm5Opcode::ImmAtomicXor
+                    | Sm5Opcode::ImmAtomicExch
+                    | Sm5Opcode::ImmAtomicCmpExch
+                    | Sm5Opcode::ImmAtomicImax
+                    | Sm5Opcode::ImmAtomicImin
+                    | Sm5Opcode::ImmAtomicUmax
+                    | Sm5Opcode::ImmAtomicUmin
+            ) {
+                1
+            } else {
+                0
+            };
+            if let Some(s_uav) = insn.operands.get(res_op_idx) {
+                if s_uav.reg_type == Sm5RegType::UnorderedAccessView {
+                    let key = LowerCtx::resolve_res_key(is_sm51, &uav_id_space, s_uav);
+                    if uav_typed.contains_key(&key) {
+                        atomic_uav_imgs.insert(key);
+                    }
+                    if is_sm51 {
+                        if let Some(&sym_id) = s_uav.indices.first() {
+                            if uav_img_arrays_all.contains_key(&sym_id) {
+                                atomic_uav_img_arrays.insert(sym_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            insn.opcode,
             Sm5Opcode::ImmAtomicAlloc | Sm5Opcode::ImmAtomicConsume
         ) {
             if let Some(s_uav) = insn.operands.get(1) {
@@ -1603,6 +1662,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         raw_uavs,
         uav_typed,
         uav_img_arrays,
+        atomic_uav_imgs,
+        atomic_uav_img_arrays,
         cb_id_space,
         srv_id_space,
         sampler_id_space,
@@ -2256,7 +2317,7 @@ struct LowerCtx<'a> {
     bool_consts: (Option<u32>, Option<u32>),
     ivec_consts: BTreeMap<(u32, [i32; 3]), u32>,
     ptr_types: BTreeMap<(u32, u32), u32>,
-    image_types: BTreeMap<(Sm5ResDim, Sm5RetKind, bool), u32>,
+    image_types: BTreeMap<(Sm5ResDim, Sm5RetKind, bool, u32), u32>,
     sampled_image_types: BTreeMap<u32, u32>,
 
     // Resource / IO vars
@@ -2610,8 +2671,14 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn get_image_type(&mut self, dim: Sm5ResDim, ret: Sm5RetKind, is_uav: bool) -> u32 {
-        let key = (dim, ret, is_uav);
+    fn get_image_type(
+        &mut self,
+        dim: Sm5ResDim,
+        ret: Sm5RetKind,
+        is_uav: bool,
+        img_fmt: u32,
+    ) -> u32 {
+        let key = (dim, ret, is_uav, img_fmt);
         if let Some(&id) = self.image_types.get(&key) {
             return id;
         }
@@ -2629,19 +2696,21 @@ impl<'a> LowerCtx<'a> {
         if ms == 1 && arrayed == 1 {
             self.b.cap(CAP_IMAGE_MS_ARRAY);
         }
-        if is_uav {
+        if is_uav && img_fmt == 0 {
             self.b.cap(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
             self.b.cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
         }
         let (comp_ty, _) = self.ret_vec4_ty(ret);
         let sampled = if is_uav { 2 } else { 1 };
-        // Use Depth=2 ("no indication") for sampled images so both normal Sample and Dref SampleCmp ops validate cleanly.
-        let depth_op = if is_uav { 0 } else { 2 };
+        // Use Depth=2 ("no indication") for sampled non-buffer images so both normal Sample and Dref SampleCmp ops validate cleanly.
+        let depth_op = if is_uav || spv_dim == 5 { 0 } else { 2 };
         let id = self.b.alloc();
         SpvBuilder::push_inst(
             &mut self.b.types_globals,
             OP_TYPE_IMAGE,
-            &[id, comp_ty, spv_dim, depth_op, arrayed, ms, sampled, 0],
+            &[
+                id, comp_ty, spv_dim, depth_op, arrayed, ms, sampled, img_fmt,
+            ],
         );
         self.image_types.insert(key, id);
         id
@@ -2791,9 +2860,12 @@ impl<'a> LowerCtx<'a> {
         let texs: Vec<((u32, u32), Sm5TexDecl)> =
             self.decls.tex_srvs.iter().map(|(&k, &v)| (k, v)).collect();
         for (key, decl) in texs {
-            let t_img = self.get_image_type(decl.dim, decl.ret, false);
-            let t_sampled =
-                (decl.dim != Sm5ResDim::Buffer).then(|| self.get_sampled_image_type(t_img));
+            let t_img = self.get_image_type(decl.dim, decl.ret, false, 0);
+            let can_sample = !matches!(
+                decl.dim,
+                Sm5ResDim::Buffer | Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray
+            );
+            let t_sampled = can_sample.then(|| self.get_sampled_image_type(t_img));
             let ptr_img = self.ptr_type(SC_UNIFORM_CONSTANT, t_img);
             let var_id = self.b.alloc();
             SpvBuilder::push_inst(
@@ -2820,9 +2892,12 @@ impl<'a> LowerCtx<'a> {
                 .collect();
             for (sym_id, (_space, lo, hi, decl)) in tex_arrs {
                 let count = hi.saturating_sub(lo).saturating_add(1).max(1);
-                let t_img = self.get_image_type(decl.dim, decl.ret, false);
-                let t_sampled =
-                    (decl.dim != Sm5ResDim::Buffer).then(|| self.get_sampled_image_type(t_img));
+                let t_img = self.get_image_type(decl.dim, decl.ret, false, 0);
+                let can_sample = !matches!(
+                    decl.dim,
+                    Sm5ResDim::Buffer | Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray
+                );
+                let t_sampled = can_sample.then(|| self.get_sampled_image_type(t_img));
                 let len_id = self.const_u32(count);
                 let t_arr = self.b.alloc();
                 SpvBuilder::push_inst(
@@ -2849,7 +2924,16 @@ impl<'a> LowerCtx<'a> {
         let typed_uavs: Vec<((u32, u32), Sm5TexDecl)> =
             self.decls.uav_typed.iter().map(|(&k, &v)| (k, v)).collect();
         for (key, decl) in typed_uavs {
-            let t_img = self.get_image_type(decl.dim, decl.ret, true);
+            let img_fmt = if self.decls.atomic_uav_imgs.contains(&key) {
+                if decl.ret == Sm5RetKind::S32 {
+                    24 // ImageFormat::R32i
+                } else {
+                    33 // ImageFormat::R32ui
+                }
+            } else {
+                0
+            };
+            let t_img = self.get_image_type(decl.dim, decl.ret, true, img_fmt);
             let ptr_img = self.ptr_type(SC_UNIFORM_CONSTANT, t_img);
             let var_id = self.b.alloc();
             SpvBuilder::push_inst(
@@ -2876,7 +2960,16 @@ impl<'a> LowerCtx<'a> {
                 .collect();
             for (sym_id, (_space, lo, hi, decl)) in img_arrs {
                 let count = hi.saturating_sub(lo).saturating_add(1).max(1);
-                let t_img = self.get_image_type(decl.dim, decl.ret, true);
+                let img_fmt = if self.decls.atomic_uav_img_arrays.contains(&sym_id) {
+                    if decl.ret == Sm5RetKind::S32 {
+                        24 // ImageFormat::R32i
+                    } else {
+                        33 // ImageFormat::R32ui
+                    }
+                } else {
+                    0
+                };
+                let t_img = self.get_image_type(decl.dim, decl.ret, true, img_fmt);
                 let len_id = self.const_u32(count);
                 let t_arr = self.b.alloc();
                 SpvBuilder::push_inst(
@@ -8250,6 +8343,40 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, lanes, out_kind, sat)?;
             }
 
+            Sm5Opcode::SamplePos => {
+                // samplepos dst, t#, srcSampleIndex -> (x, y, 0, 0) in [-0.5, 0.5]
+                let (dst, s_tex, s_sample) = ops3(insn)?;
+                self.b.cap(CAP_IMAGE_QUERY);
+                let (img_val, _t_img, _, decl, _) = self.resolve_tex_srv_for_op(s_tex)?;
+                if !matches!(decl.dim, Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray) {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        format!(
+                            "samplepos requires Texture2DMS/Texture2DMSArray, got {:?}",
+                            decl.dim
+                        ),
+                    ));
+                }
+                let sample_count_u = self.emit(OP_IMAGE_QUERY_SAMPLES, self.t_u32, &[img_val]);
+                let sample_idx_u = self.eval_src_masked(s_sample, RegValKind::U32Raw, 0x1)?[0];
+                let (px, py) = self.emit_standard_msaa_sample_pos(sample_count_u, sample_idx_u);
+                let f0 = self.const_f32_as_f32(0.0);
+                let raw = [px, py, f0, f0];
+                let mask = dst_mask(dst);
+                let mut out = [f0; 4];
+                for (lane, out_lane) in out.iter_mut().enumerate() {
+                    if (mask & (1 << lane)) != 0 {
+                        let sc = if s_tex.num_components <= 1 {
+                            0
+                        } else {
+                            usize::from(s_tex.swizzle[lane] & 3)
+                        };
+                        *out_lane = raw[sc];
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
             Sm5Opcode::Lod => {
                 // lod dst, coord, t#, s# -> (clamped, unclamped, 0, 0)
                 let (dst, s_coord, s_tex, s_samp) = ops4(insn)?;
@@ -9431,6 +9558,67 @@ impl<'a> LowerCtx<'a> {
                 format!("unsupported atomic target operand {other:?}"),
             )),
         }
+    }
+
+    // Spec: D3D11/D3D12 Standard Multisample Pattern (integer grid coordinates in [-8, 7] / 16.0).
+    fn emit_standard_msaa_sample_pos(
+        &mut self,
+        sample_count_u: u32,
+        sample_idx_u: u32,
+    ) -> (u32, u32) {
+        const P2: &[(i32, i32)] = &[(4, 4), (-4, -4)];
+        const P4: &[(i32, i32)] = &[(-2, -6), (6, -2), (-6, 2), (2, 6)];
+        const P8: &[(i32, i32)] = &[
+            (1, -3),
+            (-1, 3),
+            (5, 1),
+            (-3, -5),
+            (-5, 5),
+            (-7, -1),
+            (3, 7),
+            (7, -7),
+        ];
+        const P16: &[(i32, i32)] = &[
+            (1, 1),
+            (-1, -3),
+            (-3, 2),
+            (4, -1),
+            (-5, -2),
+            (2, 5),
+            (5, 3),
+            (3, -5),
+            (-2, 6),
+            (0, -7),
+            (-4, -6),
+            (-6, 4),
+            (-8, 0),
+            (7, -4),
+            (6, 7),
+            (-7, -8),
+        ];
+        let emit_table_lookup = |this: &mut Self, table: &[(i32, i32)]| -> (u32, u32) {
+            let mut cur_x = this.const_f32_as_f32(table[0].0 as f32 / 16.0);
+            let mut cur_y = this.const_f32_as_f32(table[0].1 as f32 / 16.0);
+            for (i, &(ix, iy)) in table.iter().enumerate().skip(1) {
+                let idx_c = this.const_u32(i as u32);
+                let eq = this.emit(OP_I_EQUAL, this.t_bool, &[sample_idx_u, idx_c]);
+                let tx = this.const_f32_as_f32(ix as f32 / 16.0);
+                let ty = this.const_f32_as_f32(iy as f32 / 16.0);
+                cur_x = this.emit(OP_SELECT, this.t_f32, &[eq, tx, cur_x]);
+                cur_y = this.emit(OP_SELECT, this.t_f32, &[eq, ty, cur_y]);
+            }
+            (cur_x, cur_y)
+        };
+        let mut out_x = self.const_f32_as_f32(0.0);
+        let mut out_y = self.const_f32_as_f32(0.0);
+        for (cnt, table) in [(2u32, P2), (4, P4), (8, P8), (16, P16)] {
+            let (tx, ty) = emit_table_lookup(self, table);
+            let cnt_c = self.const_u32(cnt);
+            let is_cnt = self.emit(OP_I_EQUAL, self.t_bool, &[sample_count_u, cnt_c]);
+            out_x = self.emit(OP_SELECT, self.t_f32, &[is_cnt, tx, out_x]);
+            out_y = self.emit(OP_SELECT, self.t_f32, &[is_cnt, ty, out_y]);
+        }
+        (out_x, out_y)
     }
 
     fn build_int_coord(&mut self, dim: Sm5ResDim, c: [u32; 4]) -> u32 {

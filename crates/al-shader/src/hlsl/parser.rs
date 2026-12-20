@@ -500,6 +500,7 @@ impl<'a> Parser<'a> {
                     | "TextureCube"
                     | "TextureCubeArray"
                     | "Texture2DMS"
+                    | "Texture2DMSArray"
                     | "RWTexture2D"
                     | "Buffer"
                     | "RWBuffer"
@@ -623,11 +624,11 @@ impl<'a> Parser<'a> {
         }
         match name.as_str() {
             "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray"
-            | "Texture2DMS" | "RWTexture2D" | "Buffer" | "RWBuffer" => {
+            | "Texture2DMS" | "Texture2DMSArray" | "RWTexture2D" | "Buffer" | "RWBuffer" => {
                 let elem = if self.eat(&TokKind::Lt) {
                     let t = self.parse_type()?;
                     if self.eat(&TokKind::Comma) {
-                        // Optional constant sample count on Texture2DMS<T, N>
+                        // Optional constant sample count on Texture2DMS<T, N> / Texture2DMSArray<T, N>
                         // (advance without calling parse_expr(), which would consume `>` as a comparison op).
                         if matches!(
                             self.cur().kind,
@@ -648,6 +649,7 @@ impl<'a> Parser<'a> {
                     "TextureCube" => Ty::TextureCube(Box::new(elem)),
                     "TextureCubeArray" => Ty::TextureCubeArray(Box::new(elem)),
                     "Texture2DMS" => Ty::Texture2DMS(Box::new(elem)),
+                    "Texture2DMSArray" => Ty::Texture2DMSArray(Box::new(elem)),
                     "RWTexture2D" => Ty::RwTexture2D(Box::new(elem)),
                     "RWBuffer" => Ty::RwBuffer(Box::new(elem)),
                     _ => Ty::Buffer(Box::new(elem)),
@@ -1037,6 +1039,7 @@ impl<'a> Parser<'a> {
                                 | Ty::TextureCube(_)
                                 | Ty::TextureCubeArray(_)
                                 | Ty::Texture2DMS(_)
+                                | Ty::Texture2DMSArray(_)
                                 | Ty::RwTexture2D(_)
                                 | Ty::Buffer(_)
                                 | Ty::RwBuffer(_)
@@ -2065,6 +2068,22 @@ impl<'a> Parser<'a> {
                 if matches!(self.cur().kind, TokKind::LParen) {
                     let args = self.parse_arg_list()?;
                     expr = Expr::new(ExprKind::MethodCall(Box::new(expr), member, args), span);
+                } else if matches!(self.cur().kind, TokKind::Lt) {
+                    let saved = self.pos;
+                    self.pos += 1;
+                    let parsed_ty = self.parse_type().ok();
+                    if let Some(ty_arg) = parsed_ty {
+                        if self.eat(&TokKind::Gt) && matches!(self.cur().kind, TokKind::LParen) {
+                            let args = self.parse_arg_list()?;
+                            expr = Expr::new(
+                                ExprKind::TemplatedMethodCall(Box::new(expr), member, ty_arg, args),
+                                span,
+                            );
+                            continue;
+                        }
+                    }
+                    self.pos = saved;
+                    expr = Expr::new(ExprKind::Member(Box::new(expr), member), span);
                 } else {
                     expr = Expr::new(ExprKind::Member(Box::new(expr), member), span);
                 }

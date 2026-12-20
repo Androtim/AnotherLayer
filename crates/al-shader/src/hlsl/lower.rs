@@ -1,7 +1,7 @@
 //! Semantic analysis, reachability pruning, HLSL->SM5 lowering, and DXBC emission.
 
 use super::ast::*;
-use super::intrinsics::{eval_builtin_call, eval_method_call};
+use super::intrinsics::{eval_builtin_call, eval_method_call, eval_templated_method_call};
 use super::parser::eval_const_i64;
 use super::sm5_emit::*;
 use super::{HlslCompileError, ShaderTarget};
@@ -709,6 +709,7 @@ impl<'a> Lowerer<'a> {
                     | Ty::TextureCube(_)
                     | Ty::TextureCubeArray(_)
                     | Ty::Texture2DMS(_)
+                    | Ty::Texture2DMSArray(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: false },
@@ -1169,6 +1170,7 @@ impl<'a> Lowerer<'a> {
                     | Ty::TextureCube(_)
                     | Ty::TextureCubeArray(_)
                     | Ty::Texture2DMS(_)
+                    | Ty::Texture2DMSArray(_)
                     | Ty::Buffer(_)
                     | Ty::StructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: false } => {
@@ -1234,6 +1236,7 @@ impl<'a> Lowerer<'a> {
                 | Ty::TextureCube(elem)
                 | Ty::TextureCubeArray(elem)
                 | Ty::Texture2DMS(elem)
+                | Ty::Texture2DMSArray(elem)
                 | Ty::Buffer(elem) => {
                     let dim_code = match &res.ty {
                         Ty::Buffer(_) => 1u32,
@@ -1242,6 +1245,7 @@ impl<'a> Lowerer<'a> {
                         Ty::Texture3D(_) => 5,
                         Ty::TextureCube(_) => 6,
                         Ty::Texture2DArray(_) => 8,
+                        Ty::Texture2DMSArray(_) => 9,
                         Ty::TextureCubeArray(_) => 10,
                         _ => 3,
                     };
@@ -2697,6 +2701,9 @@ impl<'a> Lowerer<'a> {
             ExprKind::MethodCall(obj, method, args) => {
                 eval_method_call(self, obj, method, args, expr.span)
             }
+            ExprKind::TemplatedMethodCall(obj, method, ty_arg, args) => {
+                eval_templated_method_call(self, obj, method, ty_arg, args, expr.span)
+            }
             ExprKind::Unary(op, inner) => self.eval_unary(*op, inner, expr.span),
             ExprKind::Binary(op, lhs, rhs) => self.eval_binary(*op, lhs, rhs, expr.span),
             ExprKind::Ternary(cond, t, f) => self.eval_ternary(cond, t, f, expr.span),
@@ -3309,6 +3316,419 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             _ => Err(self.err(span, "X3000", "unsupported structured store type")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_raw_typed(
+        &mut self,
+        is_uav: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        base_addr_reg: u32,
+        byte_off: u32,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let emit_ld = |l: &mut Self, off: u32, mask: u8| -> u32 {
+            let dst = l.alloc_temp();
+            let (addr_op, tmp_addr) = if off == 0 {
+                (Op::src_r(base_addr_reg, [0, 0, 0, 0]), None)
+            } else {
+                let t = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IADD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(t, 0x1),
+                        Op::src_r(base_addr_reg, [0, 0, 0, 0]),
+                        Op::imm1(off),
+                    ],
+                );
+                (Op::src_r(t, [0, 0, 0, 0]), Some(t))
+            };
+            let res_op = if is_uav {
+                l.op_u_src_rel(sym_id, slot, [0, 1, 2, 3], rel_reg)
+            } else {
+                l.op_t_rel(sym_id, slot, [0, 1, 2, 3], rel_reg)
+            };
+            l.sm5.emit_body(
+                OP_LD_RAW,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), addr_op, res_op],
+            );
+            if let Some(t) = tmp_addr {
+                l.free_regs(&[t]);
+            }
+            dst
+        };
+        match ty {
+            Ty::Scalar(s) => {
+                if *s == ScalarTy::Void {
+                    return Err(self.err(span, "X3017", "ByteAddressBuffer.Load<void> is invalid"));
+                }
+                let mask = if *s == ScalarTy::Double { 0x3 } else { 0x1 };
+                let dst = emit_ld(self, byte_off, mask);
+                if *s == ScalarTy::Bool {
+                    self.sm5.emit_body(
+                        OP_INE,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                            Op::imm1(0),
+                        ],
+                    );
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            Ty::Vec(s, n) => {
+                if *s == ScalarTy::Double {
+                    if *n > 2 {
+                        return Err(self.err(
+                            span,
+                            "X3017",
+                            format!(
+                                "ByteAddressBuffer.Load<double{n}> is not supported (max double2)"
+                            ),
+                        ));
+                    }
+                    let mask = ((1u32 << u32::from(*n * 2)) - 1) as u8;
+                    let dst = emit_ld(self, byte_off, mask);
+                    return Ok(Val {
+                        ty: ty.clone(),
+                        regs: vec![dst],
+                    });
+                }
+                let mask = ((1u32 << u32::from(*n)) - 1) as u8;
+                let dst = emit_ld(self, byte_off, mask);
+                if *s == ScalarTy::Bool {
+                    self.sm5.emit_body(
+                        OP_INE,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, mask),
+                            Op::src_r(dst, [0, 1, 2, 3]),
+                            Op::imm1(0),
+                        ],
+                    );
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            Ty::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            } => {
+                let mut regs = Vec::with_capacity(usize::from(*rows));
+                if *row_major {
+                    let row_mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                    for r_i in 0..u32::from(*rows) {
+                        let dst = emit_ld(self, byte_off + r_i * u32::from(*cols) * 4, row_mask);
+                        regs.push(dst);
+                    }
+                } else {
+                    let col_mask = ((1u32 << u32::from(*rows)) - 1) as u8;
+                    let mut tmp_cols = Vec::with_capacity(usize::from(*cols));
+                    for c_i in 0..u32::from(*cols) {
+                        let tc = emit_ld(self, byte_off + c_i * u32::from(*rows) * 4, col_mask);
+                        tmp_cols.push(tc);
+                    }
+                    for r_i in 0..*rows {
+                        let dst = self.alloc_temp();
+                        for c_i in 0..*cols {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(dst, 1 << c_i),
+                                    Op::src_r(tmp_cols[usize::from(c_i)], [r_i; 4]),
+                                ],
+                            );
+                        }
+                        regs.push(dst);
+                    }
+                    self.free_regs(&tmp_cols);
+                }
+                Ok(Val {
+                    ty: Ty::Mat {
+                        elem: *elem,
+                        rows: *rows,
+                        cols: *cols,
+                        row_major: true,
+                    },
+                    regs,
+                })
+            }
+            Ty::Struct(sname) => {
+                let layout = self
+                    .struct_layouts
+                    .get(sname)
+                    .ok_or_else(|| self.err(span, "X3000", format!("unknown struct `{sname}`")))?
+                    .clone();
+                let mut regs = Vec::new();
+                for fname in &layout.field_order {
+                    let fl = &layout.fields[fname];
+                    let fv = self.load_from_raw_typed(
+                        is_uav,
+                        sym_id,
+                        slot,
+                        rel_reg,
+                        base_addr_reg,
+                        byte_off + fl.byte_offset,
+                        &fl.ty,
+                        span,
+                    )?;
+                    regs.extend_from_slice(&fv.regs);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            Ty::Array(elem_ty, len) => {
+                let elem_stride = self.byte_size_for(elem_ty);
+                let mut regs = Vec::new();
+                for i in 0..*len {
+                    let ev = self.load_from_raw_typed(
+                        is_uav,
+                        sym_id,
+                        slot,
+                        rel_reg,
+                        base_addr_reg,
+                        byte_off + (i as u32) * elem_stride,
+                        elem_ty,
+                        span,
+                    )?;
+                    regs.extend_from_slice(&ev.regs);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            _ => Err(self.err(
+                span,
+                "X3017",
+                format!("unsupported ByteAddressBuffer.Load<T> type `{ty:?}`"),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_to_raw_typed(
+        &mut self,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        base_addr_reg: u32,
+        byte_off: u32,
+        val: &Val,
+        dst_ty: &Ty,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let emit_st = |l: &mut Self, off: u32, mask: u8, src_reg: u32| {
+            let (addr_op, tmp_addr) = if off == 0 {
+                (Op::src_r(base_addr_reg, [0, 0, 0, 0]), None)
+            } else {
+                let t = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IADD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(t, 0x1),
+                        Op::src_r(base_addr_reg, [0, 0, 0, 0]),
+                        Op::imm1(off),
+                    ],
+                );
+                (Op::src_r(t, [0, 0, 0, 0]), Some(t))
+            };
+            l.sm5.emit_body(
+                OP_STORE_RAW,
+                false,
+                false,
+                &[
+                    l.op_u_dst_rel(sym_id, slot, mask, rel_reg),
+                    addr_op,
+                    Op::src_r(src_reg, [0, 1, 2, 3]),
+                ],
+            );
+            if let Some(t) = tmp_addr {
+                l.free_regs(&[t]);
+            }
+        };
+        match dst_ty {
+            Ty::Scalar(s) => {
+                if *s == ScalarTy::Void {
+                    return Err(self.err(
+                        span,
+                        "X3017",
+                        "RWByteAddressBuffer.Store<void> is invalid",
+                    ));
+                }
+                let mask = if *s == ScalarTy::Double { 0x3 } else { 0x1 };
+                if *s == ScalarTy::Bool {
+                    let norm = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(norm, 0x1),
+                            Op::src_r(val.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(1),
+                        ],
+                    );
+                    emit_st(self, byte_off, mask, norm);
+                    self.free_regs(&[norm]);
+                } else {
+                    emit_st(self, byte_off, mask, val.regs[0]);
+                }
+                Ok(())
+            }
+            Ty::Vec(s, n) => {
+                if *s == ScalarTy::Double && *n > 2 {
+                    return Err(self.err(
+                        span,
+                        "X3017",
+                        format!(
+                            "RWByteAddressBuffer.Store<double{n}> is not supported (max double2)"
+                        ),
+                    ));
+                }
+                let mask = if *s == ScalarTy::Double {
+                    ((1u32 << u32::from(*n * 2)) - 1) as u8
+                } else {
+                    ((1u32 << u32::from(*n)) - 1) as u8
+                };
+                if *s == ScalarTy::Bool {
+                    let norm = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(norm, mask),
+                            Op::src_r(val.regs[0], [0, 1, 2, 3]),
+                            Op::imm1(1),
+                        ],
+                    );
+                    emit_st(self, byte_off, mask, norm);
+                    self.free_regs(&[norm]);
+                } else {
+                    emit_st(self, byte_off, mask, val.regs[0]);
+                }
+                Ok(())
+            }
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                if *row_major {
+                    let row_mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                    for r_i in 0..u32::from(*rows) {
+                        emit_st(
+                            self,
+                            byte_off + r_i * u32::from(*cols) * 4,
+                            row_mask,
+                            val.regs[r_i as usize],
+                        );
+                    }
+                } else {
+                    let col_mask = ((1u32 << u32::from(*rows)) - 1) as u8;
+                    for c_i in 0..*cols {
+                        let tc = self.alloc_temp();
+                        for r_i in 0..*rows {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(tc, 1 << r_i),
+                                    Op::src_r(val.regs[usize::from(r_i)], [c_i; 4]),
+                                ],
+                            );
+                        }
+                        emit_st(
+                            self,
+                            byte_off + u32::from(c_i) * u32::from(*rows) * 4,
+                            col_mask,
+                            tc,
+                        );
+                        self.free_regs(&[tc]);
+                    }
+                }
+                Ok(())
+            }
+            Ty::Struct(sname) => {
+                let layout = self
+                    .struct_layouts
+                    .get(sname)
+                    .ok_or_else(|| self.err(span, "X3000", format!("unknown struct `{sname}`")))?
+                    .clone();
+                let ranges = self.struct_field_reg_ranges(sname);
+                for fname in &layout.field_order {
+                    let fl = &layout.fields[fname];
+                    let (f_ty, sr, er) = &ranges[fname];
+                    let sub = Val {
+                        ty: f_ty.clone(),
+                        regs: val.regs[*sr..*er].to_vec(),
+                    };
+                    self.store_to_raw_typed(
+                        sym_id,
+                        slot,
+                        rel_reg,
+                        base_addr_reg,
+                        byte_off + fl.byte_offset,
+                        &sub,
+                        &fl.ty,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Array(elem_ty, len) => {
+                let elem_stride = self.byte_size_for(elem_ty);
+                let elem_regs = self.reg_count_for(elem_ty);
+                for i in 0..*len {
+                    let sub = Val {
+                        ty: (**elem_ty).clone(),
+                        regs: val.regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
+                    };
+                    self.store_to_raw_typed(
+                        sym_id,
+                        slot,
+                        rel_reg,
+                        base_addr_reg,
+                        byte_off + (i as u32) * elem_stride,
+                        &sub,
+                        elem_ty,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(self.err(
+                span,
+                "X3017",
+                format!("unsupported RWByteAddressBuffer.Store<T> type `{dst_ty:?}`"),
+            )),
         }
     }
 
@@ -5198,6 +5618,60 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 }
             }
+            ExprKind::TemplatedMethodCall(_, method, ty_arg, _) => match method.as_str() {
+                "Load" => Some(ty_arg.clone()),
+                "Store" => Some(Ty::Scalar(ScalarTy::Void)),
+                _ => None,
+            },
+            ExprKind::MethodCall(obj, method, _) => {
+                let obj_ty = self.infer_expr_ty(obj)?;
+                match (obj_ty, method.as_str()) {
+                    (Ty::Texture2DMS(e) | Ty::Texture2DMSArray(e), "Load") => Some(*e),
+                    (Ty::Texture2DMS(_) | Ty::Texture2DMSArray(_), "GetSamplePosition") => {
+                        Some(Ty::Vec(ScalarTy::Float, 2))
+                    }
+                    (
+                        Ty::Texture2D(e)
+                        | Ty::Texture2DArray(e)
+                        | Ty::Texture3D(e)
+                        | Ty::TextureCube(e)
+                        | Ty::TextureCubeArray(e),
+                        "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "Load" | "Gather"
+                        | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha",
+                    ) => Some(*e),
+                    (
+                        Ty::Texture2D(_)
+                        | Ty::Texture2DArray(_)
+                        | Ty::Texture3D(_)
+                        | Ty::TextureCube(_)
+                        | Ty::TextureCubeArray(_),
+                        "SampleCmp"
+                        | "SampleCmpLevelZero"
+                        | "GatherCmp"
+                        | "CalculateLevelOfDetail"
+                        | "CalculateLevelOfDetailUnclamped",
+                    ) => Some(Ty::Scalar(ScalarTy::Float)),
+                    (
+                        Ty::Buffer(e)
+                        | Ty::RwBuffer(e)
+                        | Ty::RwTexture2D(e)
+                        | Ty::StructuredBuffer(e)
+                        | Ty::RwStructuredBuffer(e),
+                        "Load",
+                    ) => Some(*e),
+                    (Ty::ConsumeStructuredBuffer(e), "Consume") => Some(*e),
+                    (Ty::AppendStructuredBuffer(_), "Append") => Some(Ty::Scalar(ScalarTy::Void)),
+                    (Ty::RwStructuredBuffer(_), "IncrementCounter" | "DecrementCounter") => {
+                        Some(Ty::Scalar(ScalarTy::Uint))
+                    }
+                    (Ty::ByteAddressBuffer { .. }, "Load") => Some(Ty::Scalar(ScalarTy::Uint)),
+                    (Ty::ByteAddressBuffer { .. }, "Load2") => Some(Ty::Vec(ScalarTy::Uint, 2)),
+                    (Ty::ByteAddressBuffer { .. }, "Load3") => Some(Ty::Vec(ScalarTy::Uint, 3)),
+                    (Ty::ByteAddressBuffer { .. }, "Load4") => Some(Ty::Vec(ScalarTy::Uint, 4)),
+                    (_, "GetDimensions") => Some(Ty::Scalar(ScalarTy::Void)),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -5993,7 +6467,7 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    fn lvalue_target_ty(&self, lv: &LValue) -> Ty {
+    pub(crate) fn lvalue_target_ty(&self, lv: &LValue) -> Ty {
         match lv {
             LValue::Regs { ty, .. } => ty.clone(),
             LValue::StructBuf { ty, mask, .. } => {
@@ -7464,6 +7938,7 @@ impl<'a> Lowerer<'a> {
                 Ty::Buffer(elem) => (2, sm5_res_ret_info(elem).0, 1),
                 Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem).0, 4),
                 Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem).0, 6),
+                Ty::Texture2DMSArray(elem) => (2, sm5_res_ret_info(elem).0, 7),
                 Ty::Texture2DArray(elem) => (2, sm5_res_ret_info(elem).0, 5),
                 Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem).0, 8),
                 Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
@@ -7735,7 +8210,10 @@ fn is_zero_init_expr(e: &Expr) -> bool {
 
 fn expr_has_call_or_mem(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call(_, _) | ExprKind::MethodCall(_, _, _) | ExprKind::Index(_, _) => true,
+        ExprKind::Call(_, _)
+        | ExprKind::MethodCall(_, _, _)
+        | ExprKind::TemplatedMethodCall(_, _, _, _)
+        | ExprKind::Index(_, _) => true,
         ExprKind::Cast(_, x) | ExprKind::Unary(_, x) | ExprKind::Member(x, _) => {
             expr_has_call_or_mem(x)
         }
@@ -7870,7 +8348,7 @@ fn collect_expr_idents_and_calls(
                 collect_expr_idents_and_calls(a, out, calls);
             }
         }
-        ExprKind::MethodCall(obj, _, args) => {
+        ExprKind::MethodCall(obj, _, args) | ExprKind::TemplatedMethodCall(obj, _, _, args) => {
             collect_expr_idents_and_calls(obj, out, calls);
             for a in args {
                 collect_expr_idents_and_calls(a, out, calls);
@@ -8142,7 +8620,7 @@ fn expr_mutates_var(e: &Expr, var_name: &str) -> bool {
         | ExprKind::InitList(args)
         | ExprKind::Call(_, args)
         | ExprKind::Comma(args) => args.iter().any(|a| expr_mutates_var(a, var_name)),
-        ExprKind::MethodCall(obj, _, args) => {
+        ExprKind::MethodCall(obj, _, args) | ExprKind::TemplatedMethodCall(obj, _, _, args) => {
             expr_mutates_var(obj, var_name) || args.iter().any(|a| expr_mutates_var(a, var_name))
         }
         ExprKind::BoolLit(_)
@@ -8192,6 +8670,14 @@ fn subst_ident_expr(e: &Expr, name: &str, val: i64) -> Expr {
         ExprKind::MethodCall(obj, m, args) => ExprKind::MethodCall(
             Box::new(subst_ident_expr(obj, name, val)),
             m.clone(),
+            args.iter()
+                .map(|a| subst_ident_expr(a, name, val))
+                .collect(),
+        ),
+        ExprKind::TemplatedMethodCall(obj, m, ty_arg, args) => ExprKind::TemplatedMethodCall(
+            Box::new(subst_ident_expr(obj, name, val)),
+            m.clone(),
+            ty_arg.clone(),
             args.iter()
                 .map(|a| subst_ident_expr(a, name, val))
                 .collect(),

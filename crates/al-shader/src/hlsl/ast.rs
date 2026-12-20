@@ -40,6 +40,7 @@ pub(crate) enum Ty {
     TextureCube(Box<Ty>),
     TextureCubeArray(Box<Ty>),
     Texture2DMS(Box<Ty>),
+    Texture2DMSArray(Box<Ty>),
     RwTexture2D(Box<Ty>),
     Buffer(Box<Ty>),
     RwBuffer(Box<Ty>),
@@ -96,6 +97,7 @@ impl Ty {
                 | Self::TextureCube(_)
                 | Self::TextureCubeArray(_)
                 | Self::Texture2DMS(_)
+                | Self::Texture2DMSArray(_)
                 | Self::RwTexture2D(_)
                 | Self::Buffer(_)
                 | Self::RwBuffer(_)
@@ -394,6 +396,7 @@ pub(crate) enum ExprKind {
     Construct(Ty, Vec<Expr>),
     Call(String, Vec<Expr>),
     MethodCall(Box<Expr>, String, Vec<Expr>),
+    TemplatedMethodCall(Box<Expr>, String, Ty, Vec<Expr>),
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Unary(UnaryOp, Box<Expr>),

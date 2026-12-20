@@ -138,9 +138,10 @@ const SM5_OP_DCL_OUTPUT_SIV: u16 = 0x67;
 const SM5_OP_DCL_TEMPS: u16 = 0x68;
 const SM5_OP_DCL_INDEXABLE_TEMP: u16 = 0x69;
 const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
-// Spec: D3D10_1_SB_OPCODE_LOD = 0x6C, D3D10_1_SB_OPCODE_GATHER4 = 0x6D
+// Spec: D3D10_1_SB_OPCODE_LOD = 0x6C, D3D10_1_SB_OPCODE_GATHER4 = 0x6D, SAMPLE_POS = 0x6E
 pub(crate) const SM5_OP_LOD: u16 = 0x6C;
 pub(crate) const SM5_OP_GATHER4: u16 = 0x6D;
+pub(crate) const SM5_OP_SAMPLE_POS: u16 = 0x6E;
 const SM5_OP_HS_DECLS: u16 = 0x71;
 const SM5_OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
 const SM5_OP_HS_FORK_PHASE: u16 = 0x73;
@@ -685,6 +686,7 @@ pub enum Sm5Opcode {
     Gather4C,
     Gather4Po,
     Gather4PoC,
+    SamplePos,
     Lod,
     Resinfo,
     Bufinfo,
@@ -1591,6 +1593,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_GATHER4_C => Sm5Opcode::Gather4C,
         SM5_OP_GATHER4_PO => Sm5Opcode::Gather4Po,
         SM5_OP_GATHER4_PO_C => Sm5Opcode::Gather4PoC,
+        SM5_OP_SAMPLE_POS => Sm5Opcode::SamplePos,
         SM5_OP_BUFINFO => Sm5Opcode::Bufinfo,
         SM5_OP_HS_DECLS => Sm5Opcode::HsDecls,
         SM5_OP_HS_CONTROL_POINT_PHASE => Sm5Opcode::HsControlPointPhase,
