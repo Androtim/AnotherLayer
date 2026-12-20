@@ -281,6 +281,56 @@ fn assert_query_header(state: &WinHttpState, request: usize, name: &str, expecte
     );
 }
 
+#[test]
+fn winhttp_round7_f1_custom_query_does_not_match_a_truncated_field_name() {
+    let field = "x".repeat(MAX_WSTRING_UNITS);
+    let reply = format!("HTTP/1.1 403 Forbidden\r\n{field}: first\r\nContent-Length: 0\r\n\r\n");
+    let peer = Peer::start(None, move |mut io| {
+        request_accept(&io.read_request());
+        io.send(reply.as_bytes());
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 403);
+    assert_query_header(&state, request, &field, "first");
+
+    let longer = wide(&format!("{field}y"));
+    let sentinel = [0xA5A5u16; 16];
+    let mut buffer = sentinel;
+    let mut size = size_of_val(&buffer) as u32;
+    let mut index = 0u32;
+    // SAFETY: The name is readable and NUL-terminated, and the outputs are writable.
+    let result = unsafe {
+        state.query_headers(
+            request,
+            WINHTTP_QUERY_CUSTOM,
+            longer.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            &mut index,
+        )
+    };
+    let error = state.last_error();
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
+    assert_eq!(
+        (result, error, buffer, size, index),
+        (
+            0,
+            ERROR_INVALID_PARAMETER,
+            sentinel,
+            size_of_val(&sentinel) as u32,
+            0
+        )
+    );
+}
+
 fn header_values<'a>(head: &'a str, field: &str) -> Vec<&'a str> {
     head.lines()
         .filter_map(|line| line.split_once(':'))
@@ -1229,19 +1279,34 @@ fn winhttp_aeg_f1_header_modifiers_apply_to_http_and_upgrade_requests() {
 
 #[test]
 fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
-    for (fields, modifier, send) in [
-        ("two", WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON, ""),
-        ("two words", WINHTTP_ADDREQ_FLAG_ADD, ""),
-        ("two,", WINHTTP_ADDREQ_FLAG_ADD, ""),
+    const FIRST: &str = "synthetic-r7-first";
+    const SECOND: &str = "synthetic-r7-second";
+    let invalid = "invalid WebSocket subprotocol token";
+    let mut mismatches = Vec::new();
+    for (fields, modifier, send, reason) in [
         (
-            "two",
+            SECOND,
+            WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON,
+            "",
+            invalid,
+        ),
+        (
+            "synthetic-r7-second words",
             WINHTTP_ADDREQ_FLAG_ADD,
-            "Sec-WebSocket-Protocol: one\r\n",
+            "",
+            invalid,
+        ),
+        ("synthetic-r7-second,", WINHTTP_ADDREQ_FLAG_ADD, "", invalid),
+        (
+            SECOND,
+            WINHTTP_ADDREQ_FLAG_ADD,
+            "Sec-WebSocket-Protocol: synthetic-r7-first\r\n",
+            "duplicate WebSocket subprotocol token",
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let state = WinHttpState::new();
+        let (state, recorder) = recording_state();
         let (session, connection, request) =
             client_request(&state, listener.local_addr().unwrap().port(), false);
         set_upgrade(&state, request);
@@ -1249,7 +1314,7 @@ fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
             add_fields(
                 &state,
                 request,
-                "Sec-WebSocket-Protocol: one\r\n",
+                &format!("Sec-WebSocket-Protocol: {FIRST}\r\n"),
                 WINHTTP_ADDREQ_FLAG_ADD
             ),
             1
@@ -1273,7 +1338,32 @@ fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
         for handle in [request, connection, session] {
             assert_eq!(state.close_handle(handle), 1);
         }
+        let events = recorder.events();
+        let observed: Vec<_> = events
+            .iter()
+            .filter(|event| matches!(event.fields.get("symbol"), Some(TelemetryValue::Str(symbol)) if symbol == "WinHttpSendRequest"))
+            .map(|event| event.message.as_str())
+            .collect();
+        let expected =
+            format!("WinHttpSendRequest(0x{request:x}) -> {ERROR_INVALID_PARAMETER} ({reason})");
+        for event in &events {
+            let line = event.to_json_line();
+            assert!(
+                !line.contains(FIRST) && !line.contains(SECOND),
+                "recorder exposed a subprotocol offer"
+            );
+        }
+        if observed != [expected.as_str()] {
+            mismatches.push((
+                observed.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                expected,
+            ));
+        }
     }
+    assert!(
+        mismatches.is_empty(),
+        "observed and expected protocol diagnostics: {mismatches:?}"
+    );
 }
 
 fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
@@ -3385,13 +3475,21 @@ fn upgrade_refusal_preserves_body_with_opaque_chunk_metadata() {
 
 #[test]
 fn upgrade_recorder_reports_option_and_receive_states() {
+    const PRIVATE_RESPONSE: &str = "synthetic-r7-private-response";
+    const PRIVATE_MISSING: &str = "X-Round7-Private-Missing";
     let (got_request, request_seen) = mpsc::channel();
     let (release, response_allowed) = mpsc::channel();
     let peer = Peer::start(None, move |mut io| {
         let accept = request_accept(&io.read_request());
         got_request.send(()).unwrap();
         response_allowed.recv_timeout(SERVER_TIMEOUT).unwrap();
-        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+        io.send(
+            format!(
+                "{}X-Trace: {PRIVATE_RESPONSE}\r\n\r\n",
+                switching_protocols(&accept)
+            )
+            .as_bytes(),
+        );
         io.expect_eof();
     });
     let (state, recorder) = recording_state();
@@ -3403,13 +3501,25 @@ fn upgrade_recorder_reports_option_and_receive_states() {
     thread::scope(|scope| {
         let sender = scope.spawn(|| send_request(&state, request, ""));
         request_seen.recv_timeout(SERVER_TIMEOUT).unwrap();
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_STATUS_CODE, None),
+            None
+        );
         let receive = state.receive_response(request, ptr::null_mut());
         let error = state.last_error();
         release.send(()).unwrap();
         assert_eq!((receive, error), (0, ERROR_WINHTTP_INCORRECT_HANDLE_STATE));
         assert_eq!(sender.join().unwrap(), 1);
     });
+    assert_eq!(
+        query_header(&state, request, WINHTTP_QUERY_STATUS_CODE, None),
+        None
+    );
     assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(
+        query_header(&state, request, WINHTTP_QUERY_CUSTOM, Some(PRIVATE_MISSING)),
+        None
+    );
     assert_eq!(state.receive_response(request, ptr::null_mut()), 0);
     assert_eq!(state.last_error(), ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
     for handle in [request, connection, session] {
@@ -3441,6 +3551,27 @@ fn upgrade_recorder_reports_option_and_receive_states() {
             format!("{receive} -> {incorrect_state} (request exchange in progress)"),
             format!("{receive} -> TRUE"),
             format!("{receive} -> {incorrect_state} (response already received)"),
+        ]
+    );
+    let queries: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.fields.get("symbol"), Some(TelemetryValue::Str(symbol)) if symbol == "WinHttpQueryHeaders"))
+        .map(|event| event.message.as_str())
+        .collect();
+    for event in &events {
+        let line = event.to_json_line();
+        assert!(
+            !line.contains(PRIVATE_RESPONSE) && !line.contains(PRIVATE_MISSING),
+            "recorder exposed a guest field"
+        );
+    }
+    let status = format!("WinHttpQueryHeaders(0x{request:x}, id={WINHTTP_QUERY_STATUS_CODE}) -> {ERROR_WINHTTP_HEADER_NOT_FOUND}");
+    assert_eq!(
+        queries,
+        [
+            format!("{status} (request exchange in progress)"),
+            format!("{status} (call ReceiveResponse before querying headers)"),
+            format!("WinHttpQueryHeaders(0x{request:x}, id={WINHTTP_QUERY_CUSTOM}) -> {ERROR_WINHTTP_HEADER_NOT_FOUND}"),
         ]
     );
 }
