@@ -3737,19 +3737,27 @@ unsafe fn dev_check_format_support_impl(
         *p_support = 0;
         return E_INVALIDARG;
     }
-    // Advertise standard buffer/tex2d/shader-sample/rtv/blend/dsv capabilities.
-    let mut flags = 0x0000_0001 // BUFFER
-        | 0x0000_0002 // IA_VERTEX_BUFFER
-        | 0x0000_0004 // IA_INDEX_BUFFER
-        | 0x0000_0020 // TEXTURE2D
-        | 0x0000_0100 // SHADER_LOAD
-        | 0x0000_0200 // SHADER_SAMPLE
-        | 0x0000_1000 // MIP
-        | 0x0000_4000 // RENDER_TARGET
-        | 0x0000_8000 // BLENDABLE
-        | 0x0004_0000; // DISPLAY
+    // Advertise standard buffer, 2D/3D/cube texture, sampling, RTV/blend/DSV, MSAA, and UAV flags.
+    let mut flags = 0x0000_0001 // D3D11_FORMAT_SUPPORT_BUFFER
+        | 0x0000_0002 // D3D11_FORMAT_SUPPORT_IA_VERTEX_BUFFER
+        | 0x0000_0004 // D3D11_FORMAT_SUPPORT_IA_INDEX_BUFFER
+        | 0x0000_0020 // D3D11_FORMAT_SUPPORT_TEXTURE2D
+        | 0x0000_0040 // D3D11_FORMAT_SUPPORT_TEXTURE3D
+        | 0x0000_0080 // D3D11_FORMAT_SUPPORT_TEXTURECUBE
+        | 0x0000_0100 // D3D11_FORMAT_SUPPORT_SHADER_LOAD
+        | 0x0000_0200 // D3D11_FORMAT_SUPPORT_SHADER_SAMPLE
+        | 0x0000_0400 // D3D11_FORMAT_SUPPORT_SHADER_SAMPLE_COMPARISON
+        | 0x0000_1000 // D3D11_FORMAT_SUPPORT_MIP
+        | 0x0000_4000 // D3D11_FORMAT_SUPPORT_RENDER_TARGET
+        | 0x0000_8000 // D3D11_FORMAT_SUPPORT_BLENDABLE
+        | 0x0004_0000 // D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE
+        | 0x0008_0000 // D3D11_FORMAT_SUPPORT_DISPLAY
+        | 0x0020_0000 // D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET
+        | 0x0040_0000; // D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD
     if is_depth_dxgi_format(format) {
-        flags |= 0x0001_0000; // DEPTH_STENCIL
+        flags |= 0x0001_0000; // D3D11_FORMAT_SUPPORT_DEPTH_STENCIL
+    } else {
+        flags |= 0x0200_0000; // D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW
     }
     *p_support = flags;
     S_OK
