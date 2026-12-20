@@ -12,6 +12,7 @@ pub mod load_config;
 pub mod pdata_isa;
 pub mod reloc;
 pub mod resources;
+pub mod security;
 pub mod tls;
 
 pub use apiset::{
@@ -43,6 +44,16 @@ pub use pdata_isa::{
 pub use reloc::{
     apply_base_relocations, choose_aslr_base, parse_base_relocations, BaseRelocationBlock,
     BaseRelocationEntry, BaseRelocationTable, RelocationApplyReport, RelocationType,
+};
+pub use resources::{
+    extract_manifest_info, extract_manifest_info_in_pe, parse_manifest_info,
+    ApplicationManifestInfo, DpiAwareness,
+};
+pub use security::{
+    parse_security_directory, validate_security_directory_bounds, WinCertificate,
+    MAX_SECURITY_CERTIFICATES, WIN_CERTIFICATE_HEADER_SIZE, WIN_CERT_REVISION_1_0,
+    WIN_CERT_REVISION_2_0, WIN_CERT_TYPE_PKCS_SIGNED_DATA, WIN_CERT_TYPE_RESERVED_1,
+    WIN_CERT_TYPE_TS_STACK_SIGNED, WIN_CERT_TYPE_X509,
 };
 pub use tls::{
     parse_static_tls, parse_static_tls_from_mapped, ImageTlsDirectory64, StaticTlsPlan,

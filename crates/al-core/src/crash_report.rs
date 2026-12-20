@@ -285,7 +285,11 @@ impl<'a> CrashDiagnosticBundleBuilder<'a> {
             vram_budget_bytes: snap.memory.vram_budget_bytes,
             vram_usage_bytes: snap.memory.vram_usage_bytes,
             vram_headroom_bytes: snap.memory.vram_headroom_bytes,
-            pressure_0_1: snap.memory.pressure_0_1,
+            pressure_0_1: if snap.memory.pressure_0_1.is_finite() {
+                snap.memory.pressure_0_1.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             last_compiled_shaders: sanitized_shaders,
             recent_events,
         }
@@ -443,7 +447,7 @@ impl CrashDiagnosticBundle {
             self.vram_headroom_bytes
         );
         let pressure = if self.pressure_0_1.is_finite() && self.pressure_0_1 != 0.0 {
-            self.pressure_0_1
+            self.pressure_0_1.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -595,12 +599,48 @@ pub fn sanitize_path_or_label(input: &str) -> String {
 #[must_use]
 pub fn sanitize_crash_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for (idx, raw_tok) in input.split_whitespace().enumerate() {
-        if idx > 0 {
+    let mut first = true;
+    let mut rest = input;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        // Check for quoted host paths that may contain spaces (e.g. "C:\Users\alice\My Docs\a.dll").
+        let first_ch = rest.chars().next().unwrap_or(' ');
+        if first_ch == '"' || first_ch == '\'' {
+            if let Some(close_rel) = rest[1..].find(first_ch) {
+                let inner = &rest[1..1 + close_rel];
+                let after = &rest[1 + close_rel + 1..];
+                if inner.contains(char::is_whitespace) && looks_like_host_path(inner) {
+                    if !first {
+                        out.push(' ');
+                    }
+                    out.push(first_ch);
+                    out.push_str("<redacted>/");
+                    out.push_str(&sanitize_label(inner));
+                    out.push(first_ch);
+                    // Sanitize any immediately attached suffix (punctuation or glued path token).
+                    let punct_end = after
+                        .find(|c: char| c.is_whitespace())
+                        .unwrap_or(after.len());
+                    if punct_end > 0 {
+                        out.push_str(&sanitize_embedded_token(&after[..punct_end]));
+                    }
+                    rest = &after[punct_end..];
+                    first = false;
+                    continue;
+                }
+            }
+        }
+        let tok_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let raw_tok = &rest[..tok_end];
+        if !first {
             out.push(' ');
         }
-        let clean_tok = sanitize_embedded_token(raw_tok);
-        out.push_str(&clean_tok);
+        out.push_str(&sanitize_embedded_token(raw_tok));
+        first = false;
+        rest = &rest[tok_end..];
     }
     out
 }
@@ -623,9 +663,20 @@ fn sanitize_embedded_token(tok: &str) -> String {
     let suffix = &tok[suffix_start..];
 
     if let Some((key, val)) = core.split_once('=') {
-        if looks_like_host_path(val.trim_matches(|c| matches!(c, '"' | '\''))) {
-            let clean_val = sanitize_path_or_label(val);
-            return format!("{prefix}{key}={clean_val}{suffix}");
+        let key_is_path = looks_like_host_path(key);
+        let val_is_path = looks_like_host_path(val.trim_matches(|c| matches!(c, '"' | '\'')));
+        if key_is_path || val_is_path {
+            let clean_key = if key_is_path {
+                format!("<redacted>/{}", sanitize_label(key))
+            } else {
+                key.to_owned()
+            };
+            let clean_val = if val_is_path {
+                sanitize_path_or_label(val)
+            } else {
+                val.to_owned()
+            };
+            return format!("{prefix}{clean_key}={clean_val}{suffix}");
         }
     }
 
@@ -647,7 +698,8 @@ fn looks_like_host_path(s: &str) -> bool {
         return true;
     }
     let lower = s.to_ascii_lowercase();
-    if lower.contains("/users/")
+    if lower.contains("file://")
+        || lower.contains("/users/")
         || lower.contains("\\users\\")
         || lower.contains("/home/")
         || lower.contains("\\home\\")
@@ -655,9 +707,11 @@ fn looks_like_host_path(s: &str) -> bool {
     {
         return true;
     }
-    // Multi-segment POSIX absolute path (e.g. `/opt/anotherlayer/foo.spv` or `/var/tmp/x`),
-    // while leaving short identifiers or fractions intact.
-    if s.starts_with('/') && s[1..].contains('/') {
+    // Multi-segment POSIX absolute path (e.g. `/opt/anotherlayer/foo.spv` or `/var/tmp/x`)
+    // or Windows root-relative path (`\secret\dir\file.dll`), leaving short identifiers intact.
+    if (s.starts_with('/') && s[1..].contains('/'))
+        || (s.starts_with('\\') && s[1..].contains('\\'))
+    {
         return true;
     }
     false

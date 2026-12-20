@@ -216,7 +216,9 @@ pub fn parse_base_relocations(
     }
 
     if cursor < dir_end {
-        let trailing_zero = cursor + RELOC_BLOCK_HEADER_SIZE <= dir_end
+        let trailing_zero = cursor
+            .checked_add(RELOC_BLOCK_HEADER_SIZE)
+            .is_some_and(|hdr_end| hdr_end <= dir_end)
             && read_u32(bytes, cursor)? == 0
             && read_u32(bytes, cursor + 4)? == 0;
         if !trailing_zero {

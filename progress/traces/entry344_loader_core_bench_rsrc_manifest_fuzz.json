@@ -1,0 +1,97 @@
+{
+  "entry": 344,
+  "milestone": "Phase 2",
+  "title": "Audit PE64 .rsrc/RT_MANIFEST/RT_VERSION/Security/Reloc/TLS/Debug bounds, add DPI-awareness & WIN_CERTIFICATE parsers, harden al-core crash-report/plugin-ABI and al-bench stats/JSON gates, and add 4,000 deterministic fuzz cases",
+  "branch": "entry344-loader-core-bench-rsrc-manifest-fuzz",
+  "base_commit": "cfc79b5",
+  "ownership": [
+    "crates/al-loader/**",
+    "crates/al-core/**",
+    "crates/al-bench/**",
+    "progress/traces/entry344_loader_core_bench_rsrc_manifest_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-loader/src/security.rs, lib.rs",
+      "area": "PE64 Security / Authenticode Certificate Table (DataDirectory[4])",
+      "issue": "Pe64Image exposed security_directory() metadata, but al-loader lacked raw file-offset bounds validation and WIN_CERTIFICATE parsing (unlike RVA-based directories, DataDirectory[4].virtual_address is a raw file offset).",
+      "fix": "Added pure-Rust #![forbid(unsafe_code)] module al_loader::security with validate_security_directory_bounds and parse_security_directory enforcing header-overlap rejection, 8-byte alignment (MSRV 1.80 compatible), checked offset/size overflow guards, dwLength < 8 / zero-size infinite-loop guards, zero-padded alignment tail handling, and MAX_SECURITY_CERTIFICATES (64) cap."
+    },
+    {
+      "file": "crates/al-loader/src/resources.rs, lib.rs",
+      "area": "RT_MANIFEST DPI-Awareness & longPathAware Inspection",
+      "issue": "al-loader extracted raw RT_MANIFEST UTF-8 XML but did not expose structured DPI-awareness or longPathAware inspection helpers, and malformed/unclosed XML needed bounded parsing.",
+      "fix": "Added DpiAwareness, ApplicationManifestInfo, parse_manifest_info, extract_manifest_info, and extract_manifest_info_in_pe (re-exported from al-loader) using a bounded single-pass zero-recursion XML scanner that strips comments/CDATA, rejects NUL bytes, unclosed tags/comments/CDATA, unclosed elements at EOF (depth != 0, caught by new test), and enforces MAX_MANIFEST_XML_DEPTH (64) and MAX_MANIFEST_XML_TAGS (4096)."
+    },
+    {
+      "file": "crates/al-loader/src/tls.rs, reloc.rs",
+      "area": "TLS Mapped Image Bounds and Reloc Trailing-Header Overflow Check",
+      "issue": "parse_static_tls_from_mapped checked mapped.len() but did not enforce pe.optional.size_of_image upper bounds on the TLS directory, template slice, or callback table reads. reloc.rs used unchecked addition when probing trailing zero headers after reaching MAX_RELOC_BLOCKS.",
+      "fix": "Enforced size_of_image upper bounds on directory, template, and callback table reads in parse_static_tls_from_mapped and switched reloc.rs trailing header check to checked_add."
+    },
+    {
+      "file": "crates/al-core/src/crash_report.rs",
+      "area": "Crash Report Privacy Sanitization and pressure_0_1 Clamping",
+      "issue": "pressure_0_1 was not clamped to [0.0, 1.0] on build/JSON output. sanitize_crash_text split quoted Windows paths with spaces (leaking middle segments), and looks_like_host_path missed file:// URIs and single-leading-backslash root-relative paths. Fuzzer also caught three edge leaks: glued prefix before file://, unredacted suffix glued after a quoted path, and unredacted host path in the key side of key=val tokens.",
+      "fix": "Clamped finite pressure_0_1 to [0.0, 1.0] (non-finite to 0.0) in both build() and to_json(). Updated looks_like_host_path to match file:// anywhere and root-relative backslash paths, handled quoted space-containing host paths in sanitize_crash_text, passed immediately attached post-quote suffixes through sanitize_embedded_token, and redacted host paths in the key side of key=val tokens."
+    },
+    {
+      "file": "crates/al-core/src/plugin_abi.rs",
+      "area": "plugin.json Parser DoS Cap",
+      "issue": "plugin_abi::JsonParser enforced MAX_DEPTH (32) but had no total JSON node-count cap against flat massive arrays/objects.",
+      "fix": "Added MAX_NODES (65,536) guard inside JsonParser::parse_value."
+    },
+    {
+      "file": "crates/al-bench/src/lib.rs, abba.rs",
+      "area": "FrameStats Scaling, Mean Consistency Gate, and Unicode ABBA Slugs",
+      "issue": "compute_frame_stats subtracted mean_frame_ms before dividing by max_val. BenchmarkReport::from_json validated min <= p50 <= p95 <= p99 <= p99_9 <= max but did not check mean_frame_ms within [min, max]. sanitize_slug returned an empty string for Unicode-only or punctuation-only run_id/benchmark_id inputs.",
+      "fix": "Computed scaled variance as (x / max_val) - (mean_frame_ms / max_val), added [min, max] bounds validation for stats.mean_frame_ms (with tolerance for 6-decimal JSON rounding), and updated sanitize_slug to collapse repeated dashes and fall back to \"unnamed\"."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 4000,
+    "breakdown": {
+      "rsrc_trees_and_vs_fixedfileinfo": 1000,
+      "rt_manifest_xml": 800,
+      "security_win_certificate": 600,
+      "reloc_tls_debug_codeview": 600,
+      "al_core_crash_sanitization_and_plugin_abi": 500,
+      "al_bench_json_roundtrip_stats_and_abba": 500
+    },
+    "targeted_new_tests": [
+      "entry344_manifest_dpi_awareness_modes_precedence_and_long_path",
+      "entry344_security_directory_win_certificate_bounds_and_loop_guards",
+      "entry344_reloc_tls_and_debug_bounds_edge_cases",
+      "entry344_core_crash_sanitization_and_plugin_json_limits",
+      "entry344_deterministic_3500_fuzz_cases",
+      "entry344_bench_mean_bounds_and_unicode_abba_slugs",
+      "entry344_bench_deterministic_500_fuzz_cases"
+    ],
+    "tests_passed": {
+      "al_loader_unit": 55,
+      "al_loader_entry335_pdata_unwind_fuzz": 4,
+      "al_loader_entry344_rsrc_manifest_security_fuzz": 5,
+      "al_loader_loader_fuzz_hardening": 2,
+      "al_loader_pe64_fuzz_hardening": 5,
+      "al_loader_pe64_spec_abi_and_fuzz": 5,
+      "al_core_unit": 25,
+      "al_core_core_fuzz_hardening": 6,
+      "al_bench_unit": 14,
+      "al_bench_adaptive_vram_trace": 1,
+      "al_bench_bench_fuzz_hardening": 3,
+      "al_bench_entry344_core_bench_edge_fuzz": 2,
+      "al_bench_m1_flight_telemetry": 1,
+      "al_bench_m2_rhi_oracle_telemetry": 1,
+      "total_passed": 129,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-loader -p al-core -p al-bench --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-loader -p al-core -p al-bench",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

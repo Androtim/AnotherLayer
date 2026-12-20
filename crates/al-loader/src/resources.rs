@@ -39,6 +39,12 @@ pub const MAX_RESOURCE_STRING_UNITS: usize = 4096;
 /// Maximum UTF-8 manifest payload size accepted by [`extract_manifest_utf8`] (4 MiB).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum XML element nesting depth accepted by [`parse_manifest_info`].
+pub const MAX_MANIFEST_XML_DEPTH: usize = 64;
+
+/// Maximum XML tags processed by [`parse_manifest_info`].
+pub const MAX_MANIFEST_XML_TAGS: usize = 4096;
+
 // Standard Win32 resource type IDs (`RT_*`).
 pub const RT_CURSOR: u32 = 1;
 pub const RT_BITMAP: u32 = 2;
@@ -567,6 +573,403 @@ pub fn extract_manifest_utf8(
     rsrc_size: u32,
 ) -> Result<Option<String>, AlError> {
     extract_manifest_utf8_with_backing(ImageBacking::Mapped(image_bytes), rsrc_rva, rsrc_size)
+}
+
+/// Parsed Windows DPI-awareness mode declared inside an `RT_MANIFEST` XML payload.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/hidpi/setting-the-default-dpi-awareness-for-a-process
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DpiAwareness {
+    #[default]
+    Unknown,
+    Unaware,
+    System,
+    PerMonitor,
+    PerMonitorV2,
+}
+
+impl DpiAwareness {
+    /// Returns a stable human-readable label for this DPI awareness mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Unaware => "Unaware",
+            Self::System => "System",
+            Self::PerMonitor => "PerMonitor",
+            Self::PerMonitorV2 => "PerMonitorV2",
+        }
+    }
+}
+
+impl fmt::Display for DpiAwareness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Summary metadata extracted from a Windows `RT_MANIFEST` (`24`) XML document.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApplicationManifestInfo {
+    /// Effective DPI-awareness mode, honoring `<dpiAwareness>` precedence over `<dpiAware>`.
+    pub dpi_awareness: DpiAwareness,
+    /// Raw trimmed inner text of `<dpiAwareness>` (Win10 1607+), if present.
+    pub dpi_awareness_raw: Option<String>,
+    /// Raw trimmed inner text of legacy `<dpiAware>` (Vista+), if present.
+    pub dpi_aware_raw: Option<String>,
+    /// Parsed `<longPathAware>` boolean flag, if present and recognized (`true` / `false`).
+    pub long_path_aware: Option<bool>,
+    /// `true` if a root `<assembly>` element was observed.
+    pub has_assembly_root: bool,
+}
+
+/// Parses DPI-awareness and `longPathAware` settings from an `RT_MANIFEST` UTF-8 XML string
+/// using a bounded, zero-recursion, comment-stripping scanner.
+pub fn parse_manifest_info(xml: &str) -> Result<ApplicationManifestInfo, AlError> {
+    if xml.len() > MAX_MANIFEST_BYTES {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            format!(
+                "manifest XML length {} exceeds {MAX_MANIFEST_BYTES}-byte safety limit",
+                xml.len()
+            ),
+        ));
+    }
+    if xml.as_bytes().contains(&0) {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            "manifest XML contains interior NUL byte",
+        ));
+    }
+    let clean = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut tag_count = 0usize;
+    let mut has_assembly_root = false;
+
+    let mut active_tag: Option<(ActiveManifestTag, usize)> = None;
+    let mut dpi_awareness_raw: Option<String> = None;
+    let mut dpi_aware_raw: Option<String> = None;
+    let mut long_path_aware_raw: Option<String> = None;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = i + rel_lt;
+        let rest = &bytes[lt..];
+
+        // XML comment: <!-- ... -->
+        if rest.starts_with(b"<!--") {
+            let body_start = lt + 4;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"-->") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML comment in RT_MANIFEST",
+                ));
+            };
+            i = body_start + rel_end + 3;
+            continue;
+        }
+
+        // CDATA section: <![CDATA[ ... ]]>
+        if rest.starts_with(b"<![CDATA[") {
+            let body_start = lt + 9;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"]]>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated CDATA section in RT_MANIFEST",
+                ));
+            };
+            i = body_start + rel_end + 3;
+            continue;
+        }
+
+        // Processing instruction (<?xml ... ?>) or doctype/declaration (<!...>)
+        if rest.starts_with(b"<?") {
+            let body_start = lt + 2;
+            let Some(rel_end) = bytes[body_start..].windows(2).position(|w| w == b"?>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML processing instruction in RT_MANIFEST",
+                ));
+            };
+            i = body_start + rel_end + 2;
+            continue;
+        }
+
+        if rest.starts_with(b"<!") {
+            let gt = find_tag_close(bytes, lt + 2)?;
+            i = gt + 1;
+            continue;
+        }
+
+        // Normal start or end tag
+        tag_count = tag_count.saturating_add(1);
+        if tag_count > MAX_MANIFEST_XML_TAGS {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                format!("manifest XML tag count exceeds safety cap ({MAX_MANIFEST_XML_TAGS})"),
+            ));
+        }
+
+        let gt = find_tag_close(bytes, lt + 1)?;
+        let inside = clean[lt + 1..gt].trim();
+        if inside.is_empty() {
+            return Err(AlError::parse(
+                "pe64::manifest",
+                "empty XML tag <> in RT_MANIFEST",
+            ));
+        }
+
+        if let Some(end_body) = inside.strip_prefix('/') {
+            let raw_name = end_body
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            let local = xml_local_name(raw_name);
+            if local.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "empty closing XML tag name in RT_MANIFEST",
+                ));
+            }
+            if let Some((tag_kind, text_start)) = active_tag.take() {
+                if tag_kind.matches_local_name(local) {
+                    let inner = strip_xml_comments_and_cdata(&clean[text_start..lt])?;
+                    let trimmed = inner.trim().to_owned();
+                    match tag_kind {
+                        ActiveManifestTag::DpiAwareness => {
+                            if dpi_awareness_raw.is_none() && !trimmed.is_empty() {
+                                dpi_awareness_raw = Some(trimmed);
+                            }
+                        }
+                        ActiveManifestTag::DpiAware => {
+                            if dpi_aware_raw.is_none() && !trimmed.is_empty() {
+                                dpi_aware_raw = Some(trimmed);
+                            }
+                        }
+                        ActiveManifestTag::LongPathAware => {
+                            if long_path_aware_raw.is_none() && !trimmed.is_empty() {
+                                long_path_aware_raw = Some(trimmed);
+                            }
+                        }
+                    }
+                }
+            }
+            depth = depth.saturating_sub(1);
+        } else {
+            let self_closing = inside.ends_with('/');
+            let body = if self_closing {
+                inside[..inside.len() - 1].trim_end()
+            } else {
+                inside
+            };
+            let raw_name = body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            let local = xml_local_name(raw_name);
+            if local.is_empty() {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "empty opening XML tag name in RT_MANIFEST",
+                ));
+            }
+            if local.eq_ignore_ascii_case("assembly") {
+                has_assembly_root = true;
+            }
+            if !self_closing {
+                depth = depth.saturating_add(1);
+                if depth > MAX_MANIFEST_XML_DEPTH {
+                    return Err(AlError::parse(
+                        "pe64::manifest",
+                        format!(
+                            "manifest XML nesting depth exceeds safety cap ({MAX_MANIFEST_XML_DEPTH})"
+                        ),
+                    ));
+                }
+                if let Some(kind) = ActiveManifestTag::from_local_name(local) {
+                    active_tag = Some((kind, gt + 1));
+                }
+            }
+        }
+
+        i = gt + 1;
+    }
+
+    if depth != 0 {
+        return Err(AlError::parse(
+            "pe64::manifest",
+            format!("unclosed XML element(s) in RT_MANIFEST (remaining depth {depth})"),
+        ));
+    }
+
+    let dpi_awareness =
+        resolve_dpi_awareness(dpi_awareness_raw.as_deref(), dpi_aware_raw.as_deref());
+    let long_path_aware = long_path_aware_raw.as_deref().and_then(parse_manifest_bool);
+
+    Ok(ApplicationManifestInfo {
+        dpi_awareness,
+        dpi_awareness_raw,
+        dpi_aware_raw,
+        long_path_aware,
+        has_assembly_root,
+    })
+}
+
+/// Extracts `RT_MANIFEST` (`24`) from a flat mapped PE64 buffer and parses its
+/// [`ApplicationManifestInfo`].
+pub fn extract_manifest_info(
+    image_bytes: &[u8],
+    rsrc_rva: u32,
+    rsrc_size: u32,
+) -> Result<Option<ApplicationManifestInfo>, AlError> {
+    let Some(xml) = extract_manifest_utf8(image_bytes, rsrc_rva, rsrc_size)? else {
+        return Ok(None);
+    };
+    parse_manifest_info(&xml).map(Some)
+}
+
+/// Extracts `RT_MANIFEST` (`24`) from raw on-disk PE64 bytes and parses its
+/// [`ApplicationManifestInfo`].
+pub fn extract_manifest_info_in_pe(
+    bytes: &[u8],
+    pe: &Pe64Image,
+) -> Result<Option<ApplicationManifestInfo>, AlError> {
+    let Some(xml) = extract_manifest_utf8_in_pe(bytes, pe)? else {
+        return Ok(None);
+    };
+    parse_manifest_info(&xml).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveManifestTag {
+    DpiAwareness,
+    DpiAware,
+    LongPathAware,
+}
+
+impl ActiveManifestTag {
+    fn from_local_name(local: &str) -> Option<Self> {
+        if local.eq_ignore_ascii_case("dpiAwareness") {
+            Some(Self::DpiAwareness)
+        } else if local.eq_ignore_ascii_case("dpiAware") {
+            Some(Self::DpiAware)
+        } else if local.eq_ignore_ascii_case("longPathAware") {
+            Some(Self::LongPathAware)
+        } else {
+            None
+        }
+    }
+
+    fn matches_local_name(self, local: &str) -> bool {
+        Self::from_local_name(local) == Some(self)
+    }
+}
+
+fn xml_local_name(raw_name: &str) -> &str {
+    raw_name
+        .rsplit_once(':')
+        .map_or(raw_name, |(_, local)| local)
+}
+
+fn find_tag_close(bytes: &[u8], start: usize) -> Result<usize, AlError> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Ok(i),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    Err(AlError::parse(
+        "pe64::manifest",
+        "unterminated XML tag in RT_MANIFEST",
+    ))
+}
+
+fn strip_xml_comments_and_cdata(slice: &str) -> Result<String, AlError> {
+    let bytes = slice.as_bytes();
+    let mut out = String::with_capacity(slice.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            let body_start = i + 4;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"-->") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated XML comment inside element text",
+                ));
+            };
+            i = body_start + rel_end + 3;
+        } else if bytes[i..].starts_with(b"<![CDATA[") {
+            let body_start = i + 9;
+            let Some(rel_end) = bytes[body_start..].windows(3).position(|w| w == b"]]>") else {
+                return Err(AlError::parse(
+                    "pe64::manifest",
+                    "unterminated CDATA section inside element text",
+                ));
+            };
+            out.push_str(&slice[body_start..body_start + rel_end]);
+            i = body_start + rel_end + 3;
+        } else {
+            let next_lt = bytes[i..].iter().position(|&b| b == b'<');
+            let end = next_lt.map_or(bytes.len(), |off| i + off);
+            if end == i {
+                out.push('<');
+                i += 1;
+            } else {
+                out.push_str(&slice[i..end]);
+                i = end;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_dpi_awareness(
+    dpi_awareness_raw: Option<&str>,
+    dpi_aware_raw: Option<&str>,
+) -> DpiAwareness {
+    // Per Windows docs, <dpiAwareness> (Win10 1607+) takes precedence over legacy <dpiAware>.
+    if let Some(raw) = dpi_awareness_raw {
+        for token in raw.split(',') {
+            let norm = token.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "permonitorv2" | "per monitor v2" => return DpiAwareness::PerMonitorV2,
+                "permonitor" | "per monitor" | "true/pm" => return DpiAwareness::PerMonitor,
+                "system" => return DpiAwareness::System,
+                "unaware" => return DpiAwareness::Unaware,
+                _ => {}
+            }
+        }
+    }
+    if let Some(raw) = dpi_aware_raw {
+        let norm = raw.trim().to_ascii_lowercase();
+        return match norm.as_str() {
+            "true/pm" | "permonitor" | "per monitor" | "permonitorv2" => DpiAwareness::PerMonitor,
+            "true" | "system" => DpiAwareness::System,
+            "false" | "unaware" => DpiAwareness::Unaware,
+            _ => DpiAwareness::Unknown,
+        };
+    }
+    DpiAwareness::Unknown
+}
+
+fn parse_manifest_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// Extracts and validates an embedded UTF-8 XML manifest (`RT_MANIFEST`, `24`) from raw

@@ -388,11 +388,12 @@ pub fn parse_static_tls_from_mapped(
         ));
     }
 
+    let image_size = pe.optional.size_of_image;
     let off = dir.virtual_address as usize;
     let dir_end = off
         .checked_add(TLS_DIRECTORY64_SIZE)
         .ok_or_else(|| AlError::parse("pe64::tls", "TLS directory RVA overflow"))?;
-    if dir_end > mapped.len() {
+    if dir_end > mapped.len() || dir_end > (image_size as usize) {
         return Err(AlError::parse(
             "pe64::tls",
             "IMAGE_TLS_DIRECTORY64 extends past mapped image bounds",
@@ -408,7 +409,6 @@ pub fn parse_static_tls_from_mapped(
         characteristics: read_u32(mapped, off + 36)?,
     };
 
-    let image_size = pe.optional.size_of_image;
     let va_to_mapped_rva = |va: u64| -> Result<u32, AlError> {
         va_to_rva(va, actual_base, image_size)
             .or_else(|_| va_to_rva(va, pe.optional.image_base, image_size))
@@ -443,6 +443,12 @@ pub fn parse_static_tls_from_mapped(
             let end_rva = start_rva
                 .checked_add(template_len)
                 .ok_or_else(|| AlError::parse("pe64::tls", "TLS raw template RVA overflow"))?;
+            if end_rva > (image_size as usize) {
+                return Err(AlError::parse(
+                    "pe64::tls",
+                    "TLS raw template extends past SizeOfImage",
+                ));
+            }
             let slice = mapped.get(start_rva..end_rva).ok_or_else(|| {
                 AlError::parse("pe64::tls", "TLS raw template extends past mapped image")
             })?;
@@ -469,9 +475,19 @@ pub fn parse_static_tls_from_mapped(
     let mut callback_vas = Vec::new();
     let mut callback_rvas = Vec::new();
     if directory.address_of_callbacks != 0 {
+        let cb_limit = mapped.len().min(image_size as usize);
         let mut cb_off = va_to_mapped_rva(directory.address_of_callbacks)? as usize;
         let mut terminated = false;
         for _ in 0..MAX_TLS_CALLBACKS {
+            let cb_end = cb_off
+                .checked_add(8)
+                .ok_or_else(|| AlError::parse("pe64::tls", "TLS callback table offset overflow"))?;
+            if cb_end > cb_limit {
+                return Err(AlError::parse(
+                    "pe64::tls",
+                    "TLS callback table extends past mapped image bounds",
+                ));
+            }
             let cb_va = read_u64(mapped, cb_off)?;
             if cb_va == 0 {
                 terminated = true;
@@ -480,9 +496,7 @@ pub fn parse_static_tls_from_mapped(
             let cb_rva = va_to_mapped_rva(cb_va)?;
             callback_vas.push(actual_base.wrapping_add(u64::from(cb_rva)));
             callback_rvas.push(cb_rva);
-            cb_off = cb_off
-                .checked_add(8)
-                .ok_or_else(|| AlError::parse("pe64::tls", "TLS callback table offset overflow"))?;
+            cb_off = cb_end;
         }
         if !terminated {
             return Err(AlError::parse(

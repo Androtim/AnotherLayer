@@ -59,10 +59,11 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
     let mean_frame_ms = safe_positive_mean(frame_times_ms);
     let mean_fps = 1000.0 / mean_frame_ms;
 
+    let scaled_mean = mean_frame_ms / max_val;
     let scaled_variance = frame_times_ms
         .iter()
         .map(|&x| {
-            let d = (x - mean_frame_ms) / max_val;
+            let d = (x / max_val) - scaled_mean;
             d * d
         })
         .sum::<f64>()
@@ -367,6 +368,14 @@ impl BenchmarkReport {
             return Err(AlError::parse(
                 "al-bench",
                 "stats percentiles must satisfy min <= p50 <= p95 <= p99 <= p99_9 <= max",
+            ));
+        }
+        let mean_lo = stats.min_frame_ms * (1.0 - 1e-6) - 1e-5;
+        let mean_hi = stats.max_frame_ms * (1.0 + 1e-6) + 1e-5;
+        if stats.mean_frame_ms < mean_lo || stats.mean_frame_ms > mean_hi {
+            return Err(AlError::parse(
+                "al-bench",
+                "stats.mean_frame_ms must lie within [min_frame_ms, max_frame_ms]",
             ));
         }
 

@@ -937,6 +937,7 @@ fn parse_json(input: &str) -> Result<JsonVal, String> {
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
+        nodes: 0,
     };
     let val = parser.parse_value(0)?;
     parser.skip_ws();
@@ -949,10 +950,12 @@ fn parse_json(input: &str) -> Result<JsonVal, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
 }
 
 impl<'a> JsonParser<'a> {
     const MAX_DEPTH: usize = 32;
+    const MAX_NODES: usize = 65_536;
 
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
@@ -972,6 +975,10 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
         if depth > Self::MAX_DEPTH {
             return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > Self::MAX_NODES {
+            return Err("JSON node count exceeded".to_owned());
         }
         match self.peek() {
             Some(b'{') => self.parse_object(depth + 1),

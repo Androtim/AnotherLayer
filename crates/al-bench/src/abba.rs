@@ -950,14 +950,22 @@ fn exact_median_sorted(sorted: &[f64]) -> f64 {
 
 fn sanitize_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = true;
     for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch.to_ascii_lowercase());
-        } else {
+            prev_dash = false;
+        } else if !prev_dash {
             out.push('-');
+            prev_dash = true;
         }
     }
-    out.trim_matches('-').to_owned()
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[cfg(test)]
