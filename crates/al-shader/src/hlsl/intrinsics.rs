@@ -5546,7 +5546,14 @@ fn emit_interlocked_op(
         elem_ty.scalar_kind(),
         Some(ScalarTy::Int64 | ScalarTy::Uint64)
     );
-    let is_64 = name.ends_with("64") || elem_is_64;
+    if name.ends_with("64") && !elem_is_64 {
+        return Err(l.err(
+            span,
+            "X3025",
+            format!("`{name}` requires a 64-bit integer (int64_t or uint64_t) target"),
+        ));
+    }
+    let is_64 = elem_is_64;
     let base_name = name.strip_suffix("64").unwrap_or(name);
     let is_cmp_store = base_name == "InterlockedCompareStore";
     let is_cmp_exch = base_name == "InterlockedCompareExchange";
@@ -6185,14 +6192,21 @@ fn emit_texture_gather(
     };
     let has_off = matches!(res_label, "Texture2D" | "Texture2DArray");
     let min_args = if is_cmp { 3 } else { 2 };
-    let (args, status_expr) = try_split_status_arg(
-        l,
-        args,
-        min_args + 1,
-        Some(min_args + if has_off { 2 } else { 1 }),
-    );
-    let max_args = min_args + usize::from(has_off);
-    if args.len() < min_args || args.len() > max_args {
+    let (args, status_expr) = if has_off && args.len() == min_args + 5 {
+        (&args[..args.len() - 1], args.last())
+    } else if has_off && args.len() == min_args + 4 {
+        (args, None)
+    } else {
+        try_split_status_arg(
+            l,
+            args,
+            min_args + 1,
+            Some(min_args + if has_off { 2 } else { 1 }),
+        )
+    };
+    let is_off4 = has_off && args.len() == min_args + 4;
+    let max_args = min_args + if has_off { 4 } else { 0 };
+    if args.len() < min_args || (args.len() > min_args + usize::from(has_off) && !is_off4) {
         return Err(l.err(
             span,
             "X3013",
@@ -6223,7 +6237,26 @@ fn emit_texture_gather(
         None
     };
 
-    let off_arg = args.get(min_args);
+    let off4_vals = if is_off4 {
+        let mut arr = [[0i32; 2]; 4];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let oe = &args[min_args + i];
+            let Some(ov) = try_const_ivec_offset(oe, 2) else {
+                return Err(l.err(
+                    oe.span,
+                    "X3017",
+                    format!(
+                        "`{res_label}.{method}` 4-offset overload requires constant int2 offsets"
+                    ),
+                ));
+            };
+            *slot = [ov[0], ov[1]];
+        }
+        Some(arr)
+    } else {
+        None
+    };
+    let off_arg = if is_off4 { None } else { args.get(min_args) };
     let const_off = off_arg.and_then(|e| try_const_ivec_offset(e, 2));
     let dyn_off = if let Some(oe) = off_arg {
         if const_off.is_none() {
@@ -6242,8 +6275,115 @@ fn emit_texture_gather(
     let status_reg = status_expr.map(|_| l.alloc_temp());
     let t_op = l.op_t_rel(t_sym_id, t_slot, [comp, comp, comp, comp], t_rel);
     let s_op = l.op_s_rel(s_sym_id, s_slot, s_rel_reg);
-    if let Some(sr) = status_reg {
-        if let Some(ref rv) = ref_val {
+    if let Some(offs) = off4_vals {
+        let imm_01 = Op::imm4([
+            offs[0][0] as u32,
+            offs[0][1] as u32,
+            offs[1][0] as u32,
+            offs[1][1] as u32,
+        ]);
+        let imm_23 = Op::imm4([
+            offs[2][0] as u32,
+            offs[2][1] as u32,
+            offs[3][0] as u32,
+            offs[3][1] as u32,
+        ]);
+        if let Some(sr) = status_reg {
+            if let Some(ref rv) = ref_val {
+                l.sm5.emit_body(
+                    OP_SPARSE_GATHER4_CONST_OFFSETS_C,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        imm_01,
+                        imm_23,
+                        t_op,
+                        s_op,
+                        Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+            } else {
+                l.sm5.emit_body(
+                    OP_SPARSE_GATHER4_CONST_OFFSETS,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        imm_01,
+                        imm_23,
+                        t_op,
+                        s_op,
+                    ],
+                );
+            }
+        } else if let Some(ref rv) = ref_val {
+            l.sm5.emit_body(
+                OP_GATHER4_CONST_OFFSETS_C,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    imm_01,
+                    imm_23,
+                    t_op,
+                    s_op,
+                    Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        } else {
+            l.sm5.emit_body(
+                OP_GATHER4_CONST_OFFSETS,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    imm_01,
+                    imm_23,
+                    t_op,
+                    s_op,
+                ],
+            );
+        }
+    } else if let Some(sr) = status_reg {
+        if let Some(ref dv) = dyn_off {
+            if let Some(ref rv) = ref_val {
+                l.sm5.emit_body(
+                    OP_SPARSE_GATHER4_PO_C,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        Op::src_r(dv.regs[0], [0, 1, 0, 0]),
+                        t_op,
+                        s_op,
+                        Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+            } else {
+                l.sm5.emit_body(
+                    OP_SPARSE_GATHER4_PO,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        Op::src_r(dv.regs[0], [0, 1, 0, 0]),
+                        t_op,
+                        s_op,
+                    ],
+                );
+            }
+        } else if let Some(ref rv) = ref_val {
             l.sm5.emit_body_ext(
                 OP_SPARSE_GATHER4_C,
                 0,

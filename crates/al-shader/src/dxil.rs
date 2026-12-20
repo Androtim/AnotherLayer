@@ -5497,6 +5497,7 @@ struct DxilSpirvCtx<'a> {
     uses_compute_derivs: bool,
     sparse_status_calls: BTreeSet<usize>,
     uses_demote_for_discard: bool,
+    bindless_idx_overrides: BTreeMap<usize, u32>,
 }
 
 struct DxilInterfaceSetup {
@@ -5733,6 +5734,7 @@ impl<'a> DxilSpirvCtx<'a> {
             uses_compute_derivs: false,
             sparse_status_calls: BTreeSet::new(),
             uses_demote_for_discard: false,
+            bindless_idx_overrides: BTreeMap::new(),
         }
     }
 
@@ -6660,6 +6662,12 @@ impl<'a> DxilSpirvCtx<'a> {
             return match want_ty {
                 Some(w) if w != spv_ty => (self.bitcast_to(w, spv_id, spv_ty), w),
                 _ => (spv_id, spv_ty),
+            };
+        }
+        if let Some(&spv_id) = self.bindless_idx_overrides.get(&val_id) {
+            return match want_ty {
+                Some(w) if w != self.t_u32 => (self.bitcast_to(w, spv_id, self.t_u32), w),
+                _ => (spv_id, self.t_u32),
             };
         }
         if let Some(v) = func_values.get(val_id) {
@@ -10435,6 +10443,57 @@ impl<'a> DxilSpirvCtx<'a> {
                 t_val,
                 f_val,
             } => {
+                if let (
+                    Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: s_t,
+                        index_val_id: idx_t,
+                        non_uniform: nu_t,
+                        res_kind: rk_t,
+                        raw_kind: raw_t,
+                        struct_stride_bytes: st_t,
+                    }),
+                    Some(DxilLoweredVal::BindlessHandle {
+                        is_sampler_heap: s_f,
+                        index_val_id: idx_f,
+                        non_uniform: nu_f,
+                        res_kind: rk_f,
+                        raw_kind: raw_f,
+                        struct_stride_bytes: st_f,
+                    }),
+                ) = (
+                    self.lookup_val(*t_val, func_values),
+                    self.lookup_val(*f_val, func_values),
+                ) {
+                    if s_t == s_f {
+                        let (c, _) = self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
+                        let (tv, _) = self.resolve_val_scalar(idx_t, func_values, Some(self.t_u32));
+                        let (fv, _) = self.resolve_val_scalar(idx_f, func_values, Some(self.t_u32));
+                        let sel_idx = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_SELECT,
+                            &[self.t_u32, sel_idx, c, tv, fv],
+                        );
+                        self.bindless_idx_overrides.insert(*res_id, sel_idx);
+                        self.body_ops += 1;
+                        self.val_map.insert(
+                            *res_id,
+                            DxilLoweredVal::BindlessHandle {
+                                is_sampler_heap: s_t,
+                                index_val_id: *res_id,
+                                non_uniform: nu_t || nu_f,
+                                res_kind: if rk_t != BindlessHeapResKind::Unknown {
+                                    rk_t
+                                } else {
+                                    rk_f
+                                },
+                                raw_kind: if raw_t != 0 { raw_t } else { raw_f },
+                                struct_stride_bytes: if st_t != 0 { st_t } else { st_f },
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
                 let spv_ty = self.ensure_llvm_ty_to_spv(*ty);
                 let (c, _) = self.resolve_val_scalar(*cond, func_values, Some(self.t_bool));
                 let (tv, _) = self.resolve_val_scalar(*t_val, func_values, Some(spv_ty));
@@ -17367,8 +17426,11 @@ impl<'a> DxilSpirvCtx<'a> {
                         ));
                     }
                     let is_float = self.is_float_scalar_ty(spv_ty);
+                    let is_f64 = is_float && Some(spv_ty) == self.t_f64;
                     let is_i64 = !is_float && self.type_bit_width(spv_ty) == 64;
-                    let op_ty = if is_float && matches!(op_kind, 0 | 4) {
+                    let op_ty = if is_f64 && matches!(op_kind, 0 | 4) {
+                        self.t_f64.unwrap()
+                    } else if is_float && matches!(op_kind, 0 | 4) {
                         self.t_f32
                     } else if is_i64 {
                         self.ensure_u64_type()
@@ -17391,7 +17453,12 @@ impl<'a> DxilSpirvCtx<'a> {
                             .0;
                     }
                     // Identity element for DXIL::WaveMultiPrefixOpKind (0=Sum, 1=And, 2=Or, 3=Xor, 4=Product).
-                    let init_id = if op_ty == self.t_f32 {
+                    let init_id = if Some(op_ty) == self.t_f64 {
+                        match op_kind {
+                            4 => self.const_f64_global(1.0f64.to_bits()),
+                            _ => self.const_f64_global(0.0f64.to_bits()),
+                        }
+                    } else if op_ty == self.t_f32 {
                         match op_kind {
                             4 => self.const_f32_global(1.0f32.to_bits()),
                             _ => self.const_f32_global(0.0f32.to_bits()),
@@ -18498,7 +18565,8 @@ impl<'a> DxilSpirvCtx<'a> {
         );
         let cur_acc = self.spv.alloc();
         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[op_ty, cur_acc, acc_var]);
-        let combine_op = match (op_kind, op_ty == self.t_f32) {
+        let is_float_op = op_ty == self.t_f32 || Some(op_ty) == self.t_f64;
+        let combine_op = match (op_kind, is_float_op) {
             (0, true) => OP_F_ADD,
             (0, false) => OP_I_ADD,
             (1, false) => OP_BITWISE_AND,

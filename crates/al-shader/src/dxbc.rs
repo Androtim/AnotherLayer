@@ -290,6 +290,12 @@ pub(crate) const SM5_OP_SPARSE_SAMPLE_C_LZ: u16 = 0x336;
 pub(crate) const SM5_OP_SPARSE_LD: u16 = 0x337;
 pub(crate) const SM5_OP_SPARSE_GATHER4: u16 = 0x338;
 pub(crate) const SM5_OP_SPARSE_GATHER4_C: u16 = 0x339;
+pub(crate) const SM5_OP_SPARSE_GATHER4_PO: u16 = 0x33A;
+pub(crate) const SM5_OP_SPARSE_GATHER4_PO_C: u16 = 0x33B;
+pub(crate) const SM5_OP_GATHER4_CONST_OFFSETS: u16 = 0x33C;
+pub(crate) const SM5_OP_GATHER4_CONST_OFFSETS_C: u16 = 0x33D;
+pub(crate) const SM5_OP_SPARSE_GATHER4_CONST_OFFSETS: u16 = 0x33E;
+pub(crate) const SM5_OP_SPARSE_GATHER4_CONST_OFFSETS_C: u16 = 0x33F;
 // Internal SM6.6 extension opcodes for 64-bit integer atomics (11-bit opcode space 0x340..=0x353).
 pub(crate) const SM5_OP_ATOMIC64_IADD: u16 = 0x340;
 pub(crate) const SM5_OP_ATOMIC64_AND: u16 = 0x341;
@@ -949,6 +955,12 @@ pub enum Sm5Opcode {
     SparseLd,
     SparseGather4,
     SparseGather4C,
+    SparseGather4Po,
+    SparseGather4PoC,
+    Gather4ConstOffsets,
+    Gather4ConstOffsetsC,
+    SparseGather4ConstOffsets,
+    SparseGather4ConstOffsetsC,
     Atomic64Iadd,
     Atomic64And,
     Atomic64Or,
@@ -1993,6 +2005,12 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_SPARSE_LD => Sm5Opcode::SparseLd,
         SM5_OP_SPARSE_GATHER4 => Sm5Opcode::SparseGather4,
         SM5_OP_SPARSE_GATHER4_C => Sm5Opcode::SparseGather4C,
+        SM5_OP_SPARSE_GATHER4_PO => Sm5Opcode::SparseGather4Po,
+        SM5_OP_SPARSE_GATHER4_PO_C => Sm5Opcode::SparseGather4PoC,
+        SM5_OP_GATHER4_CONST_OFFSETS => Sm5Opcode::Gather4ConstOffsets,
+        SM5_OP_GATHER4_CONST_OFFSETS_C => Sm5Opcode::Gather4ConstOffsetsC,
+        SM5_OP_SPARSE_GATHER4_CONST_OFFSETS => Sm5Opcode::SparseGather4ConstOffsets,
+        SM5_OP_SPARSE_GATHER4_CONST_OFFSETS_C => Sm5Opcode::SparseGather4ConstOffsetsC,
         SM5_OP_ATOMIC64_IADD => Sm5Opcode::Atomic64Iadd,
         SM5_OP_ATOMIC64_AND => Sm5Opcode::Atomic64And,
         SM5_OP_ATOMIC64_OR => Sm5Opcode::Atomic64Or,

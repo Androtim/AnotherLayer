@@ -27,7 +27,9 @@ const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
+const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
+const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -156,6 +158,8 @@ const IMAGE_OPERAND_BIAS: u32 = 0x1;
 const IMAGE_OPERAND_LOD: u32 = 0x2;
 const IMAGE_OPERAND_GRAD: u32 = 0x4;
 const IMAGE_OPERAND_CONST_OFFSET: u32 = 0x8;
+const IMAGE_OPERAND_OFFSET: u32 = 0x10;
+const IMAGE_OPERAND_CONST_OFFSETS: u32 = 0x20;
 const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
 const IMAGE_OPERAND_MIN_LOD: u32 = 0x80;
 
@@ -216,6 +220,8 @@ const OP_IMAGE_QUERY_SIZE: u16 = 104;
 const OP_IMAGE_QUERY_LOD: u16 = 105;
 const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -8868,6 +8874,18 @@ impl<'a> Compiler<'a> {
                 let base_name = name.strip_suffix("64").unwrap_or(name);
                 let is_cmp_store = base_name == "InterlockedCompareStore";
                 let is_cmp_exch = base_name == "InterlockedCompareExchange";
+                let min_args = if is_cmp_store || is_cmp_exch { 3 } else { 2 };
+                if args.len() < min_args {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!(
+                            "`{name}` expects at least {min_args} argument(s), got {}",
+                            args.len()
+                        ),
+                    ));
+                }
                 let lv = self.emit_lvalue(&args[0])?;
                 let (ptr_id, ty, sc) = match lv {
                     LValue::Ptr { id, ty, sc } => (id, ty, sc),
@@ -8899,8 +8917,17 @@ impl<'a> Compiler<'a> {
                         ))
                     }
                 };
-                let is_64 = name.ends_with("64")
-                    || matches!(ty.scalar_kind(), Some(ScalarTy::Int64 | ScalarTy::Uint64));
+                let elem_is_64 =
+                    matches!(ty.scalar_kind(), Some(ScalarTy::Int64 | ScalarTy::Uint64));
+                if name.ends_with("64") && !elem_is_64 {
+                    return Err(err(
+                        self.source_name,
+                        args[0].span,
+                        "X3025",
+                        format!("`{name}` requires a 64-bit integer (int64_t or uint64_t) target"),
+                    ));
+                }
+                let is_64 = elem_is_64;
                 if is_64 {
                     self.spv.caps.insert(CAP_INT64);
                     self.spv.caps.insert(CAP_INT64_ATOMICS);
@@ -11469,6 +11496,14 @@ impl<'a> Compiler<'a> {
                             "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue"
                             | "GatherAlpha" | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen"
                             | "GatherCmpBlue" | "GatherCmpAlpha" => {
+                                if !matches!(dim, DIM_2D | DIM_CUBE) {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3020",
+                                        format!("`{method}` only supports Texture2D, Texture2DArray, TextureCube, and TextureCubeArray"),
+                                    ));
+                                }
                                 let is_cmp = method.starts_with("GatherCmp");
                                 let comp = if method.ends_with("Green") {
                                     1i32
@@ -11479,30 +11514,111 @@ impl<'a> Compiler<'a> {
                                 } else {
                                     0i32
                                 };
-                                let samp_name = match &args[0].kind {
-                                    ExprKind::Ident(n) => n.clone(),
-                                    _ => {
-                                        return Err(err(
-                                            self.source_name,
-                                            args[0].span,
-                                            "X3013",
-                                            format!("{method} expects SamplerState identifier"),
-                                        ))
+                                let has_off = dim == DIM_2D;
+                                let min_args = if is_cmp { 3usize } else { 2usize };
+                                let (eff_args, status_expr) = if (has_off
+                                    && (args.len() == min_args + 5 || args.len() == min_args + 2))
+                                    || (!has_off && args.len() == min_args + 1)
+                                {
+                                    (&args[..args.len() - 1], args.last())
+                                } else if has_off && args.len() == min_args + 4 {
+                                    (args, None)
+                                } else if has_off && args.len() == min_args + 1 {
+                                    if matches!(
+                                        args[min_args].kind,
+                                        ExprKind::Ident(_)
+                                            | ExprKind::Index(_, _)
+                                            | ExprKind::Member(_, _)
+                                    ) && self.const_ivec_offset_id(&args[min_args], 2).is_err()
+                                    {
+                                        let saved_body = self.fn_body.len();
+                                        let is_status_cand = matches!(
+                                            self.emit_lvalue(&args[min_args]),
+                                            Ok(LValue::Ptr {
+                                                ty: Ty::Scalar(ScalarTy::Uint | ScalarTy::Int),
+                                                ..
+                                            })
+                                        );
+                                        self.fn_body.truncate(saved_body);
+                                        if is_status_cand {
+                                            (&args[..args.len() - 1], args.last())
+                                        } else {
+                                            (args, None)
+                                        }
+                                    } else {
+                                        (args, None)
                                     }
+                                } else {
+                                    (args, None)
                                 };
-                                let samp_var = match self.lookup_resource(&samp_name) {
-                                    Some(ResourceBindingInfo::Sampler { var_id: sv }) => sv,
-                                    _ => {
-                                        return Err(err(
-                                            self.source_name,
-                                            args[0].span,
-                                            "X3013",
-                                            format!("`{samp_name}` is not a SamplerState"),
-                                        ))
+                                let is_off4 = has_off && eff_args.len() == min_args + 4;
+                                let max_args = min_args + if has_off { 4 } else { 0 };
+                                if eff_args.len() < min_args
+                                    || (eff_args.len() > min_args + usize::from(has_off)
+                                        && !is_off4)
+                                {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        format!(
+                                            "`{method}` expects {min_args}..={max_args} argument(s), got {}",
+                                            eff_args.len()
+                                        ),
+                                    ));
+                                }
+                                let samp_var = self.resolve_sampler_var(&eff_args[0], method)?;
+                                let uv = self.emit_expr(&eff_args[1])?;
+                                let uvc = self.coerce_val(uv, &samp_coord_ty, eff_args[1].span)?;
+                                let dref_id = if is_cmp {
+                                    let dref = self.emit_expr(&eff_args[2])?;
+                                    Some(
+                                        self.coerce_val(
+                                            dref,
+                                            &Ty::Scalar(ScalarTy::Float),
+                                            eff_args[2].span,
+                                        )?
+                                        .id,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let (img_op_mask, img_op_arg) = if is_off4 {
+                                    self.spv.caps.insert(CAP_IMAGE_GATHER_EXTENDED);
+                                    let mut off_ids = Vec::with_capacity(4);
+                                    for i in 0..4 {
+                                        off_ids.push(
+                                            self.const_ivec_offset_id(&eff_args[min_args + i], 2)?,
+                                        );
                                     }
+                                    let v2i = self.spv.t_vec(self.spv.t_i32, 2);
+                                    let arr_ty = self.spv.t_arr(v2i, 4, None);
+                                    let arr_id = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.spv.types_globals,
+                                        OP_CONSTANT_COMPOSITE,
+                                        &[
+                                            arr_ty, arr_id, off_ids[0], off_ids[1], off_ids[2],
+                                            off_ids[3],
+                                        ],
+                                    );
+                                    (IMAGE_OPERAND_CONST_OFFSETS, Some(arr_id))
+                                } else if let Some(oe) = eff_args.get(min_args) {
+                                    if let Ok(co_id) = self.const_ivec_offset_id(oe, 2) {
+                                        (IMAGE_OPERAND_CONST_OFFSET, Some(co_id))
+                                    } else {
+                                        self.spv.caps.insert(CAP_IMAGE_GATHER_EXTENDED);
+                                        let ov = self.emit_expr(oe)?;
+                                        let oi2 = self.coerce_val(
+                                            ov,
+                                            &Ty::Vec(ScalarTy::Int, 2),
+                                            oe.span,
+                                        )?;
+                                        (IMAGE_OPERAND_OFFSET, Some(oi2.id))
+                                    }
+                                } else {
+                                    (0u32, None)
                                 };
-                                let uv = self.emit_expr(&args[1])?;
-                                let uvc = self.coerce_val(uv, &samp_coord_ty, args[1].span)?;
                                 let img_v = self.spv.alloc();
                                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
                                 let samp_ty = self.spv.t_sampler();
@@ -11515,34 +11631,81 @@ impl<'a> Compiler<'a> {
                                     OP_SAMPLED_IMAGE,
                                     &[si_ty, si_v, img_v, samp_v],
                                 );
-                                let out = self.spv.alloc();
-                                if is_cmp {
-                                    let dref = self.emit_expr(&args[2])?;
-                                    let drefc = self.coerce_val(
-                                        dref,
-                                        &Ty::Scalar(ScalarTy::Float),
-                                        args[2].span,
-                                    )?;
-                                    let v4f_ty = Ty::Vec(ScalarTy::Float, 4);
-                                    let v4f_spv = self.spv_type(&v4f_ty, false)?;
-                                    push_inst(
-                                        &mut self.fn_body,
-                                        OP_IMAGE_DREF_GATHER,
-                                        &[v4f_spv, out, si_v, uvc.id, drefc.id],
-                                    );
-                                    return Ok(Val {
-                                        id: out,
-                                        ty: v4f_ty,
-                                    });
+                                let (ret_ty, ret_spv) = if is_cmp {
+                                    let t = Ty::Vec(ScalarTy::Float, 4);
+                                    let s = self.spv_type(&t, false)?;
+                                    (t, s)
                                 } else {
-                                    let comp_id = self.spv.const_i32(comp);
+                                    (v4_ty, v4_spv)
+                                };
+                                let out = self.spv.alloc();
+                                if let Some(se) = status_expr {
+                                    self.spv.caps.insert(CAP_SPARSE_RESIDENCY);
+                                    let st_key =
+                                        (format!("__sparse_res_{ret_spv}"), StructLayout::None);
+                                    let sparse_ty =
+                                        if let Some(&id) = self.spv.struct_types.get(&st_key) {
+                                            id
+                                        } else {
+                                            let id = self.spv.alloc();
+                                            push_inst(
+                                                &mut self.spv.types_globals,
+                                                OP_TYPE_STRUCT,
+                                                &[id, self.spv.t_u32, ret_spv],
+                                            );
+                                            self.spv.struct_types.insert(st_key, id);
+                                            id
+                                        };
+                                    let sp_res = self.spv.alloc();
+                                    let (op, third) = if let Some(dref) = dref_id {
+                                        (OP_IMAGE_SPARSE_DREF_GATHER, dref)
+                                    } else {
+                                        (OP_IMAGE_SPARSE_GATHER, self.spv.const_i32(comp))
+                                    };
+                                    let mut ops = vec![sparse_ty, sp_res, si_v, uvc.id, third];
+                                    if let Some(off_arg) = img_op_arg {
+                                        ops.push(img_op_mask);
+                                        ops.push(off_arg);
+                                    }
+                                    push_inst(&mut self.fn_body, op, &ops);
+                                    let st_val = self.spv.alloc();
                                     push_inst(
                                         &mut self.fn_body,
-                                        OP_IMAGE_GATHER,
-                                        &[v4_spv, out, si_v, uvc.id, comp_id],
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.spv.t_u32, st_val, sp_res, 0],
                                     );
-                                    return Ok(Val { id: out, ty: v4_ty });
+                                    let slv = self.emit_lvalue(se)?;
+                                    let st_v = self.coerce_val(
+                                        Val {
+                                            id: st_val,
+                                            ty: Ty::Scalar(ScalarTy::Uint),
+                                        },
+                                        &Ty::Scalar(ScalarTy::Uint),
+                                        se.span,
+                                    )?;
+                                    self.store_lvalue(&slv, st_v, se.span)?;
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[ret_spv, out, sp_res, 1],
+                                    );
+                                } else {
+                                    let (op, third) = if let Some(dref) = dref_id {
+                                        (OP_IMAGE_DREF_GATHER, dref)
+                                    } else {
+                                        (OP_IMAGE_GATHER, self.spv.const_i32(comp))
+                                    };
+                                    let mut ops = vec![ret_spv, out, si_v, uvc.id, third];
+                                    if let Some(off_arg) = img_op_arg {
+                                        ops.push(img_op_mask);
+                                        ops.push(off_arg);
+                                    }
+                                    push_inst(&mut self.fn_body, op, &ops);
                                 }
+                                return Ok(Val {
+                                    id: out,
+                                    ty: ret_ty,
+                                });
                             }
                             "Load" => {
                                 let img_v = self.spv.alloc();

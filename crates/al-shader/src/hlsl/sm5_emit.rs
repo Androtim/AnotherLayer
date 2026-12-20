@@ -1206,3 +1206,11 @@ pub(crate) const OP_SPARSE_SAMPLE_C_LZ: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_
 pub(crate) const OP_SPARSE_LD: u16 = crate::dxbc::SM5_OP_SPARSE_LD;
 pub(crate) const OP_SPARSE_GATHER4: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4;
 pub(crate) const OP_SPARSE_GATHER4_C: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4_C;
+pub(crate) const OP_SPARSE_GATHER4_PO: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4_PO;
+pub(crate) const OP_SPARSE_GATHER4_PO_C: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4_PO_C;
+pub(crate) const OP_GATHER4_CONST_OFFSETS: u16 = crate::dxbc::SM5_OP_GATHER4_CONST_OFFSETS;
+pub(crate) const OP_GATHER4_CONST_OFFSETS_C: u16 = crate::dxbc::SM5_OP_GATHER4_CONST_OFFSETS_C;
+pub(crate) const OP_SPARSE_GATHER4_CONST_OFFSETS: u16 =
+    crate::dxbc::SM5_OP_SPARSE_GATHER4_CONST_OFFSETS;
+pub(crate) const OP_SPARSE_GATHER4_CONST_OFFSETS_C: u16 =
+    crate::dxbc::SM5_OP_SPARSE_GATHER4_CONST_OFFSETS_C;

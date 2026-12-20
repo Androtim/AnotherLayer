@@ -394,6 +394,7 @@ const IMAGE_OPERAND_LOD: u32 = 0x02;
 const IMAGE_OPERAND_GRAD: u32 = 0x04;
 const IMAGE_OPERAND_CONST_OFFSET: u32 = 0x08;
 const IMAGE_OPERAND_OFFSET: u32 = 0x10;
+const IMAGE_OPERAND_CONST_OFFSETS: u32 = 0x20;
 const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
 const IMAGE_OPERAND_MIN_LOD: u32 = 0x80;
 
@@ -1280,13 +1281,24 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             | Sm5Opcode::Gather4C
             | Sm5Opcode::Gather4Po
             | Sm5Opcode::Gather4PoC
+            | Sm5Opcode::Gather4ConstOffsets
+            | Sm5Opcode::Gather4ConstOffsetsC
+            | Sm5Opcode::SparseGather4
+            | Sm5Opcode::SparseGather4C
+            | Sm5Opcode::SparseGather4Po
+            | Sm5Opcode::SparseGather4PoC
+            | Sm5Opcode::SparseGather4ConstOffsets
+            | Sm5Opcode::SparseGather4ConstOffsetsC
             | Sm5Opcode::Lod => {
-                let samp_idx =
-                    if matches!(insn.opcode, Sm5Opcode::Gather4Po | Sm5Opcode::Gather4PoC) {
-                        4
-                    } else {
-                        3
-                    };
+                let samp_idx = match insn.opcode {
+                    Sm5Opcode::Gather4Po | Sm5Opcode::Gather4PoC | Sm5Opcode::SparseGather4 => 4,
+                    Sm5Opcode::SparseGather4C => 4,
+                    Sm5Opcode::SparseGather4Po | Sm5Opcode::SparseGather4PoC => 5,
+                    Sm5Opcode::Gather4ConstOffsets | Sm5Opcode::Gather4ConstOffsetsC => 5,
+                    Sm5Opcode::SparseGather4ConstOffsets
+                    | Sm5Opcode::SparseGather4ConstOffsetsC => 6,
+                    _ => 3,
+                };
                 if insn
                     .operands
                     .get(samp_idx)
@@ -10173,34 +10185,97 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, swizzled, decl.ret.reg_val_kind(), sat)?;
             }
 
-            Sm5Opcode::SparseGather4 | Sm5Opcode::SparseGather4C => {
-                // sparse_gather4[_c] dst_texel, dst_status, coord, t#.comp, s# [, refVal]
-                let is_cmp = insn.opcode == Sm5Opcode::SparseGather4C;
+            Sm5Opcode::SparseGather4
+            | Sm5Opcode::SparseGather4C
+            | Sm5Opcode::SparseGather4Po
+            | Sm5Opcode::SparseGather4PoC
+            | Sm5Opcode::Gather4ConstOffsets
+            | Sm5Opcode::Gather4ConstOffsetsC
+            | Sm5Opcode::SparseGather4ConstOffsets
+            | Sm5Opcode::SparseGather4ConstOffsetsC => {
+                let is_sparse = !matches!(
+                    insn.opcode,
+                    Sm5Opcode::Gather4ConstOffsets | Sm5Opcode::Gather4ConstOffsetsC
+                );
+                let is_po = matches!(
+                    insn.opcode,
+                    Sm5Opcode::SparseGather4Po | Sm5Opcode::SparseGather4PoC
+                );
+                let is_off4 = matches!(
+                    insn.opcode,
+                    Sm5Opcode::Gather4ConstOffsets
+                        | Sm5Opcode::Gather4ConstOffsetsC
+                        | Sm5Opcode::SparseGather4ConstOffsets
+                        | Sm5Opcode::SparseGather4ConstOffsetsC
+                );
+                let is_cmp = matches!(
+                    insn.opcode,
+                    Sm5Opcode::SparseGather4C
+                        | Sm5Opcode::SparseGather4PoC
+                        | Sm5Opcode::Gather4ConstOffsetsC
+                        | Sm5Opcode::SparseGather4ConstOffsetsC
+                );
+                let mut cur = 0usize;
                 let dst = insn
                     .operands
-                    .first()
-                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_gather4 missing dst"))?;
-                let dst_status = insn.operands.get(1).ok_or_else(|| {
-                    AlError::parse("shader::dxbc", "sparse_gather4 missing dst_status")
-                })?;
-                let s_coord = insn.operands.get(2).ok_or_else(|| {
-                    AlError::parse("shader::dxbc", "sparse_gather4 missing coord")
-                })?;
+                    .get(cur)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "gather4 missing dst"))?;
+                cur += 1;
+                let dst_status = if is_sparse {
+                    let s = insn.operands.get(cur).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "sparse_gather4 missing dst_status")
+                    })?;
+                    cur += 1;
+                    Some(s)
+                } else {
+                    None
+                };
+                let s_coord = insn
+                    .operands
+                    .get(cur)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "gather4 missing coord"))?;
+                cur += 1;
+                let s_po = if is_po {
+                    let o = insn.operands.get(cur).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "sparse_gather4_po missing offset")
+                    })?;
+                    cur += 1;
+                    Some(o)
+                } else {
+                    None
+                };
+                let off4_ops = if is_off4 {
+                    let o01 = insn.operands.get(cur).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "gather4_const_offsets missing offsets01")
+                    })?;
+                    let o23 = insn.operands.get(cur + 1).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "gather4_const_offsets missing offsets23")
+                    })?;
+                    cur += 2;
+                    Some((o01, o23))
+                } else {
+                    None
+                };
                 let s_tex = insn
                     .operands
-                    .get(3)
-                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_gather4 missing tex"))?;
-                let s_samp = insn.operands.get(4).ok_or_else(|| {
-                    AlError::parse("shader::dxbc", "sparse_gather4 missing sampler")
-                })?;
+                    .get(cur)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "gather4 missing tex"))?;
+                cur += 1;
+                let s_samp = insn
+                    .operands
+                    .get(cur)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "gather4 missing sampler"))?;
+                cur += 1;
                 let s_ref_opt = if is_cmp {
-                    Some(insn.operands.get(5).ok_or_else(|| {
-                        AlError::parse("shader::dxbc", "sparse_gather4_c missing refVal")
+                    Some(insn.operands.get(cur).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "gather4_c missing refVal")
                     })?)
                 } else {
                     None
                 };
-                self.b.cap(CAP_SPARSE_RESIDENCY);
+                if is_sparse {
+                    self.b.cap(CAP_SPARSE_RESIDENCY);
+                }
                 let (img_val, _t_img, t_sampled_opt, decl, tex_non_uniform) =
                     self.resolve_tex_srv_for_op(s_tex)?;
                 let t_sampled_img = t_sampled_opt.ok_or_else(|| {
@@ -10216,54 +10291,107 @@ impl<'a> LowerCtx<'a> {
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
-                let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
                 let sampled_img = self.emit(OP_SAMPLED_IMAGE, t_sampled_img, &[img_val, samp_val]);
                 if tex_non_uniform || samp_non_uniform {
                     self.b.dec(sampled_img, DEC_NON_UNIFORM, &[]);
                 }
+                let (img_op_mask, img_op_arg) = if let Some((o01, o23)) = off4_ops {
+                    self.b.cap(CAP_IMAGE_GATHER_EXTENDED);
+                    let p01 = o01.imm32;
+                    let p23 = o23.imm32;
+                    let v0 = self.const_ivec_global(2, [p01[0] as i32, p01[1] as i32, 0]);
+                    let v1 = self.const_ivec_global(2, [p01[2] as i32, p01[3] as i32, 0]);
+                    let v2 = self.const_ivec_global(2, [p23[0] as i32, p23[1] as i32, 0]);
+                    let v3 = self.const_ivec_global(2, [p23[2] as i32, p23[3] as i32, 0]);
+                    let c4 = self.const_u32(4);
+                    let arr_ty = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[arr_ty, self.t_v2i32, c4],
+                    );
+                    let arr_id = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_CONSTANT_COMPOSITE,
+                        &[arr_ty, arr_id, v0, v1, v2, v3],
+                    );
+                    (IMAGE_OPERAND_CONST_OFFSETS, Some(arr_id))
+                } else if let Some(s_off) = s_po {
+                    self.b.cap(CAP_IMAGE_GATHER_EXTENDED);
+                    let off_c = self.eval_src_masked(s_off, RegValKind::S32, 0x3)?;
+                    let off_v2 =
+                        self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v2i32, &[off_c[0], off_c[1]]);
+                    (IMAGE_OPERAND_OFFSET, Some(off_v2))
+                } else if let Some(const_off) =
+                    self.decode_sample_const_offset(&insn.raw_words, decl.dim)
+                {
+                    (IMAGE_OPERAND_CONST_OFFSET, Some(const_off))
+                } else {
+                    (0, None)
+                };
                 let (out_comp_ty, out_vec4_ty, out_kind) = if is_cmp {
                     (self.t_f32, self.t_v4f32, RegValKind::F32)
                 } else {
                     let (ct, vt) = self.ret_vec4_ty(decl.ret);
                     (ct, vt, decl.ret.reg_val_kind())
                 };
-                let st = self.sparse_struct_type(out_vec4_ty);
-                let sp_res = if let Some(s_ref) = s_ref_opt {
+                let gathered = if is_sparse {
+                    let st = self.sparse_struct_type(out_vec4_ty);
+                    let sp_res = if let Some(s_ref) = s_ref_opt {
+                        let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                        if let Some(off_arg) = img_op_arg {
+                            self.emit(
+                                OP_IMAGE_SPARSE_DREF_GATHER,
+                                st,
+                                &[sampled_img, uv, dref, img_op_mask, off_arg],
+                            )
+                        } else {
+                            self.emit(OP_IMAGE_SPARSE_DREF_GATHER, st, &[sampled_img, uv, dref])
+                        }
+                    } else {
+                        let comp = u32::from(s_tex.swizzle[0] & 3);
+                        let comp_id = self.const_u32(comp);
+                        if let Some(off_arg) = img_op_arg {
+                            self.emit(
+                                OP_IMAGE_SPARSE_GATHER,
+                                st,
+                                &[sampled_img, uv, comp_id, img_op_mask, off_arg],
+                            )
+                        } else {
+                            self.emit(OP_IMAGE_SPARSE_GATHER, st, &[sampled_img, uv, comp_id])
+                        }
+                    };
+                    if let Some(ds) = dst_status {
+                        let status_code = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[sp_res, 0]);
+                        let c0 = self.const_u32(0);
+                        self.write_dst(ds, [status_code, c0, c0, c0], RegValKind::U32Raw, false)?;
+                    }
+                    self.emit(OP_COMPOSITE_EXTRACT, out_vec4_ty, &[sp_res, 1])
+                } else if let Some(s_ref) = s_ref_opt {
                     let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
-                    if let Some(off_id) = const_off {
+                    if let Some(off_arg) = img_op_arg {
                         self.emit(
-                            OP_IMAGE_SPARSE_DREF_GATHER,
-                            st,
-                            &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                            OP_IMAGE_DREF_GATHER,
+                            out_vec4_ty,
+                            &[sampled_img, uv, dref, img_op_mask, off_arg],
                         )
                     } else {
-                        self.emit(OP_IMAGE_SPARSE_DREF_GATHER, st, &[sampled_img, uv, dref])
+                        self.emit(OP_IMAGE_DREF_GATHER, out_vec4_ty, &[sampled_img, uv, dref])
                     }
                 } else {
                     let comp = u32::from(s_tex.swizzle[0] & 3);
-                    if comp != 0 {
-                        self.b.cap(CAP_IMAGE_GATHER_EXTENDED);
-                    }
                     let comp_id = self.const_u32(comp);
-                    if let Some(off_id) = const_off {
+                    if let Some(off_arg) = img_op_arg {
                         self.emit(
-                            OP_IMAGE_SPARSE_GATHER,
-                            st,
-                            &[sampled_img, uv, comp_id, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                            OP_IMAGE_GATHER,
+                            out_vec4_ty,
+                            &[sampled_img, uv, comp_id, img_op_mask, off_arg],
                         )
                     } else {
-                        self.emit(OP_IMAGE_SPARSE_GATHER, st, &[sampled_img, uv, comp_id])
+                        self.emit(OP_IMAGE_GATHER, out_vec4_ty, &[sampled_img, uv, comp_id])
                     }
                 };
-                let status_code = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[sp_res, 0]);
-                let c0 = self.const_u32(0);
-                self.write_dst(
-                    dst_status,
-                    [status_code, c0, c0, c0],
-                    RegValKind::U32Raw,
-                    false,
-                )?;
-                let gathered = self.emit(OP_COMPOSITE_EXTRACT, out_vec4_ty, &[sp_res, 1]);
                 let mask = dst_mask(dst);
                 let mut lanes = [self.const_u32(0); 4];
                 for (lane, out_l) in lanes.iter_mut().enumerate() {
