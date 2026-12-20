@@ -13237,6 +13237,7 @@ unsafe extern "win64" fn hle_destroy_window(hwnd: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
     unregister_linux_virtual_hwnd(h);
+    al_hle::d2d1_com::clear_hwnd_frame(h);
     al_hle::win64_os_ext::wgl_linux_bridge::notify_window_destroyed(h);
     al_hle::win64_os_ext::default_os_ext()
         .engine_ui
@@ -13996,6 +13997,194 @@ unsafe fn send_message_impl(
                 }
             }
         }
+        0x0469 => {
+            // UDM_SETBUDDY
+            let mut map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.entry(h).or_default();
+            let prev = st.buddy;
+            st.buddy = wparam;
+            return prev as isize;
+        }
+        0x046A => {
+            // UDM_GETBUDDY
+            let map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return map.get(&h).map_or(0, |s| s.buddy) as isize;
+        }
+        0x046F => {
+            // UDM_SETRANGE32
+            let mut map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.entry(h).or_default();
+            st.min = wparam as i32;
+            st.max = lparam as i32;
+            let (lo, hi) = if st.min <= st.max {
+                (st.min, st.max)
+            } else {
+                (st.max, st.min)
+            };
+            st.pos = st.pos.clamp(lo, hi);
+            return 0;
+        }
+        0x0470 => {
+            // UDM_GETRANGE32
+            let map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.get(&h).cloned().unwrap_or_default();
+            if wparam >= 0x10000 {
+                ptr::write_unaligned(wparam as usize as *mut i32, st.min);
+            }
+            if lparam >= 0x10000 {
+                ptr::write_unaligned(lparam as usize as *mut i32, st.max);
+            }
+            return 0;
+        }
+        0x0471 => {
+            // UDM_SETPOS32
+            let (prev, buddy, new_pos) = {
+                let mut map = linux_updown_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let st = map.entry(h).or_default();
+                let prev = st.pos;
+                let (lo, hi) = if st.min <= st.max {
+                    (st.min, st.max)
+                } else {
+                    (st.max, st.min)
+                };
+                st.pos = (lparam as i32).clamp(lo, hi);
+                (prev, st.buddy, st.pos)
+            };
+            if buddy != 0 {
+                al_hle::win64_os_ext::default_os_ext()
+                    .godot_user32_batch6
+                    .note_window_text(buddy, &new_pos.to_string());
+            }
+            return prev as isize;
+        }
+        0x0472 => {
+            // UDM_GETPOS32
+            let map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.get(&h).cloned().unwrap_or_default();
+            if lparam >= 0x10000 {
+                ptr::write_unaligned(lparam as usize as *mut i32, 0);
+            }
+            return st.pos as isize;
+        }
+        0x1304 => {
+            // TCM_GETITEMCOUNT
+            let map = linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return map.get(&h).map_or(0, |s| s.items.len() as isize);
+        }
+        0x1307 | 0x133E => {
+            // TCM_INSERTITEMA (0x1307 = TCM_FIRST+7) / TCM_INSERTITEMW (0x133E = TCM_FIRST+62)
+            let is_w = msg == 0x133E;
+            let raw = lparam as usize;
+            let label = if raw >= 0x10000 {
+                // On Win64 TCITEM: mask(0..4), dwState(4..8), dwStateMask(8..12), pad(12..16), pszText(16..24).
+                let mask = ptr::read_unaligned(raw as *const u32);
+                if (mask & 0x0001) != 0 {
+                    let psz_text = ptr::read_unaligned((raw + 16) as *const usize);
+                    read_str(psz_text, is_w)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let mut map = linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.entry(h).or_insert_with(|| LinuxTabState {
+                items: Vec::new(),
+                cur_sel: -1,
+            });
+            let idx = (wparam as usize).min(st.items.len());
+            st.items.insert(idx, label);
+            if st.cur_sel < 0 {
+                st.cur_sel = 0;
+            }
+            return idx as isize;
+        }
+        0x1308 => {
+            // TCM_DELETEITEM
+            let mut map = linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(st) = map.get_mut(&h) else {
+                return 0;
+            };
+            let idx = wparam as usize;
+            if idx >= st.items.len() {
+                return 0;
+            }
+            st.items.remove(idx);
+            if st.items.is_empty() {
+                st.cur_sel = -1;
+            } else if st.cur_sel >= st.items.len() as i32 {
+                st.cur_sel = (st.items.len() - 1) as i32;
+            }
+            return 1;
+        }
+        0x130B => {
+            // TCM_GETCURSEL
+            let map = linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return map.get(&h).map_or(-1, |s| {
+                if s.items.is_empty() {
+                    -1
+                } else {
+                    s.cur_sel.clamp(0, (s.items.len() - 1) as i32)
+                }
+            }) as isize;
+        }
+        0x130C => {
+            // TCM_SETCURSEL
+            let mut map = linux_tab_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(st) = map.get_mut(&h) else {
+                return -1;
+            };
+            let prev = st.cur_sel;
+            let next = wparam as i32;
+            if next >= 0 && (next as usize) < st.items.len() {
+                st.cur_sel = next;
+            }
+            return prev as isize;
+        }
+        0x1328 => {
+            // TCM_ADJUSTRECT
+            const TAB_BAR_H: i32 = 24;
+            const TAB_PAD: i32 = 4;
+            let raw = lparam as usize;
+            if raw >= 0x10000 {
+                let mut r = ptr::read_unaligned(raw as *const [i32; 4]);
+                if wparam == 0 {
+                    r[0] += TAB_PAD;
+                    r[1] += TAB_BAR_H;
+                    r[2] -= TAB_PAD;
+                    r[3] -= TAB_PAD;
+                } else {
+                    r[0] -= TAB_PAD;
+                    r[1] -= TAB_BAR_H;
+                    r[2] += TAB_PAD;
+                    r[3] += TAB_PAD;
+                }
+                ptr::write_unaligned(raw as *mut [i32; 4], r);
+            }
+            return 0;
+        }
         0x1100 | 0x1132 => {
             // TVM_INSERTITEMA (0x1100) / TVM_INSERTITEMW (0x1132)
             let is_w = msg == 0x1132;
@@ -14556,6 +14745,84 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
     al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(rec.hdc);
 }
 
+fn linux_create_dialog_indirect_param_w(
+    h_instance: usize,
+    lp_template: usize,
+    hwnd_parent: usize,
+    dlg_proc: usize,
+    dw_init_param: isize,
+) -> usize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    if lp_template < 0x10000 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    // Parse standard Win32 DLGTEMPLATE or DLGTEMPLATEEX header (public SDK format).
+    let (style, ex_style, cx, cy) = unsafe {
+        let sig = ptr::read_unaligned((lp_template + 2) as *const u16);
+        if sig == 0xFFFF {
+            let ex_st = ptr::read_unaligned((lp_template + 8) as *const u32);
+            let st = ptr::read_unaligned((lp_template + 12) as *const u32);
+            let w = ptr::read_unaligned((lp_template + 22) as *const i16);
+            let h = ptr::read_unaligned((lp_template + 24) as *const i16);
+            (st, ex_st, w, h)
+        } else {
+            let st = ptr::read_unaligned(lp_template as *const u32);
+            let ex_st = ptr::read_unaligned((lp_template + 4) as *const u32);
+            let w = ptr::read_unaligned((lp_template + 14) as *const i16);
+            let h = ptr::read_unaligned((lp_template + 16) as *const i16);
+            (st, ex_st, w, h)
+        }
+    };
+    let cls_w: [u16; 7] = [
+        b'#' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'7' as u16,
+        b'7' as u16,
+        b'0' as u16,
+        0,
+    ];
+    let empty_w: [u16; 1] = [0];
+    let eff_w = du_x(cx).max(1);
+    let eff_h = du_y(cy).max(1);
+    let hwnd = unsafe {
+        hle_create_window_ex_w(
+            ex_style,
+            cls_w.as_ptr(),
+            empty_w.as_ptr(),
+            style,
+            0,
+            0,
+            eff_w,
+            eff_h,
+            hwnd_parent as *mut c_void,
+            ptr::null_mut(),
+            h_instance as *mut c_void,
+            ptr::null_mut(),
+        )
+    } as usize as u64;
+    if hwnd == 0 {
+        return 0;
+    }
+    if dlg_proc != 0 {
+        env.hwnd_procs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(hwnd, dlg_proc);
+        // SAFETY: Registered guest DLGPROC follows Win64 ABI (HWND, UINT, WPARAM, LPARAM) -> INT_PTR.
+        unsafe {
+            let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+                std::mem::transmute(dlg_proc);
+            const WM_INITDIALOG: u32 = 0x0110;
+            let _ = proc_fn(hwnd, WM_INITDIALOG, 0, dw_init_param as i64);
+        }
+    }
+    hwnd as usize
+}
+
 fn linux_create_dialog_param(
     h_instance: usize,
     res_name: al_loader::resources::ResourceId,
@@ -14852,11 +15119,80 @@ fn linux_class_menus() -> &'static Mutex<std::collections::HashMap<String, Class
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+#[derive(Clone, Debug, Default)]
+struct LinuxTabState {
+    items: Vec<String>,
+    cur_sel: i32,
+}
+
+#[derive(Clone, Debug)]
+struct LinuxUpDownState {
+    buddy: u64,
+    min: i32,
+    max: i32,
+    pos: i32,
+}
+
+impl Default for LinuxUpDownState {
+    fn default() -> Self {
+        Self {
+            buddy: 0,
+            min: 0,
+            max: 100,
+            pos: 0,
+        }
+    }
+}
+
+fn linux_tab_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxTabState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxTabState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_updown_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxUpDownState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxUpDownState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 fn linux_child_windows() -> &'static Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>
 {
     static MAP: OnceLock<Mutex<std::collections::HashMap<u64, Vec<LinuxDialogControl>>>> =
         OnceLock::new();
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_reparent_child(child: u64, new_parent: u64) {
+    if child == 0 {
+        return;
+    }
+    let mut map = linux_child_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut found: Option<LinuxDialogControl> = None;
+    let mut empty_keys = Vec::new();
+    for (&parent_k, list) in map.iter_mut() {
+        if let Some(idx) = list.iter().position(|c| c.hwnd == child) {
+            if parent_k == new_parent {
+                return;
+            }
+            found = Some(list.remove(idx));
+            if list.is_empty() {
+                empty_keys.push(parent_k);
+            }
+            break;
+        }
+    }
+    for k in empty_keys {
+        map.remove(&k);
+    }
+    if let Some(ctrl) = found {
+        if new_parent != 0 {
+            let bucket = map.entry(new_parent).or_default();
+            if !bucket.iter().any(|c| c.hwnd == child) {
+                bucket.push(ctrl);
+            }
+        }
+    }
 }
 
 fn linux_apply_defer_window_pos(
@@ -14955,12 +15291,23 @@ fn collect_toplevel_controls_recursive(
         } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ComboBox && rh > 40 {
             rh = 24;
         }
+        if parent != root && (12..=40).contains(&parent_h) && rh > parent_h {
+            rh = parent_h;
+        }
+        if parent != root && parent_w >= 24 && rw > parent_w {
+            rw = parent_w;
+        }
         let has_children = linux_child_windows()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&c.hwnd)
             .is_some_and(|v| !v.is_empty());
-        if has_children && (cls_lower.contains("content") || cls_lower.contains("panel")) {
+        if has_children
+            && (cls_lower.contains("content")
+                || cls_lower.contains("panel")
+                || cls_lower.contains("container")
+                || cls_lower == "#32770")
+        {
             collect_toplevel_controls_recursive(root, c.hwnd, rx, ry, depth + 1, out);
             continue;
         }
@@ -14999,6 +15346,58 @@ fn collect_toplevel_controls_recursive(
             visible: true,
             multiline: (c.style & 0x0000_0004) != 0,
         });
+        if has_children {
+            collect_toplevel_controls_recursive(root, c.hwnd, rx, ry, depth + 1, out);
+        }
+    }
+}
+
+fn collect_visible_child_d2d_targets(
+    parent: u64,
+    ox: i32,
+    oy: i32,
+    depth: u32,
+    out: &mut Vec<(u64, i32, i32, i32, i32)>,
+) {
+    if depth > 6 || out.len() > 64 {
+        return;
+    }
+    let children = linux_child_windows()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&parent)
+        .cloned()
+        .unwrap_or_default();
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return;
+    };
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    for c in children {
+        let st = env.windows.window_state(c.hwnd);
+        if st.as_ref().is_some_and(|s| s.destroyed) {
+            continue;
+        }
+        let visible = st
+            .as_ref()
+            .map_or((c.style & 0x1000_0000) != 0, |s| s.visible);
+        if !visible {
+            continue;
+        }
+        let rect = os_ext.godot_batch3.window_rect_for(c.hwnd);
+        let (rx, ry, rw, rh) = if let Some([l, t, r, b]) = rect {
+            (ox + l, oy + t, (r - l).max(0), (b - t).max(0))
+        } else {
+            (
+                ox + c.x,
+                oy + c.y,
+                st.as_ref().map_or(c.w, |s| s.width as i32).max(0),
+                st.as_ref().map_or(c.h, |s| s.height as i32).max(0),
+            )
+        };
+        if rw >= 8 && rh >= 8 {
+            out.push((c.hwnd, rx, ry, rw, rh));
+        }
+        collect_visible_child_d2d_targets(c.hwnd, rx, ry, depth + 1, out);
     }
 }
 
@@ -15097,6 +15496,13 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         .unwrap_or_default();
     let mut controls = Vec::new();
     collect_toplevel_controls_recursive(hwnd, hwnd, 0, 0, 0, &mut controls);
+    // Paint background container chrome (TabControl, GroupBox) before foreground controls
+    // so sibling child controls inside tab pages / group boxes are never occluded.
+    controls.sort_by_key(|c| match c.kind {
+        al_hle::win64_os_ext::gdi_raster::DialogControlKind::TabControl => 0u8,
+        al_hle::win64_os_ext::gdi_raster::DialogControlKind::GroupBox => 1u8,
+        _ => 2u8,
+    });
     // Only synthesize classic Win32 top-level chrome for windows that actually carry
     // a real decoded RT_MENU or visible child controls (so blank/GL/DX windows stay untouched).
     if menu_items.is_empty() && controls.is_empty() {
@@ -15133,6 +15539,81 @@ fn paint_linux_toplevel_window(hwnd: u64) {
         win_st.height,
         &controls,
     );
+    // Give visible custom-wndproc leaf child windows (e.g. Direct2D canvases) a chance
+    // to paint and composite their published ID2D1HwndRenderTarget surfaces.
+    let mut d2d_children = Vec::new();
+    collect_visible_child_d2d_targets(hwnd, 0, 0, 0, &mut d2d_children);
+    let trace = al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled();
+    for (child_hwnd, rx, ry, rw, rh) in d2d_children {
+        if al_hle::d2d1_com::snapshot_hwnd_frame(child_hwnd).is_none() {
+            let has_children = linux_child_windows()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&child_hwnd)
+                .is_some_and(|v| !v.is_empty());
+            let child_cls = env
+                .windows
+                .window_state(child_hwnd)
+                .map(|s| s.class_name.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_container =
+                has_children || child_cls.contains("container") || child_cls == "#32770";
+            let child_proc = env
+                .hwnd_procs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&child_hwnd)
+                .copied()
+                .unwrap_or(0);
+            if trace {
+                eprintln!(
+                    "[d2d-child] hwnd=0x{child_hwnd:x} cls={child_cls:?} ({rx},{ry} {rw}x{rh}) container={is_container} proc=0x{child_proc:x}"
+                );
+            }
+            if !is_container && child_proc != 0 {
+                // SAFETY: Registered guest child window procedure uses Win64 WNDPROC ABI.
+                unsafe {
+                    let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+                        std::mem::transmute(child_proc);
+                    let _ = proc_fn(child_hwnd, WM_PAINT, 0, 0);
+                }
+                if trace {
+                    let has_frame = al_hle::d2d1_com::snapshot_hwnd_frame(child_hwnd).is_some();
+                    eprintln!(
+                        "[d2d-child] painted hwnd=0x{child_hwnd:x} published_frame={has_frame}"
+                    );
+                }
+            }
+        }
+        if let Some(frame) = al_hle::d2d1_com::snapshot_hwnd_frame(child_hwnd) {
+            let menu_h = if menu_items.is_empty() {
+                0
+            } else {
+                al_hle::win64_os_ext::gdi_raster::MENU_BAR_HEIGHT
+            };
+            let client_x = al_hle::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER;
+            let client_y = al_hle::win64_os_ext::gdi_raster::DIALOG_FRAME_BORDER
+                + al_hle::win64_os_ext::gdi_raster::DIALOG_CAPTION_HEIGHT
+                + menu_h;
+            if trace {
+                eprintln!(
+                    "[d2d-child] blit hwnd=0x{child_hwnd:x} {}x{} bgra={} -> ({},{})",
+                    frame.width,
+                    frame.height,
+                    frame.is_bgra,
+                    client_x + rx,
+                    client_y + ry
+                );
+            }
+            store.blit_packed32_to_hdc(
+                hdc,
+                [client_x + rx, client_y + ry],
+                [frame.width, frame.height],
+                &frame.pixels,
+                frame.is_bgra,
+            );
+        }
+    }
     al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(hdc);
 }
 
@@ -15140,6 +15621,7 @@ struct LinuxDialogHooksGuard;
 impl Drop for LinuxDialogHooksGuard {
     fn drop(&mut self) {
         al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(None);
+        al_hle::win64_os_ext::human_cpp_batch4::set_create_dialog_indirect_hook(None);
         al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(None);
         linux_dialogs()
             .lock()
@@ -15150,6 +15632,14 @@ impl Drop for LinuxDialogHooksGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         linux_child_windows()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_tab_states()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        linux_updown_states()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -20743,6 +21233,7 @@ static LINUX_SDL3_RAYLIB_WGPU_HOOKS:
 struct LinuxSdl3RaylibWgpuHooksGuard;
 impl Drop for LinuxSdl3RaylibWgpuHooksGuard {
     fn drop(&mut self) {
+        al_hle::win64_os_ext::sdl3_raylib_wgpu::set_parent_hook(None);
         al_hle::win64_os_ext::sdl3_raylib_wgpu::set_runtime_hooks(None);
     }
 }
@@ -22686,6 +23177,7 @@ pub(super) fn run_native_linux64(
     ));
     let _gu_nz_hooks_guard = LinuxGodotUser32FinalNZHooksGuard;
     al_hle::win64_os_ext::sdl3_raylib_wgpu::set_runtime_hooks(Some(&LINUX_SDL3_RAYLIB_WGPU_HOOKS));
+    al_hle::win64_os_ext::sdl3_raylib_wgpu::set_parent_hook(Some(linux_reparent_child));
     let _srw_hooks_guard = LinuxSdl3RaylibWgpuHooksGuard;
     al_hle::win64_os_ext::alacritty_ext::set_runtime_hooks(Some(&LINUX_ALACRITTY_EXT_HOOKS));
     let _al_hooks_guard = LinuxAlacrittyExtHooksGuard;
@@ -22703,6 +23195,9 @@ pub(super) fn run_native_linux64(
     let _cli_batch8_hooks_guard = LinuxCliBatch8HooksGuard;
     al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(Some(
         LINUX_DIALOG_RUNTIME_HOOKS,
+    ));
+    al_hle::win64_os_ext::human_cpp_batch4::set_create_dialog_indirect_hook(Some(
+        linux_create_dialog_indirect_param_w,
     ));
     al_hle::win64_os_ext::human_cpp_batch1::set_defer_window_pos_hook(Some(
         linux_apply_defer_window_pos,

@@ -590,6 +590,82 @@ impl GdiFramebufferStore {
         }
         wrote
     }
+
+    /// Blits a packed 32-bit BGRA (`is_bgra = true`) or RGBA (`is_bgra = false`) surface
+    /// (for example a Direct2D `ID2D1HwndRenderTarget`) into `hdc` at `(dst_x, dst_y)`,
+    /// alpha-blending over existing destination pixels when alpha < 255.
+    pub fn blit_packed32_to_hdc(
+        &self,
+        hdc: usize,
+        dst_xy: [i32; 2],
+        src_wh: [u32; 2],
+        src: &[u8],
+        is_bgra: bool,
+    ) -> bool {
+        let [dst_x, dst_y] = dst_xy;
+        let [src_w, src_h] = src_wh;
+        if src_w == 0 || src_h == 0 {
+            return false;
+        }
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|n| n.checked_mul(4));
+        if !matches!(expected, Some(n) if src.len() >= n) {
+            return false;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(dst) = guard.get_mut(&hdc) else {
+            return false;
+        };
+        let fb_w = dst.width as i32;
+        let fb_h = dst.height as i32;
+        let mut wrote = false;
+        for row in 0..src_h as i32 {
+            let dy = dst_y + row;
+            if dy < 0 || dy >= fb_h {
+                continue;
+            }
+            let s_off = (row as usize) * (src_w as usize) * 4;
+            let d_off = (dy as usize) * (dst.width as usize);
+            for col in 0..src_w as i32 {
+                let dx = dst_x + col;
+                if dx < 0 || dx >= fb_w {
+                    continue;
+                }
+                let p = s_off + (col as usize) * 4;
+                let (r, g, b, a) = if is_bgra {
+                    (src[p + 2], src[p + 1], src[p], src[p + 3])
+                } else {
+                    (src[p], src[p + 1], src[p + 2], src[p + 3])
+                };
+                if a == 0 {
+                    continue;
+                }
+                let out_px = if a == 255 {
+                    (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+                } else {
+                    let existing = dst.pixels[d_off + dx as usize];
+                    let er = (existing >> 16) & 0xFF;
+                    let eg = (existing >> 8) & 0xFF;
+                    let eb = existing & 0xFF;
+                    let inv = 255 - u32::from(a);
+                    let nr = (u32::from(r) + (er * inv + 127) / 255).min(255);
+                    let ng = (u32::from(g) + (eg * inv + 127) / 255).min(255);
+                    let nb = (u32::from(b) + (eb * inv + 127) / 255).min(255);
+                    (nr << 16) | (ng << 8) | nb
+                };
+                dst.pixels[d_off + dx as usize] = out_px;
+                wrote = true;
+            }
+        }
+        if wrote {
+            dst.dirty = true;
+        }
+        wrote
+    }
 }
 
 /// Returns whether `AL_GDI_TRACE=1` diagnostics are enabled.
@@ -1304,5 +1380,24 @@ mod tests {
 
         store.clear_dc(win_hdc_val);
         store.clear_dc(stretch_hdc_val);
+    }
+
+    #[test]
+    fn blit_packed32_handles_bgra_rgba_and_alpha_blend() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x7FFF_0420usize;
+        store.clear_dc(hdc);
+        store.ensure_surface_size(hdc, 4, 4);
+        store.fill_rect(hdc, 0, 0, 4, 4, 0x0000_0000);
+        // 2x1 BGRA: opaque red (B=0,G=0,R=255,A=255), transparent skip (A=0)
+        let bgra = [0u8, 0, 255, 255, 10, 20, 30, 0];
+        assert!(store.blit_packed32_to_hdc(hdc, [1, 1], [2, 1], &bgra, true));
+        assert_eq!(store.get_pixel_colorref(hdc, 1, 1), Some(0x0000_00FF));
+        assert_eq!(store.get_pixel_colorref(hdc, 2, 1), Some(0x0000_0000));
+        // 1x1 RGBA: opaque green (R=0,G=255,B=0,A=255)
+        let rgba = [0u8, 255, 0, 255];
+        assert!(store.blit_packed32_to_hdc(hdc, [3, 2], [1, 1], &rgba, false));
+        assert_eq!(store.get_pixel_colorref(hdc, 3, 2), Some(0x0000_FF00));
+        store.clear_dc(hdc);
     }
 }

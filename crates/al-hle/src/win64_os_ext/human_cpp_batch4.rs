@@ -1387,13 +1387,44 @@ hcb4_abi_fn!(pub hle_message_box_ex_w(
     1 // IDOK
 });
 
+/// Optional runtime hook backing `user32.dll!CreateDialogIndirectParamW`.
+pub type CreateDialogIndirectFn = fn(
+    h_inst: usize,
+    lp_template: usize,
+    hwnd_parent: usize,
+    dlg_proc: usize,
+    dw_init_param: isize,
+) -> usize;
+
+static ACTIVE_CREATE_DIALOG_INDIRECT_HOOK: std::sync::RwLock<Option<CreateDialogIndirectFn>> =
+    std::sync::RwLock::new(None);
+
+/// Installs or clears the runtime hook for `user32.dll!CreateDialogIndirectParamW`.
+pub fn set_create_dialog_indirect_hook(hook: Option<CreateDialogIndirectFn>) {
+    *ACTIVE_CREATE_DIALOG_INDIRECT_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
 hcb4_abi_fn!(pub hle_create_dialog_indirect_param_w(
-    _h_inst: *mut c_void,
-    _lp_template: *const c_void,
-    _hwnd_parent: *mut c_void,
-    _dlg_proc: usize,
-    _dw_init_param: isize,
+    h_inst: *mut c_void,
+    lp_template: *const c_void,
+    hwnd_parent: *mut c_void,
+    dlg_proc: usize,
+    dw_init_param: isize,
 ) -> *mut c_void {
+    if let Some(hook) = *ACTIVE_CREATE_DIALOG_INDIRECT_HOOK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return hook(
+            h_inst as usize,
+            lp_template as usize,
+            hwnd_parent as usize,
+            dlg_proc,
+            dw_init_param,
+        ) as *mut c_void;
+    }
     ptr::null_mut()
 });
 

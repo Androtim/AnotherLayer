@@ -317,6 +317,18 @@ pub struct Sdl3RaylibWgpuRuntimeHooks {
 static ACTIVE_RUNTIME_HOOKS: RwLock<Option<&'static Sdl3RaylibWgpuRuntimeHooks>> =
     RwLock::new(None);
 
+/// Callback invoked when `SetParent(child, new_parent)` succeeds.
+pub type SetParentHookFn = fn(u64, u64);
+
+static ACTIVE_SET_PARENT_HOOK: RwLock<Option<SetParentHookFn>> = RwLock::new(None);
+
+/// Installs or clears the optional `SetParent(child, new_parent)` notification hook.
+pub fn set_parent_hook(hook: Option<SetParentHookFn>) {
+    *ACTIVE_SET_PARENT_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
 /// Installs or clears active runtime hooks for `sdl3_raylib_wgpu`.
 pub fn set_runtime_hooks(hooks: Option<&'static Sdl3RaylibWgpuRuntimeHooks>) {
     *ACTIVE_RUNTIME_HOOKS
@@ -2607,6 +2619,13 @@ win64_abi_fn!(hle_set_parent(
         parents.remove(&child);
     } else {
         parents.insert(child, parent);
+    }
+    drop(parents);
+    if let Some(hook) = *ACTIVE_SET_PARENT_HOOK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        hook(child, parent);
     }
     st.set_last_error(ERROR_SUCCESS);
     prev as usize as *mut c_void

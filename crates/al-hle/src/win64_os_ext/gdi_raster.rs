@@ -1029,16 +1029,25 @@ pub fn render_win32_toplevel_surface(
     // siblings sit behind earlier-created ones, so Scintilla stays above sibling panes),
     // with Editor panes inset away from top/bottom chrome strips. Paint chrome last.
     let editor_max_y = (ch - bottom_inset).max(top_inset);
-    let is_chrome = |k: DialogControlKind| {
-        matches!(
-            k,
-            DialogControlKind::Toolbar
-                | DialogControlKind::TabControl
-                | DialogControlKind::StatusBar
-        )
+    let is_bg_container = |ctrl: &DialogPaintControl| {
+        ctrl.kind == DialogControlKind::GroupBox
+            || (ctrl.kind == DialogControlKind::TabControl && ctrl.h > 48)
     };
+    let is_chrome = |ctrl: &DialogPaintControl| {
+        matches!(
+            ctrl.kind,
+            DialogControlKind::Toolbar | DialogControlKind::StatusBar
+        ) || (ctrl.kind == DialogControlKind::TabControl && ctrl.h <= 48)
+    };
+    for ctrl in controls {
+        if is_bg_container(ctrl) {
+            if let Some(clipped) = clip_ctrl(ctrl, 0, ch) {
+                paint_single_control(store, hdc, ox, oy, &clipped);
+            }
+        }
+    }
     for ctrl in controls.iter().rev() {
-        if !is_chrome(ctrl.kind) {
+        if !is_bg_container(ctrl) && !is_chrome(ctrl) {
             let (min_y, max_y) = if ctrl.kind == DialogControlKind::Editor {
                 (top_inset, editor_max_y)
             } else {
@@ -1050,7 +1059,7 @@ pub fn render_win32_toplevel_surface(
         }
     }
     for ctrl in controls {
-        if is_chrome(ctrl.kind) {
+        if is_chrome(ctrl) {
             if let Some(clipped) = clip_ctrl(ctrl, 0, ch) {
                 paint_single_control(store, hdc, ox, oy, &clipped);
             }

@@ -2407,6 +2407,25 @@ impl RenderTargetState {
     }
 
     fn flush_to_wic_if_needed(&self) {
+        if self.kind == RenderTargetKind::Hwnd && !self.hwnd.is_null() {
+            let surf = self
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if surf.width > 0 && surf.height > 0 && !surf.pixels.is_empty() {
+                let is_bgra = surf.format.format != DXGI_FORMAT_R8G8B8A8_UNORM;
+                publish_hwnd_frame(
+                    self.hwnd as usize as u64,
+                    D2d1HwndFrame {
+                        width: surf.width,
+                        height: surf.height,
+                        is_bgra,
+                        pixels: surf.pixels.clone(),
+                    },
+                );
+            }
+            return;
+        }
         if self.kind != RenderTargetKind::Wic || !is_valid_mut_ptr(self.wic_bitmap) {
             return;
         }
@@ -2417,6 +2436,55 @@ impl RenderTargetState {
             .clone();
         unsafe { write_surface_to_wic_bitmap(self.wic_bitmap, &surf) };
     }
+}
+
+/// Latest rendered Direct2D `ID2D1HwndRenderTarget` surface published on `EndDraw`.
+#[derive(Clone, Debug)]
+pub struct D2d1HwndFrame {
+    pub width: u32,
+    pub height: u32,
+    pub is_bgra: bool,
+    pub pixels: Vec<u8>,
+}
+
+fn hwnd_frames() -> &'static Mutex<std::collections::HashMap<u64, D2d1HwndFrame>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, D2d1HwndFrame>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn publish_hwnd_frame(hwnd: u64, frame: D2d1HwndFrame) {
+    if hwnd == 0 {
+        return;
+    }
+    hwnd_frames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(hwnd, frame);
+}
+
+/// Returns a snapshot of the most recent Direct2D `ID2D1HwndRenderTarget` frame for `hwnd`.
+#[must_use]
+pub fn snapshot_hwnd_frame(hwnd: u64) -> Option<D2d1HwndFrame> {
+    if hwnd == 0 {
+        return None;
+    }
+    hwnd_frames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hwnd)
+        .cloned()
+}
+
+/// Removes any cached Direct2D `ID2D1HwndRenderTarget` frame for a destroyed `hwnd`.
+pub fn clear_hwnd_frame(hwnd: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    hwnd_frames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&hwnd);
 }
 
 // ---- WIC COM Interop Helpers ----

@@ -529,6 +529,14 @@ win64_abi_fn!(hle_get_theme_margins(
     S_OK
 });
 
+win64_abi_fn!(hle_enable_theme_dialog_texture(hwnd: *mut c_void, _dw_flags: u32) -> i32 {
+    record(UXTHEME_DLL, "EnableThemeDialogTexture");
+    if hwnd.is_null() {
+        return E_INVALIDARG;
+    }
+    S_OK
+});
+
 pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
     let addr: usize = match (dll, sym) {
         (DWMAPI_DLL, "DwmIsCompositionEnabled") => {
@@ -547,6 +555,9 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (UXTHEME_DLL, "GetThemeSysColor") => hle_get_theme_sys_color as *const () as usize,
         (UXTHEME_DLL, "GetThemeInt") => hle_get_theme_int as *const () as usize,
         (UXTHEME_DLL, "GetThemeMargins") => hle_get_theme_margins as *const () as usize,
+        (UXTHEME_DLL, "EnableThemeDialogTexture") => {
+            hle_enable_theme_dialog_texture as *const () as usize
+        }
         _ => return None,
     };
     Some(addr as u64)
@@ -656,6 +667,14 @@ mod tests {
         assert_eq!(
             unsafe { hle_get_theme_int(h_theme, 1, 1, 1, &mut val) },
             E_HANDLE
+        );
+        assert_eq!(
+            unsafe { hle_enable_theme_dialog_texture(ptr::null_mut(), 0x06) },
+            E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { hle_enable_theme_dialog_texture(0x1001usize as *mut c_void, 0x06) },
+            S_OK
         );
     }
 }

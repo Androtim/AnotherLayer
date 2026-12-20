@@ -2081,6 +2081,21 @@ win64_abi_fn!(hle_draw_shadow_text(
     if rect_h > 0 { est.min(rect_h) } else { est }
 });
 
+win64_abi_fn!(hle_comctl32_track_mouse_event(
+    lp_event_track: *mut super::godot_user32_batch6::TrackMouseEventData,
+) -> i32 {
+    default_os_ext().comctl_comdlg_imm.record_call(
+        COMCTL32_DLL,
+        "_TrackMouseEvent",
+        HleCallDisposition::Handled,
+    );
+    unsafe {
+        default_os_ext()
+            .godot_user32_batch6
+            .track_mouse_event(lp_event_track)
+    }
+});
+
 win64_abi_fn!(hle_comctl32_dll_get_version(pdvi: *mut DllVersionInfo) -> i32 {
     default_os_ext().comctl_comdlg_imm.record_call(
         COMCTL32_DLL,
@@ -2560,6 +2575,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (COMCTL32_DLL, "DrawShadowText") => hle_draw_shadow_text as *const () as usize,
         (COMCTL32_DLL, "DllGetVersion") => hle_comctl32_dll_get_version as *const () as usize,
+        (COMCTL32_DLL, "_TrackMouseEvent") => hle_comctl32_track_mouse_event as *const () as usize,
         // comdlg32.dll (17: 15 new + 2 upgraded)
         (COMDLG32_DLL, "GetOpenFileNameA") => hle_get_open_file_name_a as *const () as usize,
         (COMDLG32_DLL, "GetOpenFileNameW") => hle_get_open_file_name_w as *const () as usize,

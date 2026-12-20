@@ -1535,6 +1535,49 @@ cli3_abi_fn!(pub hle_crt_wtoi(s: *const u16) -> i32 {
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 });
 
+cli3_abi_fn!(pub hle_crt_wtof(s: *const u16) -> f64 {
+    let Some(raw) = (unsafe { read_wstr_bounded(s, 128) }) else {
+        return 0.0;
+    };
+    let trimmed = raw.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return 0.0;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    trimmed[..i].parse::<f64>().unwrap_or(0.0)
+});
+
 cli3_abi_fn!(pub hle_crt_dsign(x: f64) -> i32 {
     i32::from((x.to_bits() >> 63) != 0)
 });
@@ -1813,6 +1856,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             MSVCRT_DLL | UCRTBASE_DLL,
             "_wtoi"
             | "_wtoi64"
+            | "_wtof"
             | "_dsign"
             | "isupper"
             | "islower"
@@ -1918,6 +1962,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
 
         (MSVCRT_DLL | UCRTBASE_DLL, "_wtoi") => hle_crt_wtoi as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wtoi64") => hle_crt_wtoi64 as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_wtof") => hle_crt_wtof as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_dsign") => hle_crt_dsign as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "isupper") => hle_crt_isupper as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "islower") => hle_crt_islower as *const () as usize,
@@ -2106,6 +2151,13 @@ mod tests {
             assert_eq!(hle_crt_wtoi(big_pos.as_ptr()), i32::MAX);
             assert_eq!(hle_crt_wtoi(big_neg.as_ptr()), i32::MIN);
             assert_eq!(hle_crt_wtoi(ptr::null()), 0);
+            let f_w = wide_z("  -12.5e1abc");
+            assert!((hle_crt_wtof(f_w.as_ptr()) - (-125.0)).abs() < 1e-9);
+            assert_eq!(hle_crt_wtof(ptr::null()), 0.0);
+            assert_eq!(
+                lookup_win64_os_export("ucrtbase.dll", "_wtof"),
+                Some(hle_crt_wtof as *const () as usize as u64)
+            );
             assert_eq!(
                 lookup_win64_os_export("msvcrt.dll", "_wtoi"),
                 Some(hle_crt_wtoi as *const () as usize as u64)

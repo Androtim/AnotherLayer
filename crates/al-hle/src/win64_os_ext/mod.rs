@@ -863,7 +863,8 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "LoadIconMetric"
             | "LoadIconWithScaleDown"
             | "DrawShadowText"
-            | "DllGetVersion",
+            | "DllGetVersion"
+            | "_TrackMouseEvent",
         ) => Some(ImportResolution::HleImplemented),
         (
             "comdlg32.dll",
@@ -1075,6 +1076,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         (
             "uxtheme.dll",
             "SetWindowTheme"
+            | "EnableThemeDialogTexture"
             | "ShouldAppsUseDarkMode"
             | "AllowDarkModeForWindow"
             | "OpenThemeData"
