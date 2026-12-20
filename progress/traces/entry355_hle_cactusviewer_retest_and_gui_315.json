@@ -1,0 +1,558 @@
+{
+  "schema_version": 1,
+  "entry": 355,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry355-hle-cactusviewer-retest-and-gui-315",
+  "base_commit": "444bdfb",
+  "title": "M12: CactusViewer v2.3.0 Re-test, gui_apps_batch14 (28 Export Entries), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 296 -> 332",
+  "summary": "Re-tested CactusViewer.exe (Wassimulator/CactusViewer, BSD-2-Clause, v2.3.0) on base 444bdfb after Entry #345 and Entry #350: 12 of 13 D3DCompile calls now succeed (including VSMain vs_5_0 at 27,192 bytes DXBC), while call #13 (PSMain, ps_5_0) hits an al-shader gap outside Entry #355 ownership (indexed Texture2D array method call textures[0].Sample(...) at line 177 -> error X3000: method call target must be a declared resource). Added 28 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch14.rs (wired into mod.rs and symbol_table.rs), directly unblocking all missing imports on 12 candidate apps and delivering 6 crisp newly rendered visual passes (including RingScan.exe over DXGI). Visually inspected every newly captured PNG via read_file for 36 brand-new unmodified strictly permissive (MIT / Apache-2.0 / ISC) Win64 desktop GUI apps on Linux Wayland (7 DXGI + 29 WGL), advancing 296 -> 332 while strictly rejecting blank and missing-CJK-glyph captures. Confirmed zero duplicates in PRE_EMIT_HLE_CATALOG and cleaned up all temporary downloads and PNG captures before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch14.rs",
+    "progress/traces/entry355_hle_cactusviewer_retest_and_gui_315.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "cactusviewer_retest": {
+    "app": "CactusViewer.exe",
+    "repo": "https://github.com/Wassimulator/CactusViewer",
+    "version": "v2.3.0",
+    "spdx_license": "BSD-2-Clause",
+    "d3dcompile_calls_succeeded": 12,
+    "d3dcompile_calls_total": 13,
+    "resolved_from_entries_345_350": "VSMain (vs_5_0) now compiles cleanly to 27,192 bytes DXBC and hits LocalShaderCache.",
+    "remaining_blocker_outside_scope": {
+      "crate": "crates/al-shader",
+      "entry": "PSMain",
+      "target": "ps_5_0",
+      "error": "<source>(177,38): error X3000: method call target must be a declared resource",
+      "hlsl_site": "Texture2D<float4> textures[MAX_TEXTURES] : register(t1); ... textures[0].Sample(texture_sampler, input.uv)",
+      "downstream_effect": "Null output blob leads to null-pointer read SIGSEGV at CactusViewer.exe+0x21b74 (moved past prior +0x3def3 fault)."
+    }
+  },
+  "win64_exports_added": {
+    "hle_count": 28,
+    "unique_export_names": 28,
+    "symbol_table_entries_added": 28,
+    "exports": [
+      "user32.dll!GetWindowDisplayAffinity",
+      "psapi.dll!GetMappedFileNameW",
+      "shell32.dll!SHBrowseForFolderA",
+      "shell32.dll!SHGetPathFromIDListA",
+      "gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass",
+      "gdi32.dll!D3DKMTEnumAdapters2",
+      "gdi32.dll!ExcludeClipRect",
+      "kernel32.dll!GetCurrentPackageInfo",
+      "kernel32.dll!FindFirstFileNameW",
+      "kernel32.dll!FindNextFileNameW",
+      "kernel32.dll!SetProcessMitigationPolicy",
+      "kernel32.dll!ActivateActCtx",
+      "kernel32.dll!CreateActCtxW",
+      "advapi32.dll!RegDeleteKeyTransactedW",
+      "ktmw32.dll!CreateTransaction",
+      "ktmw32.dll!CommitTransaction",
+      "msi.dll!MsiGetProductInfoExW",
+      "iphlpapi.dll!GetBestRoute",
+      "iphlpapi.dll!IcmpSendEcho2",
+      "wevtapi.dll!EvtQuery",
+      "wevtapi.dll!EvtNext",
+      "wevtapi.dll!EvtRender",
+      "wevtapi.dll!EvtClose",
+      "wlanapi.dll!WlanConnect",
+      "wlanapi.dll!WlanDeleteProfile",
+      "wlanapi.dll!WlanDisconnect",
+      "wlanapi.dll!WlanRegisterNotification",
+      "wlanapi.dll!WlanSetProfile"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 296,
+  "live_rendered_gui_apps_count": 332,
+  "new_live_gui_apps_breakdown": {
+    "dxgi_d3d11_d3d12": 7,
+    "opengl_wgl": 29,
+    "total_new": 36
+  },
+  "new_live_gui_apps": [
+    {
+      "app": "patina-gui.exe",
+      "repo": "https://github.com/bfmhno3/patina",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "976x759",
+      "png_bytes": 2223344,
+      "sha256": "7c7d799733d6520908754c71c47ee2de19e8e6a7ade5138f2add39834beb563c",
+      "visual_audit": "Crisp light-teal productivity UI displaying Today/Inbox/Projects/Habits/Review sidebar, Capture a thought bar, Away status, Create default identities card, and All clear state."
+    },
+    {
+      "app": "apteka-tracker-1.5.1-windows-x64.exe",
+      "repo": "https://github.com/Nikit-04ka/apteka-tracker",
+      "version": "v1.5.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1416x859",
+      "png_bytes": 3650234,
+      "sha256": "d31b0727da2773a2653edc2eb516a54f3ed41feeaed982eaa7bf905fddd1a50c",
+      "visual_audit": "Light-theme medicine cabinet tracker showing search/filter bars, 10-flag language switcher, Medicines/Expiring/Expired/Value indicators, empty cabinet panel, Undo/Redo/Journal/Shopping list/Reports/Backups/CSV/Theme footer, and sandboxed T:\\apteka_data.json path."
+    },
+    {
+      "app": "envelist.exe",
+      "repo": "https://github.com/CrazyOldWizard/Envelist",
+      "version": "v0.7.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1032x758",
+      "png_bytes": 70133,
+      "sha256": "fa12a3ae507e91aa8190e1c64641296300ed978f7692384a1d15a21449e0be03",
+      "visual_audit": "Dark-theme Todo workspace displaying Todo/Notes/Archived/Reports sidebar, Add an entry bar, Add button, Nothing to do card, and keyboard shortcut footer."
+    },
+    {
+      "app": "hikasa-gui.exe",
+      "repo": "https://github.com/KvasFan/Hikasa",
+      "version": "v0.2.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1232x878",
+      "png_bytes": 96829,
+      "sha256": "550fbc2af5e299897c6c04f3275ec05ab95a896f21c6351c50a0684cd6678281",
+      "visual_audit": "Light-theme file and folder compare suite showing Folder Compare, Folder Sync, Text Compare, Table Compare, Text Edit, Hex Compare, Picture Compare tools, and Left/Right comparison inputs."
+    },
+    {
+      "app": "gitmon.exe",
+      "repo": "https://github.com/ianchitdas/Gitmon",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1012x838",
+      "png_bytes": 2545264,
+      "sha256": "3c6da75c8aa3c664dbad36287684dae454672a88281d37ef7b77c00db24902f4",
+      "visual_audit": "Pixel-art egg companion UI with Night/Blossom/Cream/Mint theme picker, SFX: ON toggle, HATCH / LOAD action, and octocat/torvalds/rust-lang demo shortcuts."
+    },
+    {
+      "app": "viewlume.exe",
+      "repo": "https://github.com/vaniley/viewlume",
+      "version": "v0.3.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "8e01e3cee59e15c69fb3f43c781b04e80a4e2fe45e1d4be13a0f600925d4da6a",
+      "visual_audit": "Minimal dark image viewer rendering centered Open an image or drop it here prompt."
+    },
+    {
+      "app": "ytd-gui-x86_64-pc-windows-msvc.exe",
+      "repo": "https://github.com/danted4/ytd",
+      "version": "v4.1.12",
+      "spdx_license": "ISC",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1012x758",
+      "png_bytes": 2302289,
+      "sha256": "f4c2043d482f48bbd175dc85367d86c5a5defde83d726ecbaec5e041623d5c89",
+      "visual_audit": "Dark-rose media downloader UI displaying sandboxed C:\\Users\\AnotherLayer\\Downloads\\ytd path and expected offline DNS sandbox notice (os error 10065)."
+    },
+    {
+      "app": "studio-ia-windows-x64.exe",
+      "repo": "https://github.com/7cf7231322/iastudio",
+      "version": "v0.1.8",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1320x720",
+      "png_bytes": 2852203,
+      "sha256": "28e68c8b6c1d43d97679091048c44cc6b712652d0ffabf847c1edb1f0d882a3b",
+      "visual_audit": "Light-theme Studio IA workspace showing French menus, Explorateur panel, Build with Agent center view, Chat/Historique/Taches sidebar, and prompt composer bar."
+    },
+    {
+      "app": "c2hex.exe",
+      "repo": "https://github.com/Avijit-1234/c2hex",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "632x528",
+      "png_bytes": 1001759,
+      "sha256": "0a670e1ed476db0b7a54e3acaf6cb3d7b62443246756df8e767321d509329f92",
+      "visual_audit": "Light-theme 8051 C to HEX converter displaying Compiler/SDCC Manager/Settings tabs, Drag & Drop .c file box, Syntax dropdown, COMPILE TO HEX button, and SDCC Not Installed notice."
+    },
+    {
+      "app": "netscout.exe",
+      "repo": "https://github.com/bigdahaut/netscout",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1172x778",
+      "png_bytes": 2736499,
+      "sha256": "0abd4453b08f2317c70f5fbea35a99965bbae7969dbe1a311a25e53bc1e727b7",
+      "visual_audit": "Dark-theme LAN scanner displaying IP range input (192.168.1.0/24), Scan Network button, filter tabs, and Unprivileged Mode status indicator."
+    },
+    {
+      "app": "odyssey-ctl-gui.exe",
+      "repo": "https://github.com/deddroid/odyssey-ctl",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1032x758",
+      "png_bytes": 2347769,
+      "sha256": "27ac9defe649769eae22f2565d2f61ec9004d30e68818084b50e5a3193f85eac",
+      "visual_audit": "Warm light-theme Samsung Odyssey monitor control panel showing Presets/Picture/Lighting/Inputs/Monitor/Settings sidebar and brightness/contrast/sharpness/color balance controls."
+    },
+    {
+      "app": "DeviceViewer.exe",
+      "repo": "https://github.com/dieraun/Device-Viewer",
+      "version": "v1.5.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "08c8881559746de4644f7b34e609a37953a618df0bf0efe342594d1bf0e7d28b",
+      "visual_audit": "Light-theme hardware inspector displaying Overview/Performance/Graphics/Hardware/Snapshots/Settings sidebar, CPU readout, sandboxed 4.00 GiB / 16.00 GiB memory bars, and x86_64 architecture row."
+    },
+    {
+      "app": "dogit.exe",
+      "repo": "https://github.com/Doolooper/DoGit",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "129c0d7e382bf3e157789a710323d721bb61b7a3576a93fc264a72b0c01956df",
+      "visual_audit": "Light-theme Git client displaying Open a repository toolbar, centered Repositories modal, and Add/search controls."
+    },
+    {
+      "app": "spm-studio.exe",
+      "repo": "https://github.com/D-Schmidt-Rees/SPM-Studio",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1512x1018",
+      "png_bytes": 4619084,
+      "sha256": "abff48ab8774d659966f5142a37ab6ba9153f7d5b8b4202b3a33f75bff467466",
+      "visual_audit": "Dark-theme OWON SPM power supply studio showing top header bar, Noch kein Gerat eingerichtet empty state, Add device and Demo mode buttons."
+    },
+    {
+      "app": "tabuleiro-de-cartas-demo.exe",
+      "repo": "https://github.com/GuilhermefmLopes/tabuleiro-de-cartas-demo",
+      "version": "v1.0.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "656x471",
+      "png_bytes": 927537,
+      "sha256": "6a3938735b4a2db3b7e476aaa6f9a582de0a2b901332d386e3aabaad937b8bb4",
+      "visual_audit": "Warm cream card layout utility rendering three crisp centered Portuguese menu options (Tabuleiro de 3 Cartas, Tabuleiro de 5 Cartas, Perguntas e Palavras)."
+    },
+    {
+      "app": "RustImageStudio.exe",
+      "repo": "https://github.com/hid276/rust-image-studio",
+      "version": "v1.2.7",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1512x998",
+      "png_bytes": 428948,
+      "sha256": "bea5e115cfeb9b9ffff52bd8c94c3a5a7d463c430a39cd7b5457039596f73680",
+      "visual_audit": "Dark-purple Rust Image Studio UI displaying Text/Variation/Edit/Inpaint/Expand tabs, prompt/aspect/seed sidebars, first-run setup panel with expected offline notices (os error 10065), and Gallery panel."
+    },
+    {
+      "app": "fancontrol-rs.exe",
+      "repo": "https://github.com/Leyukaka/fancontrol-rs",
+      "version": "v0.7.6",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1280x720",
+      "png_bytes": 2765798,
+      "sha256": "cdcf2ecc4f677c61956a7ef4c0f1d6280fe70fd3ec5984d2ec861c29c62ea614",
+      "visual_audit": "Dark-theme fan control dashboard showing Activity, Processes list, Fan speed control notice modal, and Quiet fan curve graph (20C-100C)."
+    },
+    {
+      "app": "UARTBuddy.exe",
+      "repo": "https://github.com/llinzzi/UARTBuddy",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1152x838",
+      "png_bytes": 2897254,
+      "sha256": "931e2e715580a716668ccabef534b48c18ef031d0e0bb4287efc0381b5c4d98b",
+      "visual_audit": "Light-theme multi-device serial workspace displaying Monitor/Firmware/Video/MCP tabs, Clear/Copy/Text/HEX/Live/History toolbar, and Ports GUID notice dialog."
+    },
+    {
+      "app": "fastdiff-gui.exe",
+      "repo": "https://github.com/luisblanco93/fastdiff",
+      "version": "v1.5.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1132x798",
+      "png_bytes": 2711079,
+      "sha256": "038c39ce9edd2580e3b2ee4f4f2d2110ab476fdb0e78086acbcfebf7a33b0e9e",
+      "visual_audit": "Dark-theme diff workspace showing repo tab, Search diff, All/Unstaged/Staged/Unpushed tabs, Side by side / Unified toggle, and expected Git unavailable notice."
+    },
+    {
+      "app": "qiff.exe",
+      "repo": "https://github.com/mauroartizzu/qiff",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1532x1038",
+      "png_bytes": 4772114,
+      "sha256": "34ad0a6aa8597c6a1d50b14a8448d070cd2550ae2a7860045ff50bb57cf02459",
+      "visual_audit": "Dark-theme 4-way code diff tool displaying side-by-side syntax-highlighted panes (Original, Feature branch, Review candidate, Release build), inline change badges, and Changes sidebar."
+    },
+    {
+      "app": "Entia/Entia.exe",
+      "repo": "https://github.com/Moonlight-Flr/Entia",
+      "version": "v1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1296x759",
+      "png_bytes": 2952044,
+      "sha256": "411887c5bc6ec441a5faeb9249cc436b44736dc4d1f21faa1ad9aadb221b631c",
+      "visual_audit": "Light-theme ER diagram editor showing Archivo/Inicio/Opciones/Ayuda menus, ribbon toolbar, Simbolos palette (Entidad, Relacion, Atributo, connections), and blank canvas."
+    },
+    {
+      "app": "freeterm.exe",
+      "repo": "https://github.com/P4nD0c/FreeTerm",
+      "version": "RELEASE",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1508x956",
+      "png_bytes": 4326298,
+      "sha256": "42bc6afa89a4cfcdcbaabde249bb82d18adab7b8e1477af0fa5f2495bf2db1fc",
+      "visual_audit": "Dark-theme SSH/SFTP terminal manager showing Hosts/Keys/Tunnels/Snippets/Known Hosts/Logs sidebar, Quick connect bar, and Add your first server onboarding form."
+    },
+    {
+      "app": "tgg.exe",
+      "repo": "https://github.com/patakuti/tiny-git-graph",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "816x639",
+      "png_bytes": 1565094,
+      "sha256": "18b3606f95d30922b4482d3ff73942aacbf5163243ea59ef637e218798199b8f",
+      "visual_audit": "Dark-theme Git graph viewer displaying Open repository dialog referencing AppData\\Roaming\\tgg\\config\\config.toml and expected git not found notice."
+    },
+    {
+      "app": "foundations-map-windows-x86_64.exe",
+      "repo": "https://github.com/p-o-d/foundations-map",
+      "version": "v0.7.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1432x978",
+      "png_bytes": 127968,
+      "sha256": "d35af4b8a6081dca9d10fca465aec8785bfbe6832715d3ecbcc2d5b01b851b0e",
+      "visual_audit": "Dark-blue sector map explorer showing 2D Map / 3D Sector tabs, search bar, and directory selector modal saving to C:\\Users\\AnotherLayer\\AppData\\Roaming\\foundations-map\\settings.json."
+    },
+    {
+      "app": "diskmosaic.exe",
+      "repo": "https://github.com/RichardMcQuiston01/zig-disk-analyzer",
+      "version": "v0.3.4",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1216x799",
+      "png_bytes": 2915839,
+      "sha256": "da9f7da70ce4122dc9acfaa134cbacf2562b2c210e6a0db6991b440b27e63a00",
+      "visual_audit": "Dark-theme DiskMosaic utility displaying sandboxed C:\\, D:\\, and T:\\ drive cards plus Installed Apps, Duplicate Finder, and File Manager tool tiles."
+    },
+    {
+      "app": "rooste-ssh.exe",
+      "repo": "https://github.com/rooste-ssh/rooste-ssh",
+      "version": "v0.6.1",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "992x698",
+      "png_bytes": 60962,
+      "sha256": "38f11ebc7341ce2e1987fde1b653d13dd76828ff20215aa387bb72c8d02e7576",
+      "visual_audit": "Dark-theme Rooste SSH client displaying Session/Tab/Tools/View/Help menus, Sessions sidebar, Host/Port/User/Password/Key file form, and Connect button."
+    },
+    {
+      "app": "zapros.exe",
+      "repo": "https://github.com/sendement/zapros",
+      "version": "v0.45.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1432x978",
+      "png_bytes": 4202854,
+      "sha256": "c07126da63b474503f00430eef925eac3bb59749b5e0e9740dcfedf49faaa1db",
+      "visual_audit": "Light-theme Russian SQL client displaying Main query tab, connection toolbar, editor pane, Schema sidebar, and Messages/Output panel."
+    },
+    {
+      "app": "lumadisk.exe",
+      "repo": "https://github.com/unrealumanga/lumadisk",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "7cfbaacd09d4fba481bcdeee3afebf11c9f61d75441be103e3fbfa7bc6d1f2ec",
+      "visual_audit": "Dark-theme LUMA DISK analyzer showing Heatmap/Largest files/Duplicates views, filter sidebar, sandboxed C:\\Users\\AnotherLayer path bar, and Choose folder prompt."
+    },
+    {
+      "app": "justquery.exe",
+      "repo": "https://github.com/votinvv/justquery",
+      "version": "v0.13.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1920x1080",
+      "png_bytes": 92770,
+      "sha256": "7aab36737812657d6212d016d5249e812ca7e7698b2c1cb28571a682d633aecd",
+      "visual_audit": "Light-theme SQL query workspace rendering top toolbar icons, centered Ctrl+N / Ctrl+O prompt, and 0.13.0 footer."
+    },
+    {
+      "app": "SpaceForge.exe",
+      "repo": "https://github.com/zheerkhalid/spaceforge",
+      "version": "v1.1.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x878",
+      "png_bytes": 3457014,
+      "sha256": "aa8e0cf58d9eb09bfd79d9f47ab89952622c13346fbbcc10a31a8e9daf05392a",
+      "visual_audit": "Dark-purple SpaceForge disk analyzer displaying sidebar navigation and sandboxed C:, D:, and T: drive cards (128 GB used of 256 GB, 128 GB free)."
+    },
+    {
+      "app": "RingScan.exe",
+      "repo": "https://github.com/dimanester/ringscan",
+      "version": "v0.1.1",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1312x878",
+      "png_bytes": 127759,
+      "sha256": "133fbfebaa90b45e7834eab4fdcfc96b61b78f57732bd2619b082d6f71ba6b35",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (FindFirstFileNameW, FindNextFileNameW). Crisp light-theme RingScan sunburst chart displaying sandboxed C:\\, D:\\, and T:\\ drives (128 GB free of 256 GB each, 384 GB free total)."
+    },
+    {
+      "app": "TextOrbitCompare.exe",
+      "repo": "https://github.com/sofoste93/Text-Content-Comparison-App",
+      "version": "v2.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1456x979",
+      "png_bytes": 4277644,
+      "sha256": "aecd228f80c11a5dcb334ff4db233a9e92b0eae40fc326bf984d81304b332d05",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (SHBrowseForFolderA, SHGetPathFromIDListA). Dark sci-fi Text Orbit comparison console displaying Open left/Open right/Swap/Compare/Export/Clear actions, A ORIGINAL/B REVISED editors, and COMPARISON STREAM panel."
+    },
+    {
+      "app": "heft.exe",
+      "repo": "https://github.com/gjnail/heft",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1392x938",
+      "png_bytes": 3918389,
+      "sha256": "9827ceaf4e848580dc8e1aa4b0560338bef13e52b5c021bd461dfb807b81d987",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (D3DKMTEnumAdapters2). Light-theme Heft disk usage dashboard displaying Home folder plus sandboxed C:\\, D:\\, and T:\\ drive cards (128 GB free of 256 GB, 50% used) and cleanup/startup/uninstall actions."
+    },
+    {
+      "app": "spacewiz.exe",
+      "repo": "https://github.com/BatchRouter/SpaceWiz",
+      "version": "v0.6.4",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1272x878",
+      "png_bytes": 3351649,
+      "sha256": "f2f359eba79f810f6505e14177248e6320df5c69a6115f35b4b2fe25aedeae4b",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (MsiGetProductInfoExW). Dark-theme SpaceWiz Explorer showing sandboxed C:\\, D:\\, and T:\\ drive cards (128.0 GiB free) and Add network location control."
+    },
+    {
+      "app": "hexsight-v0.1.7-windows-x64.exe",
+      "repo": "https://github.com/bard58/hexsight",
+      "version": "v0.1.7",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "300x429",
+      "png_bytes": 386622,
+      "sha256": "c9e8f7788e5a3d2236f0e4ffd61697a48e893bd2d7ea7e257d8035e59b4f8dc9",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (GetWindowDisplayAffinity). Compact dark overlay helper window rendering title bar, offline notice, Try again and Language settings buttons."
+    },
+    {
+      "app": "openspot-gui.exe",
+      "repo": "https://github.com/hanzlahabib/openspot",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1196x799",
+      "png_bytes": 2867894,
+      "sha256": "ff0a551363ae980aabbc4d7a568635b215a495b9402d2c15b78021cc45a9e967",
+      "visual_audit": "Unblocked by Entry #355 gui_apps_batch14 (WlanConnect/DeleteProfile/Disconnect/RegisterNotification/SetProfile). Clean minimal light-theme screen reporting no wireless adapters found and suggesting --fake demo mode."
+    }
+  ],
+  "rejected_or_excluded_captures": [
+    {
+      "app": "adb-on",
+      "repo": "https://github.com/cj-tinygem/adb-on",
+      "reason": "Solid black blank WGL frame; rejected."
+    },
+    {
+      "app": "pyatorka.exe",
+      "repo": "https://github.com/Rafych/pyatorka",
+      "reason": "Solid black blank WGL frame at swap=1; rejected."
+    },
+    {
+      "app": "crustgit.exe",
+      "repo": "https://github.com/o-sho/crustgit",
+      "reason": "GDI dialog rendered icon and blue buttons without text glyphs; rejected."
+    },
+    {
+      "app": "LanSync.exe",
+      "repo": "https://github.com/teasai/LanSync",
+      "reason": "Full WGL layout rendered but CJK labels displayed missing-font tofu boxes; excluded from count."
+    },
+    {
+      "app": "DiskIntel.exe",
+      "repo": "https://github.com/Vertin-lichen/diskintel",
+      "reason": "Full WGL layout rendered but CJK labels displayed missing-font tofu boxes; excluded from count."
+    },
+    {
+      "app": "ModelHarbor-v0.1.8.exe",
+      "repo": "https://github.com/Zomcxj/ModelHarbor",
+      "reason": "Full WGL layout rendered but CJK labels displayed missing-font tofu boxes; excluded from count."
+    },
+    {
+      "app": "diskroot.exe",
+      "repo": "https://github.com/JayD108/DiskRoot",
+      "reason": "Unblocked by gui_apps_batch14 and rendered full WGL layout, but CJK labels displayed missing-font tofu boxes; excluded from count."
+    },
+    {
+      "app": "vc-gui.exe",
+      "repo": "https://github.com/shirohata/vc-rs",
+      "reason": "Unblocked by gui_apps_batch14, but rendered small corner language dialog with tofu boxes over black background; excluded from count."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "area": "crates/al-shader indexed Texture2D array method calls",
+      "detail": "CactusViewer.exe PSMain fails at textures[0].Sample(texture_sampler, input.uv) with error X3000: method call target must be a declared resource."
+    },
+    {
+      "area": "crates/al-shader f16tof32 intrinsic",
+      "detail": "Multiple iced/wgpu DX12 apps (including MTX3000/notatnik and mickegris/winrmpc) fail in iced_wgpu.quad.gradient.shader with error X3004: undeclared identifier or unsupported intrinsic f16tof32."
+    },
+    {
+      "area": "crates/al-hle cli_batch14_ext::lookup_export __std_terminate",
+      "detail": "cli_batch14_ext::classify_export lists vcruntime140.dll!__std_terminate as HleImplemented while lookup_export delegates it to symbol_table.rs, causing --inspect-only to report it unresolved for pector.exe and download_craft.exe."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch14::tests::entry355_lookup_covers_all_batch14_exports",
+    "win64_os_ext::gui_apps_batch14::tests::entry355_batch14_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 795,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 848,
+    "wsl_total_failed": 0,
+    "wsl_pre_emit_hle_catalog_duplicate_guard": "PASS (1 passed, 0 failed)",
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}
