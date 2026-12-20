@@ -22077,6 +22077,17 @@ pub(super) fn run_native_linux64(
     if let Some(max_f) = config.max_present_frames {
         d3d12_com.set_auto_close_after_presents(Some(max_f.max(1)));
     }
+    struct WglCaptureResetGuard;
+    impl Drop for WglCaptureResetGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::wgl_linux_bridge::reset_capture_and_auto_close();
+        }
+    }
+    al_hle::win64_os_ext::wgl_linux_bridge::configure_capture_and_auto_close(
+        config.capture_present_png.clone(),
+        config.max_present_frames,
+    );
+    let _wgl_capture_guard = WglCaptureResetGuard;
 
     let input_runtime = Arc::new(InputRuntime::new());
     let audio_input_com = AudioInputComBridge::new(recorder.clone(), Arc::clone(&input_runtime));
@@ -22941,7 +22952,20 @@ pub(super) fn run_native_linux64(
     let total_com_presents = env.d3d12_com.total_present_count();
     let live_com_objects_leaked = env.d3d12_com.leaked_com_object_count();
     let cap_res = if let Some(ref png_path) = config.capture_present_png {
-        capture_present_png(&env.d3d12_com, png_path)
+        if total_com_presents == 0 {
+            if let Some((w, h, non_black)) =
+                al_hle::win64_os_ext::wgl_linux_bridge::last_captured_frame()
+            {
+                let sha = std::fs::read(png_path)
+                    .ok()
+                    .map(|bytes| al_core::sha256_hex(&bytes));
+                Ok((Some((w, h)), non_black as usize, sha))
+            } else {
+                capture_present_png(&env.d3d12_com, png_path)
+            }
+        } else {
+            capture_present_png(&env.d3d12_com, png_path)
+        }
     } else {
         Ok((None, 0, None))
     };
