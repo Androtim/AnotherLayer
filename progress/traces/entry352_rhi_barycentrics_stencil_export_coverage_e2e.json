@@ -1,0 +1,86 @@
+{
+  "entry": 352,
+  "milestone": "Phase 2",
+  "title": "Wire VK_KHR_fragment_shader_barycentric, VK_EXT_shader_stencil_export, logicOp, and shaderStorageImageMultisample in al-rhi, and add live GPU E2E tests for interpolation modes, EvaluateAttribute*, MSAA 4x SV_SampleIndex/SV_Coverage, SV_Barycentrics, SV_DepthGreaterEqual, and SV_StencilRef",
+  "branch": "entry352-rhi-barycentrics-stencil-export-coverage-e2e",
+  "base_commit": "99ab86b",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry352_rhi_barycentrics_stencil_export_coverage_e2e.json"
+  ],
+  "vulkan_feature_audit": {
+    "already_wired": [
+      "sampleRateShading (VkPhysicalDeviceFeatures index 6, VulkanDevice::supports_sample_rate_shading)",
+      "independentBlend (VkPhysicalDeviceFeatures index 3, VulkanDevice::supports_independent_blend)"
+    ],
+    "newly_wired": [
+      "logicOp (VkPhysicalDeviceFeatures index 8, VulkanDevice::supports_logic_op)",
+      "shaderStorageImageMultisample (VkPhysicalDeviceFeatures index 30, VulkanDevice::supports_shader_storage_image_multisample)",
+      "VK_KHR_fragment_shader_barycentric (VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR, sType 1000203000, size 24, offset 16, VulkanDevice::supports_fragment_shader_barycentric)",
+      "VK_EXT_shader_stencil_export (device extension, VulkanDevice::supports_shader_stencil_export)"
+    ],
+    "abi_assertions_added": [
+      "VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR == 1_000_203_000",
+      "size_of::<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR>() == 24",
+      "offset_of!(VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR, fragment_shader_barycentric) == 16"
+    ]
+  },
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry352_barycentrics_coverage_interp_e2e.rs",
+    "shader_pipeline": "HLSL -> SM5 DXBC -> SPIR-V -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv",
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "capabilities": {
+        "barycentric": true,
+        "stencilExport": false,
+        "sampleRateShading": true,
+        "independentBlend": true,
+        "logicOp": true,
+        "storageImgMsaa": true
+      },
+      "results": {
+        "hlsl_interp_modes_and_evaluate_attribute_gpu_e2e": "PASS: left=[2, 34, 51, 255] mid=[10, 129, 51, 255] right=[23, 225, 51, 255] eval=[127, 112, 239, 255]",
+        "hlsl_msaa4x_sample_index_and_coverage_mask_gpu_e2e": "PASS: b0=[0, 0, 0, 255] b1=[64, 0, 0, 255] b2=[64, 0, 64, 255] b3=[64, 64, 64, 255] b4=[127, 127, 64, 255]",
+        "hlsl_barycentrics_depth_ge_and_stencil_ref_gpu_e2e": "PASS: bary c0=[219, 18, 18, 255] c1=[16, 221, 18, 255] c2=[16, 18, 221, 255] inner=[112, 74, 70, 255]; depth_ge left=[0, 255, 0, 255] right=[255, 0, 0, 255]; SV_StencilRef skipped (VK_EXT_shader_stencil_export unsupported on Windows NVIDIA Vulkan)"
+      }
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "capabilities": {
+        "barycentric": false,
+        "stencilExport": true,
+        "sampleRateShading": true,
+        "independentBlend": true,
+        "logicOp": true,
+        "storageImgMsaa": true
+      },
+      "results": {
+        "hlsl_interp_modes_and_evaluate_attribute_gpu_e2e": "PASS: left=[2, 34, 51, 255] mid=[10, 129, 51, 255] right=[23, 225, 51, 255] eval=[128, 112, 239, 255]",
+        "hlsl_msaa4x_sample_index_and_coverage_mask_gpu_e2e": "PASS: b0=[0, 0, 0, 255] b1=[64, 0, 0, 255] b2=[64, 0, 64, 255] b3=[64, 64, 64, 255] b4=[128, 128, 64, 255]",
+        "hlsl_barycentrics_depth_ge_and_stencil_ref_gpu_e2e": "PASS: stencil_export s0=[255, 0, 0, 255] s1=[0, 255, 0, 255] s2=[0, 0, 255, 255]; depth_ge left=[0, 255, 0, 255] right=[255, 0, 0, 255]; SV_Barycentrics skipped (VK_KHR_fragment_shader_barycentric unsupported on llvmpipe 21.1.8)"
+      }
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 29,
+      "passed": 406,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry352_test": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-rhi",
+      "wsl cargo +1.98.1 test -p al-rhi --test entry352_barycentrics_coverage_interp_e2e -- --nocapture",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Combined RTX 4060 Ti and Mesa Lavapipe coverage exercises 100% of Entry #348/#352 optional extensions (VK_KHR_fragment_shader_barycentric on RTX 4060 Ti, VK_EXT_shader_stencil_export on Lavapipe)."
+  }
+}

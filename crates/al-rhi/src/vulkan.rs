@@ -219,6 +219,9 @@ pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT: u32 = 2;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthClipEnableFeaturesEXT.html
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: u32 =
     1_000_102_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: u32 =
+    1_000_203_000;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationDepthClipStateCreateInfoEXT.html
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT: u32 =
     1_000_102_001;
@@ -832,12 +835,21 @@ pub(crate) struct VkPhysicalDeviceDepthStencilResolveProperties {
     pub(crate) independent_resolve: VkBool32,
 }
 
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) fragment_shader_barycentric: VkBool32,
+}
+
 const _: () = assert!(size_of::<VkPipelineTessellationStateCreateInfo>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>() == 32);
 const _: () = assert!(size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>() == 56);
 const _: () = assert!(size_of::<VkPhysicalDeviceDepthClipEnableFeaturesEXT>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationDepthClipStateCreateInfoEXT>() == 24);
 const _: () = assert!(size_of::<VkPhysicalDeviceDepthStencilResolveProperties>() == 32);
+const _: () = assert!(size_of::<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR>() == 24);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
@@ -1887,6 +1899,10 @@ pub struct VulkanAdapterInfo {
     pub depth_clip_enable: bool,
     pub fill_mode_non_solid: bool,
     pub sample_rate_shading: bool,
+    pub logic_op: bool,
+    pub shader_storage_image_multisample: bool,
+    pub fragment_shader_barycentric: bool,
+    pub shader_stencil_export: bool,
     pub supported_depth_resolve_modes: u32,
     pub supported_stencil_resolve_modes: u32,
     pub depth_stencil_independent_resolve_none: bool,
@@ -2178,8 +2194,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut bary_feats: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR = unsafe { zeroed() };
+    bary_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+
     let mut depth_clip_feats: VkPhysicalDeviceDepthClipEnableFeaturesEXT = unsafe { zeroed() };
     depth_clip_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+    depth_clip_feats.p_next = (&raw mut bary_feats).cast();
 
     let mut deriv_feats: VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR = unsafe { zeroed() };
     deriv_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
@@ -2339,6 +2359,11 @@ pub(crate) fn inspect_physical_device(
         has_ext("VK_EXT_depth_clip_enable") && depth_clip_feats.depth_clip_enable == VK_TRUE;
     let fill_mode_non_solid = feats2.features.features[13] == VK_TRUE;
     let sample_rate_shading = feats2.features.features[6] == VK_TRUE;
+    let logic_op = feats2.features.features[8] == VK_TRUE;
+    let shader_storage_image_multisample = feats2.features.features[30] == VK_TRUE;
+    let fragment_shader_barycentric = has_ext("VK_KHR_fragment_shader_barycentric")
+        && bary_feats.fragment_shader_barycentric == VK_TRUE;
+    let shader_stencil_export = has_ext("VK_EXT_shader_stencil_export");
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
     let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
@@ -2554,6 +2579,10 @@ pub(crate) fn inspect_physical_device(
         depth_clip_enable,
         fill_mode_non_solid,
         sample_rate_shading,
+        logic_op,
+        shader_storage_image_multisample,
+        fragment_shader_barycentric,
+        shader_stencil_export,
         supported_depth_resolve_modes: ds_resolve_props.supported_depth_resolve_modes,
         supported_stencil_resolve_modes: ds_resolve_props.supported_stencil_resolve_modes,
         depth_stencil_independent_resolve_none: ds_resolve_props.independent_resolve_none
@@ -2772,6 +2801,10 @@ pub struct VulkanDevice {
     depth_clip_enable_enabled: bool,
     fill_mode_non_solid_enabled: bool,
     sample_rate_shading_enabled: bool,
+    logic_op_enabled: bool,
+    shader_storage_image_multisample_enabled: bool,
+    fragment_shader_barycentric_enabled: bool,
+    shader_stencil_export_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -2886,6 +2919,10 @@ struct InitializedDevice {
     depth_clip_enable_enabled: bool,
     fill_mode_non_solid_enabled: bool,
     sample_rate_shading_enabled: bool,
+    logic_op_enabled: bool,
+    shader_storage_image_multisample_enabled: bool,
+    fragment_shader_barycentric_enabled: bool,
+    shader_stencil_export_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -3066,6 +3103,10 @@ impl VulkanDevice {
             depth_clip_enable_enabled,
             fill_mode_non_solid_enabled,
             sample_rate_shading_enabled,
+            logic_op_enabled,
+            shader_storage_image_multisample_enabled,
+            fragment_shader_barycentric_enabled,
+            shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3167,6 +3208,10 @@ impl VulkanDevice {
             depth_clip_enable_enabled,
             fill_mode_non_solid_enabled,
             sample_rate_shading_enabled,
+            logic_op_enabled,
+            shader_storage_image_multisample_enabled,
+            fragment_shader_barycentric_enabled,
+            shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3325,6 +3370,19 @@ impl VulkanDevice {
             depth_clip_enable_chain.depth_clip_enable = VK_TRUE;
             ext_names.push(c"VK_EXT_depth_clip_enable".as_ptr().cast());
         }
+        let mut bary_enable: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR =
+            unsafe { zeroed() };
+        bary_enable.s_type =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+        let fragment_shader_barycentric_enabled = adapter_info.fragment_shader_barycentric;
+        if fragment_shader_barycentric_enabled {
+            bary_enable.fragment_shader_barycentric = VK_TRUE;
+            ext_names.push(c"VK_KHR_fragment_shader_barycentric".as_ptr().cast());
+        }
+        let shader_stencil_export_enabled = adapter_info.shader_stencil_export;
+        if shader_stencil_export_enabled {
+            ext_names.push(c"VK_EXT_shader_stencil_export".as_ptr().cast());
+        }
 
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -3399,6 +3457,10 @@ impl VulkanDevice {
         if depth_clip_enable_enabled {
             depth_clip_enable_chain.p_next = vk13_next;
             vk13_next = (&raw mut depth_clip_enable_chain).cast();
+        }
+        if fragment_shader_barycentric_enabled {
+            bary_enable.p_next = vk13_next;
+            vk13_next = (&raw mut bary_enable).cast();
         }
         if compute_deriv_enabled {
             deriv_enable.p_next = vk13_next;
@@ -3551,6 +3613,7 @@ impl VulkanDevice {
             5,  // tessellationShader
             6,  // sampleRateShading
             7,  // dualSrcBlend
+            8,  // logicOp
             9,  // multiDrawIndirect
             10, // drawIndirectFirstInstance
             11, // depthClamp
@@ -3567,6 +3630,7 @@ impl VulkanDevice {
             26, // fragmentStoresAndAtomics
             28, // shaderImageGatherExtended
             29, // shaderStorageImageExtendedFormats
+            30, // shaderStorageImageMultisample
             31, // shaderStorageImageReadWithoutFormat
             32, // shaderStorageImageWriteWithoutFormat
             33, // shaderUniformBufferArrayDynamicIndexing
@@ -3596,6 +3660,8 @@ impl VulkanDevice {
         let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
         let fill_mode_non_solid_enabled = feats2_enable.features.features[13] != 0;
         let sample_rate_shading_enabled = feats2_enable.features.features[6] != 0;
+        let logic_op_enabled = feats2_enable.features.features[8] != 0;
+        let shader_storage_image_multisample_enabled = feats2_enable.features.features[30] != 0;
         let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
         let shader_int16_enabled = feats2_enable.features.features[41] != 0;
@@ -3744,6 +3810,10 @@ impl VulkanDevice {
             depth_clip_enable_enabled,
             fill_mode_non_solid_enabled,
             sample_rate_shading_enabled,
+            logic_op_enabled,
+            shader_storage_image_multisample_enabled,
+            fragment_shader_barycentric_enabled,
+            shader_stencil_export_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3902,6 +3972,26 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_sample_rate_shading(&self) -> bool {
         self.sample_rate_shading_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_logic_op(&self) -> bool {
+        self.logic_op_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_storage_image_multisample(&self) -> bool {
+        self.shader_storage_image_multisample_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_fragment_shader_barycentric(&self) -> bool {
+        self.fragment_shader_barycentric_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_stencil_export(&self) -> bool {
+        self.shader_stencil_export_enabled
     }
 
     #[must_use]
@@ -6696,6 +6786,21 @@ mod vk14_abi_audit_tests {
         assert_eq!(VK_RESOLVE_MODE_AVERAGE_BIT, 2);
         assert_eq!(VK_RESOLVE_MODE_MIN_BIT, 4);
         assert_eq!(VK_RESOLVE_MODE_MAX_BIT, 8);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+            1_000_203_000
+        );
+        assert_eq!(
+            size_of::<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR>(),
+            24
+        );
+        assert_eq!(
+            offset_of!(
+                VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+                fragment_shader_barycentric
+            ),
+            16
+        );
         assert_eq!(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
             23
