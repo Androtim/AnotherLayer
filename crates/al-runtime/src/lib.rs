@@ -7,6 +7,7 @@
 
 pub mod binder;
 pub mod d3d12_com_boot;
+pub mod diagnostics;
 pub mod dxgi_window_boot;
 pub mod e2e_pipeline;
 pub mod export_forwarder;
@@ -37,6 +38,11 @@ pub use binder::{
 };
 pub use d3d12_com_boot::{
     build_d3d12_com_guest_pe64, run_d3d12_com_pipeline, D3d12ComReport, D3d12ComRunOutput,
+};
+pub use diagnostics::{
+    access_kind_label, dedupe_sorted_symbols, linux_signal_name, path_has_parent_traversal,
+    pe_arch_diagnostic, redact_and_sanitize_diagnostic, validate_cli_path, validate_plugin_id_arg,
+    win64_exception_name, GuestFaultDiagnostic, MissingImportSummary, PdataFunctionRange,
 };
 pub use dxgi_window_boot::{
     run_dxgi_window_self_test, DxgiWindowSelfTestOutput, DxgiWindowSelfTestReport,

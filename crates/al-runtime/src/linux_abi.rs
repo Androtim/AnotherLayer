@@ -22,7 +22,9 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SYS_ARCH_PRCTL: i64 = 158;
@@ -1443,6 +1445,59 @@ pub fn register_guest_unhandled_filter(filter: usize) -> usize {
     GUEST_UEF_FILTER.swap(filter, Ordering::AcqRel)
 }
 
+/// Snapshot of the first unhandled guest CPU fault captured inside `guest_signal_handler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawUnhandledFault {
+    pub signal: i32,
+    pub exception_code: u32,
+    pub tid: i64,
+    pub rip: u64,
+    pub fault_addr: u64,
+    pub access_type: Option<u64>,
+    pub rsp: u64,
+    pub rbp: u64,
+}
+
+static LAST_FAULT_RECORDED: AtomicBool = AtomicBool::new(false);
+static LAST_FAULT_SIG: AtomicI32 = AtomicI32::new(0);
+static LAST_FAULT_CODE: AtomicU32 = AtomicU32::new(0);
+static LAST_FAULT_TID: AtomicI64 = AtomicI64::new(0);
+static LAST_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT_ACCESS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_FAULT_RSP: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT_RBP: AtomicU64 = AtomicU64::new(0);
+
+/// Clears any previously captured unhandled guest CPU fault snapshot.
+pub fn clear_last_unhandled_fault() {
+    LAST_FAULT_RECORDED.store(false, Ordering::Release);
+}
+
+/// Returns and clears the first unhandled guest CPU fault captured since the last reset.
+#[must_use]
+pub fn take_last_unhandled_fault() -> Option<RawUnhandledFault> {
+    if !LAST_FAULT_RECORDED.load(Ordering::Acquire) {
+        return None;
+    }
+    let raw_access = LAST_FAULT_ACCESS.load(Ordering::Acquire);
+    let fault = RawUnhandledFault {
+        signal: LAST_FAULT_SIG.load(Ordering::Acquire),
+        exception_code: LAST_FAULT_CODE.load(Ordering::Acquire),
+        tid: LAST_FAULT_TID.load(Ordering::Acquire),
+        rip: LAST_FAULT_RIP.load(Ordering::Acquire),
+        fault_addr: LAST_FAULT_ADDR.load(Ordering::Acquire),
+        access_type: if raw_access == u64::MAX {
+            None
+        } else {
+            Some(raw_access)
+        },
+        rsp: LAST_FAULT_RSP.load(Ordering::Acquire),
+        rbp: LAST_FAULT_RBP.load(Ordering::Acquire),
+    };
+    LAST_FAULT_RECORDED.store(false, Ordering::Release);
+    Some(fault)
+}
+
 /// Number of `PAGE_GUARD` faults emulated by [`GuestSignalBridge`] so far.
 #[must_use]
 pub fn guard_faults_emulated() -> u64 {
@@ -1632,6 +1687,24 @@ unsafe extern "C" fn guest_signal_handler(sig: i32, info: *mut SigInfo, raw_uctx
     let tid = syscall(SYS_GETTID);
     let jump_buf = lookup_thread_jump_buf(tid);
     if jump_buf != 0 {
+        // Pure atomic stores (async-signal-safe): preserve the first unhandled fault context
+        // before longjmp unwinds the stack.
+        if LAST_FAULT_RECORDED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            LAST_FAULT_SIG.store(sig, Ordering::Release);
+            LAST_FAULT_CODE.store(win_code, Ordering::Release);
+            LAST_FAULT_TID.store(tid, Ordering::Release);
+            LAST_FAULT_RIP.store(uc.gregs[REG_RIP] as u64, Ordering::Release);
+            LAST_FAULT_ADDR.store(fault_addr, Ordering::Release);
+            LAST_FAULT_ACCESS.store(
+                if sig == SIGILL { u64::MAX } else { access_type },
+                Ordering::Release,
+            );
+            LAST_FAULT_RSP.store(uc.gregs[REG_RSP] as u64, Ordering::Release);
+            LAST_FAULT_RBP.store(uc.gregs[REG_RBP] as u64, Ordering::Release);
+        }
         uc.gregs[REG_RDI] = jump_buf as i64;
         uc.gregs[REG_RSI] = i64::from(win_code);
         uc.gregs[REG_RIP] = (al_guest_longjmp as *const () as usize) as i64;

@@ -39,9 +39,10 @@ use al_runtime::plugin_loader::{
 };
 use al_runtime::{
     bind_and_prepare_pe64, execute_external_pe64_file, inspect_external_pe64_file,
-    inspect_prewarm_manifest, run_d3d12_com_pipeline, run_dxgi_window_self_test,
-    run_full_com_pipeline, run_pe64_boot_pipeline, ExternalExecConfig, PageProtection,
-    RuntimeBindConfig, RuntimeHostOptions, RuntimeHostSession,
+    inspect_prewarm_manifest, path_has_parent_traversal, pe_arch_diagnostic,
+    redact_and_sanitize_diagnostic, run_d3d12_com_pipeline, run_dxgi_window_self_test,
+    run_full_com_pipeline, run_pe64_boot_pipeline, validate_cli_path, validate_plugin_id_arg,
+    ExternalExecConfig, PageProtection, RuntimeBindConfig, RuntimeHostOptions, RuntimeHostSession,
 };
 use al_shader::{WaveTarget, SHADER_CACHE_VERSION};
 use std::env;
@@ -365,10 +366,7 @@ where
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--capture requires a <path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--capture expected a file path, got `{p}`"));
-                }
-                capture_path = Some(PathBuf::from(p));
+                capture_path = Some(validate_cli_path("--capture", p)?);
                 i += 2;
             }
             "--json" => {
@@ -376,23 +374,18 @@ where
                 i += 1;
             }
             "--out" | "--output" | "--trace-out" => {
+                let flag = collected[i].as_str();
                 let p = collected
                     .get(i + 1)
-                    .ok_or_else(|| "--out requires a <path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--out expected a file path, got `{p}`"));
-                }
-                out_path = Some(PathBuf::from(p));
+                    .ok_or_else(|| format!("{flag} requires a <path> argument"))?;
+                out_path = Some(validate_cli_path(flag, p)?);
                 i += 2;
             }
             "--png" => {
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--png requires a <path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--png expected a file path, got `{p}`"));
-                }
-                png_path = Some(PathBuf::from(p));
+                png_path = Some(validate_cli_path("--png", p)?);
                 i += 2;
             }
             "--no-gpu" => {
@@ -456,10 +449,7 @@ where
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--inspect requires a <pe64-path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--inspect expected a file path, got `{p}`"));
-                }
-                cmd = Some(CliCommand::Inspect(PathBuf::from(p)));
+                cmd = Some(CliCommand::Inspect(validate_cli_path("--inspect", p)?));
                 i += 2;
             }
             "--exec" => {
@@ -469,11 +459,8 @@ where
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--exec requires a <path.exe> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--exec expected a file path, got `{p}`"));
-                }
                 cmd = Some(CliCommand::Exec {
-                    path: PathBuf::from(p),
+                    path: validate_cli_path("--exec", p)?,
                     inspect_only: false,
                     guest_args: None,
                     live_gpu: true,
@@ -532,34 +519,21 @@ where
                 let id = collected
                     .get(i + 1)
                     .ok_or_else(|| "--plugin-info requires a <plugin-id> argument".to_owned())?;
-                if id.starts_with('-') || id.trim().is_empty() {
-                    return Err(format!("--plugin-info expected a plugin id, got `{id}`"));
-                }
-                cmd = Some(CliCommand::PluginInfo(id.clone()));
+                cmd = Some(CliCommand::PluginInfo(validate_plugin_id_arg(id)?));
                 i += 2;
             }
             "--plugins-dir" => {
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--plugins-dir requires a <dir> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!(
-                        "--plugins-dir expected a directory path, got `{p}`"
-                    ));
-                }
-                plugins_dir = Some(PathBuf::from(p));
+                plugins_dir = Some(validate_cli_path("--plugins-dir", p)?);
                 i += 2;
             }
             "--prewarm-manifest" => {
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--prewarm-manifest requires a <path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!(
-                        "--prewarm-manifest expected a file path, got `{p}`"
-                    ));
-                }
-                prewarm_manifest = Some(PathBuf::from(p));
+                prewarm_manifest = Some(validate_cli_path("--prewarm-manifest", p)?);
                 i += 2;
             }
             "--prewarm-info" => {
@@ -569,10 +543,10 @@ where
                 let p = collected
                     .get(i + 1)
                     .ok_or_else(|| "--prewarm-info requires a <path> argument".to_owned())?;
-                if p.starts_with('-') {
-                    return Err(format!("--prewarm-info expected a file path, got `{p}`"));
-                }
-                cmd = Some(CliCommand::PrewarmInfo(PathBuf::from(p)));
+                cmd = Some(CliCommand::PrewarmInfo(validate_cli_path(
+                    "--prewarm-info",
+                    p,
+                )?));
                 i += 2;
             }
             other => return Err(format!("unknown argument `{other}`\n\n{HELP_TEXT}")),
@@ -589,6 +563,15 @@ where
             "--plugins-strict requires --enable-plugins (plugins are disabled by default)"
                 .to_owned(),
         );
+    }
+    if enable_plugins {
+        if let Some(ref dir) = plugins_dir {
+            if path_has_parent_traversal(dir) {
+                return Err(
+                    "--plugins-dir must not contain '..' parent-directory traversal".to_owned(),
+                );
+            }
+        }
     }
     if matches!(cmd, Some(CliCommand::PluginInfo(_))) && !enable_plugins {
         return Err(
@@ -2021,17 +2004,31 @@ fn format_section_rwx(characteristics: u32) -> String {
 
 fn run_inspect(path: &Path) -> ExitCode {
     let safe_name = sanitize_label(&path.to_string_lossy());
+    if path.is_dir() {
+        eprintln!("al-run --inspect: `{safe_name}` is a directory, expected a PE64 file");
+        return ExitCode::FAILURE;
+    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("al-run --inspect: failed to read `{safe_name}`: {err}");
+            eprintln!(
+                "al-run --inspect: failed to read `{safe_name}`: {}",
+                redact_and_sanitize_diagnostic(&err.to_string())
+            );
             return ExitCode::FAILURE;
         }
     };
+    if let Some(arch_msg) = pe_arch_diagnostic(&bytes) {
+        eprintln!("al-run --inspect: PE64 parse error for `{safe_name}`: {arch_msg}");
+        return ExitCode::FAILURE;
+    }
     let pe = match Pe64Image::parse(&bytes) {
         Ok(pe) => pe,
         Err(err) => {
-            eprintln!("al-run --inspect: PE64 parse error: {err}");
+            eprintln!(
+                "al-run --inspect: PE64 parse error for `{safe_name}`: {}",
+                redact_and_sanitize_diagnostic(&err.to_string())
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -3115,6 +3112,16 @@ fn run_exec(
     max_frames: Option<u64>,
     plugins: Option<&PluginRegistry>,
 ) -> ExitCode {
+    if path.is_dir() {
+        let safe_name = sanitize_label(&path.to_string_lossy());
+        let prefix = if inspect_only {
+            "[exec --inspect-only]"
+        } else {
+            "[exec]"
+        };
+        eprintln!("{prefix} FAIL: `{safe_name}` is a directory, expected a PE64 executable file");
+        return ExitCode::FAILURE;
+    }
     if inspect_only {
         match inspect_external_pe64_file(path, host_dx) {
             Ok(insp) => {
@@ -3124,14 +3131,18 @@ fn run_exec(
                         if !parent.as_os_str().is_empty() {
                             if let Err(err) = fs::create_dir_all(parent) {
                                 eprintln!(
-                                    "[exec --inspect-only] failed creating parent directory: {err}"
+                                    "[exec --inspect-only] failed creating parent directory: {}",
+                                    redact_and_sanitize_diagnostic(&err.to_string())
                                 );
                                 return ExitCode::FAILURE;
                             }
                         }
                     }
                     if let Err(err) = fs::write(trace_path, &json) {
-                        eprintln!("[exec --inspect-only] failed writing JSON report: {err}");
+                        eprintln!(
+                            "[exec --inspect-only] failed writing JSON report: {}",
+                            redact_and_sanitize_diagnostic(&err.to_string())
+                        );
                         return ExitCode::FAILURE;
                     }
                 }
@@ -3146,7 +3157,10 @@ fn run_exec(
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("[exec --inspect-only] FAIL: {err}");
+                eprintln!(
+                    "[exec --inspect-only] FAIL: {}",
+                    redact_and_sanitize_diagnostic(&err.to_string())
+                );
                 ExitCode::FAILURE
             }
         }
@@ -3280,6 +3294,9 @@ fn run_exec(
                     }
                     println!("  Trace JSON written: {}", trace_path.display());
                 }
+                if let Some(failure_summary) = report.format_failure_summary() {
+                    eprintln!("[exec] {failure_summary}");
+                }
                 if report.guest_exit_code == 0 {
                     ExitCode::SUCCESS
                 } else if report.guest_exit_code <= 255 {
@@ -3289,7 +3306,10 @@ fn run_exec(
                 }
             }
             Err(err) => {
-                eprintln!("[exec] FAIL: {err}");
+                eprintln!(
+                    "[exec] FAIL: {}",
+                    redact_and_sanitize_diagnostic(&err.to_string())
+                );
                 ExitCode::FAILURE
             }
         }
@@ -3303,7 +3323,10 @@ fn run_prewarm_info(path: &Path) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("al-run --prewarm-info: {err}");
+            eprintln!(
+                "al-run --prewarm-info: {}",
+                redact_and_sanitize_diagnostic(&err.to_string())
+            );
             ExitCode::FAILURE
         }
     }
@@ -3330,7 +3353,10 @@ fn run_list_plugins(options: &RuntimeHostOptions) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("al-run --list-plugins: {err}");
+            eprintln!(
+                "al-run --list-plugins: {}",
+                redact_and_sanitize_diagnostic(&err)
+            );
             ExitCode::FAILURE
         }
     }
@@ -3397,7 +3423,10 @@ fn run_plugin_info(options: &RuntimeHostOptions, id: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("al-run --plugin-info: {err}");
+            eprintln!(
+                "al-run --plugin-info: {}",
+                redact_and_sanitize_diagnostic(&err)
+            );
             ExitCode::FAILURE
         }
     }

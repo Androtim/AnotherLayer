@@ -16,6 +16,10 @@ use super::{
     detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
     ExternalPe64Inspection, ExternalSymbolBindingKind,
 };
+use crate::diagnostics::{
+    access_kind_label, linux_signal_name, redact_and_sanitize_diagnostic, win64_exception_name,
+    GuestFaultDiagnostic, MissingImportSummary, PdataFunctionRange,
+};
 #[cfg(test)]
 use crate::export_forwarder::resolve_runtime_export;
 use crate::export_forwarder::{
@@ -25,11 +29,11 @@ use crate::export_forwarder::{
 };
 use crate::linux_abi::{
     call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
-    count_rwx_mappings_in_proc_maps, exit_current_guest_thread, is_guard_page_armed,
-    linux_mprotect_range, register_guard_pages, register_guest_unhandled_filter,
-    register_guest_veh, unregister_guard_pages, unregister_guest_veh, GuestCallOutcome, GuestPeb,
-    GuestSignalBridge, GuestStaticTlsTemplate, GuestTeb, LinuxVmMapping, LinuxVmProt,
-    Win64ExceptionPointers,
+    clear_last_unhandled_fault, count_rwx_mappings_in_proc_maps, exit_current_guest_thread,
+    is_guard_page_armed, linux_mprotect_range, register_guard_pages,
+    register_guest_unhandled_filter, register_guest_veh, take_last_unhandled_fault,
+    unregister_guard_pages, unregister_guest_veh, GuestCallOutcome, GuestPeb, GuestSignalBridge,
+    GuestStaticTlsTemplate, GuestTeb, LinuxVmMapping, LinuxVmProt, Win64ExceptionPointers,
 };
 use crate::mapper::{ExecutableThunkArena, MappedPe64Image, PageProtection};
 use crate::seh::{RuntimeFunctionEntry, SehUnwindTable};
@@ -878,6 +882,7 @@ struct LinuxExecEnv {
     loaded_guest_modules: Mutex<BTreeMap<u64, LoadedGuestModule>>,
     loading_guest_dlls: Mutex<BTreeSet<String>>,
     last_dll_load_error: Mutex<Option<String>>,
+    last_delay_load_error: Mutex<Option<String>>,
     next_dll_tls_index: AtomicU32,
     dll_tls_templates: Mutex<Vec<(GuestStaticTlsTemplate, Vec<u64>, u64)>>,
     guest_veh_handles: Mutex<Vec<usize>>,
@@ -2036,6 +2041,14 @@ fn resolve_guest_delay_import_slot(
             }
         }
         let Some(base) = guest_handle else {
+            let sym_label = match &symbol {
+                ImportSymbol::ByName { name, .. } => name.clone(),
+                ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
+            };
+            let detail = format!("{}!{} (ERROR_MOD_NOT_FOUND)", desc.dll_name, sym_label);
+            *env.last_delay_load_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
             return Err(ERROR_MOD_NOT_FOUND);
         };
         resolve_export_with_guest_autoload(env, Some(base), None, &query, true)
@@ -2044,6 +2057,14 @@ fn resolve_guest_delay_import_slot(
     };
 
     let Some((module_handle, resolved_address)) = resolved else {
+        let sym_label = match &symbol {
+            ImportSymbol::ByName { name, .. } => name.clone(),
+            ImportSymbol::ByOrdinal(ord) => format!("#{ord}"),
+        };
+        let detail = format!("{}!{} (ERROR_PROC_NOT_FOUND)", desc.dll_name, sym_label);
+        *env.last_delay_load_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
         return Err(ERROR_PROC_NOT_FOUND);
     };
 
@@ -20585,6 +20606,7 @@ pub(super) fn run_native_linux64(
         loaded_guest_modules: Mutex::new(BTreeMap::new()),
         loading_guest_dlls: Mutex::new(BTreeSet::new()),
         last_dll_load_error: Mutex::new(None),
+        last_delay_load_error: Mutex::new(None),
         next_dll_tls_index: AtomicU32::new(if tls_template.is_some() { 1 } else { 0 }),
         dll_tls_templates: Mutex::new(Vec::new()),
         guest_veh_handles: Mutex::new(Vec::new()),
@@ -20931,14 +20953,11 @@ pub(super) fn run_native_linux64(
                 None
             };
             if !unresolved_list.is_empty() {
+                let summary = MissingImportSummary::from_raw_entries(&unresolved_list);
                 return Err(AlError::new(
                     ErrorKind::Unsupported,
                     "runtime::external_exec",
-                    format!(
-                        "{} unresolved Linux PE64 imports: {}",
-                        unresolved_list.len(),
-                        unresolved_list.join(", ")
-                    ),
+                    summary.format_compact(),
                 ));
             }
             mapped.finalize_wx_protections(Some(&run_env.recorder))?;
@@ -20951,6 +20970,7 @@ pub(super) fn run_native_linux64(
                 ));
             }
 
+            clear_last_unhandled_fault();
             unsafe {
                 run_tls_callbacks(&run_env.tls_callback_vas, run_env.guest_base, 1);
             }
@@ -21041,6 +21061,64 @@ pub(super) fn run_native_linux64(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+
+    let fault_diagnostic = if exit_intercepted_via == "SignalFault" {
+        take_last_unhandled_fault().map(|raw| {
+            let (module_name, module_base, module_rva, pdata_function) = {
+                let mods = env
+                    .loaded_guest_modules
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let matched = mods.values().find(|m| {
+                    raw.rip >= m.base_addr && raw.rip < m.base_addr.saturating_add(m.image_size)
+                });
+                if let Some(m) = matched {
+                    let rva = raw.rip.saturating_sub(m.base_addr);
+                    let pdata = if m.is_primary_exe {
+                        seh_table
+                            .lookup_function_entry(raw.rip)
+                            .map(PdataFunctionRange::from)
+                    } else {
+                        m._seh_table
+                            .as_ref()
+                            .and_then(|t| t.lookup_function_entry(raw.rip))
+                            .map(PdataFunctionRange::from)
+                    };
+                    let clean_name = al_core::sanitize_label(&m.module_name);
+                    (Some(clean_name), Some(m.base_addr), Some(rva), pdata)
+                } else {
+                    (None, None, None, None)
+                }
+            };
+            let delay_load_hint = env
+                .last_delay_load_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .map(|s| redact_and_sanitize_diagnostic(&s));
+            GuestFaultDiagnostic {
+                exception_code: raw.exception_code,
+                exception_name: win64_exception_name(raw.exception_code).to_owned(),
+                signal_name: Some(linux_signal_name(raw.signal).to_owned()),
+                access_kind: raw
+                    .access_type
+                    .and_then(access_kind_label)
+                    .map(str::to_owned),
+                module_name,
+                module_base,
+                module_rva,
+                pdata_function,
+                rip: raw.rip,
+                rsp: Some(raw.rsp),
+                rbp: Some(raw.rbp),
+                fault_addr: Some(raw.fault_addr),
+                thread_id: u32::try_from(raw.tid).ok(),
+                delay_load_hint,
+            }
+        })
+    } else {
+        None
+    };
 
     let (per_dll_call_counts, symbol_call_stats, host_forwarded_calls_recorded) = {
         let ctrs = env
@@ -21172,6 +21250,7 @@ pub(super) fn run_native_linux64(
         exec_cache_stats,
         rows_lost,
         wall_time_us: wall_start.elapsed().as_micros() as u64,
+        fault_diagnostic,
         snapshot: snap,
     })
 }

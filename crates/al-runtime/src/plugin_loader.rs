@@ -4,10 +4,12 @@
 //! When [`PluginPolicy::enabled`] is `false` (the default), [`PluginRegistry::discover_and_load`]
 //! and [`discover_manifests`] return empty results immediately without touching the filesystem.
 
+use crate::diagnostics::redact_and_sanitize_diagnostic;
 use al_core::plugin_abi::{
     validate_plugin_info_and_vtable, verify_bytes_sha256, AlHostServices, AlPluginCapabilities,
     AlPluginDescribeFn, AlPluginInfo, AlPluginVtable, PluginManifest, PluginPolicy,
-    ValidatedPluginInfo, AL_PLUGIN_DESCRIBE_SYMBOL, PLUGIN_MANIFEST_FILE_NAME,
+    ValidatedPluginInfo, AL_PLUGIN_DESCRIBE_SYMBOL, MAX_PLUGIN_MANIFEST_BYTES,
+    PLUGIN_MANIFEST_FILE_NAME,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeSet;
@@ -279,11 +281,17 @@ pub fn discover_manifests(
     let mut seen_ids = BTreeSet::new();
 
     for entry_path in entries {
-        let dir_name = entry_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("<invalid>")
-            .to_owned();
+        let Some(dir_name_str) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            report.rejected.push(RejectedPlugin {
+                dir_name: "<non-utf8>".to_owned(),
+                path: entry_path,
+                reason: ManifestRejectionReason::InvalidManifest(
+                    "plugin directory name is not valid UTF-8".to_owned(),
+                ),
+            });
+            continue;
+        };
+        let dir_name = dir_name_str.to_owned();
 
         let meta = match fs::symlink_metadata(&entry_path) {
             Ok(m) => m,
@@ -385,11 +393,45 @@ fn inspect_plugin_subdir(
         return SubdirInspect::Rejected(ManifestRejectionReason::OutsidePluginsRoot);
     }
 
-    let manifest = match PluginManifest::from_file(&manifest_path) {
+    if manifest_meta.len() > MAX_PLUGIN_MANIFEST_BYTES {
+        return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(format!(
+            "{PLUGIN_MANIFEST_FILE_NAME} exceeds {MAX_PLUGIN_MANIFEST_BYTES} byte limit ({} B)",
+            manifest_meta.len()
+        )));
+    }
+
+    let manifest_bytes = match fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(
+                redact_and_sanitize_diagnostic(&err.to_string()),
+            ));
+        }
+    };
+    let manifest_text = match std::str::from_utf8(&manifest_bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(format!(
+                "{PLUGIN_MANIFEST_FILE_NAME} is not valid UTF-8"
+            )));
+        }
+    };
+    if manifest_text.starts_with('\u{FEFF}') {
+        return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(format!(
+            "{PLUGIN_MANIFEST_FILE_NAME} must not start with a UTF-8 BOM"
+        )));
+    }
+    if manifest_text.trim().is_empty() {
+        return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(format!(
+            "{PLUGIN_MANIFEST_FILE_NAME} is empty"
+        )));
+    }
+
+    let manifest = match PluginManifest::parse_str(manifest_text) {
         Ok(m) => m,
         Err(err) => {
             return SubdirInspect::Rejected(ManifestRejectionReason::InvalidManifest(
-                err.message().to_owned(),
+                redact_and_sanitize_diagnostic(err.message()),
             ));
         }
     };
@@ -408,7 +450,12 @@ fn inspect_plugin_subdir(
         ));
     }
 
-    let lib_path = plugin_dir.join(&manifest.entry_library);
+    let entry_lib_path = Path::new(&manifest.entry_library);
+    if entry_lib_path.is_absolute() || has_parent_dir_traversal(entry_lib_path) {
+        return SubdirInspect::Rejected(ManifestRejectionReason::OutsidePluginsRoot);
+    }
+
+    let lib_path = plugin_dir.join(entry_lib_path);
     let lib_meta = match fs::symlink_metadata(&lib_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1017,6 +1064,19 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 }
 
 fn validate_plugins_root(plugins_dir: &Path) -> Result<Option<PathBuf>, AlError> {
+    let raw = plugins_dir.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err(AlError::invalid_input(
+            "runtime::plugin_loader",
+            "plugins directory path must not be empty",
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(AlError::invalid_input(
+            "runtime::plugin_loader",
+            "plugins directory path contains an invalid NUL byte",
+        ));
+    }
     if has_parent_dir_traversal(plugins_dir) {
         return Err(AlError::new(
             ErrorKind::PolicyViolation,
@@ -1037,7 +1097,7 @@ fn validate_plugins_root(plugins_dir: &Path) -> Result<Option<PathBuf>, AlError>
             "runtime::plugin_loader",
             format!(
                 "plugins directory '{}' must not be a symlink or reparse point",
-                plugins_dir.display()
+                redact_and_sanitize_diagnostic(&plugins_dir.display().to_string())
             ),
         ));
     }
@@ -1046,7 +1106,7 @@ fn validate_plugins_root(plugins_dir: &Path) -> Result<Option<PathBuf>, AlError>
             "runtime::plugin_loader",
             format!(
                 "plugins path '{}' is not a directory",
-                plugins_dir.display()
+                redact_and_sanitize_diagnostic(&plugins_dir.display().to_string())
             ),
         ));
     }

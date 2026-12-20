@@ -1,0 +1,76 @@
+{
+  "entry": 326,
+  "milestone": "M14",
+  "title": "Actionable PE architecture rejection, deduplicated missing-import reports, .pdata-annotated unhandled fault diagnostics, and hardened plugin/CLI validation",
+  "branch": "entry326-runtime-cli-seh-crash-diagnostics-and-plugins",
+  "base_commit": "e6bd9f6",
+  "features_added": [
+    {
+      "area": "Structured diagnostics module",
+      "files": [
+        "crates/al-runtime/src/diagnostics.rs",
+        "crates/al-runtime/src/lib.rs"
+      ],
+      "summary": "Added diagnostics module providing pe_arch_diagnostic (explains 32-bit x86/i386, ARM64, ARM32, IA-64, PE32 optional header mismatch, ELF, Mach-O, ZIP, and empty files), MissingImportSummary (case-insensitive deduplication, per-DLL grouping, delay-load failure attachment, text/compact formatting), GuestFaultDiagnostic (exception name/code, signal, access kind, null-pointer hint, sanitized module+RVA, .pdata function range, register context, secret/path redaction, text and JSON output), and CLI path/plugin-id validation helpers."
+    },
+    {
+      "area": "Async-signal-safe unhandled fault capture and .pdata lookup",
+      "files": [
+        "crates/al-runtime/src/linux_abi.rs",
+        "crates/al-runtime/src/linux64_exec.rs",
+        "crates/al-runtime/src/external_exec.rs"
+      ],
+      "summary": "Captured the first unhandled SIGSEGV/SIGBUS/SIGILL guest fault context (signal, exception code, TID, RIP, fault address, access type, RSP, RBP) using pure atomic stores in guest_signal_handler prior to al_guest_longjmp. Resolved faulting RIP against primary EXE and loaded sidecar DLLs plus Entry #321 SehUnwindTable .pdata ranges, recorded delay-load resolution failure hints, deduplicated unresolved Linux import errors, and added optional fault_diagnostic field on ExternalExecReport and optional fault_diagnostic JSON object in to_trace_json() without breaking existing JSON contracts."
+    },
+    {
+      "area": "Opt-in plugin loader and CLI argument/path hardening",
+      "files": [
+        "crates/al-runtime/src/plugin_loader.rs",
+        "crates/al-runtime/src/bin/al-run.rs"
+      ],
+      "summary": "Hardened plugin_loader to reject empty/whitespace/NUL root paths, non-UTF-8 plugin directory names, invalid UTF-8 plugin.json files, UTF-8 BOM headers, empty manifests, oversized manifests (> MAX_PLUGIN_MANIFEST_BYTES) before reading, and absolute or '..' entry_library paths. Hardened al-run CLI validation for empty/whitespace/NUL paths, '--plugins-dir' traversal, '--plugin-info' identifiers, directory targets for '--inspect'/'--exec', pre-parse pe_arch_diagnostic rejection, and sanitized failure summaries on stderr while keeping '--json' stdout pure."
+    }
+  ],
+  "bugs_fixed": [
+    "external_exec::inspect_external_pe64_bytes and al-run --inspect previously passed ARM64 PE headers carrying optional header magic 0x020B past Pe64Image::parse and failed later with a generic SizeOfImage error instead of reporting unsupported ARM64 architecture.",
+    "linux64_exec::guest_signal_handler previously discarded RIP, RSP, RBP, fault address, signal number, and access type on unhandled guest faults when unwinding via al_guest_longjmp.",
+    "linux64_exec and external_exec previously emitted duplicate unresolved import symbols instead of deduplicated, DLL-grouped summaries.",
+    "plugin_loader::discover_manifests silently replaced non-UTF-8 directory names with '<invalid>' and relied on generic IO UTF-8 errors without pre-checking manifest size, empty content, or UTF-8 BOM."
+  ],
+  "new_tests": [
+    "diagnostics::tests::pe_arch_diagnostic_explains_non_amd64_and_non_pe_inputs",
+    "diagnostics::tests::missing_import_summary_deduplicates_and_groups_by_dll",
+    "diagnostics::tests::guest_fault_diagnostic_formats_pdata_and_redacts_secrets",
+    "diagnostics::tests::cli_path_and_plugin_id_validation_reject_bad_inputs",
+    "entry326_diagnostics_and_plugins::rejects_32bit_x86_and_arm64_pe_with_actionable_diagnostics",
+    "entry326_diagnostics_and_plugins::inspection_deduplicates_missing_imports_and_reports_pdata_fault_format",
+    "entry326_diagnostics_and_plugins::plugin_loader_rejects_malformed_manifests_and_traversal_paths",
+    "entry326_diagnostics_and_plugins::al_run_cli_enforces_diagnostics_path_guards_and_json_contract",
+    "entry326_diagnostics_and_plugins::linux_live_ud2_fault_populates_pdata_annotated_fault_diagnostic",
+    "entry326_diagnostics_and_plugins::linux_live_exec_deduplicates_unresolved_import_error"
+  ],
+  "notes": {
+    "crate_layout": "The workspace has no separate crates/al-cli crate; CLI binaries (including al-run) reside under crates/al-runtime/src/bin/.",
+    "wsl_target_dir": "/tmp tmpfs in WSL was 100% full (13G/13G from pre-existing directories); left /tmp untouched and built with CARGO_TARGET_DIR=/var/tmp/al-wsl-cli-326 (868G free)."
+  },
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_runtime_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_runtime": {
+      "passed": 224,
+      "failed": 0,
+      "ignored": 2,
+      "lib_unit_tests_passed": 199,
+      "lib_unit_tests_ignored": 2,
+      "al_run_bin_tests_passed": 11,
+      "entry321_integration_tests_passed": 2,
+      "entry326_integration_tests_passed": 6,
+      "frame_arena_runtime_passed": 1,
+      "live_mt_vfs_exec_passed": 2,
+      "live_pe64_exec_passed": 1,
+      "runtime_fuzz_hardening_passed": 2
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

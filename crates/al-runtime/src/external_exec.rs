@@ -16,6 +16,9 @@
 //!   call counters for functions and direct IAT binding for data/context exports), and
 //!   cross-platform inspection/audit mode on non-Windows hosts.
 
+use crate::diagnostics::{
+    pe_arch_diagnostic, redact_and_sanitize_diagnostic, GuestFaultDiagnostic, MissingImportSummary,
+};
 use crate::mapper::PageProtection;
 use al_core::{
     build_info, sanitize_crash_text, sanitize_label, AlError, ErrorKind, FlightRecorder,
@@ -150,6 +153,12 @@ pub struct ExternalPe64Inspection {
 }
 
 impl ExternalPe64Inspection {
+    /// Returns a deduplicated, DLL-grouped summary of Linux HLE unresolved imports.
+    #[must_use]
+    pub fn missing_import_summary(&self) -> MissingImportSummary {
+        MissingImportSummary::from_raw_entries(&self.linux_unresolved_symbols)
+    }
+
     /// Formats a clear plain-text report suitable for `al-run --exec ... --inspect-only`.
     #[must_use]
     pub fn format_summary(&self) -> String {
@@ -416,10 +425,33 @@ pub struct ExternalExecReport {
     pub exec_cache_stats: Option<ExecCacheStats>,
     pub rows_lost: u64,
     pub wall_time_us: u64,
+    pub fault_diagnostic: Option<GuestFaultDiagnostic>,
     pub snapshot: TelemetrySnapshot,
 }
 
 impl ExternalExecReport {
+    /// Returns a concise, sanitized failure or crash summary when the guest terminated
+    /// abnormally (unhandled fault or non-zero exit code).
+    #[must_use]
+    pub fn format_failure_summary(&self) -> Option<String> {
+        if let Some(ref diag) = self.fault_diagnostic {
+            return Some(diag.format_text());
+        }
+        if self.exit_intercepted_via == "SignalFault" {
+            return Some(format!(
+                "Unhandled guest fault: exit_code=0x{:08x} via SignalFault in {}",
+                self.guest_exit_code, self.inspection.binary_name
+            ));
+        }
+        if self.guest_exit_code != 0 {
+            return Some(format!(
+                "Guest exited with non-zero code {} (0x{:08x}) via {}",
+                self.guest_exit_code, self.guest_exit_code, self.exit_intercepted_via
+            ));
+        }
+        None
+    }
+
     /// Serializes a sanitized `#telemetry`-compatible JSON hardware trace.
     #[must_use]
     pub fn to_trace_json(&self) -> String {
@@ -474,6 +506,9 @@ impl ExternalExecReport {
             i.host_forwarded_imports
         );
         let _ = writeln!(out, "    \"unresolved_imports\": {},", i.unresolved_imports);
+        if let Some(ref diag) = self.fault_diagnostic {
+            let _ = writeln!(out, "    \"fault_diagnostic\": {},", diag.to_json());
+        }
         let _ = writeln!(out, "    \"wx_violations\": {},", self.wx_violations);
         let _ = writeln!(
             out,
@@ -773,6 +808,13 @@ pub fn inspect_external_pe64_bytes(
     host_dx_passthrough: bool,
 ) -> Result<ExternalPe64Inspection, AlError> {
     let safe_name = sanitize_label(binary_name);
+    if let Some(arch_msg) = pe_arch_diagnostic(bytes) {
+        return Err(AlError::new(
+            ErrorKind::Unsupported,
+            "runtime::external_exec",
+            redact_and_sanitize_diagnostic(&arch_msg),
+        ));
+    }
     let pe = Pe64Image::parse(bytes)?;
     let relocs = parse_base_relocations(bytes, &pe)?;
     let tls_plan = parse_static_tls(bytes, &pe, None)?;
@@ -876,6 +918,9 @@ pub fn inspect_external_pe64_bytes(
         }
         per_dll.push(dll_audit);
     }
+
+    let linux_unresolved_symbols =
+        crate::diagnostics::dedupe_sorted_symbols(&linux_unresolved_symbols);
 
     Ok(ExternalPe64Inspection {
         binary_name: safe_name,
@@ -6348,6 +6393,7 @@ mod win64_exec {
             exec_cache_stats,
             rows_lost,
             wall_time_us: wall_start.elapsed().as_micros() as u64,
+            fault_diagnostic: None,
             snapshot: snap,
         })
     }
