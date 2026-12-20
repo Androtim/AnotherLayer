@@ -502,9 +502,63 @@ impl D3d12ExecConservativeRasterMode {
     }
 }
 
-/// Optional modern graphics PSO extensions (`VK_KHR` / core tessellation & conservative raster)
-/// attached to a `pso_id` on [`super::D3d12VkExecutor`] without altering the base
-/// [`D3d12ExecGraphicsPsoSpec`] ABI.
+/// Output-merger bitwise logic operation mapped from `D3D12_LOGIC_OP`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_logic_op
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum D3d12ExecLogicOp {
+    Clear = 0,
+    Set = 1,
+    Copy = 2,
+    CopyInverted = 3,
+    #[default]
+    Noop = 4,
+    Invert = 5,
+    And = 6,
+    Nand = 7,
+    Or = 8,
+    Nor = 9,
+    Xor = 10,
+    Equiv = 11,
+    AndReverse = 12,
+    AndInverted = 13,
+    OrReverse = 14,
+    OrInverted = 15,
+}
+
+impl D3d12ExecLogicOp {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Clear,
+            1 => Self::Set,
+            2 => Self::Copy,
+            3 => Self::CopyInverted,
+            4 => Self::Noop,
+            5 => Self::Invert,
+            6 => Self::And,
+            7 => Self::Nand,
+            8 => Self::Or,
+            9 => Self::Nor,
+            10 => Self::Xor,
+            11 => Self::Equiv,
+            12 => Self::AndReverse,
+            13 => Self::AndInverted,
+            14 => Self::OrReverse,
+            15 => Self::OrInverted,
+            _ => Self::Noop,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_vk(self) -> u32 {
+        super::ffi::d3d12_logic_op_to_vk(self as u32)
+    }
+}
+
+/// Optional modern graphics PSO extensions (`VK_KHR` / core tessellation, conservative raster,
+/// sample shading, and output-merger logic ops) attached to a `pso_id` on [`super::D3d12VkExecutor`]
+/// without altering the base [`D3d12ExecGraphicsPsoSpec`] ABI.
 #[derive(Debug, Clone, Default)]
 pub struct D3d12ExecGraphicsPsoExt {
     pub hull_spirv: Option<Vec<u32>>,
@@ -517,6 +571,10 @@ pub struct D3d12ExecGraphicsPsoExt {
     pub sample_shading_enable: bool,
     /// Fraction in `[0.0, 1.0]` of samples shaded per fragment when `sample_shading_enable` is true.
     pub min_sample_shading: f32,
+    /// Enables bitwise output-merger logic operations (`VkPipelineColorBlendStateCreateInfo::logicOpEnable`).
+    pub logic_op_enable: bool,
+    /// Output-merger logic operation mapped from `D3D12_LOGIC_OP` (`VkLogicOp`).
+    pub logic_op: D3d12ExecLogicOp,
 }
 
 /// Depth/stencil and color MSAA resolve mode mapped from `D3D12_RESOLVE_MODE`.
@@ -555,6 +613,13 @@ impl D3d12ExecGraphicsPsoExt {
     pub const fn with_sample_shading(mut self, enable: bool, min_sample_shading: f32) -> Self {
         self.sample_shading_enable = enable;
         self.min_sample_shading = min_sample_shading;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_logic_op(mut self, enable: bool, logic_op: D3d12ExecLogicOp) -> Self {
+        self.logic_op_enable = enable;
+        self.logic_op = logic_op;
         self
     }
 }

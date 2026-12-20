@@ -1055,6 +1055,12 @@ mod tests {
         let with_cons_ext = no_ext
             .clone()
             .with_conservative_raster(crate::d3d12_vk_exec::D3d12ExecConservativeRasterMode::On);
+        let with_logic_xor_ext = no_ext
+            .clone()
+            .with_logic_op(true, crate::d3d12_vk_exec::D3d12ExecLogicOp::Xor);
+        let with_logic_or_ext = no_ext
+            .clone()
+            .with_logic_op(true, crate::d3d12_vk_exec::D3d12ExecLogicOp::Or);
         let p_base = gfx_pipeline_prewarm_key(&key_1x, &base_spec, &no_ext);
         assert_eq!(
             p_base,
@@ -1075,6 +1081,10 @@ mod tests {
             p_base,
             gfx_pipeline_prewarm_key(&key_1x, &base_spec, &with_cons_ext)
         );
+        let p_xor = gfx_pipeline_prewarm_key(&key_1x, &base_spec, &with_logic_xor_ext);
+        let p_or = gfx_pipeline_prewarm_key(&key_1x, &base_spec, &with_logic_or_ext);
+        assert_ne!(p_base, p_xor);
+        assert_ne!(p_xor, p_or);
 
         // ALPC cache key round-trip.
         let dev_key = PipelineCacheDeviceKey {

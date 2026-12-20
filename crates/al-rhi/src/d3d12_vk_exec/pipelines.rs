@@ -6,13 +6,13 @@ use super::descriptors::{
     StorageImageScalarKind,
 };
 use super::ffi::{
-    d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_stencil_op_to_vk,
-    d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format, dxgi_to_vk_vertex_format,
-    resolve_tessellation_patch_control_points, vk_format_has_stencil, VkComputePipelineCreateInfo,
-    VkDescriptorSetLayout, VkPipelineCache, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT,
-    VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE, VK_FRONT_FACE_COUNTER_CLOCKWISE,
-    VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE, VK_SHADER_STAGE_ALL_GRAPHICS,
-    VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+    d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_logic_op_to_vk,
+    d3d12_stencil_op_to_vk, d3d12_topology_to_vk, dxgi_format_byte_size, dxgi_to_vk_image_format,
+    dxgi_to_vk_vertex_format, resolve_tessellation_patch_control_points, vk_format_has_stencil,
+    VkComputePipelineCreateInfo, VkDescriptorSetLayout, VkPipelineCache, VK_CULL_MODE_BACK_BIT,
+    VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE,
+    VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_POLYGON_MODE_FILL, VK_POLYGON_MODE_LINE,
+    VK_SHADER_STAGE_ALL_GRAPHICS, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
     VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 };
 use super::mesh;
@@ -141,6 +141,7 @@ pub(super) struct ExecGfxPsoCompiler {
     pub depth_clip_enable_supported: bool,
     pub fill_mode_non_solid_supported: bool,
     pub sample_rate_shading_supported: bool,
+    pub logic_op_supported: bool,
 }
 
 // SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
@@ -169,6 +170,7 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.depth_clip_enable_supported,
             self.fill_mode_non_solid_supported,
             self.sample_rate_shading_supported,
+            self.logic_op_supported,
             &desc.spec,
             &desc.ext,
             desc.pipe_layout,
@@ -404,6 +406,8 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(&(ext.conservative_raster as u32).to_le_bytes());
     data.push(u8::from(ext.sample_shading_enable));
     data.extend_from_slice(&ext.min_sample_shading.to_bits().to_le_bytes());
+    data.push(u8::from(ext.logic_op_enable));
+    data.extend_from_slice(&(ext.logic_op as u32).to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -453,6 +457,7 @@ fn compile_graphics_pipeline_raw(
     depth_clip_enable_supported: bool,
     fill_mode_non_solid_supported: bool,
     sample_rate_shading_supported: bool,
+    logic_op_supported: bool,
     spec: &D3d12ExecGraphicsPsoSpec,
     ext: &D3d12ExecGraphicsPsoExt,
     pipe_layout: VkPipelineLayout,
@@ -639,6 +644,7 @@ fn compile_graphics_pipeline_raw(
         max_depth_bounds: 1.0,
     };
 
+    let eff_logic_op_enable = ext.logic_op_enable && logic_op_supported;
     let mut blend_atts = Vec::with_capacity(rt_formats.len());
     for i in 0..rt_formats.len() {
         let slot = if independent_blend_supported {
@@ -648,7 +654,8 @@ fn compile_graphics_pipeline_raw(
         };
         let wm = u32::from(spec.write_mask[slot] & 0xF);
         blend_atts.push(VkPipelineColorBlendAttachmentState {
-            blend_enable: u32::from(spec.blend_enable[slot]),
+            // D3D12 forbids enabling both color blending and logic ops simultaneously.
+            blend_enable: u32::from(!eff_logic_op_enable && spec.blend_enable[slot]),
             src_color_blend_factor: d3d12_blend_to_vk_checked(
                 spec.src_blend[slot],
                 dual_src_blend_supported,
@@ -674,8 +681,12 @@ fn compile_graphics_pipeline_raw(
         s_type: VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
         flags: 0,
-        logic_op_enable: 0,
-        logic_op: 0,
+        logic_op_enable: u32::from(eff_logic_op_enable),
+        logic_op: if eff_logic_op_enable {
+            d3d12_logic_op_to_vk(ext.logic_op as u32)
+        } else {
+            0
+        },
         attachment_count: blend_atts.len() as u32,
         p_attachments: if blend_atts.is_empty() {
             ptr::null()
@@ -1004,6 +1015,16 @@ impl D3d12VkExecutor {
                 "rhi::d3d12_vk_exec",
                 format!(
                     "PSO {} requires tessellationShader, which is unavailable on this Vulkan device",
+                    spec.id
+                ),
+            ));
+        }
+        if spec.gs_spirv.is_some() && !self.vk_dev.supports_geometry_shader() {
+            return Err(AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {} requires geometryShader, which is unavailable on this Vulkan device",
                     spec.id
                 ),
             ));
@@ -1414,6 +1435,7 @@ impl D3d12VkExecutor {
                     self.vk_dev.supports_depth_clip_enable(),
                     self.vk_dev.supports_fill_mode_non_solid(),
                     self.vk_dev.supports_sample_rate_shading(),
+                    self.vk_dev.supports_logic_op(),
                     &pso_data.spec,
                     &pso_data.ext,
                     pipe_layout,
@@ -1448,6 +1470,7 @@ impl D3d12VkExecutor {
                 self.vk_dev.supports_depth_clip_enable(),
                 self.vk_dev.supports_fill_mode_non_solid(),
                 self.vk_dev.supports_sample_rate_shading(),
+                self.vk_dev.supports_logic_op(),
                 &pso_data.spec,
                 &pso_data.ext,
                 pipe_layout,

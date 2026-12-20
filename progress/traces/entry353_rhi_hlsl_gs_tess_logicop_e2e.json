@@ -1,0 +1,80 @@
+{
+  "entry": 353,
+  "milestone": "Phase 2",
+  "title": "Audit and wire D3D12_LOGIC_OP (VkLogicOp), geometryShader gating, and per-layer pending RTV clear flushing in al-rhi, and add live GPU E2E tests for HLSL GS layered rendering, HS/DS triangle tessellation, and logicOp XOR/OR",
+  "branch": "entry353-rhi-hlsl-gs-tess-logicop-msaa-uav-e2e",
+  "base_commit": "0c301fc",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry353_rhi_hlsl_gs_tess_logicop_e2e.json"
+  ],
+  "rhi_audit_and_fixes": {
+    "logic_op_wiring": [
+      "Added d3d12_logic_op_to_vk mapping all 16 D3D12_LOGIC_OP values (CLEAR..OR_INVERTED) to exact VkLogicOp values in crates/al-rhi/src/d3d12_vk_exec/ffi.rs with unit test coverage",
+      "Added D3d12ExecLogicOp enum and logic_op_enable/logic_op fields plus with_logic_op builder on D3d12ExecGraphicsPsoExt in crates/al-rhi/src/d3d12_vk_exec/types.rs",
+      "Re-exported d3d12_logic_op_to_vk and D3d12ExecLogicOp and added D3d12VkExecutor::set_graphics_pso_logic_op in crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "Wired logic_op_enable and logic_op in compile_graphics_pipeline_raw gated on VulkanDevice::supports_logic_op(), forcing blend_enable = 0 when active, and included both fields in gfx_pipeline_prewarm_key (with unit test coverage in mesh.rs)"
+    ],
+    "geometry_and_layered_rendering_fixes": [
+      "Gated Geometry Shader PSO creation on VulkanDevice::supports_geometry_shader() in ensure_graphics_pso_data, returning ErrorKind::Unsupported cleanly when unavailable",
+      "Fixed layered-rendering pending clear bug in submit.rs: flushed mismatched pending_rtv_clears keys (for example separate per-layer clears followed by a 2-layer dynamic render pass) before vkCmdBeginRendering, mirroring the existing pending_dsv_clears mismatch flush",
+      "Verified VkRenderingInfo.layer_count = pass_layers and VK_IMAGE_VIEW_TYPE_2D_ARRAY creation when array_size > 1 for GS SV_RenderTargetArrayIndex rendering"
+    ]
+  },
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry353_hlsl_gs_tess_logicop_e2e.rs",
+    "shader_pipeline": "HLSL -> SM5 DXBC -> SPIR-V -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv",
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "capabilities": {
+        "geometry_shader": true,
+        "tessellation_shader": true,
+        "logic_op": true
+      },
+      "results": {
+        "entry353_hlsl_gs_layered_rendering_2d_array_e2e": "PASS",
+        "entry353_hlsl_hs_ds_triangle_tessellation_e2e": "PASS",
+        "entry353_d3d12_logic_op_xor_and_or_e2e": "PASS"
+      },
+      "duration_seconds": 0.71
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "capabilities": {
+        "geometry_shader": true,
+        "tessellation_shader": true,
+        "logic_op": true
+      },
+      "results": {
+        "entry353_hlsl_gs_layered_rendering_2d_array_e2e": "PASS",
+        "entry353_hlsl_hs_ds_triangle_tessellation_e2e": "PASS",
+        "entry353_d3d12_logic_op_xor_and_or_e2e": "PASS"
+      },
+      "duration_seconds": 0.43
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 30,
+      "passed": 410,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry353_test": {
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-rhi --no-fail-fast",
+      "wsl cargo test -p al-rhi --test entry353_hlsl_gs_tess_logicop_e2e -- --nocapture",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry353_rhi_hlsl_gs_tess_logicop_e2e.json only)."
+  }
+}

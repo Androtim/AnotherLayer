@@ -3881,6 +3881,66 @@ impl D3d12VkExecutor {
                         }
                     }
 
+                    if !pending_rtv_clears.is_empty() {
+                        let mut rtv_mismatch_keys: Vec<ClearSubresourceKey> = Vec::new();
+                        for rtv in &cur_rtvs {
+                            if let Some(img) = self.images.get(&rtv.resource_id) {
+                                let base = rtv.mip_slice.min(img.mip_levels.saturating_sub(1));
+                                let max_layers = if img.image_type == VK_IMAGE_TYPE_3D {
+                                    (img.depth >> base).max(1)
+                                } else {
+                                    img.array_layers.max(1)
+                                };
+                                let bl = rtv.first_array_slice.min(max_layers.saturating_sub(1));
+                                let avail = max_layers.saturating_sub(bl).max(1);
+                                let lc = if rtv.array_size == 0 || rtv.array_size == u32::MAX {
+                                    avail
+                                } else {
+                                    rtv.array_size.min(avail).max(1)
+                                };
+                                let active_key = (rtv.resource_id, base, bl, lc);
+                                for &k in pending_rtv_clears.keys() {
+                                    if k.0 == rtv.resource_id
+                                        && k != active_key
+                                        && !rtv_mismatch_keys.contains(&k)
+                                    {
+                                        rtv_mismatch_keys.push(k);
+                                    }
+                                }
+                            }
+                        }
+                        if !rtv_mismatch_keys.is_empty() {
+                            if in_render_pass {
+                                if let Some(prof) = self.profiler.as_mut() {
+                                    prof.counters.render_pass_breaks_by_clear += 1;
+                                }
+                                rp_broken_continuation = true;
+                                self.end_render_pass_and_prof(
+                                    vk_cmd,
+                                    &mut in_render_pass,
+                                    &mut active_occlusion_queries,
+                                    prof_rec,
+                                );
+                            }
+                            for k in rtv_mismatch_keys {
+                                if let Some(color) = pending_rtv_clears.remove(&k) {
+                                    self.emit_raw_clear_rtv(
+                                        vk_cmd,
+                                        queue_kind,
+                                        &mut pending_qfots,
+                                        &mut vk_barriers,
+                                        k.0,
+                                        k.1,
+                                        k.2,
+                                        k.3,
+                                        color,
+                                        &mut wrote_gpu_work,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
                     let dsv_is_sampled_srv =
                         cur_dsv.is_some_and(|dsv| srv_only_scratch.contains(&dsv.resource_id));
                     if !pending_dsv_clears.is_empty() && !dsv_is_sampled_srv {

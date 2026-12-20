@@ -950,6 +950,33 @@ pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {
     }
 }
 
+/// Maps a raw `D3D12_LOGIC_OP` enum value (`0..=15`) to its exact Vulkan `VkLogicOp` value.
+/// Unknown values fall back to `VK_LOGIC_OP_NO_OP` (`5`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_logic_op
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkLogicOp.html
+#[must_use]
+pub const fn d3d12_logic_op_to_vk(op: u32) -> u32 {
+    match op {
+        0 => 0,   // CLEAR -> VK_LOGIC_OP_CLEAR
+        1 => 15,  // SET -> VK_LOGIC_OP_SET
+        2 => 3,   // COPY -> VK_LOGIC_OP_COPY
+        3 => 12,  // COPY_INVERTED -> VK_LOGIC_OP_COPY_INVERTED
+        4 => 5,   // NOOP -> VK_LOGIC_OP_NO_OP
+        5 => 10,  // INVERT -> VK_LOGIC_OP_INVERT
+        6 => 1,   // AND -> VK_LOGIC_OP_AND
+        7 => 14,  // NAND -> VK_LOGIC_OP_NAND
+        8 => 7,   // OR -> VK_LOGIC_OP_OR
+        9 => 8,   // NOR -> VK_LOGIC_OP_NOR
+        10 => 6,  // XOR -> VK_LOGIC_OP_XOR
+        11 => 9,  // EQUIV -> VK_LOGIC_OP_EQUIVALENT
+        12 => 2,  // AND_REVERSE -> VK_LOGIC_OP_AND_REVERSE
+        13 => 4,  // AND_INVERTED -> VK_LOGIC_OP_AND_INVERTED
+        14 => 11, // OR_REVERSE -> VK_LOGIC_OP_OR_REVERSE
+        15 => 13, // OR_INVERTED -> VK_LOGIC_OP_OR_INVERTED
+        _ => 5,   // default: VK_LOGIC_OP_NO_OP
+    }
+}
+
 /// Maps a [`super::types::D3d12ExecResolveMode`] to a supported Vulkan `VkResolveModeFlagBits`
 /// value, falling back to `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT` when the requested mode is not
 /// advertised in `supported_mask`.
@@ -2384,5 +2411,39 @@ mod vk14_abi_audit_tests {
         assert_eq!(d3d12_blend_op_to_vk(5), 4);
         assert_eq!(d3d12_cmp_to_vk(1), 0);
         assert_eq!(d3d12_cmp_to_vk(8), 7);
+    }
+
+    #[test]
+    fn d3d12_logic_op_maps_all_16_variants() {
+        let expected: [(u32, u32); 16] = [
+            (0, 0),   // CLEAR
+            (1, 15),  // SET
+            (2, 3),   // COPY
+            (3, 12),  // COPY_INVERTED
+            (4, 5),   // NOOP
+            (5, 10),  // INVERT
+            (6, 1),   // AND
+            (7, 14),  // NAND
+            (8, 7),   // OR
+            (9, 8),   // NOR
+            (10, 6),  // XOR
+            (11, 9),  // EQUIV
+            (12, 2),  // AND_REVERSE
+            (13, 4),  // AND_INVERTED
+            (14, 11), // OR_REVERSE
+            (15, 13), // OR_INVERTED
+        ];
+        for (d3d, vk) in expected {
+            assert_eq!(
+                d3d12_logic_op_to_vk(d3d),
+                vk,
+                "D3D12_LOGIC_OP({d3d}) mismatch"
+            );
+            assert_eq!(
+                super::super::types::D3d12ExecLogicOp::from_raw(d3d).to_vk(),
+                vk
+            );
+        }
+        assert_eq!(d3d12_logic_op_to_vk(99), 5);
     }
 }
