@@ -15,7 +15,13 @@ const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 struct ReadState {
     pending: Cursor<Vec<u8>>,
     encrypted: Vec<u8>,
-    eof: bool,
+    tls_end: Option<TlsReadEnd>,
+}
+
+#[derive(Debug)]
+enum TlsReadEnd {
+    SocketEof,
+    CloseNotify,
 }
 
 #[derive(Debug, Default)]
@@ -215,7 +221,7 @@ impl Transport {
                 None => self.receive_timeout,
             };
             let n = reader.pending.read(dst)?;
-            if n > 0 || reader.eof {
+            if n > 0 || reader.tls_end.is_some() {
                 return Ok(n);
             }
             if reader.encrypted.is_empty() {
@@ -227,7 +233,7 @@ impl Transport {
                 let mut buf = [0; 8192];
                 let n = (&self.socket).read(&mut buf)?;
                 if n == 0 {
-                    reader.eof = true;
+                    reader.tls_end = Some(TlsReadEnd::SocketEof);
                     return Ok(0);
                 }
                 reader.encrypted.extend_from_slice(&buf[..n]);
@@ -250,7 +256,9 @@ impl Transport {
             match output {
                 Ok(out) => {
                     reader.encrypted.clear();
-                    reader.eof = out.close_notify_received;
+                    if out.close_notify_received {
+                        reader.tls_end = Some(TlsReadEnd::CloseNotify);
+                    }
                     reader.pending = Cursor::new(out.app_data);
                 }
                 Err(error) => {
@@ -506,17 +514,19 @@ fn parse_http11_response<R: BufRead>(
 
     let remaining = response_budget.map(|budget| budget - (head_budget - heads.limit()));
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    let transfer_encoding = response
+    let mut transfer_encodings = response
         .headers
         .iter()
         .rev()
-        .find(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"));
-    let length = if transfer_encoding.is_some() {
-        if response
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        {
+        .filter(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        .peekable();
+    let mut content_lengths = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.as_str());
+    let length = if transfer_encodings.peek().is_some() {
+        if content_lengths.next().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "response combines transfer encoding and content length",
@@ -524,11 +534,14 @@ fn parse_http11_response<R: BufRead>(
         }
         None
     } else {
-        agreed_content_length(&response.headers)?
+        agreed_content_length(content_lengths)?
     };
-    let chunked = transfer_encoding
-        .and_then(|(_, value)| value.rsplit(',').next())
-        .is_some_and(|coding| trim_ows(coding).eq_ignore_ascii_case("chunked"));
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2
+    let chunked = transfer_encodings
+        .flat_map(|(_, value)| value.rsplit(','))
+        .map(trim_ows)
+        .find(|coding| !coding.is_empty())
+        .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"));
     response.body = if chunked {
         read_chunked_body(reader, remaining)?
     } else if let Some(len) = length {
@@ -550,7 +563,9 @@ fn parse_http11_response<R: BufRead>(
     Ok(response)
 }
 
-fn agreed_content_length(headers: &[(String, String)]) -> io::Result<Option<usize>> {
+pub(super) fn agreed_content_length<'a>(
+    fields: impl IntoIterator<Item = &'a str>,
+) -> io::Result<Option<usize>> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -558,10 +573,9 @@ fn agreed_content_length(headers: &[(String, String)]) -> io::Result<Option<usiz
         )
     };
     let mut length = None;
-    for value in headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .flat_map(|(_, value)| value.split(','))
+    for value in fields
+        .into_iter()
+        .flat_map(|value| value.split(','))
         .map(trim_ows)
     {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -716,7 +730,7 @@ pub(super) fn check_new_request_headers(
         return Ok(());
     }
     let mut fields = request_header_fields(stored, None, false)?;
-    apply_request_header_block(&mut fields, flags, raw, false)
+    apply_request_header_block(&mut fields, flags, raw, false, true)
 }
 
 fn request_header_fields(
@@ -730,7 +744,8 @@ fn request_header_fields(
         .map(|(flags, raw)| (*flags, raw.as_str()))
         .chain(send.map(|raw| (0, raw)))
     {
-        apply_request_header_block(&mut fields, flags, raw, upgrade)?;
+        // Stored ADD_IF_NEW blocks have already passed the duplicate check.
+        apply_request_header_block(&mut fields, flags, raw, upgrade, false)?;
     }
     Ok(fields)
 }
@@ -740,6 +755,7 @@ fn apply_request_header_block(
     flags: u32,
     raw: &str,
     upgrade: bool,
+    check_new: bool,
 ) -> Result<(), (u32, String)> {
     let apply = |line: &str| {
         if line.is_empty() {
@@ -759,7 +775,7 @@ fn apply_request_header_block(
         } else {
             trim_ows(name)
         };
-        apply_request_header(fields, flags, name, trim_ows(value))
+        apply_request_header(fields, flags, name, trim_ows(value), check_new)
     };
     if upgrade {
         raw.lines().try_for_each(apply)
@@ -773,11 +789,12 @@ fn apply_request_header(
     flags: u32,
     name: &str,
     value: &str,
+    check_new: bool,
 ) -> Result<(), (u32, String)> {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
     let same_name = |(field, _): &(String, String)| name.eq_ignore_ascii_case(field);
     if flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW != 0 {
-        if fields.iter().any(same_name) {
+        if check_new && fields.iter().any(same_name) {
             // Microsoft does not specify the duplicate error. Use ERROR_INVALID_PARAMETER.
             return Err((
                 ERROR_INVALID_PARAMETER,
@@ -1146,6 +1163,22 @@ pub(super) fn exchange(
         request.metadata.verb == "HEAD",
     )
     .map_err(map_error)?;
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-9.8
+    // A successful HTTP parse observes EOF only for a close-delimited body.
+    // Its TLS transport must have received close_notify to prove completeness.
+    if matches!(
+        transport
+            .reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tls_end,
+        Some(TlsReadEnd::SocketEof)
+    ) {
+        return Err(map_error(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "close-delimited TLS response ended without close_notify",
+        )));
+    }
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
     let switching_framing = response.headers.iter().any(|(name, _)| {

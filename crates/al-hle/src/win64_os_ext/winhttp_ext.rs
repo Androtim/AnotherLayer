@@ -1905,7 +1905,20 @@ impl WinHttpState {
 
         let avail = unsafe { ptr::read_unaligned(lpdw_buffer_length) };
         if as_number {
-            let Ok(num) = value_str.trim().parse::<u32>() else {
+            // Use the agreed decimal length for a coalesced field. Keep the
+            // original field available to string queries.
+            let num = if query_id == WINHTTP_QUERY_CONTENT_LENGTH
+                && status_code != 101
+                && value_str.contains(',')
+            {
+                transport::agreed_content_length([value_str.as_str()])
+                    .ok()
+                    .flatten()
+                    .and_then(|length| u32::try_from(length).ok())
+            } else {
+                value_str.trim().parse::<u32>().ok()
+            };
+            let Some(num) = num else {
                 return fail(ERROR_INVALID_PARAMETER);
             };
             let need = size_of::<u32>() as u32;
