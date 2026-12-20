@@ -219,6 +219,12 @@ fn send_request(state: &WinHttpState, request: usize, headers: &str) -> i32 {
     unsafe { state.send_request(request, headers.as_ptr(), u32::MAX, ptr::null(), 0, 0, 0) }
 }
 
+fn add_fields(state: &WinHttpState, request: usize, fields: &str, flags: u32) -> i32 {
+    let fields = wide(fields);
+    // SAFETY: The fields are a readable, NUL-terminated UTF-16 string.
+    unsafe { state.add_request_headers(request, fields.as_ptr(), u32::MAX, flags) }
+}
+
 fn query_status(state: &WinHttpState, request: usize) -> u32 {
     let mut status = 0u32;
     let mut size = 4;
@@ -977,6 +983,188 @@ fn winhttp_aeg_f1_add_if_new_rejects_unoffered_selection() {
 #[test]
 fn winhttp_aeg_f1_add_if_new_retains_offered_selection() {
     check_aeg_f1_subprotocol_selection("one", None);
+}
+
+#[test]
+fn winhttp_aeg_f1_header_modifiers_apply_to_http_and_upgrade_requests() {
+    for upgrade in [false, true] {
+        let peer = Peer::start(None, move |mut io| {
+            let head = io.read_request();
+            assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+            assert_eq!(
+                header_values(&head, "X-Comma"),
+                ["one, three", "two", "four"]
+            );
+            assert_eq!(header_values(&head, "X-Semicolon"), ["a=1; c=3", "b=2"]);
+            assert_eq!(header_values(&head, "X-Replace"), ["new"]);
+            assert_eq!(header_values(&head, "X-Readded"), ["fresh"]);
+            assert_eq!(header_values(&head, "X-Added"), ["new"]);
+            assert_eq!(header_values(&head, "X-Empty"), [""]);
+            for name in ["X-Remove", "X-Missing", "X-Rolled-Back"] {
+                assert!(header_values(&head, name).is_empty(), "{name}");
+            }
+            if upgrade {
+                // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
+                assert_eq!(
+                    header_values(&head, "Sec-WebSocket-Protocol"),
+                    ["one, three, two, four"]
+                );
+                let accept = request_accept(&head);
+                io.send(
+                    format!(
+                        "{}Sec-WebSocket-Protocol: four\r\n\r\n",
+                        switching_protocols(&accept)
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                assert!(header_values(&head, "Upgrade").is_empty());
+                assert!(header_values(&head, "Sec-WebSocket-Key").is_empty());
+                io.send(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (session, connection, request) = client_request(&state, peer.address.port(), false);
+        assert_eq!(
+            add_fields(
+                &state,
+                request,
+                "X-Comma: one\r\nX-Comma: two\r\nX-Semicolon: a=1\r\nX-Semicolon: b=2\r\n\
+                 X-Replace: old\r\nX-Remove: old\r\nX-Readded: old\r\nX-Empty:\r\n",
+                WINHTTP_ADDREQ_FLAG_ADD
+            ),
+            1
+        );
+        assert_eq!(
+            add_fields(
+                &state,
+                request,
+                "X-Rolled-Back: rejected\r\nx-empty: duplicate\r\n",
+                WINHTTP_ADDREQ_FLAG_ADD_IF_NEW
+            ),
+            0
+        );
+        assert_eq!(state.last_error(), ERROR_INVALID_PARAMETER);
+        if upgrade {
+            assert_eq!(
+                add_fields(
+                    &state,
+                    request,
+                    "Sec-WebSocket-Protocol: one\r\nSec-WebSocket-Protocol: two\r\n",
+                    WINHTTP_ADDREQ_FLAG_ADD
+                ),
+                1
+            );
+            set_upgrade(&state, request);
+            assert_eq!(
+                add_fields(
+                    &state,
+                    request,
+                    "Sec-WebSocket-Protocol: three\r\n",
+                    WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA
+                ),
+                1
+            );
+        }
+        for (fields, flags) in [
+            (
+                "x-comma: three\r\n",
+                WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA,
+            ),
+            (
+                "x-semicolon: c=3\r\n",
+                WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON,
+            ),
+            (
+                "x-replace: new\r\nx-remove: \t\r\nx-readded:\r\nX-Missing: ignored\r\n",
+                WINHTTP_ADDREQ_FLAG_REPLACE,
+            ),
+            (
+                "X-Added: new\r\n",
+                WINHTTP_ADDREQ_FLAG_REPLACE | WINHTTP_ADDREQ_FLAG_ADD,
+            ),
+            ("X-Readded: fresh\r\n", WINHTTP_ADDREQ_FLAG_ADD_IF_NEW),
+        ] {
+            assert_eq!(add_fields(&state, request, fields, flags), 1);
+        }
+        let send = if upgrade {
+            "X-Comma: four\r\nSec-WebSocket-Protocol: four\r\n"
+        } else {
+            "X-Comma: four\r\n"
+        };
+        assert_eq!(send_request(&state, request, send), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(
+            query_status(&state, request),
+            if upgrade { 101 } else { 200 }
+        );
+        if upgrade {
+            drop(state.take_upgrade(request).unwrap());
+        } else {
+            let mut body = [0; 2];
+            let mut count = 0;
+            // SAFETY: Both outputs are writable for their advertised sizes.
+            assert_eq!(
+                unsafe { state.read_data(request, body.as_mut_ptr().cast(), 2, &mut count) },
+                1
+            );
+            assert_eq!((body, count), (*b"ok", 2));
+        }
+        for handle in [request, connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+        peer.finish();
+    }
+}
+
+#[test]
+fn winhttp_aeg_f1_invalid_effective_protocol_tokens_never_connect() {
+    for (fields, modifier, send) in [
+        ("two", WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON, ""),
+        ("two words", WINHTTP_ADDREQ_FLAG_ADD, ""),
+        ("two,", WINHTTP_ADDREQ_FLAG_ADD, ""),
+        (
+            "two",
+            WINHTTP_ADDREQ_FLAG_ADD,
+            "Sec-WebSocket-Protocol: one\r\n",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = WinHttpState::new();
+        let (session, connection, request) =
+            client_request(&state, listener.local_addr().unwrap().port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(
+            add_fields(
+                &state,
+                request,
+                "Sec-WebSocket-Protocol: one\r\n",
+                WINHTTP_ADDREQ_FLAG_ADD
+            ),
+            1
+        );
+        assert_eq!(
+            add_fields(
+                &state,
+                request,
+                &format!("sec-websocket-protocol: {fields}\r\n"),
+                modifier
+            ),
+            1
+        );
+        let result = send_request(&state, request, send);
+        let error = state.last_error();
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "invalid protocol reached the network: {fields:?} / {send:?}"
+        );
+        assert_eq!((result, error), (0, ERROR_INVALID_PARAMETER));
+        for handle in [request, connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+    }
 }
 
 fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {

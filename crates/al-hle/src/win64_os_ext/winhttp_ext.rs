@@ -110,7 +110,11 @@ pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 pub const WINHTTP_QUERY_CUSTOM: u32 = 65535;
 pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
-/// `WINHTTP_ADDREQ_FLAG_*` modifiers.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+// The reference names the modifiers without numeric values. The encodings are ABI assumptions.
+const WINHTTP_ADDREQ_FLAG_ADD_IF_NEW: u32 = 0x1000_0000;
+const WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA: u32 = 0x4000_0000;
+const WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON: u32 = 0x0100_0000;
 pub const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
 pub const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
 
@@ -1281,7 +1285,7 @@ impl WinHttpState {
         )
     }
 
-    /// `WinHttpAddRequestHeaders` -> validates Request handle, stores headers, returns `1`.
+    /// `WinHttpAddRequestHeaders` validates the request and stores header modifications.
     ///
     /// # Safety
     /// `lpsz_headers` must reference readable UTF-16LE data for `dw_headers_length` units (or NUL).
@@ -1322,6 +1326,14 @@ impl WinHttpState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match table.entries.get_mut(&h_request) {
             Some(HandleEntry::Request(req)) => {
+                if let Err((code, detail)) = transport::check_new_request_headers(
+                    &req.metadata.headers,
+                    dw_modifiers,
+                    &header_str,
+                ) {
+                    drop(table);
+                    return self.fail_with("WinHttpAddRequestHeaders", code, detail, 0);
+                }
                 req.metadata.headers.push((dw_modifiers, header_str));
                 req.metadata.truncated_headers |= !complete;
             }

@@ -430,7 +430,7 @@ fn format_http11_request(
         format!("{server_name}:{server_port}")
     };
 
-    let mut header_lines = Vec::new();
+    let mut header_lines = request_header_fields(&req.headers, send_headers, req.upgrade)?;
     let upgrade = if req.upgrade {
         // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-3
         if server_name.trim() != server_name
@@ -441,20 +441,8 @@ fn format_http11_request(
         {
             return Err(invalid_upgrade_request());
         }
-        Some(upgrade_headers(
-            &mut header_lines,
-            &req.headers,
-            send_headers,
-        )?)
+        Some(upgrade_headers(&mut header_lines)?)
     } else {
-        for value in req
-            .headers
-            .iter()
-            .map(|(_, raw)| raw.as_str())
-            .chain(send_headers)
-        {
-            append_parsed_headers(&mut header_lines, value);
-        }
         None
     };
     let has_header = |name: &str| {
@@ -679,16 +667,113 @@ fn response_text(bytes: &[u8], preserve_octets: bool) -> Cow<'_, str> {
     }
 }
 
-fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
-    for line in raw.split(['\r', '\n']) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+pub(super) fn check_new_request_headers(
+    stored: &[(u32, String)],
+    flags: u32,
+    raw: &str,
+) -> Result<(), (u32, String)> {
+    if flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW == 0 {
+        return Ok(());
+    }
+    let mut fields = request_header_fields(stored, None, false)?;
+    apply_request_header_block(&mut fields, flags, raw, false)
+}
+
+fn request_header_fields(
+    stored: &[(u32, String)],
+    send: Option<&str>,
+    upgrade: bool,
+) -> Result<Vec<(String, String)>, (u32, String)> {
+    let mut fields = Vec::new();
+    for (flags, raw) in stored
+        .iter()
+        .map(|(flags, raw)| (*flags, raw.as_str()))
+        .chain(send.map(|raw| (0, raw)))
+    {
+        apply_request_header_block(&mut fields, flags, raw, upgrade)?;
+    }
+    Ok(fields)
+}
+
+fn apply_request_header_block(
+    fields: &mut Vec<(String, String)>,
+    flags: u32,
+    raw: &str,
+    upgrade: bool,
+) -> Result<(), (u32, String)> {
+    let apply = |line: &str| {
+        if line.is_empty() {
+            return Ok(());
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            out.push((k.trim().to_owned(), v.trim().to_owned()));
+        let Some((name, value)) = line.split_once(':') else {
+            if upgrade {
+                return Err(invalid_upgrade_request());
+            }
+            return Ok(());
+        };
+        let (name, value) = if upgrade {
+            if !is_token(name) {
+                return Err(invalid_upgrade_request());
+            }
+            (name, trim_ows(value))
+        } else {
+            (name.trim(), value.trim())
+        };
+        apply_request_header(fields, flags, name, value)
+    };
+    if upgrade {
+        raw.lines().try_for_each(apply)
+    } else {
+        raw.split(['\r', '\n']).map(str::trim).try_for_each(apply)
+    }
+}
+
+fn apply_request_header(
+    fields: &mut Vec<(String, String)>,
+    flags: u32,
+    name: &str,
+    value: &str,
+) -> Result<(), (u32, String)> {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+    let same_name = |(field, _): &(String, String)| name.eq_ignore_ascii_case(field);
+    if flags & WINHTTP_ADDREQ_FLAG_ADD_IF_NEW != 0 {
+        if fields.iter().any(same_name) {
+            // Microsoft does not specify the duplicate error. Use ERROR_INVALID_PARAMETER.
+            return Err((
+                ERROR_INVALID_PARAMETER,
+                "request header already exists".into(),
+            ));
+        }
+    } else if flags & WINHTTP_ADDREQ_FLAG_REPLACE != 0 {
+        let previous_count = fields.len();
+        fields.retain(|field| !same_name(field));
+        if value.is_empty()
+            || (previous_count == fields.len() && flags & WINHTTP_ADDREQ_FLAG_ADD == 0)
+        {
+            return Ok(());
+        }
+    } else {
+        let separator = match flags
+            & (WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA
+                | WINHTTP_ADDREQ_FLAG_COALESCE_WITH_SEMICOLON)
+        {
+            0 => None,
+            WINHTTP_ADDREQ_FLAG_COALESCE_WITH_COMMA => Some(", "),
+            _ => Some("; "),
+        };
+        if let Some((separator, (_, current))) = separator.and_then(|separator| {
+            fields
+                .iter_mut()
+                .find(|field| same_name(field))
+                .map(|field| (separator, field))
+        }) {
+            current.push_str(separator);
+            current.push_str(value);
+            return Ok(());
         }
     }
+    fields.push((name.to_owned(), value.to_owned()));
+    Ok(())
 }
 
 // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
@@ -927,41 +1012,10 @@ fn is_ipvfuture(address: &str) -> bool {
             .all(|byte| byte == b':' || reg_name_byte(byte))
 }
 
-fn upgrade_headers(
-    fields: &mut Vec<(String, String)>,
-    stored_headers: &[(u32, String)],
-    send_headers: Option<&str>,
-) -> Result<UpgradeHeaders, (u32, String)> {
-    let source = stored_headers
-        .iter()
-        .map(|(flags, raw)| (*flags, raw.as_str()))
-        .chain(send_headers.map(|raw| (0, raw)));
-    let mut effective: Vec<(&str, &str)> = Vec::new();
-    for (flags, raw) in source {
-        for line in raw.lines().filter(|line| !line.is_empty()) {
-            let (name, value) = line.split_once(':').ok_or_else(invalid_upgrade_request)?;
-            if !is_token(name) {
-                return Err(invalid_upgrade_request());
-            }
-            let value = trim_ows(value);
-            // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
-            if flags & WINHTTP_ADDREQ_FLAG_REPLACE != 0 {
-                let previous_count = effective.len();
-                effective.retain(|(field, _)| !name.eq_ignore_ascii_case(field));
-                let existed = previous_count != effective.len();
-                // Stored AddRequestHeaders calls already returned success. A
-                // REPLACE of a missing field contributes only with ADD set.
-                if value.is_empty() || (!existed && flags & WINHTTP_ADDREQ_FLAG_ADD == 0) {
-                    continue;
-                }
-            }
-            effective.push((name, value));
-        }
-    }
-
+fn upgrade_headers(fields: &mut Vec<(String, String)>) -> Result<UpgradeHeaders, (u32, String)> {
     let mut offered = Vec::new();
     let mut host_seen = false;
-    for (name, value) in effective {
+    for (name, value) in fields.iter() {
         if !valid_field_value(value) {
             return Err(invalid_upgrade_request());
         }
@@ -981,7 +1035,6 @@ fn upgrade_headers(
                     }
                     offered.push(protocol.to_owned());
                 }
-                continue;
             }
             "host" => {
                 if host_seen || !valid_upgrade_authority(value) {
@@ -991,8 +1044,8 @@ fn upgrade_headers(
             }
             _ => {}
         }
-        fields.push((name.to_owned(), value.to_owned()));
     }
+    fields.retain(|(name, _)| !name.eq_ignore_ascii_case("Sec-WebSocket-Protocol"));
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1
     let key = crate::websocket::client_key()
         .map_err(|error| (ERROR_WINHTTP_CANNOT_CONNECT, format!("{error:?}")))?;
