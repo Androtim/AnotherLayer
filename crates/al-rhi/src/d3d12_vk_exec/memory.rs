@@ -47,6 +47,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr;
 
+// Vulkan 1.1 core dedicated-allocation structure type (`VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO`).
+const VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: u32 = 1_000_127_001;
+const VK_ERROR_OUT_OF_HOST_MEMORY: i32 = -1;
+const VK_ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
+
+#[repr(C)]
+struct VkMemoryDedicatedAllocateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    image: VkImage,
+    buffer: VkBuffer,
+}
+
 pub(super) struct GpuBufferRes {
     pub buffer: VkBuffer,
     pub memory: VkDeviceMemory,
@@ -1665,7 +1678,7 @@ impl D3d12VkExecutor {
         let align = reqs.alignment.max(1);
         let size = reqs.size.max(1);
         if size <= self.slab_pool.max_alloc_bytes() {
-            if self.slab_pool.pending_retire_count() > 0 {
+            if self.slab_pool.pending_retire_count() > 0 || !self.pending_res_destroys.is_empty() {
                 self.retire_completed_submissions();
             }
             let key = SlabBlockKey {
@@ -1752,8 +1765,24 @@ impl D3d12VkExecutor {
         p_next: *const c_void,
         priority: f32,
     ) -> Result<(VkDeviceMemory, u64, bool), AlError> {
+        // Non-stalling reclamation of GPU-completed destroyed resources and empty slabs
+        // before allocating new large dedicated memory (e.g. across resolution switches).
+        if !self.pending_res_destroys.is_empty() || self.slab_pool.pending_retire_count() > 0 {
+            self.retire_completed_submissions();
+        }
         let mut memory: VkDeviceMemory = 0;
-        let res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
+        let mut res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
+        if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY)
+            && (!self.pending_res_destroys.is_empty()
+                || !self.pending_submits.is_empty()
+                || self.slab_pool.pending_retire_count() > 0)
+        {
+            // Drain in-flight submissions so queued destroys and empty slabs return memory
+            // to the driver, then retry the allocation once.
+            let _ = self.wait_all_pending_submissions();
+            self.retire_completed_submissions();
+            res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
+        }
         if res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,
@@ -2831,26 +2860,46 @@ impl D3d12VkExecutor {
         };
         let destroy_image_fn = self.vk_dev.device_fns().destroy_image;
         let bind_image_fn = self.vk_dev.device_fns().bind_image_memory;
-        let img_prio = if params.is_rtv || alloc.is_depth || params.is_uav {
-            1.0
-        } else {
-            0.5
+        let is_attachment_or_uav = params.is_rtv || alloc.is_depth || params.is_uav;
+        let img_prio = if is_attachment_or_uav { 1.0 } else { 0.5 };
+        let dedicated_info = VkMemoryDedicatedAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            image: img,
+            buffer: 0,
         };
-        let (memory, memory_offset, owns_memory, _) = match self.alloc_committed_memory_or_slab(
-            res_id,
-            alloc.reqs,
-            mem_idx,
-            false,
-            false,
-            ptr::null(),
-            img_prio,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                unsafe { destroy_image_fn(dev, img, ptr::null()) };
-                return Err(err);
-            }
-        };
+        let (memory, memory_offset, owns_memory, _) =
+            if is_attachment_or_uav && alloc.reqs.size > self.slab_pool.max_alloc_bytes() {
+                match self.alloc_dedicated_memory(
+                    res_id,
+                    alloc.reqs.size.max(1),
+                    mem_idx,
+                    (&raw const dedicated_info).cast(),
+                    img_prio,
+                ) {
+                    Ok((m, off, owns)) => (m, off, owns, 0),
+                    Err(err) => {
+                        unsafe { destroy_image_fn(dev, img, ptr::null()) };
+                        return Err(err);
+                    }
+                }
+            } else {
+                match self.alloc_committed_memory_or_slab(
+                    res_id,
+                    alloc.reqs,
+                    mem_idx,
+                    false,
+                    false,
+                    ptr::null(),
+                    img_prio,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        unsafe { destroy_image_fn(dev, img, ptr::null()) };
+                        return Err(err);
+                    }
+                }
+            };
         if unsafe { bind_image_fn(dev, img, memory, memory_offset) } != VK_SUCCESS {
             unsafe { destroy_image_fn(dev, img, ptr::null()) };
             self.release_exec_resource_inner(res_id, false);
@@ -4550,5 +4599,165 @@ mod tests {
         );
         assert!(unaligned_plan.buf_binds.is_empty());
         assert_eq!(unaligned_plan.rejected_count, 1);
+    }
+
+    #[test]
+    fn resolution_switch_dedicated_rt_cycles_reclaim_vram_without_growth_or_budget_collapse() {
+        use crate::d3d12_vk_exec::types::{D3d12ExecCommand, D3d12ExecQueueKind};
+        use crate::{AdaptiveBudgetConfig, AdaptiveVramController, GraphicsDevice, VulkanDevice};
+
+        let _gpu_guard = crate::gpu_test_lock();
+        let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
+            return;
+        };
+        let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
+        let base_snap = exec.vulkan_device().query_memory_budget().ok();
+        let mut vram_ctrl =
+            AdaptiveVramController::new(AdaptiveBudgetConfig::default()).expect("controller");
+
+        let resolutions = [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)];
+        let mut next_res_id = 90_000u64;
+        let mut prev_ids: Vec<u64> = Vec::new();
+        let mut cycle1_peak_used = 0u64;
+        let mut cycle4_peak_used = 0u64;
+
+        for cycle in 0..4usize {
+            for &(w, h) in &resolutions {
+                let rtv_id = next_res_id;
+                let dsv_id = next_res_id + 1;
+                let uav_id = next_res_id + 2;
+                let buf_id = next_res_id + 3;
+                next_res_id += 4;
+
+                let specs = [
+                    D3d12ExecResourceSpec {
+                        id: rtv_id,
+                        kind: D3d12ExecResourceKind::Texture2D {
+                            width: w,
+                            height: h,
+                            mip_levels: 1,
+                            dxgi_format: 10, // DXGI_FORMAT_R16G16B16A16_FLOAT
+                            is_depth: false,
+                            is_rtv: true,
+                        },
+                        placed_heap: None,
+                    },
+                    D3d12ExecResourceSpec {
+                        id: dsv_id,
+                        kind: D3d12ExecResourceKind::Texture2D {
+                            width: w,
+                            height: h,
+                            mip_levels: 1,
+                            dxgi_format: 40, // DXGI_FORMAT_D32_FLOAT
+                            is_depth: true,
+                            is_rtv: false,
+                        },
+                        placed_heap: None,
+                    },
+                    D3d12ExecResourceSpec {
+                        id: uav_id,
+                        kind: D3d12ExecResourceKind::Texture2D {
+                            width: w,
+                            height: h,
+                            mip_levels: 1,
+                            dxgi_format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+                            is_depth: false,
+                            is_rtv: true,
+                        },
+                        placed_heap: None,
+                    },
+                    D3d12ExecResourceSpec {
+                        id: buf_id,
+                        kind: D3d12ExecResourceKind::Buffer {
+                            size_bytes: 16 * 1024 * 1024,
+                            is_upload: false,
+                            is_readback: false,
+                        },
+                        placed_heap: None,
+                    },
+                ];
+                let cmds = [D3d12ExecCommand::ClearRtv {
+                    resource_id: rtv_id,
+                    mip_slice: 0,
+                    first_array_slice: 0,
+                    array_size: 1,
+                    color: [0.1, 0.2, 0.3, 1.0],
+                    rects: Vec::new(),
+                }];
+
+                // Destroy prior preset's targets while GPU work may still be in flight, then
+                // immediately allocate and submit the next resolution's targets.
+                for old_id in prev_ids.drain(..) {
+                    exec.destroy_resource(old_id);
+                }
+
+                exec.execute_batch_on_queue(
+                    D3d12ExecQueueKind::Direct,
+                    &specs,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &cmds,
+                    &[],
+                    &[],
+                    false,
+                    None,
+                )
+                .expect("execute resolution-switch batch");
+                prev_ids.extend([rtv_id, dsv_id, uav_id, buf_id]);
+
+                if let Ok(snap) = exec.vulkan_device().query_memory_budget() {
+                    if cycle == 0 {
+                        cycle1_peak_used = cycle1_peak_used.max(snap.used_bytes);
+                    } else if cycle == 3 {
+                        cycle4_peak_used = cycle4_peak_used.max(snap.used_bytes);
+                    }
+                    if snap.is_valid() {
+                        let act = vram_ctrl.update(&snap).expect("vram controller update");
+                        if !snap.is_oversubscribed() {
+                            let reported_budget = ((snap.budget_bytes as f64)
+                                * f64::from(act.reported_budget_clamp_ratio))
+                                as u64;
+                            assert!(
+                                reported_budget >= snap.used_bytes,
+                                "reported budget {reported_budget} dropped below live usage {}",
+                                snap.used_bytes
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        for old_id in prev_ids.drain(..) {
+            exec.destroy_resource(old_id);
+        }
+        exec.wait_all_pending_submissions()
+            .expect("drain pending submissions");
+        exec.retire_completed();
+
+        assert!(
+            exec.pending_res_destroys.is_empty(),
+            "all destroyed resources must retire after queue drain"
+        );
+        assert!(
+            exec.res_allocated_bytes.is_empty(),
+            "all resolution-switch allocations must be reclaimed (remaining: {})",
+            exec.res_allocated_bytes.len()
+        );
+        if let (Some(before), Ok(after)) = (base_snap, exec.vulkan_device().query_memory_budget()) {
+            // 4 cycles of 720p..4K RT/DSV/UAV + 16 MiB buffers must not grow unboundedly.
+            let growth = cycle4_peak_used.saturating_sub(cycle1_peak_used);
+            assert!(
+                growth <= 128 * 1024 * 1024,
+                "unbounded VRAM growth across 4 resolution-switch cycles: {growth} bytes"
+            );
+            let residual = after.used_bytes.saturating_sub(before.used_bytes);
+            assert!(
+                residual <= 64 * 1024 * 1024,
+                "residual VRAM after full teardown exceeded tolerance: {residual} bytes"
+            );
+        }
     }
 }

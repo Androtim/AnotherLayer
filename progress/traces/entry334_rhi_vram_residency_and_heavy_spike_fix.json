@@ -1,0 +1,122 @@
+{
+  "entry": 334,
+  "milestone": "M14",
+  "title": "RHI VRAM budget headroom preservation, proactive dedicated-allocation reclamation, and Heavy preset GPU spike root-cause analysis",
+  "branch": "entry334-rhi-vram-residency-and-heavy-spike-fix",
+  "base_commit": "159882a",
+  "environment": {
+    "os": "Windows 11 x86_64",
+    "rustc": "1.98.1-x86_64-pc-windows-gnu",
+    "build_profile": "release (al-runtime --bin al-run)",
+    "gpu": "NVIDIA GeForce RTX 4060 Ti",
+    "vram_total_mib": 8188,
+    "nvidia_driver": "621.24",
+    "vulkan_api": "1.4.357",
+    "gpu_util_before_run_pct": 0,
+    "gpu_mem_used_before_run_mib": 1342,
+    "gpu_temp_before_run_c": 38.31,
+    "layerbench_cli_version": "0.4.0"
+  },
+  "root_cause_analysis": {
+    "issue_1_extreme_budget_mb_collapse": {
+      "symptom": "In Extreme 4K, AnotherLayer reported budget_mb dropping 6903.40 -> 5682.53 -> 5391.07 -> 5071.17 MiB across 720p..4K while vram_mb rose to 6222.86 MiB (exceeding reported budget by 1.15 GiB), and post-teardown Suite 09 dxgi_live_vram_budget_signal remained depressed at 6356 MiB at 203 MiB usage. Native DX12 stayed steady at ~6903 MiB.",
+      "root_cause": "Not a Vulkan VRAM leak: live nvidia-smi confirmed Vulkan device memory tracked Native DX12 within ~5 MiB across all resolutions and returned 100% to baseline (1357 MiB vs 1377 MiB pre-run) on teardown. The budget collapse came from AdaptiveVramController::update in crates/al-rhi/src/lib.rs, which scaled reported_budget_clamp_ratio linearly from 1.0 down to min_reported_budget_scale (0.65) via throttle_factor whenever utilization exceeded 82% (enter_elevated_ratio). At 85-90% utilization (not oversubscribed, 680-1050 MiB of real OS headroom remaining), multiplying live VK_EXT_memory_budget by reported_budget_clamp_ratio pushed DXGI_QUERY_VIDEO_MEMORY_INFO.Budget 1.15 GiB below CurrentUsage, fabricating a false oversubscription signal. During post-teardown hysteresis dwell, the stale clamp also depressed reported budget to 6356 MiB at 2.8% utilization.",
+      "fix": [
+        "Updated AdaptiveVramController::update in crates/al-rhi/src/lib.rs so internal actuators (throttle_factor, transient_aliasing_bias, idle_pool_retire_aggressiveness) keep full bidirectional hysteresis while reported_budget_clamp_ratio preserves truthful headroom: full emergency clamp (down to min_reported_budget_scale) on real OS oversubscription (used_bytes > budget_bytes), immediate 1.0 when raw_util <= exit_elevated_ratio, and at most a smooth fraction of remaining headroom (1.0 - (1.0 - raw_util) * throttle_factor * clamp_drop) when elevated/critical without oversubscription, guaranteeing reported_budget >= used_bytes at all times.",
+        "Updated D3d12VkExecutor::alloc_dedicated_memory and alloc_committed_memory_or_slab in crates/al-rhi/src/d3d12_vk_exec/memory.rs to run non-stalling retire_completed_submissions() before dedicated allocations and new slabs (with OOM drain-and-retry if pending destroys or submits remain), and chained Vulkan 1.1 core VkMemoryDedicatedAllocateInfo on dedicated RTV/DSV/UAV images (>2 MiB)."
+      ]
+    },
+    "issue_2_heavy_non_monotonic_gpu_ms_spike": {
+      "symptom": "Heavy 720p/1080p/1440p presets sporadically showed 2-3x higher gpu_ms than higher resolutions (e.g., 1080p 16-19 ms while 1440p/4K ran at 6-12 ms).",
+      "root_cause": "Confirmed via live 150 ms nvidia-smi clock/power-state telemetry on both AnotherLayer and Native DX12: during LayerBench's 5-second ramp_adaptive_vram_to_target texture-upload loop (10-55% GPU utilization), NVIDIA dynamic power management downclocks the RTX 4060 Ti from P0 (2625-2850 MHz core / 9001 MHz mem) to P5 (480-555 MHz core / 810 MHz mem, ~5.5x lower core clock and 11x lower memory clock). Both Native DX12 (720p=10.00 ms, 1080p=13.28 ms, 1440p=6.56 ms, 4K=13.23 ms in paired P5 capture) and AnotherLayer (720p=10.56 ms, 1080p=19.49 ms, 1440p=20.13 ms, 4K=12.32 ms in paired P5 capture) stay in P5 across the initial low-res presets until sustained GPU utilization exceeds ~68% for >200 ms, which triggers P0 boost and drops gpu_ms sharply at higher resolutions. Once boosted to P0, AnotherLayer beats Native DX12 at 4K (12.28 ms vs 13.23 ms Heavy RT Full; 8.52 ms vs 11.69 ms Heavy RT Off; 47.86 ms vs 54.34 ms Extreme 4K).",
+      "paired_nvidia_smi_clock_evidence": {
+        "anotherlayer_heavy_suite06": {
+          "during_vram_ramp_and_720p_to_1440p": "P5, 495-510 MHz core, 810 MHz mem, 39-68% util, 11.8-15.2 W",
+          "at_4k_after_boost": "P0, 2625-2850 MHz core, 9001 MHz mem, 70-92% util, 53.5-72.6 W",
+          "vram_after_teardown_mib": "1357 MiB (vs 1377 MiB pre-run; 0 MiB leaked)"
+        },
+        "native_dx12_heavy_suite06": {
+          "during_vram_ramp_and_720p_to_1080p": "P5, 480-555 MHz core, 810 MHz mem, 26-55% util, 12.4-14.1 W",
+          "at_1440p_to_4k_after_boost": "P0, 2625-2835 MHz core, 9001 MHz mem, 72-95% util, 56.6-80.9 W",
+          "matrix_gpu_ms": {
+            "720p": 10.0,
+            "1080p": 13.28,
+            "1440p": 6.56,
+            "4k": 13.23
+          }
+        }
+      }
+    }
+  },
+  "before_after_comparison": {
+    "extreme_4k_budget_mb": {
+      "before_entry331": {
+        "720p": { "vram_mb": 5855.8438, "budget_mb": 6903.4023, "headroom_mb": 1047.5585 },
+        "1080p": { "vram_mb": 5916.9414, "budget_mb": 5682.5297, "headroom_mb": -234.4117 },
+        "1440p": { "vram_mb": 6000.9062, "budget_mb": 5391.0669, "headroom_mb": -609.8393 },
+        "4k": { "vram_mb": 6222.8594, "budget_mb": 5071.1686, "headroom_mb": -1151.6908 },
+        "suite09_post_teardown_budget_mb": 6356.0
+      },
+      "after_entry334": {
+        "720p": { "vram_mb": 5855.8438, "budget_mb": 6903.4023, "headroom_mb": 1047.5585 },
+        "1080p": { "vram_mb": 5916.9414, "budget_mb": 6728.9506, "headroom_mb": 812.0092 },
+        "1440p": { "vram_mb": 6000.9062, "budget_mb": 6705.6940, "headroom_mb": 704.7878 },
+        "4k": { "vram_mb": 6222.8594, "budget_mb": 6735.2057, "headroom_mb": 512.3463 },
+        "suite09_post_teardown_budget_mb": 7181.0
+      }
+    },
+    "post_fix_layerbench_runs": {
+      "heavy_rt_full": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 16221.02,
+        "pbr_scene_1280x720_ssim": 0.9996,
+        "screenshot_4k_ssim": 0.2051,
+        "screenshot_4k_sha256": "c12e4dd792e64c3c89b577c0afeef98cc417ec588b16de282a6fd5223a0dc61b",
+        "matrix": [
+          { "preset": "720p", "avg_fps": 79.9477, "low_1_fps": 69.0899, "gpu_ms": 10.252, "vram_mb": 5535.5938, "budget_mb": 6922.2188, "ssim": 0.2042 },
+          { "preset": "1080p", "avg_fps": 56.6132, "low_1_fps": 55.1806, "gpu_ms": 16.0607, "vram_mb": 5596.6914, "budget_mb": 6922.2188, "ssim": 0.2046 },
+          { "preset": "1440p", "avg_fps": 110.5082, "low_1_fps": 68.0379, "gpu_ms": 7.9571, "vram_mb": 5680.6562, "budget_mb": 6922.2188, "ssim": 0.2047 },
+          { "preset": "4k", "avg_fps": 74.7995, "low_1_fps": 71.6522, "gpu_ms": 12.2812, "vram_mb": 5902.6094, "budget_mb": 6922.2188, "ssim": 0.2051 }
+        ]
+      },
+      "heavy_rt_off": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 14617.65,
+        "pbr_scene_1280x720_ssim": 0.9996,
+        "screenshot_4k_ssim": 0.2096,
+        "screenshot_4k_sha256": "89d956d2234e55d7d0d0ac39eb00a69a9131b7d37a783f913b4a0e5b461303f1",
+        "matrix": [
+          { "preset": "720p", "avg_fps": 199.8881, "low_1_fps": 198.3222, "gpu_ms": 4.138, "vram_mb": 5471.4688, "budget_mb": 6903.4023, "ssim": 0.2086 },
+          { "preset": "1080p", "avg_fps": 114.4423, "low_1_fps": 112.548, "gpu_ms": 7.8273, "vram_mb": 5532.5664, "budget_mb": 6903.4023, "ssim": 0.209 },
+          { "preset": "1440p", "avg_fps": 66.0567, "low_1_fps": 61.6945, "gpu_ms": 13.567, "vram_mb": 5616.5312, "budget_mb": 6903.4023, "ssim": 0.2092 },
+          { "preset": "4k", "avg_fps": 105.477, "low_1_fps": 102.7844, "gpu_ms": 8.5158, "vram_mb": 5838.4844, "budget_mb": 6903.4023, "ssim": 0.2096 }
+        ]
+      },
+      "extreme_rt_full": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 17850.61,
+        "pbr_scene_1280x720_ssim": 0.9996,
+        "screenshot_4k_ssim": 0.2097,
+        "screenshot_4k_sha256": "433eec7d21e544344e9c71538a5933d7a4953614534894a6c8a4ef69c34fd09a",
+        "matrix": [
+          { "preset": "720p", "avg_fps": 50.9935, "low_1_fps": 50.3654, "gpu_ms": 17.2924, "vram_mb": 5855.8438, "budget_mb": 6903.4023, "ssim": 0.2084 },
+          { "preset": "1080p", "avg_fps": 59.3623, "low_1_fps": 59.3099, "gpu_ms": 14.6368, "vram_mb": 5916.9414, "budget_mb": 6728.9506, "ssim": 0.2088 },
+          { "preset": "1440p", "avg_fps": 39.3185, "low_1_fps": 38.239, "gpu_ms": 22.891, "vram_mb": 6000.9062, "budget_mb": 6705.694, "ssim": 0.2092 },
+          { "preset": "4k", "avg_fps": 19.6253, "low_1_fps": 19.4078, "gpu_ms": 47.8586, "vram_mb": 6222.8594, "budget_mb": 6735.2057, "ssim": 0.2097 }
+        ]
+      }
+    }
+  },
+  "verification": {
+    "fmt_check": "PASS",
+    "clippy_al_rhi_all_targets": "PASS (0 warnings)",
+    "cargo_test_al_rhi_full_native_rtx4060ti": "PASS (100%)",
+    "new_regression_tests": [
+      "lib::tests::adaptive_controller_never_reports_budget_below_usage_without_oversubscription",
+      "d3d12_vk_exec::memory::tests::resolution_switch_dedicated_rt_cycles_reclaim_vram_without_growth_or_budget_collapse"
+    ]
+  }
+}

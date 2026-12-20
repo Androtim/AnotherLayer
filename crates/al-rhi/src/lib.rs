@@ -853,7 +853,22 @@ impl AdaptiveVramController {
         self.last_throttle_factor = throttle_factor;
 
         let clamp_drop = 1.0 - self.config.min_reported_budget_scale;
-        let reported_budget_clamp_ratio = (1.0 - throttle_factor * clamp_drop).clamp(0.0, 1.0);
+        let reported_budget_clamp_ratio = if oversubscribed {
+            // Real OS oversubscription (used_bytes > budget_bytes): apply the full
+            // emergency budget clamp immediately so titles evict on frame 1.
+            (1.0 - throttle_factor * clamp_drop).clamp(0.0, 1.0)
+        } else if raw_util <= self.config.exit_elevated_ratio {
+            // Plenty of real OS headroom: report the full truthful budget without
+            // keeping a stale post-teardown clamp during hysteresis dwell.
+            1.0
+        } else {
+            // Elevated/critical utilization while still under the OS budget: reserve
+            // at most a smooth fraction of the remaining headroom so reported_budget
+            // never drops below live used_bytes (no phantom oversubscription).
+            let headroom = (1.0 - raw_util).clamp(0.0, 1.0);
+            let headroom_reserve = headroom * throttle_factor * clamp_drop;
+            (1.0 - headroom_reserve).clamp(self.config.min_reported_budget_scale, 1.0)
+        };
 
         Ok(BudgetActuators {
             pressure_level: self.pressure_level,
@@ -1291,5 +1306,39 @@ mod tests {
             ..base
         };
         assert!(!no_ctrl.supports_wave64());
+    }
+
+    #[test]
+    fn adaptive_controller_never_reports_budget_below_usage_without_oversubscription() {
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let budget_gib = 8u64;
+        // Sweep across high-utilization presets (85%..96% of OS budget, not oversubscribed)
+        // like 720p -> 1080p -> 1440p -> 4K under heavy streamed VRAM load.
+        for ratio in [0.85f64, 0.86, 0.88, 0.90, 0.93, 0.96] {
+            let s = snap(ratio, budget_gib);
+            for _ in 0..6 {
+                let act = ctrl.update(&s).unwrap();
+                let reported_budget =
+                    ((s.budget_bytes as f64) * f64::from(act.reported_budget_clamp_ratio)) as u64;
+                assert!(
+                    reported_budget >= s.used_bytes,
+                    "reported budget {reported_budget} dropped below used_bytes {} at util {ratio}",
+                    s.used_bytes
+                );
+                assert!(
+                    act.reported_budget_clamp_ratio >= 0.90,
+                    "unexpected budget collapse ({}) at non-oversubscribed util {ratio}",
+                    act.reported_budget_clamp_ratio
+                );
+            }
+        }
+        // Internal throttle still responds to high utilization so idle caches trim smoothly.
+        let high_act = ctrl.update(&snap(0.95, budget_gib)).unwrap();
+        assert!(high_act.throttle_factor > 0.5);
+
+        // Immediate teardown to 3% utilization must restore reported_budget_clamp_ratio to 1.0
+        // without leaving a stale depressed budget across subsequent queries.
+        let teardown_act = ctrl.update(&snap(0.03, budget_gib)).unwrap();
+        assert_eq!(teardown_act.reported_budget_clamp_ratio, 1.0);
     }
 }
