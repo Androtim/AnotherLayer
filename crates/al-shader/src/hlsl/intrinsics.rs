@@ -1657,7 +1657,9 @@ pub(crate) fn eval_builtin_call(
         | "WaveIsFirstLane"
         | "WaveActiveAllTrue"
         | "WaveActiveAnyTrue"
+        | "WaveActiveAllEqual"
         | "WaveActiveBallot"
+        | "WaveActiveCountBits"
         | "WaveActiveSum"
         | "WaveActiveProduct"
         | "WaveActiveMin"
@@ -1666,6 +1668,7 @@ pub(crate) fn eval_builtin_call(
         | "WaveActiveBitOr"
         | "WaveActiveBitXor"
         | "WavePrefixSum"
+        | "WavePrefixProduct"
         | "WavePrefixCountBits"
         | "WaveReadLaneAt"
         | "WaveReadLaneFirst"
@@ -4717,7 +4720,10 @@ fn emit_wave_intrinsic(
                 regs: vec![dst],
             })
         }
-        "WaveActiveAllTrue" | "WaveActiveAnyTrue" | "WavePrefixCountBits" => {
+        "WaveActiveAllTrue"
+        | "WaveActiveAnyTrue"
+        | "WaveActiveCountBits"
+        | "WavePrefixCountBits" => {
             expect_arg_count(l, name, args, 1, span)?;
             let raw = l.eval_expr(&args[0])?;
             let b = l.cast_val(&raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
@@ -4725,6 +4731,7 @@ fn emit_wave_intrinsic(
             let (op, ty) = match name {
                 "WaveActiveAllTrue" => (OP_WAVE_ACTIVE_ALL_TRUE, Ty::Scalar(ScalarTy::Bool)),
                 "WaveActiveAnyTrue" => (OP_WAVE_ACTIVE_ANY_TRUE, Ty::Scalar(ScalarTy::Bool)),
+                "WaveActiveCountBits" => (OP_WAVE_ACTIVE_COUNT_BITS, Ty::Scalar(ScalarTy::Uint)),
                 _ => (OP_WAVE_PREFIX_COUNT_BITS, Ty::Scalar(ScalarTy::Uint)),
             };
             let dst = l.alloc_temp();
@@ -4813,8 +4820,29 @@ fn emit_wave_intrinsic(
                 regs: vec![dst],
             })
         }
+        "WaveActiveAllEqual" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let val = l.eval_expr(&args[0])?;
+            let out_ty = match val.ty {
+                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Bool, n),
+                _ => Ty::Scalar(ScalarTy::Bool),
+            };
+            let mask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_WAVE_ACTIVE_ALL_EQUAL,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(val.regs[0], [0, 1, 2, 3])],
+            );
+            l.free_val(&val);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
         "WaveActiveSum" | "WaveActiveProduct" | "WaveActiveMin" | "WaveActiveMax"
-        | "WavePrefixSum" => {
+        | "WavePrefixSum" | "WavePrefixProduct" => {
             expect_arg_count(l, name, args, 1, span)?;
             let val = l.eval_expr(&args[0])?;
             let sk = match val.ty.scalar_kind() {
@@ -4841,6 +4869,8 @@ fn emit_wave_intrinsic(
                 ("WaveActiveMax", _) => OP_WAVE_ACTIVE_UMAX,
                 ("WavePrefixSum", ScalarTy::Float) => OP_WAVE_PREFIX_FSUM,
                 ("WavePrefixSum", _) => OP_WAVE_PREFIX_ISUM,
+                ("WavePrefixProduct", ScalarTy::Float) => OP_WAVE_PREFIX_FMUL,
+                ("WavePrefixProduct", _) => OP_WAVE_PREFIX_IMUL,
                 _ => unreachable!(),
             };
             let mask = ty_mask(&val.ty);

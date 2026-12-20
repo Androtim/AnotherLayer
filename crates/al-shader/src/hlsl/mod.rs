@@ -77,6 +77,7 @@ pub(crate) enum ShaderStageKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShaderTarget {
     pub stage: ShaderStageKind,
+    pub sm_major: u8,
     pub sm_minor: u8,
 }
 
@@ -112,12 +113,23 @@ impl ShaderTarget {
                 ),
             ));
         };
+        let sm_major = if rest.starts_with("6_") {
+            6
+        } else if rest.starts_with("5_") {
+            5
+        } else {
+            4
+        };
         let sm_minor = if rest == "5_1" || rest.starts_with("6_") {
             1
         } else {
             0
         };
-        Ok(Self { stage, sm_minor })
+        Ok(Self {
+            stage,
+            sm_major,
+            sm_minor,
+        })
     }
 
     pub(crate) const fn stage_code(self) -> u16 {
@@ -136,6 +148,10 @@ impl ShaderTarget {
 
     pub(crate) const fn is_sm51(self) -> bool {
         self.sm_minor >= 1
+    }
+
+    pub(crate) const fn is_sm6(self) -> bool {
+        self.sm_major >= 6
     }
 
     pub(crate) const fn is_dx12u_direct(self) -> bool {

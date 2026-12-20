@@ -164,6 +164,7 @@ const OP_RETURN: u16 = 253;
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
@@ -270,6 +271,8 @@ const CAP_SHADER_LAYER: u32 = 69;
 const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
+const CAP_MULTI_VIEW: u32 = 4439;
+const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -336,6 +339,7 @@ const DEC_PATCH: u32 = 15;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
@@ -358,6 +362,7 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
@@ -579,6 +584,8 @@ struct ProgramDecls {
     uses_barycentrics: bool,
     uses_vertex_id: Option<(u32, u8)>,
     uses_instance_id: Option<(u32, u8)>,
+    uses_view_id: Option<(u32, u8)>,
+    uses_per_primitive: bool,
     uses_global_id: bool,
     uses_group_id: bool,
     uses_local_id: bool,
@@ -612,6 +619,8 @@ struct InRegInfo {
     is_sys_pos: bool,
     is_vertex_id: bool,
     is_instance_id: bool,
+    is_view_id: bool,
+    is_per_primitive: bool,
     is_front_face: bool,
     is_sample_index: bool,
     is_barycentrics: bool,
@@ -633,6 +642,8 @@ impl Default for InRegInfo {
             is_sys_pos: false,
             is_vertex_id: false,
             is_instance_id: false,
+            is_view_id: false,
+            is_per_primitive: false,
             is_front_face: false,
             is_sample_index: false,
             is_barycentrics: false,
@@ -723,6 +734,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_barycentrics = false;
     let mut uses_vertex_id = None;
     let mut uses_instance_id = None;
+    let mut uses_view_id = None;
+    let mut uses_per_primitive = false;
     let mut uses_global_id = false;
     let mut uses_group_id = false;
     let mut uses_local_id = false;
@@ -781,6 +794,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             e.is_vertex_id = true;
         } else if sig.system_value_type == 8 {
             e.is_instance_id = true;
+        } else if sig.system_value_type == 27 || sig.semantic_name.eq_ignore_ascii_case("SV_ViewID")
+        {
+            e.is_view_id = true;
         } else if sig.system_value_type == 9
             || sig.semantic_name.eq_ignore_ascii_case("SV_IsFrontFace")
         {
@@ -1273,7 +1289,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             if insn.opcode == Sm5Opcode::DclInputPs {
                                 let interp = ((insn.raw_words.first().copied().unwrap_or(0) >> 11)
                                     & 0xF) as u8;
-                                if interp != 0 {
+                                if interp == 8 {
+                                    // Internal SM6 PS PerPrimitiveEXT + Flat marker token.
+                                    e.is_per_primitive = true;
+                                    e.interp_mode = 1;
+                                    uses_per_primitive = true;
+                                } else if interp != 0 {
                                     e.interp_mode = interp;
                                     if matches!(interp, 6 | 7) {
                                         uses_sample_rate_shading = true;
@@ -1302,6 +1323,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         } else if sv == 8 {
                             e.is_instance_id = true;
                             uses_instance_id = Some((reg, op.write_mask.max(1)));
+                        } else if sv == 27 {
+                            e.is_view_id = true;
+                            uses_view_id = Some((reg, op.write_mask.max(1)));
                         } else if sv == 9 && stage == ShaderStage::Fragment {
                             e.is_front_face = true;
                         } else if sv == 10 && stage == ShaderStage::Fragment {
@@ -1618,11 +1642,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::WaveIsFirstLane => {
                 uses_subgroup = true;
             }
-            Sm5Opcode::WaveActiveAllTrue | Sm5Opcode::WaveActiveAnyTrue => {
+            Sm5Opcode::WaveActiveAllTrue
+            | Sm5Opcode::WaveActiveAnyTrue
+            | Sm5Opcode::WaveActiveAllEqual => {
                 uses_subgroup = true;
                 uses_subgroup_vote = true;
             }
             Sm5Opcode::WaveActiveBallot
+            | Sm5Opcode::WaveActiveCountBits
             | Sm5Opcode::WavePrefixCountBits
             | Sm5Opcode::WaveReadLaneFirst => {
                 uses_subgroup = true;
@@ -1642,7 +1669,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             | Sm5Opcode::WaveActiveOr
             | Sm5Opcode::WaveActiveXor
             | Sm5Opcode::WavePrefixIsum
-            | Sm5Opcode::WavePrefixFsum => {
+            | Sm5Opcode::WavePrefixFsum
+            | Sm5Opcode::WavePrefixImul
+            | Sm5Opcode::WavePrefixFmul => {
                 uses_subgroup = true;
                 uses_subgroup_arithmetic = true;
             }
@@ -2049,6 +2078,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_barycentrics,
         uses_vertex_id,
         uses_instance_id,
+        uses_view_id,
+        uses_per_primitive,
         uses_global_id,
         uses_group_id,
         uses_local_id,
@@ -2777,6 +2808,7 @@ struct LowerCtx<'a> {
     out_stencil_ref_var: Option<u32>,
     in_vertex_id: Option<u32>,
     in_instance_id: Option<u32>,
+    in_view_id: Option<u32>,
     in_gs_instance_id: Option<u32>,
     in_global_id: Option<u32>,
     in_group_id: Option<u32>,
@@ -2864,6 +2896,13 @@ impl<'a> LowerCtx<'a> {
         }
         if decls.uses_subgroup_quad {
             b.cap(CAP_GROUP_NON_UNIFORM_QUAD);
+        }
+        if decls.uses_view_id.is_some() {
+            b.cap(CAP_MULTI_VIEW);
+        }
+        if decls.uses_per_primitive {
+            b.ext("SPV_EXT_mesh_shader");
+            b.cap(CAP_MESH_SHADING_EXT);
         }
         if decls.uses_int64_atomics {
             b.cap(CAP_INT64);
@@ -3009,6 +3048,7 @@ impl<'a> LowerCtx<'a> {
             out_stencil_ref_var: None,
             in_vertex_id: None,
             in_instance_id: None,
+            in_view_id: None,
             in_gs_instance_id: None,
             in_global_id: None,
             in_group_id: None,
@@ -4057,6 +4097,22 @@ impl<'a> LowerCtx<'a> {
             iface_vars.push(v);
         }
 
+        if self.decls.uses_view_id.is_some() {
+            let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_i32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_VIEW_INDEX]);
+            if self.stage == ShaderStage::Fragment {
+                self.b.dec(v, DEC_FLAT, &[]);
+            }
+            self.in_view_id = Some(v);
+            iface_vars.push(v);
+        }
+
         // Spec: https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-invocationid
         // SV_GSInstanceID is a scalar per invocation, separate from the per-vertex inputs.
         if self.decls.uses_gs_instance_id {
@@ -4270,7 +4326,7 @@ impl<'a> LowerCtx<'a> {
             .map(|(&k, v)| (k, v.clone()))
             .collect();
         for (reg, info) in in_regs {
-            if info.is_vertex_id || info.is_instance_id {
+            if info.is_vertex_id || info.is_instance_id || info.is_view_id {
                 continue;
             }
             if self.stage == ShaderStage::Fragment && info.is_front_face {
@@ -4454,6 +4510,9 @@ impl<'a> LowerCtx<'a> {
             );
             self.b.dec(v, DEC_LOCATION, &[reg]);
             if self.stage == ShaderStage::Fragment {
+                if info.is_per_primitive {
+                    self.b.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                }
                 match info.interp_mode {
                     1 => self.b.dec(v, DEC_FLAT, &[]),
                     3 => self.b.dec(v, DEC_CENTROID, &[]),
@@ -5406,6 +5465,46 @@ impl<'a> LowerCtx<'a> {
     fn ensure_input_loaded(&mut self, vtx: u32, reg: u32) -> Result<(), AlError> {
         if self.in_cache.contains_key(&(vtx, reg)) {
             return Ok(());
+        }
+        if let Some((view_reg, mask)) = self.decls.uses_view_id {
+            if view_reg == reg {
+                if let Some(vid_var) = self.in_view_id {
+                    let iv = self.load(self.t_i32, vid_var);
+                    let u = self.bitcast(self.t_u32, iv);
+                    let lanes = [
+                        if (mask & 1) != 0 {
+                            CachedLane::from_u32(u)
+                        } else {
+                            CachedLane::from_const_bits(0)
+                        },
+                        if (mask & 2) != 0 {
+                            CachedLane::from_u32(u)
+                        } else {
+                            CachedLane::from_const_bits(0)
+                        },
+                        if (mask & 4) != 0 {
+                            CachedLane::from_u32(u)
+                        } else {
+                            CachedLane::from_const_bits(0)
+                        },
+                        if (mask & 8) != 0 {
+                            CachedLane::from_u32(u)
+                        } else {
+                            CachedLane::from_const_bits(0)
+                        },
+                    ];
+                    self.in_cache.insert(
+                        (vtx, reg),
+                        CachedInput {
+                            loaded_vec_id: 0,
+                            native_kind: RegValKind::U32Raw,
+                            native_comp_ty: self.t_u32,
+                            lanes,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
         }
         if self.stage == ShaderStage::Vertex {
             if let Some((vreg, mask)) = self.decls.uses_vertex_id {
@@ -10729,17 +10828,46 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
-            Sm5Opcode::WavePrefixCountBits => {
+            Sm5Opcode::WaveActiveAllEqual => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let ct = self.const_u32(u32::MAX);
+                let c0 = self.const_u32(0);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let b = self.emit(
+                            OP_GROUP_NON_UNIFORM_ALL_EQUAL,
+                            self.t_bool,
+                            &[scope, srcs[lane]],
+                        );
+                        out[lane] = self.emit(OP_SELECT, self.t_u32, &[b, ct, c0]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveActiveCountBits | Sm5Opcode::WavePrefixCountBits => {
                 let (dst, s_src) = ops2(insn)?;
                 let scope = self.const_u32(SCOPE_SUBGROUP);
                 let c0 = self.const_u32(0);
                 let x = self.eval_src_masked(s_src, RegValKind::U32Raw, 0x1)?[0];
                 let cond = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[x, c0]);
                 let ballot = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, cond]);
+                let group_op = if insn.opcode == Sm5Opcode::WaveActiveCountBits {
+                    GROUP_OP_REDUCE
+                } else {
+                    GROUP_OP_EXCLUSIVE_SCAN
+                };
                 let cnt = self.emit(
                     OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
                     self.t_u32,
-                    &[scope, GROUP_OP_EXCLUSIVE_SCAN, ballot],
+                    &[scope, group_op, ballot],
                 );
                 self.write_dst(dst, [cnt; 4], RegValKind::U32Raw, false)?;
             }
@@ -10758,7 +10886,9 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::WaveActiveOr
             | Sm5Opcode::WaveActiveXor
             | Sm5Opcode::WavePrefixIsum
-            | Sm5Opcode::WavePrefixFsum => {
+            | Sm5Opcode::WavePrefixFsum
+            | Sm5Opcode::WavePrefixImul
+            | Sm5Opcode::WavePrefixFmul => {
                 let (dst, s_src) = ops2(insn)?;
                 let mask = dst.write_mask & 0xF;
                 if mask == 0 {
@@ -10851,6 +10981,18 @@ impl<'a> LowerCtx<'a> {
                     ),
                     Sm5Opcode::WavePrefixFsum => (
                         OP_GROUP_NON_UNIFORM_F_ADD,
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WavePrefixImul => (
+                        OP_GROUP_NON_UNIFORM_I_MUL,
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WavePrefixFmul => (
+                        OP_GROUP_NON_UNIFORM_F_MUL,
                         GROUP_OP_EXCLUSIVE_SCAN,
                         RegValKind::F32,
                         self.t_f32,

@@ -876,7 +876,8 @@ void MS_Main(
     assert!(has_cap(&ms_words, CAP_SHADER_VIEWPORT_INDEX));
 
     let ms_out = io_location_map(&ms_words, SC_OUTPUT);
-    // Vertex attr.uv -> loc 1, attr.mat_id -> loc 2 (Flat); Primitive tint -> loc 0 (PerPrimitiveEXT).
+    // Vertex attr.uv -> loc 1, attr.mat_id -> loc 2 (Flat); Primitive tint -> loc 3 (PerPrimitiveEXT),
+    // placed strictly after all VertOut Location slots (Entry #410).
     assert_eq!(
         ms_out.get(&1).map(|(t, f, _)| (t.as_str(), *f)),
         Some(("arr<f32x2>", false))
@@ -886,7 +887,7 @@ void MS_Main(
         Some(("arr<u32>", true))
     );
     assert_eq!(
-        ms_out.get(&0).map(|(t, _, pp)| (t.as_str(), *pp)),
+        ms_out.get(&3).map(|(t, _, pp)| (t.as_str(), *pp)),
         Some(("arr<f32x4>", true))
     );
 

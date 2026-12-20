@@ -27,9 +27,14 @@ const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_SHADER_LAYER: u32 = 69;
 const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
+const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 
@@ -90,6 +95,9 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_SUBGROUP_SIZE: u32 = 36;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_PRIMITIVE_POINT_INDICES_EXT: u32 = 5294;
 const BUILTIN_PRIMITIVE_LINE_INDICES_EXT: u32 = 5295;
 const BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5296;
@@ -120,6 +128,8 @@ const IMAGE_FORMAT_RGBA32UI: u32 = 22;
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
+const GROUP_OP_REDUCE: u32 = 0;
+const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const MEM_SEM_ACQUIRE_RELEASE: u32 = 0x8;
 const MEM_SEM_UNIFORM_MEM: u32 = 0x40;
 const MEM_SEM_WORKGROUP_MEM: u32 = 0x100;
@@ -253,6 +263,27 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
 const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 
@@ -1971,8 +2002,9 @@ impl<'a> Compiler<'a> {
         };
 
         let mut next_vert_loc = 0u32;
-        let mut next_prim_loc = 0u32;
 
+        // Pass 1: allocate Payload, Vertices, and Indices so all VertOut Location slots
+        // are finalized before PrimOut Location allocation begins.
         for p in &entry.params {
             match p.mesh_kind {
                 MeshParamKind::Payload => {
@@ -2097,94 +2129,103 @@ impl<'a> Compiler<'a> {
                         },
                     );
                 }
-                MeshParamKind::Primitives => {
-                    let (elem_ty, max_p) = match &p.ty {
-                        Ty::Array(inner, n) => ((**inner).clone(), (*n).max(1) as u32),
-                        other => (other.clone(), 1),
-                    };
-                    if self.mesh_max_prims == 0 {
-                        self.mesh_max_prims = max_p;
-                    }
-                    let mut fields = Vec::new();
-                    self.flatten_mesh_struct_fields(
-                        &elem_ty,
-                        p.semantic.as_ref(),
-                        Vec::new(),
-                        p.span,
-                        "mesh primitive",
-                        &mut fields,
-                    )?;
-                    for f in fields {
-                        let sem_upper = f.semantic.as_ref().map(|s| s.name.to_ascii_uppercase());
-                        if sem_upper.as_deref() == Some("SV_CULLPRIMITIVE") {
-                            let arr_ty = self.spv.t_arr(self.spv.t_bool, max_p, None);
-                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
-                            self.spv
-                                .dec(var_id, DEC_BUILTIN, &[BUILTIN_CULL_PRIMITIVE_EXT]);
-                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
-                            self.interface_vars.insert(var_id);
-                            self.mesh_prim_fields.push(MeshFieldOut {
-                                path: f.path,
-                                ty: Ty::Scalar(ScalarTy::Bool),
-                                var_id,
-                                is_position: false,
-                            });
-                        } else if sem_upper.as_deref() == Some("SV_RENDERTARGETARRAYINDEX") {
-                            self.spv.caps.insert(CAP_SHADER_LAYER);
-                            let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
-                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
-                            self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_LAYER]);
-                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
-                            self.interface_vars.insert(var_id);
-                            self.mesh_prim_fields.push(MeshFieldOut {
-                                path: f.path,
-                                ty: Ty::Scalar(ScalarTy::Int),
-                                var_id,
-                                is_position: false,
-                            });
-                        } else if sem_upper.as_deref() == Some("SV_VIEWPORTARRAYINDEX") {
-                            self.spv.caps.insert(CAP_SHADER_VIEWPORT_INDEX);
-                            let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
-                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
-                            self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
-                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
-                            self.interface_vars.insert(var_id);
-                            self.mesh_prim_fields.push(MeshFieldOut {
-                                path: f.path,
-                                ty: Ty::Scalar(ScalarTy::Int),
-                                var_id,
-                                is_position: false,
-                            });
-                        } else {
-                            let elem_spv = self.spv_type(&f.ty, false)?;
-                            let arr_ty = self.spv.t_arr(elem_spv, max_p, None);
-                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
-                            self.spv.dec(var_id, DEC_LOCATION, &[next_prim_loc]);
-                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
-                            next_prim_loc += ty_loc_slots(&f.ty, &self.structs);
-                            if scalar_is_int_or_bool(&f.ty) {
-                                self.spv.dec(var_id, DEC_FLAT, &[]);
-                            }
-                            self.interface_vars.insert(var_id);
-                            self.mesh_prim_fields.push(MeshFieldOut {
-                                path: f.path,
-                                ty: f.ty,
-                                var_id,
-                                is_position: false,
-                            });
-                        }
-                    }
-                    self.scopes[0].insert(
-                        p.name.clone(),
-                        LocalVar {
-                            ptr_id: 0,
-                            ty: p.ty.clone(),
-                            sc: SC_OUTPUT,
-                            mesh_out_arr: Some(true),
-                        },
-                    );
+                MeshParamKind::Primitives | MeshParamKind::None => {}
+            }
+        }
+
+        // Pass 2: allocate PrimOut outputs strictly after all VertOut Location slots
+        // so vertex and primitive attributes never collide in the shared Location space.
+        let mut next_prim_loc = next_vert_loc;
+        for p in &entry.params {
+            if p.mesh_kind != MeshParamKind::Primitives {
+                continue;
+            }
+            {
+                let (elem_ty, max_p) = match &p.ty {
+                    Ty::Array(inner, n) => ((**inner).clone(), (*n).max(1) as u32),
+                    other => (other.clone(), 1),
+                };
+                if self.mesh_max_prims == 0 {
+                    self.mesh_max_prims = max_p;
                 }
-                MeshParamKind::None => {}
+                let mut fields = Vec::new();
+                self.flatten_mesh_struct_fields(
+                    &elem_ty,
+                    p.semantic.as_ref(),
+                    Vec::new(),
+                    p.span,
+                    "mesh primitive",
+                    &mut fields,
+                )?;
+                for f in fields {
+                    let sem_upper = f.semantic.as_ref().map(|s| s.name.to_ascii_uppercase());
+                    if sem_upper.as_deref() == Some("SV_CULLPRIMITIVE") {
+                        let arr_ty = self.spv.t_arr(self.spv.t_bool, max_p, None);
+                        let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                        self.spv
+                            .dec(var_id, DEC_BUILTIN, &[BUILTIN_CULL_PRIMITIVE_EXT]);
+                        self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.interface_vars.insert(var_id);
+                        self.mesh_prim_fields.push(MeshFieldOut {
+                            path: f.path,
+                            ty: Ty::Scalar(ScalarTy::Bool),
+                            var_id,
+                            is_position: false,
+                        });
+                    } else if sem_upper.as_deref() == Some("SV_RENDERTARGETARRAYINDEX") {
+                        self.spv.caps.insert(CAP_SHADER_LAYER);
+                        let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
+                        let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                        self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                        self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.interface_vars.insert(var_id);
+                        self.mesh_prim_fields.push(MeshFieldOut {
+                            path: f.path,
+                            ty: Ty::Scalar(ScalarTy::Int),
+                            var_id,
+                            is_position: false,
+                        });
+                    } else if sem_upper.as_deref() == Some("SV_VIEWPORTARRAYINDEX") {
+                        self.spv.caps.insert(CAP_SHADER_VIEWPORT_INDEX);
+                        let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
+                        let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                        self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                        self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.interface_vars.insert(var_id);
+                        self.mesh_prim_fields.push(MeshFieldOut {
+                            path: f.path,
+                            ty: Ty::Scalar(ScalarTy::Int),
+                            var_id,
+                            is_position: false,
+                        });
+                    } else {
+                        let elem_spv = self.spv_type(&f.ty, false)?;
+                        let arr_ty = self.spv.t_arr(elem_spv, max_p, None);
+                        let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                        self.spv.dec(var_id, DEC_LOCATION, &[next_prim_loc]);
+                        self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                        next_prim_loc += ty_loc_slots(&f.ty, &self.structs);
+                        if scalar_is_int_or_bool(&f.ty) {
+                            self.spv.dec(var_id, DEC_FLAT, &[]);
+                        }
+                        self.interface_vars.insert(var_id);
+                        self.mesh_prim_fields.push(MeshFieldOut {
+                            path: f.path,
+                            ty: f.ty,
+                            var_id,
+                            is_position: false,
+                        });
+                    }
+                }
+                self.scopes[0].insert(
+                    p.name.clone(),
+                    LocalVar {
+                        ptr_id: 0,
+                        ty: p.ty.clone(),
+                        sc: SC_OUTPUT,
+                        mesh_out_arr: Some(true),
+                    },
+                );
             }
         }
 
@@ -2438,6 +2479,12 @@ impl<'a> Compiler<'a> {
                             Ty::Scalar(ScalarTy::Uint),
                         )?;
                         self.coerce_val(u, ty, span)
+                    }
+                    "SV_VIEWID" if self.stage == ShaderStage::Mesh => {
+                        self.spv.caps.insert(CAP_MULTI_VIEW);
+                        let iv =
+                            self.load_builtin(BUILTIN_VIEW_INDEX, Ty::Scalar(ScalarTy::Int))?;
+                        self.coerce_val(iv, ty, span)
                     }
                     _ => {
                         let msg = if is_struct_field {
@@ -5439,6 +5486,361 @@ impl<'a> Compiler<'a> {
                     id: acc,
                     ty: acc_ty,
                 })
+            }
+            "WaveGetLaneIndex" => {
+                if !args.is_empty() {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveGetLaneIndex expects 0 arguments",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.load_builtin(
+                    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
+                    Ty::Scalar(ScalarTy::Uint),
+                )
+            }
+            "WaveGetLaneCount" => {
+                if !args.is_empty() {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveGetLaneCount expects 0 arguments",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.load_builtin(BUILTIN_SUBGROUP_SIZE, Ty::Scalar(ScalarTy::Uint))
+            }
+            "WaveIsFirstLane" => {
+                if !args.is_empty() {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveIsFirstLane expects 0 arguments",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_ELECT,
+                    &[self.spv.t_bool, id, scope],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Bool),
+                })
+            }
+            "WaveActiveAllTrue" | "WaveActiveAnyTrue" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_VOTE);
+                let raw = self.emit_expr(&args[0])?;
+                let cond = self.coerce_val(raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let op = if name == "WaveActiveAllTrue" {
+                    OP_GROUP_NON_UNIFORM_ALL
+                } else {
+                    OP_GROUP_NON_UNIFORM_ANY
+                };
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    op,
+                    &[self.spv.t_bool, id, scope, cond.id],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Bool),
+                })
+            }
+            "WaveActiveAllEqual" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveActiveAllEqual expects 1 argument",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_VOTE);
+                let val = self.emit_expr(&args[0])?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                match val.ty {
+                    Ty::Vec(sk, n) => {
+                        let comp_spv = self.scalar_spv(sk);
+                        let mut parts = Vec::with_capacity(n as usize + 2);
+                        let out_ty = Ty::Vec(ScalarTy::Bool, n);
+                        let out_spv = self.spv_type(&out_ty, false)?;
+                        let res_id = self.spv.alloc();
+                        parts.push(out_spv);
+                        parts.push(res_id);
+                        for i in 0..u32::from(n) {
+                            let c = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[comp_spv, c, val.id, i],
+                            );
+                            let eq = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_GROUP_NON_UNIFORM_ALL_EQUAL,
+                                &[self.spv.t_bool, eq, scope, c],
+                            );
+                            parts.push(eq);
+                        }
+                        push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &parts);
+                        Ok(Val {
+                            id: res_id,
+                            ty: out_ty,
+                        })
+                    }
+                    _ => {
+                        let id = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_GROUP_NON_UNIFORM_ALL_EQUAL,
+                            &[self.spv.t_bool, id, scope, val.id],
+                        );
+                        Ok(Val {
+                            id,
+                            ty: Ty::Scalar(ScalarTy::Bool),
+                        })
+                    }
+                }
+            }
+            "WaveActiveBallot" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveActiveBallot expects 1 argument",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                let raw = self.emit_expr(&args[0])?;
+                let cond = self.coerce_val(raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT,
+                    &[v4u, id, scope, cond.id],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Vec(ScalarTy::Uint, 4),
+                })
+            }
+            "WaveActiveCountBits" | "WavePrefixCountBits" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                let raw = self.emit_expr(&args[0])?;
+                let cond = self.coerce_val(raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+                let ballot = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT,
+                    &[v4u, ballot, scope, cond.id],
+                );
+                let group_op = if name == "WaveActiveCountBits" {
+                    GROUP_OP_REDUCE
+                } else {
+                    GROUP_OP_EXCLUSIVE_SCAN
+                };
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                    &[self.spv.t_u32, id, scope, group_op, ballot],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                })
+            }
+            "WaveActiveSum" | "WaveActiveProduct" | "WaveActiveMin" | "WaveActiveMax"
+            | "WavePrefixSum" | "WavePrefixProduct" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                let val = self.emit_expr(&args[0])?;
+                let sk = val.ty.scalar_kind().ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects numeric scalar or vector"),
+                    )
+                })?;
+                let is_float = matches!(sk, ScalarTy::Float | ScalarTy::Double);
+                let is_signed = matches!(sk, ScalarTy::Int | ScalarTy::Int64);
+                let (op, group_op) = match name {
+                    "WaveActiveSum" => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_ADD
+                        } else {
+                            OP_GROUP_NON_UNIFORM_I_ADD
+                        },
+                        GROUP_OP_REDUCE,
+                    ),
+                    "WaveActiveProduct" => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_MUL
+                        } else {
+                            OP_GROUP_NON_UNIFORM_I_MUL
+                        },
+                        GROUP_OP_REDUCE,
+                    ),
+                    "WaveActiveMin" => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_MIN
+                        } else if is_signed {
+                            OP_GROUP_NON_UNIFORM_S_MIN
+                        } else {
+                            OP_GROUP_NON_UNIFORM_U_MIN
+                        },
+                        GROUP_OP_REDUCE,
+                    ),
+                    "WaveActiveMax" => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_MAX
+                        } else if is_signed {
+                            OP_GROUP_NON_UNIFORM_S_MAX
+                        } else {
+                            OP_GROUP_NON_UNIFORM_U_MAX
+                        },
+                        GROUP_OP_REDUCE,
+                    ),
+                    "WavePrefixSum" => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_ADD
+                        } else {
+                            OP_GROUP_NON_UNIFORM_I_ADD
+                        },
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                    ),
+                    _ => (
+                        if is_float {
+                            OP_GROUP_NON_UNIFORM_F_MUL
+                        } else {
+                            OP_GROUP_NON_UNIFORM_I_MUL
+                        },
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                    ),
+                };
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let rt = self.spv_type(&val.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, op, &[rt, id, scope, group_op, val.id]);
+                Ok(Val { id, ty: val.ty })
+            }
+            "WaveActiveBitAnd" | "WaveActiveBitOr" | "WaveActiveBitXor" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+                let val = self.emit_expr(&args[0])?;
+                let op = match name {
+                    "WaveActiveBitAnd" => OP_GROUP_NON_UNIFORM_BITWISE_AND,
+                    "WaveActiveBitOr" => OP_GROUP_NON_UNIFORM_BITWISE_OR,
+                    _ => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+                };
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let rt = self.spv_type(&val.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    op,
+                    &[rt, id, scope, GROUP_OP_REDUCE, val.id],
+                );
+                Ok(Val { id, ty: val.ty })
+            }
+            "WaveReadLaneFirst" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveReadLaneFirst expects 1 argument",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                let val = self.emit_expr(&args[0])?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let rt = self.spv_type(&val.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                    &[rt, id, scope, val.id],
+                );
+                Ok(Val { id, ty: val.ty })
+            }
+            "WaveReadLaneAt" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveReadLaneAt expects 2 arguments (value, laneIndex)",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let val = self.emit_expr(&args[0])?;
+                let lane_raw = self.emit_expr(&args[1])?;
+                let lane = self.coerce_val(lane_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let rt = self.spv_type(&val.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[rt, id, scope, val.id, lane.id],
+                );
+                Ok(Val { id, ty: val.ty })
             }
             "QuadReadLaneAt" => {
                 if args.len() != 2 {

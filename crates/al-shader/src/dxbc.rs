@@ -258,6 +258,10 @@ pub(crate) const SM5_OP_QUAD_READ_ACROSS_X: u16 = 0x318;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y: u16 = 0x319;
 pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG: u16 = 0x31A;
 pub(crate) const SM5_OP_QUAD_READ_LANE_AT: u16 = 0x31B;
+pub(crate) const SM5_OP_WAVE_ACTIVE_ALL_EQUAL: u16 = 0x31C;
+pub(crate) const SM5_OP_WAVE_ACTIVE_COUNT_BITS: u16 = 0x31D;
+pub(crate) const SM5_OP_WAVE_PREFIX_IMUL: u16 = 0x31E;
+pub(crate) const SM5_OP_WAVE_PREFIX_FMUL: u16 = 0x31F;
 // Internal SM5.1/6.x extension opcodes for DXR 1.1 RayQuery inline ray tracing (11-bit opcode space 0x320..=0x32B).
 pub(crate) const SM5_OP_RAY_QUERY_TRACE_RAY_INLINE: u16 = 0x320;
 pub(crate) const SM5_OP_RAY_QUERY_PROCEED: u16 = 0x321;
@@ -804,6 +808,10 @@ pub enum Sm5Opcode {
     QuadReadAcrossY,
     QuadReadAcrossDiag,
     QuadReadLaneAt,
+    WaveActiveAllEqual,
+    WaveActiveCountBits,
+    WavePrefixImul,
+    WavePrefixFmul,
     RayQueryTraceRayInline,
     RayQueryProceed,
     RayQueryAbort,
@@ -1774,6 +1782,10 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_QUAD_READ_ACROSS_Y => Sm5Opcode::QuadReadAcrossY,
         SM5_OP_QUAD_READ_ACROSS_DIAG => Sm5Opcode::QuadReadAcrossDiag,
         SM5_OP_QUAD_READ_LANE_AT => Sm5Opcode::QuadReadLaneAt,
+        SM5_OP_WAVE_ACTIVE_ALL_EQUAL => Sm5Opcode::WaveActiveAllEqual,
+        SM5_OP_WAVE_ACTIVE_COUNT_BITS => Sm5Opcode::WaveActiveCountBits,
+        SM5_OP_WAVE_PREFIX_IMUL => Sm5Opcode::WavePrefixImul,
+        SM5_OP_WAVE_PREFIX_FMUL => Sm5Opcode::WavePrefixFmul,
         SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
         SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
         SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,

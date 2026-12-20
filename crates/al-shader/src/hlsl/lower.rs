@@ -182,6 +182,7 @@ pub(crate) struct SigField {
     ty: Ty,
     semantic: Semantic,
     interp: InterpMode,
+    is_per_primitive: bool,
     reg: u32,
     mask: u8,
     comp_type: u32,
@@ -427,6 +428,8 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
         "SV_ISFRONTFACE" if !is_vs_in => (9, "SV_IsFrontFace"),
         "SV_SAMPLEINDEX" if !is_vs_in => (10, "SV_SampleIndex"),
         "SV_BARYCENTRICS" if !is_vs_in => (23, "SV_Barycentrics"),
+        // Matches DXIL SemanticKind::ViewID = 27 (SPIR-V BuiltIn ViewIndex = 4440).
+        "SV_VIEWID" => (27, "SV_ViewID"),
         // Spec: d3dcommon.h D3D_NAME_TARGET = 64, DEPTH = 65, COVERAGE = 66,
         // DEPTH_GREATER_EQUAL = 67, DEPTH_LESS_EQUAL = 68, STENCIL_REF = 69.
         "SV_TARGET" => (64, "SV_Target"),
@@ -646,6 +649,7 @@ impl<'a> Lowerer<'a> {
                 semantic: None,
                 packoffset: None,
                 interp: InterpMode::Linear,
+                is_per_primitive: false,
                 _span: zero_span,
             };
             structs.insert(
@@ -1280,6 +1284,7 @@ impl<'a> Lowerer<'a> {
         ty: &Ty,
         sem: Option<&Semantic>,
         interp: InterpMode,
+        is_per_primitive: bool,
         path: Vec<String>,
         is_vs_in: bool,
         next_reg: &mut u32,
@@ -1305,6 +1310,7 @@ impl<'a> Lowerer<'a> {
                         &f_ty,
                         f.semantic.as_ref(),
                         f.interp,
+                        is_per_primitive || f.is_per_primitive,
                         p,
                         is_vs_in,
                         next_reg,
@@ -1335,6 +1341,7 @@ impl<'a> Lowerer<'a> {
                         elem_ty,
                         elem_sem.as_ref(),
                         interp,
+                        is_per_primitive,
                         p,
                         is_vs_in,
                         next_reg,
@@ -1353,6 +1360,13 @@ impl<'a> Lowerer<'a> {
                     )
                 })?;
                 let (sysval, _) = sysval_from_semantic(sem, is_vs_in);
+                let sem_upper = sem.name.to_ascii_uppercase();
+                let eff_per_prim = sysval == 0
+                    && (is_per_primitive
+                        || (self.target.is_sm6()
+                            && interp == InterpMode::NoInterpolation
+                            && (sem_upper.starts_with("PRIM")
+                                || sem_upper.starts_with("PERPRIM"))));
                 let is_regless_sv = matches!(sysval, 65..=69);
                 let reg = if is_regless_sv {
                     u32::MAX
@@ -1368,7 +1382,12 @@ impl<'a> Lowerer<'a> {
                 out.push(SigField {
                     ty: ty.clone(),
                     semantic: sem.clone(),
-                    interp,
+                    interp: if eff_per_prim {
+                        InterpMode::NoInterpolation
+                    } else {
+                        interp
+                    },
+                    is_per_primitive: eff_per_prim,
                     reg,
                     mask: if sysval == 1 || sysval == 64 {
                         0xF
@@ -7630,9 +7649,16 @@ impl<'a> Lowerer<'a> {
                         })
                     }),
                     "asdouble" => Some(Ty::Scalar(ScalarTy::Double)),
-                    "WaveGetLaneCount" | "WaveGetLaneIndex" | "WavePrefixCountBits" => {
-                        Some(Ty::Scalar(ScalarTy::Uint))
-                    }
+                    "WaveGetLaneCount"
+                    | "WaveGetLaneIndex"
+                    | "WaveActiveCountBits"
+                    | "WavePrefixCountBits" => Some(Ty::Scalar(ScalarTy::Uint)),
+                    "WaveActiveAllEqual" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Bool, n),
+                            _ => Ty::Scalar(ScalarTy::Bool),
+                        })
+                    }),
                     "WaveIsFirstLane"
                     | "WaveActiveAllTrue"
                     | "WaveActiveAnyTrue"
@@ -7648,6 +7674,7 @@ impl<'a> Lowerer<'a> {
                     | "WaveActiveBitOr"
                     | "WaveActiveBitXor"
                     | "WavePrefixSum"
+                    | "WavePrefixProduct"
                     | "WaveReadLaneAt"
                     | "WaveReadLaneFirst"
                     | "QuadReadLaneAt"
@@ -10124,6 +10151,7 @@ impl<'a> Lowerer<'a> {
                 let mut stream_param: Option<(&ParamDecl, Ty, u32)> = None;
                 let mut prim_id_param: Option<&ParamDecl> = None;
                 let mut inst_id_param: Option<&ParamDecl> = None;
+                let mut view_id_param: Option<&ParamDecl> = None;
 
                 for p in &entry.params {
                     if let Some(pr) = p.gs_prim {
@@ -10149,6 +10177,8 @@ impl<'a> Lowerer<'a> {
                                     prim_id_param = Some(p);
                                 } else if up == "SV_GSINSTANCEID" {
                                     inst_id_param = Some(p);
+                                } else if up == "SV_VIEWID" {
+                                    view_id_param = Some(p);
                                 }
                             }
                         }
@@ -10187,6 +10217,7 @@ impl<'a> Lowerer<'a> {
                         &elem_ty,
                         inp.semantic.as_ref(),
                         inp.interp,
+                        inp.is_per_primitive,
                         Vec::new(),
                         false,
                         &mut in_reg,
@@ -10276,6 +10307,28 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
+                if let Some(vid_p) = view_id_param {
+                    let vid_reg = isgn_elems.iter().map(|f| f.reg + 1).max().unwrap_or(0);
+                    l.sm5.emit_decl_words(
+                        u32::from(OP_DCL_INPUT_SGV),
+                        &[Op::dcl_v(vid_reg, 0x1)],
+                        &[27],
+                    );
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::src_v(vid_reg, [0, 0, 0, 0])],
+                    );
+                    l.insert_var(
+                        vid_p.name.clone(),
+                        Val {
+                            ty: vid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
 
                 // Output declarations from stream element type and any non-stream out/inout params
                 let mut out_reg = 0u32;
@@ -10283,6 +10336,7 @@ impl<'a> Lowerer<'a> {
                     &stream_elem_ty,
                     None,
                     InterpMode::Linear,
+                    false,
                     Vec::new(),
                     false,
                     &mut out_reg,
@@ -10306,6 +10360,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut out_reg,
@@ -10437,6 +10492,7 @@ impl<'a> Lowerer<'a> {
                 let mut cp_in_patch: Option<(&ParamDecl, Ty, usize)> = None;
                 let mut cp_id_param: Option<&ParamDecl> = None;
                 let mut cp_prim_param: Option<&ParamDecl> = None;
+                let mut cp_view_param: Option<&ParamDecl> = None;
                 for p in &entry.params {
                     if let Ty::InputPatch(elem, n) = &p.ty {
                         in_cp = (*n as u32).clamp(1, 32);
@@ -10447,6 +10503,8 @@ impl<'a> Lowerer<'a> {
                             cp_id_param = Some(p);
                         } else if up == "SV_PRIMITIVEID" {
                             cp_prim_param = Some(p);
+                        } else if up == "SV_VIEWID" {
+                            cp_view_param = Some(p);
                         }
                     }
                 }
@@ -10488,6 +10546,7 @@ impl<'a> Lowerer<'a> {
                         &elem_ty,
                         inp.semantic.as_ref(),
                         inp.interp,
+                        inp.is_per_primitive,
                         Vec::new(),
                         false,
                         &mut in_reg,
@@ -10592,6 +10651,31 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
+                let mut hs_view_id_reg: Option<u32> = None;
+                if let Some(vid_p) = cp_view_param {
+                    let vid_reg = isgn_elems.iter().map(|f| f.reg + 1).max().unwrap_or(0);
+                    hs_view_id_reg = Some(vid_reg);
+                    let start = l.sm5.body.len();
+                    l.sm5
+                        .emit_body(OP_DCL_INPUT_SGV, false, false, &[Op::dcl_v(vid_reg, 0x1)]);
+                    l.sm5.body.push(27);
+                    let new_len = (l.sm5.body.len() - start) as u32;
+                    l.sm5.body[start] = (l.sm5.body[start] & 0x80FF_FFFF) | (new_len << 24);
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::src_v(vid_reg, [0, 0, 0, 0])],
+                    );
+                    l.insert_var(
+                        vid_p.name.clone(),
+                        Val {
+                            ty: vid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
 
                 let mut out_reg = 0u32;
                 let mut ret_osgn = Vec::new();
@@ -10599,6 +10683,7 @@ impl<'a> Lowerer<'a> {
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
                     InterpMode::Linear,
+                    false,
                     Vec::new(),
                     false,
                     &mut out_reg,
@@ -10616,6 +10701,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut out_reg,
@@ -10669,6 +10755,7 @@ impl<'a> Lowerer<'a> {
                     &pcf.ret_ty,
                     pcf.ret_semantic.as_ref(),
                     InterpMode::Linear,
+                    false,
                     Vec::new(),
                     false,
                     &mut pc_reg,
@@ -10687,6 +10774,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut pc_reg,
@@ -10842,6 +10930,38 @@ impl<'a> Lowerer<'a> {
                                             regs: vec![r],
                                         },
                                     );
+                                } else if sem.name.eq_ignore_ascii_case("SV_VIEWID") {
+                                    let vid_reg = hs_view_id_reg.unwrap_or_else(|| {
+                                        let vr =
+                                            isgn_elems.iter().map(|f| f.reg + 1).max().unwrap_or(0);
+                                        hs_view_id_reg = Some(vr);
+                                        let start = l.sm5.body.len();
+                                        l.sm5.emit_body(
+                                            OP_DCL_INPUT_SGV,
+                                            false,
+                                            false,
+                                            &[Op::dcl_v(vr, 0x1)],
+                                        );
+                                        l.sm5.body.push(27);
+                                        let new_len = (l.sm5.body.len() - start) as u32;
+                                        l.sm5.body[start] =
+                                            (l.sm5.body[start] & 0x80FF_FFFF) | (new_len << 24);
+                                        vr
+                                    });
+                                    let r = l.alloc_temp();
+                                    l.sm5.emit_body(
+                                        OP_MOV,
+                                        false,
+                                        false,
+                                        &[Op::dst_r(r, 0x1), Op::src_v(vid_reg, [0, 0, 0, 0])],
+                                    );
+                                    l.insert_var(
+                                        p.name.clone(),
+                                        Val {
+                                            ty: p.ty.clone(),
+                                            regs: vec![r],
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -10901,6 +11021,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut out_reg,
@@ -10928,6 +11049,7 @@ impl<'a> Lowerer<'a> {
                             elem,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut cp_reg,
@@ -11021,6 +11143,32 @@ impl<'a> Lowerer<'a> {
                                     regs: vec![r],
                                 },
                             );
+                        } else if up == "SV_VIEWID" {
+                            let vid_reg = isgn_elems
+                                .iter()
+                                .map(|f| f.reg + 1)
+                                .max()
+                                .unwrap_or(0)
+                                .max(cp_reg);
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_SGV),
+                                &[Op::dcl_v(vid_reg, 0x1)],
+                                &[27],
+                            );
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(r, 0x1), Op::src_v(vid_reg, [0, 0, 0, 0])],
+                            );
+                            l.insert_var(
+                                p.name.clone(),
+                                Val {
+                                    ty: p.ty.clone(),
+                                    regs: vec![r],
+                                },
+                            );
                         }
                     } else if matches!(p.ty, Ty::Struct(_)) {
                         // Patch constant struct parameter
@@ -11029,6 +11177,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             None,
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut pc_reg,
@@ -11088,6 +11237,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             false,
                             &mut out_reg,
@@ -11107,6 +11257,7 @@ impl<'a> Lowerer<'a> {
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
                     InterpMode::Linear,
+                    false,
                     Vec::new(),
                     false,
                     &mut out_reg,
@@ -11179,6 +11330,7 @@ impl<'a> Lowerer<'a> {
                     &entry.ret_ty,
                     entry.ret_semantic.as_ref(),
                     InterpMode::Linear,
+                    false,
                     Vec::new(),
                     false,
                     &mut out_reg,
@@ -11195,6 +11347,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            p.is_per_primitive,
                             Vec::new(),
                             is_vs,
                             &mut in_reg,
@@ -11210,6 +11363,7 @@ impl<'a> Lowerer<'a> {
                             &p.ty,
                             p.semantic.as_ref(),
                             p.interp,
+                            false,
                             Vec::new(),
                             false,
                             &mut out_reg,
@@ -11248,7 +11402,7 @@ impl<'a> Lowerer<'a> {
                 // Emit input declarations and copy into local parameter registers
                 for f in &isgn_elems {
                     if is_vs {
-                        if f.sysval == 6 || f.sysval == 8 {
+                        if matches!(f.sysval, 6 | 8 | 27) {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_SGV),
                                 &[Op::dcl_v(f.reg, f.mask)],
@@ -11262,7 +11416,10 @@ impl<'a> Lowerer<'a> {
                             );
                         }
                     } else {
-                        let interp_tok = if f.comp_type != 3 {
+                        let interp_tok = if f.is_per_primitive {
+                            // Internal SM6 PS PerPrimitiveEXT + Flat marker token in bits 14:11.
+                            8u32
+                        } else if f.comp_type != 3 {
                             InterpMode::NoInterpolation.to_sm5_interp_token()
                         } else {
                             f.interp.to_sm5_interp_token()
@@ -11274,7 +11431,7 @@ impl<'a> Lowerer<'a> {
                                 &[Op::src_v_coverage()],
                                 &[],
                             );
-                        } else if matches!(f.sysval, 4 | 5 | 7 | 9 | 10) {
+                        } else if matches!(f.sysval, 4 | 5 | 7 | 9 | 10 | 27) {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_PS_SGV),
                                 &[Op::dcl_v(f.reg, f.mask)],

@@ -626,6 +626,7 @@ const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 #[allow(dead_code)]
 const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
+const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
@@ -731,6 +732,7 @@ const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_SAMPLE_ID: u32 = 18;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
+const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
@@ -5452,6 +5454,7 @@ struct DxilSpirvCtx<'a> {
     in_local_index: Option<u32>,
     in_subgroup_local_id: Option<u32>,
     in_subgroup_size: Option<u32>,
+    in_view_id: Option<u32>,
     in_sample_mask: Option<u32>,
     in_launch_id: Option<u32>,
     in_launch_size: Option<u32>,
@@ -5686,6 +5689,7 @@ impl<'a> DxilSpirvCtx<'a> {
             in_local_index: None,
             in_subgroup_local_id: None,
             in_subgroup_size: None,
+            in_view_id: None,
             in_sample_mask: None,
             in_launch_id: None,
             in_launch_size: None,
@@ -6794,6 +6798,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_gid = false;
         let mut uses_gtid = false;
         let mut uses_flat_tid = false;
+        let mut uses_view_id = false;
         let mut uses_wave_lane_idx = false;
         let mut uses_wave_lane_count = false;
         let mut uses_sample_mask = false;
@@ -7132,6 +7137,11 @@ impl<'a> DxilSpirvCtx<'a> {
                         || callee_name.starts_with("dx.op.flattenedThreadIdInGroup")
                     {
                         uses_flat_tid = true;
+                    } else if op_scan == DXOP_VIEW_ID
+                        || callee_name.starts_with("dx.op.viewID")
+                        || callee_name.starts_with("dx.op.viewId")
+                    {
+                        uses_view_id = true;
                     } else if op_scan == DXOP_GS_INSTANCE_ID
                         || callee_name.starts_with("dx.op.gsInstanceID")
                     {
@@ -7926,6 +7936,22 @@ impl<'a> DxilSpirvCtx<'a> {
             );
             self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SUBGROUP_SIZE]);
             self.in_subgroup_size = Some(v);
+            iface_vars.push(v);
+        }
+        if uses_view_id {
+            self.spv.cap(CAP_MULTI_VIEW);
+            let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_i32, v, SC_INPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_VIEW_INDEX]);
+            if self.module.stage == ShaderStage::Fragment {
+                self.spv.dec(v, DEC_FLAT, &[]);
+            }
+            self.in_view_id = Some(v);
             iface_vars.push(v);
         }
         if uses_sample_mask && self.module.stage == ShaderStage::Fragment {
@@ -14423,8 +14449,14 @@ impl<'a> DxilSpirvCtx<'a> {
             DXOP_VIEW_ID => {
                 if let Some(rid) = res_id {
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
-                    let z = self.const_i32_global(0);
-                    let out = self.bitcast_to(spv_ty, z, self.t_i32);
+                    let raw = if let Some(vv) = self.in_view_id {
+                        let out_id = self.spv.alloc();
+                        SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_i32, out_id, vv]);
+                        out_id
+                    } else {
+                        self.const_i32_global(0)
+                    };
+                    let out = self.bitcast_to(spv_ty, raw, self.t_i32);
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,

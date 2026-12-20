@@ -214,6 +214,7 @@ pub(crate) struct FieldDecl {
     pub semantic: Option<Semantic>,
     pub packoffset: Option<(u32, u8)>,
     pub interp: InterpMode,
+    pub is_per_primitive: bool,
     pub _span: Span,
 }
 
@@ -283,6 +284,7 @@ pub(crate) enum MeshParamKind {
 pub(crate) struct ParamDecl {
     pub dir: ParamDir,
     pub interp: InterpMode,
+    pub is_per_primitive: bool,
     pub gs_prim: Option<GsInputPrim>,
     pub mesh_kind: MeshParamKind,
     pub ty: Ty,

@@ -262,6 +262,7 @@ const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
+const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
@@ -352,6 +353,7 @@ const BUILTIN_HELPER_INVOCATION: u32 = 23;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
@@ -3090,6 +3092,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_shader_vp_layer_ext_cap = false;
     let mut has_shader_layer_cap = false;
     let mut has_shader_viewport_index_cap = false;
+    let mut has_multi_view_cap = false;
     let mut has_ray_query_type = false;
     let mut uses_ray_query_init = false;
     let mut uses_ray_query_runtime_op = false;
@@ -3127,6 +3130,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_cull_distance_builtin = false;
     let mut uses_layer_builtin = false;
     let mut uses_viewport_index_builtin = false;
+    let mut uses_view_index_builtin = false;
     let mut uses_image_query_lod = false;
     let mut has_output_primitives_ext = false;
     let mut has_mesh_output_topology = false;
@@ -3275,6 +3279,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_shader_viewport_index_cap = true;
                     } else if cap == 5254 {
                         has_shader_vp_layer_ext_cap = true;
+                    } else if cap == CAP_MULTI_VIEW {
+                        has_multi_view_cap = true;
                     } else if cap == CAP_RAY_TRACING_KHR {
                         has_ray_tracing_cap = true;
                     } else if cap == CAP_MESH_SHADING_EXT {
@@ -3443,6 +3449,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 {
                     uses_viewport_index_builtin = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_VIEW_INDEX)
+                {
+                    uses_view_index_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && matches!(
                         ops.get(2).copied(),
                         Some(
@@ -3458,6 +3468,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_MEMBER_DECORATE => {
                 if ops.get(2).copied() == Some(DEC_BUILTIN)
+                    && ops.get(3).copied() == Some(BUILTIN_VIEW_INDEX)
+                {
+                    uses_view_index_builtin = true;
+                } else if ops.get(2).copied() == Some(DEC_BUILTIN)
                     && matches!(
                         ops.get(3).copied(),
                         Some(
@@ -5173,6 +5187,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "BuiltIn ViewportIndex requires MultiViewport, ShaderViewportIndexLayerEXT, or ShaderViewportIndex capability",
+        ));
+    }
+    if uses_view_index_builtin && !has_multi_view_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn ViewIndex requires OpCapability MultiView",
+        ));
+    }
+    if !per_prim_vars.is_empty() && (!has_mesh_shading_cap || !has_mesh_shader_ext) {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "PerPrimitiveEXT requires OpCapability MeshShadingEXT and SPV_EXT_mesh_shader",
         ));
     }
     if uses_image_query_lod && !has_image_query_cap {

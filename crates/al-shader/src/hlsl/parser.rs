@@ -1377,7 +1377,11 @@ impl<'a> Parser<'a> {
             if self.eat(&TokKind::Semi) {
                 continue;
             }
-            let attrs = self.parse_attrs()?;
+            let mut attrs = self.parse_attrs()?;
+            let mut is_per_primitive = attrs
+                .iter()
+                .any(|a| a.name.eq_ignore_ascii_case("perprimitive"));
+            let _ = &mut attrs;
             let mut flat = false;
             let mut nopersp = false;
             let mut centroid = false;
@@ -1386,6 +1390,11 @@ impl<'a> Parser<'a> {
             while let TokKind::Ident(s) = &self.cur().kind {
                 match s.as_str() {
                     "nointerpolation" => {
+                        flat = true;
+                        self.pos += 1;
+                    }
+                    "perprimitive" | "PerPrimitive" => {
+                        is_per_primitive = true;
                         flat = true;
                         self.pos += 1;
                     }
@@ -1442,6 +1451,7 @@ impl<'a> Parser<'a> {
                     semantic,
                     packoffset,
                     interp,
+                    is_per_primitive,
                     _span: cur_span,
                 });
                 if !self.eat(&TokKind::Comma) {
@@ -1546,6 +1556,7 @@ impl<'a> Parser<'a> {
                     semantic,
                     packoffset,
                     interp,
+                    is_per_primitive: false,
                     _span: span,
                 });
                 if !self.eat(&TokKind::Comma) {
@@ -1590,6 +1601,10 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         if !matches!(self.cur().kind, TokKind::RParen) {
             loop {
+                let p_attrs = self.parse_attrs()?;
+                let mut is_per_primitive = p_attrs
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case("perprimitive"));
                 let mut dir = ParamDir::In;
                 let mut flat = false;
                 let mut nopersp = false;
@@ -1599,6 +1614,11 @@ impl<'a> Parser<'a> {
                 let mut mesh_kind = MeshParamKind::None;
                 while let TokKind::Ident(s) = &self.cur().kind {
                     match s.as_str() {
+                        "perprimitive" | "PerPrimitive" => {
+                            is_per_primitive = true;
+                            flat = true;
+                            self.pos += 1;
+                        }
                         "in" => {
                             dir = ParamDir::In;
                             self.pos += 1;
@@ -1689,6 +1709,7 @@ impl<'a> Parser<'a> {
                 params.push(ParamDecl {
                     dir,
                     interp,
+                    is_per_primitive,
                     gs_prim,
                     mesh_kind,
                     ty: p_ty,
