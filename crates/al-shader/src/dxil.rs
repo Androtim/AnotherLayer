@@ -201,6 +201,8 @@ const DXOP_TEXTURE_STORE: u32 = 67;
 const DXOP_BUFFER_LOAD: u32 = 68;
 const DXOP_BUFFER_STORE: u32 = 69;
 const DXOP_BUFFER_UPDATE_COUNTER: u32 = 70;
+// Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h
+const DXOP_CHECK_ACCESS_FULLY_MAPPED: u32 = 71;
 const DXOP_GET_DIMENSIONS: u32 = 72;
 const DXOP_TEXTURE_GATHER: u32 = 73;
 const DXOP_TEXTURE_GATHER_CMP: u32 = 74;
@@ -287,6 +289,7 @@ const DXOP_STORE_PRIMITIVE_OUTPUT: u32 = 172;
 const DXOP_DISPATCH_MESH: u32 = 173;
 const DXOP_UNPACK_4X8: u32 = 219;
 const DXOP_PACK_4X8: u32 = 220;
+const DXOP_IS_HELPER_LANE: u32 = 221;
 // Spec: https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilConstants.h (DXR 1.1 RayQuery)
 const DXOP_ALLOCATE_RAY_QUERY: u32 = 178;
 const DXOP_RAY_QUERY_TRACE_RAY_INLINE: u32 = 179;
@@ -476,6 +479,15 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
+const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
+const OP_IMAGE_SPARSE_FETCH: u16 = 313;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
+const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
@@ -514,6 +526,8 @@ const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
+const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
 const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
 const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
@@ -584,6 +598,7 @@ const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
+const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_MIN_LOD: u32 = 42;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
@@ -609,6 +624,7 @@ const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
 const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
+const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
 const EXEC_MODEL_TESSELLATION_EVALUATION: u32 = 2;
@@ -5345,6 +5361,7 @@ struct DxilSpirvCtx<'a> {
     vec_types: BTreeMap<(u32, u32), u32>,
     image_types: BTreeMap<(u8, u32, bool, u32), u32>,
     sampled_image_types: BTreeMap<u32, u32>,
+    sparse_res_struct_types: BTreeMap<u32, u32>,
     llvm_spv_types: BTreeMap<usize, u32>,
     ptr_types: BTreeMap<(u32, u32), u32>,
 
@@ -5433,6 +5450,8 @@ struct DxilSpirvCtx<'a> {
     loop_exit_indices: BTreeMap<(usize, usize), usize>,
     non_uniform_cf_depth: u32,
     uses_compute_derivs: bool,
+    sparse_status_calls: BTreeSet<usize>,
+    uses_demote_for_discard: bool,
 }
 
 struct DxilInterfaceSetup {
@@ -5578,6 +5597,7 @@ impl<'a> DxilSpirvCtx<'a> {
             vec_types,
             image_types,
             sampled_image_types,
+            sparse_res_struct_types: BTreeMap::new(),
             llvm_spv_types: BTreeMap::new(),
             ptr_types: BTreeMap::new(),
             cb_vars: BTreeMap::new(),
@@ -5663,7 +5683,23 @@ impl<'a> DxilSpirvCtx<'a> {
             loop_exit_indices: BTreeMap::new(),
             non_uniform_cf_depth: 0,
             uses_compute_derivs: false,
+            sparse_status_calls: BTreeSet::new(),
+            uses_demote_for_discard: false,
         }
+    }
+
+    fn sparse_res_struct_type(&mut self, texel_ty: u32) -> u32 {
+        if let Some(&id) = self.sparse_res_struct_types.get(&texel_ty) {
+            return id;
+        }
+        let id = self.spv.alloc();
+        SpvEmitter::inst(
+            &mut self.spv.types_globals,
+            OP_TYPE_STRUCT,
+            &[id, self.t_u32, texel_ty],
+        );
+        self.sparse_res_struct_types.insert(texel_ty, id);
+        id
     }
 
     fn const_u32(&mut self, val: u32) -> u32 {
@@ -6684,6 +6720,9 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_ray_query = false;
         let mut uses_tex_store = false;
         let mut uses_compute_derivs = false;
+        let mut uses_is_helper_lane = false;
+        let mut uses_quad_or_deriv = false;
+        let mut sparse_status_calls: BTreeSet<usize> = BTreeSet::new();
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut callable_data_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut hit_attr_pointee: Option<usize> = None;
@@ -6692,6 +6731,11 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut gep_roots: BTreeMap<usize, usize> = BTreeMap::new();
         for blk in &func.blocks {
             for inst in blk {
+                if let IrInstruction::ExtractVal { agg, indices, .. } = inst {
+                    if indices.first() == Some(&4) {
+                        sparse_status_calls.insert(*agg);
+                    }
+                }
                 if let IrInstruction::Gep { res_id, base, .. } = inst {
                     gep_roots.insert(*res_id, *base);
                 }
@@ -6898,21 +6942,39 @@ impl<'a> DxilSpirvCtx<'a> {
                                 uses_multi_stream_gs = true;
                             }
                         }
+                    } else if op_scan == DXOP_IS_HELPER_LANE
+                        || callee_name.starts_with("dx.op.isHelperLane")
+                    {
+                        uses_is_helper_lane = true;
                     } else if matches!(
                         op_scan,
-                        DXOP_DERIV_COARSE_X
+                        DXOP_QUAD_READ_LANE_AT
+                            | DXOP_QUAD_OP
+                            | DXOP_DERIV_COARSE_X
                             | DXOP_DERIV_COARSE_Y
                             | DXOP_DERIV_FINE_X
                             | DXOP_DERIV_FINE_Y
-                    ) && matches!(
-                        self.module.stage,
-                        ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification
                     ) {
-                        uses_compute_derivs = true;
+                        uses_quad_or_deriv = true;
+                        if matches!(
+                            op_scan,
+                            DXOP_DERIV_COARSE_X
+                                | DXOP_DERIV_COARSE_Y
+                                | DXOP_DERIV_FINE_X
+                                | DXOP_DERIV_FINE_Y
+                        ) && matches!(
+                            self.module.stage,
+                            ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification
+                        ) {
+                            uses_compute_derivs = true;
+                        }
                     }
                 }
             }
         }
+        self.sparse_status_calls = sparse_status_calls;
+        self.uses_demote_for_discard = self.module.stage == ShaderStage::Fragment
+            && (uses_is_helper_lane || uses_quad_or_deriv);
 
         let is_rt_stage = matches!(
             self.module.stage,
@@ -11901,6 +11963,8 @@ impl<'a> DxilSpirvCtx<'a> {
             | DXOP_TEXTURE_GATHER
             | DXOP_TEXTURE_GATHER_CMP => {
                 if let Some(rid) = res_id {
+                    let is_sparse = self.sparse_status_calls.contains(&rid);
+                    let mut sparse_status_id: Option<u32> = None;
                     let tex_arg = args.get(1).copied().unwrap_or(0);
                     let smp_arg = args.get(2).copied().unwrap_or(0);
                     let elem_ty = self.resret_elem_spv_ty(ret_ty);
@@ -12014,11 +12078,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                     ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
                                     ops.push(co);
                                 }
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                    &ops,
-                                );
+                                if is_sparse {
+                                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                    let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                    let sp_res = self.spv.alloc();
+                                    ops[0] = t_sparse;
+                                    ops[1] = sp_res;
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                        &ops,
+                                    );
+                                    let st = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, st, sp_res, 0],
+                                    );
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[res_vec4_ty, out, sp_res, 1],
+                                    );
+                                    sparse_status_id = Some(st);
+                                } else {
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                        &ops,
+                                    );
+                                }
                                 (out, img_comp_ty)
                             }
                             DXOP_SAMPLE_GRAD => {
@@ -12051,11 +12140,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                         ops.push(ml);
                                     }
                                 }
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                    &ops,
-                                );
+                                if is_sparse {
+                                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                    let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                    let sp_res = self.spv.alloc();
+                                    ops[0] = t_sparse;
+                                    ops[1] = sp_res;
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                        &ops,
+                                    );
+                                    let st = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, st, sp_res, 0],
+                                    );
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[res_vec4_ty, out, sp_res, 1],
+                                    );
+                                    sparse_status_id = Some(st);
+                                } else {
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                        &ops,
+                                    );
+                                }
                                 (out, img_comp_ty)
                             }
                             DXOP_SAMPLE_BIAS => {
@@ -12089,7 +12203,33 @@ impl<'a> DxilSpirvCtx<'a> {
                                         }
                                     }
                                 }
-                                SpvEmitter::inst(&mut self.spv.body, op_code, &ops);
+                                if is_sparse {
+                                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                    let sp_op = if is_non_fragment {
+                                        OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+                                    } else {
+                                        OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+                                    };
+                                    let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                    let sp_res = self.spv.alloc();
+                                    ops[0] = t_sparse;
+                                    ops[1] = sp_res;
+                                    SpvEmitter::inst(&mut self.spv.body, sp_op, &ops);
+                                    let st = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, st, sp_res, 0],
+                                    );
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[res_vec4_ty, out, sp_res, 1],
+                                    );
+                                    sparse_status_id = Some(st);
+                                } else {
+                                    SpvEmitter::inst(&mut self.spv.body, op_code, &ops);
+                                }
                                 (out, img_comp_ty)
                             }
                             DXOP_SAMPLE_CMP | DXOP_SAMPLE_CMP_LZ => {
@@ -12114,11 +12254,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                         ops[5] |= IMAGE_OPERAND_CONST_OFFSET;
                                         ops.push(co);
                                     }
-                                    SpvEmitter::inst(
-                                        &mut self.spv.body,
-                                        OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
-                                        &ops,
-                                    );
+                                    if is_sparse {
+                                        self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                        let t_sparse = self.sparse_res_struct_type(self.t_f32);
+                                        let sp_res = self.spv.alloc();
+                                        ops[0] = t_sparse;
+                                        ops[1] = sp_res;
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
+                                            &ops,
+                                        );
+                                        let st = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_u32, st, sp_res, 0],
+                                        );
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_f32, sc, sp_res, 1],
+                                        );
+                                        sparse_status_id = Some(st);
+                                    } else {
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                                            &ops,
+                                        );
+                                    }
                                 } else {
                                     let mut ops = vec![self.t_f32, sc, si, uv, dref];
                                     let mut mask = 0u32;
@@ -12145,11 +12310,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                         ops.push(mask);
                                         ops.extend_from_slice(&extra);
                                     }
-                                    SpvEmitter::inst(
-                                        &mut self.spv.body,
-                                        OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-                                        &ops,
-                                    );
+                                    if is_sparse {
+                                        self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                        let t_sparse = self.sparse_res_struct_type(self.t_f32);
+                                        let sp_res = self.spv.alloc();
+                                        ops[0] = t_sparse;
+                                        ops[1] = sp_res;
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD,
+                                            &ops,
+                                        );
+                                        let st = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_u32, st, sp_res, 0],
+                                        );
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_f32, sc, sp_res, 1],
+                                        );
+                                        sparse_status_id = Some(st);
+                                    } else {
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
+                                            &ops,
+                                        );
+                                    }
                                 }
                                 let out = self.spv.alloc();
                                 SpvEmitter::inst(
@@ -12175,7 +12365,32 @@ impl<'a> DxilSpirvCtx<'a> {
                                     ops.push(IMAGE_OPERAND_OFFSET);
                                     ops.push(doff);
                                 }
-                                SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_GATHER, &ops);
+                                if is_sparse {
+                                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                    let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                    let sp_res = self.spv.alloc();
+                                    ops[0] = t_sparse;
+                                    ops[1] = sp_res;
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_GATHER,
+                                        &ops,
+                                    );
+                                    let st = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, st, sp_res, 0],
+                                    );
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[res_vec4_ty, out, sp_res, 1],
+                                    );
+                                    sparse_status_id = Some(st);
+                                } else {
+                                    SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_GATHER, &ops);
+                                }
                                 (out, img_comp_ty)
                             }
                             DXOP_TEXTURE_GATHER_CMP => {
@@ -12193,7 +12408,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                     ops.push(IMAGE_OPERAND_OFFSET);
                                     ops.push(doff);
                                 }
-                                SpvEmitter::inst(&mut self.spv.body, OP_IMAGE_DREF_GATHER, &ops);
+                                if is_sparse {
+                                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                    let t_sparse = self.sparse_res_struct_type(self.t_v4f32);
+                                    let sp_res = self.spv.alloc();
+                                    ops[0] = t_sparse;
+                                    ops[1] = sp_res;
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_SPARSE_DREF_GATHER,
+                                        &ops,
+                                    );
+                                    let st = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_u32, st, sp_res, 0],
+                                    );
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_v4f32, out, sp_res, 1],
+                                    );
+                                    sparse_status_id = Some(st);
+                                } else {
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_IMAGE_DREF_GATHER,
+                                        &ops,
+                                    );
+                                }
                                 (out, self.t_f32)
                             }
                             _ => {
@@ -12206,11 +12450,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                         ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
                                         ops.push(co);
                                     }
-                                    SpvEmitter::inst(
-                                        &mut self.spv.body,
-                                        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                        &ops,
-                                    );
+                                    if is_sparse {
+                                        self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                        let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                        let sp_res = self.spv.alloc();
+                                        ops[0] = t_sparse;
+                                        ops[1] = sp_res;
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                            &ops,
+                                        );
+                                        let st = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_u32, st, sp_res, 0],
+                                        );
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[res_vec4_ty, out, sp_res, 1],
+                                        );
+                                        sparse_status_id = Some(st);
+                                    } else {
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                                            &ops,
+                                        );
+                                    }
                                 } else {
                                     let mut ops = vec![res_vec4_ty, out, si, uv];
                                     let mut mask = 0u32;
@@ -12235,11 +12504,36 @@ impl<'a> DxilSpirvCtx<'a> {
                                         ops.push(mask);
                                         ops.extend_from_slice(&extra);
                                     }
-                                    SpvEmitter::inst(
-                                        &mut self.spv.body,
-                                        OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                        &ops,
-                                    );
+                                    if is_sparse {
+                                        self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                        let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                        let sp_res = self.spv.alloc();
+                                        ops[0] = t_sparse;
+                                        ops[1] = sp_res;
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                            &ops,
+                                        );
+                                        let st = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[self.t_u32, st, sp_res, 0],
+                                        );
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_COMPOSITE_EXTRACT,
+                                            &[res_vec4_ty, out, sp_res, 1],
+                                        );
+                                        sparse_status_id = Some(st);
+                                    } else {
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                            &ops,
+                                        );
+                                    }
                                 }
                                 (out, img_comp_ty)
                             }
@@ -12255,12 +12549,21 @@ impl<'a> DxilSpirvCtx<'a> {
                             });
                         }
                     }
+                    if is_sparse {
+                        let st_id = sparse_status_id.unwrap_or_else(|| self.const_u32(0));
+                        comps.push(DxilLoweredVal::Scalar {
+                            spv_id: st_id,
+                            spv_ty: self.t_u32,
+                        });
+                    }
                     self.body_ops += 1;
                     self.val_map.insert(rid, DxilLoweredVal::Struct(comps));
                 }
             }
             DXOP_TEXTURE_LOAD => {
                 if let Some(rid) = res_id {
+                    let is_sparse = self.sparse_status_calls.contains(&rid);
+                    let mut sparse_status_id: Option<u32> = None;
                     let tex_arg = args.get(1).copied().unwrap_or(0);
                     let mip_arg = args.get(2).copied().unwrap_or(0);
                     let ret_elem_ty = self.resret_elem_spv_ty(ret_ty);
@@ -12278,11 +12581,34 @@ impl<'a> DxilSpirvCtx<'a> {
                         let res_vec4_ty = self.vector_type(img_comp_ty, 4);
                         let res_vec = self.spv.alloc();
                         if is_uav {
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_IMAGE_READ,
-                                &[res_vec4_ty, res_vec, img, coord],
-                            );
+                            if is_sparse {
+                                self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                let sp_res = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_SPARSE_READ,
+                                    &[t_sparse, sp_res, img, coord],
+                                );
+                                let st = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.t_u32, st, sp_res, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[res_vec4_ty, res_vec, sp_res, 1],
+                                );
+                                sparse_status_id = Some(st);
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_READ,
+                                    &[res_vec4_ty, res_vec, img, coord],
+                                );
+                            }
                         } else if matches!(shape, 3 | 8) {
                             let samp = if self.is_undef_val(mip_arg, func_values) {
                                 self.const_i32_global(0)
@@ -12290,18 +12616,64 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(mip_arg, func_values, Some(self.t_i32))
                                     .0
                             };
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_IMAGE_FETCH,
-                                &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_SAMPLE, samp],
-                            );
+                            if is_sparse {
+                                self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                let sp_res = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_SPARSE_FETCH,
+                                    &[t_sparse, sp_res, img, coord, IMAGE_OPERAND_SAMPLE, samp],
+                                );
+                                let st = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.t_u32, st, sp_res, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[res_vec4_ty, res_vec, sp_res, 1],
+                                );
+                                sparse_status_id = Some(st);
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_FETCH,
+                                    &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_SAMPLE, samp],
+                                );
+                            }
                         } else if shape == 10 {
                             // Spec: Dim=Buffer OpImageFetch must not include an Lod image operand.
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_IMAGE_FETCH,
-                                &[res_vec4_ty, res_vec, img, coord],
-                            );
+                            if is_sparse {
+                                self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                let sp_res = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_SPARSE_FETCH,
+                                    &[t_sparse, sp_res, img, coord],
+                                );
+                                let st = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.t_u32, st, sp_res, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[res_vec4_ty, res_vec, sp_res, 1],
+                                );
+                                sparse_status_id = Some(st);
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_FETCH,
+                                    &[res_vec4_ty, res_vec, img, coord],
+                                );
+                            }
                         } else {
                             let lod = if self.is_undef_val(mip_arg, func_values) {
                                 self.const_i32_global(0)
@@ -12309,11 +12681,34 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(mip_arg, func_values, Some(self.t_i32))
                                     .0
                             };
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_IMAGE_FETCH,
-                                &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_LOD, lod],
-                            );
+                            if is_sparse {
+                                self.spv.cap(CAP_SPARSE_RESIDENCY);
+                                let t_sparse = self.sparse_res_struct_type(res_vec4_ty);
+                                let sp_res = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_SPARSE_FETCH,
+                                    &[t_sparse, sp_res, img, coord, IMAGE_OPERAND_LOD, lod],
+                                );
+                                let st = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.t_u32, st, sp_res, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[res_vec4_ty, res_vec, sp_res, 1],
+                                );
+                                sparse_status_id = Some(st);
+                            } else {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_IMAGE_FETCH,
+                                    &[res_vec4_ty, res_vec, img, coord, IMAGE_OPERAND_LOD, lod],
+                                );
+                            }
                         }
                         self.push_vec4_extract_comps(res_vec, img_comp_ty, ret_elem_ty, &mut comps);
                     } else {
@@ -12325,6 +12720,13 @@ impl<'a> DxilSpirvCtx<'a> {
                                 spv_ty: ret_elem_ty,
                             });
                         }
+                    }
+                    if is_sparse {
+                        let st_id = sparse_status_id.unwrap_or_else(|| self.const_u32(0));
+                        comps.push(DxilLoweredVal::Scalar {
+                            spv_id: st_id,
+                            spv_ty: self.t_u32,
+                        });
                     }
                     self.body_ops += 1;
                     self.val_map.insert(rid, DxilLoweredVal::Struct(comps));
@@ -14447,6 +14849,65 @@ impl<'a> DxilSpirvCtx<'a> {
                     );
                 }
             }
+            DXOP_CHECK_ACCESS_FULLY_MAPPED => {
+                if let Some(rid) = res_id {
+                    self.spv.cap(CAP_SPARSE_RESIDENCY);
+                    let (status, _) = self.resolve_val_scalar(
+                        args.get(1).copied().unwrap_or(0),
+                        func_values,
+                        Some(self.t_u32),
+                    );
+                    let out_b = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.body,
+                        OP_IMAGE_SPARSE_TEXELS_RESIDENT,
+                        &[self.t_bool, out_b, status],
+                    );
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, out_b, self.t_bool);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_IS_HELPER_LANE => {
+                if let Some(rid) = res_id {
+                    let out_b = if self.module.stage == ShaderStage::Fragment {
+                        self.spv.cap(CAP_DEMOTE_TO_HELPER_INVOCATION);
+                        self.spv.ext("SPV_EXT_demote_to_helper_invocation");
+                        let id = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_IS_HELPER_INVOCATION_EXT,
+                            &[self.t_bool, id],
+                        );
+                        id
+                    } else {
+                        let id = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_CONSTANT_FALSE,
+                            &[self.t_bool, id],
+                        );
+                        id
+                    };
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, out_b, self.t_bool);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
             DXOP_QUAD_OP => {
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
@@ -14461,8 +14922,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     let dir_val = args
                         .get(2)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
-                        .unwrap_or(0)
-                        .min(2);
+                        .unwrap_or(0);
+                    if dir_val > 2 {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!("invalid dx.op.quadOp direction {dir_val} (expected 0..=2)"),
+                        ));
+                    }
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let dir_id = self.const_u32(dir_val);
                     let out = self.spv.alloc();
@@ -14916,7 +15382,14 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[cond, kill_lbl, cont_lbl],
                 );
                 SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[kill_lbl]);
-                SpvEmitter::inst(&mut self.spv.body, OP_KILL, &[]);
+                if self.uses_demote_for_discard {
+                    self.spv.cap(CAP_DEMOTE_TO_HELPER_INVOCATION);
+                    self.spv.ext("SPV_EXT_demote_to_helper_invocation");
+                    SpvEmitter::inst(&mut self.spv.body, OP_DEMOTE_TO_HELPER_INVOCATION, &[]);
+                    SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[cont_lbl]);
+                } else {
+                    SpvEmitter::inst(&mut self.spv.body, OP_KILL, &[]);
+                }
                 SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[cont_lbl]);
                 self.body_ops += 1;
             }
@@ -17094,6 +17567,10 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_BUFFER_STORE
     } else if name.starts_with("dx.op.bufferUpdateCounter") {
         DXOP_BUFFER_UPDATE_COUNTER
+    } else if name.starts_with("dx.op.checkAccessFullyMapped") {
+        DXOP_CHECK_ACCESS_FULLY_MAPPED
+    } else if name.starts_with("dx.op.isHelperLane") {
+        DXOP_IS_HELPER_LANE
     } else if name.starts_with("dx.op.rawBufferLoad") {
         DXOP_RAW_BUFFER_LOAD
     } else if name.starts_with("dx.op.rawBufferStore") {
@@ -19102,6 +19579,10 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
         ("DXOP_BUFFER_LOAD", DXOP_BUFFER_LOAD),
         ("DXOP_BUFFER_STORE", DXOP_BUFFER_STORE),
         ("DXOP_BUFFER_UPDATE_COUNTER", DXOP_BUFFER_UPDATE_COUNTER),
+        (
+            "DXOP_CHECK_ACCESS_FULLY_MAPPED",
+            DXOP_CHECK_ACCESS_FULLY_MAPPED,
+        ),
         ("DXOP_GET_DIMENSIONS", DXOP_GET_DIMENSIONS),
         ("DXOP_TEXTURE_GATHER", DXOP_TEXTURE_GATHER),
         ("DXOP_TEXTURE_GATHER_CMP", DXOP_TEXTURE_GATHER_CMP),
@@ -19212,6 +19693,7 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
         ("DXOP_DISPATCH_MESH", DXOP_DISPATCH_MESH),
         ("DXOP_UNPACK_4X8", DXOP_UNPACK_4X8),
         ("DXOP_PACK_4X8", DXOP_PACK_4X8),
+        ("DXOP_IS_HELPER_LANE", DXOP_IS_HELPER_LANE),
         ("DXOP_ALLOCATE_RAY_QUERY", DXOP_ALLOCATE_RAY_QUERY),
         (
             "DXOP_RAY_QUERY_TRACE_RAY_INLINE",

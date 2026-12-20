@@ -432,6 +432,7 @@ struct ProgramDecls {
     sampler_arrays: BTreeMap<u32, (u32, u32, bool)>,
     uses_sampler_array: bool,
     uav_strides: BTreeMap<(u32, u32), u32>,
+    uav_counter_slots: BTreeSet<(u32, u32)>,
     raw_uavs: BTreeSet<(u32, u32)>,
     uav_typed: BTreeMap<(u32, u32), Sm5TexDecl>,
     cb_id_space: BTreeMap<u32, u32>,
@@ -519,6 +520,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut sampler_arrays = BTreeMap::new();
     let mut uses_sampler_array = false;
     let mut uav_strides = BTreeMap::new();
+    let mut uav_counter_slots = BTreeSet::new();
     let mut raw_uavs = BTreeSet::new();
     let mut uav_typed = BTreeMap::new();
     let mut cb_id_space = BTreeMap::new();
@@ -1152,6 +1154,26 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         }
     }
 
+    for insn in &prog.instructions {
+        if matches!(
+            insn.opcode,
+            Sm5Opcode::ImmAtomicAlloc | Sm5Opcode::ImmAtomicConsume
+        ) {
+            if let Some(s_uav) = insn.operands.get(1) {
+                if s_uav.reg_type == Sm5RegType::UnorderedAccessView {
+                    let key = if is_sm51 && s_uav.indices.len() >= 2 {
+                        let sym_id = s_uav.indices[0];
+                        let space = uav_id_space.get(&sym_id).copied().unwrap_or(0);
+                        (space, s_uav.indices[1])
+                    } else {
+                        (0, s_uav.indices.first().copied().unwrap_or(0))
+                    };
+                    uav_counter_slots.insert(key);
+                }
+            }
+        }
+    }
+
     let mut vec4_struct_srvs: BTreeSet<(u32, u32)> = struct_srvs
         .iter()
         .filter(|&(_, &stride)| stride % 16 == 0)
@@ -1220,6 +1242,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         sampler_arrays,
         uses_sampler_array,
         uav_strides,
+        uav_counter_slots,
         raw_uavs,
         uav_typed,
         cb_id_space,
@@ -1304,6 +1327,7 @@ struct Sm5BindingPlan {
     struct_srv: BTreeMap<(u32, u32), u32>,
     samp: BTreeMap<(u32, u32), u32>,
     uav: BTreeMap<(u32, u32), u32>,
+    uav_counter: BTreeMap<(u32, u32), u32>,
     uav_img: BTreeMap<(u32, u32), u32>,
     bindings: Vec<DxbcSpirvBinding>,
 }
@@ -1386,6 +1410,17 @@ fn build_sm5_binding_plan(decls: &ProgramDecls) -> Sm5BindingPlan {
             space,
             spirv_binding: spv_b,
             vec4_count_or_stride: stride,
+        });
+    }
+    for &(space, reg) in &decls.uav_counter_slots {
+        let spv_b = assign(space, reg, 16, spirv_binding_for_uav_counter);
+        plan.uav_counter.insert((space, reg), spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::UavCounter,
+            register: reg,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: 4,
         });
     }
     for (&(space, reg), decl) in &decls.uav_typed {
@@ -1790,6 +1825,7 @@ struct LowerCtx<'a> {
     bindless_sampler_var: Option<u32>,
     struct_srv_vars: BTreeMap<(u32, u32), (u32, u32, bool)>, // (space, reg) -> (var_id, stride_elems, is_vec4)
     uav_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, stride_words)
+    uav_counter_vars: BTreeMap<(u32, u32), u32>,
     uav_img_vars: BTreeMap<(u32, u32), (u32, u32, Sm5TexDecl)>,
     tgsm_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
 
@@ -1953,6 +1989,7 @@ impl<'a> LowerCtx<'a> {
             bindless_sampler_var: None,
             struct_srv_vars: BTreeMap::new(),
             uav_vars: BTreeMap::new(),
+            uav_counter_vars: BTreeMap::new(),
             uav_img_vars: BTreeMap::new(),
             tgsm_vars: BTreeMap::new(),
             in_loc_vars: BTreeMap::new(),
@@ -2354,9 +2391,13 @@ impl<'a> LowerCtx<'a> {
         };
         if has_scalar_srv
             || !self.decls.uav_strides.is_empty()
+            || !self.decls.uav_counter_slots.is_empty()
             || !self.decls.struct_srvs.is_empty()
         {
-            let ptr_ssbo = if has_scalar_srv || !self.decls.uav_strides.is_empty() {
+            let ptr_ssbo = if has_scalar_srv
+                || !self.decls.uav_strides.is_empty()
+                || !self.decls.uav_counter_slots.is_empty()
+            {
                 let t_rt_arr = self.b.alloc();
                 SpvBuilder::push_inst(
                     &mut self.b.types_globals,
@@ -2424,6 +2465,19 @@ impl<'a> LowerCtx<'a> {
                 self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
                 self.b.dec(var_id, DEC_BINDING, &[plan.uav[&key]]);
                 self.uav_vars.insert(key, (var_id, (stride / 4).max(1)));
+                iface_vars.push(var_id);
+            }
+            let counters: Vec<(u32, u32)> = self.decls.uav_counter_slots.iter().copied().collect();
+            for key in counters {
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_ssbo.unwrap(), var_id, SC_STORAGE_BUFFER],
+                );
+                self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.b.dec(var_id, DEC_BINDING, &[plan.uav_counter[&key]]);
+                self.uav_counter_vars.insert(key, var_id);
                 iface_vars.push(var_id);
             }
         }
@@ -7691,6 +7745,46 @@ impl<'a> LowerCtx<'a> {
                     };
                     self.emit(spv_op, self.t_u32, &[ptr_id, scope_id, sem_id, v0]);
                 }
+            }
+
+            Sm5Opcode::ImmAtomicAlloc | Sm5Opcode::ImmAtomicConsume => {
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/imm-atomic-alloc--sm5---asm-
+                // imm_atomic_alloc dst, u#    -> post-increment (returns old counter value)
+                // imm_atomic_consume dst, u#  -> pre-decrement  (returns old - 1)
+                let (dst, s_uav) = ops2(insn)?;
+                if s_uav.reg_type != Sm5RegType::UnorderedAccessView {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        format!("{:?} requires UAV operand u#", insn.opcode),
+                    ));
+                }
+                let key =
+                    Self::resolve_res_key(self.decls.is_sm51, &self.decls.uav_id_space, s_uav);
+                let &counter_var = self.uav_counter_vars.get(&key).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("missing UAV counter binding for u{} space {}", key.1, key.0),
+                    )
+                })?;
+                let c0 = self.const_u32(0);
+                let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
+                let ptr_id = self.emit(OP_ACCESS_CHAIN, ptr_u32, &[counter_var, c0, c0]);
+                let scope_id = self.const_u32(SCOPE_DEVICE);
+                let sem_id = self.const_u32(SEMANTICS_RELAXED);
+                let is_consume = insn.opcode == Sm5Opcode::ImmAtomicConsume;
+                let delta = self.const_u32(if is_consume { u32::MAX } else { 1 });
+                let old_val = self.emit(
+                    OP_ATOMIC_I_ADD,
+                    self.t_u32,
+                    &[ptr_id, scope_id, sem_id, delta],
+                );
+                let out_val = if is_consume {
+                    let c1 = self.const_u32(1);
+                    self.emit(OP_I_SUB, self.t_u32, &[old_val, c1])
+                } else {
+                    old_val
+                };
+                self.write_dst(dst, [out_val; 4], RegValKind::U32Raw, false)?;
             }
 
             Sm5Opcode::ImmAtomicIadd

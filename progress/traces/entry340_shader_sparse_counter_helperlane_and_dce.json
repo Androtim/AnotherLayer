@@ -1,0 +1,69 @@
+{
+  "entry": 340,
+  "milestone": "Phase 2",
+  "title": "Harden DXIL SM 6.6/6.7 sparse residency feedback, SM5/DXIL append/consume counters, helper-lane/demote/quad semantics, and safe spv_opt copy-prop/DCE with 2,800 deterministic fuzz cases",
+  "branch": "entry340-shader-sparse-counter-helperlane-and-dce",
+  "base_commit": "d187036",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry340_shader_sparse_counter_helperlane_and_dce.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/dxil.rs, spirv.rs, dxbc_dxil_spec_audit_tests.rs",
+      "area": "Sparse / Tiled Texture Residency Feedback",
+      "issue": "DXIL CheckAccessFullyMapped (dx.op 71) and sparse image ops (OpImageSparseSample*/Fetch/Gather/DrefGather/Read returning OpTypeStruct { u32, texel }) were missing, and validate_spirv did not enforce SparseResidency capability or sparse result struct/bool typing.",
+      "fix": "Added DXOP_CHECK_ACCESS_FULLY_MAPPED (71), OpCapability SparseResidency (41), OpImageSparse* (305-308, 313-316, 320), pre-scan for ResRet status extraction (extractvalue index 4), deduplicated OpTypeStruct { u32, texel } unpacking into 5-element ResRet, OpImageSparseTexelsResident lowering, and full validate_spirv checks."
+    },
+    {
+      "file": "crates/al-shader/src/dxbc.rs, sm5_spirv.rs, dxbc_dxil_spec_audit_tests.rs",
+      "area": "SM5 Append/Consume StructuredBuffer Counters",
+      "issue": "SM5 bytecode opcodes D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC (0xB2) and D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME (0xB3) were not decoded or lowered to hidden UAV counter buffers.",
+      "fix": "Added SM5_OP_IMM_ATOMIC_ALLOC (0xB2) and SM5_OP_IMM_ATOMIC_CONSUME (0xB3) decoding, UavCounter binding allocation via spirv_binding_for_uav_counter, and exact atomic order lowering (post-increment returning old value on alloc; OpAtomicIAdd(-1) + OpISub(old, 1) pre-decrement on consume), matching DXIL bufferUpdateCounter."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs, spirv.rs, dxbc_dxil_spec_audit_tests.rs",
+      "area": "Helper-Lane, Demote, and Quad Semantics",
+      "issue": "dx.op.isHelperLane (221) was missing; Fragment shaders combining discard with IsHelperLane/quad/derivative ops emitted OpKill (terminating invocations prematurely); dx.op.quadOp silently clamped invalid directions (> 2) to Diagonal; validate_spirv did not validate OpDemoteToHelperInvocation, OpIsHelperInvocationEXT, or BuiltIn HelperInvocation rules.",
+      "fix": "Added DXOP_IS_HELPER_LANE (221) lowering to OpIsHelperInvocationEXT (5381) with DemoteToHelperInvocation (5379) and SPV_EXT_demote_to_helper_invocation in Fragment shaders (constant false outside Fragment), upgraded DXOP_DISCARD to OpDemoteToHelperInvocation (5380) when IsHelperLane or quad/derivative ops coexist, rejected invalid quadOp dir > 2, and added validate_spirv checks."
+    },
+    {
+      "file": "crates/al-shader/src/spv_opt.rs",
+      "area": "Safe OpCopyObject Propagation, DCE, and Metadata Preservation",
+      "issue": "peephole_and_gvn_pass did not propagate plain OpCopyObject chains and only guarded NonUniform decorations rather than all decorated/named/interface IDs; dce_function did not treat OpDecorate/OpName/entry-point interface IDs as live roots; SpvModule::parse rejected OpSource/OpSourceExtension/OpModuleProcessed and misrouted OpDecorationGroup/OpGroupDecorate/OpDecorateId/OpDecorateString into types_globals; compact_module wrongly dropped non-ID debug records (OpSource/OpSourceExtension) and did not remap OpDecorationGroup IDs.",
+      "fix": "Added safe type-checked OpCopyObject copy-propagation for undecorated/unnamed IDs, added protected_ids (OpDecorate*, OpGroupDecorate*, OpName*, OpEntryPoint interfaces) across peephole/GVN and DCE, added sparse/helper opcodes (keeping OpIsHelperInvocationEXT out of GVN/DCE and OpDemoteToHelperInvocation non-pure/non-terminator), added OpImageSparseTexelsResident as pure, fixed SpvModule::parse section routing and debug/decoration op handling, and fixed compact_module retention and OpDecorationGroup ID remapping."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2800,
+    "breakdown": {
+      "dxil_sparse_counter_helper_quad_variants": 700,
+      "sm5_append_consume_and_mutated_dxbc_containers": 700,
+      "spv_opt_copy_prop_dce_side_effect_and_decoration_dags": 700,
+      "hlsl_and_mutated_dxil_containers": 700
+    },
+    "targeted_new_tests": [
+      "validate_spirv_sparse_residency_and_helper_lane_rules",
+      "dxil_sparse_feedback_helper_lane_demote_counter_and_quad",
+      "sm5_imm_atomic_alloc_and_consume_lower_and_optimize",
+      "spv_opt_copy_prop_dce_side_effects_and_metadata_safety",
+      "entry340_deterministic_2800_sparse_counter_helper_and_dce_fuzz"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 285,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "total_passed": 308,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

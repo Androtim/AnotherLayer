@@ -7,8 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 const OP_UNDEF: u16 = 1;
+const OP_SOURCE_CONTINUED: u16 = 2;
+const OP_SOURCE: u16 = 3;
+const OP_SOURCE_EXTENSION: u16 = 4;
 const OP_NAME: u16 = 5;
 const OP_MEMBER_NAME: u16 = 6;
+const OP_MODULE_PROCESSED: u16 = 330;
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
@@ -50,6 +54,9 @@ const OP_ARRAY_LENGTH: u16 = 68;
 const OP_IN_BOUNDS_PTR_ACCESS_CHAIN: u16 = 70;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_DECORATION_GROUP: u16 = 73;
+const OP_GROUP_DECORATE: u16 = 74;
+const OP_GROUP_MEMBER_DECORATE: u16 = 75;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
@@ -190,6 +197,16 @@ const OP_RETURN: u16 = 253;
 const OP_UNREACHABLE: u16 = 255;
 const OP_ATOMIC_FLAG_TEST_AND_SET: u16 = 318;
 const OP_ATOMIC_FLAG_CLEAR: u16 = 319;
+const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
+const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
+const OP_IMAGE_SPARSE_FETCH: u16 = 313;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
+const OP_IMAGE_SPARSE_READ: u16 = 320;
+const OP_DECORATE_ID: u16 = 332;
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
@@ -241,6 +258,9 @@ const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 const OP_REPORT_INTERSECTION_KHR: u16 = 5334;
 const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
+const OP_DECORATE_STRING: u16 = 5632;
+const OP_MEMBER_DECORATE_STRING: u16 = 5633;
 const OP_RAY_QUERY_GET_RAY_TMIN_KHR: u16 = 6016;
 const OP_RAY_QUERY_GET_RAY_FLAGS_KHR: u16 = 6017;
 const OP_RAY_QUERY_GET_INTERSECTION_T_KHR: u16 = 6018;
@@ -368,6 +388,16 @@ impl SpvInst {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER
+            | OP_IMAGE_SPARSE_TEXELS_RESIDENT
+            | OP_IMAGE_SPARSE_READ
+            | OP_IS_HELPER_INVOCATION_EXT
             | OP_IMAGE_FETCH
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER
@@ -572,6 +602,16 @@ impl SpvInst {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER
+            | OP_IMAGE_SPARSE_TEXELS_RESIDENT
+            | OP_IMAGE_SPARSE_READ
+            | OP_IS_HELPER_INVOCATION_EXT
             | OP_IMAGE_FETCH
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER
@@ -792,9 +832,23 @@ impl SpvInst {
                 }
                 true
             }
-            OP_NAME | OP_MEMBER_NAME | OP_DECORATE | OP_MEMBER_DECORATE => {
+            OP_NAME
+            | OP_MEMBER_NAME
+            | OP_DECORATE
+            | OP_MEMBER_DECORATE
+            | OP_DECORATE_ID
+            | OP_DECORATE_STRING
+            | OP_MEMBER_DECORATE_STRING => {
                 if let Some(target) = self.ops.get_mut(0) {
                     f(target);
+                }
+                true
+            }
+            OP_DECORATION_GROUP | OP_SOURCE_CONTINUED | OP_SOURCE | OP_SOURCE_EXTENSION
+            | OP_MODULE_PROCESSED => true,
+            OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE => {
+                for id in &mut self.ops {
+                    f(id);
                 }
                 true
             }
@@ -948,6 +1002,10 @@ impl SpvInst {
             }
             OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_READ
             | OP_IMAGE_FETCH
             | OP_IMAGE_READ => {
                 if self.ops.len() < 4 {
@@ -963,6 +1021,10 @@ impl SpvInst {
             }
             OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER => {
                 if self.ops.len() < 5 {
@@ -1073,7 +1135,14 @@ impl SpvInst {
                 }
                 true
             }
-            OP_FUNCTION_CALL
+            OP_IS_HELPER_INVOCATION_EXT => {
+                if let Some(ty) = self.ops.get_mut(0) {
+                    f(ty);
+                }
+                true
+            }
+            OP_IMAGE_SPARSE_TEXELS_RESIDENT
+            | OP_FUNCTION_CALL
             | OP_IMAGE_TEXEL_POINTER
             | OP_ACCESS_CHAIN
             | OP_IN_BOUNDS_ACCESS_CHAIN
@@ -1277,6 +1346,7 @@ impl SpvInst {
                 | OP_IMAGE_QUERY_LOD
                 | OP_IMAGE_QUERY_LEVELS
                 | OP_IMAGE_QUERY_SAMPLES
+                | OP_IMAGE_SPARSE_TEXELS_RESIDENT
                 | OP_CONVERT_F_TO_U
                 | OP_CONVERT_F_TO_S
                 | OP_CONVERT_S_TO_F
@@ -1385,6 +1455,7 @@ impl SpvInst {
                 | OP_SAMPLED_IMAGE
                 | OP_IMAGE
                 | OP_IMAGE_QUERY_SAMPLES
+                | OP_IMAGE_SPARSE_TEXELS_RESIDENT
                 | OP_CONVERT_F_TO_U
                 | OP_CONVERT_F_TO_S
                 | OP_CONVERT_S_TO_F
@@ -1585,8 +1656,16 @@ impl SpvModule {
                 OP_MEMORY_MODEL => memory_model.push(inst),
                 OP_ENTRY_POINT => entry_points.push(inst),
                 OP_EXECUTION_MODE => exec_modes.push(inst),
-                OP_NAME | OP_MEMBER_NAME => debug.push(inst),
-                OP_DECORATE | OP_MEMBER_DECORATE => decorations.push(inst),
+                OP_SOURCE_CONTINUED | OP_SOURCE | OP_SOURCE_EXTENSION | OP_MODULE_PROCESSED
+                | OP_NAME | OP_MEMBER_NAME => debug.push(inst),
+                OP_DECORATE
+                | OP_MEMBER_DECORATE
+                | OP_DECORATION_GROUP
+                | OP_GROUP_DECORATE
+                | OP_GROUP_MEMBER_DECORATE
+                | OP_DECORATE_ID
+                | OP_DECORATE_STRING
+                | OP_MEMBER_DECORATE_STRING => decorations.push(inst),
                 _ => types_globals.push(inst),
             }
             cur += 1;
@@ -1767,6 +1846,7 @@ struct ModuleTables {
     undef_lookup: HashMap<u32, u32>, // ty -> undef_id
     global_var_sc: HashMap<u32, u32>,
     decorated_ids: HashSetWrapper,
+    protected_ids: BTreeSet<u32>,
     has_ssbo_write: bool,
     has_coherent_or_volatile: bool,
     glsl_ext_id: Option<u32>,
@@ -1792,11 +1872,23 @@ impl ModuleTables {
         let mut undef_lookup = HashMap::new();
         let mut global_var_sc = HashMap::new();
         let mut decorated_ids = HashSetWrapper::default();
+        let mut protected_ids = BTreeSet::new();
         let mut has_coherent_or_volatile = false;
         let mut has_bda = false;
         let mut t_bool = None;
 
         for d in &m.decorations {
+            if matches!(
+                d.op,
+                OP_DECORATE
+                    | OP_MEMBER_DECORATE
+                    | OP_DECORATE_ID
+                    | OP_DECORATE_STRING
+                    | OP_MEMBER_DECORATE_STRING
+            ) && !d.ops.is_empty()
+            {
+                protected_ids.insert(d.ops[0]);
+            }
             if d.op == OP_DECORATE && !d.ops.is_empty() {
                 decorated_ids.any_dec.insert(d.ops[0]);
                 match d.ops.get(1).copied() {
@@ -1812,6 +1904,34 @@ impl ModuleTables {
                 && matches!(d.ops.get(2).copied(), Some(DEC_COHERENT | DEC_VOLATILE))
             {
                 has_coherent_or_volatile = true;
+            } else if matches!(d.op, OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE) {
+                for &target in d.ops.iter().skip(1) {
+                    protected_ids.insert(target);
+                }
+            }
+        }
+        for dbg in &m.debug {
+            if matches!(dbg.op, OP_NAME | OP_MEMBER_NAME) {
+                if let Some(&target) = dbg.ops.first() {
+                    protected_ids.insert(target);
+                }
+            }
+        }
+        for ep in &m.entry_points {
+            let mut i = 2usize;
+            while i < ep.ops.len() {
+                let w = ep.ops[i];
+                i += 1;
+                if (w & 0xFF) == 0
+                    || (w & 0xFF00) == 0
+                    || (w & 0xFF_0000) == 0
+                    || (w & 0xFF00_0000) == 0
+                {
+                    break;
+                }
+            }
+            for &iface_id in ep.ops.iter().skip(i) {
+                protected_ids.insert(iface_id);
             }
         }
 
@@ -2029,6 +2149,7 @@ impl ModuleTables {
             undef_lookup,
             global_var_sc,
             decorated_ids,
+            protected_ids,
             has_ssbo_write,
             has_coherent_or_volatile,
             glsl_ext_id,
@@ -3712,7 +3833,10 @@ fn peephole_and_gvn_pass(
                 new_insts.push(inst);
                 continue;
             };
-            if tbl.decorated_ids.non_uniform.contains(&res_id) {
+            if tbl.decorated_ids.non_uniform.contains(&res_id)
+                || tbl.decorated_ids.any_dec.contains(&res_id)
+                || tbl.protected_ids.contains(&res_id)
+            {
                 new_insts.push(inst);
                 continue;
             }
@@ -3721,6 +3845,12 @@ fn peephole_and_gvn_pass(
             // Attempt algebraic / constant folding.
             let mut replaced_with: Option<u32> = None;
             match inst.op {
+                OP_COPY_OBJECT if inst.ops.len() == 3 => {
+                    let src = inst.ops[2];
+                    if tbl.id_types.get(&src).copied() == Some(res_ty) {
+                        replaced_with = Some(src);
+                    }
+                }
                 OP_BITCAST if inst.ops.len() == 3 => {
                     let src = inst.ops[2];
                     if tbl.id_types.get(&src).copied() == Some(res_ty) {
@@ -5734,20 +5864,21 @@ fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
             if let Some(rid) = inst.result_id() {
                 def_loc.insert(rid, (false, bi, ii));
             }
-            let is_removable = if inst.result_id().is_none() {
-                false
-            } else if inst.op == OP_LOAD {
-                if inst.ops.len() != 3 || tbl.has_coherent_or_volatile {
-                    false
-                } else {
-                    let sc = ptr_sc.get(&inst.ops[2]).copied();
-                    matches!(
-                        sc,
-                        Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM | SC_FUNCTION)
-                    ) || (sc == Some(SC_STORAGE_BUFFER) && !tbl.has_ssbo_write)
+            let is_removable = match inst.result_id() {
+                None => false,
+                Some(rid) if tbl.protected_ids.contains(&rid) => false,
+                Some(_) if inst.op == OP_LOAD => {
+                    if inst.ops.len() != 3 || tbl.has_coherent_or_volatile {
+                        false
+                    } else {
+                        let sc = ptr_sc.get(&inst.ops[2]).copied();
+                        matches!(
+                            sc,
+                            Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM | SC_FUNCTION)
+                        ) || (sc == Some(SC_STORAGE_BUFFER) && !tbl.has_ssbo_write)
+                    }
                 }
-            } else {
-                inst.is_pure_for_dce()
+                Some(_) => inst.is_pure_for_dce(),
             };
             if !is_removable {
                 if let Some(rid) = inst.result_id() {
@@ -5932,10 +6063,22 @@ fn compact_module(m: &mut SpvModule) -> usize {
         }
     });
     let removed_tc = before_tg.saturating_sub(m.types_globals.len());
-    m.decorations
-        .retain(|d| d.ops.first().is_some_and(|id| used_ids.contains(id)));
-    m.debug
-        .retain(|d| d.ops.first().is_some_and(|id| used_ids.contains(id)));
+    m.decorations.retain(|d| {
+        if d.op == OP_DECORATION_GROUP {
+            return true;
+        }
+        if matches!(d.op, OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE) {
+            return d.ops.iter().skip(1).any(|id| used_ids.contains(id));
+        }
+        d.ops.first().is_some_and(|id| used_ids.contains(id))
+    });
+    m.debug.retain(|d| {
+        if matches!(d.op, OP_NAME | OP_MEMBER_NAME) {
+            d.ops.first().is_some_and(|id| used_ids.contains(id))
+        } else {
+            true
+        }
+    });
 
     // Compact IDs sequentially in definition order.
     let mut remap: HashMap<u32, u32> = HashMap::new();
@@ -5950,6 +6093,13 @@ fn compact_module(m: &mut SpvModule) -> usize {
     for inst in &m.ext_imports {
         if let Some(r) = inst.result_id() {
             assign(r);
+        }
+    }
+    for inst in &m.decorations {
+        if inst.op == OP_DECORATION_GROUP {
+            if let Some(&g) = inst.ops.first() {
+                assign(g);
+            }
         }
     }
     for inst in &m.types_globals {
@@ -6010,6 +6160,7 @@ fn compact_module(m: &mut SpvModule) -> usize {
             | OP_TYPE_FUNCTION
             | OP_TYPE_RAY_QUERY_KHR
             | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_DECORATION_GROUP
             | OP_LABEL => {
                 if let Some(r) = inst.ops.get_mut(0) {
                     rw(r);

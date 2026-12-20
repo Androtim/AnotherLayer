@@ -208,6 +208,9 @@ pub(crate) const SM5_OP_ATOMIC_IMAX: u16 = 0xAE;
 pub(crate) const SM5_OP_ATOMIC_IMIN: u16 = 0xAF;
 pub(crate) const SM5_OP_ATOMIC_UMAX: u16 = 0xB0;
 pub(crate) const SM5_OP_ATOMIC_UMIN: u16 = 0xB1;
+// Spec: https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/imm-atomic-alloc--sm5---asm-
+pub(crate) const SM5_OP_IMM_ATOMIC_ALLOC: u16 = 0xB2;
+pub(crate) const SM5_OP_IMM_ATOMIC_CONSUME: u16 = 0xB3;
 pub(crate) const SM5_OP_IMM_ATOMIC_IADD: u16 = 0xB4;
 pub(crate) const SM5_OP_IMM_ATOMIC_AND: u16 = 0xB5;
 pub(crate) const SM5_OP_IMM_ATOMIC_OR: u16 = 0xB6;
@@ -662,6 +665,8 @@ pub enum Sm5Opcode {
     AtomicImin,
     AtomicUmax,
     AtomicUmin,
+    ImmAtomicAlloc,
+    ImmAtomicConsume,
     ImmAtomicIadd,
     ImmAtomicAnd,
     ImmAtomicOr,
@@ -1556,6 +1561,8 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_ATOMIC_IMIN => Sm5Opcode::AtomicImin,
         SM5_OP_ATOMIC_UMAX => Sm5Opcode::AtomicUmax,
         SM5_OP_ATOMIC_UMIN => Sm5Opcode::AtomicUmin,
+        SM5_OP_IMM_ATOMIC_ALLOC => Sm5Opcode::ImmAtomicAlloc,
+        SM5_OP_IMM_ATOMIC_CONSUME => Sm5Opcode::ImmAtomicConsume,
         SM5_OP_IMM_ATOMIC_IADD => Sm5Opcode::ImmAtomicIadd,
         SM5_OP_IMM_ATOMIC_AND => Sm5Opcode::ImmAtomicAnd,
         SM5_OP_IMM_ATOMIC_OR => Sm5Opcode::ImmAtomicOr,
@@ -2729,6 +2736,8 @@ pub(crate) fn spec_audit_sm5_opcodes() -> Vec<(&'static str, u16)> {
         ("SM5_OP_ATOMIC_IMIN", SM5_OP_ATOMIC_IMIN),
         ("SM5_OP_ATOMIC_UMAX", SM5_OP_ATOMIC_UMAX),
         ("SM5_OP_ATOMIC_UMIN", SM5_OP_ATOMIC_UMIN),
+        ("SM5_OP_IMM_ATOMIC_ALLOC", SM5_OP_IMM_ATOMIC_ALLOC),
+        ("SM5_OP_IMM_ATOMIC_CONSUME", SM5_OP_IMM_ATOMIC_CONSUME),
         ("SM5_OP_IMM_ATOMIC_IADD", SM5_OP_IMM_ATOMIC_IADD),
         ("SM5_OP_IMM_ATOMIC_AND", SM5_OP_IMM_ATOMIC_AND),
         ("SM5_OP_IMM_ATOMIC_OR", SM5_OP_IMM_ATOMIC_OR),

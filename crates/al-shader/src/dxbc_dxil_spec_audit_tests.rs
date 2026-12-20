@@ -362,6 +362,16 @@ const EXPECTED_SM5_OPCODES: &[(&str, u16, &str)] = &[
     ("SM5_OP_ATOMIC_UMAX", 0xB0, "D3D11_SB_OPCODE_ATOMIC_UMAX"),
     ("SM5_OP_ATOMIC_UMIN", 0xB1, "D3D11_SB_OPCODE_ATOMIC_UMIN"),
     (
+        "SM5_OP_IMM_ATOMIC_ALLOC",
+        0xB2,
+        "D3D11_SB_OPCODE_IMM_ATOMIC_ALLOC",
+    ),
+    (
+        "SM5_OP_IMM_ATOMIC_CONSUME",
+        0xB3,
+        "D3D11_SB_OPCODE_IMM_ATOMIC_CONSUME",
+    ),
+    (
         "SM5_OP_IMM_ATOMIC_IADD",
         0xB4,
         "D3D11_SB_OPCODE_IMM_ATOMIC_IADD",
@@ -574,6 +584,11 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
     ("DXOP_BUFFER_LOAD", 68, "BufferLoad"),
     ("DXOP_BUFFER_STORE", 69, "BufferStore"),
     ("DXOP_BUFFER_UPDATE_COUNTER", 70, "BufferUpdateCounter"),
+    (
+        "DXOP_CHECK_ACCESS_FULLY_MAPPED",
+        71,
+        "CheckAccessFullyMapped",
+    ),
     ("DXOP_GET_DIMENSIONS", 72, "GetDimensions"),
     ("DXOP_TEXTURE_GATHER", 73, "TextureGather"),
     ("DXOP_TEXTURE_GATHER_CMP", 74, "TextureGatherCmp"),
@@ -692,6 +707,7 @@ const EXPECTED_DXIL_OPCODES: &[(&str, u32, &str)] = &[
     ("DXOP_DISPATCH_MESH", 173, "DispatchMesh"),
     ("DXOP_UNPACK_4X8", 219, "Unpack4x8"),
     ("DXOP_PACK_4X8", 220, "Pack4x8"),
+    ("DXOP_IS_HELPER_LANE", 221, "IsHelperLane"),
     ("DXOP_ALLOCATE_RAY_QUERY", 178, "AllocateRayQuery"),
     (
         "DXOP_RAY_QUERY_TRACE_RAY_INLINE",

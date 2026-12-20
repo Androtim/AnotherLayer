@@ -130,8 +130,21 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpImageSparseSampleImplicitLod
+const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
+const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
+const OP_IMAGE_SPARSE_FETCH: u16 = 313;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
+const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpDemoteToHelperInvocation
+const OP_DEMOTE_TO_HELPER_INVOCATION: u16 = 5380;
+const OP_IS_HELPER_INVOCATION_EXT: u16 = 5381;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect (opcode 333)
 const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAll (opcode 334)
@@ -235,6 +248,7 @@ const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
+const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_MIN_LOD: u32 = 42;
 const CAP_DERIVATIVE_CONTROL: u32 = 51;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
@@ -250,6 +264,7 @@ const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5350;
+const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
@@ -315,6 +330,7 @@ const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
 const BUILTIN_PATCH_VERTICES: u32 = 14;
+const BUILTIN_HELPER_INVOCATION: u32 = 23;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -2995,6 +3011,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_int64_cap = false;
     let mut has_int64_atomics_cap = false;
     let mut has_min_lod_cap = false;
+    let mut has_sparse_residency_cap = false;
+    let mut has_demote_cap = false;
+    let mut has_demote_ext = false;
+    let mut uses_sparse_image_ops = false;
+    let mut uses_demote_ops = false;
+    let mut uses_is_helper_invocation_ext = false;
+    let mut uses_helper_invocation_builtin = false;
+    let mut bool_types: BTreeSet<u32> = BTreeSet::new();
+    let mut pending_sparse_struct_checks: Vec<(u16, u32)> = Vec::new();
+    let mut pending_sparse_resident_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_is_helper_checks: Vec<u32> = Vec::new();
     let mut has_derivative_control_cap = false;
     let mut has_compute_deriv_quads_cap = false;
     let mut has_compute_deriv_linear_cap = false;
@@ -3127,6 +3154,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_int64_cap = true;
                     } else if cap == CAP_INT64_ATOMICS {
                         has_int64_atomics_cap = true;
+                    } else if cap == CAP_SPARSE_RESIDENCY {
+                        has_sparse_residency_cap = true;
+                    } else if cap == CAP_DEMOTE_TO_HELPER_INVOCATION {
+                        has_demote_cap = true;
                     } else if cap == CAP_MIN_LOD {
                         has_min_lod_cap = true;
                     } else if cap == CAP_DERIVATIVE_CONTROL {
@@ -3204,6 +3235,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops == encode_spirv_string("SPV_KHR_compute_shader_derivatives").as_slice()
                 {
                     has_compute_deriv_ext = true;
+                } else if ops == encode_spirv_string("SPV_EXT_demote_to_helper_invocation").as_slice()
+                {
+                    has_demote_ext = true;
                 }
             }
             OP_DECORATE => {
@@ -3228,6 +3262,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     if let Some(&target_id) = ops.first() {
                         cull_prim_vars.insert(target_id);
                     }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_HELPER_INVOCATION)
+                {
+                    uses_helper_invocation_builtin = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && matches!(
                         ops.get(2).copied(),
@@ -3255,6 +3293,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     )
                 {
                     uses_tess_builtin = true;
+                }
+            }
+            OP_TYPE_BOOL => {
+                if let Some(&tid) = ops.first() {
+                    bool_types.insert(tid);
                 }
             }
             OP_TYPE_INT => {
@@ -3698,6 +3741,81 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_subgroup_ops = true;
                 uses_sg_quad = true;
             }
+            OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER
+            | OP_IMAGE_SPARSE_READ => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "sparse image opcode {op} requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_sparse_image_ops = true;
+                if matches!(
+                    op,
+                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+                        | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+                        | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+                        | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+                        | OP_IMAGE_SPARSE_GATHER
+                        | OP_IMAGE_SPARSE_DREF_GATHER
+                ) {
+                    uses_image_sampling = true;
+                }
+                pending_sparse_struct_checks.push((op, ops[0]));
+            }
+            OP_IMAGE_SPARSE_TEXELS_RESIDENT => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpImageSparseTexelsResident requires 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_sparse_image_ops = true;
+                pending_sparse_resident_checks.push((ops[0], ops[2]));
+            }
+            OP_DEMOTE_TO_HELPER_INVOCATION => {
+                if !in_block {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpDemoteToHelperInvocation outside block",
+                    ));
+                }
+                if !ops.is_empty() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDemoteToHelperInvocation takes no operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_demote_ops = true;
+            }
+            OP_IS_HELPER_INVOCATION_EXT => {
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpIsHelperInvocationEXT requires 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_is_helper_invocation_ext = true;
+                pending_is_helper_checks.push(ops[0]);
+            }
             OP_TYPE_IMAGE
             | OP_TYPE_SAMPLER
             | OP_TYPE_SAMPLED_IMAGE
@@ -3905,6 +4023,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
+            | OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SPARSE_FETCH
+            | OP_IMAGE_SPARSE_GATHER
+            | OP_IMAGE_SPARSE_DREF_GATHER
+            | OP_IMAGE_SPARSE_TEXELS_RESIDENT
+            | OP_IMAGE_SPARSE_READ
+            | OP_IS_HELPER_INVOCATION_EXT
             | OP_IMAGE_GATHER
             | 97 // OpImageDrefGather
             | 95 // OpImageFetch
@@ -4357,6 +4485,94 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "Image operand MinLod (0x80) requires OpCapability MinLod",
+        ));
+    }
+    if uses_sparse_image_ops && !has_sparse_residency_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Sparse image instructions require OpCapability SparseResidency",
+        ));
+    }
+    for (sp_op, res_ty) in pending_sparse_struct_checks {
+        let Some(members) = struct_member_types.get(&res_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("sparse image opcode {sp_op} result type %{res_ty} must be OpTypeStruct"),
+            ));
+        };
+        if members.len() != 2 || int_types.get(&members[0]).copied() != Some(32) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "sparse image opcode {sp_op} result type %{res_ty} must be OpTypeStruct {{ i32/u32, texel }}"
+                ),
+            ));
+        }
+    }
+    for (res_ty, code_id) in pending_sparse_resident_checks {
+        if !bool_types.contains(&res_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpImageSparseTexelsResident result type %{res_ty} must be OpTypeBool"),
+            ));
+        }
+        if let Some(&code_ty) = id_types.get(&code_id) {
+            if int_types.get(&code_ty).copied() != Some(32) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpImageSparseTexelsResident resident code %{code_id} must be a 32-bit integer"
+                    ),
+                ));
+            }
+        }
+    }
+    if uses_demote_ops {
+        if !has_demote_cap {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpDemoteToHelperInvocation requires OpCapability DemoteToHelperInvocation",
+            ));
+        }
+        if version < 0x0001_0600 && !has_demote_ext {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpDemoteToHelperInvocation in SPIR-V < 1.6 requires OpExtension \"SPV_EXT_demote_to_helper_invocation\"",
+            ));
+        }
+        if has_entry_point && execution_model != EXEC_MODEL_FRAGMENT {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpDemoteToHelperInvocation is only valid in Fragment execution model",
+            ));
+        }
+    }
+    if uses_is_helper_invocation_ext {
+        if !has_demote_cap || !has_demote_ext {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpIsHelperInvocationEXT requires OpCapability DemoteToHelperInvocation and OpExtension \"SPV_EXT_demote_to_helper_invocation\"",
+            ));
+        }
+        if has_entry_point && execution_model != EXEC_MODEL_FRAGMENT {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpIsHelperInvocationEXT is only valid in Fragment execution model",
+            ));
+        }
+        for res_ty in pending_is_helper_checks {
+            if !bool_types.contains(&res_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpIsHelperInvocationEXT result type %{res_ty} must be OpTypeBool"),
+                ));
+            }
+        }
+    }
+    if uses_helper_invocation_builtin && has_entry_point && execution_model != EXEC_MODEL_FRAGMENT {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn HelperInvocation is only valid in Fragment execution model",
         ));
     }
     if (has_compute_deriv_quads_cap || has_compute_deriv_linear_cap) && !has_compute_deriv_ext {
