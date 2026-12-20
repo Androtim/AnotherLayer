@@ -1145,7 +1145,7 @@ impl D3d12VkExecutor {
             return Ok(());
         }
         if let Some(img) = self.images.get_mut(&resource_id) {
-            if img.current_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            if img.is_uniform_layout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 && img.pending_write_stage2 == 0
             {
                 img.pending_write_stage2 = (VkPipelineStageFlags2::EARLY_FRAGMENT_TESTS_BIT
@@ -2015,7 +2015,7 @@ impl D3d12VkExecutor {
                     self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, &mut vk_barriers);
                     if *after_id != 0 {
                         if let Some(after_img) = self.images.get_mut(after_id) {
-                            after_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                            after_img.set_whole_layout(VK_IMAGE_LAYOUT_UNDEFINED);
                             after_img.pending_write_stage2 = 0;
                             after_img.pending_write_access2 = 0;
                         }
@@ -4033,19 +4033,19 @@ impl D3d12VkExecutor {
                     }
                     let need_srv_bar = srv_only_scratch.iter().any(|id| {
                         self.images.get(id).is_some_and(|i| {
-                            i.current_layout != srv_image_layout_for_res(i)
+                            !i.is_uniform_layout(srv_image_layout_for_res(i))
                                 || i.pending_write_stage2 != 0
                                 || (i.is_exclusive
-                                    && i.current_layout != VK_IMAGE_LAYOUT_UNDEFINED
+                                    && !i.is_uniform_layout(VK_IMAGE_LAYOUT_UNDEFINED)
                                     && i.owner_queue_family.is_some_and(|pq| pq != cur_qf))
                         })
                     });
                     let need_uav_bar = uav_ids_scratch.iter().any(|id| {
                         self.images.get(id).is_some_and(|i| {
-                            i.current_layout != super::ffi::VK_IMAGE_LAYOUT_GENERAL
+                            !i.is_uniform_layout(super::ffi::VK_IMAGE_LAYOUT_GENERAL)
                                 || i.pending_write_stage2 != 0
                                 || (i.is_exclusive
-                                    && i.current_layout != VK_IMAGE_LAYOUT_UNDEFINED
+                                    && !i.is_uniform_layout(VK_IMAGE_LAYOUT_UNDEFINED)
                                     && i.owner_queue_family.is_some_and(|pq| pq != cur_qf))
                         })
                     });
@@ -4056,10 +4056,10 @@ impl D3d12VkExecutor {
                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                         };
                         self.images.get(&dsv.resource_id).is_some_and(|i| {
-                            i.current_layout != dsv_target_layout
+                            !i.is_uniform_layout(dsv_target_layout)
                                 || i.pending_write_stage2 != 0
                                 || (i.is_exclusive
-                                    && i.current_layout != VK_IMAGE_LAYOUT_UNDEFINED
+                                    && !i.is_uniform_layout(VK_IMAGE_LAYOUT_UNDEFINED)
                                     && i.owner_queue_family.is_some_and(|pq| pq != cur_qf))
                         })
                     });
@@ -7055,7 +7055,7 @@ impl D3d12VkExecutor {
                 };
                 unsafe { cmd_pb2(vk_cmd, &dep) };
                 if let Some(d) = self.images.get_mut(&dst_id) {
-                    d.current_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    d.set_whole_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                     d.pending_write_stage2 = 0;
                     d.pending_write_access2 = 0;
                 }

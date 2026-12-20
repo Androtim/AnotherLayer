@@ -1287,6 +1287,7 @@ impl D3d12VkExecutor {
             pending_write_stage2: 0,
             pending_write_access2: 0,
             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            subresource_layouts: Vec::new(),
             views: BTreeMap::new(),
         };
         self.get_or_create_view(&mut img_res, 0, 1)?;
@@ -2378,7 +2379,15 @@ impl D3d12VkExecutor {
                                     )?;
                                     let l = self.images.get(resource_id).map_or(
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                        super::barriers::srv_image_layout_for_res,
+                                        |img| {
+                                            super::barriers::srv_image_layout_for_subrange(
+                                                img,
+                                                *most_detailed_mip,
+                                                *mip_levels,
+                                                *first_array_slice,
+                                                *array_size,
+                                            )
+                                        },
                                     );
                                     (v, l)
                                 } else {
@@ -2676,7 +2685,15 @@ impl D3d12VkExecutor {
                             )?;
                             let l = self.images.get(resource_id).map_or(
                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                super::barriers::srv_image_layout_for_res,
+                                |img| {
+                                    super::barriers::srv_image_layout_for_subrange(
+                                        img,
+                                        *most_detailed_mip,
+                                        *mip_levels,
+                                        *first_array_slice,
+                                        *array_size,
+                                    )
+                                },
                             );
                             (v, l)
                         }

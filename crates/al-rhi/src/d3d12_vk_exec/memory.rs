@@ -129,7 +129,208 @@ pub(super) struct GpuImageRes {
     pub pending_write_stage2: u64,
     pub pending_write_access2: u64,
     pub current_layout: u32,
+    /// Per-subresource Vulkan image layouts when individual mips or array layers diverge
+    /// from `current_layout`. Indexed as `layer * mip_levels + mip`.
+    /// Empty on the fast path when all subresources share `current_layout`.
+    pub subresource_layouts: Vec<u32>,
     pub views: BTreeMap<ImageViewKey, VkImageView>,
+}
+
+impl GpuImageRes {
+    #[inline]
+    #[must_use]
+    pub(super) fn is_split(&self) -> bool {
+        !self.subresource_layouts.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn is_uniform_layout(&self, layout: u32) -> bool {
+        self.subresource_layouts.is_empty() && self.current_layout == layout
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn resolve_subrange_bounds(
+        &self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> (u32, u32, u32, u32) {
+        let mips = self.mip_levels.max(1);
+        let layers = self.array_layers.max(1);
+        let base_mip = base_mip_level.min(mips);
+        let mip_end = if level_count == u32::MAX {
+            mips
+        } else {
+            base_mip.saturating_add(level_count).min(mips)
+        };
+        let base_layer = base_array_layer.min(layers);
+        let layer_end = if layer_count == u32::MAX {
+            layers
+        } else {
+            base_layer.saturating_add(layer_count).min(layers)
+        };
+        (base_mip, mip_end, base_layer, layer_end)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn subresource_layout(&self, mip: u32, layer: u32) -> u32 {
+        if self.subresource_layouts.is_empty() {
+            return self.current_layout;
+        }
+        let mips = self.mip_levels.max(1) as usize;
+        let idx = (layer as usize)
+            .saturating_mul(mips)
+            .saturating_add(mip as usize);
+        self.subresource_layouts
+            .get(idx)
+            .copied()
+            .unwrap_or(self.current_layout)
+    }
+
+    /// Returns `Some(layout)` if every subresource in the clamped range shares `layout`,
+    /// or `None` if the range is empty or contains mixed layouts.
+    #[must_use]
+    pub(super) fn uniform_layout_in_range(
+        &self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> Option<u32> {
+        let (base_mip, mip_end, base_layer, layer_end) = self.resolve_subrange_bounds(
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+        );
+        if base_mip >= mip_end || base_layer >= layer_end {
+            return None;
+        }
+        if self.subresource_layouts.is_empty() {
+            return Some(self.current_layout);
+        }
+        let first = self.subresource_layout(base_mip, base_layer);
+        for layer in base_layer..layer_end {
+            for mip in base_mip..mip_end {
+                if self.subresource_layout(mip, layer) != first {
+                    return None;
+                }
+            }
+        }
+        Some(first)
+    }
+
+    #[inline]
+    pub(super) fn set_whole_layout(&mut self, layout: u32) {
+        self.current_layout = layout;
+        self.subresource_layouts.clear();
+    }
+
+    /// Updates the tracked layout for the specified subresource range.
+    /// Splits `subresource_layouts` only when a partial range diverges from `current_layout`,
+    /// and coalesces back to the uniform fast path when all subresources converge.
+    pub(super) fn set_subresource_range_layout(
+        &mut self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+        new_layout: u32,
+    ) {
+        let mips = self.mip_levels.max(1);
+        let layers = self.array_layers.max(1);
+        let (base_mip, mip_end, base_layer, layer_end) = self.resolve_subrange_bounds(
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+        );
+        if base_mip >= mip_end || base_layer >= layer_end {
+            return;
+        }
+        if base_mip == 0 && mip_end >= mips && base_layer == 0 && layer_end >= layers {
+            self.set_whole_layout(new_layout);
+            return;
+        }
+        let total = (mips as usize) * (layers as usize);
+        if self.subresource_layouts.is_empty() {
+            if self.current_layout == new_layout {
+                return;
+            }
+            self.subresource_layouts.resize(total, self.current_layout);
+        } else if self.subresource_layouts.len() != total {
+            self.subresource_layouts.resize(total, self.current_layout);
+        }
+        let mips_usize = mips as usize;
+        for layer in base_layer..layer_end {
+            let row = (layer as usize) * mips_usize;
+            for mip in base_mip..mip_end {
+                self.subresource_layouts[row + mip as usize] = new_layout;
+            }
+        }
+        if self.subresource_layouts.iter().all(|&l| l == new_layout) {
+            self.set_whole_layout(new_layout);
+        }
+    }
+
+    /// Collects contiguous `(base_mip, level_count, base_layer, layer_count, layout)` runs
+    /// covering the clamped range. On the uniform fast path, emits exactly one run.
+    #[must_use]
+    pub(super) fn collect_layout_runs(
+        &self,
+        base_mip_level: u32,
+        level_count: u32,
+        base_array_layer: u32,
+        layer_count: u32,
+    ) -> Vec<(u32, u32, u32, u32, u32)> {
+        let (base_mip, mip_end, base_layer, layer_end) = self.resolve_subrange_bounds(
+            base_mip_level,
+            level_count,
+            base_array_layer,
+            layer_count,
+        );
+        if base_mip >= mip_end || base_layer >= layer_end {
+            return Vec::new();
+        }
+        if self.subresource_layouts.is_empty() {
+            return vec![(
+                base_mip,
+                mip_end - base_mip,
+                base_layer,
+                layer_end - base_layer,
+                self.current_layout,
+            )];
+        }
+        let mut runs: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+        for layer in base_layer..layer_end {
+            let mut cur_start = base_mip;
+            let mut cur_layout = self.subresource_layout(base_mip, layer);
+            let layer_runs_start = runs.len();
+            for mip in (base_mip + 1)..mip_end {
+                let l = self.subresource_layout(mip, layer);
+                if l != cur_layout {
+                    runs.push((cur_start, mip - cur_start, layer, 1, cur_layout));
+                    cur_start = mip;
+                    cur_layout = l;
+                }
+            }
+            runs.push((cur_start, mip_end - cur_start, layer, 1, cur_layout));
+            // Merge adjacent layers that have a single matching uniform run across the whole mip range.
+            if runs.len() - layer_runs_start == 1 && layer_runs_start > 0 {
+                let (rm, rc, rl, _rlc, rlay) = runs[layer_runs_start];
+                let (pm, pc, pl, plc, play) = runs[layer_runs_start - 1];
+                if pm == rm && pc == rc && play == rlay && pl + plc == rl {
+                    runs[layer_runs_start - 1].3 += 1;
+                    runs.pop();
+                }
+            }
+        }
+        runs
+    }
 }
 
 /// Returns `true` when `dxgi_format` is a `*_TYPELESS` format that D3D12 allows casting across
@@ -2204,6 +2405,7 @@ impl D3d12VkExecutor {
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                subresource_layouts: Vec::new(),
                 views: BTreeMap::new(),
             },
         );
@@ -2867,6 +3069,7 @@ impl D3d12VkExecutor {
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                subresource_layouts: Vec::new(),
                 views: BTreeMap::new(),
             },
         );
@@ -2929,6 +3132,7 @@ impl D3d12VkExecutor {
                             pending_write_stage2: 0,
                             pending_write_access2: 0,
                             current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                            subresource_layouts: Vec::new(),
                             views: BTreeMap::new(),
                         },
                     );
@@ -3044,6 +3248,7 @@ impl D3d12VkExecutor {
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
                 current_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+                subresource_layouts: Vec::new(),
                 views: BTreeMap::new(),
             },
         );

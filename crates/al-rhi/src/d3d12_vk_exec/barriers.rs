@@ -389,8 +389,28 @@ pub(super) const fn image_barrier_aspect_mask(is_depth: bool, vk_format: u32) ->
 
 #[inline]
 #[must_use]
-pub(super) const fn srv_image_layout_for_res(img: &GpuImageRes) -> u32 {
-    if img.current_layout == super::ffi::VK_IMAGE_LAYOUT_GENERAL {
+pub(super) fn srv_image_layout_for_res(img: &GpuImageRes) -> u32 {
+    if img.is_uniform_layout(super::ffi::VK_IMAGE_LAYOUT_GENERAL) {
+        super::ffi::VK_IMAGE_LAYOUT_GENERAL
+    } else if img.is_depth {
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    } else {
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    }
+}
+
+#[inline]
+#[must_use]
+pub(super) fn srv_image_layout_for_subrange(
+    img: &GpuImageRes,
+    base_mip_level: u32,
+    mip_levels: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+) -> u32 {
+    if img.uniform_layout_in_range(base_mip_level, mip_levels, base_array_layer, layer_count)
+        == Some(super::ffi::VK_IMAGE_LAYOUT_GENERAL)
+    {
         super::ffi::VK_IMAGE_LAYOUT_GENERAL
     } else if img.is_depth {
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -407,47 +427,62 @@ pub(super) fn transition_image_layout_for_queue(
     queue_kind: D3d12ExecQueueKind,
     vk_barriers: &mut usize,
 ) {
-    if img.current_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
+    if img.is_uniform_layout(new_layout) && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
         return;
     }
-    let (src_stage, src_access) = layout_stage_access_for_queue(img.current_layout, queue_kind);
+    let aspect = image_barrier_aspect_mask(img.is_depth, img.vk_format);
+    let runs = img.collect_layout_runs(0, img.mip_levels.max(1), 0, img.array_layers.max(1));
     let (dst_stage, dst_access) = layout_stage_access_for_queue(new_layout, queue_kind);
-    let barrier = VkImageMemoryBarrier {
-        s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        p_next: ptr::null(),
-        src_access_mask: src_access,
-        dst_access_mask: dst_access,
-        old_layout: img.current_layout,
-        new_layout,
-        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-        image: img.image,
-        subresource_range: VkImageSubresourceRange {
-            aspect_mask: image_barrier_aspect_mask(img.is_depth, img.vk_format),
-            base_mip_level: 0,
-            level_count: img.mip_levels,
-            base_array_layer: 0,
-            layer_count: img.array_layers.max(1),
-        },
-    };
-    unsafe {
-        (vk_dev.device_fns().cmd_pipeline_barrier)(
-            cmd,
-            src_stage,
-            dst_stage,
-            0,
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            1,
-            &barrier,
-        );
+    let mut src_stage = 0u32;
+    let mut barriers = Vec::with_capacity(runs.len());
+    for (bm, mc, bl, lc, old_layout) in runs {
+        if old_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
+            continue;
+        }
+        let (rs, ra) = layout_stage_access_for_queue(old_layout, queue_kind);
+        src_stage |= rs;
+        barriers.push(VkImageMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: ra,
+            dst_access_mask: dst_access,
+            old_layout,
+            new_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: img.image,
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: bm,
+                level_count: mc,
+                base_array_layer: bl,
+                layer_count: lc,
+            },
+        });
     }
-    img.current_layout = new_layout;
+    if !barriers.is_empty() {
+        if src_stage == 0 {
+            src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        }
+        unsafe {
+            (vk_dev.device_fns().cmd_pipeline_barrier)(
+                cmd,
+                src_stage,
+                dst_stage,
+                0,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                barriers.len() as u32,
+                barriers.as_ptr(),
+            );
+        }
+        *vk_barriers += barriers.len();
+    }
+    img.set_whole_layout(new_layout);
     img.pending_write_stage2 = 0;
     img.pending_write_access2 = 0;
-    *vk_barriers += 1;
 }
 
 #[inline]
@@ -489,6 +524,100 @@ fn fixup_enhanced_image_barrier(
         ib.src_stage_mask |= VkPipelineStageFlags2(pending_write_stage2);
         ib.src_access_mask |= VkAccessFlags2(pending_write_access2);
     }
+}
+
+/// Reconciles enhanced image barriers against per-subresource tracked layouts in order,
+/// splitting barriers whose subresource range currently spans multiple layouts so every
+/// emitted `VkImageMemoryBarrier2` carries the exact `old_layout` for its mip/layer run.
+#[allow(clippy::too_many_arguments)]
+fn expand_and_update_enhanced_image_barriers(
+    images: &mut std::collections::BTreeMap<u64, GpuImageRes>,
+    incoming: &[VkImageMemoryBarrier2],
+    vk_to_id: &std::collections::BTreeMap<u64, u64>,
+    cur_qf: u32,
+    queue_kind: D3d12ExecQueueKind,
+    caps: Sync2DeviceCaps,
+    pending_qfots: &mut Vec<PendingImageQfot>,
+) -> Vec<VkImageMemoryBarrier2> {
+    let mut out = Vec::with_capacity(incoming.len());
+    for &orig in incoming {
+        let Some(&res_id) = vk_to_id.get(&orig.image) else {
+            out.push(orig);
+            continue;
+        };
+        let Some(img) = images.get_mut(&res_id) else {
+            out.push(orig);
+            continue;
+        };
+        let full_aspect = image_barrier_aspect_mask(img.is_depth, img.vk_format);
+        let covers_full_aspect = (orig.subresource_range.aspect_mask & full_aspect) == full_aspect;
+        let is_full_image = covers_full_aspect
+            && barrier_covers_full_image(&orig.subresource_range, img.mip_levels, img.array_layers);
+        let runs = img.collect_layout_runs(
+            orig.subresource_range.base_mip_level,
+            orig.subresource_range.level_count,
+            orig.subresource_range.base_array_layer,
+            orig.subresource_range.layer_count,
+        );
+        let qfot_from = img
+            .owner_queue_family
+            .filter(|&pq| img.is_exclusive && pq != cur_qf);
+        let pending_stage = img.pending_write_stage2;
+        let pending_access = img.pending_write_access2;
+
+        if runs.is_empty() {
+            out.push(orig);
+        } else {
+            for (bm, mc, bl, lc, tracked_layout) in runs {
+                let mut ib = orig;
+                ib.subresource_range.base_mip_level = bm;
+                ib.subresource_range.level_count = mc;
+                ib.subresource_range.base_array_layer = bl;
+                ib.subresource_range.layer_count = lc;
+                fixup_enhanced_image_barrier(
+                    &mut ib,
+                    tracked_layout,
+                    pending_stage,
+                    pending_access,
+                    queue_kind,
+                    caps,
+                );
+                if let Some(prev_qf) = qfot_from {
+                    if ib.old_layout != VkImageLayout::UNDEFINED {
+                        pending_qfots.push(PendingImageQfot {
+                            prev_qf,
+                            image: img.image,
+                            old_layout: ib.old_layout.0,
+                            new_layout: ib.new_layout.0,
+                            aspect_mask: ib.subresource_range.aspect_mask,
+                            mip_levels: ib.subresource_range.level_count,
+                            array_layers: ib.subresource_range.layer_count,
+                        });
+                        ib.src_queue_family_index = prev_qf;
+                        ib.dst_queue_family_index = cur_qf;
+                        ib.src_stage_mask = VkPipelineStageFlags2::NONE;
+                        ib.src_access_mask = VkAccessFlags2::NONE;
+                    }
+                }
+                out.push(ib);
+            }
+        }
+        if covers_full_aspect {
+            img.set_subresource_range_layout(
+                orig.subresource_range.base_mip_level,
+                orig.subresource_range.level_count,
+                orig.subresource_range.base_array_layer,
+                orig.subresource_range.layer_count,
+                orig.new_layout.0,
+            );
+        }
+        img.owner_queue_family = Some(cur_qf);
+        if is_full_image {
+            img.pending_write_stage2 = 0;
+            img.pending_write_access2 = 0;
+        }
+    }
+    out
 }
 
 #[inline]
@@ -666,47 +795,14 @@ impl D3d12VkExecutor {
         new_layout: u32,
         vk_barriers: &mut usize,
     ) {
-        if img.current_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
-            return;
-        }
-        let (src_stage, src_access) = layout_stage_access(img.current_layout);
-        let (dst_stage, dst_access) = layout_stage_access(new_layout);
-        let barrier = VkImageMemoryBarrier {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            p_next: ptr::null(),
-            src_access_mask: src_access,
-            dst_access_mask: dst_access,
-            old_layout: img.current_layout,
+        transition_image_layout_for_queue(
+            &self.vk_dev,
+            cmd,
+            img,
             new_layout,
-            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            image: img.image,
-            subresource_range: VkImageSubresourceRange {
-                aspect_mask: image_barrier_aspect_mask(img.is_depth, img.vk_format),
-                base_mip_level: 0,
-                level_count: img.mip_levels,
-                base_array_layer: 0,
-                layer_count: img.array_layers.max(1),
-            },
-        };
-        unsafe {
-            (self.vk_dev.device_fns().cmd_pipeline_barrier)(
-                cmd,
-                src_stage,
-                dst_stage,
-                0,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                1,
-                &barrier,
-            );
-        }
-        img.current_layout = new_layout;
-        img.pending_write_stage2 = 0;
-        img.pending_write_access2 = 0;
-        *vk_barriers += 1;
+            D3d12ExecQueueKind::Direct,
+            vk_barriers,
+        );
     }
 
     pub(super) fn emit_global_rw_barrier_for_queue(
@@ -892,108 +988,105 @@ impl D3d12VkExecutor {
         };
         let aspect = image_barrier_aspect_mask(img.is_depth, img.vk_format);
         let layers = img.array_layers.max(1);
-        let need_qfot = img.is_exclusive
-            && img.current_layout != VK_IMAGE_LAYOUT_UNDEFINED
-            && img.owner_queue_family.is_some_and(|pq| pq != cur_qf);
+        let mips = img.mip_levels.max(1);
         let (def_dst_stage, def_dst_access) =
             layout_stage_access2_for_queue(new_layout, queue_kind, caps);
         let dst_stage = dst_stage_override.unwrap_or(def_dst_stage);
         let dst_access = dst_access_override.unwrap_or(def_dst_access);
+        let qfot_from = img
+            .owner_queue_family
+            .filter(|&pq| img.is_exclusive && pq != cur_qf);
+        let runs = img.collect_layout_runs(0, mips, 0, layers);
 
-        if need_qfot {
-            let prev_qf = img.owner_queue_family.unwrap();
-            pending_qfots.push(PendingImageQfot {
-                prev_qf,
-                image: img.image,
-                old_layout: img.current_layout,
-                new_layout,
-                aspect_mask: aspect,
-                mip_levels: img.mip_levels,
-                array_layers: layers,
-            });
-            batch.image_barriers.push(VkImageMemoryBarrier2 {
-                s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                p_next: ptr::null(),
-                src_stage_mask: VkPipelineStageFlags2::NONE,
-                src_access_mask: VkAccessFlags2::NONE,
-                dst_stage_mask: dst_stage,
-                dst_access_mask: dst_access,
-                old_layout: VkImageLayout(img.current_layout),
-                new_layout: VkImageLayout(new_layout),
-                src_queue_family_index: prev_qf,
-                dst_queue_family_index: cur_qf,
-                image: img.image,
-                subresource_range: Sync2SubresourceRange {
+        for (bm, mc, bl, lc, old_layout) in runs {
+            let need_qfot = qfot_from.is_some() && old_layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            if need_qfot {
+                let prev_qf = qfot_from.unwrap();
+                pending_qfots.push(PendingImageQfot {
+                    prev_qf,
+                    image: img.image,
+                    old_layout,
+                    new_layout,
                     aspect_mask: aspect,
-                    base_mip_level: 0,
-                    level_count: img.mip_levels,
-                    base_array_layer: 0,
-                    layer_count: layers,
-                },
-            });
-            img.owner_queue_family = Some(cur_qf);
-            img.current_layout = new_layout;
-            img.pending_write_stage2 = 0;
-            img.pending_write_access2 = 0;
-            return;
-        }
-
-        img.owner_queue_family = Some(cur_qf);
-        if img.current_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
-            if img.pending_write_stage2 != 0 {
+                    mip_levels: mc,
+                    array_layers: lc,
+                });
                 batch.image_barriers.push(VkImageMemoryBarrier2 {
                     s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
                     p_next: ptr::null(),
-                    src_stage_mask: VkPipelineStageFlags2(img.pending_write_stage2),
-                    src_access_mask: VkAccessFlags2(img.pending_write_access2),
+                    src_stage_mask: VkPipelineStageFlags2::NONE,
+                    src_access_mask: VkAccessFlags2::NONE,
                     dst_stage_mask: dst_stage,
                     dst_access_mask: dst_access,
-                    old_layout: VkImageLayout(new_layout),
+                    old_layout: VkImageLayout(old_layout),
                     new_layout: VkImageLayout(new_layout),
-                    src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                    src_queue_family_index: prev_qf,
+                    dst_queue_family_index: cur_qf,
                     image: img.image,
                     subresource_range: Sync2SubresourceRange {
                         aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: img.mip_levels,
-                        base_array_layer: 0,
-                        layer_count: layers,
+                        base_mip_level: bm,
+                        level_count: mc,
+                        base_array_layer: bl,
+                        layer_count: lc,
                     },
                 });
-                img.pending_write_stage2 = 0;
-                img.pending_write_access2 = 0;
+                continue;
             }
-            return;
+            if old_layout == new_layout && new_layout != VK_IMAGE_LAYOUT_UNDEFINED {
+                if img.pending_write_stage2 != 0 {
+                    batch.image_barriers.push(VkImageMemoryBarrier2 {
+                        s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                        p_next: ptr::null(),
+                        src_stage_mask: VkPipelineStageFlags2(img.pending_write_stage2),
+                        src_access_mask: VkAccessFlags2(img.pending_write_access2),
+                        dst_stage_mask: dst_stage,
+                        dst_access_mask: dst_access,
+                        old_layout: VkImageLayout(new_layout),
+                        new_layout: VkImageLayout(new_layout),
+                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                        image: img.image,
+                        subresource_range: Sync2SubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: bm,
+                            level_count: mc,
+                            base_array_layer: bl,
+                            layer_count: lc,
+                        },
+                    });
+                }
+                continue;
+            }
+            let (mut src_stage, mut src_access) =
+                layout_stage_access2_for_queue(old_layout, queue_kind, caps);
+            if old_layout != VK_IMAGE_LAYOUT_UNDEFINED && img.pending_write_stage2 != 0 {
+                src_stage |= VkPipelineStageFlags2(img.pending_write_stage2);
+                src_access |= VkAccessFlags2(img.pending_write_access2);
+            }
+            batch.image_barriers.push(VkImageMemoryBarrier2 {
+                s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                p_next: ptr::null(),
+                src_stage_mask: src_stage,
+                src_access_mask: src_access,
+                dst_stage_mask: dst_stage,
+                dst_access_mask: dst_access,
+                old_layout: VkImageLayout(old_layout),
+                new_layout: VkImageLayout(new_layout),
+                src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                image: img.image,
+                subresource_range: Sync2SubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: bm,
+                    level_count: mc,
+                    base_array_layer: bl,
+                    layer_count: lc,
+                },
+            });
         }
-
-        let (mut src_stage, mut src_access) =
-            layout_stage_access2_for_queue(img.current_layout, queue_kind, caps);
-        if img.current_layout != VK_IMAGE_LAYOUT_UNDEFINED && img.pending_write_stage2 != 0 {
-            src_stage |= VkPipelineStageFlags2(img.pending_write_stage2);
-            src_access |= VkAccessFlags2(img.pending_write_access2);
-        }
-        batch.image_barriers.push(VkImageMemoryBarrier2 {
-            s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            p_next: ptr::null(),
-            src_stage_mask: src_stage,
-            src_access_mask: src_access,
-            dst_stage_mask: dst_stage,
-            dst_access_mask: dst_access,
-            old_layout: VkImageLayout(img.current_layout),
-            new_layout: VkImageLayout(new_layout),
-            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-            image: img.image,
-            subresource_range: Sync2SubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: 0,
-                level_count: img.mip_levels,
-                base_array_layer: 0,
-                layer_count: layers,
-            },
-        });
-        img.current_layout = new_layout;
+        img.owner_queue_family = Some(cur_qf);
+        img.set_whole_layout(new_layout);
         img.pending_write_stage2 = 0;
         img.pending_write_access2 = 0;
     }
@@ -1043,10 +1136,8 @@ impl D3d12VkExecutor {
         if let Some(img) = self.images.get_mut(&resource_id) {
             if after == 0 {
                 // D3D12_RESOURCE_STATE_COMMON / PRESENT: preserve current optimal image layout.
-                // Only emit an in-place UAV barrier if transitioning out of UNORDERED_ACCESS in GENERAL.
-                if (before & 0x0000_0008) != 0
-                    && img.current_layout == super::ffi::VK_IMAGE_LAYOUT_GENERAL
-                {
+                // Only emit an in-place UAV barrier for subresources currently in GENERAL.
+                if (before & 0x0000_0008) != 0 {
                     let (src_stage, src_access) = d3d12_legacy_state_stage_access2(
                         before,
                         queue_kind,
@@ -1059,28 +1150,45 @@ impl D3d12VkExecutor {
                         queue_kind,
                         caps,
                     );
-                    batch.image_barriers.push(VkImageMemoryBarrier2 {
-                        s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                        p_next: ptr::null(),
-                        src_stage_mask: src_stage,
-                        src_access_mask: src_access,
-                        dst_stage_mask: dst_stage,
-                        dst_access_mask: dst_access,
-                        old_layout: VkImageLayout(super::ffi::VK_IMAGE_LAYOUT_GENERAL),
-                        new_layout: VkImageLayout(super::ffi::VK_IMAGE_LAYOUT_GENERAL),
-                        src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                        dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
-                        image: img.image,
-                        subresource_range: Sync2SubresourceRange {
-                            aspect_mask: image_barrier_aspect_mask(img.is_depth, img.vk_format),
-                            base_mip_level: 0,
-                            level_count: img.mip_levels,
-                            base_array_layer: 0,
-                            layer_count: img.array_layers.max(1),
-                        },
-                    });
-                    img.pending_write_stage2 = 0;
-                    img.pending_write_access2 = 0;
+                    let aspect = image_barrier_aspect_mask(img.is_depth, img.vk_format);
+                    let runs = img.collect_layout_runs(
+                        0,
+                        img.mip_levels.max(1),
+                        0,
+                        img.array_layers.max(1),
+                    );
+                    let mut emitted = false;
+                    for (bm, mc, bl, lc, old_layout) in runs {
+                        if old_layout != super::ffi::VK_IMAGE_LAYOUT_GENERAL {
+                            continue;
+                        }
+                        batch.image_barriers.push(VkImageMemoryBarrier2 {
+                            s_type:
+                                crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                            p_next: ptr::null(),
+                            src_stage_mask: src_stage,
+                            src_access_mask: src_access,
+                            dst_stage_mask: dst_stage,
+                            dst_access_mask: dst_access,
+                            old_layout: VkImageLayout(super::ffi::VK_IMAGE_LAYOUT_GENERAL),
+                            new_layout: VkImageLayout(super::ffi::VK_IMAGE_LAYOUT_GENERAL),
+                            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+                            image: img.image,
+                            subresource_range: Sync2SubresourceRange {
+                                aspect_mask: aspect,
+                                base_mip_level: bm,
+                                level_count: mc,
+                                base_array_layer: bl,
+                                layer_count: lc,
+                            },
+                        });
+                        emitted = true;
+                    }
+                    if emitted && !img.is_split() {
+                        img.pending_write_stage2 = 0;
+                        img.pending_write_access2 = 0;
+                    }
                 }
                 return;
             }
@@ -1089,11 +1197,11 @@ impl D3d12VkExecutor {
             };
             let is_uav_barrier = (before & 0x0000_0008) != 0 && (after & 0x0000_0008) != 0;
             let need_qfot = img.is_exclusive
-                && img.current_layout != VK_IMAGE_LAYOUT_UNDEFINED
+                && !img.is_uniform_layout(VK_IMAGE_LAYOUT_UNDEFINED)
                 && img.owner_queue_family.is_some_and(|pq| pq != cur_qf);
             let (dst_stage, dst_access) =
                 d3d12_legacy_state_stage_access2(after, queue_kind, false, img.is_depth, caps);
-            if is_uav_barrier && img.current_layout == new_layout && !need_qfot {
+            if is_uav_barrier && img.is_uniform_layout(new_layout) && !need_qfot {
                 let (mut src_stage, mut src_access) =
                     d3d12_legacy_state_stage_access2(before, queue_kind, false, img.is_depth, caps);
                 if img.pending_write_stage2 != 0 {
@@ -1127,7 +1235,7 @@ impl D3d12VkExecutor {
                 img.pending_write_access2 = 0;
                 return;
             }
-            if img.current_layout == new_layout
+            if img.is_uniform_layout(new_layout)
                 && !d3d12_legacy_state_has_write(before)
                 && !d3d12_legacy_state_has_write(after)
                 && img.pending_write_stage2 == 0
@@ -1195,42 +1303,16 @@ impl D3d12VkExecutor {
     ) {
         let cur_qf = self.resolve_queue_family(queue_kind);
         let (_, caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
-        for ib in &mut batch.image_barriers {
-            if let Some(&res_id) = vk_to_id.get(&ib.image) {
-                if let Some(img) = self.images.get_mut(&res_id) {
-                    fixup_enhanced_image_barrier(
-                        ib,
-                        img.current_layout,
-                        img.pending_write_stage2,
-                        img.pending_write_access2,
-                        queue_kind,
-                        caps,
-                    );
-                    if img.is_exclusive
-                        && ib.old_layout != VkImageLayout::UNDEFINED
-                        && img.owner_queue_family.is_some_and(|pq| pq != cur_qf)
-                    {
-                        let prev_qf = img.owner_queue_family.unwrap();
-                        pending_qfots.push(PendingImageQfot {
-                            prev_qf,
-                            image: img.image,
-                            old_layout: ib.old_layout.0,
-                            new_layout: ib.new_layout.0,
-                            aspect_mask: ib.subresource_range.aspect_mask,
-                            mip_levels: ib.subresource_range.level_count,
-                            array_layers: ib.subresource_range.layer_count,
-                        });
-                        ib.src_queue_family_index = prev_qf;
-                        ib.dst_queue_family_index = cur_qf;
-                        ib.src_stage_mask = VkPipelineStageFlags2::NONE;
-                        ib.src_access_mask = VkAccessFlags2::NONE;
-                    }
-                    img.owner_queue_family = Some(cur_qf);
-                    img.pending_write_stage2 = 0;
-                    img.pending_write_access2 = 0;
-                }
-            }
-        }
+        let expanded = expand_and_update_enhanced_image_barriers(
+            &mut self.images,
+            &batch.image_barriers,
+            vk_to_id,
+            cur_qf,
+            queue_kind,
+            caps,
+            pending_qfots,
+        );
+        batch.image_barriers = expanded;
         batch.coalesce();
         if batch.is_empty() {
             return;
@@ -1248,19 +1330,6 @@ impl D3d12VkExecutor {
         } else {
             self.emit_global_rw_barrier_for_queue(vk_cmd, queue_kind, vk_barriers);
             return;
-        }
-        for ib in &batch.image_barriers {
-            if let Some(&res_id) = vk_to_id.get(&ib.image) {
-                if let Some(img) = self.images.get_mut(&res_id) {
-                    if barrier_covers_full_image(
-                        &ib.subresource_range,
-                        img.mip_levels,
-                        img.array_layers,
-                    ) {
-                        img.current_layout = ib.new_layout.0;
-                    }
-                }
-            }
         }
         *vk_barriers += emitted;
     }
@@ -1324,6 +1393,23 @@ impl D3d12VkExecutor {
                         first_plane: tb.subresources[4],
                         num_planes: tb.subresources[5],
                     };
+                    let tracked_layout = if tb.subresources[0] == u32::MAX {
+                        img.uniform_layout_in_range(
+                            0,
+                            img.mip_levels.max(1),
+                            0,
+                            img.array_layers.max(1),
+                        )
+                        .map(VkImageLayout)
+                    } else {
+                        img.uniform_layout_in_range(
+                            tb.subresources[0],
+                            tb.subresources[1],
+                            tb.subresources[2],
+                            tb.subresources[3],
+                        )
+                        .map(VkImageLayout)
+                    };
                     descs.push(EnhancedBarrierDesc::Texture {
                         sync_before: D3d12BarrierSync(tb.sync_before),
                         sync_after: D3d12BarrierSync(tb.sync_after),
@@ -1337,7 +1423,7 @@ impl D3d12VkExecutor {
                             array_layers: img.array_layers.max(1),
                             aspect_mask: image_barrier_aspect_mask(img.is_depth, img.vk_format),
                             is_swapchain: false,
-                            tracked_layout: Some(VkImageLayout(img.current_layout)),
+                            tracked_layout,
                         },
                         subresources,
                         flags: D3d12TextureBarrierFlags(tb.flags),
@@ -1348,56 +1434,16 @@ impl D3d12VkExecutor {
         let mut batch = translator.translate_descs(&descs);
         let cur_qf = self.resolve_queue_family(queue_kind);
         let (_, caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
-        for ib in &mut batch.image_barriers {
-            if let Some(&res_id) = vk_to_id.get(&ib.image) {
-                if let Some(img) = self.images.get_mut(&res_id) {
-                    fixup_enhanced_image_barrier(
-                        ib,
-                        img.current_layout,
-                        img.pending_write_stage2,
-                        img.pending_write_access2,
-                        queue_kind,
-                        caps,
-                    );
-                    if img.is_exclusive
-                        && ib.old_layout != VkImageLayout::UNDEFINED
-                        && img.owner_queue_family.is_some_and(|pq| pq != cur_qf)
-                    {
-                        let prev_qf = img.owner_queue_family.unwrap();
-                        pending_qfots.push(PendingImageQfot {
-                            prev_qf,
-                            image: img.image,
-                            old_layout: ib.old_layout.0,
-                            new_layout: ib.new_layout.0,
-                            aspect_mask: ib.subresource_range.aspect_mask,
-                            mip_levels: ib.subresource_range.level_count,
-                            array_layers: ib.subresource_range.layer_count,
-                        });
-                        ib.src_queue_family_index = prev_qf;
-                        ib.dst_queue_family_index = cur_qf;
-                        ib.src_stage_mask = VkPipelineStageFlags2::NONE;
-                        ib.src_access_mask = VkAccessFlags2::NONE;
-                    }
-                    img.owner_queue_family = Some(cur_qf);
-                    img.pending_write_stage2 = 0;
-                    img.pending_write_access2 = 0;
-                }
-            }
-        }
+        batch.image_barriers = expand_and_update_enhanced_image_barriers(
+            &mut self.images,
+            &batch.image_barriers,
+            &vk_to_id,
+            cur_qf,
+            queue_kind,
+            caps,
+            pending_qfots,
+        );
         batch.coalesce();
-        for ib in &batch.image_barriers {
-            if let Some(&res_id) = vk_to_id.get(&ib.image) {
-                if let Some(img) = self.images.get_mut(&res_id) {
-                    if barrier_covers_full_image(
-                        &ib.subresource_range,
-                        img.mip_levels,
-                        img.array_layers,
-                    ) {
-                        img.current_layout = ib.new_layout.0;
-                    }
-                }
-            }
-        }
         (batch, vk_to_id)
     }
 
@@ -1430,12 +1476,15 @@ impl D3d12VkExecutor {
         for ib in &batch.image_barriers {
             if let Some(&res_id) = vk_to_id.get(&ib.image) {
                 if let Some(img) = self.images.get_mut(&res_id) {
-                    if barrier_covers_full_image(
-                        &ib.subresource_range,
-                        img.mip_levels,
-                        img.array_layers,
-                    ) {
-                        img.current_layout = ib.new_layout.0;
+                    let full_aspect = image_barrier_aspect_mask(img.is_depth, img.vk_format);
+                    if (ib.subresource_range.aspect_mask & full_aspect) == full_aspect {
+                        img.set_subresource_range_layout(
+                            ib.subresource_range.base_mip_level,
+                            ib.subresource_range.level_count,
+                            ib.subresource_range.base_array_layer,
+                            ib.subresource_range.layer_count,
+                            ib.new_layout.0,
+                        );
                     }
                 }
             }
@@ -2082,5 +2131,263 @@ mod tests {
         assert!(batch.image_barriers[0]
             .dst_stage_mask
             .contains(VkPipelineStageFlags2::FRAGMENT_SHADER_BIT));
+    }
+
+    fn make_test_image(
+        image: VkImage,
+        mip_levels: u32,
+        array_layers: u32,
+        layout: u32,
+    ) -> GpuImageRes {
+        GpuImageRes {
+            image,
+            memory: 0,
+            owns_memory: false,
+            image_type: crate::vulkan::VK_IMAGE_TYPE_2D,
+            vk_format: 37,
+            dxgi_format: 28,
+            width: 16,
+            height: 16,
+            depth: 1,
+            array_layers,
+            mip_levels,
+            sample_count: 1,
+            is_depth: false,
+            is_rtv: true,
+            has_storage_usage: true,
+            is_sparse: false,
+            is_mutable: false,
+            is_exclusive: false,
+            owner_queue_family: Some(0),
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
+            current_layout: layout,
+            subresource_layouts: Vec::new(),
+            views: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn entry412_subresource_layout_split_coalesce_and_runs() {
+        use super::super::ffi::{
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let mut img = make_test_image(0x4120, 4, 2, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        // Uniform fast path: no per-subresource allocation.
+        assert!(!img.is_split());
+        assert!(img.is_uniform_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+        assert_eq!(
+            img.collect_layout_runs(0, u32::MAX, 0, u32::MAX),
+            vec![(0, 4, 0, 2, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)]
+        );
+
+        // No-op partial transition does not split.
+        img.set_subresource_range_layout(1, 1, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        assert!(!img.is_split());
+
+        // Diverging mip 0 slice 0 -> GENERAL splits into 8 entries while leaving other mips/slices intact.
+        img.set_subresource_range_layout(0, 1, 0, 1, VK_IMAGE_LAYOUT_GENERAL);
+        assert!(img.is_split());
+        assert_eq!(img.subresource_layouts.len(), 8);
+        assert_eq!(img.subresource_layout(0, 0), VK_IMAGE_LAYOUT_GENERAL);
+        assert_eq!(
+            img.subresource_layout(1, 0),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        assert_eq!(
+            img.subresource_layout(0, 1),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        assert_eq!(
+            srv_image_layout_for_subrange(&img, 0, 1, 0, 1),
+            VK_IMAGE_LAYOUT_GENERAL
+        );
+        assert_eq!(
+            srv_image_layout_for_subrange(&img, 1, 1, 0, 1),
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        // Whole range is mixed; single-mip range is uniform.
+        assert_eq!(img.uniform_layout_in_range(0, 4, 0, 2), None);
+        assert_eq!(
+            img.uniform_layout_in_range(0, 1, 0, 1),
+            Some(VK_IMAGE_LAYOUT_GENERAL)
+        );
+        assert_eq!(
+            img.uniform_layout_in_range(0, 4, 1, 1),
+            Some(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        );
+
+        // Transition mip 0 slice 0 -> SRV while mip 1 slice 0 -> GENERAL, slice 1 -> COLOR_ATTACHMENT.
+        img.set_subresource_range_layout(0, 1, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        img.set_subresource_range_layout(1, 1, 0, 1, VK_IMAGE_LAYOUT_GENERAL);
+        img.set_subresource_range_layout(0, 4, 1, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        let runs = img.collect_layout_runs(0, 4, 0, 2);
+        assert_eq!(
+            runs,
+            vec![
+                (0, 1, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+                (1, 1, 0, 1, VK_IMAGE_LAYOUT_GENERAL),
+                (2, 2, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+                (0, 4, 1, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+            ]
+        );
+
+        // Converging all remaining subresources to SRV coalesces back to the uniform fast path.
+        img.set_subresource_range_layout(1, 3, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        assert!(img.is_split());
+        img.set_subresource_range_layout(0, 4, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        assert!(!img.is_split());
+        assert!(img.is_uniform_layout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+        assert_eq!(
+            img.collect_layout_runs(0, 4, 0, 2),
+            vec![(0, 4, 0, 2, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)]
+        );
+    }
+
+    #[test]
+    fn entry412_expand_enhanced_barriers_splits_tracks_and_preserves_pending_writes() {
+        use super::super::ffi::{
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let caps = Sync2DeviceCaps::core_1_3();
+        let mut images = std::collections::BTreeMap::new();
+        let mut img = make_test_image(0x4121, 4, 2, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        img.pending_write_stage2 = VkPipelineStageFlags2::COPY_BIT.0;
+        img.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+        images.insert(1u64, img);
+        let mut vk_to_id = std::collections::BTreeMap::new();
+        vk_to_id.insert(0x4121u64, 1u64);
+        let mut qfots = Vec::new();
+
+        let make_sub_barrier = |bm, mc, bl, lc, old_l, new_l| VkImageMemoryBarrier2 {
+            s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            p_next: ptr::null(),
+            src_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            src_access_mask: VkAccessFlags2::SHADER_WRITE_BIT,
+            dst_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+            dst_access_mask: VkAccessFlags2::SHADER_READ_BIT,
+            old_layout: VkImageLayout(old_l),
+            new_layout: VkImageLayout(new_l),
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: 0x4121,
+            subresource_range: Sync2SubresourceRange {
+                aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                base_mip_level: bm,
+                level_count: mc,
+                base_array_layer: bl,
+                layer_count: lc,
+            },
+        };
+
+        // 1. Two partial barriers on slice 0 (mip 0 -> UAV -> SRV chain) and slice 1 (mip 0 -> UAV).
+        let incoming = vec![
+            make_sub_barrier(
+                0,
+                1,
+                0,
+                1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+            ),
+            make_sub_barrier(
+                0,
+                1,
+                0,
+                1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, // intentionally stale caller old_layout
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            ),
+            make_sub_barrier(
+                0,
+                1,
+                1,
+                1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+            ),
+        ];
+        let expanded = expand_and_update_enhanced_image_barriers(
+            &mut images,
+            &incoming,
+            &vk_to_id,
+            0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+            &mut qfots,
+        );
+        assert_eq!(expanded.len(), 3);
+        // Second barrier must see updated GENERAL from the first barrier, not stale TRANSFER_DST.
+        assert_eq!(expanded[1].old_layout.0, VK_IMAGE_LAYOUT_GENERAL);
+        assert_eq!(
+            expanded[1].new_layout.0,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        // Partial barriers must propagate pending COPY_BIT/TRANSFER_WRITE without clearing it early.
+        assert!(expanded[0]
+            .src_access_mask
+            .contains(VkAccessFlags2::TRANSFER_WRITE_BIT));
+        assert!(expanded[2]
+            .src_access_mask
+            .contains(VkAccessFlags2::TRANSFER_WRITE_BIT));
+        let tracked = images.get(&1).unwrap();
+        assert!(tracked.is_split());
+        assert_ne!(tracked.pending_write_stage2, 0);
+        assert_eq!(
+            tracked.subresource_layout(0, 0),
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(tracked.subresource_layout(0, 1), VK_IMAGE_LAYOUT_GENERAL);
+        assert_eq!(
+            tracked.subresource_layout(1, 0),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+
+        // 2. Subsequent whole-image barrier splits into accurate per-run old_layouts and coalesces back.
+        let whole = vec![make_sub_barrier(
+            0,
+            u32::MAX,
+            0,
+            u32::MAX,
+            VK_IMAGE_LAYOUT_GENERAL, // intentionally inaccurate whole-image caller hint
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        )];
+        let whole_exp = expand_and_update_enhanced_image_barriers(
+            &mut images,
+            &whole,
+            &vk_to_id,
+            0,
+            D3d12ExecQueueKind::Direct,
+            caps,
+            &mut qfots,
+        );
+        assert_eq!(whole_exp.len(), 4);
+        assert_eq!(
+            whole_exp[0].old_layout.0,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        );
+        assert_eq!(whole_exp[0].subresource_range.base_mip_level, 0);
+        assert_eq!(whole_exp[0].subresource_range.base_array_layer, 0);
+        assert_eq!(
+            whole_exp[1].old_layout.0,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        assert_eq!(whole_exp[1].subresource_range.base_mip_level, 1);
+        assert_eq!(whole_exp[1].subresource_range.level_count, 3);
+        assert_eq!(whole_exp[2].old_layout.0, VK_IMAGE_LAYOUT_GENERAL);
+        assert_eq!(whole_exp[2].subresource_range.base_mip_level, 0);
+        assert_eq!(whole_exp[2].subresource_range.base_array_layer, 1);
+        assert_eq!(
+            whole_exp[3].old_layout.0,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        assert_eq!(whole_exp[3].subresource_range.base_mip_level, 1);
+        assert_eq!(whole_exp[3].subresource_range.base_array_layer, 1);
+
+        let tracked_after = images.get(&1).unwrap();
+        assert!(!tracked_after.is_split());
+        assert!(tracked_after.is_uniform_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+        assert_eq!(tracked_after.pending_write_stage2, 0);
+        assert_eq!(tracked_after.pending_write_access2, 0);
     }
 }

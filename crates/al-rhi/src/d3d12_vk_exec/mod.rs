@@ -676,7 +676,7 @@ impl D3d12VkExecutor {
             let gfx_qf = self.vk_dev.graphics_queue_family();
             let cur_layout = self.images.get(&backbuffer_res_id).and_then(|img| {
                 if img.is_exclusive
-                    && img.current_layout != crate::vulkan::VK_IMAGE_LAYOUT_UNDEFINED
+                    && !img.is_uniform_layout(crate::vulkan::VK_IMAGE_LAYOUT_UNDEFINED)
                     && img.owner_queue_family.is_some_and(|pq| pq != gfx_qf)
                 {
                     Some(img.current_layout)
