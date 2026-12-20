@@ -2072,7 +2072,7 @@ fn entry441_clear_uav_2d_array_3d_bab_and_subbox_copies_gpu_e2e() {
     const SLICE_RGBA32_BYTES: usize = (PITCH_RGBA32 * H) as usize;
 
     const ID_TEX2D_UINT: u64 = 1;
-    const ID_TEX2D_FLT: u64 = 2;
+    const ID_TEX2D_F32: u64 = 2;
     const ID_TEX2D_DST: u64 = 3;
     const ID_ARR_UNORM: u64 = 4;
     const ID_ARR_UINT: u64 = 5;
@@ -2109,7 +2109,7 @@ fn entry441_clear_uav_2d_array_3d_bab_and_subbox_copies_gpu_e2e() {
 
     let mut resources = vec![
         tex2d_rtv_spec(ID_TEX2D_UINT, W, H, DXGI_FORMAT_R32G32B32A32_UINT),
-        tex2d_rtv_spec(ID_TEX2D_FLT, W, H, DXGI_FORMAT_R32G32B32A32_FLOAT),
+        tex2d_rtv_spec(ID_TEX2D_F32, W, H, DXGI_FORMAT_R32G32B32A32_FLOAT),
         tex2d_rtv_spec(ID_TEX2D_DST, W, H, DXGI_FORMAT_R32G32B32A32_UINT),
         tex2d_array_spec(ID_ARR_UNORM, W, H, 3, DXGI_FORMAT_R8G8B8A8_UNORM),
         tex2d_array_spec(ID_ARR_UINT, W, H, 3, DXGI_FORMAT_R8G8B8A8_UINT),
@@ -2234,14 +2234,14 @@ fn entry441_clear_uav_2d_array_3d_bab_and_subbox_copies_gpu_e2e() {
         },
         // 2. Texture2D FLOAT full + sub-box [1..5, 3..7]
         D3d12ExecCommand::ClearTextureRegion {
-            dst_id: ID_TEX2D_FLT,
+            dst_id: ID_TEX2D_F32,
             mip_slice: 0,
             array_slice: 0,
             color_bits: f2d_base,
             dst_box: None,
         },
         D3d12ExecCommand::ClearTextureRegion {
-            dst_id: ID_TEX2D_FLT,
+            dst_id: ID_TEX2D_F32,
             mip_slice: 0,
             array_slice: 0,
             color_bits: f2d_sub,
@@ -2424,7 +2424,7 @@ fn entry441_clear_uav_2d_array_3d_bab_and_subbox_copies_gpu_e2e() {
             row_pitch: PITCH_RGBA32,
             width: W,
             height: H,
-            src_tex_id: ID_TEX2D_FLT,
+            src_tex_id: ID_TEX2D_F32,
             src_mip: 0,
             src_array_slice: 0,
         },
