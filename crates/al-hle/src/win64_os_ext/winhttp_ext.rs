@@ -1,11 +1,8 @@
-//! Pure-Rust, strictly offline, sandboxed Win64 ABI HLE exports for `winhttp.dll`
-//! (`WinHttpCheckPlatform`, `WinHttpOpen`, `WinHttpConnect`, `WinHttpOpenRequest`,
-//! `WinHttpCloseHandle`, `WinHttpSetTimeouts`, `WinHttpSetOption`, `WinHttpQueryOption`,
-//! `WinHttpAddRequestHeaders`, `WinHttpSendRequest`, `WinHttpReceiveResponse`,
-//! `WinHttpQueryHeaders`, `WinHttpQueryDataAvailable`, `WinHttpReadData`,
-//! `WinHttpCrackUrl`, `WinHttpGetIEProxyConfigForCurrentUser`,
-//! `WinHttpGetDefaultProxyConfiguration`), built from public Windows SDK specs
-//! with zero external crates and zero host network access.
+//! Pure-Rust Win64 ABI HLE exports for `winhttp.dll` with loopback-only sockets.
+//! Includes session, connection and request handles, option and header APIs,
+//! response and body I/O (including `WinHttpWriteData`), proxy queries and
+//! URL helpers (`WinHttpCrackUrl` and `WinHttpCreateUrl`).
+//! HTTPS requires explicit trust configuration.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/
 
 use super::{
@@ -290,6 +287,7 @@ struct RequestMetadata {
     flags: u32,
     timeouts: WinHttpTimeouts,
     headers: Vec<(u32, String)>,
+    truncated_headers: bool,
     upgrade: bool,
 }
 
@@ -861,6 +859,7 @@ impl WinHttpState {
                 flags: dw_flags,
                 timeouts: connect_timeouts,
                 headers: Vec::new(),
+                truncated_headers: false,
                 upgrade: false,
             },
             options: BTreeMap::new(),
@@ -1277,7 +1276,8 @@ impl WinHttpState {
         }
 
         // SAFETY: `lpsz_headers` passed `is_valid_guest_ptr`.
-        let header_str = unsafe { read_len_or_nul_wstr(lpsz_headers, dw_headers_length) };
+        let (header_str, complete) =
+            unsafe { read_len_or_nul_wstr_with_limit(lpsz_headers, dw_headers_length, true) };
 
         let mut table = self
             .handles
@@ -1286,6 +1286,7 @@ impl WinHttpState {
         match table.entries.get_mut(&h_request) {
             Some(HandleEntry::Request(req)) => {
                 req.metadata.headers.push((dw_modifiers, header_str));
+                req.metadata.truncated_headers |= !complete;
             }
             Some(_) => {
                 return self.fail_with(
@@ -1366,10 +1367,13 @@ impl WinHttpState {
             );
         }
 
-        let send_headers = if !lpsz_headers.is_null() && dw_headers_length != 0 {
-            Some(unsafe { read_len_or_nul_wstr(lpsz_headers, dw_headers_length) })
+        let (send_headers, complete) = if !lpsz_headers.is_null() && dw_headers_length != 0 {
+            // SAFETY: the caller provides explicit-length or NUL-terminated guest headers.
+            let (headers, complete) =
+                unsafe { read_len_or_nul_wstr_with_limit(lpsz_headers, dw_headers_length, true) };
+            (Some(headers), complete)
         } else {
-            None
+            (None, true)
         };
         let result = (|| {
             let (request, old_state) = {
@@ -1397,6 +1401,12 @@ impl WinHttpState {
                     return Err((
                         ERROR_INVALID_PARAMETER,
                         "upgrade requires GET HTTP/1.1 with no body".into(),
+                    ));
+                }
+                if req.metadata.upgrade && (!complete || req.metadata.truncated_headers) {
+                    return Err((
+                        ERROR_INVALID_PARAMETER,
+                        "incomplete WebSocket request headers".into(),
                     ));
                 }
                 let request = RequestExchange::from_table(&table, &req.metadata)
@@ -2494,28 +2504,39 @@ unsafe fn read_required_wstr(ptr: *const u16, max_units: usize) -> Option<String
 }
 
 unsafe fn read_len_or_nul_wstr(ptr: *const u16, len: u32) -> String {
+    // SAFETY: forwards the caller's explicit-length or NUL-terminated buffer.
+    unsafe { read_len_or_nul_wstr_with_limit(ptr, len, false) }.0
+}
+
+unsafe fn read_len_or_nul_wstr_with_limit(
+    ptr: *const u16,
+    len: u32,
+    inspect_nul_at_limit: bool,
+) -> (String, bool) {
+    let len = (len != u32::MAX).then_some(len as usize);
+    let count = len.unwrap_or(MAX_WSTRING_UNITS).min(MAX_WSTRING_UNITS);
     let mut units = Vec::new();
-    if len == u32::MAX {
-        for i in 0..MAX_WSTRING_UNITS {
-            // SAFETY: Caller validated `ptr` with `is_valid_guest_ptr`.
-            let u = unsafe { ptr::read_unaligned(ptr.add(i)) };
-            if u == 0 {
-                break;
-            }
-            units.push(u);
+    for i in 0..count {
+        // SAFETY: the caller provides the specified units or a NUL-terminated buffer.
+        let unit = unsafe { ptr::read_unaligned(ptr.add(i)) };
+        if unit == 0 {
+            return (
+                String::from_utf16_lossy(&units),
+                len.is_none() || len == Some(i + 1),
+            );
         }
-    } else {
-        let count = (len as usize).min(MAX_WSTRING_UNITS);
-        for i in 0..count {
-            // SAFETY: Caller validated `ptr` with `is_valid_guest_ptr`.
-            let u = unsafe { ptr::read_unaligned(ptr.add(i)) };
-            if u == 0 {
-                break;
-            }
-            units.push(u);
-        }
+        units.push(unit);
     }
-    String::from_utf16_lossy(&units)
+    let complete = match len {
+        Some(len) => len <= MAX_WSTRING_UNITS,
+        None if inspect_nul_at_limit => {
+            // SAFETY: all preceding units were nonzero. A NUL-terminated input
+            // contains at least one more unit, which may be the terminator.
+            unsafe { ptr::read_unaligned(ptr.add(count)) == 0 }
+        }
+        None => false,
+    };
+    (String::from_utf16_lossy(&units), complete)
 }
 
 unsafe fn read_optional_wstr_array(arr: *const *const u16) -> Result<Vec<String>, ()> {

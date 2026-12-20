@@ -11,7 +11,7 @@ fn winhttp_upgrade_head_at_each_http_split() {
     for split in 1..=wire.len() {
         // Chain returns the first slice on the first read, even when the buffer is larger.
         let mut reader = BufReader::new(wire[..split].chain(&wire[split..]));
-        let response = parse_http11_response(&mut reader).unwrap();
+        let response = parse_http11_response(&mut reader, None).unwrap();
         assert_eq!(response.status_code, 101);
         assert!(response.body.is_empty());
         let buffered_end = if split < UPGRADE_HEAD.len() {
@@ -33,12 +33,12 @@ fn winhttp_upgrade_head_rejects_bad_terminators_and_enforces_budget() {
         b"HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\r\n\r\n",
         b"HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\n",
     ] {
-        assert!(parse_http11_response(&mut Cursor::new(head)).is_err());
+        assert!(parse_http11_response(&mut Cursor::new(head), None).is_err());
     }
     let status = b"HTTP/1.1 101 Switching\r\nHeader:";
     let oversized = Cursor::new(status).chain(io::repeat(b'a'));
     let mut reader = BufReader::new(oversized);
-    assert!(parse_http11_response(&mut reader).is_err());
+    assert!(parse_http11_response(&mut reader, None).is_err());
 }
 
 #[test]
@@ -64,7 +64,12 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
         let out =
             receive_tls(&mut client, &opening, |_| panic!("unexpected TLS response")).unwrap();
         let mut reader = BufReader::new(out.app_data.as_slice());
-        assert_eq!(parse_http11_response(&mut reader).unwrap().status_code, 101);
+        assert_eq!(
+            parse_http11_response(&mut reader, None)
+                .unwrap()
+                .status_code,
+            101
+        );
         assert_eq!(reader.buffer(), &FIRST_FRAME[..1]);
         let out = receive_tls(&mut client, &next[split..], |_| {
             panic!("unexpected TLS response")
@@ -76,4 +81,75 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
     let alert = server.send_close_notify();
     let out = receive_tls(&mut client, &alert, |_| panic!("unexpected TLS response")).unwrap();
     assert!(out.close_notify_received);
+}
+
+#[test]
+fn winhttp_https_oversized_content_length_is_rejected() {
+    let count = MAX_BODY_BYTES as u64 + 1;
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {count}\r\n\r\n");
+    let body = io::repeat(b'x').take(count);
+    let mut reader = BufReader::new(head.as_bytes().chain(body));
+    assert!(parse_http11_response(&mut reader, Some(MAX_BODY_BYTES as u64)).is_err());
+}
+
+#[test]
+fn winhttp_interim_100_exposes_only_final_200() {
+    let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+    let response = parse_http11_response(&mut Cursor::new(wire), None).unwrap();
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.body, b"OK");
+}
+
+#[test]
+fn winhttp_interim_heads_share_the_header_budget() {
+    let interim = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+    let mut wire = interim.repeat(MAX_HEADER_BYTES as usize / interim.len() + 1);
+    wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    assert!(parse_http11_response(&mut Cursor::new(wire), None).is_err());
+}
+
+#[test]
+fn winhttp_https_budget_includes_headers_and_chunk_metadata() {
+    for wire in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".as_slice(),
+        b"HTTP/1.1 200 OK\r\n\r\nOK",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\nOK\r\n0\r\nX-End: yes\r\n\r\n",
+    ] {
+        let wire_size = wire.len() as u64;
+        for budget in [wire_size, wire_size + 1] {
+            let response = parse_http11_response(&mut Cursor::new(wire), Some(budget)).unwrap();
+            assert_eq!(response.body, b"OK");
+        }
+        let error = parse_http11_response(&mut Cursor::new(wire), Some(wire_size - 1)).unwrap_err();
+        assert_eq!(error.to_string(), "response exceeded size cap");
+    }
+}
+
+#[test]
+fn winhttp_https_budget_stops_at_upgrade_head() {
+    let wire = [UPGRADE_HEAD, FIRST_FRAME].concat();
+    let mut reader = BufReader::new(wire.as_slice());
+    let response = parse_http11_response(&mut reader, Some(UPGRADE_HEAD.len() as u64)).unwrap();
+    assert_eq!(response.status_code, 101);
+    assert_eq!(reader.buffer(), FIRST_FRAME);
+}
+
+#[test]
+fn winhttp_upgrade_header_string_can_fill_its_guest_budget() {
+    let mut units = vec![b'x' as u16; MAX_WSTRING_UNITS];
+    units.push(0);
+    // SAFETY: the slice owns exactly the supplied prefix and an accessible terminator.
+    let check = |units: &[u16], count| unsafe {
+        read_len_or_nul_wstr_with_limit(units.as_ptr(), count, true)
+    };
+    for count in [MAX_WSTRING_UNITS as u32, u32::MAX] {
+        let (headers, complete) = check(&units, count);
+        assert!(complete);
+        assert_eq!(headers.len(), MAX_WSTRING_UNITS);
+    }
+    units[MAX_WSTRING_UNITS] = b'y' as u16;
+    units.push(0);
+    assert!(!check(&units, u32::MAX).1);
+    assert!(!check(&units, MAX_WSTRING_UNITS as u32 + 1).1);
+    assert!(!check(&[b'x' as u16, 0, b'y' as u16], 3).1);
 }

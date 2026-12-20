@@ -138,7 +138,16 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn client_request(state: &WinHttpState, port: u16, secure: bool) -> (usize, usize, usize) {
-    let host = wide("127.0.0.1");
+    client_request_to_host(state, "127.0.0.1", port, secure)
+}
+
+fn client_request_to_host(
+    state: &WinHttpState,
+    host: &str,
+    port: u16,
+    secure: bool,
+) -> (usize, usize, usize) {
+    let host = wide(host);
     let path = wide("/test");
     let flags = if secure { WINHTTP_FLAG_SECURE } else { 0 };
     // SAFETY: Host and path are readable, NUL-terminated UTF-16. The other pointers are optional.
@@ -177,19 +186,20 @@ fn client_request(state: &WinHttpState, port: u16, secure: bool) -> (usize, usiz
 }
 
 fn set_upgrade(state: &WinHttpState, request: usize) {
+    assert!(try_set_upgrade(state, request));
+}
+
+fn try_set_upgrade(state: &WinHttpState, request: usize) -> bool {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
     // SAFETY: The upgrade option takes a null buffer and size zero.
-    assert_eq!(
-        unsafe {
-            state.set_option(
-                request,
-                WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
-                ptr::null(),
-                0,
-            )
-        },
-        1
-    );
+    (unsafe {
+        state.set_option(
+            request,
+            WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+            ptr::null(),
+            0,
+        )
+    }) == 1
 }
 
 fn send_request(state: &WinHttpState, request: usize, headers: &str) -> i32 {
@@ -291,6 +301,7 @@ fn read_exact(transport: &Transport, mut buffer: &mut [u8]) {
 enum FirstFrame {
     Coalesced,
     Split,
+    AfterEarlyHints,
 }
 
 fn exchange(secure: bool, placement: FirstFrame) {
@@ -312,11 +323,17 @@ fn exchange(secure: bool, placement: FirstFrame) {
             header_values(&request, "Sec-WebSocket-Protocol"),
             ["al.first, al.second"]
         );
-        let mut wire = switching_protocols(&accept).into_bytes();
+        // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2
+        let mut wire = if matches!(placement, FirstFrame::AfterEarlyHints) {
+            b"HTTP/1.1 103 Early Hints\r\nLink: </test>; rel=preload\r\n\r\n".to_vec()
+        } else {
+            Vec::new()
+        };
+        wire.extend_from_slice(switching_protocols(&accept).as_bytes());
         wire.extend_from_slice(b"Sec-WebSocket-Protocol: al.second\r\n\r\n");
         // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
         match placement {
-            FirstFrame::Coalesced => {
+            FirstFrame::Coalesced | FirstFrame::AfterEarlyHints => {
                 wire.extend_from_slice(HI);
                 io.send(&wire);
             }
@@ -423,6 +440,11 @@ fn wss_split_last_lf_and_first_frame_across_records() {
 }
 
 #[test]
+fn ws_early_hints_then_upgrade_keeps_peer_open() {
+    exchange(false, FirstFrame::AfterEarlyHints);
+}
+
+#[test]
 fn invalid_upgrade_replies_keep_status_but_drop_socket() {
     for case in [
         "missing accept",
@@ -431,6 +453,9 @@ fn invalid_upgrade_replies_keep_status_but_drop_socket() {
         "connection",
         "upgrade",
         "protocol",
+        "content length",
+        "transfer encoding",
+        "both framing fields",
     ] {
         let peer = Peer::start(None, move |mut io| {
             let accept = request_accept(&io.read_request());
@@ -451,6 +476,13 @@ fn invalid_upgrade_replies_keep_status_but_drop_socket() {
                 }
                 "upgrade" => response = response.replace("WebSocket", "h2c"),
                 "protocol" => response.push_str("Sec-WebSocket-Protocol: unsupported\r\n"),
+                // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
+                "content length" => response.push_str("Content-Length: 0\r\n"),
+                // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
+                "transfer encoding" => response.push_str("Transfer-Encoding: chunked\r\n"),
+                "both framing fields" => {
+                    response.push_str("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n")
+                }
                 _ => unreachable!(),
             }
             response.push_str("\r\n");
@@ -467,6 +499,12 @@ fn invalid_upgrade_replies_keep_status_but_drop_socket() {
             "{case}"
         );
         assert_eq!(query_status(&state, request), 101, "{case}");
+        if matches!(case, "content length" | "both framing fields") {
+            assert_query_header(&state, request, "Content-Length", "0");
+        }
+        if matches!(case, "transfer encoding" | "both framing fields") {
+            assert_query_header(&state, request, "Transfer-Encoding", "chunked");
+        }
         assert_eq!(
             state.take_upgrade(request).err(),
             Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
@@ -536,9 +574,101 @@ fn conflicting_request_headers_and_body_never_connect() {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum OversizeSource {
+    Send,
+    AddBeforeUpgrade,
+    AddAfterUpgrade,
+}
+
+fn oversized_upgrade_headers(source: OversizeSource, nul_terminated: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let state = WinHttpState::new();
+    let (_, _, request) = client_request(&state, listener.local_addr().unwrap().port(), false);
+    let padding = "a".repeat(MAX_WSTRING_UNITS - "X-Pad: \r\n".len());
+    let headers = wide(&format!("X-Pad: {padding}\r\nX-End: yes\r\n"));
+    let length = if nul_terminated {
+        u32::MAX
+    } else {
+        (headers.len() - 1) as u32
+    };
+
+    let denied = match source {
+        OversizeSource::Send => {
+            set_upgrade(&state, request);
+            // SAFETY: The UTF-16 buffer is readable for the supplied length and NUL-terminated.
+            (unsafe { state.send_request(request, headers.as_ptr(), length, ptr::null(), 0, 0, 0) })
+                == 0
+        }
+        OversizeSource::AddBeforeUpgrade | OversizeSource::AddAfterUpgrade => {
+            let upgrade_first = matches!(source, OversizeSource::AddAfterUpgrade);
+            if upgrade_first {
+                set_upgrade(&state, request);
+            }
+            // SAFETY: The UTF-16 buffer is readable for the supplied length and NUL-terminated.
+            let added = unsafe {
+                state.add_request_headers(
+                    request,
+                    headers.as_ptr(),
+                    length,
+                    WINHTTP_ADDREQ_FLAG_ADD,
+                )
+            };
+            added == 0
+                || (!upgrade_first && !try_set_upgrade(&state, request))
+                || send_request(&state, request, "") == 0
+        }
+    };
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "{source:?}, NUL-terminated={nul_terminated}: oversized headers reached the network"
+    );
+    assert!(denied, "{source:?}, NUL-terminated={nul_terminated}");
+}
+
+#[test]
+fn oversized_upgrade_headers_via_send_never_connect() {
+    for nul_terminated in [false, true] {
+        oversized_upgrade_headers(OversizeSource::Send, nul_terminated);
+    }
+}
+
+#[test]
+fn oversized_upgrade_headers_via_add_before_or_after_option_never_connect() {
+    for source in [
+        OversizeSource::AddBeforeUpgrade,
+        OversizeSource::AddAfterUpgrade,
+    ] {
+        for nul_terminated in [false, true] {
+            oversized_upgrade_headers(source, nul_terminated);
+        }
+    }
+}
+
+#[test]
+fn upgrade_with_whitespace_in_authority_never_connects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let state = WinHttpState::new();
+    let (_, _, request) = client_request_to_host(
+        &state,
+        "127.0.0.1 ",
+        listener.local_addr().unwrap().port(),
+        false,
+    );
+    let denied = !try_set_upgrade(&state, request) || send_request(&state, request, "") == 0;
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "upgrade with whitespace in authority reached the network"
+    );
+    assert!(denied);
+}
+
 #[test]
 fn normal_http_200_and_refused_upgrade_403_have_readable_bodies() {
-    for (upgrade, status) in [(false, 200), (true, 403)] {
+    for (upgrade, status, interim) in [(false, 200, false), (false, 200, true), (true, 403, false)]
+    {
         let peer = Peer::start(None, move |mut io| {
             let request = io.read_request();
             if upgrade {
@@ -547,6 +677,9 @@ fn normal_http_200_and_refused_upgrade_403_have_readable_bodies() {
                 assert!(request.starts_with("GET /test HTTP/1.1\r\n"));
                 assert!(header_values(&request, "Upgrade").is_empty());
                 assert!(header_values(&request, "Sec-WebSocket-Key").is_empty());
+            }
+            if interim {
+                io.send(b"HTTP/1.1 100 Continue\r\n\r\n");
             }
             let reason = if upgrade { "Forbidden" } else { "OK" };
             io.send(

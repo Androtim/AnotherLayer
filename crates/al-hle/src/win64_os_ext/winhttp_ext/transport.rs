@@ -346,7 +346,9 @@ fn format_http11_request(
         .map(|(_, raw)| raw.as_str())
         .chain(send_headers);
     let upgrade = if req.upgrade {
-        if !path.starts_with('/')
+        if server_name.trim() != server_name
+            || server_name.chars().any(char::is_control)
+            || !path.starts_with('/')
             || path.bytes().any(|b| b <= b' ' || b == 0x7f)
             || user_agent.is_some_and(|ua| !valid_field_value(ua))
         {
@@ -391,8 +393,71 @@ fn format_http11_request(
     Ok((wire, upgrade))
 }
 
-fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResponseData> {
-    let mut head = reader.by_ref().take(MAX_HEADER_BYTES);
+fn response_limit_error() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "response exceeded size cap")
+}
+
+fn parse_http11_response<R: BufRead>(
+    reader: &mut R,
+    https_budget: Option<u64>,
+) -> io::Result<HttpResponseData> {
+    let head_budget = https_budget.map_or(MAX_HEADER_BYTES, |budget| budget.min(MAX_HEADER_BYTES));
+    let mut heads = reader.by_ref().take(head_budget);
+    let mut response = loop {
+        let head = parse_http11_head(&mut heads)?;
+        // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2
+        if head.status_code == 101 || !(100..200).contains(&head.status_code) {
+            break head;
+        }
+    };
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+    if response.status_code == 101 {
+        return Ok(response);
+    }
+
+    let remaining = https_budget.map(|budget| budget - (head_budget - heads.limit()));
+    let chunked = response.headers.iter().any(|(name, val)| {
+        name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+    });
+    let length = response
+        .headers
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, val)| val.parse::<usize>());
+    let length = match length {
+        Some(Ok(len)) => Some(len),
+        Some(Err(_)) if remaining.is_some() && !chunked => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid response content length",
+            ));
+        }
+        _ => None,
+    };
+    response.body = if chunked {
+        read_chunked_body(reader, remaining)?
+    } else if let Some(len) = length {
+        if remaining.is_some_and(|budget| len as u64 > budget) {
+            return Err(response_limit_error());
+        }
+        let mut buf = vec![0; len.min(MAX_BODY_BYTES)];
+        reader.read_exact(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        let limit = remaining.unwrap_or(MAX_BODY_BYTES as u64);
+        reader.by_ref().take(limit).read_to_end(&mut buf)?;
+        if remaining.is_some() && buf.len() as u64 == limit && !reader.fill_buf()?.is_empty() {
+            return Err(response_limit_error());
+        }
+        buf
+    };
+    Ok(response)
+}
+
+fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpResponseData> {
     let mut status_line = String::new();
     head.read_line(&mut status_line)?;
     let trimmed_status = status_line
@@ -407,8 +472,6 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
     let status_text = parts.next().unwrap_or("").to_owned();
 
     let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         let n = head.read_line(&mut line)?;
@@ -449,13 +512,6 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
                 v.trim()
             }
             .to_owned();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse::<usize>().ok();
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
             headers.push((key, val));
         } else if status_code == 101 {
             return Err(io::Error::new(
@@ -465,8 +521,7 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
         }
     }
 
-    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    let resp_body = if status_code == 101 {
+    if status_code == 101 {
         if !status_line.starts_with("HTTP/1.1 101 ") && status_line != "HTTP/1.1 101\r\n" {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -479,29 +534,14 @@ fn parse_http11_response<R: BufRead>(reader: &mut R) -> std::io::Result<HttpResp
                 "invalid upgrade status line",
             ));
         }
-        Vec::new()
-    } else if is_chunked {
-        read_chunked_body(reader)?
-    } else if let Some(len) = content_length {
-        let capped = len.min(MAX_BODY_BYTES);
-        let mut buf = vec![0u8; capped];
-        reader.read_exact(&mut buf)?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader
-            .by_ref()
-            .take(MAX_BODY_BYTES as u64)
-            .read_to_end(&mut buf)?;
-        buf
-    };
+    }
 
     Ok(HttpResponseData {
         version,
         status_code,
         status_text,
         headers,
-        body: resp_body,
+        body: Vec::new(),
         read_pos: 0,
     })
 }
@@ -518,11 +558,15 @@ fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
     }
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+fn read_chunked_body<R: BufRead>(reader: &mut R, budget: Option<u64>) -> io::Result<Vec<u8>> {
+    let mut reader = reader.take(budget.unwrap_or(u64::MAX));
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
         let n = reader.read_line(&mut size_line)?;
+        if budget.is_some() && !size_line.ends_with("\r\n") {
+            return Err(incomplete_chunked_response(reader.limit()));
+        }
         if n == 0 {
             break;
         }
@@ -538,7 +582,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
             // Drain trailing headers until empty line.
             loop {
                 let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0 {
+                let n = reader.read_line(&mut trailer)?;
+                if budget.is_some() && !trailer.ends_with("\r\n") {
+                    return Err(incomplete_chunked_response(reader.limit()));
+                }
+                if n == 0 {
                     break;
                 }
                 if trailer.trim_end_matches(['\r', '\n']).is_empty() {
@@ -553,13 +601,27 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> std::io::Result<Vec<u8>> {
                 "chunked body too large",
             ));
         }
+        if budget.is_some() && (chunk_size as u64).saturating_add(2) > reader.limit() {
+            return Err(response_limit_error());
+        }
         let start = out.len();
         out.resize(start + chunk_size, 0);
         reader.read_exact(&mut out[start..])?;
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf)?;
+        if budget.is_some() && crlf != "\r\n" {
+            return Err(incomplete_chunked_response(reader.limit()));
+        }
     }
     Ok(out)
+}
+
+fn incomplete_chunked_response(remaining: u64) -> io::Error {
+    if remaining == 0 {
+        response_limit_error()
+    } else {
+        io::Error::new(io::ErrorKind::InvalidData, "incomplete chunked response")
+    }
 }
 
 impl WinHttpTimeouts {
@@ -635,7 +697,10 @@ fn upgrade_headers<'a>(
                 continue;
             }
             "host" => {
-                if host_seen || value.is_empty() {
+                if host_seen
+                    || value.is_empty()
+                    || value.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
                     return Err(invalid_upgrade_request());
                 }
                 host_seen = true;
@@ -665,6 +730,7 @@ pub(super) fn exchange(
     body: &[u8],
     trust: Option<Tls13TrustStore>,
 ) -> Result<HttpExchange, (u32, String)> {
+    let https_budget = trust.as_ref().map(|_| MAX_BODY_BYTES as u64);
     let default_port = if trust.is_some() {
         INTERNET_DEFAULT_HTTPS_PORT
     } else {
@@ -689,8 +755,15 @@ pub(super) fn exchange(
     transport.write_all(&wire).map_err(exchange_error)?;
 
     let mut reader = BufReader::new(&transport);
-    let response = parse_http11_response(&mut reader).map_err(exchange_error)?;
+    let response = parse_http11_response(&mut reader, https_budget).map_err(exchange_error)?;
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
+    let switching_framing = response.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+    });
     let valid_upgrade = response.status_code == 101
+        && !switching_framing
         && upgrade.is_some_and(|upgrade| {
             let offered: Vec<_> = upgrade.offered.iter().map(String::as_str).collect();
             crate::websocket::validate_upgrade(
