@@ -38,9 +38,13 @@ pub use ffi::{
 };
 pub use memory::enumerate_region_tile_indices;
 pub use rt::{
-    align_up_u64, build_rt_shader_group_descs, map_sbt_region_to_vk, map_sbt_region_to_vk_aligned,
-    pack_sbt_buffer, RtShaderGroupDesc, SbtAlignment, SbtBufferLayout, SbtRecord, SbtRegionLayout,
-    VkStridedDeviceAddressRegionKHR, VkTraceRaysIndirectCommandKHR,
+    align_up_u64, build_rt_shader_group_descs, d3d12_rt_as_build_flags_to_vk, map_sbt_region_to_vk,
+    map_sbt_region_to_vk_aligned, pack_sbt_buffer, RtShaderGroupDesc, SbtAlignment,
+    SbtBufferLayout, SbtRecord, SbtRegionLayout, VkStridedDeviceAddressRegionKHR,
+    VkTraceRaysIndirectCommandKHR, D3D12_RT_AS_BUILD_FLAG_ALLOW_COMPACTION,
+    D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE, D3D12_RT_AS_BUILD_FLAG_MINIMIZE_MEMORY,
+    D3D12_RT_AS_BUILD_FLAG_NONE, D3D12_RT_AS_BUILD_FLAG_PERFORM_UPDATE,
+    D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_BUILD, D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
 };
 pub use submit::D3d12ExecFenceWaiter;
 pub use timestamps::{

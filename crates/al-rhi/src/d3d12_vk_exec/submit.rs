@@ -3724,6 +3724,53 @@ impl D3d12VkExecutor {
                     }
                     wrote_gpu_work = true;
                 }
+                D3d12ExecCommand::BuildRaytracingAsEx {
+                    dst_res_id,
+                    dst_offset,
+                    scratch_res_id,
+                    scratch_offset,
+                    src_res_id,
+                    src_offset,
+                    build_flags,
+                    inputs,
+                } => {
+                    if in_render_pass {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.render_pass_breaks_by_dispatch += 1;
+                        }
+                        self.end_render_pass_and_prof(
+                            vk_cmd,
+                            &mut in_render_pass,
+                            &mut active_occlusion_queries,
+                            prof_rec,
+                        );
+                    }
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.begin_span(self.fns.cmd_write_timestamp, vk_cmd, ProfSpanKind::Other);
+                    }
+                    self.flush_all_pending_clears(
+                        vk_cmd,
+                        queue_kind,
+                        &mut pending_qfots,
+                        &mut pending_rtv_clears,
+                        &mut pending_dsv_clears,
+                        &mut vk_barriers,
+                        &mut wrote_gpu_work,
+                    );
+                    self.record_build_raytracing_as_ex(
+                        vk_cmd,
+                        (*dst_res_id, *dst_offset),
+                        (*scratch_res_id, *scratch_offset),
+                        src_res_id.map(|id| (id, *src_offset)),
+                        *build_flags,
+                        inputs,
+                        &mut vk_barriers,
+                    )?;
+                    if let Some(pr) = prof_rec.as_mut() {
+                        pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
+                    }
+                    wrote_gpu_work = true;
+                }
                 D3d12ExecCommand::TraceRays {
                     pso_id,
                     bindings,

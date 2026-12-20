@@ -65,9 +65,46 @@ const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
 const VK_GEOMETRY_OPAQUE_BIT_KHR: VkFlags = 0x0000_0001;
 const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
 const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
+const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR: VkFlags = 0x0000_0001;
+const VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR: VkFlags = 0x0000_0002;
 const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR: VkFlags = 0x0000_0004;
+const VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR: VkFlags = 0x0000_0008;
 const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
 const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
+const VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR: u32 = 1;
+
+/// D3D12 `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS` bit values.
+pub const D3D12_RT_AS_BUILD_FLAG_NONE: u32 = 0x00;
+pub const D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE: u32 = 0x01;
+pub const D3D12_RT_AS_BUILD_FLAG_ALLOW_COMPACTION: u32 = 0x02;
+pub const D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE: u32 = 0x04;
+pub const D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_BUILD: u32 = 0x08;
+pub const D3D12_RT_AS_BUILD_FLAG_MINIMIZE_MEMORY: u32 = 0x10;
+pub const D3D12_RT_AS_BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
+
+/// Translates D3D12 acceleration structure build flags to Vulkan
+/// `(VkBuildAccelerationStructureFlagsKHR, VkBuildAccelerationStructureModeKHR)`.
+#[must_use]
+pub fn d3d12_rt_as_build_flags_to_vk(d3d12_flags: u32) -> (VkFlags, u32) {
+    let mut vk_flags = 0u32;
+    if (d3d12_flags & D3D12_RT_AS_BUILD_FLAG_ALLOW_UPDATE) != 0 {
+        vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    }
+    if (d3d12_flags & D3D12_RT_AS_BUILD_FLAG_ALLOW_COMPACTION) != 0 {
+        vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    }
+    if (d3d12_flags & D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE) != 0 {
+        vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    } else if (d3d12_flags & D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_BUILD) != 0 {
+        vk_flags |= VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    }
+    let mode = if (d3d12_flags & D3D12_RT_AS_BUILD_FLAG_PERFORM_UPDATE) != 0 {
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+    } else {
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+    };
+    (vk_flags, mode)
+}
 pub(super) const VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR: VkFlags = 0x0200_0000;
 pub(super) const VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR: VkFlags = 0x0020_0000;
 const VK_ACCESS_UNIFORM_READ_BIT: VkFlags = 0x0000_0008;
@@ -422,6 +459,7 @@ pub(super) struct GpuAccelStructRes {
     pub handle: VkAccelerationStructureKHR,
     pub device_address: VkDeviceAddress,
     pub size_bytes: u64,
+    pub build_flags: VkFlags,
 }
 
 pub(super) struct CachedRtPipe {
@@ -1221,6 +1259,22 @@ impl D3d12VkExecutor {
         geom_specs: &[D3d12ExecRtGeomSpec],
         instance_count: u32,
     ) -> Result<D3d12ExecRtPrebuildInfo, AlError> {
+        self.query_rt_as_prebuild_info_geoms_with_flags(
+            is_tlas,
+            geom_specs,
+            instance_count,
+            D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+        )
+    }
+
+    /// Queries real Vulkan acceleration structure storage & scratch sizes with explicit D3D12 build flags.
+    pub fn query_rt_as_prebuild_info_geoms_with_flags(
+        &self,
+        is_tlas: bool,
+        geom_specs: &[D3d12ExecRtGeomSpec],
+        instance_count: u32,
+        d3d12_build_flags: u32,
+    ) -> Result<D3d12ExecRtPrebuildInfo, AlError> {
         let Some(get_sizes) = self.rt_fns.get_as_build_sizes else {
             let count = if is_tlas {
                 u64::from(instance_count.max(1))
@@ -1279,6 +1333,7 @@ impl D3d12VkExecutor {
             });
         }
 
+        let (vk_build_flags, _) = d3d12_rt_as_build_flags_to_vk(d3d12_build_flags);
         let build_info = VkAccelerationStructureBuildGeometryInfoKHR {
             s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
             p_next: ptr::null(),
@@ -1287,7 +1342,7 @@ impl D3d12VkExecutor {
             } else {
                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
             },
-            flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+            flags: vk_build_flags,
             mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
             src_acceleration_structure: 0,
             dst_acceleration_structure: 0,
@@ -1627,11 +1682,34 @@ impl D3d12VkExecutor {
         Ok(buf)
     }
 
+    #[allow(dead_code)]
     pub(super) fn record_build_raytracing_as(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        dst: (u64, u64),
+        scratch: (u64, u64),
+        inputs: &D3d12ExecRtAsInputs,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        self.record_build_raytracing_as_ex(
+            vk_cmd,
+            dst,
+            scratch,
+            None,
+            D3D12_RT_AS_BUILD_FLAG_PREFER_FAST_TRACE,
+            inputs,
+            vk_barriers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_build_raytracing_as_ex(
         &mut self,
         vk_cmd: VkCommandBuffer,
         (dst_res_id, dst_offset): (u64, u64),
         (scratch_res_id, scratch_offset): (u64, u64),
+        src_as: Option<(u64, u64)>,
+        d3d12_build_flags: u32,
         inputs: &D3d12ExecRtAsInputs,
         vk_barriers: &mut usize,
     ) -> Result<(), AlError> {
@@ -1645,6 +1723,113 @@ impl D3d12VkExecutor {
         let get_sizes = self.rt_fns.get_as_build_sizes.unwrap();
         let get_as_addr = self.rt_fns.get_as_device_address.unwrap();
         let cmd_build = self.rt_fns.cmd_build_as.unwrap();
+
+        let (requested_vk_flags, vk_mode) = d3d12_rt_as_build_flags_to_vk(d3d12_build_flags);
+        let is_update = vk_mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        let (src_as_handle, effective_vk_flags) = if is_update {
+            let src_key = src_as.unwrap_or((dst_res_id, dst_offset));
+            let Some(src_entry) = self.accel_structs.get(&src_key) else {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PERFORM_UPDATE requires an existing source AS at ({}, {})",
+                        src_key.0, src_key.1
+                    ),
+                ));
+            };
+            if (src_entry.build_flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) == 0 {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "PERFORM_UPDATE source AS at ({}, {}) was not built with ALLOW_UPDATE",
+                        src_key.0, src_key.1
+                    ),
+                ));
+            }
+            // Per Vulkan VUID-vkCmdBuildAccelerationStructuresKHR-mode-04628,
+            // UPDATE must reuse the exact build flags of the source AS.
+            (src_entry.handle, src_entry.build_flags)
+        } else {
+            (0, requested_vk_flags)
+        };
+
+        // Ensure any prior GPU writes (e.g. transfer or compute writes updating
+        // vertex/index/AABB/instance buffers before a BLAS refit or TLAS update)
+        // are visible to the acceleration structure build stage.
+        let mut input_buf_ids: Vec<u64> = vec![scratch_res_id];
+        match inputs {
+            D3d12ExecRtAsInputs::BottomLevelTriangles(tris) => {
+                for t in tris {
+                    input_buf_ids.push(t.vertex_res_id);
+                    if let Some(ib_id) = t.index_res_id {
+                        input_buf_ids.push(ib_id);
+                    }
+                }
+            }
+            D3d12ExecRtAsInputs::BottomLevelGeometries(geoms) => {
+                for g in geoms {
+                    match g {
+                        D3d12ExecRtGeomSpec::Triangles(t) => {
+                            input_buf_ids.push(t.vertex_res_id);
+                            if let Some(ib_id) = t.index_res_id {
+                                input_buf_ids.push(ib_id);
+                            }
+                        }
+                        D3d12ExecRtGeomSpec::Aabbs(a) => {
+                            input_buf_ids.push(a.aabb_res_id);
+                        }
+                    }
+                }
+            }
+            D3d12ExecRtAsInputs::TopLevelInstances {
+                instance_buf_id, ..
+            } => {
+                input_buf_ids.push(*instance_buf_id);
+            }
+        }
+        let mut has_pending_input_write = false;
+        for id in &input_buf_ids {
+            if let Some(b) = self.buffers.get(id) {
+                if b.pending_write_stage2 != 0 {
+                    has_pending_input_write = true;
+                    break;
+                }
+            }
+        }
+        if has_pending_input_write {
+            let pre_mb = VkMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                p_next: ptr::null(),
+                src_access_mask: VK_ACCESS_MEMORY_WRITE_BIT,
+                dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                    | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+                    | VK_ACCESS_SHADER_READ_BIT
+                    | VK_ACCESS_MEMORY_READ_BIT,
+            };
+            unsafe {
+                (self.vk_dev.device_fns().cmd_pipeline_barrier)(
+                    vk_cmd,
+                    crate::vulkan::VK_PIPELINE_STAGE_TRANSFER_BIT
+                        | crate::vulkan::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    0,
+                    1,
+                    (&raw const pre_mb).cast(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                );
+            }
+            for id in &input_buf_ids {
+                if let Some(b) = self.buffers.get_mut(id) {
+                    b.pending_write_stage2 = 0;
+                    b.pending_write_access2 = 0;
+                }
+            }
+            *vk_barriers += 1;
+        }
 
         let (dst_buf, dst_size_total) = self
             .buffers
@@ -1817,7 +2002,7 @@ impl D3d12VkExecutor {
             } else {
                 VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
             },
-            flags: VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+            flags: effective_vk_flags,
             mode: VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
             src_acceleration_structure: 0,
             dst_acceleration_structure: 0,
@@ -1851,8 +2036,22 @@ impl D3d12VkExecutor {
             ));
         }
 
-        let as_handle = match self.accel_structs.get(&(dst_res_id, dst_offset)) {
-            Some(existing) if existing.size_bytes >= needed_as_bytes => existing.handle,
+        let as_handle = match self.accel_structs.get_mut(&(dst_res_id, dst_offset)) {
+            Some(existing) if existing.size_bytes >= needed_as_bytes => {
+                existing.build_flags = effective_vk_flags;
+                existing.handle
+            }
+            _ if is_update
+                && src_as.unwrap_or((dst_res_id, dst_offset)) == (dst_res_id, dst_offset) =>
+            {
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "in-place PERFORM_UPDATE destination AS ({dst_res_id}, {dst_offset}) is smaller than required {needed_as_bytes} B"
+                    ),
+                ));
+            }
             _ => {
                 if let Some(old) = self.accel_structs.remove(&(dst_res_id, dst_offset)) {
                     if let Some(destroy_as) = self.rt_fns.destroy_as {
@@ -1890,12 +2089,15 @@ impl D3d12VkExecutor {
                         handle: h,
                         device_address: dev_addr,
                         size_bytes: needed_as_bytes,
+                        build_flags: effective_vk_flags,
                     },
                 );
                 h
             }
         };
 
+        size_query.mode = vk_mode;
+        size_query.src_acceleration_structure = src_as_handle;
         size_query.dst_acceleration_structure = as_handle;
         let p_ranges: Vec<*const VkAccelerationStructureBuildRangeInfoKHR> =
             vec![range_infos.as_ptr()];
@@ -1908,6 +2110,7 @@ impl D3d12VkExecutor {
             p_next: ptr::null(),
             src_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
             dst_access_mask: VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
                 | VK_ACCESS_SHADER_READ_BIT,
         };
         let dst_stage = if self.rt_fns.cmd_trace_rays.is_some() {

@@ -1475,6 +1475,18 @@ pub enum D3d12ExecCommand {
         scratch_offset: u64,
         inputs: D3d12ExecRtAsInputs,
     },
+    /// Extended acceleration structure build/update supporting D3D12
+    /// `ALLOW_UPDATE` / `PERFORM_UPDATE` refits and optional separate source AS.
+    BuildRaytracingAsEx {
+        dst_res_id: u64,
+        dst_offset: u64,
+        scratch_res_id: u64,
+        scratch_offset: u64,
+        src_res_id: Option<u64>,
+        src_offset: u64,
+        build_flags: u32,
+        inputs: D3d12ExecRtAsInputs,
+    },
     TraceRays {
         pso_id: u64,
         bindings: Vec<D3d12ExecBoundSlot>,
