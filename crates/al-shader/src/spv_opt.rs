@@ -3363,9 +3363,11 @@ pub struct SpvOptStats {
     pub insts_before: usize,
     pub insts_after: usize,
     pub peephole_folds: usize,
+    pub strength_reductions: usize,
     pub gvn_cse_eliminated: usize,
     pub local_loads_forwarded: usize,
     pub dce_eliminated: usize,
+    pub dead_types_consts_removed: usize,
 }
 
 fn count_function_insts(module: &SpvModule) -> usize {
@@ -3746,6 +3748,7 @@ fn peephole_and_gvn_pass(
                     let b = inst.ops[3];
                     let one_bits = 1.0f32.to_bits();
                     let neg_one_bits = (-1.0f32).to_bits();
+                    let two_bits = 2.0f32.to_bits();
                     let ba = match tbl.consts.get(&a) {
                         Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
                         _ => None,
@@ -3774,11 +3777,24 @@ fn peephole_and_gvn_pass(
                         defs.insert(res_id, DefPattern::FNegate(a));
                         *changed = true;
                         stats.peephole_folds += 1;
+                        stats.strength_reductions += 1;
                     } else if ba == Some(neg_one_bits) {
                         inst = SpvInst::new(OP_F_NEGATE, vec![res_ty, res_id, b]);
                         defs.insert(res_id, DefPattern::FNegate(b));
                         *changed = true;
                         stats.peephole_folds += 1;
+                        stats.strength_reductions += 1;
+                    } else if bb == Some(two_bits) {
+                        // IEEE-754 exact under round-to-nearest-even for all values including +/-0, Inf, NaN.
+                        inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, a, a]);
+                        *changed = true;
+                        stats.peephole_folds += 1;
+                        stats.strength_reductions += 1;
+                    } else if ba == Some(two_bits) {
+                        inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, b, b]);
+                        *changed = true;
+                        stats.peephole_folds += 1;
+                        stats.strength_reductions += 1;
                     }
                 }
                 OP_F_ADD if inst.ops.len() == 4 && tbl.is_32bit_float_scalar(res_ty) => {
@@ -3960,22 +3976,102 @@ fn peephole_and_gvn_pass(
                                 }
                             }
                             OP_I_MUL => {
-                                if matches!(
-                                    tbl.consts.get(&b),
-                                    Some(ConstVal::Scalar32 { bits: 1, .. })
-                                ) || matches!(
-                                    tbl.consts.get(&a),
-                                    Some(ConstVal::Scalar32 { bits: 0, .. })
-                                ) {
+                                let is_i32_scalar = tbl.is_32bit_scalar(res_ty)
+                                    && tbl.types.get(&res_ty).is_some_and(|t| t.op == OP_TYPE_INT);
+                                let ca = match tbl.consts.get(&a) {
+                                    Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                                    _ => None,
+                                };
+                                let cb = match tbl.consts.get(&b) {
+                                    Some(ConstVal::Scalar32 { bits, .. }) => Some(*bits),
+                                    _ => None,
+                                };
+                                if cb == Some(1) || ca == Some(0) {
                                     replaced_with = Some(a);
-                                } else if matches!(
-                                    tbl.consts.get(&a),
-                                    Some(ConstVal::Scalar32 { bits: 1, .. })
-                                ) || matches!(
-                                    tbl.consts.get(&b),
-                                    Some(ConstVal::Scalar32 { bits: 0, .. })
-                                ) {
+                                } else if ca == Some(1) || cb == Some(0) {
                                     replaced_with = Some(b);
+                                } else if is_i32_scalar {
+                                    if let Some(k) = cb.filter(|&k| k >= 2 && k.is_power_of_two()) {
+                                        let sh_c = tbl.get_or_create_const_32(
+                                            m,
+                                            res_ty,
+                                            k.trailing_zeros(),
+                                        );
+                                        inst = SpvInst::new(
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            vec![res_ty, res_id, a, sh_c],
+                                        );
+                                        *changed = true;
+                                        stats.peephole_folds += 1;
+                                        stats.strength_reductions += 1;
+                                    } else if let Some(k) =
+                                        ca.filter(|&k| k >= 2 && k.is_power_of_two())
+                                    {
+                                        let sh_c = tbl.get_or_create_const_32(
+                                            m,
+                                            res_ty,
+                                            k.trailing_zeros(),
+                                        );
+                                        inst = SpvInst::new(
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            vec![res_ty, res_id, b, sh_c],
+                                        );
+                                        *changed = true;
+                                        stats.peephole_folds += 1;
+                                        stats.strength_reductions += 1;
+                                    }
+                                }
+                            }
+                            OP_U_DIV => {
+                                let is_i32_scalar = tbl.is_32bit_scalar(res_ty)
+                                    && tbl.types.get(&res_ty).is_some_and(|t| t.op == OP_TYPE_INT);
+                                if is_i32_scalar {
+                                    if let Some(ConstVal::Scalar32 { bits: k, .. }) =
+                                        tbl.consts.get(&b).copied()
+                                    {
+                                        if k == 1 {
+                                            replaced_with = Some(a);
+                                            stats.strength_reductions += 1;
+                                        } else if k >= 2 && k.is_power_of_two() {
+                                            let sh_c = tbl.get_or_create_const_32(
+                                                m,
+                                                res_ty,
+                                                k.trailing_zeros(),
+                                            );
+                                            inst = SpvInst::new(
+                                                OP_SHIFT_RIGHT_LOGICAL,
+                                                vec![res_ty, res_id, a, sh_c],
+                                            );
+                                            *changed = true;
+                                            stats.peephole_folds += 1;
+                                            stats.strength_reductions += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            OP_U_MOD => {
+                                let is_i32_scalar = tbl.is_32bit_scalar(res_ty)
+                                    && tbl.types.get(&res_ty).is_some_and(|t| t.op == OP_TYPE_INT);
+                                if is_i32_scalar {
+                                    if let Some(ConstVal::Scalar32 { bits: k, .. }) =
+                                        tbl.consts.get(&b).copied()
+                                    {
+                                        if k == 1 {
+                                            replaced_with =
+                                                Some(tbl.get_or_create_const_32(m, res_ty, 0));
+                                            stats.strength_reductions += 1;
+                                        } else if k >= 2 && k.is_power_of_two() {
+                                            let mask_c =
+                                                tbl.get_or_create_const_32(m, res_ty, k - 1);
+                                            inst = SpvInst::new(
+                                                OP_BITWISE_AND,
+                                                vec![res_ty, res_id, a, mask_c],
+                                            );
+                                            *changed = true;
+                                            stats.peephole_folds += 1;
+                                            stats.strength_reductions += 1;
+                                        }
+                                    }
                                 }
                             }
                             OP_BITWISE_AND => {
@@ -4714,8 +4810,36 @@ fn dce_function(m: &mut SpvModule, tbl: &ModuleTables, f_idx: usize) -> bool {
     changed
 }
 
-fn compact_module(m: &mut SpvModule) {
-    // Drop unused OpConstants / OpUndefs / OpDecorates / OpNames, and compact all IDs 1..bound.
+fn is_droppable_type_or_const(op: u16) -> bool {
+    matches!(
+        op,
+        OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
+            | OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_NULL
+            | OP_UNDEF
+    )
+}
+
+fn compact_module(m: &mut SpvModule) -> usize {
+    // Drop unused OpTypes / OpConstants / OpUndefs / OpDecorates / OpNames, and compact all IDs 1..bound.
     let mut used_ids = BTreeSet::new();
     for inst in m
         .caps
@@ -4734,10 +4858,7 @@ fn compact_module(m: &mut SpvModule) {
         });
     }
     for inst in &m.types_globals {
-        if !matches!(
-            inst.op,
-            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE | OP_UNDEF
-        ) {
+        if !is_droppable_type_or_const(inst.op) {
             if let Some(r) = inst.result_id() {
                 used_ids.insert(r);
             }
@@ -4798,17 +4919,17 @@ fn compact_module(m: &mut SpvModule) {
         }
     }
 
-    // Propagate used_ids backwards through OP_CONSTANT_COMPOSITE.
-    let mut cc_changed = true;
-    while cc_changed {
-        cc_changed = false;
+    // Propagate used_ids backwards through droppable OpType* / OpConstant* / OpUndef declarations.
+    let mut tc_changed = true;
+    while tc_changed {
+        tc_changed = false;
         for inst in &m.types_globals {
-            if inst.op == OP_CONSTANT_COMPOSITE {
+            if is_droppable_type_or_const(inst.op) {
                 if let Some(r) = inst.result_id() {
                     if used_ids.contains(&r) {
                         let _ = inst.visit_used_ids(|id| {
                             if used_ids.insert(id) {
-                                cc_changed = true;
+                                tc_changed = true;
                             }
                         });
                     }
@@ -4817,16 +4938,15 @@ fn compact_module(m: &mut SpvModule) {
         }
     }
 
+    let before_tg = m.types_globals.len();
     m.types_globals.retain(|inst| {
-        if matches!(
-            inst.op,
-            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT | OP_CONSTANT_COMPOSITE | OP_UNDEF
-        ) {
+        if is_droppable_type_or_const(inst.op) {
             inst.result_id().is_some_and(|id| used_ids.contains(&id))
         } else {
             true
         }
     });
+    let removed_tc = before_tg.saturating_sub(m.types_globals.len());
     m.decorations
         .retain(|d| d.ops.first().is_some_and(|id| used_ids.contains(id)));
     m.debug
@@ -4903,6 +5023,8 @@ fn compact_module(m: &mut SpvModule) {
             | OP_TYPE_STRUCT
             | OP_TYPE_POINTER
             | OP_TYPE_FUNCTION
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
             | OP_LABEL => {
                 if let Some(r) = inst.ops.get_mut(0) {
                     rw(r);
@@ -4959,6 +5081,7 @@ fn compact_module(m: &mut SpvModule) {
         }
     }
     m.next_id = next_id;
+    removed_tc
 }
 
 /// Runs general SSA promotion (`mem2reg`), typed-`OpPhi` bitcast elimination,
@@ -5008,7 +5131,7 @@ pub fn optimize_spirv_with_stats(words: Vec<u32>) -> Result<(Vec<u32>, SpvOptSta
     }
 
     stats.insts_after = count_function_insts(&module);
-    compact_module(&mut module);
+    stats.dead_types_consts_removed = compact_module(&mut module);
     Ok((module.encode(), stats))
 }
 
@@ -6219,5 +6342,157 @@ mod tests {
         assert_eq!(count_opcode(&opt, OP_LOAD), 5, "stats={stats:?}");
         assert_eq!(count_opcode(&opt, OP_CONTROL_BARRIER), 1);
         assert_eq!(count_opcode(&opt, OP_FUNCTION_CALL), 1);
+    }
+
+    #[test]
+    fn entry306_strength_reductions_and_dead_type_const_cleanup() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]); // Logical, GLSL450
+
+        let t_void = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_ptr_ssbo_u32 = spv.alloc();
+        let t_rt_u32 = spv.alloc();
+        let t_ssbo = spv.alloc();
+        let t_ptr_ssbo = spv.alloc();
+        let t_ptr_ssbo_f32 = spv.alloc();
+        let t_unused_len = spv.alloc();
+        let t_unused_arr = spv.alloc();
+        let t_unused_vec = spv.alloc();
+        let t_unused_struct = spv.alloc();
+        let c0 = spv.alloc();
+        let c1 = spv.alloc();
+        let c4 = spv.alloc();
+        let c8 = spv.alloc();
+        let c16 = spv.alloc();
+        let c32 = spv.alloc();
+        let c_f2 = spv.alloc();
+        let c_fn1 = spv.alloc();
+        let c_dead_const = spv.alloc();
+        let v_buf = spv.alloc();
+        let fn_id = spv.alloc();
+        let lbl = spv.alloc();
+
+        spv.push(
+            OP_ENTRY_POINT,
+            &[5, fn_id, u32::from_le_bytes(*b"main"), 0, v_buf],
+        );
+        spv.push(OP_EXECUTION_MODE, &[fn_id, 17, 1, 1, 1]);
+        spv.push(OP_DECORATE, &[t_rt_u32, 6, 4]);
+        spv.push(OP_DECORATE, &[t_ssbo, 2]);
+        spv.push(OP_MEMBER_DECORATE, &[t_ssbo, 0, 35, 0]);
+        spv.push(OP_DECORATE, &[v_buf, 34, 0]);
+        spv.push(OP_DECORATE, &[v_buf, 33, 0]);
+        // Decoration referencing dead struct must also be dropped cleanly.
+        spv.push(OP_MEMBER_DECORATE, &[t_unused_struct, 0, 35, 0]);
+
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_RUNTIME_ARRAY, &[t_rt_u32, t_u32]);
+        spv.push(OP_TYPE_STRUCT, &[t_ssbo, t_rt_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_ssbo, 12, t_ssbo]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_ssbo_u32, 12, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[t_ptr_ssbo_f32, 12, t_f32]);
+        // Dead types & dead length constant that must be pruned by compact_module.
+        spv.push(OP_CONSTANT, &[t_u32, t_unused_len, 7]);
+        spv.push(OP_TYPE_ARRAY, &[t_unused_arr, t_u32, t_unused_len]);
+        spv.push(OP_TYPE_VECTOR, &[t_unused_vec, t_f32, 3]);
+        spv.push(
+            OP_TYPE_STRUCT,
+            &[t_unused_struct, t_unused_arr, t_unused_vec],
+        );
+        spv.push(OP_CONSTANT, &[t_u32, c0, 0]);
+        spv.push(OP_CONSTANT, &[t_u32, c1, 1]);
+        spv.push(OP_CONSTANT, &[t_u32, c4, 4]);
+        spv.push(OP_CONSTANT, &[t_u32, c8, 8]);
+        spv.push(OP_CONSTANT, &[t_u32, c16, 16]);
+        spv.push(OP_CONSTANT, &[t_u32, c32, 32]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f2, 2.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_fn1, (-1.0f32).to_bits()]);
+        spv.push(OP_CONSTANT, &[t_u32, c_dead_const, 0xDEAD_BEEF]);
+        spv.push(OP_VARIABLE, &[t_ptr_ssbo, v_buf, 12]);
+
+        spv.push(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        spv.push(OP_LABEL, &[lbl]);
+        let p0 = spv.alloc();
+        let p1 = spv.alloc();
+        let x = spv.alloc();
+        let m1 = spv.alloc();
+        let m2 = spv.alloc();
+        let d1 = spv.alloc();
+        let r1 = spv.alloc();
+        let s1 = spv.alloc();
+        let s2 = spv.alloc();
+        let s3 = spv.alloc();
+        let f0 = spv.alloc();
+        let f_same = spv.alloc();
+        let f_x2 = spv.alloc();
+        let f_neg = spv.alloc();
+        let f_sum = spv.alloc();
+        let f_out = spv.alloc();
+        spv.push(OP_ACCESS_CHAIN, &[t_ptr_ssbo_u32, p0, v_buf, c0, c0]);
+        spv.push(OP_ACCESS_CHAIN, &[t_ptr_ssbo_u32, p1, v_buf, c0, c1]);
+        spv.push(OP_LOAD, &[t_u32, x, p0]);
+        spv.push(OP_I_MUL, &[t_u32, m1, x, c8]); // -> shl 3
+        spv.push(OP_I_MUL, &[t_u32, m2, c16, m1]); // -> shl 4
+        spv.push(OP_U_DIV, &[t_u32, d1, x, c4]); // -> shr 2
+        spv.push(OP_U_MOD, &[t_u32, r1, x, c32]); // -> and 31
+        spv.push(OP_I_ADD, &[t_u32, s1, m2, d1]);
+        spv.push(OP_I_ADD, &[t_u32, s2, s1, r1]);
+        spv.push(OP_BITCAST, &[t_f32, f0, s2]);
+        spv.push(OP_BITCAST, &[t_f32, f_same, f0]); // redundant identity bitcast
+        spv.push(OP_F_MUL, &[t_f32, f_x2, f_same, c_f2]); // -> fadd f, f
+        spv.push(OP_F_MUL, &[t_f32, f_neg, f_same, c_fn1]); // -> fnegate f
+        spv.push(OP_F_ADD, &[t_f32, f_sum, f_x2, f_neg]);
+        spv.push(OP_BITCAST, &[t_u32, s3, f_sum]);
+        spv.push(OP_STORE, &[p1, s3]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+        let _ = (t_ptr_ssbo_f32, f_out);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must validate");
+        let (opt, stats) = optimize_spirv_with_stats(words).expect("optimize ok");
+        validate_spirv(&opt).expect("post-opt spirv must validate");
+
+        assert_eq!(count_opcode(&opt, OP_I_MUL), 0, "stats={stats:?}");
+        assert_eq!(count_opcode(&opt, OP_U_DIV), 0, "stats={stats:?}");
+        assert_eq!(count_opcode(&opt, OP_U_MOD), 0, "stats={stats:?}");
+        assert_eq!(count_opcode(&opt, OP_F_MUL), 0, "stats={stats:?}");
+        assert_eq!(
+            count_opcode(&opt, OP_SHIFT_LEFT_LOGICAL),
+            2,
+            "stats={stats:?}"
+        );
+        assert_eq!(
+            count_opcode(&opt, OP_SHIFT_RIGHT_LOGICAL),
+            1,
+            "stats={stats:?}"
+        );
+        assert_eq!(count_opcode(&opt, OP_BITWISE_AND), 1, "stats={stats:?}");
+        // OpFMul(-1.0) -> OpFNegate then OpFAdd(f_x2, OpFNegate(f)) -> OpFSub(f_x2, f).
+        assert_eq!(count_opcode(&opt, OP_F_SUB), 1, "stats={stats:?}");
+        assert_eq!(
+            count_opcode(&opt, OP_TYPE_ARRAY),
+            0,
+            "dead OpTypeArray must be removed"
+        );
+        assert_eq!(
+            count_opcode(&opt, OP_TYPE_VECTOR),
+            0,
+            "dead OpTypeVector must be removed"
+        );
+        assert_eq!(
+            count_opcode(&opt, OP_TYPE_STRUCT),
+            1,
+            "dead OpTypeStruct must be removed"
+        );
+        assert!(stats.strength_reductions >= 6, "stats={stats:?}");
+        assert!(stats.dead_types_consts_removed >= 5, "stats={stats:?}");
     }
 }

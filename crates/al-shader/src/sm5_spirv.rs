@@ -4068,6 +4068,9 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Sm5RegType::ConstantBuffer => {
+                if op.rel_index.is_some() {
+                    return;
+                }
                 let key = self.resolve_cb_key(op);
                 if let Some(entry) = self.cb_cache.get_mut(&key) {
                     entry.lanes[comp] = lane;
@@ -4379,18 +4382,33 @@ impl<'a> LowerCtx<'a> {
             usize::from(op.swizzle[0] & 3)
         };
         let mut lane = self.read_src_comp_lane(op, comp)?;
-        if let Some(bits) = lane.const_bits {
-            return Ok(self.const_bool((bits != 0) == test_nz));
+        if !op.abs && !op.negate {
+            if let Some(bits) = lane.const_bits {
+                return Ok(self.const_bool((bits != 0) == test_nz));
+            }
+            if let Some(bid) = lane.bool_id {
+                return Ok(if test_nz {
+                    bid
+                } else {
+                    self.emit(OP_LOGICAL_NOT, self.t_bool, &[bid])
+                });
+            }
         }
-        if let Some(bid) = lane.bool_id {
-            return Ok(if test_nz {
-                bid
-            } else {
-                self.emit(OP_LOGICAL_NOT, self.t_bool, &[bid])
-            });
-        }
-        let raw = self.resolve_lane_id(&mut lane, RegValKind::U32Raw);
-        self.write_back_src_lane_cache(op, comp, lane);
+        let raw = if op.abs || op.negate {
+            let mut f = self.resolve_lane_id(&mut lane, RegValKind::F32);
+            self.write_back_src_lane_cache(op, comp, lane);
+            if op.abs {
+                f = self.glsl(GLSL_F_ABS, self.t_f32, &[f]);
+            }
+            if op.negate {
+                f = self.emit(OP_F_NEGATE, self.t_f32, &[f]);
+            }
+            self.bitcast(self.t_u32, f)
+        } else {
+            let r = self.resolve_lane_id(&mut lane, RegValKind::U32Raw);
+            self.write_back_src_lane_cache(op, comp, lane);
+            r
+        };
         let c0 = self.const_u32(0);
         Ok(self.emit(
             if test_nz { OP_I_NOT_EQUAL } else { OP_I_EQUAL },
@@ -5429,7 +5447,19 @@ impl<'a> LowerCtx<'a> {
                 if mask == 0 {
                     return Ok(());
                 }
-                let cond_lanes = self.eval_src_lanes(s_cond, mask)?;
+                let cond_has_mod = s_cond.abs || s_cond.negate;
+                let cond_lanes = if cond_has_mod {
+                    let raw = self.eval_src_masked(s_cond, RegValKind::U32Raw, mask)?;
+                    let mut out_c = [CachedLane::default(); 4];
+                    for i in 0..4 {
+                        if (mask & (1 << i)) != 0 {
+                            out_c[i] = CachedLane::from_u32(raw[i]);
+                        }
+                    }
+                    out_c
+                } else {
+                    self.eval_src_lanes(s_cond, mask)?
+                };
                 let c0 = self.const_u32(0);
                 let mut cond_bool_by_comp: [Option<u32>; 4] = [None; 4];
                 if sat || s_t.abs || s_t.negate || s_f.abs || s_f.negate {
@@ -5458,7 +5488,9 @@ impl<'a> LowerCtx<'a> {
                                     } else {
                                         let mut l = cond_lanes[i];
                                         let raw = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
-                                        self.write_back_src_lane_cache(s_cond, comp, l);
+                                        if !cond_has_mod {
+                                            self.write_back_src_lane_cache(s_cond, comp, l);
+                                        }
                                         self.emit(OP_I_NOT_EQUAL, self.t_bool, &[raw, c0])
                                     };
                                     cond_bool_by_comp[comp] = Some(bid);
@@ -5498,7 +5530,9 @@ impl<'a> LowerCtx<'a> {
                                 } else {
                                     let mut l = cond_lanes[i];
                                     let raw = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
-                                    self.write_back_src_lane_cache(s_cond, comp, l);
+                                    if !cond_has_mod {
+                                        self.write_back_src_lane_cache(s_cond, comp, l);
+                                    }
                                     self.emit(OP_I_NOT_EQUAL, self.t_bool, &[raw, c0])
                                 };
                                 cond_bool_by_comp[comp] = Some(bid);
@@ -10894,5 +10928,271 @@ mod tests {
         assert!(dual_insts
             .iter()
             .any(|&(op, a)| op == OP_EXT_INST && a.len() >= 4 && a[3] == GLSL_U_MIN));
+    }
+
+    #[test]
+    fn entry306_sm5_cb_rel_index_cache_and_cond_modifiers() {
+        let isgn = encode_dxbc_signature_chunk(&[
+            ("SV_Position", 0, 1, 3, 0, 0x0F),
+            ("TEXCOORD", 0, 0, 3, 1, 0x0F),
+        ]);
+        let osgn = encode_dxbc_signature_chunk(&[("SV_Target", 0, 0, 3, 0, 0x0F)]);
+        // ps_5_0 covering:
+        // - dcl_immediateConstantBuffer (2 vec4s)
+        // - dcl_constantbuffer cb0[4], immediateIndexed
+        // - dcl_resource_structured t0, 32
+        // - dynamic CB load cb0[r0.x + 1].x followed by static cb0[1].x (must NOT reuse dynamic cache)
+        // - ld_structured r2.x, r0.x, l(16), t0.xxxx
+        // - lt/ge/eq/ne + and/or/not on float comparison masks
+        // - round_ni/round_pi/round_ne/round_z
+        // - movc_sat with |r0.x| abs modifier on condition operand
+        // - discard_z -v0.y with negate modifier on condition operand
+        let body: &[u32] = &[
+            // customdata dcl_immediateConstantBuffer (class=3, 2 vec4s = 8 dwords, total 10 dwords)
+            0x0000_1835,
+            10,
+            0x3F80_0000,
+            0x0000_0000,
+            0x0000_0000,
+            0x3F80_0000,
+            0x0000_0000,
+            0x3F80_0000,
+            0x3F80_0000,
+            0x0000_0000,
+            // dcl_constantbuffer cb0[4], immediateIndexed
+            0x0400_0059,
+            0x0020_8E46,
+            0,
+            4,
+            // dcl_resource_structured t0, 32
+            0x0400_00A2,
+            0x0010_7000,
+            0,
+            32,
+            // dcl_input_ps linear v0.xyzw
+            0x0300_1062,
+            0x0010_10F2,
+            0,
+            // dcl_output o0.xyzw
+            0x0300_0065,
+            0x0010_20F2,
+            0,
+            // dcl_temps 6
+            0x0200_0068,
+            6,
+            // ftou r0.x, v0.x
+            0x0500_001C,
+            0x0010_0012,
+            0,
+            0x0010_100A,
+            0,
+            // mov r1.x, cb0[r0.x + 1].x (relative indexed load at base slot 1)
+            0x0800_0036,
+            0x0010_0012,
+            1,
+            0x0620_800A,
+            0,
+            1,
+            0x0010_000A,
+            0,
+            // mov r1.y, cb0[1].x (static load at slot 1: must NOT be poisoned by r1.x dynamic load)
+            0x0600_0036,
+            0x0010_0022,
+            1,
+            0x0020_800A,
+            0,
+            1,
+            // ld_structured r2.x, r0.x, l(16), t0.xxxx
+            0x0900_00A7,
+            0x0010_0012,
+            2,
+            0x0010_000A,
+            0,
+            0x0000_4001,
+            16,
+            0x0010_700A,
+            0,
+            // mov r2.y, icb[0].x
+            0x0500_0036,
+            0x0010_0022,
+            2,
+            0x0010_900A,
+            0,
+            // lt r3.x, r1.x, r1.y
+            0x0700_0031,
+            0x0010_0012,
+            3,
+            0x0010_000A,
+            1,
+            0x0010_001A,
+            1,
+            // ge r3.y, r1.x, r2.y
+            0x0700_001D,
+            0x0010_0022,
+            3,
+            0x0010_000A,
+            1,
+            0x0010_001A,
+            2,
+            // eq r3.z, r2.x, r2.y
+            0x0700_0018,
+            0x0010_0042,
+            3,
+            0x0010_000A,
+            2,
+            0x0010_001A,
+            2,
+            // ne r3.w, r1.x, r2.x
+            0x0700_0039,
+            0x0010_0082,
+            3,
+            0x0010_000A,
+            1,
+            0x0010_000A,
+            2,
+            // and r4.x, r3.x, r3.y
+            0x0700_0001,
+            0x0010_0012,
+            4,
+            0x0010_000A,
+            3,
+            0x0010_001A,
+            3,
+            // or r4.y, r3.z, r3.w
+            0x0700_003C,
+            0x0010_0022,
+            4,
+            0x0010_002A,
+            3,
+            0x0010_003A,
+            3,
+            // not r4.z, r4.y
+            0x0500_003B,
+            0x0010_0042,
+            4,
+            0x0010_001A,
+            4,
+            // round_ni r5.x, v0.x
+            0x0500_0041,
+            0x0010_0012,
+            5,
+            0x0010_100A,
+            0,
+            // round_pi r5.y, v0.y
+            0x0500_0042,
+            0x0010_0022,
+            5,
+            0x0010_101A,
+            0,
+            // round_ne r5.z, v0.z
+            0x0500_0040,
+            0x0010_0042,
+            5,
+            0x0010_102A,
+            0,
+            // round_z r5.w, v0.w
+            0x0500_0043,
+            0x0010_0082,
+            5,
+            0x0010_103A,
+            0,
+            // movc_sat r4.w, |r5.x|, l(2.0), l(-1.0) (bit 13 = sat, ext_type=1 abs=2 on cond)
+            0x0A00_2037,
+            0x0010_0082,
+            4,
+            0x8010_000A,
+            0x0000_0081,
+            5,
+            0x0000_4001,
+            0x4000_0000,
+            0x0000_4001,
+            0xBF80_0000,
+            // discard_z -v0.y (bit 18 = 0 for _z, ext_type=1 neg=1 on cond)
+            0x0400_000D,
+            0x8010_101A,
+            0x0000_0041,
+            0,
+            // add r4.xyzw, r4.xyzw, r5.xyzw (keep round_ni/pi/ne/z results live through spv_opt)
+            0x0700_0000,
+            0x0010_00F2,
+            4,
+            0x0010_0E46,
+            4,
+            0x0010_0E46,
+            5,
+            // mov o0.xyzw, r4.xyzw
+            0x0500_0036,
+            0x0010_20F2,
+            0,
+            0x0010_0E46,
+            4,
+            // ret
+            0x0100_003E,
+        ];
+        let shex = pack_shex(0x0000_0050, body);
+        let dxbc = build_dxbc_container(&[(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)]);
+        let container = parse_dxbc_container(&dxbc).expect("parse entry306 SM5 PS");
+        let lowered = lower_sm5_dxbc_to_spirv(&container, "entry306_ps", WaveTarget::Wave32, None)
+            .expect("lower entry306 SM5 PS");
+        crate::spirv::validate_spirv(&lowered.spirv.words)
+            .expect("entry306 SM5 PS SPIR-V must validate");
+        let insts = spv_instructions(&lowered.spirv.words);
+
+        // Must emit two distinct OpAccessChain loads on cb0 (one dynamic, one static index 1).
+        let cb0_var = insts
+            .iter()
+            .find_map(|&(op, a)| {
+                (op == OP_DECORATE && a.len() == 3 && a[1] == DEC_BINDING && a[2] == 0)
+                    .then_some(a[0])
+            })
+            .expect("cb0 variable decorated at binding 0");
+        let cb0_chains = insts
+            .iter()
+            .filter(|&&(op, a)| op == OP_ACCESS_CHAIN && a.len() >= 5 && a[2] == cb0_var)
+            .count();
+        assert_eq!(
+            cb0_chains, 2,
+            "dynamic cb0[r0.x+1] must not poison static cb0[1] cache"
+        );
+
+        // Condition modifiers on movc_sat |r5.x| and discard_z -v0.y must emit FAbs, FNegate, NClamp.
+        assert!(insts
+            .iter()
+            .any(|&(op, a)| op == OP_EXT_INST && a.len() >= 4 && a[3] == GLSL_F_ABS));
+        assert!(insts.iter().any(|&(op, _)| op == OP_F_NEGATE));
+        assert!(insts
+            .iter()
+            .any(|&(op, a)| op == OP_EXT_INST && a.len() >= 4 && a[3] == GLSL_N_CLAMP));
+        // Rounding modes, ICB composite, comparisons, logical ops, kill.
+        for gop in [GLSL_FLOOR, GLSL_CEIL, GLSL_ROUND_EVEN, GLSL_TRUNC] {
+            assert!(
+                insts
+                    .iter()
+                    .any(|&(op, a)| op == OP_EXT_INST && a.len() >= 4 && a[3] == gop),
+                "missing GLSL rounding ext inst {gop}"
+            );
+        }
+        assert!(insts.iter().any(|&(op, _)| op == OP_CONSTANT_COMPOSITE));
+        for req in [
+            OP_F_ORD_LESS_THAN,
+            OP_F_ORD_GREATER_THAN_EQUAL,
+            OP_F_ORD_EQUAL,
+            OP_F_UNORD_NOT_EQUAL,
+            OP_LOGICAL_AND,
+            OP_LOGICAL_OR,
+            OP_SELECT,
+            OP_KILL,
+        ] {
+            assert!(
+                insts.iter().any(|&(op, _)| op == req),
+                "missing SPIR-V opcode {req}"
+            );
+        }
+        // `not r4.z, r4.y` emits OpLogicalNot which spv_opt folds into swapped OpSelect arms.
+        let select_count = insts.iter().filter(|&&(op, _)| op == OP_SELECT).count();
+        assert!(
+            insts.iter().any(|&(op, _)| op == OP_LOGICAL_NOT) || select_count >= 3,
+            "expected OpLogicalNot or folded swapped OpSelect arms (select_count={select_count})"
+        );
     }
 }

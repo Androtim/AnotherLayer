@@ -601,6 +601,7 @@ const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
+const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
@@ -644,6 +645,7 @@ const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
 const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -5304,6 +5306,7 @@ struct DxilSpirvCtx<'a> {
     loop_exit_vars: BTreeMap<usize, u32>,
     loop_exit_indices: BTreeMap<(usize, usize), usize>,
     non_uniform_cf_depth: u32,
+    uses_compute_derivs: bool,
 }
 
 struct DxilInterfaceSetup {
@@ -5533,6 +5536,7 @@ impl<'a> DxilSpirvCtx<'a> {
             loop_exit_vars: BTreeMap::new(),
             loop_exit_indices: BTreeMap::new(),
             non_uniform_cf_depth: 0,
+            uses_compute_derivs: false,
         }
     }
 
@@ -6532,6 +6536,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_trace_ray = false;
         let mut uses_ray_query = false;
         let mut uses_tex_store = false;
+        let mut uses_compute_derivs = false;
         let mut payload_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut callable_data_alloca_ids: BTreeSet<usize> = BTreeSet::new();
         let mut hit_attr_pointee: Option<usize> = None;
@@ -6746,6 +6751,17 @@ impl<'a> DxilSpirvCtx<'a> {
                                 uses_multi_stream_gs = true;
                             }
                         }
+                    } else if matches!(
+                        op_scan,
+                        DXOP_DERIV_COARSE_X
+                            | DXOP_DERIV_COARSE_Y
+                            | DXOP_DERIV_FINE_X
+                            | DXOP_DERIV_FINE_Y
+                    ) && matches!(
+                        self.module.stage,
+                        ShaderStage::Compute | ShaderStage::Mesh | ShaderStage::Amplification
+                    ) {
+                        uses_compute_derivs = true;
                     }
                 }
             }
@@ -6777,6 +6793,11 @@ impl<'a> DxilSpirvCtx<'a> {
         ) {
             self.spv.cap(CAP_MESH_SHADING_EXT);
             self.spv.ext("SPV_EXT_mesh_shader");
+        }
+        if uses_compute_derivs {
+            self.uses_compute_derivs = true;
+            self.spv.ext("SPV_KHR_compute_shader_derivatives");
+            self.spv.cap(CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR);
         }
 
         // Local Root Signature CBVs mapped to ShaderRecordBufferKHR
@@ -8403,6 +8424,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         wg[2].max(1),
                     ],
                 );
+                if self.uses_compute_derivs {
+                    SpvEmitter::inst(
+                        &mut self.spv.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+                    );
+                }
             }
             ShaderStage::Mesh => {
                 let wg = self.module.workgroup_size;
@@ -8446,6 +8474,13 @@ impl<'a> DxilSpirvCtx<'a> {
                     OP_EXECUTION_MODE,
                     &[main_id, out_topo_mode],
                 );
+                if self.uses_compute_derivs {
+                    SpvEmitter::inst(
+                        &mut self.spv.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+                    );
+                }
             }
             _ => {}
         }

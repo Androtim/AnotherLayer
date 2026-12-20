@@ -3265,11 +3265,22 @@ fn buffer_word_addresses(words: &[u32], variant: &str) -> BTreeMap<u32, (u32, u3
         };
         let value = match op {
             OP_CONSTANT => a[2],
-            OP_I_ADD => operand("OpIAdd", a[2]) + operand("OpIAdd", a[3]),
-            OP_I_MUL => operand("OpIMul", a[2]) * operand("OpIMul", a[3]),
-            OP_SHIFT_RIGHT_LOGICAL => {
-                operand("OpShiftRightLogical", a[2]) >> operand("OpShiftRightLogical", a[3])
-            }
+            OP_I_ADD => match (values.get(&a[2]), values.get(&a[3])) {
+                (Some(&x), Some(&y)) => x + y,
+                _ => continue,
+            },
+            OP_I_MUL => match (values.get(&a[2]), values.get(&a[3])) {
+                (Some(&x), Some(&y)) => x * y,
+                _ => continue,
+            },
+            OP_SHIFT_LEFT_LOGICAL => match (values.get(&a[2]), values.get(&a[3])) {
+                (Some(&x), Some(&y)) => x << y,
+                _ => continue,
+            },
+            OP_SHIFT_RIGHT_LOGICAL => match (values.get(&a[2]), values.get(&a[3])) {
+                (Some(&x), Some(&y)) => x >> y,
+                _ => continue,
+            },
             OP_DECORATE if a[1] == DEC_BINDING => {
                 bindings.insert(a[0], a[2]);
                 continue;
@@ -3492,12 +3503,14 @@ fn dxil_structured_array_reflects_and_loads_each_member() {
                 });
             let binding = decoration[2];
             queried.insert(binding);
-            let (_, division) = insts
+            let (div_op, division) = insts
                 .iter()
-                .find(|(op, a)| *op == OP_U_DIV && a[2] == length[1])
+                .find(|(op, a)| {
+                    (*op == OP_U_DIV || *op == OP_SHIFT_RIGHT_LOGICAL) && a[2] == length[1]
+                })
                 .unwrap_or_else(|| {
                     panic!(
-                        "{variant}, binding {binding} missing OpUDiv for OpArrayLength %{}",
+                        "{variant}, binding {binding} missing OpUDiv/OpShiftRightLogical for OpArrayLength %{}",
                         length[1]
                     )
                 });
@@ -3506,13 +3519,18 @@ fn dxil_structured_array_reflects_and_loads_each_member() {
                 .find(|(op, a)| *op == OP_CONSTANT && a[1] == division[3])
                 .unwrap_or_else(|| {
                     panic!(
-                        "{variant}, binding {binding} missing OpConstant %{} for OpUDiv",
+                        "{variant}, binding {binding} missing OpConstant %{} for OpUDiv/OpShiftRightLogical",
                         division[3]
                     )
                 });
+            let effective_divisor = if *div_op == OP_SHIFT_RIGHT_LOGICAL {
+                1u32 << divisor[2]
+            } else {
+                divisor[2]
+            };
             assert_eq!(
-                divisor[2], 4,
-                "{variant}, binding {binding} GetDimensions OpUDiv divisor %{}",
+                effective_divisor, 4,
+                "{variant}, binding {binding} GetDimensions effective divisor for %{}",
                 division[3]
             );
         }
@@ -3866,7 +3884,7 @@ fn dxil_sm66_resbind_ballot_extractval_structured_stride_mask_and_gs_per_vertex_
         let hdr = lowered.spirv.words[idx];
         let wc = ((hdr >> 16) as usize).max(1);
         let op = (hdr & 0xFFFF) as u16;
-        if op == OP_I_MUL {
+        if op == OP_I_MUL || op == OP_SHIFT_LEFT_LOGICAL {
             saw_imul = true;
         } else if op == OP_ACCESS_CHAIN && wc >= 3 {
             access_ptrs.insert(lowered.spirv.words[idx + 2]);
@@ -3885,7 +3903,7 @@ fn dxil_sm66_resbind_ballot_extractval_structured_stride_mask_and_gs_per_vertex_
     }
     assert!(
         saw_imul,
-        "StructuredBuffer rawBufferLoad must emit OpIMul stride"
+        "StructuredBuffer rawBufferLoad must emit stride scaling (OpIMul or strength-reduced OpShiftLeftLogical)"
     );
     assert_eq!(
         ssbo_load_count, 1,
@@ -10718,6 +10736,145 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         ps_sm5_spv.spirv.words.len(),
         cs_sm5_spv.spirv.words.len()
     );
+}
+
+#[test]
+fn entry306_dxil_sm66_compute_mesh_amp_shader_derivatives() {
+    let build_deriv_module = |stage: ShaderStage, deriv_op: u32, deriv_name: &str| {
+        let mut module = parse_dxil_module(
+            &structured_array_bitcode(false),
+            Some((stage, 6, 6)),
+            &[],
+            &[],
+        )
+        .unwrap();
+        module.workgroup_size = [8, 8, 1];
+        module.resources.clear();
+        if stage == ShaderStage::Mesh {
+            module.ms_state = Some(DxilMsState {
+                max_vertex_count: 3,
+                max_primitive_count: 1,
+                output_topology: 2,
+                ..Default::default()
+            });
+        }
+        let f32_ty = module.types.len();
+        module.types.push(LlvmType::Float);
+        let f = module.entry_function.as_mut().unwrap();
+        let op_id = f.values.len();
+        f.values.push(LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(deriv_op as u64),
+            },
+        });
+        let arg_id = f.values.len();
+        f.values.push(LlvmValue {
+            ty: f32_ty,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: f32_ty,
+                val: LlvmConstant::FloatBits(1.0f32.to_bits()),
+            },
+        });
+        let res_id = f.values.len();
+        f.values.push(LlvmValue {
+            ty: f32_ty,
+            name: None,
+            kind: LlvmValueKind::Inst { ty: f32_ty },
+        });
+        f.blocks = vec![vec![
+            IrInstruction::Call {
+                res_id: Some(res_id),
+                ret_ty: f32_ty,
+                callee_id: 0,
+                callee_name: deriv_name.to_string(),
+                args: vec![op_id, arg_id],
+            },
+            IrInstruction::Ret { val: None },
+        ]];
+        module
+    };
+
+    for (stage, deriv_op, deriv_name, expected_spv_op) in [
+        (
+            ShaderStage::Compute,
+            DXOP_DERIV_COARSE_X,
+            "dx.op.derivCoarseX.f32",
+            OP_DPDX,
+        ),
+        (
+            ShaderStage::Compute,
+            DXOP_DERIV_FINE_Y,
+            "dx.op.derivFineY.f32",
+            OP_DPDY,
+        ),
+        (
+            ShaderStage::Mesh,
+            DXOP_DERIV_FINE_X,
+            "dx.op.derivFineX.f32",
+            OP_DPDX,
+        ),
+        (
+            ShaderStage::Amplification,
+            DXOP_DERIV_COARSE_Y,
+            "dx.op.derivCoarseY.f32",
+            OP_DPDY,
+        ),
+    ] {
+        let module = build_deriv_module(stage, deriv_op, deriv_name);
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(module.entry_function.as_ref().unwrap())
+            .expect("lower compute/mesh/amp deriv shader");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("validate compute/mesh/amp deriv SPIR-V");
+        let insts = decode_spv_insts(&words);
+        let expected_ext = encode_spv_str("SPV_KHR_compute_shader_derivatives");
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == OP_EXTENSION && a.as_slice() == expected_ext.as_slice()),
+            "{stage:?} must emit OpExtension SPV_KHR_compute_shader_derivatives"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == OP_CAPABILITY && a.first() == Some(&5288)),
+            "{stage:?} must emit OpCapability ComputeDerivativeGroupQuadsKHR (5288)"
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == OP_EXECUTION_MODE && a.get(1) == Some(&5289)),
+            "{stage:?} must emit OpExecutionMode DerivativeGroupQuadsKHR (5289)"
+        );
+        assert!(
+            insts.iter().any(|(op, _)| *op == expected_spv_op),
+            "{stage:?} must emit derivative op {expected_spv_op}"
+        );
+    }
+
+    // Fragment shader must NOT emit SPV_KHR_compute_shader_derivatives or DerivativeGroupQuadsKHR.
+    let ps_mod = build_deriv_module(
+        ShaderStage::Fragment,
+        DXOP_DERIV_COARSE_X,
+        "dx.op.derivCoarseX.f32",
+    );
+    let mut ps_ctx = DxilSpirvCtx::new(&ps_mod);
+    ps_ctx
+        .lower_function(ps_mod.entry_function.as_ref().unwrap())
+        .expect("lower fragment deriv shader");
+    let ps_words = ps_ctx.spv.finish();
+    validate_spirv(&ps_words).expect("validate fragment deriv SPIR-V");
+    let ps_insts = decode_spv_insts(&ps_words);
+    assert!(ps_insts
+        .iter()
+        .all(|(op, a)| !(*op == OP_CAPABILITY && a.first() == Some(&5288))));
+    assert!(ps_insts
+        .iter()
+        .all(|(op, a)| !(*op == OP_EXECUTION_MODE && a.get(1) == Some(&5289))));
 }
 
 include!("dxil_mesh_sm66_tests.rs");

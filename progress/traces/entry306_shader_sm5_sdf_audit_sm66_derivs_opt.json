@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "entry": 306,
+  "title": "SM5 DXBC UI/SDF/border semantics audit, DXIL SM 6.6 compute/mesh/task shader derivatives (SPV_KHR_compute_shader_derivatives), and spv_opt algebraic strength reduction with dead type/constant cleanup",
+  "branch": "entry306-shader-sm5-sdf-audit-sm66-derivs-opt",
+  "base_commit": "bd3d51f",
+  "scope": "crates/al-shader and progress/traces/entry306_shader_sm5_sdf_audit_sm66_derivs_opt.json only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "sm5_dxbc_semantics_audit": {
+      "files": [
+        "crates/al-shader/src/sm5_spirv.rs"
+      ],
+      "bugs_fixed": [
+        "write_back_src_lane_cache: skipped writing back ConstantBuffer lanes when op.rel_index.is_some() so dynamic cb[r0.x + N] loads never poison cached static cb[N] entries in the same basic block",
+        "eval_bool_cond: applied float abs/negate source modifiers before bitwise non-zero/zero comparison on if/breakc/continuec/discard_z/discard_nz/retc conditions instead of silently dropping them",
+        "Sm5Opcode::Movc: applied float abs/negate source modifiers on condition operands without writing the modified value back into the source register cache"
+      ],
+      "audited_and_confirmed_exact": [
+        "lt/ge/eq/ne/ilt/ige/ieq/ine/ult/uge (ordered vs unordered NaN rules and 0xFFFFFFFF vs 0 mask conversion on flush/U32Raw resolve)",
+        "and/or/xor/not on bool-typed comparison masks and mixed bool/constant masks",
+        "saturate modifier on add/mul/mad/dp2/dp3/dp4/mov/movc via GLSL NClamp (NaN-safe 0.0 flush)",
+        "round_ne/round_ni/round_pi/round_z mapped to GLSL RoundEven/Floor/Ceil/Trunc",
+        "ld_structured/store_structured byte-offset handling (both vec4 16B-aligned and scalar u32 fallback paths)",
+        "dcl_immediateConstantBuffer (CustomData class 3) storage and dynamic/static indexing",
+        "discard_z/discard_nz bitwise zero/non-zero test bit (token bit 18)"
+      ]
+    },
+    "dxil_sm66_compute_shader_derivatives": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/spirv.rs",
+        "crates/al-shader/src/dxil_tests.rs"
+      ],
+      "details": [
+        "Added CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR (5288) and EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR (5289) in dxil.rs",
+        "Pre-scanned DXOP_DERIV_COARSE_X/COARSE_Y/FINE_X/FINE_Y calls in Compute, Mesh, and Amplification shaders and emitted OpExtension \"SPV_KHR_compute_shader_derivatives\", OpCapability ComputeDerivativeGroupQuadsKHR, and OpExecutionMode <entry> DerivativeGroupQuadsKHR (without affecting Fragment shaders)",
+        "Hardened spirv::validate_spirv with OP_DPDX..OP_FWIDTH_COARSE, CAP_DERIVATIVE_CONTROL (49), CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR (5288), CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR (5350), EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR (5289), and EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR (5290) checks: requiring extension+cap+mode on GLCompute/MeshEXT/TaskEXT, rejecting conflicting Quads+Linear modes, rejecting derivatives on unsupported stages, rejecting DerivativeGroup modes outside compute/mesh/task, and requiring DerivativeControl for Fine/Coarse opcodes"
+      ]
+    },
+    "spv_opt_strength_reduction_and_dead_type_const_cleanup": {
+      "files": [
+        "crates/al-shader/src/spv_opt.rs",
+        "crates/al-shader/src/dxil_tests.rs"
+      ],
+      "details": [
+        "Added SpvOptStats::strength_reductions and SpvOptStats::dead_types_consts_removed metrics",
+        "Added 32-bit scalar integer strength reductions: OpIMul by power-of-two (>= 2, commutative) -> OpShiftLeftLogical, OpUDiv by 1 -> identity and by power-of-two (>= 2) -> OpShiftRightLogical, OpUMod by 1 -> 0 and by power-of-two (>= 2) -> OpBitwiseAnd",
+        "Added IEEE-754-safe OpFMul by 2.0 -> OpFAdd(x, x) (exact under round-to-nearest-even for all values including +/-0, Inf, NaN) and tracked existing OpFMul by -1.0 -> OpFNegate under strength_reductions",
+        "Verified redundant OpBitcast to same type -> identity stays intact",
+        "Extended compact_module to run iterative backward reachability over droppable OpType*/OpConstant*/OpUndef declarations (automatically pruning dead types, dead array length constants, and decorations/names targeting them)",
+        "Fixed compact_module rw_res to rewrite ops[0] result IDs for OP_TYPE_RAY_QUERY_KHR and OP_TYPE_ACCELERATION_STRUCTURE_KHR so dead-type removal cannot leave duplicate compacted result IDs in RT shaders",
+        "Updated two dxil_tests assertions (dxil_structured_array_reflects_and_loads_each_member and dxil_sm66_resbind_ballot_extractval_structured_stride_mask_and_gs_per_vertex_block) to recognize strength-reduced OpShiftLeftLogical/OpShiftRightLogical stride and length operations"
+      ]
+    }
+  },
+  "optimizer_metrics": {
+    "dxil_pixel_shader": {
+      "insts_before": 32,
+      "insts_after": 25,
+      "reduction_pct": 21.9,
+      "peephole_folds": 5,
+      "strength_reductions": 0,
+      "gvn_cse_eliminated": 1,
+      "local_loads_forwarded": 0,
+      "dce_eliminated": 1,
+      "dead_types_consts_removed": 12
+    },
+    "dxil_compute_shader": {
+      "insts_before": 53,
+      "insts_after": 34,
+      "reduction_pct": 35.8,
+      "peephole_folds": 7,
+      "strength_reductions": 1,
+      "gvn_cse_eliminated": 2,
+      "local_loads_forwarded": 0,
+      "dce_eliminated": 9,
+      "dead_types_consts_removed": 20
+    },
+    "sm5_hlsl_pixel_shader_opt_words_before": 337,
+    "sm5_hlsl_pixel_shader_opt_words_after": 267,
+    "sm5_hlsl_compute_shader_opt_words_before": 238,
+    "sm5_hlsl_compute_shader_opt_words_after": 158,
+    "strength_reduction_unit_test": {
+      "insts_before": 16,
+      "insts_after": 14,
+      "peephole_folds": 8,
+      "strength_reductions": 6,
+      "dce_eliminated": 1,
+      "dead_types_consts_removed": 11
+    }
+  },
+  "new_tests": [
+    "sm5_spirv::tests::entry306_sm5_cb_rel_index_cache_and_cond_modifiers",
+    "spirv::tests::entry306_validate_spirv_compute_shader_derivatives",
+    "dxil::tests::entry306_dxil_sm66_compute_mesh_amp_shader_derivatives",
+    "spv_opt::tests::entry306_strength_reductions_and_dead_type_const_cleanup"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "fmt_check": "PASS",
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 249,
+      "fuzz_integration_tests_passed": 11,
+      "unit_wall_seconds": 0.03,
+      "fuzz_wall_seconds": 0.90
+    }
+  }
+}

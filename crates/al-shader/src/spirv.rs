@@ -179,6 +179,16 @@ const OP_GROUP_NON_UNIFORM_QUAD_BROADCAST: u16 = 365;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformQuadSwap (opcode 366)
 const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 
+const OP_DPDX: u16 = 207;
+const OP_DPDY: u16 = 208;
+const OP_FWIDTH: u16 = 209;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
+const OP_FWIDTH_FINE: u16 = 212;
+const OP_DPDX_COARSE: u16 = 213;
+const OP_DPDY_COARSE: u16 = 214;
+const OP_FWIDTH_COARSE: u16 = 215;
+
 // SPV_KHR_ray_tracing / SPV_KHR_ray_query opcodes
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 const OP_TRACE_RAY_KHR: u16 = 4445;
@@ -226,6 +236,7 @@ const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_MIN_LOD: u32 = 42;
+const CAP_DERIVATIVE_CONTROL: u32 = 49;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -237,6 +248,8 @@ const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
+const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
+const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5350;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
@@ -281,6 +294,8 @@ const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
+const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
+const EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5290;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const DEC_BLOCK: u32 = 2;
@@ -2978,6 +2993,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_int64_cap = false;
     let mut has_int64_atomics_cap = false;
     let mut has_min_lod_cap = false;
+    let mut has_derivative_control_cap = false;
+    let mut has_compute_deriv_quads_cap = false;
+    let mut has_compute_deriv_linear_cap = false;
+    let mut has_compute_deriv_ext = false;
+    let mut has_deriv_group_quads_mode = false;
+    let mut has_deriv_group_linear_mode = false;
+    let mut uses_deriv_ops = false;
+    let mut uses_deriv_control_ops = false;
     let mut has_ssbo_16bit_cap = false;
     let mut has_ubo_ssbo_16bit_cap = false;
     let mut has_16bit_storage_ext = false;
@@ -3102,6 +3125,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_int64_atomics_cap = true;
                     } else if cap == CAP_MIN_LOD {
                         has_min_lod_cap = true;
+                    } else if cap == CAP_DERIVATIVE_CONTROL {
+                        has_derivative_control_cap = true;
+                    } else if cap == CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR {
+                        has_compute_deriv_quads_cap = true;
+                    } else if cap == CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR {
+                        has_compute_deriv_linear_cap = true;
                     } else if cap == CAP_STORAGE_BUFFER_16BIT_ACCESS {
                         has_ssbo_16bit_cap = true;
                     } else if cap == CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS {
@@ -3168,6 +3197,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_desc_indexing_ext = true;
                 } else if ops == encode_spirv_string("SPV_KHR_16bit_storage").as_slice() {
                     has_16bit_storage_ext = true;
+                } else if ops == encode_spirv_string("SPV_KHR_compute_shader_derivatives").as_slice()
+                {
+                    has_compute_deriv_ext = true;
                 }
             }
             OP_DECORATE => {
@@ -3358,7 +3390,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     )
                 ) {
                     has_mesh_output_topology = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR) {
+                    has_deriv_group_quads_mode = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR) {
+                    has_deriv_group_linear_mode = true;
                 }
+            }
+            OP_DPDX | OP_DPDY | OP_FWIDTH => {
+                uses_deriv_ops = true;
+            }
+            OP_DPDX_FINE | OP_DPDY_FINE | OP_FWIDTH_FINE | OP_DPDX_COARSE | OP_DPDY_COARSE
+            | OP_FWIDTH_COARSE => {
+                uses_deriv_ops = true;
+                uses_deriv_control_ops = true;
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
@@ -4282,6 +4326,87 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "Image operand MinLod (0x80) requires OpCapability MinLod",
         ));
+    }
+    if (has_compute_deriv_quads_cap || has_compute_deriv_linear_cap) && !has_compute_deriv_ext {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "ComputeDerivativeGroupQuadsKHR/LinearKHR requires OpExtension \"SPV_KHR_compute_shader_derivatives\"",
+        ));
+    }
+    if has_deriv_group_quads_mode && has_deriv_group_linear_mode {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Entry point cannot declare both DerivativeGroupQuadsKHR and DerivativeGroupLinearKHR",
+        ));
+    }
+    if has_deriv_group_quads_mode {
+        if !has_compute_deriv_ext || !has_compute_deriv_quads_cap {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpExecutionMode DerivativeGroupQuadsKHR requires SPV_KHR_compute_shader_derivatives and OpCapability ComputeDerivativeGroupQuadsKHR",
+            ));
+        }
+        if has_entry_point
+            && !matches!(
+                execution_model,
+                EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+            )
+        {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpExecutionMode DerivativeGroupQuadsKHR is only valid for GLCompute, MeshEXT, or TaskEXT",
+            ));
+        }
+    }
+    if has_deriv_group_linear_mode {
+        if !has_compute_deriv_ext || !has_compute_deriv_linear_cap {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpExecutionMode DerivativeGroupLinearKHR requires SPV_KHR_compute_shader_derivatives and OpCapability ComputeDerivativeGroupLinearKHR",
+            ));
+        }
+        if has_entry_point
+            && !matches!(
+                execution_model,
+                EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+            )
+        {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpExecutionMode DerivativeGroupLinearKHR is only valid for GLCompute, MeshEXT, or TaskEXT",
+            ));
+        }
+    }
+    if uses_deriv_control_ops && !has_derivative_control_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Fine/Coarse derivative opcodes require OpCapability DerivativeControl",
+        ));
+    }
+    if uses_deriv_ops && has_entry_point {
+        if execution_model == EXEC_MODEL_FRAGMENT {
+            // Fragment shaders support derivatives natively.
+        } else if matches!(
+            execution_model,
+            EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+        ) {
+            let valid_quads =
+                has_compute_deriv_ext && has_compute_deriv_quads_cap && has_deriv_group_quads_mode;
+            let valid_linear = has_compute_deriv_ext
+                && has_compute_deriv_linear_cap
+                && has_deriv_group_linear_mode;
+            if !valid_quads && !valid_linear {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    "Derivative instructions in GLCompute/MeshEXT/TaskEXT require SPV_KHR_compute_shader_derivatives, ComputeDerivativeGroupQuadsKHR (or LinearKHR), and matching DerivativeGroup execution mode",
+                ));
+            }
+        } else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("Derivative instructions are invalid in execution model {execution_model}"),
+            ));
+        }
     }
     if has_int64_atomics_cap && !has_int64_cap {
         return Err(AlError::parse(
@@ -10270,5 +10395,157 @@ mod tests {
         .unwrap_err()
         .message()
         .contains("requires 6 operands"));
+    }
+
+    #[test]
+    fn entry306_validate_spirv_compute_shader_derivatives() {
+        let build =
+            |exts: &[&str], caps: &[u32], exec_model: u32, exec_modes: &[u32], deriv_op: u16| {
+                let mut sw = SpirvWriter::new();
+                for &cap in caps {
+                    sw.emit(OP_CAPABILITY, &[cap]);
+                }
+                for &ext in exts {
+                    sw.emit(OP_EXTENSION, &encode_spirv_string(ext));
+                }
+                sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+                let t_void = sw.alloc_id();
+                let t_fn = sw.alloc_id();
+                let t_f32 = sw.alloc_id();
+                let c_zero = sw.alloc_id();
+                let fn_id = sw.alloc_id();
+                let lbl = sw.alloc_id();
+                let res = sw.alloc_id();
+                let mut ep = vec![exec_model, fn_id];
+                ep.extend_from_slice(&encode_spirv_string("main"));
+                sw.emit(OP_ENTRY_POINT, &ep);
+                if matches!(
+                    exec_model,
+                    EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+                ) {
+                    sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 8, 8, 1]);
+                } else if exec_model == EXEC_MODEL_FRAGMENT {
+                    sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT]);
+                }
+                if exec_model == EXEC_MODEL_MESH_EXT {
+                    sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_OUTPUT_VERTICES, 3]);
+                    sw.emit(
+                        OP_EXECUTION_MODE,
+                        &[fn_id, EXEC_MODE_OUTPUT_PRIMITIVES_EXT, 1],
+                    );
+                    sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_OUTPUT_TRIANGLES_EXT]);
+                }
+                for &mode in exec_modes {
+                    sw.emit(OP_EXECUTION_MODE, &[fn_id, mode]);
+                }
+                sw.emit(OP_TYPE_VOID, &[t_void]);
+                sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+                sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+                sw.emit(OP_CONSTANT, &[t_f32, c_zero, 0]);
+                sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+                sw.emit(OP_LABEL, &[lbl]);
+                sw.emit(deriv_op, &[t_f32, res, c_zero]);
+                sw.emit(OP_RETURN, &[]);
+                sw.emit(OP_FUNCTION_END, &[]);
+                let mut out = vec![SPIRV_MAGIC, 0x0001_0500, 0, sw.next_id, 0];
+                out.extend_from_slice(&sw.words);
+                out
+            };
+
+        // Valid compute, mesh, and task shaders with SPV_KHR_compute_shader_derivatives.
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives"],
+            &[CAP_SHADER, CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR],
+            EXEC_MODEL_GL_COMPUTE,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDX,
+        ))
+        .is_ok());
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives", "SPV_EXT_mesh_shader"],
+            &[
+                CAP_SHADER,
+                CAP_MESH_SHADING_EXT,
+                CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR,
+            ],
+            EXEC_MODEL_MESH_EXT,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDY,
+        ))
+        .is_ok());
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives", "SPV_EXT_mesh_shader"],
+            &[
+                CAP_SHADER,
+                CAP_MESH_SHADING_EXT,
+                CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR,
+            ],
+            EXEC_MODEL_TASK_EXT,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDX,
+        ))
+        .is_ok());
+
+        // Reject missing extension.
+        assert!(validate_spirv(&build(
+            &[],
+            &[CAP_SHADER, CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR],
+            EXEC_MODEL_GL_COMPUTE,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDX,
+        ))
+        .is_err());
+
+        // Reject bare OpDPdx in compute without extension/capability/execution mode.
+        assert!(validate_spirv(&build(
+            &[],
+            &[CAP_SHADER],
+            EXEC_MODEL_GL_COMPUTE,
+            &[],
+            OP_DPDX,
+        ))
+        .is_err());
+
+        // Reject OpDPdx in Vertex shader.
+        assert!(
+            validate_spirv(&build(&[], &[CAP_SHADER], EXEC_MODEL_VERTEX, &[], OP_DPDX,)).is_err()
+        );
+
+        // Reject Fine/Coarse without DerivativeControl.
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives"],
+            &[CAP_SHADER, CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR],
+            EXEC_MODEL_GL_COMPUTE,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDX_FINE,
+        ))
+        .is_err());
+
+        // Reject conflicting Quads + Linear execution modes.
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives"],
+            &[
+                CAP_SHADER,
+                CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR,
+                CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR,
+            ],
+            EXEC_MODEL_GL_COMPUTE,
+            &[
+                EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR,
+                EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR,
+            ],
+            OP_DPDX,
+        ))
+        .is_err());
+
+        // Reject DerivativeGroupQuadsKHR on Fragment shader.
+        assert!(validate_spirv(&build(
+            &["SPV_KHR_compute_shader_derivatives"],
+            &[CAP_SHADER, CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR],
+            EXEC_MODEL_FRAGMENT,
+            &[EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+            OP_DPDX,
+        ))
+        .is_err());
     }
 }
