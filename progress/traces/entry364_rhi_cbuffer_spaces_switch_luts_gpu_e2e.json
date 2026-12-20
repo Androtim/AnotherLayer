@@ -1,0 +1,87 @@
+{
+  "entry": 364,
+  "milestone": "M12 / RHI Hardware Verification",
+  "title": "Add live Vulkan GPU E2E tests verifying Entry #362 HLSL ConstantBuffer<StructType>, multi-space register bindings, nested struct and matrix cbuffer packing, switch/do-while control flow, overloaded functions with out/inout parameters, and static const LUTs across RTX 4060 Ti and Mesa Lavapipe",
+  "branch": "entry364-rhi-cbuffer-spaces-switch-luts-gpu-e2e",
+  "base_commit": "debbf06",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry364_rhi_cbuffer_spaces_switch_luts_gpu_e2e.json"
+  ],
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry364_cbuffer_spaces_switch_luts_gpu_e2e.rs",
+    "shader_pipeline": "Pure-Rust HLSL (vs_5_1/ps_5_1/cs_5_1/cs_6_0) -> compile_hlsl_to_dxbc -> compile_dxbc_to_spirv -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv -> D3d12VkExecutor live draw/dispatch + readback",
+    "rhi_bugs_found": [],
+    "coverage": [
+      "SM 5.1 and SM 6.0 compute shaders (cs_5_1, cs_6_0) with ConstantBuffer<FrameParams> register(b0, space0), ConstantBuffer<MaterialParams> register(b0, space1), ConstantBuffer<LightParams>[3] register(b1, space2), and multi-space RWStructuredBuffer<float4> register(u0, space0) / register(u0, space1) verified via exact numeric readback across all threads.",
+      "Nested struct arrays and explicit/implicit row_major vs column_major float3x4, float4x3, and float4x4 cbuffer packing (including dynamic struct array indexing, dynamic matrix row indexing, transpose, and D3DCOMPILE_PACK_MATRIX_ROW_MAJOR size flip from 6 vec4s to 5 vec4s) verified against a Rust reference evaluator.",
+      "Complex HLSL control flow in cs_6_0: multi-label switch/case, intentional fallthrough into middle default and subsequent case, for-loop break inside switch default, nested switch with default first and trailing empty case, empty switch, high-bit uint hex case literal 0x80000000u, switch nested inside do-while with continue using the first_iter header guard, and nested do-while loops with continue and break verified via exact integer readback.",
+      "User-defined overloaded helper functions by arity, scalar/vector type, and struct type (confirming unused 2-arg overload referencing t1/s1 is pruned from emitted bindings) plus out/inout struct, vector, swizzle, and dynamically indexed local array parameters verified against a Rust reference evaluator.",
+      "static const lookup tables (float4 palette LUT with mixed constructor and brace initializers, unsized float4[] LUT, and int2 kernel offset LUT indexed dynamically per pixel/thread) drawn live via vs_5_1/ps_5_1 with multi-space cbuffers (b0 space0, b0 space1) to an RGBA8_UNORM render target plus cs_6_0 exact IEEE-754 bit-level readback.",
+      "Full Entry #362 multi-space graphics layout combining b0 space0, b0 space2, b1..b3 space3, Texture2D t0 space0 / t0 space2, and SamplerState s0 space0 (point) / s0 space2 (linear) drawn live to RGBA8_UNORM."
+    ],
+    "hardware_observations": [
+      "al-shader assigns unique high SPIR-V binding indices (1000, 2000, 3000, 4000, 5000, 6000) for space >= 1 declarations, and D3d12VkExecutor::build_layout_for_bindings_with_arrays triggers dense binding_remap for any binding >= 400 across both logical layout validation and SPIR-V rewriting.",
+      "Both NVIDIA GeForce RTX 4060 Ti and Mesa Lavapipe (llvmpipe LLVM 21.1.8, 256 bits) passed all 6/6 strict assertions identically with zero driver carve-outs.",
+      "No real hardware or RHI bugs were discovered in crates/al-rhi/ during live verification."
+    ],
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "capabilities": {
+        "descriptor_indexing": true,
+        "partially_bound": true,
+        "update_after_bind": true,
+        "runtime_descriptor_array": true
+      },
+      "results": {
+        "entry364_cbuffer_struct_multi_space_compute_gpu_e2e": "PASS",
+        "entry364_nested_struct_arrays_and_matrix_packing_gpu_e2e": "PASS",
+        "entry364_switch_fallthrough_dowhile_control_flow_gpu_e2e": "PASS",
+        "entry364_overloaded_functions_and_out_inout_params_gpu_e2e": "PASS",
+        "entry364_static_const_luts_graphics_rt_and_compute_gpu_e2e": "PASS",
+        "entry364_multi_space_graphics_tex_sampler_cb_array_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.92
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "capabilities": {
+        "descriptor_indexing": true,
+        "partially_bound": true,
+        "update_after_bind": true,
+        "runtime_descriptor_array": true
+      },
+      "results": {
+        "entry364_cbuffer_struct_multi_space_compute_gpu_e2e": "PASS",
+        "entry364_nested_struct_arrays_and_matrix_packing_gpu_e2e": "PASS",
+        "entry364_switch_fallthrough_dowhile_control_flow_gpu_e2e": "PASS",
+        "entry364_overloaded_functions_and_out_inout_params_gpu_e2e": "PASS",
+        "entry364_static_const_luts_graphics_rt_and_compute_gpu_e2e": "PASS",
+        "entry364_multi_space_graphics_tex_sampler_cb_array_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.33
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 34,
+      "passed": 430,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry364_test": {
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo test -p al-rhi --no-fail-fast",
+      "wsl cargo test -p al-rhi --test entry364_cbuffer_spaces_switch_luts_gpu_e2e -- --nocapture"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry364_rhi_cbuffer_spaces_switch_luts_gpu_e2e.json only)."
+  }
+}
