@@ -1,18 +1,33 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-19T18:30:00Z",
+  "updated_at": "2026-12-20T00:40:00Z",
+  "default_channel": "alpha",
   "latest": {
     "core": {
       "version": "Build 3",
       "tag": "build-3",
       "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
-      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep is underway on main (HEAD 4779555)."
+      "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity. Build 4 prep on main has reached 18 verified GPUs, 87 live Linux Win64 desktop GUI apps (including Zed GPUI), pure-Rust D3D11 + DirectComposition, and live DXR ray-tracing pipelines."
     },
     "launcher": {
-      "version": "0.1.4-alpha.1",
-      "tag": "v0.1.4-alpha.1",
-      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.4-alpha.1",
-      "notes": "Adds latest Build 3 & Launcher v0.1.4 polish, live stdout/stderr launch logs, Run App working-directory support, 1-click SHA-256 installs, and dynamic catalog sync across 15 verified GPUs."
+      "version": "0.1.6-alpha.1",
+      "tag": "v0.1.6-alpha.1",
+      "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
+      "notes": "Fixes GitHub API 403 rate-limit errors by resolving releases via direct CDN SHA256SUMS.txt, plus 1-click SHA-256 self-updates, Release Channels (Auto/Stable/Beta/Alpha), per-preset benchmark reports, and selective .zip report bundle export.",
+      "assets": {
+        "windows": {
+          "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_x64-setup.exe",
+          "sha256": "9600308c778a884ca9c4e05a9d6d47c56adfef5308214521cfece95f42cb1f3e"
+        },
+        "linux_appimage": {
+          "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_amd64.AppImage",
+          "sha256": "9895315972a54f167a60bdd8e47c219843c062be6d1481cd05ea7e3a684bc4e8"
+        },
+        "linux_deb": {
+          "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_amd64.deb",
+          "sha256": "7b3f13604130ce05125dfde5b1be748109038846fa63d74c68c8a986b0e26158"
+        }
+      }
     },
     "layerbench": {
       "version": "0.4.1",
@@ -20,18 +35,55 @@
       "release_url": "https://github.com/Androtim/LayerBench/releases/tag/v0.4.1"
     }
   },
+  "channels": {
+    "stable": null,
+    "beta": null,
+    "alpha": {
+      "core": {
+        "version": "Build 3",
+        "tag": "build-3",
+        "release_url": "https://github.com/Androtim/AnotherLayer/releases/tag/build-3",
+        "notes": "Public Alpha Build 3: M14 complete, bit-exact H.264 High, Opus, lossy WebP, Linux keyboard & 3D parity."
+      },
+      "launcher": {
+        "version": "0.1.6-alpha.1",
+        "tag": "v0.1.6-alpha.1",
+        "release_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
+        "notes": "Direct CDN installs (zero GitHub API 403 rate limits), 1-click SHA-256 self-updates, Release Channels, per-preset benchmark reports, and selective .zip report bundles.",
+        "assets": {
+          "windows": {
+            "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_x64-setup.exe",
+            "sha256": "9600308c778a884ca9c4e05a9d6d47c56adfef5308214521cfece95f42cb1f3e"
+          },
+          "linux_appimage": {
+            "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_amd64.AppImage",
+            "sha256": "9895315972a54f167a60bdd8e47c219843c062be6d1481cd05ea7e3a684bc4e8"
+          },
+          "linux_deb": {
+            "url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/download/v0.1.6-alpha.1/AnotherLayer.Launcher_0.1.6_amd64.deb",
+            "sha256": "7b3f13604130ce05125dfde5b1be748109038846fa63d74c68c8a986b0e26158"
+          }
+        }
+      },
+      "layerbench": {
+        "version": "0.4.1",
+        "tag": "v0.4.1",
+        "release_url": "https://github.com/Androtim/LayerBench/releases/tag/v0.4.1"
+      }
+    }
+  },
   "banners": [
     {
-      "id": "build3-launcher-v014-15gpus-2026-12",
+      "id": "launcher-v016-upgrade-2026-12",
       "enabled": true,
       "severity": "info",
-      "title": "Build 3 & Launcher v0.1.4 Out Now · 15 Verified GPUs",
-      "message": "Tested across 15 verified GPUs from NVIDIA, AMD, and Intel Arc! Build 3 is the current public alpha while Build 4 prep advances with 1,090 live Linux Win64 CLI tools, 21 desktop GUI apps, 10-bit P010 codecs + HDR10 tone-mapping, and 68 merged community PRs.",
-      "cta_label": "Launcher v0.1.4 Release",
-      "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.4-alpha.1",
+      "title": "Launcher v0.1.6 Out Now",
+      "message": "Update to v0.1.6 for direct CDN installs (fixes GitHub API 403 errors), 1-click self-updates, Release Channels, and selective .zip report bundles.",
+      "cta_label": "Get Launcher v0.1.6",
+      "cta_url": "https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1",
       "dismissible": true,
       "min_launcher_version": null,
-      "max_launcher_version": null,
+      "max_launcher_version": "0.1.5",
       "expires_at": null
     }
   ],
