@@ -13,7 +13,8 @@ use crate::dxbc::{DxbcBindingKind, DxbcSpirvBinding};
 use crate::ir::ShaderStage;
 use crate::sm5_spirv::{
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
-    spirv_binding_for_uav_counter,
+    spirv_binding_for_uav_counter, MSAA_STANDARD_POS_16, MSAA_STANDARD_POS_2, MSAA_STANDARD_POS_4,
+    MSAA_STANDARD_POS_8,
 };
 use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
 
@@ -81,6 +82,7 @@ const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
 const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
 const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
+const DEC_SPEC_ID: u32 = 1;
 const DEC_BLOCK: u32 = 2;
 const DEC_ROW_MAJOR: u32 = 4;
 const DEC_COL_MAJOR: u32 = 5;
@@ -184,6 +186,7 @@ const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_CONSTANT_NULL: u16 = 46;
+const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -1240,6 +1243,7 @@ struct Compiler<'a> {
     cur_sel_merge_lbl: u32,
     inline_ret_slot: Option<InlineRetCtx>,
     inline_depth: usize,
+    rt_sample_count_spec_id: Option<u32>,
 }
 
 fn err(file: &str, span: Span, code: &'static str, msg: impl Into<String>) -> HlslCompileError {
@@ -2020,6 +2024,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         cur_sel_merge_lbl: 0,
         inline_ret_slot: None,
         inline_depth: 0,
+        rt_sample_count_spec_id: None,
     };
 
     // Emit declared cbuffers and resources.
@@ -7563,6 +7568,90 @@ impl<'a> Compiler<'a> {
         Ok(Val { id, ty: ret_ty })
     }
 
+    fn get_or_alloc_rt_sample_count_spec_const(&mut self) -> u32 {
+        if let Some(id) = self.rt_sample_count_spec_id {
+            return id;
+        }
+        let id = self.spv.alloc();
+        push_inst(
+            &mut self.spv.types_globals,
+            OP_SPEC_CONSTANT,
+            &[self.spv.t_u32, id, 1],
+        );
+        self.spv.dec(id, DEC_SPEC_ID, &[0]);
+        self.rt_sample_count_spec_id = Some(id);
+        id
+    }
+
+    fn emit_standard_msaa_sample_pos(
+        &mut self,
+        sample_count_u: u32,
+        sample_idx_u: u32,
+    ) -> (u32, u32) {
+        let emit_table_lookup = |this: &mut Self, table: &[(i32, i32)]| -> (u32, u32) {
+            let mut cur_x = this.spv.const_f32(table[0].0 as f32 / 16.0);
+            let mut cur_y = this.spv.const_f32(table[0].1 as f32 / 16.0);
+            for (i, &(ix, iy)) in table.iter().enumerate().skip(1) {
+                let idx_c = this.spv.const_u32(i as u32);
+                let eq = this.spv.alloc();
+                push_inst(
+                    &mut this.fn_body,
+                    OP_I_EQUAL,
+                    &[this.spv.t_bool, eq, sample_idx_u, idx_c],
+                );
+                let tx = this.spv.const_f32(ix as f32 / 16.0);
+                let ty = this.spv.const_f32(iy as f32 / 16.0);
+                let nx = this.spv.alloc();
+                push_inst(
+                    &mut this.fn_body,
+                    OP_SELECT,
+                    &[this.spv.t_f32, nx, eq, tx, cur_x],
+                );
+                let ny = this.spv.alloc();
+                push_inst(
+                    &mut this.fn_body,
+                    OP_SELECT,
+                    &[this.spv.t_f32, ny, eq, ty, cur_y],
+                );
+                cur_x = nx;
+                cur_y = ny;
+            }
+            (cur_x, cur_y)
+        };
+        let mut out_x = self.spv.const_f32(0.0);
+        let mut out_y = self.spv.const_f32(0.0);
+        for (cnt, table) in [
+            (2u32, MSAA_STANDARD_POS_2),
+            (4, MSAA_STANDARD_POS_4),
+            (8, MSAA_STANDARD_POS_8),
+            (16, MSAA_STANDARD_POS_16),
+        ] {
+            let (tx, ty) = emit_table_lookup(self, table);
+            let cnt_c = self.spv.const_u32(cnt);
+            let is_cnt = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_EQUAL,
+                &[self.spv.t_bool, is_cnt, sample_count_u, cnt_c],
+            );
+            let nx = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_f32, nx, is_cnt, tx, out_x],
+            );
+            let ny = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_f32, ny, is_cnt, ty, out_y],
+            );
+            out_x = nx;
+            out_y = ny;
+        }
+        (out_x, out_y)
+    }
+
     fn emit_call(
         &mut self,
         name: &str,
@@ -7574,6 +7663,54 @@ impl<'a> Compiler<'a> {
             ty: Ty::Scalar(ScalarTy::Void),
         };
         match name {
+            "GetRenderTargetSampleCount" => {
+                if !args.is_empty() {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "GetRenderTargetSampleCount expects 0 arguments",
+                    ));
+                }
+                let rt_sc = self.get_or_alloc_rt_sample_count_spec_const();
+                Ok(Val {
+                    id: rt_sc,
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                })
+            }
+            "GetRenderTargetSamplePosition" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "GetRenderTargetSamplePosition expects 1 argument (sampleIndex)",
+                    ));
+                }
+                let sv = self.emit_expr(&args[0])?;
+                let su = self.coerce_val(sv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let rt_sc = self.get_or_alloc_rt_sample_count_spec_const();
+                let (px, py) = self.emit_standard_msaa_sample_pos(rt_sc, su.id);
+                let t_v2f = self.spv.t_vec(self.spv.t_f32, 2);
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[t_v2f, out, px, py],
+                );
+                Ok(Val {
+                    id: out,
+                    ty: Ty::Vec(ScalarTy::Float, 2),
+                })
+            }
+            "EvaluateAttributeAtCentroid"
+            | "EvaluateAttributeAtSample"
+            | "EvaluateAttributeSnapped" => Err(err(
+                self.source_name,
+                span,
+                "X3500",
+                format!("`{name}` is only valid in pixel shaders (requires InterpolationFunction)"),
+            )),
             // Mesh Shader intrinsic
             "SetMeshOutputCounts" => {
                 if self.stage != ShaderStage::Mesh {
@@ -11588,6 +11725,41 @@ impl<'a> Compiler<'a> {
                                     }
                                 }
                                 return Ok(void_val);
+                            }
+                            "GetSamplePosition" if ms == 1 => {
+                                if args.len() != 1 {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        "GetSamplePosition expects 1 argument (sampleIndex)",
+                                    ));
+                                }
+                                self.spv.caps.insert(CAP_IMAGE_QUERY);
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let sample_count_u = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_IMAGE_QUERY_SAMPLES,
+                                    &[self.spv.t_u32, sample_count_u, img_v],
+                                );
+                                let sv = self.emit_expr(&args[0])?;
+                                let su =
+                                    self.coerce_val(sv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                                let (px, py) =
+                                    self.emit_standard_msaa_sample_pos(sample_count_u, su.id);
+                                let t_v2f = self.spv.t_vec(self.spv.t_f32, 2);
+                                let out = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_CONSTRUCT,
+                                    &[t_v2f, out, px, py],
+                                );
+                                return Ok(Val {
+                                    id: out,
+                                    ty: Ty::Vec(ScalarTy::Float, 2),
+                                });
                             }
                             _ => {}
                         }

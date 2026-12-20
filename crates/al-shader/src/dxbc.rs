@@ -142,6 +142,10 @@ const SM5_OP_DCL_GLOBAL_FLAGS: u16 = 0x6A;
 pub(crate) const SM5_OP_LOD: u16 = 0x6C;
 pub(crate) const SM5_OP_GATHER4: u16 = 0x6D;
 pub(crate) const SM5_OP_SAMPLE_POS: u16 = 0x6E;
+pub(crate) const SM5_OP_SAMPLE_INFO: u16 = 0x6F;
+/// Internal opcode control bit (bit 14) on `sample*`/`sparse_sample*` marking a trailing
+/// scalar float `min_lod` clamp operand (unused in standard D3D10/D3D11 sample opcode tokens).
+pub(crate) const SM5_SAMPLE_CTRL_MIN_LOD: u32 = 1 << 14;
 const SM5_OP_HS_DECLS: u16 = 0x71;
 const SM5_OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
 const SM5_OP_HS_FORK_PHASE: u16 = 0x73;
@@ -377,6 +381,7 @@ const REG_IMMEDIATE_CONSTANT_BUFFER: u8 = 9;
 const REG_INPUT_PRIMITIVE_ID: u8 = 11;
 const REG_OUTPUT_DEPTH: u8 = 12;
 const REG_NULL: u8 = 13;
+const REG_RASTERIZER: u8 = 14;
 const REG_OUTPUT_COVERAGE_MASK: u8 = 15;
 const REG_OUTPUT_CONTROL_POINT_ID: u8 = 22;
 const REG_INPUT_FORK_INSTANCE_ID: u8 = 23;
@@ -579,6 +584,7 @@ pub enum Sm5RegType {
     InputCoverageMask,
     OutputStencilRef,
     Null,
+    Rasterizer,
     OutputControlPointId,
     InputForkInstanceId,
     InputJoinInstanceId,
@@ -616,6 +622,7 @@ impl Sm5RegType {
             REG_INPUT_COVERAGE_MASK => Self::InputCoverageMask,
             REG_OUTPUT_STENCIL_REF => Self::OutputStencilRef,
             REG_NULL => Self::Null,
+            REG_RASTERIZER => Self::Rasterizer,
             REG_OUTPUT_CONTROL_POINT_ID => Self::OutputControlPointId,
             REG_INPUT_FORK_INSTANCE_ID => Self::InputForkInstanceId,
             REG_INPUT_JOIN_INSTANCE_ID => Self::InputJoinInstanceId,
@@ -794,6 +801,7 @@ pub enum Sm5Opcode {
     Gather4Po,
     Gather4PoC,
     SamplePos,
+    SampleInfo,
     Lod,
     Resinfo,
     Bufinfo,
@@ -1011,6 +1019,19 @@ pub struct Sm5Instruction {
     pub raw_words: Vec<u32>,
     pub operands: Vec<Sm5Operand>,
     pub scalar_args: Vec<u32>,
+}
+
+impl Sm5Instruction {
+    /// Returns the trailing optional scalar float `min_lod` clamp operand when signaled
+    /// by `SM5_SAMPLE_CTRL_MIN_LOD` on `sample*`/`sparse_sample*` instructions.
+    pub(crate) fn sample_min_lod_operand(&self, base_operands: usize) -> Option<&Sm5Operand> {
+        let tok = self.raw_words.first().copied().unwrap_or(0);
+        if (tok & SM5_SAMPLE_CTRL_MIN_LOD) != 0 {
+            self.operands.get(base_operands)
+        } else {
+            None
+        }
+    }
 }
 
 /// Decoded `SHEX`/`SHDR` Shader Model 4.0/5.0/5.1 program.
@@ -1799,6 +1820,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_GATHER4_PO => Sm5Opcode::Gather4Po,
         SM5_OP_GATHER4_PO_C => Sm5Opcode::Gather4PoC,
         SM5_OP_SAMPLE_POS => Sm5Opcode::SamplePos,
+        SM5_OP_SAMPLE_INFO => Sm5Opcode::SampleInfo,
         SM5_OP_BUFINFO => Sm5Opcode::Bufinfo,
         SM5_OP_HS_DECLS => Sm5Opcode::HsDecls,
         SM5_OP_HS_CONTROL_POINT_PHASE => Sm5Opcode::HsControlPointPhase,

@@ -4117,7 +4117,7 @@ impl<'a> Lowerer<'a> {
                 pending_lanes: Vec::new(),
                 lane_pos: 0,
             };
-            let res = self.eval_init_from_cursor(ty, &mut cursor, expr.span);
+            let res = self.eval_init_from_cursor(ty, &mut cursor, false, expr.span);
             // Free any unused pending lane regs cleanly on both success and error.
             let mut freed = BTreeSet::new();
             for (r, _, _) in cursor.pending_lanes {
@@ -4137,10 +4137,13 @@ impl<'a> Lowerer<'a> {
         &mut self,
         ty: &Ty,
         cursor: &mut InitCursor<'_>,
+        allow_unwrap_nested: bool,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
-        // Check if next unconsumed item is a nested InitList matching a composite type directly.
-        if !cursor.has_pending_lanes() {
+        // Check if next unconsumed item is a nested InitList matching a composite child directly.
+        // Only allow unwrapping when invoked recursively for a child element/row/field; the
+        // top-level call from `eval_init` already stripped the outer braces of `ty`.
+        if allow_unwrap_nested && !cursor.has_pending_lanes() {
             if let Some(next_expr) = cursor.elems.get(cursor.idx) {
                 if let ExprKind::InitList(sub) = &next_expr.kind {
                     if !matches!(ty, Ty::Scalar(_)) {
@@ -4154,7 +4157,8 @@ impl<'a> Lowerer<'a> {
                             pending_lanes: Vec::new(),
                             lane_pos: 0,
                         };
-                        let res = self.eval_init_from_cursor(ty, &mut sub_cursor, next_expr.span);
+                        let res =
+                            self.eval_init_from_cursor(ty, &mut sub_cursor, false, next_expr.span);
                         let mut freed = BTreeSet::new();
                         for (r, _, _) in sub_cursor.pending_lanes {
                             if freed.insert(r) {
@@ -4253,7 +4257,7 @@ impl<'a> Lowerer<'a> {
                 let mut regs = Vec::with_capacity(usize::from(*rows));
                 let row_ty = Ty::Vec(*ts, *cols);
                 for _ in 0..*rows {
-                    let rv = self.eval_init_from_cursor(&row_ty, cursor, span)?;
+                    let rv = self.eval_init_from_cursor(&row_ty, cursor, true, span)?;
                     regs.extend_from_slice(&rv.regs);
                 }
                 Ok(Val {
@@ -4287,7 +4291,7 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     }
-                    let ev = self.eval_init_from_cursor(elem_ty, cursor, span)?;
+                    let ev = self.eval_init_from_cursor(elem_ty, cursor, true, span)?;
                     regs.extend_from_slice(&ev.regs);
                 }
                 Ok(Val {
@@ -4324,7 +4328,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         f.ty.clone()
                     };
-                    let fv = self.eval_init_from_cursor(&fty, cursor, span)?;
+                    let fv = self.eval_init_from_cursor(&fty, cursor, true, span)?;
                     regs.extend_from_slice(&fv.regs);
                 }
                 Ok(Val {
@@ -8074,6 +8078,13 @@ impl<'a> Lowerer<'a> {
                     | "WaveActiveAnyTrue"
                     | "CheckAccessFullyMapped" => Some(Ty::Scalar(ScalarTy::Bool)),
                     "WaveActiveBallot" => Some(Ty::Vec(ScalarTy::Uint, 4)),
+                    "GetRenderTargetSampleCount" => Some(Ty::Scalar(ScalarTy::Uint)),
+                    "GetRenderTargetSamplePosition" => Some(Ty::Vec(ScalarTy::Float, 2)),
+                    "EvaluateAttributeAtCentroid"
+                    | "EvaluateAttributeAtSample"
+                    | "EvaluateAttributeSnapped" => {
+                        args.first().and_then(|a| self.infer_expr_ty(a))
+                    }
                     "dot4add_u8packed" => Some(Ty::Scalar(ScalarTy::Uint)),
                     "dot4add_i8packed" => Some(Ty::Scalar(ScalarTy::Int)),
                     "unpack_s8s32" | "unpack_s8s16" => Some(Ty::Vec(ScalarTy::Int, 4)),

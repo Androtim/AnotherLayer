@@ -6,7 +6,7 @@ use super::sm5_emit::*;
 use super::HlslCompileError;
 use crate::dxbc::{
     SM5_OP_DABS, SM5_OP_DCEIL, SM5_OP_DFLOOR, SM5_OP_DFMA, SM5_OP_DFRAC, SM5_OP_DMAX, SM5_OP_DMIN,
-    SM5_OP_DRCP, SM5_OP_DSQRT, SM5_OP_DTRUNC,
+    SM5_OP_DRCP, SM5_OP_DSQRT, SM5_OP_DTRUNC, SM5_SAMPLE_CTRL_MIN_LOD,
 };
 
 fn emit_unary_f64_op(l: &mut Lowerer<'_>, op: u16, v: &Val) -> Val {
@@ -1311,9 +1311,55 @@ pub(crate) fn eval_builtin_call(
     span: Span,
 ) -> Result<Val, HlslCompileError> {
     match name {
+        "GetRenderTargetSampleCount" => {
+            expect_arg_count(l, name, args, 0, span)?;
+            let dst = l.alloc_temp();
+            // D3D10_1_SB_OPCODE_SAMPLE_INFO with bit 11 set encodes `_uint` return type.
+            l.sm5.emit_body_ext(
+                OP_SAMPLE_INFO,
+                1 << 11,
+                false,
+                false,
+                None,
+                &[Op::dst_r(dst, 0x1), Op::rasterizer()],
+            );
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Uint),
+                regs: vec![dst],
+            })
+        }
+        "GetRenderTargetSamplePosition" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let sv = l.eval_expr(&args[0])?;
+            let sample_idx = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+            l.free_val(&sv);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_SAMPLE_POS,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0x3),
+                    Op::rasterizer(),
+                    Op::src_r(sample_idx.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            l.free_val(&sample_idx);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 2),
+                regs: vec![dst],
+            })
+        }
         "EvaluateAttributeAtCentroid"
         | "EvaluateAttributeAtSample"
         | "EvaluateAttributeSnapped" => {
+            if l.target.stage != super::ShaderStageKind::Pixel {
+                return Err(l.err(
+                    span,
+                    "X3500",
+                    format!("`{name}` is only valid in pixel shaders"),
+                ));
+            }
             let expected_args = if name == "EvaluateAttributeAtCentroid" {
                 1
             } else {
@@ -5834,41 +5880,47 @@ fn emit_texture_sample(
         "Sample" => {
             let aoffimmi = parse_opt_offset(l, args.get(2))?;
             let clamp_idx = if off_comps > 0 { 3 } else { 2 };
-            if let Some(clamp_expr) = args.get(clamp_idx) {
+            let min_lod_val = if let Some(clamp_expr) = args.get(clamp_idx) {
                 let cv = l.eval_expr(clamp_expr)?;
                 let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
                 l.free_val(&cv);
-                l.free_val(&cf);
-            }
-            if let Some(sr) = status_reg {
-                l.sm5.emit_body_ext(
-                    OP_SPARSE_SAMPLE,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, 0xF),
-                        Op::dst_r(sr, 0x1),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                    ],
-                );
+                Some(cf)
             } else {
-                l.sm5.emit_body_ext(
-                    OP_SAMPLE,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, 0xF),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                    ],
-                );
+                None
+            };
+            let ctrl_bits = if min_lod_val.is_some() {
+                SM5_SAMPLE_CTRL_MIN_LOD
+            } else {
+                0
+            };
+            if let Some(sr) = status_reg {
+                let mut ops = vec![
+                    Op::dst_r(dst, 0xF),
+                    Op::dst_r(sr, 0x1),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(OP_SPARSE_SAMPLE, ctrl_bits, false, false, aoffimmi, &ops);
+            } else {
+                let mut ops = vec![
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(OP_SAMPLE, ctrl_bits, false, false, aoffimmi, &ops);
+            }
+            if let Some(cf) = &min_lod_val {
+                l.free_val(cf);
             }
         }
         "SampleGrad" => {
@@ -5930,45 +5982,51 @@ fn emit_texture_sample(
                 None
             };
             let clamp_idx = if off_comps > 0 { 5 } else { 4 };
-            if let Some(clamp_expr) = args.get(clamp_idx) {
+            let min_lod_val = if let Some(clamp_expr) = args.get(clamp_idx) {
                 let cv = l.eval_expr(clamp_expr)?;
                 let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
                 l.free_val(&cv);
-                l.free_val(&cf);
-            }
-            if let Some(sr) = status_reg {
-                l.sm5.emit_body_ext(
-                    OP_SPARSE_SAMPLE_D,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, 0xF),
-                        Op::dst_r(sr, 0x1),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                        Op::src_r(ddx_f.regs[0], grad_swz),
-                        Op::src_r(ddy_f.regs[0], grad_swz),
-                    ],
-                );
+                Some(cf)
             } else {
-                l.sm5.emit_body_ext(
-                    OP_SAMPLE_D,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, 0xF),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                        Op::src_r(ddx_f.regs[0], grad_swz),
-                        Op::src_r(ddy_f.regs[0], grad_swz),
-                    ],
-                );
+                None
+            };
+            let ctrl_bits = if min_lod_val.is_some() {
+                SM5_SAMPLE_CTRL_MIN_LOD
+            } else {
+                0
+            };
+            if let Some(sr) = status_reg {
+                let mut ops = vec![
+                    Op::dst_r(dst, 0xF),
+                    Op::dst_r(sr, 0x1),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(ddx_f.regs[0], grad_swz),
+                    Op::src_r(ddy_f.regs[0], grad_swz),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(OP_SPARSE_SAMPLE_D, ctrl_bits, false, false, aoffimmi, &ops);
+            } else {
+                let mut ops = vec![
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(ddx_f.regs[0], grad_swz),
+                    Op::src_r(ddy_f.regs[0], grad_swz),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(OP_SAMPLE_D, ctrl_bits, false, false, aoffimmi, &ops);
+            }
+            if let Some(cf) = &min_lod_val {
+                l.free_val(cf);
             }
             l.free_val(&ddx_f);
             l.free_val(&ddy_f);
@@ -5993,15 +6051,24 @@ fn emit_texture_sample(
             let f1 = l.cast_val(&third_v, &Ty::Scalar(ScalarTy::Float), span)?;
             l.free_val(&third_v);
             let aoffimmi = parse_opt_offset(l, args.get(3))?;
-            if matches!(method, "Sample" | "SampleBias") {
+            let min_lod_val = if matches!(method, "SampleBias" | "SampleCmp") {
                 let clamp_idx = if off_comps > 0 { 4 } else { 3 };
                 if let Some(clamp_expr) = args.get(clamp_idx) {
                     let cv = l.eval_expr(clamp_expr)?;
                     let cf = l.cast_val(&cv, &Ty::Scalar(ScalarTy::Float), clamp_expr.span)?;
                     l.free_val(&cv);
-                    l.free_val(&cf);
+                    Some(cf)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
+            let ctrl_bits = if min_lod_val.is_some() {
+                SM5_SAMPLE_CTRL_MIN_LOD
+            } else {
+                0
+            };
             let (op, mask) = match (method, status_reg.is_some()) {
                 ("SampleLevel", false) => (OP_SAMPLE_L, 0xF),
                 ("SampleLevel", true) => (OP_SPARSE_SAMPLE_L, 0xF),
@@ -6013,36 +6080,35 @@ fn emit_texture_sample(
                 (_, true) => (OP_SPARSE_SAMPLE_C_LZ, 0x1),
             };
             if let Some(sr) = status_reg {
-                l.sm5.emit_body_ext(
-                    op,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, mask),
-                        Op::dst_r(sr, 0x1),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                        Op::src_r(f1.regs[0], [0, 0, 0, 0]),
-                    ],
-                );
+                let mut ops = vec![
+                    Op::dst_r(dst, mask),
+                    Op::dst_r(sr, 0x1),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(f1.regs[0], [0, 0, 0, 0]),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(op, ctrl_bits, false, false, aoffimmi, &ops);
             } else {
-                l.sm5.emit_body_ext(
-                    op,
-                    0,
-                    false,
-                    false,
-                    aoffimmi,
-                    &[
-                        Op::dst_r(dst, mask),
-                        Op::src_r(uv.regs[0], coord_swz),
-                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                        Op::src_r(f1.regs[0], [0, 0, 0, 0]),
-                    ],
-                );
+                let mut ops = vec![
+                    Op::dst_r(dst, mask),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    Op::src_r(f1.regs[0], [0, 0, 0, 0]),
+                ];
+                if let Some(cf) = &min_lod_val {
+                    ops.push(Op::src_r(cf.regs[0], [0, 0, 0, 0]));
+                }
+                l.sm5
+                    .emit_body_ext(op, ctrl_bits, false, false, aoffimmi, &ops);
+            }
+            if let Some(cf) = &min_lod_val {
+                l.free_val(cf);
             }
             l.free_val(&f1);
             if let (Some(se), Some(sr)) = (status_expr, status_reg) {

@@ -51,6 +51,7 @@ const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_SPEC_CONSTANT: u16 = 50;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -253,6 +254,7 @@ const CAP_CLIP_DISTANCE: u32 = 32;
 const CAP_CULL_DISTANCE: u32 = 33;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
+const CAP_MIN_LOD: u32 = 42;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -330,6 +332,7 @@ const SC_WORKGROUP: u32 = 4;
 const SC_FUNCTION: u32 = 7;
 const SC_STORAGE_BUFFER: u32 = 12;
 
+const DEC_SPEC_ID: u32 = 1;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
@@ -392,6 +395,39 @@ const IMAGE_OPERAND_GRAD: u32 = 0x04;
 const IMAGE_OPERAND_CONST_OFFSET: u32 = 0x08;
 const IMAGE_OPERAND_OFFSET: u32 = 0x10;
 const IMAGE_OPERAND_SAMPLE: u32 = 0x40;
+const IMAGE_OPERAND_MIN_LOD: u32 = 0x80;
+
+/// Standard D3D11/D3D12 MSAA sample pattern offsets in `[-8, 7] / 16.0`.
+pub(crate) const MSAA_STANDARD_POS_2: &[(i32, i32)] = &[(4, 4), (-4, -4)];
+pub(crate) const MSAA_STANDARD_POS_4: &[(i32, i32)] = &[(-2, -6), (6, -2), (-6, 2), (2, 6)];
+pub(crate) const MSAA_STANDARD_POS_8: &[(i32, i32)] = &[
+    (1, -3),
+    (-1, 3),
+    (5, 1),
+    (-3, -5),
+    (-5, 5),
+    (-7, -1),
+    (3, 7),
+    (7, -7),
+];
+pub(crate) const MSAA_STANDARD_POS_16: &[(i32, i32)] = &[
+    (1, 1),
+    (-1, -3),
+    (-3, 2),
+    (4, -1),
+    (-5, -2),
+    (2, 5),
+    (5, 3),
+    (3, -5),
+    (-2, 6),
+    (0, -7),
+    (-4, -6),
+    (-6, 4),
+    (-8, 0),
+    (7, -4),
+    (6, 7),
+    (-7, -8),
+];
 
 /// Converts a DXBC `b#` slot index into its fixed Set 0 SPIR-V binding index.
 pub const fn spirv_binding_for_cbv(slot: u32) -> u32 {
@@ -586,6 +622,7 @@ struct ProgramDecls {
     uses_stencil_ref_out: bool,
     uses_sample_rate_shading: bool,
     uses_eval_ops: bool,
+    uses_min_lod: bool,
     uses_barycentrics: bool,
     uses_vertex_id: Option<(u32, u8)>,
     uses_instance_id: Option<(u32, u8)>,
@@ -740,6 +777,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_stencil_ref_out = false;
     let mut uses_sample_rate_shading = false;
     let mut uses_eval_ops = false;
+    let mut uses_min_lod = false;
     let mut uses_barycentrics = false;
     let mut uses_vertex_id = None;
     let mut uses_instance_id = None;
@@ -1256,6 +1294,35 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 {
                     uses_sampler_array = true;
                 }
+                let min_lod_base = match insn.opcode {
+                    Sm5Opcode::Sample => Some((4usize, stage == ShaderStage::Fragment)),
+                    Sm5Opcode::SampleB | Sm5Opcode::SampleC => {
+                        Some((5usize, stage == ShaderStage::Fragment))
+                    }
+                    Sm5Opcode::SampleD => Some((6usize, true)),
+                    _ => None,
+                };
+                if let Some((base_ops, emits_min_lod_op)) = min_lod_base {
+                    if emits_min_lod_op && insn.sample_min_lod_operand(base_ops).is_some() {
+                        uses_min_lod = true;
+                    }
+                }
+            }
+            Sm5Opcode::SparseSample
+            | Sm5Opcode::SparseSampleB
+            | Sm5Opcode::SparseSampleD
+            | Sm5Opcode::SparseSampleC => {
+                let min_lod_base = match insn.opcode {
+                    Sm5Opcode::SparseSample => (5usize, stage == ShaderStage::Fragment),
+                    Sm5Opcode::SparseSampleB | Sm5Opcode::SparseSampleC => {
+                        (6usize, stage == ShaderStage::Fragment)
+                    }
+                    Sm5Opcode::SparseSampleD => (7usize, true),
+                    _ => unreachable!(),
+                };
+                if min_lod_base.1 && insn.sample_min_lod_operand(min_lod_base.0).is_some() {
+                    uses_min_lod = true;
+                }
             }
             Sm5Opcode::DclInput | Sm5Opcode::DclInputPs => {
                 if let Some(op) = insn.operands.first() {
@@ -1435,8 +1502,15 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 }
             }
             Sm5Opcode::EvalCentroid | Sm5Opcode::EvalSampleIndex | Sm5Opcode::EvalSnapped => {
-                uses_eval_ops = true;
-                uses_sample_rate_shading = true;
+                if stage == ShaderStage::Fragment
+                    && insn
+                        .operands
+                        .get(1)
+                        .is_some_and(|op| op.reg_type == Sm5RegType::Input)
+                {
+                    uses_eval_ops = true;
+                    uses_sample_rate_shading = true;
+                }
             }
             Sm5Opcode::DclOutput => {
                 if let Some(op) = insn.operands.first() {
@@ -2132,6 +2206,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_stencil_ref_out,
         uses_sample_rate_shading,
         uses_eval_ops,
+        uses_min_lod,
         uses_barycentrics,
         uses_vertex_id,
         uses_instance_id,
@@ -2864,6 +2939,7 @@ struct LowerCtx<'a> {
     in_pos_var: Option<u32>,
     in_front_facing_var: Option<u32>,
     in_sample_id_var: Option<u32>,
+    rt_sample_count_spec_id: Option<u32>,
     in_sample_mask_var: Option<u32>,
     in_bary_var: Option<u32>,
     in_layer_var: Option<u32>,
@@ -2977,6 +3053,9 @@ impl<'a> LowerCtx<'a> {
         if decls.uses_int64_atomics {
             b.cap(CAP_INT64);
             b.cap(CAP_INT64_ATOMICS);
+        }
+        if decls.uses_min_lod {
+            b.cap(CAP_MIN_LOD);
         }
         if stage == ShaderStage::Fragment {
             if decls.uses_sample_rate_shading || decls.uses_eval_ops {
@@ -3113,6 +3192,7 @@ impl<'a> LowerCtx<'a> {
             in_pos_var: None,
             in_front_facing_var: None,
             in_sample_id_var: None,
+            rt_sample_count_spec_id: None,
             in_sample_mask_var: None,
             in_bary_var: None,
             in_layer_var: None,
@@ -9435,22 +9515,35 @@ impl<'a> LowerCtx<'a> {
 
                 let (swizzled, out_kind): ([u32; 4], RegValKind) = match insn.opcode {
                     Sm5Opcode::Sample => {
+                        let min_lod_id = match insn.sample_min_lod_operand(4) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let texel = if self.stage == ShaderStage::Fragment {
+                            let mut ops = vec![sampled_img, uv];
+                            let mut mask = 0u32;
+                            let mut tail = Vec::new();
                             if let Some(off_id) = const_off {
-                                self.emit(
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                    ret_vec4_ty,
-                                    &[sampled_img, uv, IMAGE_OPERAND_CONST_OFFSET, off_id],
-                                )
-                            } else {
-                                self.emit(
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                                    ret_vec4_ty,
-                                    &[sampled_img, uv],
-                                )
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                tail.push(off_id);
                             }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                tail.push(ml);
+                            }
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend_from_slice(&tail);
+                            }
+                            self.emit(OP_IMAGE_SAMPLE_IMPLICIT_LOD, ret_vec4_ty, &ops)
                         } else {
                             let f0 = self.const_f32_as_f32(0.0);
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[f0, ml])
+                            } else {
+                                f0
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
                                     OP_IMAGE_SAMPLE_EXPLICIT_LOD,
@@ -9459,7 +9552,7 @@ impl<'a> LowerCtx<'a> {
                                         sampled_img,
                                         uv,
                                         IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                        f0,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
@@ -9467,7 +9560,7 @@ impl<'a> LowerCtx<'a> {
                                 self.emit(
                                     OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                                     ret_vec4_ty,
-                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, f0],
+                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
                         };
@@ -9512,32 +9605,29 @@ impl<'a> LowerCtx<'a> {
                         let s_ddy = insn.operands.get(5).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sample_d missing ddy")
                         })?;
+                        let min_lod_id = match insn.sample_min_lod_operand(6) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let gc = decl.dim.grad_comps();
                         let g_mask = (1u8 << gc) - 1;
                         let ddx_c = self.eval_src_masked(s_ddx, RegValKind::F32, g_mask)?;
                         let ddy_c = self.eval_src_masked(s_ddy, RegValKind::F32, g_mask)?;
                         let dx = self.build_float_coord(gc, ddx_c);
                         let dy = self.build_float_coord(gc, ddy_c);
-                        let texel = if let Some(off_id) = const_off {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                ret_vec4_ty,
-                                &[
-                                    sampled_img,
-                                    uv,
-                                    IMAGE_OPERAND_GRAD | IMAGE_OPERAND_CONST_OFFSET,
-                                    dx,
-                                    dy,
-                                    off_id,
-                                ],
-                            )
-                        } else {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                ret_vec4_ty,
-                                &[sampled_img, uv, IMAGE_OPERAND_GRAD, dx, dy],
-                            )
-                        };
+                        let mut mask = IMAGE_OPERAND_GRAD;
+                        let mut ops = vec![sampled_img, uv, 0, dx, dy];
+                        if let Some(off_id) = const_off {
+                            mask |= IMAGE_OPERAND_CONST_OFFSET;
+                            ops.push(off_id);
+                        }
+                        if let Some(ml) = min_lod_id {
+                            self.b.cap(CAP_MIN_LOD);
+                            mask |= IMAGE_OPERAND_MIN_LOD;
+                            ops.push(ml);
+                        }
+                        ops[2] = mask;
+                        let texel = self.emit(OP_IMAGE_SAMPLE_EXPLICIT_LOD, ret_vec4_ty, &ops);
                         (
                             self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
                             decl.ret.reg_val_kind(),
@@ -9548,44 +9638,49 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sample_b missing bias")
                         })?;
                         let bias = self.eval_src_masked(s_bias, RegValKind::F32, 0x1)?[0];
+                        let min_lod_id = match insn.sample_min_lod_operand(5) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let texel = if self.stage == ShaderStage::Fragment {
+                            let mut mask = IMAGE_OPERAND_BIAS;
+                            let mut ops = vec![sampled_img, uv, 0, bias];
+                            if let Some(off_id) = const_off {
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                ops.push(off_id);
+                            }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                ops.push(ml);
+                            }
+                            ops[2] = mask;
+                            self.emit(OP_IMAGE_SAMPLE_IMPLICIT_LOD, ret_vec4_ty, &ops)
+                        } else {
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[bias, ml])
+                            } else {
+                                bias
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                                     ret_vec4_ty,
                                     &[
                                         sampled_img,
                                         uv,
-                                        IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET,
-                                        bias,
+                                        IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
                             } else {
                                 self.emit(
-                                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
                                     ret_vec4_ty,
-                                    &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
-                        } else if let Some(off_id) = const_off {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                ret_vec4_ty,
-                                &[
-                                    sampled_img,
-                                    uv,
-                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                    bias,
-                                    off_id,
-                                ],
-                            )
-                        } else {
-                            self.emit(
-                                OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                                ret_vec4_ty,
-                                &[sampled_img, uv, IMAGE_OPERAND_LOD, bias],
-                            )
                         };
                         (
                             self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask),
@@ -9597,22 +9692,35 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sample_c missing dref")
                         })?;
                         let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                        let min_lod_id = match insn.sample_min_lod_operand(5) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let d = if self.stage == ShaderStage::Fragment {
+                            let mut ops = vec![sampled_img, uv, dref];
+                            let mut mask = 0u32;
+                            let mut tail = Vec::new();
                             if let Some(off_id) = const_off {
-                                self.emit(
-                                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-                                    self.t_f32,
-                                    &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
-                                )
-                            } else {
-                                self.emit(
-                                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
-                                    self.t_f32,
-                                    &[sampled_img, uv, dref],
-                                )
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                tail.push(off_id);
                             }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                tail.push(ml);
+                            }
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend_from_slice(&tail);
+                            }
+                            self.emit(OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD, self.t_f32, &ops)
                         } else {
                             let f0 = self.const_f32_as_f32(0.0);
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[f0, ml])
+                            } else {
+                                f0
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
                                     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
@@ -9622,7 +9730,7 @@ impl<'a> LowerCtx<'a> {
                                         uv,
                                         dref,
                                         IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                        f0,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
@@ -9630,7 +9738,7 @@ impl<'a> LowerCtx<'a> {
                                 self.emit(
                                     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
                                     self.t_f32,
-                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
                         };
@@ -9741,23 +9849,36 @@ impl<'a> LowerCtx<'a> {
 
                 let (sp_res, is_dref) = match insn.opcode {
                     Sm5Opcode::SparseSample => {
+                        let min_lod_id = match insn.sample_min_lod_operand(5) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let st = self.sparse_struct_type(ret_vec4_ty);
                         let res = if self.stage == ShaderStage::Fragment {
+                            let mut ops = vec![sampled_img, uv];
+                            let mut mask = 0u32;
+                            let mut tail = Vec::new();
                             if let Some(off_id) = const_off {
-                                self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
-                                    st,
-                                    &[sampled_img, uv, IMAGE_OPERAND_CONST_OFFSET, off_id],
-                                )
-                            } else {
-                                self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
-                                    st,
-                                    &[sampled_img, uv],
-                                )
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                tail.push(off_id);
                             }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                tail.push(ml);
+                            }
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend_from_slice(&tail);
+                            }
+                            self.emit(OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD, st, &ops)
                         } else {
                             let f0 = self.const_f32_as_f32(0.0);
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[f0, ml])
+                            } else {
+                                f0
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
                                     OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
@@ -9766,7 +9887,7 @@ impl<'a> LowerCtx<'a> {
                                         sampled_img,
                                         uv,
                                         IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                        f0,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
@@ -9774,7 +9895,7 @@ impl<'a> LowerCtx<'a> {
                                 self.emit(
                                     OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
                                     st,
-                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, f0],
+                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
                         };
@@ -9812,45 +9933,50 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sparse_sample_b missing bias")
                         })?;
                         let bias = self.eval_src_masked(s_bias, RegValKind::F32, 0x1)?[0];
+                        let min_lod_id = match insn.sample_min_lod_operand(6) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let st = self.sparse_struct_type(ret_vec4_ty);
                         let res = if self.stage == ShaderStage::Fragment {
+                            let mut mask = IMAGE_OPERAND_BIAS;
+                            let mut ops = vec![sampled_img, uv, 0, bias];
+                            if let Some(off_id) = const_off {
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                ops.push(off_id);
+                            }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                ops.push(ml);
+                            }
+                            ops[2] = mask;
+                            self.emit(OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD, st, &ops)
+                        } else {
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[bias, ml])
+                            } else {
+                                bias
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
                                     st,
                                     &[
                                         sampled_img,
                                         uv,
-                                        IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET,
-                                        bias,
+                                        IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
                             } else {
                                 self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
                                     st,
-                                    &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
-                        } else if let Some(off_id) = const_off {
-                            self.emit(
-                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
-                                st,
-                                &[
-                                    sampled_img,
-                                    uv,
-                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                    bias,
-                                    off_id,
-                                ],
-                            )
-                        } else {
-                            self.emit(
-                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
-                                st,
-                                &[sampled_img, uv, IMAGE_OPERAND_LOD, bias],
-                            )
                         };
                         (res, false)
                     }
@@ -9861,6 +9987,10 @@ impl<'a> LowerCtx<'a> {
                         let s_ddy = insn.operands.get(6).ok_or_else(|| {
                             AlError::parse("shader::dxbc", "sparse_sample_d missing ddy")
                         })?;
+                        let min_lod_id = match insn.sample_min_lod_operand(7) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let gc = decl.dim.grad_comps();
                         let g_mask = (1u8 << gc) - 1;
                         let ddx_c = self.eval_src_masked(s_ddx, RegValKind::F32, g_mask)?;
@@ -9868,26 +9998,19 @@ impl<'a> LowerCtx<'a> {
                         let dx = self.build_float_coord(gc, ddx_c);
                         let dy = self.build_float_coord(gc, ddy_c);
                         let st = self.sparse_struct_type(ret_vec4_ty);
-                        let res = if let Some(off_id) = const_off {
-                            self.emit(
-                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
-                                st,
-                                &[
-                                    sampled_img,
-                                    uv,
-                                    IMAGE_OPERAND_GRAD | IMAGE_OPERAND_CONST_OFFSET,
-                                    dx,
-                                    dy,
-                                    off_id,
-                                ],
-                            )
-                        } else {
-                            self.emit(
-                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
-                                st,
-                                &[sampled_img, uv, IMAGE_OPERAND_GRAD, dx, dy],
-                            )
-                        };
+                        let mut mask = IMAGE_OPERAND_GRAD;
+                        let mut ops = vec![sampled_img, uv, 0, dx, dy];
+                        if let Some(off_id) = const_off {
+                            mask |= IMAGE_OPERAND_CONST_OFFSET;
+                            ops.push(off_id);
+                        }
+                        if let Some(ml) = min_lod_id {
+                            self.b.cap(CAP_MIN_LOD);
+                            mask |= IMAGE_OPERAND_MIN_LOD;
+                            ops.push(ml);
+                        }
+                        ops[2] = mask;
+                        let res = self.emit(OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD, st, &ops);
                         (res, false)
                     }
                     Sm5Opcode::SparseSampleC => {
@@ -9895,23 +10018,36 @@ impl<'a> LowerCtx<'a> {
                             AlError::parse("shader::dxbc", "sparse_sample_c missing dref")
                         })?;
                         let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                        let min_lod_id = match insn.sample_min_lod_operand(6) {
+                            Some(op) => Some(self.eval_src_masked(op, RegValKind::F32, 0x1)?[0]),
+                            None => None,
+                        };
                         let st = self.sparse_struct_type(self.t_f32);
                         let res = if self.stage == ShaderStage::Fragment {
+                            let mut ops = vec![sampled_img, uv, dref];
+                            let mut mask = 0u32;
+                            let mut tail = Vec::new();
                             if let Some(off_id) = const_off {
-                                self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD,
-                                    st,
-                                    &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
-                                )
-                            } else {
-                                self.emit(
-                                    OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD,
-                                    st,
-                                    &[sampled_img, uv, dref],
-                                )
+                                mask |= IMAGE_OPERAND_CONST_OFFSET;
+                                tail.push(off_id);
                             }
+                            if let Some(ml) = min_lod_id {
+                                self.b.cap(CAP_MIN_LOD);
+                                mask |= IMAGE_OPERAND_MIN_LOD;
+                                tail.push(ml);
+                            }
+                            if mask != 0 {
+                                ops.push(mask);
+                                ops.extend_from_slice(&tail);
+                            }
+                            self.emit(OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD, st, &ops)
                         } else {
                             let f0 = self.const_f32_as_f32(0.0);
+                            let eff_lod = if let Some(ml) = min_lod_id {
+                                self.glsl(GLSL_F_MAX, self.t_f32, &[f0, ml])
+                            } else {
+                                f0
+                            };
                             if let Some(off_id) = const_off {
                                 self.emit(
                                     OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
@@ -9921,7 +10057,7 @@ impl<'a> LowerCtx<'a> {
                                         uv,
                                         dref,
                                         IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
-                                        f0,
+                                        eff_lod,
                                         off_id,
                                     ],
                                 )
@@ -9929,7 +10065,7 @@ impl<'a> LowerCtx<'a> {
                                 self.emit(
                                     OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
                                     st,
-                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, eff_lod],
                                 )
                             }
                         };
@@ -10727,20 +10863,24 @@ impl<'a> LowerCtx<'a> {
             }
 
             Sm5Opcode::SamplePos => {
-                // samplepos dst, t#, srcSampleIndex -> (x, y, 0, 0) in [-0.5, 0.5]
-                let (dst, s_tex, s_sample) = ops3(insn)?;
-                self.b.cap(CAP_IMAGE_QUERY);
-                let (img_val, _t_img, _, decl, _) = self.resolve_tex_srv_for_op(s_tex)?;
-                if !matches!(decl.dim, Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray) {
-                    return Err(AlError::parse(
-                        "shader::dxbc",
-                        format!(
-                            "samplepos requires Texture2DMS/Texture2DMSArray, got {:?}",
-                            decl.dim
-                        ),
-                    ));
-                }
-                let sample_count_u = self.emit(OP_IMAGE_QUERY_SAMPLES, self.t_u32, &[img_val]);
+                // samplepos dst, (t# | rasterizer), srcSampleIndex -> (x, y, 0, 0) in [-0.5, 0.5]
+                let (dst, s_target, s_sample) = ops3(insn)?;
+                let sample_count_u = if s_target.reg_type == Sm5RegType::Rasterizer {
+                    self.get_or_alloc_rt_sample_count_spec_const()
+                } else {
+                    self.b.cap(CAP_IMAGE_QUERY);
+                    let (img_val, _t_img, _, decl, _) = self.resolve_tex_srv_for_op(s_target)?;
+                    if !matches!(decl.dim, Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray) {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!(
+                                "samplepos requires Texture2DMS/Texture2DMSArray or rasterizer, got {:?}",
+                                decl.dim
+                            ),
+                        ));
+                    }
+                    self.emit(OP_IMAGE_QUERY_SAMPLES, self.t_u32, &[img_val])
+                };
                 let sample_idx_u = self.eval_src_masked(s_sample, RegValKind::U32Raw, 0x1)?[0];
                 let (px, py) = self.emit_standard_msaa_sample_pos(sample_count_u, sample_idx_u);
                 let f0 = self.const_f32_as_f32(0.0);
@@ -10749,15 +10889,53 @@ impl<'a> LowerCtx<'a> {
                 let mut out = [f0; 4];
                 for (lane, out_lane) in out.iter_mut().enumerate() {
                     if (mask & (1 << lane)) != 0 {
-                        let sc = if s_tex.num_components <= 1 {
+                        let sc = if s_target.num_components <= 1 {
                             0
                         } else {
-                            usize::from(s_tex.swizzle[lane] & 3)
+                            usize::from(s_target.swizzle[lane] & 3)
                         };
                         *out_lane = raw[sc];
                     }
                 }
                 self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::SampleInfo => {
+                // sampleinfo[_uint] dst, (t# | rasterizer) -> (sample_count, ...)
+                let (dst, s_target) = ops2(insn)?;
+                let ret_uint = ((insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0x3) == 1;
+                let sample_count_u = if s_target.reg_type == Sm5RegType::Rasterizer {
+                    self.get_or_alloc_rt_sample_count_spec_const()
+                } else {
+                    self.b.cap(CAP_IMAGE_QUERY);
+                    let (img_val, _t_img, _, decl, _) = self.resolve_tex_srv_for_op(s_target)?;
+                    if !matches!(decl.dim, Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray) {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!(
+                                "sampleinfo requires Texture2DMS/Texture2DMSArray or rasterizer, got {:?}",
+                                decl.dim
+                            ),
+                        ));
+                    }
+                    self.emit(OP_IMAGE_QUERY_SAMPLES, self.t_u32, &[img_val])
+                };
+                if ret_uint {
+                    self.write_dst(
+                        dst,
+                        [
+                            sample_count_u,
+                            sample_count_u,
+                            sample_count_u,
+                            sample_count_u,
+                        ],
+                        RegValKind::U32Raw,
+                        false,
+                    )?;
+                } else {
+                    let sc_f = self.emit(OP_CONVERT_U_TO_F, self.t_f32, &[sample_count_u]);
+                    self.write_dst(dst, [sc_f, sc_f, sc_f, sc_f], RegValKind::F32, sat)?;
+                }
             }
 
             Sm5Opcode::Lod => {
@@ -12834,42 +13012,27 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn get_or_alloc_rt_sample_count_spec_const(&mut self) -> u32 {
+        if let Some(id) = self.rt_sample_count_spec_id {
+            return id;
+        }
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_SPEC_CONSTANT,
+            &[self.t_u32, id, 1],
+        );
+        self.b.dec(id, DEC_SPEC_ID, &[0]);
+        self.rt_sample_count_spec_id = Some(id);
+        id
+    }
+
     // Spec: D3D11/D3D12 Standard Multisample Pattern (integer grid coordinates in [-8, 7] / 16.0).
     fn emit_standard_msaa_sample_pos(
         &mut self,
         sample_count_u: u32,
         sample_idx_u: u32,
     ) -> (u32, u32) {
-        const P2: &[(i32, i32)] = &[(4, 4), (-4, -4)];
-        const P4: &[(i32, i32)] = &[(-2, -6), (6, -2), (-6, 2), (2, 6)];
-        const P8: &[(i32, i32)] = &[
-            (1, -3),
-            (-1, 3),
-            (5, 1),
-            (-3, -5),
-            (-5, 5),
-            (-7, -1),
-            (3, 7),
-            (7, -7),
-        ];
-        const P16: &[(i32, i32)] = &[
-            (1, 1),
-            (-1, -3),
-            (-3, 2),
-            (4, -1),
-            (-5, -2),
-            (2, 5),
-            (5, 3),
-            (3, -5),
-            (-2, 6),
-            (0, -7),
-            (-4, -6),
-            (-6, 4),
-            (-8, 0),
-            (7, -4),
-            (6, 7),
-            (-7, -8),
-        ];
         let emit_table_lookup = |this: &mut Self, table: &[(i32, i32)]| -> (u32, u32) {
             let mut cur_x = this.const_f32_as_f32(table[0].0 as f32 / 16.0);
             let mut cur_y = this.const_f32_as_f32(table[0].1 as f32 / 16.0);
@@ -12885,7 +13048,12 @@ impl<'a> LowerCtx<'a> {
         };
         let mut out_x = self.const_f32_as_f32(0.0);
         let mut out_y = self.const_f32_as_f32(0.0);
-        for (cnt, table) in [(2u32, P2), (4, P4), (8, P8), (16, P16)] {
+        for (cnt, table) in [
+            (2u32, MSAA_STANDARD_POS_2),
+            (4, MSAA_STANDARD_POS_4),
+            (8, MSAA_STANDARD_POS_8),
+            (16, MSAA_STANDARD_POS_16),
+        ] {
             let (tx, ty) = emit_table_lookup(self, table);
             let cnt_c = self.const_u32(cnt);
             let is_cnt = self.emit(OP_I_EQUAL, self.t_bool, &[sample_count_u, cnt_c]);
@@ -16375,6 +16543,10 @@ mod spv16_spec_audit_tests {
             CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING, 29,
             "Capability::SampledImageArrayDynamicIndexing"
         );
+        assert_eq!(CAP_MIN_LOD, 42, "Capability::MinLod");
+        assert_eq!(IMAGE_OPERAND_MIN_LOD, 0x80, "ImageOperands::MinLod");
+        assert_eq!(OP_SPEC_CONSTANT, 50, "Opcode::OpSpecConstant");
+        assert_eq!(DEC_SPEC_ID, 1, "Decoration::SpecId");
         assert_eq!(CAP_SAMPLED_1D, 43, "Capability::Sampled1D");
         assert_eq!(CAP_IMAGE_1D, 44, "Capability::Image1D");
         assert_eq!(CAP_SAMPLED_CUBE_ARRAY, 45, "Capability::SampledCubeArray");

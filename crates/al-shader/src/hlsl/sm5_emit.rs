@@ -14,6 +14,7 @@ pub(crate) enum Reg {
     InputPrimitiveId = 11,
     OutputDepth = 12,
     Null = 13,
+    Rasterizer = 14,
     OutputCoverageMask = 15,
     OutputControlPointId = 22,
     InputControlPoint = 25,
@@ -459,6 +460,23 @@ impl Op {
             sel_mode: 0,
             mask: 0,
             swizzle: [0; 4],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+            rel_dim: None,
+        }
+    }
+
+    pub const fn rasterizer() -> Self {
+        Self {
+            reg: Reg::Rasterizer,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle: [0, 1, 2, 3],
             indices: [0, 0, 0],
             index_dim: 0,
             imm32: [0; 4],
@@ -1038,6 +1056,7 @@ pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
 pub(crate) const OP_LOD: u16 = 0x6C;
 pub(crate) const OP_GATHER4: u16 = 0x6D;
 pub(crate) const OP_SAMPLE_POS: u16 = 0x6E;
+pub(crate) const OP_SAMPLE_INFO: u16 = 0x6F;
 pub(crate) const OP_HS_DECLS: u16 = 0x71;
 pub(crate) const OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
 pub(crate) const OP_HS_FORK_PHASE: u16 = 0x73;
