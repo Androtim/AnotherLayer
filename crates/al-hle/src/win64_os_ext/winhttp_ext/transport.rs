@@ -27,6 +27,7 @@ pub(super) struct Transport {
     receive_timeout: Option<Duration>,
     send_timeout: Option<Duration>,
     secure: bool,
+    websocket_upgrade: bool,
 }
 
 #[derive(Debug)]
@@ -89,6 +90,7 @@ impl Transport {
         port: u16,
         timeouts: &WinHttpTimeouts,
         trust: Option<Tls13TrustStore>,
+        websocket_upgrade: bool,
     ) -> io::Result<Self> {
         let socket = connect_loopback_stream(host, port, timeouts)?;
         let mut reader = ReadState::default();
@@ -123,6 +125,7 @@ impl Transport {
             receive_timeout: socket.read_timeout()?,
             send_timeout: socket.write_timeout()?,
             secure: tls.is_some(),
+            websocket_upgrade,
             socket,
             reader: Mutex::new(reader),
             writer: Mutex::new(tls),
@@ -169,8 +172,16 @@ impl Transport {
             let tls = writer
                 .as_mut()
                 .expect("secure transport owns its TLS client");
-            let output = receive_tls(tls, &reader.encrypted, |records| {
-                self.write_wire(records, deadline)
+            // The first HTTP response read may also contain WebSocket frames
+            // and the peer's TLS close_notify.
+            let output = if self.websocket_upgrade {
+                tls.process_winhttp_websocket_bytes(&reader.encrypted)
+            } else {
+                tls.process_incoming_bytes(&reader.encrypted)
+            };
+            let output = output.map_err(tls_error).and_then(|out| {
+                self.write_wire(&out.outbound_records, deadline)?;
+                Ok(out)
             });
             match output {
                 Ok(out) => {
@@ -342,10 +353,11 @@ fn format_http11_request(
 
     let mut header_lines = Vec::new();
     let upgrade = if req.upgrade {
+        // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-3
         if server_name.trim() != server_name
             || server_name.chars().any(char::is_control)
             || !path.starts_with('/')
-            || path.bytes().any(|b| b <= b' ' || b == 0x7f)
+            || path.bytes().any(|b| b <= b' ' || matches!(b, b'#' | 0x7f))
             || user_agent.is_some_and(|ua| !valid_field_value(ua))
         {
             return Err(invalid_upgrade_request());
@@ -474,14 +486,14 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         .or_else(|| status_line.strip_suffix(b"\n"))
         .unwrap_or(&status_line);
     let mut parts = trimmed_status.splitn(3, |&byte| byte == b' ');
-    let version = response_text(parts.next().unwrap_or(b"HTTP/1.1"), false)?.into_owned();
+    let version = response_utf8(parts.next().unwrap_or(b"HTTP/1.1"))?.to_owned();
     let status_code = parts
         .next()
         .and_then(|code| std::str::from_utf8(code).ok()?.parse::<u32>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
     let switching = status_code == 101;
-    let allow_opaque = (100..200).contains(&status_code);
-    let status_text = response_text(parts.next().unwrap_or_default(), allow_opaque)?.into_owned();
+    let preserve_octets = (100..200).contains(&status_code);
+    let status_text = response_text(parts.next().unwrap_or_default(), preserve_octets).into_owned();
 
     let mut headers = Vec::new();
     let mut line = Vec::new();
@@ -503,30 +515,47 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         if n == 0 {
             break;
         }
-        let line = response_text(&line, allow_opaque)?;
         let trimmed = if switching {
-            line.strip_suffix("\r\n").expect("checked CRLF")
+            line.strip_suffix(b"\r\n").expect("checked CRLF")
         } else {
-            line.trim_end_matches(['\r', '\n'])
+            let end = line
+                .iter()
+                .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+                .map_or(0, |end| end + 1);
+            &line[..end]
         };
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if switching && (!is_token(k) || !valid_field_value(v)) {
+        let mut fields = trimmed.splitn(2, |&byte| byte == b':');
+        if let (Some(k), Some(v)) = (fields.next(), fields.next()) {
+            let k = if preserve_octets {
+                response_text(k, true)
+            } else {
+                Cow::Borrowed(response_utf8(k)?)
+            };
+            let v = response_text(v, preserve_octets);
+            if switching && (!is_token(&k) || !valid_field_value(&v)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid upgrade response field",
                 ));
             }
             let key = k.trim().to_owned();
-            let val = if switching { trim_ows(v) } else { v.trim() }.to_owned();
+            let val = if switching || matches!(v, Cow::Owned(_)) {
+                trim_ows(&v)
+            } else {
+                v.trim()
+            }
+            .to_owned();
             headers.push((key, val));
         } else if switching {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid upgrade response field",
             ));
+        } else if !preserve_octets {
+            response_utf8(trimmed)?;
         }
     }
 
@@ -557,16 +586,18 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
     })
 }
 
-fn response_text(bytes: &[u8], allow_opaque: bool) -> io::Result<Cow<'_, str>> {
+fn response_utf8(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn response_text(bytes: &[u8], preserve_octets: bool) -> Cow<'_, str> {
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-4
     // Map opaque octets reversibly to U+00xx for WinHTTP's UTF-16 queries.
-    if allow_opaque && !bytes.is_ascii() {
-        return Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()));
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !preserve_octets || text.is_ascii() => Cow::Borrowed(text),
+        _ => Cow::Owned(bytes.iter().copied().map(char::from).collect()),
     }
-    std::str::from_utf8(bytes)
-        .map(Cow::Borrowed)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
@@ -846,6 +877,7 @@ pub(super) fn exchange(
         request.server_port,
         &request.metadata.timeouts,
         trust,
+        upgrade.is_some(),
     )
     .map_err(exchange_error)?;
     transport.write_all(&wire).map_err(exchange_error)?;

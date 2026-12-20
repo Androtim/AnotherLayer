@@ -774,6 +774,61 @@ fn normal_http_200_and_refused_upgrade_403_have_readable_bodies() {
 }
 
 #[test]
+fn upgrade_refusal_preserves_opaque_and_utf8_fields() {
+    for (reason, name, expected_reason, expected_name) in [
+        (
+            b"Forbidden".as_slice(),
+            b"Andr\xe9\xa0".as_slice(),
+            "Forbidden",
+            "André\u{a0}",
+        ),
+        (b"Refus\xe9", b"Andr\xe9", "Refusé", "André"),
+        (b"Refus\xc3\xa9", b"Andr\xc3\xa9", "Refusé", "André"),
+    ] {
+        let peer = Peer::start(None, move |mut io| {
+            request_accept(&io.read_request());
+            io.send(
+                &[
+                    b"HTTP/1.1 403 ".as_slice(),
+                    reason,
+                    b"\r\nX-Name: \t",
+                    name,
+                    b"\t\r\nContent-Length: 3\r\n\r\nhey",
+                ]
+                .concat(),
+            );
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_request(&state, request, ""), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 403);
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_STATUS_TEXT, None).as_deref(),
+            Some(expected_reason)
+        );
+        assert_query_header(&state, request, "X-Name", expected_name);
+
+        let mut bytes = 0;
+        let mut body = [0; 3];
+        // SAFETY: The body and byte count point to writable buffers of the stated sizes.
+        assert_eq!(
+            unsafe { state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes) },
+            1
+        );
+        assert_eq!(bytes, 3);
+        assert_eq!(&body, b"hey");
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+        );
+        peer.finish();
+    }
+}
+
+#[test]
 fn wss_requires_tls_opt_in_and_trusted_peer() {
     let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     unused_listener.set_nonblocking(true).unwrap();
@@ -848,7 +903,11 @@ fn replacing_subprotocol_updates_wire_offer_and_selection() {
 
 #[test]
 fn upgrade_target_limit_preserves_exact_target_and_rejects_longer() {
-    let target = format!("/{}", "a".repeat(MAX_WSTRING_UNITS - 1));
+    let suffix = "?room=2%23local";
+    let target = format!(
+        "/{}{suffix}",
+        "a".repeat(MAX_WSTRING_UNITS - 1 - suffix.len())
+    );
     let expected_request = format!("GET {target} HTTP/1.1\r\n");
     let peer = Peer::start(None, move |mut io| {
         let request = io.read_request();
@@ -869,19 +928,24 @@ fn upgrade_target_limit_preserves_exact_target_and_rejects_longer() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let overlong = format!("{target}?view=grid");
-    let (_, _, request) = client_request_to_target(
-        &state,
-        "127.0.0.1",
-        listener.local_addr().unwrap().port(),
-        false,
-        &overlong,
-    );
-    let denied = !try_set_upgrade(&state, request) || send_request(&state, request, "") == 0;
-    assert!(
-        matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-        "truncated target reached the network"
-    );
-    assert!(denied);
+    for (target, invalid_part) in [
+        (overlong.as_str(), "overlong target"),
+        ("/chat?room=2#local", "fragment delimiter"),
+    ] {
+        let (_, _, request) = client_request_to_target(
+            &state,
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            false,
+            target,
+        );
+        let denied = !try_set_upgrade(&state, request) || send_request(&state, request, "") == 0;
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "{invalid_part} reached the network"
+        );
+        assert!(denied, "{invalid_part} was accepted");
+    }
 }
 
 #[test]

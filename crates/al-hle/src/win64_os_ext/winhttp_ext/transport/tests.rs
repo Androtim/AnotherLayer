@@ -41,8 +41,7 @@ fn winhttp_upgrade_head_rejects_bad_terminators_and_enforces_budget() {
     assert!(parse_http11_response(&mut reader, None, false).is_err());
 }
 
-#[test]
-fn winhttp_upgrade_tls_record_tail_survives_http_head() {
+fn connected_tls_pair() -> (Tls13Client, LoopbackTlsServer) {
     let cert = TestCaAndLeaf::new("localhost", &[], 77);
     let mut server = LoopbackTlsServer::new(cert.leaf_priv, cert.leaf_cert, vec![cert.root_cert]);
     let mut config = Tls13ClientConfig::new("localhost");
@@ -56,6 +55,12 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
     })
     .unwrap();
 
+    (client, server)
+}
+
+#[test]
+fn winhttp_upgrade_tls_record_tail_survives_http_head() {
+    let (mut client, mut server) = connected_tls_pair();
     let data = [UPGRADE_HEAD, &FIRST_FRAME[..1]].concat();
     for split in [1, 4, 5, 6, 12] {
         let mut opening = server.send_app_data(&data);
@@ -81,6 +86,73 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
     let alert = server.send_close_notify();
     let out = receive_tls(&mut client, &alert, |_| panic!("unexpected TLS response")).unwrap();
     assert!(out.close_notify_received);
+}
+
+#[test]
+fn winhttp_upgrade_tls_peer_close_keeps_local_reply_open() {
+    assert_tls_peer_close_keeps_local_reply_open(&[]);
+    // An invalid TLS record after close_notify must be ignored.
+    assert_tls_peer_close_keeps_local_reply_open(b"\xff\x03\x03\x00\x00");
+}
+
+fn assert_tls_peer_close_keeps_local_reply_open(trailing: &[u8]) {
+    use std::net::TcpListener;
+
+    let timeout = Duration::from_secs(2);
+    let (client, mut server) = connected_tls_pair();
+    let mut records = server.send_app_data(UPGRADE_HEAD);
+    records.extend_from_slice(&server.send_app_data(FIRST_FRAME));
+    records.extend_from_slice(&server.send_close_notify());
+    records.extend_from_slice(trailing);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut socket = TcpStream::connect_timeout(&listener.local_addr().unwrap(), timeout).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    peer.set_read_timeout(Some(timeout)).unwrap();
+    peer.set_write_timeout(Some(timeout)).unwrap();
+    peer.write_all(&records).unwrap();
+
+    // Preload the full input so TCP segmentation cannot hide the bug.
+    let mut encrypted = vec![0; records.len()];
+    socket.read_exact(&mut encrypted).unwrap();
+    let mut transport = Transport {
+        socket,
+        reader: Mutex::new(ReadState {
+            encrypted,
+            ..ReadState::default()
+        }),
+        writer: Mutex::new(Some(Box::new(client))),
+        receive_timeout: Some(timeout),
+        send_timeout: Some(timeout),
+        secure: true,
+        websocket_upgrade: true,
+    };
+    let mut reader = BufReader::new(&transport);
+    let response = parse_http11_response(&mut reader, None, false).unwrap();
+    assert_eq!(response.status_code, 101);
+    assert_eq!(reader.buffer(), FIRST_FRAME);
+    let prefix = reader.buffer().to_vec();
+    transport.preserve_prefix(prefix);
+
+    let mut frame = [0; FIRST_FRAME.len()];
+    (&transport).read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, FIRST_FRAME);
+    assert_eq!(transport.read(&mut frame).unwrap(), 0);
+
+    let reply = b"\x88\x80\x12\x34\x56\x78";
+    transport
+        .write_all(reply)
+        .expect("client can still send its WebSocket close");
+    transport.finish_tls().unwrap();
+    transport.shutdown().unwrap();
+
+    let mut wire_reply = Vec::new();
+    peer.read_to_end(&mut wire_reply).unwrap();
+    let (out, app) = server.process_client_bytes(&wire_reply);
+    assert!(out.is_empty());
+    assert_eq!(app, reply);
+    assert!(server.close_notify_received);
 }
 
 #[test]
