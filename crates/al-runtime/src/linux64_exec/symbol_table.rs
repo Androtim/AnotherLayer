@@ -4379,7 +4379,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "erff"),
     ("shell32.dll", "SHAssocEnumHandlers"),
     ("shell32.dll", "SHGetPropertyStoreFromParsingName"),
-    ("shell32.dll", "SHDoDragDrop"),
     ("shell32.dll", "#88"),
     ("kernel32.dll", "GetActiveProcessorGroupCount"),
     ("kernel32.dll", "HeapWalk"),
