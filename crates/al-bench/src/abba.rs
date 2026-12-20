@@ -1,13 +1,16 @@
 //! Paired `A-B-B-A` statistical benchmark runner & evaluator (`crates/al-bench/src/abba.rs`).
 //!
 //! Enforces `N >= 3` paired `A-B-B-A` execution order to cancel thermal drift and OS background
-//! bias, computes exact median, IQR (interquartile range), mean, 1% low, relative delta %, and a
-//! noise-aware verdict (`SignificantGain`, `SignificantRegression`, `NoisyInconclusive`), and
-//! exports sanitized `OrviaKnowledge v0.1` benchmark records.
+//! bias, computes exact median, IQR (interquartile range), MAD (median absolute deviation), mean,
+//! sample standard deviation, Welch's two-sample t-statistic and degrees of freedom, paired
+//! Student-t 95% CI, deterministic bootstrap / order-statistic 95% CI on the paired median,
+//! 1% low, relative delta %, and a noise-aware verdict (`SignificantGain`,
+//! `SignificantRegression`, `NoisyInconclusive`), and exports clean JSON plus sanitized
+//! `OrviaKnowledge v0.1` benchmark records.
 
 use crate::{
-    assert_valid_orvia_knowledge_json, escape_json, finite_or_zero, format_json_f64_compact,
-    write_json_f64,
+    assert_valid_orvia_knowledge_json, escape_json, exact_rank_ceil, finite_or_zero,
+    format_json_f64_compact, write_json_f64,
 };
 use al_core::AlError;
 use std::fmt::Write as _;
@@ -17,6 +20,31 @@ pub const MIN_ABBA_PAIRS: usize = 3;
 
 /// Safety cap on `pairs_n` to prevent unbounded allocation in [`run_abba_benchmark`].
 pub const MAX_ABBA_PAIRS: usize = 1_000_000;
+
+/// Maximum pair count that runs full 1,000-resample percentile bootstrap; larger sets use the
+/// exact asymptotic binomial order-statistic 95% confidence interval for the median.
+const BOOTSTRAP_MAX_PAIRS: usize = 512;
+
+/// Number of deterministic bootstrap resamples for `pairs_n <= BOOTSTRAP_MAX_PAIRS`.
+const BOOTSTRAP_RESAMPLES: usize = 1_000;
+
+/// Fixed seed for deterministic bootstrap resampling so identical inputs always match bit-for-bit.
+const BOOTSTRAP_SEED: u64 = 0xA88A_C195_0000_0330;
+
+/// Two-sided 95% confidence interval (`low <= high`, always finite).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfidenceInterval95 {
+    pub low: f64,
+    pub high: f64,
+}
+
+impl ConfidenceInterval95 {
+    /// Returns `true` when the entire 95% confidence interval lies strictly above or below zero.
+    #[must_use]
+    pub const fn excludes_zero(self) -> bool {
+        self.low > 0.0 || self.high < 0.0
+    }
+}
 
 /// Configuration for a paired `A-B-B-A` benchmark comparison.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +154,11 @@ pub struct AbbaGroupStats {
     pub q1: f64,
     pub q3: f64,
     pub iqr: f64,
+    /// Median absolute deviation `median(|x_i - median|)`.
+    pub mad: f64,
     pub mean: f64,
+    /// Sample standard deviation (Bessel-corrected, `n - 1`).
+    pub std_dev: f64,
     pub min: f64,
     pub max: f64,
     /// Worst 1% tail mean (largest 1% when `lower_is_better == true`; smallest 1% otherwise).
@@ -168,12 +200,104 @@ pub struct AbbaReport {
     pub improvement_pct: f64,
     pub paired_diff_median: f64,
     pub paired_diff_iqr: f64,
+    pub paired_diff_mad: f64,
+    pub paired_diff_mean: f64,
+    pub paired_diff_std_dev: f64,
+    /// Paired Student-t statistic on block diffs (`B_pair - A_pair`); `None` when variance is zero.
+    pub paired_t_stat: Option<f64>,
+    /// Welch's two-sample t statistic (`B - A`); `None` when pooled variance is zero.
+    pub welch_t_stat: Option<f64>,
+    /// Welch-Satterthwaite effective degrees of freedom (`>= 1.0`, always finite).
+    pub welch_df: f64,
+    /// Student-t 95% confidence interval on `paired_diff_mean`.
+    pub paired_mean_ci95: ConfidenceInterval95,
+    /// Deterministic 95% percentile bootstrap CI (`n <= 512`) or order-statistic CI (`n > 512`)
+    /// on `paired_diff_median`.
+    pub bootstrap_median_ci95: ConfidenceInterval95,
     /// Fraction `[0.0, 1.0]` of ABBA blocks agreeing on the direction of change.
     pub pair_direction_consistency: f64,
+    /// `true` only when effect size, SNR over IQR, paired direction consistency, and both 95%
+    /// confidence intervals agree on a non-zero change.
+    pub is_statistically_significant: bool,
     pub verdict: AbbaVerdict,
 }
 
 impl AbbaReport {
+    /// Serializes the full ABBA report as deterministic, NaN/Inf-safe RFC 8259 JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push('{');
+        let _ = write!(
+            out,
+            "\"benchmark_id\":\"{}\",",
+            escape_json(&self.config.benchmark_id)
+        );
+        let _ = write!(
+            out,
+            "\"metric_name\":\"{}\",",
+            escape_json(&self.config.metric_name)
+        );
+        let _ = write!(
+            out,
+            "\"metric_unit\":\"{}\",",
+            escape_json(&self.config.metric_unit)
+        );
+        let _ = write!(
+            out,
+            "\"label_a\":\"{}\",",
+            escape_json(&self.config.label_a)
+        );
+        let _ = write!(
+            out,
+            "\"label_b\":\"{}\",",
+            escape_json(&self.config.label_b)
+        );
+        let _ = write!(out, "\"pairs_n\":{},", self.pairs_n);
+        let _ = write!(out, "\"lower_is_better\":{},", self.config.lower_is_better);
+        let _ = write!(out, "\"baseline_a\":");
+        write_group_stats_json(&mut out, &self.baseline_a);
+        let _ = write!(out, ",\"candidate_b\":");
+        write_group_stats_json(&mut out, &self.candidate_b);
+        for (name, val) in [
+            ("median_delta", self.median_delta),
+            ("relative_delta_pct", self.relative_delta_pct),
+            ("improvement_pct", self.improvement_pct),
+            ("paired_diff_median", self.paired_diff_median),
+            ("paired_diff_iqr", self.paired_diff_iqr),
+            ("paired_diff_mad", self.paired_diff_mad),
+            ("paired_diff_mean", self.paired_diff_mean),
+            ("paired_diff_std_dev", self.paired_diff_std_dev),
+            ("welch_df", self.welch_df),
+            (
+                "pair_direction_consistency",
+                self.pair_direction_consistency,
+            ),
+        ] {
+            let _ = write!(out, ",\"{name}\":");
+            write_json_f64(&mut out, val);
+        }
+        out.push_str(",\"paired_t_stat\":");
+        write_opt_json_f64(&mut out, self.paired_t_stat);
+        out.push_str(",\"welch_t_stat\":");
+        write_opt_json_f64(&mut out, self.welch_t_stat);
+        out.push_str(",\"paired_mean_ci95\":{\"low\":");
+        write_json_f64(&mut out, self.paired_mean_ci95.low);
+        out.push_str(",\"high\":");
+        write_json_f64(&mut out, self.paired_mean_ci95.high);
+        out.push_str("},\"bootstrap_median_ci95\":{\"low\":");
+        write_json_f64(&mut out, self.bootstrap_median_ci95.low);
+        out.push_str(",\"high\":");
+        write_json_f64(&mut out, self.bootstrap_median_ci95.high);
+        let _ = write!(
+            out,
+            "}},\"is_statistically_significant\":{},\"verdict\":\"{}\"}}",
+            self.is_statistically_significant,
+            self.verdict.as_str()
+        );
+        out
+    }
+
     /// Exports a sanitized `OrviaKnowledge v0.1` benchmark record (`schema_version: "0.1"`).
     pub fn to_orvia_knowledge_json(
         &self,
@@ -261,31 +385,65 @@ impl AbbaReport {
         out.push_str("  },\n");
 
         let unit = escape_json(&self.config.metric_unit);
-        let metrics: Vec<(&str, &str, f64)> = vec![
-            ("baseline_a_median", &unit, self.baseline_a.median),
-            ("baseline_a_iqr", &unit, self.baseline_a.iqr),
-            ("baseline_a_mean", &unit, self.baseline_a.mean),
+        let metrics: Vec<(&str, &str, Option<f64>)> = vec![
+            ("baseline_a_median", &unit, Some(self.baseline_a.median)),
+            ("baseline_a_iqr", &unit, Some(self.baseline_a.iqr)),
+            ("baseline_a_mad", &unit, Some(self.baseline_a.mad)),
+            ("baseline_a_mean", &unit, Some(self.baseline_a.mean)),
+            ("baseline_a_std_dev", &unit, Some(self.baseline_a.std_dev)),
             (
                 "baseline_a_1pct_low",
                 &unit,
-                self.baseline_a.one_percent_low,
+                Some(self.baseline_a.one_percent_low),
             ),
-            ("candidate_b_median", &unit, self.candidate_b.median),
-            ("candidate_b_iqr", &unit, self.candidate_b.iqr),
-            ("candidate_b_mean", &unit, self.candidate_b.mean),
+            ("candidate_b_median", &unit, Some(self.candidate_b.median)),
+            ("candidate_b_iqr", &unit, Some(self.candidate_b.iqr)),
+            ("candidate_b_mad", &unit, Some(self.candidate_b.mad)),
+            ("candidate_b_mean", &unit, Some(self.candidate_b.mean)),
+            ("candidate_b_std_dev", &unit, Some(self.candidate_b.std_dev)),
             (
                 "candidate_b_1pct_low",
                 &unit,
-                self.candidate_b.one_percent_low,
+                Some(self.candidate_b.one_percent_low),
             ),
-            ("relative_delta_pct", "percent", self.relative_delta_pct),
-            ("improvement_pct", "percent", self.improvement_pct),
-            ("paired_diff_median", &unit, self.paired_diff_median),
-            ("paired_diff_iqr", &unit, self.paired_diff_iqr),
+            (
+                "relative_delta_pct",
+                "percent",
+                Some(self.relative_delta_pct),
+            ),
+            ("improvement_pct", "percent", Some(self.improvement_pct)),
+            ("paired_diff_median", &unit, Some(self.paired_diff_median)),
+            ("paired_diff_iqr", &unit, Some(self.paired_diff_iqr)),
+            ("paired_diff_mad", &unit, Some(self.paired_diff_mad)),
+            ("paired_diff_mean", &unit, Some(self.paired_diff_mean)),
+            ("paired_diff_std_dev", &unit, Some(self.paired_diff_std_dev)),
+            ("paired_t_stat", "t_stat", self.paired_t_stat),
+            ("welch_t_stat", "t_stat", self.welch_t_stat),
+            ("welch_df", "degrees_of_freedom", Some(self.welch_df)),
+            (
+                "paired_mean_ci95_low",
+                &unit,
+                Some(self.paired_mean_ci95.low),
+            ),
+            (
+                "paired_mean_ci95_high",
+                &unit,
+                Some(self.paired_mean_ci95.high),
+            ),
+            (
+                "bootstrap_median_ci95_low",
+                &unit,
+                Some(self.bootstrap_median_ci95.low),
+            ),
+            (
+                "bootstrap_median_ci95_high",
+                &unit,
+                Some(self.bootstrap_median_ci95.high),
+            ),
             (
                 "pair_direction_consistency",
                 "ratio_0_1",
-                self.pair_direction_consistency,
+                Some(self.pair_direction_consistency),
             ),
         ];
 
@@ -296,7 +454,7 @@ impl AbbaReport {
                 out,
                 "    {{ \"name\": \"{name}\", \"unit\": \"{m_unit}\", \"value\": "
             );
-            write_json_f64(&mut out, *val);
+            write_opt_json_f64(&mut out, *val);
             let _ = writeln!(out, " }}{comma}");
         }
         out.push_str("  ],\n");
@@ -394,13 +552,47 @@ pub fn evaluate_abba_pairs(
     };
 
     let (paired_diff_median, _q1, _q3, paired_diff_iqr) = exact_median_and_quartiles(&pair_diffs);
+    let paired_diff_mad = exact_mad(&pair_diffs, paired_diff_median);
+    let paired_diff_mean = safe_mean(&pair_diffs);
+    let paired_diff_std_dev = safe_sample_std_dev(&pair_diffs, paired_diff_mean);
+
+    let n_pairs = pair_diffs.len();
+    let paired_t_stat = if paired_diff_std_dev > 0.0 {
+        let t = (paired_diff_mean / paired_diff_std_dev) * (n_pairs as f64).sqrt();
+        t.is_finite().then_some(t)
+    } else {
+        None
+    };
+    let paired_mean_ci95 = compute_paired_mean_ci95(paired_diff_mean, paired_diff_std_dev, n_pairs);
+    let bootstrap_median_ci95 = compute_median_ci95(&pair_diffs);
+    let (welch_t_stat, welch_df) = compute_welch_t(
+        baseline_a.mean,
+        baseline_a.std_dev,
+        baseline_a.sample_count,
+        candidate_b.mean,
+        candidate_b.std_dev,
+        candidate_b.sample_count,
+    );
+
     if !median_delta.is_finite()
         || !relative_delta_pct.is_finite()
         || !improvement_pct.is_finite()
         || !paired_diff_median.is_finite()
         || !paired_diff_iqr.is_finite()
+        || !paired_diff_mad.is_finite()
+        || !paired_diff_mean.is_finite()
+        || !paired_diff_std_dev.is_finite()
+        || !welch_df.is_finite()
+        || !paired_mean_ci95.low.is_finite()
+        || !paired_mean_ci95.high.is_finite()
+        || !bootstrap_median_ci95.low.is_finite()
+        || !bootstrap_median_ci95.high.is_finite()
         || !baseline_a.mean.is_finite()
         || !candidate_b.mean.is_finite()
+        || !baseline_a.mad.is_finite()
+        || !candidate_b.mad.is_finite()
+        || !baseline_a.std_dev.is_finite()
+        || !candidate_b.std_dev.is_finite()
         || !baseline_a.one_percent_low.is_finite()
         || !candidate_b.one_percent_low.is_finite()
         || !baseline_a.iqr.is_finite()
@@ -420,8 +612,10 @@ pub fn evaluate_abba_pairs(
     // Noise-aware significance test:
     // 1. Effect size must clear `min_effect_pct`.
     // 2. Median delta must exceed combined IQR noise floor (`max(a_iqr, b_iqr, paired_diff_iqr)` * SNR).
-    // 3. At least 75% of paired ABBA blocks must agree in direction, and paired median must not
-    //    be overwhelmed by paired-difference IQR.
+    // 3. At least 75% of paired ABBA blocks must agree in direction.
+    // 4. Both the Student-t 95% CI on paired mean diff and the deterministic bootstrap / order-
+    //    statistic 95% CI on paired median diff must strictly exclude zero in the same direction
+    //    as `median_delta`.
     let combined_iqr = baseline_a.iqr.max(candidate_b.iqr).max(paired_diff_iqr);
     let abs_delta = median_delta.abs();
     let clears_effect = relative_delta_pct.abs() >= config.min_effect_pct;
@@ -431,8 +625,14 @@ pub fn evaluate_abba_pairs(
         (abs_delta / combined_iqr) >= config.min_snr_over_iqr
     };
     let clears_consistency = pair_direction_consistency >= 0.75;
+    let ci_confirms_direction = (median_delta > 0.0
+        && paired_mean_ci95.low > 0.0
+        && bootstrap_median_ci95.low > 0.0)
+        || (median_delta < 0.0 && paired_mean_ci95.high < 0.0 && bootstrap_median_ci95.high < 0.0);
+    let is_statistically_significant =
+        clears_effect && clears_snr && clears_consistency && ci_confirms_direction;
 
-    let verdict = if !clears_effect || !clears_snr || !clears_consistency || median_delta == 0.0 {
+    let verdict = if !is_statistically_significant || median_delta == 0.0 {
         AbbaVerdict::NoisyInconclusive
     } else if (config.lower_is_better && median_delta < 0.0)
         || (!config.lower_is_better && median_delta > 0.0)
@@ -453,7 +653,16 @@ pub fn evaluate_abba_pairs(
         improvement_pct,
         paired_diff_median,
         paired_diff_iqr,
+        paired_diff_mad,
+        paired_diff_mean,
+        paired_diff_std_dev,
+        paired_t_stat,
+        welch_t_stat,
+        welch_df,
+        paired_mean_ci95,
+        bootstrap_median_ci95,
         pair_direction_consistency,
+        is_statistically_significant,
         verdict,
     })
 }
@@ -463,9 +672,11 @@ fn compute_group_stats(values: &[f64], lower_is_better: bool) -> AbbaGroupStats 
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
     let mean = safe_mean(&sorted);
+    let std_dev = safe_sample_std_dev(&sorted, mean);
     let (median, q1, q3, iqr) = exact_median_and_quartiles(&sorted);
+    let mad = exact_mad(&sorted, median);
 
-    let tail_count = (((n as f64) * 0.01).ceil().max(1.0) as usize).clamp(1, n);
+    let tail_count = exact_rank_ceil(n, 1, 100);
     let one_percent_low = if lower_is_better {
         safe_mean(&sorted[n - tail_count..])
     } else {
@@ -478,11 +689,205 @@ fn compute_group_stats(values: &[f64], lower_is_better: bool) -> AbbaGroupStats 
         q1,
         q3,
         iqr,
+        mad,
         mean,
+        std_dev,
         min: sorted[0],
         max: sorted[n - 1],
         one_percent_low,
     }
+}
+
+fn exact_mad(values: &[f64], median: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut devs: Vec<f64> = values.iter().map(|&x| (x - median).abs()).collect();
+    devs.sort_by(f64::total_cmp);
+    exact_median_sorted(&devs)
+}
+
+fn safe_sample_std_dev(values: &[f64], mean: f64) -> f64 {
+    let n = values.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let max_abs = values
+        .iter()
+        .copied()
+        .map(f64::abs)
+        .fold(mean.abs(), f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return 0.0;
+    }
+    let scaled_mean = mean / max_abs;
+    let scaled_sq_sum: f64 = values
+        .iter()
+        .map(|&x| {
+            let d = (x / max_abs) - scaled_mean;
+            d * d
+        })
+        .sum();
+    let variance_scaled = scaled_sq_sum / ((n - 1) as f64);
+    variance_scaled.sqrt() * max_abs
+}
+
+fn student_t_crit_95(df: usize) -> f64 {
+    // Exact two-sided alpha = 0.05 (t_{0.975, df}) critical values for df = 1..=30.
+    const TABLE: [f64; 30] = [
+        12.706_205, 4.302_653, 3.182_446, 2.776_445, 2.570_582, 2.446_912, 2.364_624, 2.306_004,
+        2.262_157, 2.228_139, 2.200_985, 2.178_813, 2.160_369, 2.144_787, 2.131_450, 2.119_905,
+        2.109_816, 2.100_922, 2.093_024, 2.085_963, 2.079_614, 2.073_873, 2.068_658, 2.063_899,
+        2.059_539, 2.055_529, 2.051_831, 2.048_407, 2.045_230, 2.042_272,
+    ];
+    let clamped = df.max(1);
+    if clamped <= TABLE.len() {
+        return TABLE[clamped - 1];
+    }
+    // Cornish-Fisher expansion around z_0.975 = 1.959963984540054 for df > 30.
+    let z = 1.959_963_984_540_054_f64;
+    let v = clamped as f64;
+    let z2 = z * z;
+    let z3 = z2 * z;
+    let z5 = z3 * z2;
+    z + (z3 + z) / (4.0 * v) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * v * v)
+}
+
+fn compute_paired_mean_ci95(mean: f64, std_dev: f64, n: usize) -> ConfidenceInterval95 {
+    if n < 2 || std_dev == 0.0 || !std_dev.is_finite() {
+        let clean = finite_or_zero(mean);
+        return ConfidenceInterval95 {
+            low: clean,
+            high: clean,
+        };
+    }
+    let se = std_dev / (n as f64).sqrt();
+    let margin = student_t_crit_95(n - 1) * se;
+    let low = (mean - margin).min(mean + margin);
+    let high = (mean - margin).max(mean + margin);
+    if low.is_finite() && high.is_finite() {
+        ConfidenceInterval95 { low, high }
+    } else {
+        ConfidenceInterval95 {
+            low: f64::MIN,
+            high: f64::MAX,
+        }
+    }
+}
+
+fn compute_welch_t(
+    mean_a: f64,
+    std_a: f64,
+    n_a: usize,
+    mean_b: f64,
+    std_b: f64,
+    n_b: usize,
+) -> (Option<f64>, f64) {
+    let default_df = n_a.saturating_add(n_b).saturating_sub(2).max(1) as f64;
+    let scale = std_a.max(std_b);
+    if n_a < 2 || n_b < 2 || scale == 0.0 || !scale.is_finite() {
+        return (None, default_df);
+    }
+    let sa = std_a / scale;
+    let sb = std_b / scale;
+    let va = (sa * sa) / (n_a as f64);
+    let vb = (sb * sb) / (n_b as f64);
+    let v_sum = va + vb;
+    if v_sum <= 0.0 || !v_sum.is_finite() {
+        return (None, default_df);
+    }
+    let denom = (va * va) / ((n_a - 1) as f64) + (vb * vb) / ((n_b - 1) as f64);
+    let df = if denom > 0.0 && denom.is_finite() {
+        ((v_sum * v_sum) / denom).clamp(1.0, default_df)
+    } else {
+        default_df
+    };
+    let t = ((mean_b - mean_a) / scale) / v_sum.sqrt();
+    (t.is_finite().then_some(t), df)
+}
+
+fn compute_median_ci95(values: &[f64]) -> ConfidenceInterval95 {
+    let n = values.len();
+    if n == 0 {
+        return ConfidenceInterval95 {
+            low: 0.0,
+            high: 0.0,
+        };
+    }
+    if n == 1 {
+        let v = finite_or_zero(values[0]);
+        return ConfidenceInterval95 { low: v, high: v };
+    }
+    if n > BOOTSTRAP_MAX_PAIRS {
+        // Exact asymptotic distribution-free order-statistic 95% CI for the median.
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let half = (n as f64) * 0.5;
+        let offset = 1.959_963_984_540_054_f64 * (n as f64).sqrt() * 0.5;
+        let low_idx = ((half - offset).floor().max(0.0) as usize).min(n - 1);
+        let high_idx = ((half + offset).ceil().max(1.0) as usize)
+            .saturating_sub(1)
+            .clamp(low_idx, n - 1);
+        return ConfidenceInterval95 {
+            low: sorted[low_idx],
+            high: sorted[high_idx],
+        };
+    }
+
+    // Deterministic seeded percentile bootstrap (1,000 resamples via splitmix64).
+    let mut state = BOOTSTRAP_SEED ^ (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut next_idx = || -> usize {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z as usize) % n
+    };
+
+    let mut resample = Vec::with_capacity(n);
+    let mut medians = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        resample.clear();
+        for _ in 0..n {
+            resample.push(values[next_idx()]);
+        }
+        resample.sort_by(f64::total_cmp);
+        medians.push(exact_median_sorted(&resample));
+    }
+    medians.sort_by(f64::total_cmp);
+    let lo_idx = exact_rank_ceil(BOOTSTRAP_RESAMPLES, 25, 1000) - 1;
+    let hi_idx = exact_rank_ceil(BOOTSTRAP_RESAMPLES, 975, 1000) - 1;
+    let low = medians[lo_idx];
+    let high = medians[hi_idx.max(lo_idx)];
+    ConfidenceInterval95 { low, high }
+}
+
+fn write_opt_json_f64(out: &mut String, val: Option<f64>) {
+    match val {
+        Some(v) if v.is_finite() => write_json_f64(out, v),
+        _ => out.push_str("null"),
+    }
+}
+
+fn write_group_stats_json(out: &mut String, g: &AbbaGroupStats) {
+    let _ = write!(out, "{{\"sample_count\":{}", g.sample_count);
+    for (name, val) in [
+        ("median", g.median),
+        ("q1", g.q1),
+        ("q3", g.q3),
+        ("iqr", g.iqr),
+        ("mad", g.mad),
+        ("mean", g.mean),
+        ("std_dev", g.std_dev),
+        ("min", g.min),
+        ("max", g.max),
+        ("one_percent_low", g.one_percent_low),
+    ] {
+        let _ = write!(out, ",\"{name}\":");
+        write_json_f64(out, val);
+    }
+    out.push('}');
 }
 
 fn safe_midpoint(a: f64, b: f64) -> f64 {

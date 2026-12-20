@@ -987,8 +987,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn expect_lit(&mut self, lit: &[u8], out: JsonVal) -> Result<JsonVal, String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
+        let Some(end) = self.pos.checked_add(lit.len()) else {
+            return Err("invalid JSON literal".to_owned());
+        };
+        if self.bytes.get(self.pos..end) == Some(lit) {
+            self.pos = end;
             Ok(out)
         } else {
             Err("invalid JSON literal".to_owned())
@@ -1117,7 +1120,10 @@ impl<'a> JsonParser<'a> {
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid UTF-8 in JSON number")?;
         if negative || is_float {
-            let _: f64 = raw.parse().map_err(|_| "invalid JSON number".to_owned())?;
+            let val: f64 = raw.parse().map_err(|_| "invalid JSON number".to_owned())?;
+            if !val.is_finite() {
+                return Err("non-finite JSON number".to_owned());
+            }
             return Ok(JsonVal::Float);
         }
         let int_str = std::str::from_utf8(&self.bytes[int_start..self.pos])

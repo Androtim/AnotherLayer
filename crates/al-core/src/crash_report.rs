@@ -442,12 +442,16 @@ impl CrashDiagnosticBundle {
             "    \"vram_headroom_bytes\": {},",
             self.vram_headroom_bytes
         );
-        let pressure = if self.pressure_0_1.is_finite() {
+        let pressure = if self.pressure_0_1.is_finite() && self.pressure_0_1 != 0.0 {
             self.pressure_0_1
         } else {
             0.0
         };
-        let _ = writeln!(out, "    \"pressure_0_1\": {pressure:.4},");
+        if pressure == 0.0 || (pressure.abs() >= 1e-4 && pressure.abs() < 1e15) {
+            let _ = writeln!(out, "    \"pressure_0_1\": {pressure:.4},");
+        } else {
+            let _ = writeln!(out, "    \"pressure_0_1\": {pressure:e},");
+        }
         out.push_str("    \"classes\": {\n");
         for (idx, entry) in self.memory_peaks.iter().enumerate() {
             let comma = if idx + 1 == self.memory_peaks.len() {
@@ -519,11 +523,9 @@ impl CrashDiagnosticBundle {
                     TelemetryValue::U64(n) => n.to_string(),
                     TelemetryValue::I64(n) => n.to_string(),
                     TelemetryValue::F64(n) => {
-                        if n.is_finite() {
-                            format!("{n:.6}")
-                        } else {
-                            "0.0".to_owned()
-                        }
+                        let mut buf = String::new();
+                        crate::telemetry::write_json_f64(&mut buf, *n);
+                        buf
                     }
                     TelemetryValue::Bool(b) => b.to_string(),
                     TelemetryValue::Str(s) => format!("\"{}\"", escape_json(s)),

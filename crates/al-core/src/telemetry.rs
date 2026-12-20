@@ -413,7 +413,7 @@ impl TelemetryEvent {
                 }
                 TelemetryValue::F64(n) => {
                     if n.is_finite() {
-                        let _ = write!(out, "{n:.6}");
+                        write_json_f64(&mut out, *n);
                     } else {
                         out.push_str("null");
                     }
@@ -726,56 +726,30 @@ impl TelemetrySnapshot {
             "    \"vram_headroom_bytes\": {},",
             self.memory.vram_headroom_bytes
         );
-        let _ = writeln!(
-            out,
-            "    \"pressure_0_1\": {:.4},",
-            finite_or_zero(self.memory.pressure_0_1)
-        );
-        let _ = writeln!(
-            out,
-            "    \"reported_budget_clamp_ratio\": {:.4}",
-            finite_or_zero(self.memory.reported_budget_clamp_ratio)
-        );
+        let _ = write!(out, "    \"pressure_0_1\": ");
+        write_json_f64_fixed4(&mut out, self.memory.pressure_0_1);
+        out.push_str(",\n");
+        let _ = write!(out, "    \"reported_budget_clamp_ratio\": ");
+        write_json_f64_fixed4(&mut out, self.memory.reported_budget_clamp_ratio);
+        out.push('\n');
         out.push_str("  },\n");
 
         // RHI & Frame Pacing
         out.push_str("  \"rhi\": {\n");
         let _ = writeln!(out, "    \"frame_count\": {},", self.rhi.frame_count);
-        let _ = writeln!(
-            out,
-            "    \"mean_ms\": {:.4},",
-            finite_or_zero(self.rhi.mean_ms)
-        );
-        let _ = writeln!(
-            out,
-            "    \"p50_ms\": {:.4},",
-            finite_or_zero(self.rhi.p50_ms)
-        );
-        let _ = writeln!(
-            out,
-            "    \"p95_ms\": {:.4},",
-            finite_or_zero(self.rhi.p95_ms)
-        );
-        let _ = writeln!(
-            out,
-            "    \"p99_ms\": {:.4},",
-            finite_or_zero(self.rhi.p99_ms)
-        );
-        let _ = writeln!(
-            out,
-            "    \"fps_mean\": {:.4},",
-            finite_or_zero(self.rhi.fps_mean)
-        );
-        let _ = writeln!(
-            out,
-            "    \"fps_1pct_low\": {:.4},",
-            finite_or_zero(self.rhi.fps_1pct_low)
-        );
-        let _ = writeln!(
-            out,
-            "    \"fps_0_1pct_low\": {:.4},",
-            finite_or_zero(self.rhi.fps_0_1pct_low)
-        );
+        for (label, val) in [
+            ("mean_ms", self.rhi.mean_ms),
+            ("p50_ms", self.rhi.p50_ms),
+            ("p95_ms", self.rhi.p95_ms),
+            ("p99_ms", self.rhi.p99_ms),
+            ("fps_mean", self.rhi.fps_mean),
+            ("fps_1pct_low", self.rhi.fps_1pct_low),
+            ("fps_0_1pct_low", self.rhi.fps_0_1pct_low),
+        ] {
+            let _ = write!(out, "    \"{label}\": ");
+            write_json_f64_fixed4(&mut out, val);
+            out.push_str(",\n");
+        }
         let _ = writeln!(out, "    \"cpu_time_us\": {},", self.rhi.cpu_time_us);
         let _ = writeln!(out, "    \"gpu_time_us\": {},", self.rhi.gpu_time_us);
         let _ = writeln!(
@@ -897,7 +871,9 @@ impl TelemetrySnapshot {
             self.rows_lost,
             self.loader.pe_sections_mapped,
             self.loader.base_relocs_applied,
-            self.loader.static_tls_template_bytes + self.loader.static_tls_zero_fill_bytes,
+            self.loader
+                .static_tls_template_bytes
+                .saturating_add(self.loader.static_tls_zero_fill_bytes),
             self.loader.pdata_runtime_functions_scanned,
             self.loader.amd_isa_detected_total,
             self.loader.amd_isa_rewritten_total,
@@ -987,7 +963,9 @@ impl TelemetrySnapshot {
                 "static_tls_bytes",
                 "bytes",
                 Some(
-                    (self.loader.static_tls_template_bytes + self.loader.static_tls_zero_fill_bytes)
+                    self.loader
+                        .static_tls_template_bytes
+                        .saturating_add(self.loader.static_tls_zero_fill_bytes)
                         as f64,
                 ),
             ),
@@ -1049,10 +1027,12 @@ impl TelemetrySnapshot {
             let comma = if idx + 1 < metrics.len() { "," } else { "" };
             match val {
                 Some(v) if v.is_finite() => {
-                    let _ = writeln!(
+                    let _ = write!(
                         out,
-                        "    {{ \"name\": \"{name}\", \"unit\": \"{unit}\", \"value\": {v:.4} }}{comma}"
+                        "    {{ \"name\": \"{name}\", \"unit\": \"{unit}\", \"value\": "
                     );
+                    write_json_f64_fixed4(&mut out, *v);
+                    let _ = writeln!(out, " }}{comma}");
                 }
                 _ => {
                     let _ = writeln!(
@@ -1348,33 +1328,35 @@ impl FlightRecorder {
         }
         match isa {
             AmdIsaInstruction::Clzero => {
-                state.loader.clzero_detected += 1;
+                state.loader.clzero_detected = state.loader.clzero_detected.saturating_add(1);
                 if rewritten {
-                    state.loader.clzero_rewritten += 1;
+                    state.loader.clzero_rewritten = state.loader.clzero_rewritten.saturating_add(1);
                 }
             }
             AmdIsaInstruction::Insertq => {
-                state.loader.insertq_detected += 1;
+                state.loader.insertq_detected = state.loader.insertq_detected.saturating_add(1);
                 if rewritten {
-                    state.loader.insertq_rewritten += 1;
+                    state.loader.insertq_rewritten =
+                        state.loader.insertq_rewritten.saturating_add(1);
                 }
             }
             AmdIsaInstruction::Extrq => {
-                state.loader.extrq_detected += 1;
+                state.loader.extrq_detected = state.loader.extrq_detected.saturating_add(1);
                 if rewritten {
-                    state.loader.extrq_rewritten += 1;
+                    state.loader.extrq_rewritten = state.loader.extrq_rewritten.saturating_add(1);
                 }
             }
             AmdIsaInstruction::Monitorx => {
-                state.loader.monitorx_detected += 1;
+                state.loader.monitorx_detected = state.loader.monitorx_detected.saturating_add(1);
                 if rewritten {
-                    state.loader.monitorx_rewritten += 1;
+                    state.loader.monitorx_rewritten =
+                        state.loader.monitorx_rewritten.saturating_add(1);
                 }
             }
             AmdIsaInstruction::Mwaitx => {
-                state.loader.mwaitx_detected += 1;
+                state.loader.mwaitx_detected = state.loader.mwaitx_detected.saturating_add(1);
                 if rewritten {
-                    state.loader.mwaitx_rewritten += 1;
+                    state.loader.mwaitx_rewritten = state.loader.mwaitx_rewritten.saturating_add(1);
                 }
             }
         }
@@ -1859,11 +1841,46 @@ fn clamp_finite_0_1(val: f64, nan_fallback: f64) -> f64 {
 
 #[inline]
 fn finite_or_zero(val: f64) -> f64 {
-    if val.is_finite() {
+    if val.is_finite() && val != 0.0 {
         val
     } else {
         0.0
     }
+}
+
+pub(crate) fn write_json_f64(out: &mut String, val: f64) {
+    let clean = finite_or_zero(val);
+    if clean == 0.0 || (clean.abs() >= 1e-4 && clean.abs() < 1e15) {
+        let _ = write!(out, "{clean:.6}");
+    } else {
+        let _ = write!(out, "{clean:e}");
+    }
+}
+
+fn write_json_f64_fixed4(out: &mut String, val: f64) {
+    let clean = finite_or_zero(val);
+    if clean == 0.0 || (clean.abs() >= 1e-4 && clean.abs() < 1e15) {
+        let _ = write!(out, "{clean:.4}");
+    } else {
+        let _ = write!(out, "{clean:e}");
+    }
+}
+
+fn safe_positive_mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let max_val = values.iter().copied().fold(0.0_f64, f64::max);
+    if max_val <= 0.0 || !max_val.is_finite() {
+        return 0.0;
+    }
+    let scaled_sum: f64 = values.iter().map(|&x| x / max_val).sum();
+    (scaled_sum / (values.len() as f64)) * max_val
+}
+
+fn exact_rank_ceil(n: usize, num: u128, den: u128) -> usize {
+    let rank = (n as u128).saturating_mul(num).div_ceil(den);
+    usize::try_from(rank).unwrap_or(n).clamp(1, n)
 }
 
 fn recompute_rhi_pacing(samples: &[f64], out: &mut RhiTelemetry) {
@@ -1871,32 +1888,35 @@ fn recompute_rhi_pacing(samples: &[f64], out: &mut RhiTelemetry) {
         return;
     }
     let n = samples.len();
-    let sum: f64 = samples.iter().sum();
-    let mean_ms = if sum.is_finite() {
-        sum / (n as f64)
-    } else {
-        samples.iter().map(|&x| x / (n as f64)).sum()
-    };
+    let mean_ms = safe_positive_mean(samples);
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
 
-    let pct = |q: f64| -> f64 {
-        let rank = ((n as f64) * q).ceil().max(1.0) as usize;
-        sorted[rank.min(n) - 1]
-    };
-    let one_pct_count = ((n as f64) * 0.01).ceil().max(1.0) as usize;
-    let point_one_pct_count = ((n as f64) * 0.001).ceil().max(1.0) as usize;
-    let worst_1pct_ms = sorted[n - one_pct_count..].iter().sum::<f64>() / (one_pct_count as f64);
-    let worst_0_1pct_ms =
-        sorted[n - point_one_pct_count..].iter().sum::<f64>() / (point_one_pct_count as f64);
+    let pct = |num: u128, den: u128| -> f64 { sorted[exact_rank_ceil(n, num, den) - 1] };
+    let one_pct_count = exact_rank_ceil(n, 1, 100);
+    let point_one_pct_count = exact_rank_ceil(n, 1, 1000);
+    let worst_1pct_ms = safe_positive_mean(&sorted[n - one_pct_count..]);
+    let worst_0_1pct_ms = safe_positive_mean(&sorted[n - point_one_pct_count..]);
 
-    out.mean_ms = mean_ms;
-    out.p50_ms = pct(0.50);
-    out.p95_ms = pct(0.95);
-    out.p99_ms = pct(0.99);
-    out.fps_mean = 1000.0 / mean_ms;
-    out.fps_1pct_low = 1000.0 / worst_1pct_ms;
-    out.fps_0_1pct_low = 1000.0 / worst_0_1pct_ms;
+    out.mean_ms = finite_or_zero(mean_ms);
+    out.p50_ms = finite_or_zero(pct(500, 1000));
+    out.p95_ms = finite_or_zero(pct(950, 1000));
+    out.p99_ms = finite_or_zero(pct(990, 1000));
+    out.fps_mean = if mean_ms > 0.0 {
+        finite_or_zero(1000.0 / mean_ms)
+    } else {
+        0.0
+    };
+    out.fps_1pct_low = if worst_1pct_ms > 0.0 {
+        finite_or_zero(1000.0 / worst_1pct_ms)
+    } else {
+        0.0
+    };
+    out.fps_0_1pct_low = if worst_0_1pct_ms > 0.0 {
+        finite_or_zero(1000.0 / worst_0_1pct_ms)
+    } else {
+        0.0
+    };
 }
 
 /// Strips raw directory prefixes from any file/label string so private local paths
@@ -2002,7 +2022,7 @@ fn escape_json(s: &str) -> String {
 fn monotonic_approx_ns() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 

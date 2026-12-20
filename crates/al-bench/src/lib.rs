@@ -7,7 +7,8 @@ pub mod frame_pacer;
 
 pub use abba::{
     evaluate_abba_pairs, exact_median_and_quartiles, run_abba_benchmark, AbbaConfig,
-    AbbaGroupStats, AbbaPairObservation, AbbaReport, AbbaVerdict, MIN_ABBA_PAIRS,
+    AbbaGroupStats, AbbaPairObservation, AbbaReport, AbbaVerdict, ConfidenceInterval95,
+    MIN_ABBA_PAIRS,
 };
 use al_core::{AlError, FlightRecorder, TelemetrySnapshot};
 pub use frame_pacer::{FramePaceStats, FramePaceTarget, FramePacer, PacedFrameSample};
@@ -26,6 +27,7 @@ pub struct FrameStats {
     pub p50_frame_ms: f64,
     pub p95_frame_ms: f64,
     pub p99_frame_ms: f64,
+    pub p99_9_frame_ms: f64,
     pub one_percent_low_fps: f64,
     pub point_one_percent_low_fps: f64,
     pub min_frame_ms: f64,
@@ -77,12 +79,13 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
 
     let min_frame_ms = sorted[0];
     let max_frame_ms = sorted[n - 1];
-    let p50_frame_ms = percentile_nearest_rank(&sorted, 0.50);
-    let p95_frame_ms = percentile_nearest_rank(&sorted, 0.95);
-    let p99_frame_ms = percentile_nearest_rank(&sorted, 0.99);
+    let p50_frame_ms = percentile_nearest_rank_ratio(&sorted, 500, 1000);
+    let p95_frame_ms = percentile_nearest_rank_ratio(&sorted, 950, 1000);
+    let p99_frame_ms = percentile_nearest_rank_ratio(&sorted, 990, 1000);
+    let p99_9_frame_ms = percentile_nearest_rank_ratio(&sorted, 999, 1000);
 
-    let one_pct_count = (((n as f64) * 0.01).ceil().max(1.0) as usize).clamp(1, n);
-    let point_one_pct_count = (((n as f64) * 0.001).ceil().max(1.0) as usize).clamp(1, n);
+    let one_pct_count = exact_rank_ceil(n, 1, 100);
+    let point_one_pct_count = exact_rank_ceil(n, 1, 1000);
 
     let worst_1pct_mean_ms = safe_positive_mean(&sorted[n - one_pct_count..]);
     let worst_0_1pct_mean_ms = safe_positive_mean(&sorted[n - point_one_pct_count..]);
@@ -106,6 +109,7 @@ pub fn compute_frame_stats(frame_times_ms: &[f64]) -> Result<FrameStats, AlError
         p50_frame_ms,
         p95_frame_ms,
         p99_frame_ms,
+        p99_9_frame_ms,
         one_percent_low_fps,
         point_one_percent_low_fps,
         min_frame_ms,
@@ -147,10 +151,14 @@ pub(crate) fn format_json_f64_compact(value: f64) -> String {
     s
 }
 
-fn percentile_nearest_rank(sorted: &[f64], quantile: f64) -> f64 {
+pub(crate) fn exact_rank_ceil(n: usize, num: u128, den: u128) -> usize {
+    let rank = (n as u128).saturating_mul(num).div_ceil(den);
+    usize::try_from(rank).unwrap_or(n).clamp(1, n)
+}
+
+fn percentile_nearest_rank_ratio(sorted: &[f64], num: u128, den: u128) -> f64 {
     let n = sorted.len();
-    let rank = ((n as f64) * quantile).ceil().max(1.0) as usize;
-    sorted[rank.min(n) - 1]
+    sorted[exact_rank_ceil(n, num, den) - 1]
 }
 
 /// Versioned benchmark report serialized as JSON (`schema_version: 1`).
@@ -251,6 +259,8 @@ impl BenchmarkReport {
         write_json_f64(&mut out, self.stats.p95_frame_ms);
         out.push_str(",\"p99_frame_ms\":");
         write_json_f64(&mut out, self.stats.p99_frame_ms);
+        out.push_str(",\"p99_9_frame_ms\":");
+        write_json_f64(&mut out, self.stats.p99_9_frame_ms);
         out.push_str(",\"one_percent_low_fps\":");
         write_json_f64(&mut out, self.stats.one_percent_low_fps);
         out.push_str(",\"point_one_percent_low_fps\":");
@@ -317,17 +327,28 @@ impl BenchmarkReport {
             return Err(AlError::parse("al-bench", "stats.sample_count must be > 0"));
         }
 
+        let min_frame_ms = get_positive_f64(stats_obj, "min_frame_ms")?;
+        let max_frame_ms = get_positive_f64(stats_obj, "max_frame_ms")?;
+        let p50_frame_ms = get_positive_f64(stats_obj, "p50_frame_ms")?;
+        let p95_frame_ms = get_positive_f64(stats_obj, "p95_frame_ms")?;
+        let p99_frame_ms = get_positive_f64(stats_obj, "p99_frame_ms")?;
+        let p99_9_frame_ms = if stats_obj.contains_key("p99_9_frame_ms") {
+            get_positive_f64(stats_obj, "p99_9_frame_ms")?
+        } else {
+            max_frame_ms
+        };
         let stats = FrameStats {
             sample_count,
             mean_frame_ms: get_positive_f64(stats_obj, "mean_frame_ms")?,
             mean_fps: get_positive_f64(stats_obj, "mean_fps")?,
-            p50_frame_ms: get_positive_f64(stats_obj, "p50_frame_ms")?,
-            p95_frame_ms: get_positive_f64(stats_obj, "p95_frame_ms")?,
-            p99_frame_ms: get_positive_f64(stats_obj, "p99_frame_ms")?,
+            p50_frame_ms,
+            p95_frame_ms,
+            p99_frame_ms,
+            p99_9_frame_ms,
             one_percent_low_fps: get_positive_f64(stats_obj, "one_percent_low_fps")?,
             point_one_percent_low_fps: get_positive_f64(stats_obj, "point_one_percent_low_fps")?,
-            min_frame_ms: get_positive_f64(stats_obj, "min_frame_ms")?,
-            max_frame_ms: get_positive_f64(stats_obj, "max_frame_ms")?,
+            min_frame_ms,
+            max_frame_ms,
             std_dev_ms: get_non_negative_f64(stats_obj, "std_dev_ms")?,
             stability_score: get_unit_interval_f64(stats_obj, "stability_score")?,
         };
@@ -335,6 +356,17 @@ impl BenchmarkReport {
             return Err(AlError::parse(
                 "al-bench",
                 "stats.min_frame_ms must be <= stats.max_frame_ms",
+            ));
+        }
+        if !(stats.min_frame_ms <= stats.p50_frame_ms
+            && stats.p50_frame_ms <= stats.p95_frame_ms
+            && stats.p95_frame_ms <= stats.p99_frame_ms
+            && stats.p99_frame_ms <= stats.p99_9_frame_ms
+            && stats.p99_9_frame_ms <= stats.max_frame_ms)
+        {
+            return Err(AlError::parse(
+                "al-bench",
+                "stats percentiles must satisfy min <= p50 <= p95 <= p99 <= p99_9 <= max",
             ));
         }
 
@@ -749,7 +781,12 @@ impl<'a> JsonParser<'a> {
                 Ok(v) => v,
                 Err(e) => break Err(e),
             };
-            map.insert(key, val);
+            if map.insert(key.clone(), val).is_some() {
+                break Err(AlError::parse(
+                    "al-bench",
+                    format!("duplicate JSON key `{key}`"),
+                ));
+            }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -944,6 +981,7 @@ mod tests {
         assert_eq!(stats.p50_frame_ms, 10.0);
         assert_eq!(stats.p95_frame_ms, 10.0);
         assert_eq!(stats.p99_frame_ms, 10.0);
+        assert_eq!(stats.p99_9_frame_ms, 20.0);
 
         // Worst 1% (10 frames): 9 * 20.0 + 50.0 = 230.0 -> mean 23.0 ms -> 43.478 FPS
         assert!((stats.one_percent_low_fps - (1000.0 / 23.0)).abs() < 1e-6);

@@ -1,0 +1,82 @@
+{
+  "entry": 330,
+  "milestone": "Phase 2",
+  "title": "Harden al-core telemetry/JSON edge cases and add exact p99.9 percentiles, A-B-B-A confidence intervals, and 5,000+ deterministic fuzz cases",
+  "branch": "entry330-core-bench-percentiles-abba-and-fuzz",
+  "base_commit": "4d48c86",
+  "ownership": [
+    "crates/al-core/**",
+    "crates/al-bench/**",
+    "progress/traces/entry330_core_bench_percentiles_abba_and_fuzz.json"
+  ],
+  "al_bench_enhancements": [
+    "Added p99_9_frame_ms to FrameStats, p99_9_ms to FramePaceStats, and p99_9_frame_ms JSON serialization in BenchmarkReport (with legacy-read fallback to max_frame_ms when omitted).",
+    "Replaced floating-point nearest-rank quantile multiplication with exact u128::div_ceil rational ranks (exact_rank_ceil / percentile_nearest_rank_ratio) across p50, p95, p99, p99.9, 1% low, and 0.1% low FPS to eliminate binary float rounding drift.",
+    "Added strict percentile monotonicity validation (min <= p50 <= p95 <= p99 <= p99.9 <= max) and duplicate JSON object key rejection in BenchmarkReport::from_json.",
+    "Added ConfidenceInterval95, MAD (median absolute deviation), Bessel-corrected sample std_dev (overflow/underflow-safe via max_abs scaling), paired Student-t statistic and 95% CI (exact df=1..=30 table plus Cornish-Fisher expansion for df>30), Welch two-sample t-statistic and Welch-Satterthwaite degrees of freedom, and deterministic 95% median CI (1,000-resample splitmix64 bootstrap for pairs_n <= 512; exact asymptotic binomial order-statistic CI for pairs_n > 512).",
+    "Tightened AbbaVerdict significance gating so SignificantGain and SignificantRegression require effect size, SNR over IQR, >=75% paired block consistency, and both paired_mean_ci95 and bootstrap_median_ci95 strictly excluding zero in the direction of median_delta.",
+    "Added AbbaReport::to_json() and exported all new confidence metrics in AbbaReport::to_orvia_knowledge_json() with strict NaN/Inf-free formatting."
+  ],
+  "al_core_bugs_hardened": [
+    {
+      "file": "crates/al-core/src/telemetry.rs",
+      "issue": "recompute_rhi_pacing summed worst 1% and 0.1% tails directly without scaling, overflowing to Inf when n >= 101 had multiple f64::MAX samples, and computed mean via unscaled sum / float quantile ceil.",
+      "fix": "Switched mean and tail averages to scaled safe_positive_mean, exact u128::div_ceil rational ranks clamped to [1, n], and finite_or_zero sanitization on derived FPS metrics."
+    },
+    {
+      "file": "crates/al-core/src/telemetry.rs",
+      "issue": "to_orvia_knowledge_record_json computed static_tls_template_bytes + static_tls_zero_fill_bytes without saturating arithmetic (debug overflow panic at u64::MAX).",
+      "fix": "Replaced with saturating_add in both summary text and metric emission."
+    },
+    {
+      "file": "crates/al-core/src/telemetry.rs",
+      "issue": "record_amd_isa_site used unchecked += 1 on the 10 per-ISA counters while total counters used saturating_add.",
+      "fix": "Changed all 10 per-ISA detected/rewritten increments to saturating_add(1)."
+    },
+    {
+      "file": "crates/al-core/src/telemetry.rs",
+      "issue": "monotonic_approx_ns truncated Duration::as_nanos() via `as u64`.",
+      "fix": "Changed to u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)."
+    },
+    {
+      "file": "crates/al-core/src/telemetry.rs",
+      "issue": "TelemetryEvent::to_json_line, to_summary_json, and to_orvia_knowledge_record_json emitted -0.000000 for negative zero and 316-digit decimal strings for f64::MAX.",
+      "fix": "Added compact finite JSON formatters (write_json_f64 and write_json_f64_fixed4) emitting 0.0 for non-finite/-0.0 and scientific notation outside [1e-4, 1e15)."
+    },
+    {
+      "file": "crates/al-core/src/crash_report.rs",
+      "issue": "CrashDiagnosticBundle::to_json emitted 314-316 digit strings for extreme finite pressure_0_1 and TelemetryValue::F64 values and -0.000000 for -0.0.",
+      "fix": "Reused compact scientific-notation formatting for extreme finite floats and normalized -0.0 to 0.0."
+    },
+    {
+      "file": "crates/al-core/src/plugin_abi.rs",
+      "issue": "JsonParser::parse_number accepted non-finite float strings like 1e500, and expect_lit added lit.len() without checked_add.",
+      "fix": "Rejected non-finite floats during parsing and switched expect_lit to checked_add."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 5000,
+    "breakdown": {
+      "al_bench_entry330_percentiles_and_abba_fuzz": 2500,
+      "al_bench_existing_json_stats_abba_fuzz": 3800,
+      "al_core_entry330_plugin_manifest_json_fuzz": 2500,
+      "al_core_existing_descriptor_path_sanitize_fuzz": 3300
+    },
+    "tests_passed": {
+      "al_bench_unit": 14,
+      "al_bench_integration": 6,
+      "al_core_unit": 25,
+      "al_core_integration": 6,
+      "total_passed": 51,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-core -p al-bench --all-targets -- -D warnings",
+      "cargo test -p al-core -p al-bench (CARGO_TARGET_DIR=/tmp/al-wsl-shader, CARGO_INCREMENTAL=0, CARGO_PROFILE_DEV_DEBUG=0)",
+      "cargo run -p xtask -- policy",
+      "cargo run -p xtask -- devlog-check"
+    ],
+    "notes": "Zero external crates added to Cargo.lock. WSL /tmp tmpfs was at 99% due to sibling worker caches, so incremental debug info inside /tmp/al-wsl-shader was cleared and tests ran cleanly with CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0."
+  }
+}

@@ -689,3 +689,157 @@ fn path_sanitization_and_sha256_fuzzing() {
     let err = AlError::invalid_input("core::fuzz", "ok");
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
+
+#[test]
+fn entry330_core_overflow_extreme_timestamps_and_2500_manifest_fuzz_cases() {
+    use al_core::plugin_abi::PluginManifest;
+    use al_core::{AmdIsaInstruction, TelemetryEvent};
+
+    // 1. Extreme timestamps (0 and u64::MAX) serialize cleanly as valid JSONL lines.
+    for ts in [0u64, 1, u64::MAX - 1, u64::MAX] {
+        let mut fields = BTreeMap::new();
+        fields.insert("neg_zero".to_owned(), TelemetryValue::F64(-0.0));
+        fields.insert("f64_max".to_owned(), TelemetryValue::F64(f64::MAX));
+        fields.insert(
+            "f64_tiny".to_owned(),
+            TelemetryValue::F64(f64::MIN_POSITIVE),
+        );
+        fields.insert("nan_sample".to_owned(), TelemetryValue::F64(f64::NAN));
+        fields.insert(
+            "overflow_sample".to_owned(),
+            TelemetryValue::F64(f64::INFINITY),
+        );
+        let ev = TelemetryEvent {
+            seq: ts,
+            timestamp_ns: ts,
+            thread_tag: ts,
+            domain: SubsystemDomain::Rhi,
+            kind: "entry330.extreme_ts".to_owned(),
+            duration_us: Some(ts),
+            message: "timestamp boundary check".to_owned(),
+            fields,
+        };
+        let line = ev.to_json_line();
+        assert!(line.contains(&format!("\"timestamp_ns\":{ts}")));
+        assert!(!line.contains("-0.000000"));
+        assert!(!line.contains("NaN"));
+        assert!(!line.contains("inf"));
+        assert!(line.contains("\"overflow_sample\":null"));
+        assert!(line.contains("\"nan_sample\":null"));
+        assert!(
+            line.len() < 512,
+            "extreme f64 blew up JSONL line: {}",
+            line.len()
+        );
+    }
+
+    // 2. recompute_rhi_pacing with n=150 including multiple f64::MAX samples must not overflow tail sum.
+    let rec = FlightRecorder::new(test_provenance("entry330-rhi-tail-overflow"));
+    for _ in 0..146 {
+        rec.record_frame_sample(16.6, 100, 100, 1, 0);
+    }
+    for _ in 0..4 {
+        rec.record_frame_sample(f64::MAX, 100, 100, 1, 0);
+    }
+    // Extreme static TLS sizes (u64::MAX + u64::MAX) must saturate rather than panic.
+    rec.record_static_tls(u64::MAX, u64::MAX, u64::MAX);
+    rec.record_amd_isa_site(AmdIsaInstruction::Clzero, 0, 3, true, "stub");
+    let snap = rec.snapshot(8);
+    assert_eq!(snap.rhi.frame_count, 150);
+    assert!(snap.rhi.mean_ms.is_finite());
+    assert!(snap.rhi.fps_1pct_low.is_finite());
+    assert!(snap.rhi.fps_0_1pct_low.is_finite());
+    assert!(snap.rhi.fps_1pct_low > 0.0);
+    let summary = snap.to_summary_json();
+    assert!(!summary.contains("NaN"));
+    assert!(!summary.contains("inf"));
+    assert!(summary.len() < 8192);
+    let orvia = snap.to_orvia_knowledge_record_json();
+    assert!(!orvia.contains("NaN"));
+    assert!(!orvia.contains("inf"));
+
+    // 3. Subnormal frame duration that overflows 1000.0 / ms to Inf sanitizes cleanly to 0.0.
+    let sub_rec = FlightRecorder::new(test_provenance("entry330-subnormal"));
+    sub_rec.record_frame_sample(1e-308, 1, 1, 1, 0);
+    let sub_snap = sub_rec.snapshot(0);
+    assert!(sub_snap.rhi.fps_mean.is_finite());
+    assert!(sub_snap.rhi.fps_1pct_low.is_finite());
+    assert!(sub_snap.rhi.fps_0_1pct_low.is_finite());
+
+    // 4. CrashDiagnosticBundle with extreme finite pressure & f64::MAX stays compact and NaN/Inf-free.
+    let mut extreme_snap = snap;
+    extreme_snap.memory.pressure_0_1 = f64::MAX;
+    let bundle = CrashDiagnosticBundle::builder(
+        &extreme_snap,
+        FaultContext::new(
+            0xC000_0005,
+            "AV",
+            u64::MAX,
+            0,
+            u64::MAX,
+            "mod.dll",
+            0,
+            "extreme",
+        ),
+    )
+    .build();
+    let crash_json = bundle.to_json();
+    assert!(!crash_json.contains("NaN"));
+    assert!(!crash_json.contains("inf"));
+    assert!(crash_json.len() < 8192);
+
+    // 5. Reject non-finite JSON numbers in PluginManifest::parse_str.
+    assert!(PluginManifest::parse_str(r#"{"schema_version":1,"id":"a","extra":1e500}"#).is_err());
+
+    // 6. 2,500 deterministic malformed JSON fuzz cases against PluginManifest::parse_str.
+    let mut rng = SplitMix64::new(0x0330_C02E_F022_2500);
+    let base_manifest = r#"{"id":"fuzz-plugin","name":"Fuzz Plugin","version":"1.0.0","abi_version":1,"entry_library":"fuzz.dll","capabilities":["telemetry"],"enabled":true}"#;
+    let valid = PluginManifest::parse_str(base_manifest);
+    assert!(valid.is_ok());
+    let base_bytes = base_manifest.as_bytes();
+    for i in 0..2_500usize {
+        let candidate = if (i % 3) == 0 {
+            rng.random_adversarial_string(192)
+        } else {
+            let mut b = base_bytes.to_vec();
+            let ops = 1 + rng.next_usize(4);
+            for _ in 0..ops {
+                if b.is_empty() {
+                    break;
+                }
+                match rng.next_usize(4) {
+                    0 => {
+                        let idx = rng.next_usize(b.len());
+                        b[idx] = (rng.next_u64() & 0x7F) as u8;
+                    }
+                    1 => {
+                        let idx = rng.next_usize(b.len());
+                        b.remove(idx);
+                    }
+                    2 => {
+                        let new_len = rng.next_usize(b.len());
+                        b.truncate(new_len);
+                    }
+                    _ => {
+                        let idx = rng.next_usize(b.len());
+                        let toks: &[&[u8]] = &[
+                            b"1e500",
+                            b"NaN",
+                            b"Infinity",
+                            b"\\uD800",
+                            b"\\u0000",
+                            b"null",
+                            b"[[[[",
+                            b"\"a\":1,\"a\":2",
+                            b"18446744073709551616",
+                        ];
+                        let t = toks[rng.next_usize(toks.len())];
+                        b.splice(idx..idx, t.iter().copied());
+                    }
+                }
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        };
+        let _ = PluginManifest::parse_str(&candidate);
+    }
+}

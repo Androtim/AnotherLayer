@@ -285,6 +285,7 @@ fn bench_regressions_deep_json_truncation_overflow_and_escapes() {
             p50_frame_ms: 16.6,
             p95_frame_ms: 16.6,
             p99_frame_ms: 16.6,
+            p99_9_frame_ms: 16.6,
             one_percent_low_fps: 60.0,
             point_one_percent_low_fps: 60.0,
             min_frame_ms: 16.6,
@@ -466,7 +467,9 @@ fn bench_json_and_stats_deterministic_fuzz_under_one_second() {
             assert!(st.min_frame_ms <= st.p50_frame_ms);
             assert!(st.p50_frame_ms <= st.p95_frame_ms);
             assert!(st.p95_frame_ms <= st.p99_frame_ms);
-            assert!(st.p99_frame_ms <= st.max_frame_ms);
+            assert!(st.p99_frame_ms <= st.p99_9_frame_ms);
+            assert!(st.p99_9_frame_ms <= st.max_frame_ms);
+            assert!(st.point_one_percent_low_fps <= st.one_percent_low_fps + 1e-9);
         }
 
         let run_id = rng.random_adversarial_text(&text_frags, 32);
@@ -562,7 +565,27 @@ fn bench_json_and_stats_deterministic_fuzz_under_one_second() {
             assert!(abba_rep.median_delta.is_finite());
             assert!(abba_rep.relative_delta_pct.is_finite());
             assert!(abba_rep.improvement_pct.is_finite());
+            assert!(abba_rep.paired_diff_mad.is_finite() && abba_rep.paired_diff_mad >= 0.0);
+            assert!(
+                abba_rep.paired_diff_std_dev.is_finite() && abba_rep.paired_diff_std_dev >= 0.0
+            );
+            assert!(abba_rep.welch_df.is_finite() && abba_rep.welch_df >= 1.0);
+            assert!(abba_rep.paired_mean_ci95.low.is_finite());
+            assert!(abba_rep.paired_mean_ci95.high.is_finite());
+            assert!(abba_rep.paired_mean_ci95.low <= abba_rep.paired_mean_ci95.high);
+            assert!(abba_rep.bootstrap_median_ci95.low.is_finite());
+            assert!(abba_rep.bootstrap_median_ci95.high.is_finite());
+            assert!(abba_rep.bootstrap_median_ci95.low <= abba_rep.bootstrap_median_ci95.high);
+            if let Some(t) = abba_rep.paired_t_stat {
+                assert!(t.is_finite());
+            }
+            if let Some(t) = abba_rep.welch_t_stat {
+                assert!(t.is_finite());
+            }
             assert!((0.0..=1.0).contains(&abba_rep.pair_direction_consistency));
+            let raw_json = abba_rep.to_json();
+            assert!(!raw_json.contains("NaN"));
+            assert!(!raw_json.contains("inf"));
             let orvia = abba_rep
                 .to_orvia_knowledge_json(
                     &rng.random_adversarial_text(&text_frags, 16),
@@ -619,4 +642,191 @@ fn bench_json_and_stats_deterministic_fuzz_under_one_second() {
         "bench_fuzz_hardening exceeded 30.0s budget: {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn entry330_exact_percentiles_abba_confidence_and_2500_fuzz_cases() {
+    // 1. Exact integer rational ranks eliminate binary float drift for p50/p95/p99/p99.9.
+    for n in [58usize, 140, 290, 300, 700, 1000, 3000, 7000] {
+        let samples: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+        let st = compute_frame_stats(&samples).expect("ascending frame sequence");
+        let rank = |num: u128, den: u128| -> f64 {
+            let idx = (n as u128).saturating_mul(num).div_ceil(den) as usize;
+            idx.clamp(1, n) as f64
+        };
+        assert_eq!(st.p50_frame_ms, rank(500, 1000));
+        assert_eq!(st.p95_frame_ms, rank(950, 1000));
+        assert_eq!(st.p99_frame_ms, rank(990, 1000));
+        assert_eq!(st.p99_9_frame_ms, rank(999, 1000));
+        assert!(st.min_frame_ms <= st.p50_frame_ms);
+        assert!(st.p50_frame_ms <= st.p95_frame_ms);
+        assert!(st.p95_frame_ms <= st.p99_frame_ms);
+        assert!(st.p99_frame_ms <= st.p99_9_frame_ms);
+        assert!(st.p99_9_frame_ms <= st.max_frame_ms);
+        assert!(st.point_one_percent_low_fps <= st.one_percent_low_fps + 1e-9);
+    }
+
+    // 2. Duplicate JSON keys and out-of-order percentile fields must be rejected cleanly.
+    let base_json = valid_sample_report().to_json();
+    let dup_key = base_json.replacen("\"width\":1920,", "\"width\":1920,\"width\":1920,", 1);
+    assert!(BenchmarkReport::from_json(&dup_key).is_err());
+
+    let bad_p99_9 = base_json.replace(
+        "\"p99_9_frame_ms\":12.000000",
+        "\"p99_9_frame_ms\":1.000000",
+    );
+    assert!(BenchmarkReport::from_json(&bad_p99_9).is_err());
+
+    // Older schema_version 1 payload without p99_9_frame_ms still decodes safely.
+    let legacy_json = base_json.replace(",\"p99_9_frame_ms\":12.000000", "");
+    let legacy_decoded = BenchmarkReport::from_json(&legacy_json).expect("legacy JSON decodes");
+    assert_eq!(
+        legacy_decoded.stats.p99_9_frame_ms,
+        legacy_decoded.stats.max_frame_ms
+    );
+
+    // 3. ABBA zero-variance constant diffs report None for t-stats and tight exact CIs.
+    let const_pairs = vec![
+        AbbaPairObservation {
+            pair_index: 0,
+            a1: 10.0,
+            b1: 8.0,
+            b2: 8.0,
+            a2: 10.0,
+        };
+        4
+    ];
+    let const_rep = evaluate_abba_pairs(AbbaConfig::default(), &const_pairs).expect("const ABBA");
+    assert_eq!(const_rep.paired_t_stat, None);
+    assert_eq!(const_rep.welch_t_stat, None);
+    assert_eq!(const_rep.baseline_a.mad, 0.0);
+    assert_eq!(const_rep.candidate_b.mad, 0.0);
+    assert_eq!(const_rep.paired_mean_ci95.low, -2.0);
+    assert_eq!(const_rep.paired_mean_ci95.high, -2.0);
+    assert_eq!(const_rep.bootstrap_median_ci95.low, -2.0);
+    assert_eq!(const_rep.bootstrap_median_ci95.high, -2.0);
+    assert!(const_rep.is_statistically_significant);
+    assert_eq!(const_rep.verdict, al_bench::AbbaVerdict::SignificantGain);
+    let const_json = const_rep.to_json();
+    assert!(const_json.contains("\"paired_t_stat\":null"));
+    assert!(const_json.contains("\"welch_t_stat\":null"));
+    assert!(!const_json.contains("NaN"));
+    assert!(!const_json.contains("inf"));
+
+    // 4. High pair-count (> 512) triggers asymptotic binomial order-statistic 95% median CI.
+    let large_pairs: Vec<AbbaPairObservation> = (0..600)
+        .map(|i| {
+            let drift = (i as f64) * 0.001;
+            let jitter = ((i % 7) as f64) * 0.05;
+            AbbaPairObservation {
+                pair_index: i,
+                a1: 10.0 + drift + jitter,
+                b1: 12.0 + drift + jitter,
+                b2: 12.02 + drift + jitter,
+                a2: 10.02 + drift + jitter,
+            }
+        })
+        .collect();
+    let large_cfg = AbbaConfig {
+        pairs_n: 600,
+        ..Default::default()
+    };
+    let large_rep = evaluate_abba_pairs(large_cfg, &large_pairs).expect("600-pair ABBA");
+    assert!(large_rep.paired_mean_ci95.low > 1.9);
+    assert!(large_rep.bootstrap_median_ci95.low > 1.9);
+    assert!(large_rep.is_statistically_significant);
+    assert_eq!(
+        large_rep.verdict,
+        al_bench::AbbaVerdict::SignificantRegression
+    );
+
+    // 5. Small-N noisy spread where CI crosses zero must never trigger a false verdict.
+    let ambiguous_pairs = vec![
+        AbbaPairObservation {
+            pair_index: 0,
+            a1: 10.0,
+            b1: 10.5,
+            b2: 10.5,
+            a2: 10.0,
+        },
+        AbbaPairObservation {
+            pair_index: 1,
+            a1: 10.0,
+            b1: 11.5,
+            b2: 11.5,
+            a2: 10.0,
+        },
+        AbbaPairObservation {
+            pair_index: 2,
+            a1: 10.0,
+            b1: 12.5,
+            b2: 12.5,
+            a2: 10.0,
+        },
+    ];
+    let amb_rep = evaluate_abba_pairs(AbbaConfig::default(), &ambiguous_pairs).expect("ambiguous");
+    assert!(amb_rep.paired_mean_ci95.low < 0.0 && amb_rep.paired_mean_ci95.high > 0.0);
+    assert!(!amb_rep.is_statistically_significant);
+    assert_eq!(amb_rep.verdict, al_bench::AbbaVerdict::NoisyInconclusive);
+
+    // 6. 2,500 deterministic fuzz cases checking percentiles, ABBA CIs, and JSON determinism.
+    let mut rng = SplitMix64::new(0x0330_BE4C_CAFE_2500);
+    for case in 0..2_500usize {
+        if case < 1_500 {
+            let len = 1 + rng.next_usize(128);
+            let mut frames = Vec::with_capacity(len);
+            for _ in 0..len {
+                let v = if (case % 5) == 0 {
+                    rng.next_f64_wild()
+                } else {
+                    rng.next_f64_pos()
+                };
+                frames.push(v);
+            }
+            if let Ok(st) = compute_frame_stats(&frames) {
+                assert!(st.min_frame_ms <= st.p50_frame_ms);
+                assert!(st.p50_frame_ms <= st.p95_frame_ms);
+                assert!(st.p95_frame_ms <= st.p99_frame_ms);
+                assert!(st.p99_frame_ms <= st.p99_9_frame_ms);
+                assert!(st.p99_9_frame_ms <= st.max_frame_ms);
+                assert!(st.one_percent_low_fps.is_finite() && st.one_percent_low_fps > 0.0);
+                assert!(
+                    st.point_one_percent_low_fps.is_finite()
+                        && st.point_one_percent_low_fps > 0.0
+                        && st.point_one_percent_low_fps <= st.one_percent_low_fps + 1e-9
+                );
+            }
+        } else {
+            let pair_n = 3 + rng.next_usize(12);
+            let pairs: Vec<AbbaPairObservation> = (0..pair_n)
+                .map(|idx| AbbaPairObservation {
+                    pair_index: idx,
+                    a1: rng.next_f64_pos(),
+                    b1: rng.next_f64_pos(),
+                    b2: rng.next_f64_pos(),
+                    a2: rng.next_f64_pos(),
+                })
+                .collect();
+            let cfg = AbbaConfig {
+                pairs_n: pair_n,
+                lower_is_better: (case & 1) == 0,
+                ..Default::default()
+            };
+            if let Ok(rep1) = evaluate_abba_pairs(cfg.clone(), &pairs) {
+                let rep2 = evaluate_abba_pairs(cfg, &pairs).expect("deterministic replay");
+                assert_eq!(rep1.bootstrap_median_ci95, rep2.bootstrap_median_ci95);
+                assert_eq!(rep1.paired_mean_ci95, rep2.paired_mean_ci95);
+                assert_eq!(rep1.verdict, rep2.verdict);
+                assert!(rep1.paired_mean_ci95.low <= rep1.paired_mean_ci95.high);
+                assert!(rep1.bootstrap_median_ci95.low <= rep1.bootstrap_median_ci95.high);
+                if rep1.is_statistically_significant {
+                    assert!(rep1.paired_mean_ci95.excludes_zero());
+                    assert!(rep1.bootstrap_median_ci95.excludes_zero());
+                }
+                let j = rep1.to_json();
+                assert!(!j.contains("NaN"));
+                assert!(!j.contains("inf"));
+            }
+        }
+    }
 }
