@@ -720,6 +720,13 @@ fn d3d11_advertised_vtable_bounds_and_tex2d1_desc_are_safe() {
             &mut ctx11,
         )
     };
+    const DXGI_ERROR_UNSUPPORTED: i32 = 0x887A_0004u32 as i32;
+    if hr == DXGI_ERROR_UNSUPPORTED {
+        eprintln!(
+            "skipping d3d11_advertised_vtable_bounds_and_tex2d1_desc_are_safe: no live Vulkan/D3D11 adapter (DXGI_ERROR_UNSUPPORTED)"
+        );
+        return;
+    }
     assert_eq!(hr, S_OK);
     assert!(!dev11.is_null() && !ctx11.is_null());
 
