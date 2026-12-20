@@ -901,6 +901,195 @@ fn replacing_subprotocol_updates_wire_offer_and_selection() {
     );
 }
 
+fn check_aeg_f1_subprotocol_selection(selected: &'static str, expected_upgrade: Option<u32>) {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders
+    // Assumptions: ADD_IF_NEW is 0x10000000 and a duplicate reports ERROR_INVALID_PARAMETER.
+    const ADD_IF_NEW: u32 = 0x1000_0000;
+
+    let (observed, offers) = mpsc::channel();
+    let peer = Peer::start(None, move |mut io| {
+        let head = io.read_request();
+        let accept = request_accept(&head);
+        let protocols = header_values(&head, "Sec-WebSocket-Protocol")
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        observed.send(protocols).unwrap();
+        io.send(
+            format!(
+                "{}Sec-WebSocket-Protocol: {selected}\r\n\r\n",
+                switching_protocols(&accept)
+            )
+            .as_bytes(),
+        );
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    let original = wide("Sec-WebSocket-Protocol: one\r\n");
+    let duplicate = wide("sec-websocket-protocol: two\r\n");
+    // SAFETY: Both headers are readable, NUL-terminated UTF-16 strings.
+    let duplicate_result = unsafe {
+        assert_eq!(
+            state.add_request_headers(
+                request,
+                original.as_ptr(),
+                u32::MAX,
+                WINHTTP_ADDREQ_FLAG_ADD
+            ),
+            1
+        );
+        state.add_request_headers(request, duplicate.as_ptr(), u32::MAX, ADD_IF_NEW)
+    };
+    let duplicate_error = state.last_error();
+
+    // Exercise the actual upgrade even if the duplicate was erroneously accepted.
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 101);
+    assert_query_header(&state, request, "Sec-WebSocket-Protocol", selected);
+    let upgrade_error = state.take_upgrade(request).err();
+    let wire = offers.recv_timeout(SERVER_TIMEOUT).unwrap();
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    assert_eq!(state.open_handle_count(), 0);
+    peer.finish();
+
+    assert_eq!(
+        (duplicate_result, duplicate_error, wire, upgrade_error),
+        (
+            0,
+            ERROR_INVALID_PARAMETER,
+            vec!["one".to_owned()],
+            expected_upgrade
+        ),
+        "server selected {selected}; results are (ADD_IF_NEW, LastError, wire offers, upgrade error)"
+    );
+}
+
+#[test]
+fn winhttp_aeg_f1_add_if_new_rejects_unoffered_selection() {
+    check_aeg_f1_subprotocol_selection("two", Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE));
+}
+
+#[test]
+fn winhttp_aeg_f1_add_if_new_retains_offered_selection() {
+    check_aeg_f1_subprotocol_selection("one", None);
+}
+
+fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
+    let deadline = Instant::now() + SERVER_TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(SERVER_TIMEOUT)).unwrap();
+                socket.set_write_timeout(Some(SERVER_TIMEOUT)).unwrap();
+                return Some(PeerIo { socket, tls: None });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::park_timeout(Duration::from_millis(5));
+            }
+            Err(error) => panic!("retry peer could not accept: {error}"),
+        }
+    }
+}
+
+#[test]
+fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, port, false);
+    set_upgrade(&state, request);
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let mut first =
+                accept_retry_connection(&listener).expect("first request did not connect");
+            let head = first.read_request();
+            assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+            assert_eq!(header_values(&head, "X-Attempt"), ["first"]);
+            request_accept(&head);
+            let first_key = header_values(&head, "Sec-WebSocket-Key")[0];
+            first.send(
+                b"HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\nConnection: close\r\nContent-Length: 3\r\n\r\nno!",
+            );
+            first.expect_eof();
+            let Some(mut second) = accept_retry_connection(&listener) else {
+                return false;
+            };
+            let head = second.read_request();
+            assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+            assert_eq!(header_values(&head, "X-Attempt"), ["second"]);
+            let accept = request_accept(&head);
+            assert_ne!(header_values(&head, "Sec-WebSocket-Key"), [first_key]);
+            let mut response =
+                format!("{}X-Retry: second\r\n\r\n", switching_protocols(&accept)).into_bytes();
+            response.extend_from_slice(HI);
+            second.send(&response);
+            second.expect_eof();
+            true
+        });
+
+        assert_eq!(send_request(&state, request, "X-Attempt: first\r\n"), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 403);
+        assert_query_header(&state, request, "X-Refusal", "first");
+        let mut bytes_read = u32::MAX;
+        let mut body = [0; 3];
+        // SAFETY: Each read has a writable body buffer and DWORD output.
+        unsafe {
+            assert_eq!(
+                state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes_read),
+                1
+            );
+            assert_eq!(bytes_read, 3);
+            assert_eq!(&body, b"no!");
+            assert_eq!(
+                state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes_read),
+                1
+            );
+            assert_eq!(bytes_read, 0);
+        }
+
+        let retry = send_request(&state, request, "X-Attempt: second\r\n");
+        let retry_error = state.last_error();
+        if retry == 1 {
+            assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+            assert_eq!(query_status(&state, request), 101);
+            assert_query_header(&state, request, "X-Retry", "second");
+            assert_eq!(
+                query_header(&state, request, WINHTTP_QUERY_CUSTOM, Some("X-Refusal")),
+                None
+            );
+            let transport = state.take_upgrade(request).unwrap();
+            let mut frame = [0; 4];
+            read_exact(&transport, &mut frame);
+            assert_eq!(frame, HI);
+            assert_eq!(
+                state.take_upgrade(request).err(),
+                Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+            );
+        }
+        for handle in [request, connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+        assert_eq!(state.open_handle_count(), 0);
+        let second_seen = server.join().unwrap();
+        assert_eq!(
+            (retry, retry_error, second_seen),
+            (1, ERROR_SUCCESS, true),
+            "retry results are (SendRequest, LastError, second request seen by peer)"
+        );
+    });
+}
+
 #[test]
 fn upgrade_target_limit_preserves_exact_target_and_rejects_longer() {
     let suffix = "?room=2%23local";
