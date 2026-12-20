@@ -97,7 +97,11 @@ impl ShaderTarget {
                 ),
             ));
         };
-        let sm_minor = if rest == "5_1" { 1 } else { 0 };
+        let sm_minor = if rest == "5_1" || rest.starts_with("6_") {
+            1
+        } else {
+            0
+        };
         Ok(Self { stage, sm_minor })
     }
 

@@ -849,6 +849,12 @@ impl<'a> Parser<'a> {
                 space = rest
                     .parse()
                     .map_err(|_| self.err(sp_span, "X3000", format!("invalid space `{sp_str}`")))?;
+            } else {
+                return Err(self.err(
+                    sp_span,
+                    "X3000",
+                    format!("expected `spaceN` in register binding, found `{sp_str}`"),
+                ));
             }
         }
         self.expect(&TokKind::RParen, "`)`")?;

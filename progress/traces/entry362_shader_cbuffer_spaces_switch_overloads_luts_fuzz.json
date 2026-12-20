@@ -1,0 +1,98 @@
+{
+  "entry": 362,
+  "milestone": "M12",
+  "title": "Audit and harden pure-Rust HLSL -> DXBC -> SPIR-V compiler for SM 5.1/6.x ConstantBuffer<StructType> and register spaces, nested struct arrays and matrix cbuffer packing, dynamic matrix row indexing, switch/case fallthrough and do-while continue inside switch, user-defined function overloading by arity and type with out/inout parameters, static const LUT precision preservation across spv_opt, and 2,600 deterministic fuzz cases",
+  "branch": "entry362-shader-cbuffer-spaces-switch-overloads-luts-fuzz",
+  "base_commit": "4da22ce",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry362_shader_cbuffer_spaces_switch_overloads_luts_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/hlsl/mod.rs",
+      "area": "SM 6.x target version metadata emission",
+      "issue": "ShaderTarget::parse only mapped `5_1` to sm_minor = 1, leaving `vs_6_0`, `ps_6_0`, `cs_6_0`, and other 6.x targets defaulting to SM5.0 container headers unless a nonzero space was used.",
+      "fix": "Updated ShaderTarget::parse to set sm_minor = 1 for both `5_1` and `6_*` targets so SM 6.x compilations emit SM5.1 RD11/SHEX headers preserving register space metadata."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs",
+      "area": "register(kindN, spaceM) malformed space validation",
+      "issue": "parse_optional_register silently treated an unrecognized second identifier (such as `register(b0, spac1)`) as `space = 0` instead of reporting a syntax error.",
+      "fix": "Rejected non-`spaceN` second arguments inside `register(...)` with an X3000 diagnostic."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "HLSL cbuffer 16-byte register packing for nested structs, nested struct arrays, and row_major/column_major matrices",
+      "issue": "pack_cbuffer_ty computed struct size via tightly packed `struct_layouts.stride_bytes.div_ceil(16)` instead of HLSL 16-byte cbuffer register packing. Any struct crossing a 16-byte boundary or holding `float3x4`/`float4x3`/`float4x4` matrices or nested struct arrays received an underestimated vec4 count, causing overlapping register offsets with subsequent fields and array elements. load_from_cb also ignored per-field packoffset inside nested structs.",
+      "fix": "Passed `structs` into pack_cbuffer_field_decls and pack_cbuffer_ty, recursively packed Ty::Struct fields using HLSL 16-byte alignment (aligning start and end to vec4 boundaries and honoring relative packoffset), and updated load_from_cb to match the exact same per-field offset and packoffset logic."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "SM 5.1/6.x ConstantBuffer<StructType> array declarations and register space propagation",
+      "issue": "ConstantBuffer<T> array declarations dropped `array_len`, reserving only 1 slot, emitting `[slot..slot]` in SHEX, setting RDEF `bind_count` to 1, and silently reading slot 0 on member access.",
+      "fix": "Added `array_len: Option<usize>` to CBufferInfo, reserved contiguous `b` slots for ConstantBuffer arrays, promoted array ConstantBuffers to SM5.1 mode, emitted full `lo..=hi` ranges in emit_resource_decls and `bind_count` in build_rdef_and_sigs, added constant-index `cbs[k]` and `cbs[k].field` resolution with X3504 bounds checking, and rejected unindexed array access with X3000."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "Dynamic matrix row indexing and static const LUT movc mask hygiene",
+      "issue": "eval_index silently clamped dynamic matrix row indices (`m[i]`) to row 0 via `unwrap_or(0)`, and dynamic array `movc` ladders wrote all 4 lanes (`0xF`) even for narrow scalar/vector elements.",
+      "fix": "Implemented a dynamic `ieq` + `movc` ladder for Ty::Mat row indexing matching Ty::Array and Ty::Vec, and narrowed the `movc` write mask to `ty_mask(elem_ty)` for scalar and vector array elements."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "do-while loop `continue` inside nested switch statements",
+      "issue": "Stmt::Continue inside a do-while loop emitted `OP_BREAKC` followed by `OP_CONTINUE`. When `continue` appeared inside a nested `switch` inside a `do-while`, `OP_BREAKC` targeted the inner `switch` instead of exiting the `do-while` loop, allowing statements after the `switch` to execute when the loop condition was false.",
+      "fix": "Lowered Stmt::DoWhile using a `first_iter` header guard (`mov r_first, 1; loop { if_z r_first { eval cond; breakc_z cb; } mov r_first, 0; body; } endloop`) so `continue` emits a single `OP_CONTINUE` that jumps back to the loop header, evaluates `cond` exactly once, and exits the loop cleanly from any nesting depth. Removed the obsolete LoopContinueAction::DoWhileCond variant and added inline early-return loop break propagation after do-while endloop."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs",
+      "area": "User-defined function overloading by arity and parameter type with out/inout parameters",
+      "issue": "Lowerer::functions stored a single `FunctionDecl` per name (`BTreeMap<String, FunctionDecl>`), silently overwriting earlier overloads sharing the same name.",
+      "fix": "Changed Lowerer::functions to `BTreeMap<String, Vec<FunctionDecl>>`, deduplicated only identical `(dir, type)` signatures, added side-effect-free `infer_expr_ty` / `infer_member_ty` / `score_overload_arg` / `resolve_user_overload` (matching arity first, then scoring exact, widening, broadcast, and truncation matches while protecting out/inout parameter shapes), and updated reachability collection (`collect_stmt_idents_and_calls`) to visit only arity-matching overloads so unused overloads do not pull in extra resource bindings."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, spv_opt.rs",
+      "area": "Switch/case fallthrough, register spaces, and static const LUT audit",
+      "issue": "Audited lower_switch (multi-label cases, fallthrough, default in middle/first, nested loops/switches, trailing empty cases, negative and high-bit hex literals), (space, reg) descriptor binding assignment, and spv_opt OP_SWITCH / OpConstant / OpConstantComposite / OpSelect handling.",
+      "fix": "Confirmed valid structured SPIR-V generation and preservation of exact IEEE-754 f32 and signed integer constant bit patterns through both pre- and post-spv_opt validation. spirv-val is not installed in WSL or VULKAN_SDK in this environment, so validation relied on internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V opcode, binding, and constant bit-pattern assertions."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry362_constant_buffer_struct_spaces_and_arrays",
+      "entry362_nested_struct_arrays_and_matrix_cbuffer_packing",
+      "entry362_switch_fallthrough_multilabel_default_middle_and_nested_break",
+      "entry362_do_while_continue_and_switch_in_dowhile",
+      "entry362_function_overloading_and_out_inout_params",
+      "entry362_static_const_luts_precision_and_spv_opt_preservation",
+      "entry362_deterministic_fuzz_2600_cbuffer_spaces_switch_overloads_luts"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "total_passed": 360,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry362_shader_cbuffer_spaces_switch_overloads_luts_fuzz.json modified."
+  }
+}

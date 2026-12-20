@@ -36,6 +36,7 @@ pub(crate) struct CBufferInfo {
     pub name: String,
     pub slot: u32,
     pub space: u32,
+    pub array_len: Option<usize>,
     pub sym_id: u32,
     pub vec4_count: u32,
     pub fields: BTreeMap<String, CBufferField>,
@@ -162,7 +163,6 @@ struct InlineFnCtx {
 enum LoopContinueAction {
     Direct,
     ForStep(Option<Expr>),
-    DoWhileCond { cond: Expr, span: Span },
 }
 
 pub(crate) struct Lowerer<'a> {
@@ -177,7 +177,7 @@ pub(crate) struct Lowerer<'a> {
     pub resources: BTreeMap<String, ResourceInfo>,
     pub tgsms: BTreeMap<String, TgsmInfo>,
     pub static_globals: Vec<GlobalVarDecl>,
-    pub functions: BTreeMap<String, FunctionDecl>,
+    pub functions: BTreeMap<String, Vec<FunctionDecl>>,
 
     // Reachable resource tracking
     pub used_cbs: BTreeSet<usize>,
@@ -432,7 +432,7 @@ impl<'a> Lowerer<'a> {
         let mut cb_decls = Vec::new();
         let mut res_decls = Vec::new();
         let mut global_vars = Vec::new();
-        let mut functions = BTreeMap::new();
+        let mut functions: BTreeMap<String, Vec<FunctionDecl>> = BTreeMap::new();
 
         for d in tu.decls {
             match d {
@@ -444,7 +444,19 @@ impl<'a> Lowerer<'a> {
                 TopDecl::Resource(r) => res_decls.push(r),
                 TopDecl::GlobalVar(g) => global_vars.push(g),
                 TopDecl::Function(f) => {
-                    functions.insert(f.name.clone(), f);
+                    let overloads = functions.entry(f.name.clone()).or_default();
+                    if let Some(pos) =
+                        overloads.iter().position(|existing| {
+                            existing.params.len() == f.params.len()
+                                && existing.params.iter().zip(f.params.iter()).all(|(a, b)| {
+                                    a.dir == b.dir && tys_match_overload(&a.ty, &b.ty)
+                                })
+                        })
+                    {
+                        overloads[pos] = f;
+                    } else {
+                        overloads.push(f);
+                    }
                 }
             }
         }
@@ -582,7 +594,8 @@ impl<'a> Lowerer<'a> {
                 used_b.insert(next_b);
                 (next_b, 0)
             };
-            let (fields, vec4_count) = pack_cbuffer_field_decls(&c.fields, &struct_layouts);
+            let (fields, vec4_count) =
+                pack_cbuffer_field_decls(&c.fields, &structs, &struct_layouts);
             for (fname, info) in &fields {
                 cb_field_map.insert(fname.clone(), (cbuffers.len(), info.clone()));
             }
@@ -590,6 +603,7 @@ impl<'a> Lowerer<'a> {
                 name: c.name,
                 slot,
                 space,
+                array_len: None,
                 sym_id: 0,
                 vec4_count,
                 fields,
@@ -599,14 +613,19 @@ impl<'a> Lowerer<'a> {
             let Ty::ConstantBuffer(elem_ty) = r.ty else {
                 unreachable!();
             };
+            let count = r.array_len.unwrap_or(1).max(1) as u32;
             let (slot, space) = if let Some(reg) = &r.register {
                 (reg.slot, reg.space)
             } else {
-                while used_b.contains(&next_b) {
+                while (next_b..next_b.saturating_add(count)).any(|s| used_b.contains(&s)) {
                     next_b += 1;
                 }
-                used_b.insert(next_b);
-                (next_b, 0)
+                for s in next_b..next_b.saturating_add(count) {
+                    used_b.insert(s);
+                }
+                let base = next_b;
+                next_b = next_b.saturating_add(count);
+                (base, 0)
             };
             let (fields, vec4_count) = match elem_ty.as_ref() {
                 Ty::Struct(sname) => {
@@ -619,10 +638,10 @@ impl<'a> Lowerer<'a> {
                             format!("unknown struct `{sname}` in ConstantBuffer"),
                         )
                     })?;
-                    pack_cbuffer_field_decls(&sd.fields, &struct_layouts)
+                    pack_cbuffer_field_decls(&sd.fields, &structs, &struct_layouts)
                 }
                 other => {
-                    let (_, _, nv, nc) = pack_cbuffer_ty(other, &struct_layouts, 0, 0);
+                    let (_, _, nv, nc) = pack_cbuffer_ty(other, &structs, &struct_layouts, 0, 0);
                     let vc = if nc > 0 { nv + 1 } else { nv }.max(1);
                     (BTreeMap::new(), vc)
                 }
@@ -632,6 +651,7 @@ impl<'a> Lowerer<'a> {
                 name: r.name.clone(),
                 slot,
                 space,
+                array_len: r.array_len,
                 sym_id: 0,
                 vec4_count,
                 fields,
@@ -804,21 +824,38 @@ impl<'a> Lowerer<'a> {
     }
 
     fn collect_reachability(&mut self, entry: &FunctionDecl) {
-        let mut visited_fns = BTreeSet::new();
-        let mut queue = vec![entry.name.clone()];
+        let mut visited_fns: BTreeSet<(String, usize)> = BTreeSet::new();
+        let mut queue: Vec<FunctionDecl> = vec![entry.clone()];
         let mut referenced_idents = BTreeSet::new();
+        let mut called_sites: Vec<(String, usize)> = Vec::new();
 
-        while let Some(fname) = queue.pop() {
-            if !visited_fns.insert(fname.clone()) {
+        while let Some(f) = queue.pop() {
+            let sig_idx =
+                self.functions
+                    .get(&f.name)
+                    .and_then(|ov| {
+                        ov.iter().position(|existing| {
+                            existing.params.len() == f.params.len()
+                                && existing.params.iter().zip(f.params.iter()).all(|(a, b)| {
+                                    a.dir == b.dir && tys_match_overload(&a.ty, &b.ty)
+                                })
+                        })
+                    })
+                    .unwrap_or(0);
+            if !visited_fns.insert((f.name.clone(), sig_idx)) {
                 continue;
             }
-            if let Some(f) = self.functions.get(&fname).cloned() {
-                for stmt in &f.body {
-                    collect_stmt_idents(stmt, &mut referenced_idents);
-                }
-                for id in &referenced_idents {
-                    if self.functions.contains_key(id) && !visited_fns.contains(id) {
-                        queue.push(id.clone());
+            let site_start = called_sites.len();
+            for stmt in &f.body {
+                collect_stmt_idents_and_calls(stmt, &mut referenced_idents, &mut called_sites);
+            }
+            for (cname, arity) in called_sites[site_start..].iter().cloned() {
+                if let Some(ov) = self.functions.get(&cname) {
+                    for (oi, cand) in ov.iter().enumerate() {
+                        if cand.params.len() == arity && !visited_fns.contains(&(cname.clone(), oi))
+                        {
+                            queue.push(cand.clone());
+                        }
                     }
                 }
             }
@@ -1107,7 +1144,7 @@ impl<'a> Lowerer<'a> {
         for (next_cb, &cb_idx) in self.used_cbs.iter().enumerate() {
             let cb = &mut self.cbuffers[cb_idx];
             cb.sym_id = next_cb as u32;
-            if cb.space != 0 {
+            if cb.space != 0 || cb.array_len.is_some() {
                 any_nonzero_space = true;
             }
         }
@@ -1157,6 +1194,9 @@ impl<'a> Lowerer<'a> {
         let is_sm51 = self.sm5.is_sm51;
         for &cb_idx in &self.used_cbs.clone() {
             let cb = &self.cbuffers[cb_idx];
+            let hi = cb
+                .slot
+                .saturating_add(cb.array_len.unwrap_or(1).max(1) as u32 - 1);
             if is_sm51 {
                 self.sm5.emit_decl_words(
                     u32::from(OP_DCL_CONSTANT_BUFFER),
@@ -1164,7 +1204,7 @@ impl<'a> Lowerer<'a> {
                         Reg::ConstantBuffer,
                         cb.sym_id,
                         cb.slot,
-                        cb.slot,
+                        hi,
                     )],
                     &[cb.vec4_count, cb.space],
                 );
@@ -1936,15 +1976,20 @@ impl<'a> Lowerer<'a> {
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth += 1;
                 }
+                // Guard the loop condition behind a `first_iter` flag so `continue`
+                // (even from inside a nested `switch`) jumps cleanly back to the loop
+                // header, evaluates `cond` exactly once, and exits the loop (not the
+                // switch) when `cond` is false.
+                let first_iter = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(first_iter, 0x1), Op::imm1(1)],
+                );
                 self.sm5.emit_body(OP_LOOP, false, false, &[]);
-                self.loop_continue_stack
-                    .push(LoopContinueAction::DoWhileCond {
-                        cond: cond.clone(),
-                        span: *span,
-                    });
-                let body_res = self.lower_stmt(body);
-                self.loop_continue_stack.pop();
-                body_res?;
+                self.sm5
+                    .emit_body(OP_IF, false, false, &[Op::src_r(first_iter, [0, 0, 0, 0])]);
                 let cv = self.eval_expr(cond)?;
                 let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), *span)?;
                 self.free_val(&cv);
@@ -1955,9 +2000,33 @@ impl<'a> Lowerer<'a> {
                     &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
                 );
                 self.free_val(&cb);
+                self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(first_iter, 0x1), Op::imm1(0)],
+                );
+                self.loop_continue_stack.push(LoopContinueAction::Direct);
+                let body_res = self.lower_stmt(body);
+                self.loop_continue_stack.pop();
+                body_res?;
                 self.sm5.emit_body(OP_ENDLOOP, false, false, &[]);
+                self.free_regs(&[first_iter]);
                 if let Some(ctx) = self.inline_stack.last_mut() {
                     ctx.in_loop_depth = ctx.in_loop_depth.saturating_sub(1);
+                    if ctx.in_loop_depth > 0 {
+                        if let Some(did_ret) = ctx.did_ret_reg {
+                            self.sm5.emit_body(
+                                OP_IF,
+                                false,
+                                true,
+                                &[Op::src_r(did_ret, [0, 0, 0, 0])],
+                            );
+                            self.sm5.emit_body(OP_BREAK, false, false, &[]);
+                            self.sm5.emit_body(OP_ENDIF, false, false, &[]);
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1992,27 +2061,14 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::Continue(_) => {
                 // Spec: HLSL `continue` in `for` executes the loop increment expression before
-                // jumping to the next iteration, and in `do { ... } while (cond)` evaluates the
-                // loop condition before continuing (otherwise SM5 `OP_CONTINUE` jumps straight
-                // to `OP_LOOP` and skips both).
-                match self.loop_continue_stack.last().cloned() {
-                    Some(LoopContinueAction::ForStep(Some(se))) => {
-                        let sv = self.eval_expr(&se)?;
-                        self.free_val(&sv);
-                    }
-                    Some(LoopContinueAction::DoWhileCond { cond, span }) => {
-                        let cv = self.eval_expr(&cond)?;
-                        let cb = self.cast_val(&cv, &Ty::Scalar(ScalarTy::Bool), span)?;
-                        self.free_val(&cv);
-                        self.sm5.emit_body(
-                            OP_BREAKC,
-                            false,
-                            false,
-                            &[Op::src_r(cb.regs[0], [0, 0, 0, 0])],
-                        );
-                        self.free_val(&cb);
-                    }
-                    _ => {}
+                // jumping to the next iteration (otherwise SM5 `OP_CONTINUE` jumps straight to
+                // `OP_LOOP` and skips it). `do-while` evaluates its condition at loop header via
+                // its `first_iter` guard so `continue` works even inside nested `switch` blocks.
+                if let Some(LoopContinueAction::ForStep(Some(se))) =
+                    self.loop_continue_stack.last().cloned()
+                {
+                    let sv = self.eval_expr(&se)?;
+                    self.free_val(&sv);
                 }
                 self.sm5.emit_body(OP_CONTINUE, false, false, &[]);
                 Ok(())
@@ -2545,6 +2601,13 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(name).cloned() {
+                    if self.cbuffers[cb_idx].array_len.is_some() {
+                        return Err(self.err(
+                            expr.span,
+                            "X3000",
+                            format!("ConstantBuffer array `{name}` must be indexed before use"),
+                        ));
+                    }
                     let (sym_id, slot) = (self.cbuffers[cb_idx].sym_id, self.cbuffers[cb_idx].slot);
                     return self.load_from_cb(sym_id, slot, 0, 0, &elem_ty, expr.span);
                 }
@@ -2620,7 +2683,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Member(base, field) => self.eval_member(base, field, expr.span),
             ExprKind::Index(base, idx_expr) => self.eval_index(base, idx_expr, expr.span),
             ExprKind::Call(name, args) => {
-                if let Some(func) = self.functions.get(name).cloned() {
+                if let Some(func) = self.resolve_user_overload(name, args, expr.span)? {
                     self.eval_user_call(&func, args, expr.span)
                 } else {
                     eval_builtin_call(self, name, args, expr.span)
@@ -2750,8 +2813,16 @@ impl<'a> Lowerer<'a> {
                     } else {
                         f.ty.clone()
                     };
-                    let (fv, fc, nv, nc) =
-                        pack_cbuffer_ty(&f_ty, &self.struct_layouts, cur_v, cur_c);
+                    let (start_v, start_c) = f
+                        .packoffset
+                        .map_or((cur_v, cur_c), |(rv, rc)| (base_v + rv, rc));
+                    let (fv, fc, nv, nc) = pack_cbuffer_ty(
+                        &f_ty,
+                        &self.structs,
+                        &self.struct_layouts,
+                        start_v,
+                        start_c,
+                    );
                     cur_v = nv;
                     cur_c = nc;
                     let sub = self.load_from_cb(sym_id, slot, fv, fc, &f_ty, span)?;
@@ -2766,7 +2837,8 @@ impl<'a> Lowerer<'a> {
                 let mut cur_v = if comp > 0 { vec4_idx + 1 } else { vec4_idx };
                 let mut regs = Vec::new();
                 for _ in 0..*len {
-                    let (_, _, nv, nc) = pack_cbuffer_ty(elem_ty, &self.struct_layouts, cur_v, 0);
+                    let (_, _, nv, nc) =
+                        pack_cbuffer_ty(elem_ty, &self.structs, &self.struct_layouts, cur_v, 0);
                     let sub = self.load_from_cb(sym_id, slot, cur_v, 0, elem_ty, span)?;
                     regs.extend(sub.regs);
                     cur_v = if nc > 0 { nv + 1 } else { nv };
@@ -3345,6 +3417,15 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Val, HlslCompileError> {
         if let ExprKind::Ident(cb_var) = &base.kind {
             if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(cb_var).cloned() {
+                if self.cbuffers[cb_idx].array_len.is_some() {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        format!(
+                            "ConstantBuffer array `{cb_var}` must be indexed before member access"
+                        ),
+                    ));
+                }
                 let (sym_id, slot) = (self.cbuffers[cb_idx].sym_id, self.cbuffers[cb_idx].slot);
                 if let Some(info) = self.cbuffers[cb_idx].fields.get(field).cloned() {
                     return self.load_from_cb(
@@ -3364,6 +3445,49 @@ impl<'a> Lowerer<'a> {
                         "X3018",
                         format!("ConstantBuffer `{cb_var}` has no field `{field}`"),
                     ));
+                }
+            }
+        }
+        // ConstantBuffer<T> array element member access: `cbs[k].field`
+        if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
+            if let ExprKind::Ident(cb_var) = &arr_expr.kind {
+                if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(cb_var).cloned() {
+                    let cb = &self.cbuffers[cb_idx];
+                    if let Some(len) = cb.array_len {
+                        let ci = eval_const_i64(idx_expr).ok_or_else(|| {
+                            self.err(
+                                idx_expr.span,
+                                "X3000",
+                                format!("dynamic index into ConstantBuffer array `{cb_var}` is unsupported"),
+                            )
+                        })?;
+                        if ci < 0 || (ci as usize) >= len {
+                            return Err(self.err(
+                                idx_expr.span,
+                                "X3504",
+                                format!("ConstantBuffer array index {ci} out of bounds for `{cb_var}`[{len}]"),
+                            ));
+                        }
+                        let sym_id = cb.sym_id;
+                        let slot = cb.slot.saturating_add(ci as u32);
+                        if let Some(info) = cb.fields.get(field).cloned() {
+                            return self.load_from_cb(
+                                sym_id,
+                                slot,
+                                info.vec4_idx,
+                                info.comp,
+                                &info.ty,
+                                span,
+                            );
+                        }
+                        if matches!(elem_ty, Ty::Struct(_)) {
+                            return Err(self.err(
+                                span,
+                                "X3018",
+                                format!("ConstantBuffer `{cb_var}` has no field `{field}`"),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -3577,6 +3701,32 @@ impl<'a> Lowerer<'a> {
             return Ok(out);
         }
         if let ExprKind::Ident(name) = &base.kind {
+            if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(name).cloned() {
+                let cb = &self.cbuffers[cb_idx];
+                if let Some(len) = cb.array_len {
+                    let ci = eval_const_i64(idx_expr).ok_or_else(|| {
+                        self.err(
+                            idx_expr.span,
+                            "X3000",
+                            format!(
+                                "dynamic index into ConstantBuffer array `{name}` is unsupported"
+                            ),
+                        )
+                    })?;
+                    if ci < 0 || (ci as usize) >= len {
+                        return Err(self.err(
+                            idx_expr.span,
+                            "X3504",
+                            format!(
+                                "ConstantBuffer array index {ci} out of bounds for `{name}`[{len}]"
+                            ),
+                        ));
+                    }
+                    let sym_id = cb.sym_id;
+                    let slot = cb.slot.saturating_add(ci as u32);
+                    return self.load_from_cb(sym_id, slot, 0, 0, &elem_ty, span);
+                }
+            }
             if let Some(res) = self.lookup_resource(name) {
                 if matches!(res.ty, Ty::SamplerState { .. }) {
                     let (idx_inner, _) = peel_non_uniform(idx_expr);
@@ -3630,6 +3780,10 @@ impl<'a> Lowerer<'a> {
                 let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                 self.free_val(&iv);
                 let res = self.make_zero_val(elem_ty);
+                let movc_mask = match elem_ty.as_ref() {
+                    Ty::Scalar(_) | Ty::Vec(_, _) => ty_mask(elem_ty),
+                    _ => 0xF,
+                };
                 for i in 0..*len {
                     let cond = self.alloc_temp();
                     self.sm5.emit_body(
@@ -3649,7 +3803,7 @@ impl<'a> Lowerer<'a> {
                             false,
                             false,
                             &[
-                                Op::dst_r(dst_r, 0xF),
+                                Op::dst_r(dst_r, movc_mask),
                                 Op::src_r(cond, [0, 0, 0, 0]),
                                 Op::src_r(src_r, [0, 1, 2, 3]),
                                 Op::src_r(dst_r, [0, 1, 2, 3]),
@@ -3665,17 +3819,59 @@ impl<'a> Lowerer<'a> {
             Ty::Mat {
                 elem, rows, cols, ..
             } => {
-                let const_i = eval_const_i64(idx_expr)
-                    .unwrap_or(0)
-                    .clamp(0, i64::from(*rows) - 1) as usize;
                 let row_ty = Ty::Vec(*elem, *cols);
-                let sub = Val {
-                    ty: row_ty,
-                    regs: vec![bv.regs[const_i]],
-                };
-                let copied = self.copy_val(&sub);
+                if let Some(const_i) = eval_const_i64(idx_expr) {
+                    let i = const_i.clamp(0, i64::from(*rows) - 1) as usize;
+                    let sub = Val {
+                        ty: row_ty,
+                        regs: vec![bv.regs[i]],
+                    };
+                    let copied = self.copy_val(&sub);
+                    self.free_val(&bv);
+                    return Ok(copied);
+                }
+                let iv = self.eval_expr(idx_expr)?;
+                let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
+                self.free_val(&iv);
+                let mask = ty_mask(&row_ty);
+                let dst = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(dst, mask), Op::imm4([0, 0, 0, 0])],
+                );
+                for r_i in 0..usize::from(*rows) {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(r_i as u32),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, mask),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(bv.regs[r_i], [0, 1, 2, 3]),
+                            Op::src_r(dst, [0, 1, 2, 3]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                self.free_val(&iu);
                 self.free_val(&bv);
-                Ok(copied)
+                Ok(Val {
+                    ty: row_ty,
+                    regs: vec![dst],
+                })
             }
             Ty::Vec(elem, n) => {
                 let lane_ty = Ty::Scalar(*elem);
@@ -4481,6 +4677,314 @@ impl<'a> Lowerer<'a> {
                 self.free_regs(&[idx_reg]);
                 Ok(())
             }
+        }
+    }
+
+    fn resolve_user_overload(
+        &self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<FunctionDecl>, HlslCompileError> {
+        let Some(overloads) = self.functions.get(name) else {
+            return Ok(None);
+        };
+        let arity_matches: Vec<&FunctionDecl> = overloads
+            .iter()
+            .filter(|f| f.params.len() == args.len())
+            .collect();
+        if arity_matches.is_empty() {
+            return Err(self.err(
+                span,
+                "X3013",
+                format!("no overload of `{name}` takes {} argument(s)", args.len()),
+            ));
+        }
+        if arity_matches.len() == 1 {
+            return Ok(Some(arity_matches[0].clone()));
+        }
+        let arg_tys: Vec<Option<Ty>> = args.iter().map(|a| self.infer_expr_ty(a)).collect();
+        let mut best: Option<(u32, usize)> = None;
+        for (idx, cand) in arity_matches.iter().enumerate() {
+            let mut total = 0u32;
+            let mut compatible = true;
+            for (p, aty) in cand.params.iter().zip(arg_tys.iter()) {
+                match aty {
+                    Some(t) => match score_overload_arg(t, &p.ty, p.dir) {
+                        Some(s) => total = total.saturating_add(s),
+                        None => {
+                            compatible = false;
+                            break;
+                        }
+                    },
+                    None => total = total.saturating_add(6),
+                }
+            }
+            if compatible && best.map_or(true, |(best_s, _)| total < best_s) {
+                best = Some((total, idx));
+            }
+        }
+        if let Some((_, idx)) = best {
+            return Ok(Some(arity_matches[idx].clone()));
+        }
+        Err(self.err(
+            span,
+            "X3017",
+            format!("no matching overload found for call to `{name}`"),
+        ))
+    }
+
+    fn infer_expr_ty(&self, expr: &Expr) -> Option<Ty> {
+        match &expr.kind {
+            ExprKind::BoolLit(_) => Some(Ty::Scalar(ScalarTy::Bool)),
+            ExprKind::IntLit(_) => Some(Ty::Scalar(ScalarTy::Int)),
+            ExprKind::UintLit(_) => Some(Ty::Scalar(ScalarTy::Uint)),
+            ExprKind::FloatLit(_) => Some(Ty::Scalar(ScalarTy::Float)),
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    return Some(v.ty.clone());
+                }
+                if let Some((_, sys_ty)) = self.compute_sys_regs.get(name) {
+                    return Some(sys_ty.clone());
+                }
+                if let Some((_, field)) = self.cb_field_map.get(name) {
+                    return Some(field.ty.clone());
+                }
+                if let Some((_, elem_ty)) = self.cb_var_map.get(name) {
+                    return Some(elem_ty.clone());
+                }
+                if let Some(res) = self.lookup_resource(name) {
+                    return Some(res.ty.clone());
+                }
+                if let Some(tg) = self.tgsms.get(name) {
+                    return Some(if tg.count > 1 {
+                        Ty::Array(Box::new(tg.elem_ty.clone()), tg.count as usize)
+                    } else {
+                        tg.elem_ty.clone()
+                    });
+                }
+                None
+            }
+            ExprKind::Cast(ty, _) | ExprKind::Construct(ty, _) => Some(ty.clone()),
+            ExprKind::Member(base, field) => {
+                if let ExprKind::Ident(cb_var) = &base.kind {
+                    if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(cb_var) {
+                        if let Some(info) = self.cbuffers[*cb_idx].fields.get(field) {
+                            return Some(info.ty.clone());
+                        }
+                        if !matches!(elem_ty, Ty::Struct(_)) {
+                            return infer_member_ty(elem_ty, field, &self.structs);
+                        }
+                        return None;
+                    }
+                }
+                let bt = self.infer_expr_ty(base)?;
+                infer_member_ty(&bt, field, &self.structs)
+            }
+            ExprKind::Index(base, _) => {
+                if let ExprKind::Ident(name) = &base.kind {
+                    if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(name) {
+                        if self.cbuffers[*cb_idx].array_len.is_some() {
+                            return Some(elem_ty.clone());
+                        }
+                    }
+                    if let Some(res) = self.lookup_resource(name) {
+                        if res.array_len.is_some() {
+                            return Some(res.ty.clone());
+                        }
+                    }
+                }
+                match self.infer_expr_ty(base)? {
+                    Ty::Array(elem, _)
+                    | Ty::StructuredBuffer(elem)
+                    | Ty::RwStructuredBuffer(elem)
+                    | Ty::Buffer(elem)
+                    | Ty::RwBuffer(elem)
+                    | Ty::RwTexture2D(elem) => Some(*elem),
+                    Ty::Mat { elem, cols, .. } => Some(Ty::Vec(elem, cols)),
+                    Ty::Vec(elem, _) => Some(Ty::Scalar(elem)),
+                    Ty::SamplerState { comparison } => Some(Ty::SamplerState { comparison }),
+                    _ => None,
+                }
+            }
+            ExprKind::Unary(op, inner) => {
+                if matches!(op, UnaryOp::LogNot) {
+                    let it = self.infer_expr_ty(inner)?;
+                    return Some(match it {
+                        Ty::Vec(_, n) => Ty::Vec(ScalarTy::Bool, n),
+                        _ => Ty::Scalar(ScalarTy::Bool),
+                    });
+                }
+                self.infer_expr_ty(inner)
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let lt = self.infer_expr_ty(lhs)?;
+                let rt = self.infer_expr_ty(rhs)?;
+                if matches!(
+                    op,
+                    BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::LogAnd
+                        | BinaryOp::LogOr
+                ) {
+                    return Some(match (lt, rt) {
+                        (Ty::Vec(_, n), _) | (_, Ty::Vec(_, n)) => Ty::Vec(ScalarTy::Bool, n),
+                        _ => Ty::Scalar(ScalarTy::Bool),
+                    });
+                }
+                let promo_s = |a: ScalarTy, b: ScalarTy| -> ScalarTy {
+                    if a == ScalarTy::Float || b == ScalarTy::Float {
+                        ScalarTy::Float
+                    } else if a == ScalarTy::Uint || b == ScalarTy::Uint {
+                        ScalarTy::Uint
+                    } else {
+                        ScalarTy::Int
+                    }
+                };
+                match (&lt, &rt) {
+                    (Ty::Scalar(a), Ty::Scalar(b)) => Some(Ty::Scalar(promo_s(*a, *b))),
+                    (Ty::Vec(a, n), Ty::Scalar(b)) | (Ty::Scalar(b), Ty::Vec(a, n)) => {
+                        Some(Ty::Vec(promo_s(*a, *b), *n))
+                    }
+                    (Ty::Vec(a, n1), Ty::Vec(b, n2)) => {
+                        Some(Ty::Vec(promo_s(*a, *b), (*n1).min(*n2)))
+                    }
+                    (
+                        Ty::Mat {
+                            elem: a,
+                            rows,
+                            cols,
+                            row_major,
+                        },
+                        Ty::Scalar(b),
+                    )
+                    | (
+                        Ty::Scalar(b),
+                        Ty::Mat {
+                            elem: a,
+                            rows,
+                            cols,
+                            row_major,
+                        },
+                    ) => Some(Ty::Mat {
+                        elem: promo_s(*a, *b),
+                        rows: *rows,
+                        cols: *cols,
+                        row_major: *row_major,
+                    }),
+                    _ => Some(lt),
+                }
+            }
+            ExprKind::Ternary(_, t, f) => self.infer_expr_ty(t).or_else(|| self.infer_expr_ty(f)),
+            ExprKind::Assign(_, lhs, _) => self.infer_expr_ty(lhs),
+            ExprKind::Comma(es) => es.last().and_then(|e| self.infer_expr_ty(e)),
+            ExprKind::Call(name, args) => {
+                if let Some(ov) = self.functions.get(name) {
+                    let arity_matches: Vec<&FunctionDecl> =
+                        ov.iter().filter(|f| f.params.len() == args.len()).collect();
+                    if arity_matches.len() == 1 {
+                        return Some(arity_matches[0].ret_ty.clone());
+                    }
+                    let arg_tys: Vec<Option<Ty>> =
+                        args.iter().map(|a| self.infer_expr_ty(a)).collect();
+                    let best = arity_matches
+                        .iter()
+                        .filter_map(|cand| {
+                            let mut total = 0u32;
+                            for (p, aty) in cand.params.iter().zip(arg_tys.iter()) {
+                                match aty {
+                                    Some(t) => {
+                                        total = total
+                                            .saturating_add(score_overload_arg(t, &p.ty, p.dir)?)
+                                    }
+                                    None => total = total.saturating_add(6),
+                                }
+                            }
+                            Some((total, cand))
+                        })
+                        .min_by_key(|(s, _)| *s);
+                    if let Some((_, cand)) = best {
+                        return Some(cand.ret_ty.clone());
+                    }
+                }
+                match name.as_str() {
+                    "dot" | "length" | "distance" => Some(Ty::Scalar(ScalarTy::Float)),
+                    "cross" => Some(Ty::Vec(ScalarTy::Float, 3)),
+                    "asfloat" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Float, n),
+                            _ => Ty::Scalar(ScalarTy::Float),
+                        })
+                    }),
+                    "asint" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Int, n),
+                            _ => Ty::Scalar(ScalarTy::Int),
+                        })
+                    }),
+                    "asuint" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, n),
+                            _ => Ty::Scalar(ScalarTy::Uint),
+                        })
+                    }),
+                    "abs" | "min" | "max" | "clamp" | "lerp" | "saturate" | "normalize"
+                    | "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "exp" | "exp2" | "log"
+                    | "log2" | "pow" | "floor" | "ceil" | "round" | "trunc" | "frac" | "rcp"
+                    | "sign" | "step" | "smoothstep" | "fma" | "mad" | "ddx" | "ddy" => {
+                        args.first().and_then(|a| self.infer_expr_ty(a))
+                    }
+                    "mul" if args.len() == 2 => {
+                        let a = self.infer_expr_ty(&args[0])?;
+                        let b = self.infer_expr_ty(&args[1])?;
+                        match (a, b) {
+                            (Ty::Vec(vs, _), Ty::Mat { elem: ms, cols, .. }) => {
+                                let e = if vs == ScalarTy::Float || ms == ScalarTy::Float {
+                                    ScalarTy::Float
+                                } else {
+                                    vs
+                                };
+                                Some(Ty::Vec(e, cols))
+                            }
+                            (Ty::Mat { elem: ms, rows, .. }, Ty::Vec(vs, _)) => {
+                                let e = if vs == ScalarTy::Float || ms == ScalarTy::Float {
+                                    ScalarTy::Float
+                                } else {
+                                    vs
+                                };
+                                Some(Ty::Vec(e, rows))
+                            }
+                            (
+                                Ty::Mat {
+                                    elem: s1, rows: r1, ..
+                                },
+                                Ty::Mat {
+                                    elem: s2, cols: c2, ..
+                                },
+                            ) => {
+                                let e = if s1 == ScalarTy::Float || s2 == ScalarTy::Float {
+                                    ScalarTy::Float
+                                } else {
+                                    s1
+                                };
+                                Some(Ty::Mat {
+                                    elem: e,
+                                    rows: r1,
+                                    cols: c2,
+                                    row_major: true,
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -5518,15 +6022,20 @@ impl<'a> Lowerer<'a> {
         target: ShaderTarget,
     ) -> Result<Vec<u8>, HlslCompileError> {
         let mut l = Self::build_from_tu(tu, source_name, target)?;
-        let entry = l.functions.get(entry_point).cloned().ok_or_else(|| {
-            HlslCompileError::new(
-                source_name,
-                1,
-                1,
-                "X3501",
-                format!("entrypoint `{entry_point}` not found"),
-            )
-        })?;
+        let entry = l
+            .functions
+            .get(entry_point)
+            .and_then(|ov| ov.last())
+            .cloned()
+            .ok_or_else(|| {
+                HlslCompileError::new(
+                    source_name,
+                    1,
+                    1,
+                    "X3501",
+                    format!("entrypoint `{entry_point}` not found"),
+                )
+            })?;
         l.entry_ret_ty = entry.ret_ty.clone();
         l.collect_reachability(&entry);
         // For Hull Shaders, also collect resources/globals reachable from patchconstantfunc.
@@ -5541,7 +6050,7 @@ impl<'a> Lowerer<'a> {
             None
         };
         if let Some(ref pcf_name) = hs_pcf_name {
-            if let Some(pcf) = l.functions.get(pcf_name).cloned() {
+            if let Some(pcf) = l.functions.get(pcf_name).and_then(|ov| ov.last()).cloned() {
                 l.collect_reachability(&pcf);
             }
         }
@@ -5849,13 +6358,18 @@ impl<'a> Lowerer<'a> {
                         "hull shader requires [patchconstantfunc(\"...\")] attribute",
                     )
                 })?;
-                let pcf = l.functions.get(&pcf_name).cloned().ok_or_else(|| {
-                    l.err(
-                        entry.span,
-                        "X3501",
-                        format!("patchconstantfunc `{pcf_name}` not found"),
-                    )
-                })?;
+                let pcf = l
+                    .functions
+                    .get(&pcf_name)
+                    .and_then(|ov| ov.last())
+                    .cloned()
+                    .ok_or_else(|| {
+                        l.err(
+                            entry.span,
+                            "X3501",
+                            format!("patchconstantfunc `{pcf_name}` not found"),
+                        )
+                    })?;
 
                 let mut in_cp = out_cp;
                 let mut cp_in_patch: Option<(&ParamDecl, Ty, usize)> = None;
@@ -6723,7 +7237,7 @@ impl<'a> Lowerer<'a> {
                     dimension: 0,
                     num_samples: 0,
                     bind_point: cb.slot,
-                    bind_count: 1,
+                    bind_count: cb.array_len.unwrap_or(1) as u32,
                     flags: 0,
                 },
                 cb.space,
@@ -6835,6 +7349,7 @@ fn compute_byte_size(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
 
 fn pack_cbuffer_field_decls(
     field_decls: &[FieldDecl],
+    structs: &BTreeMap<String, StructDecl>,
     struct_layouts: &BTreeMap<String, StructLayout>,
 ) -> (BTreeMap<String, CBufferField>, u32) {
     let mut vec4_idx = 0u32;
@@ -6848,7 +7363,8 @@ fn pack_cbuffer_field_decls(
             f.ty.clone()
         };
         let (start_v, start_c) = f.packoffset.unwrap_or((vec4_idx, comp));
-        let (fv, fc, next_v, next_c) = pack_cbuffer_ty(&f_ty, struct_layouts, start_v, start_c);
+        let (fv, fc, next_v, next_c) =
+            pack_cbuffer_ty(&f_ty, structs, struct_layouts, start_v, start_c);
         vec4_idx = next_v;
         comp = next_c;
         let end_v = if next_c > 0 { next_v + 1 } else { next_v };
@@ -6868,6 +7384,7 @@ fn pack_cbuffer_field_decls(
 
 fn pack_cbuffer_ty(
     ty: &Ty,
+    structs: &BTreeMap<String, StructDecl>,
     layouts: &BTreeMap<String, StructLayout>,
     mut v: u32,
     mut c: u8,
@@ -6910,7 +7427,7 @@ fn pack_cbuffer_ty(
             let start_v = v;
             let mut cur_v = v;
             for _ in 0..*len {
-                let (_, _, nv, nc) = pack_cbuffer_ty(elem, layouts, cur_v, 0);
+                let (_, _, nv, nc) = pack_cbuffer_ty(elem, structs, layouts, cur_v, 0);
                 cur_v = if nc > 0 { nv + 1 } else { nv };
             }
             (start_v, 0, cur_v, 0)
@@ -6919,8 +7436,32 @@ fn pack_cbuffer_ty(
             if c > 0 {
                 v += 1;
             }
-            let sz_vecs = layouts.get(s).map_or(1, |l| l.stride_bytes.div_ceil(16));
-            (v, 0, v + sz_vecs, 0)
+            let base_v = v;
+            if let Some(st) = structs.get(s) {
+                let mut cur_v = base_v;
+                let mut cur_c = 0u8;
+                let mut max_end = base_v;
+                for f in &st.fields {
+                    let f_ty = if let Some(len) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), len)
+                    } else {
+                        f.ty.clone()
+                    };
+                    let (sv, sc) = f
+                        .packoffset
+                        .map_or((cur_v, cur_c), |(rv, rc)| (base_v + rv, rc));
+                    let (_, _, nv, nc) = pack_cbuffer_ty(&f_ty, structs, layouts, sv, sc);
+                    cur_v = nv;
+                    cur_c = nc;
+                    let end_v = if nc > 0 { nv + 1 } else { nv };
+                    max_end = max_end.max(end_v);
+                }
+                let next_v = max_end.max(base_v + 1);
+                (base_v, 0, next_v, 0)
+            } else {
+                let sz_vecs = layouts.get(s).map_or(1, |l| l.stride_bytes.div_ceil(16));
+                (base_v, 0, base_v + sz_vecs, 0)
+            }
         }
         _ => (v, c, v + 1, 0),
     }
@@ -6988,65 +7529,178 @@ fn expr_has_call_or_mem(e: &Expr) -> bool {
     }
 }
 
+fn tys_match_overload(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (
+            Ty::Mat {
+                elem: e1,
+                rows: r1,
+                cols: c1,
+                ..
+            },
+            Ty::Mat {
+                elem: e2,
+                rows: r2,
+                cols: c2,
+                ..
+            },
+        ) => e1 == e2 && r1 == r2 && c1 == c2,
+        (Ty::Array(ea, la), Ty::Array(eb, lb)) => la == lb && tys_match_overload(ea, eb),
+        _ => a == b,
+    }
+}
+
+fn score_overload_arg(arg_ty: &Ty, param_ty: &Ty, dir: ParamDir) -> Option<u32> {
+    if tys_match_overload(arg_ty, param_ty) {
+        return Some(0);
+    }
+    if !matches!(dir, ParamDir::In) {
+        // Prefer exact matches for out/inout; allow same-shape scalar casts only as fallback.
+        return match (arg_ty, param_ty) {
+            (Ty::Scalar(a), Ty::Scalar(b)) if a != b => Some(4),
+            (Ty::Vec(a, na), Ty::Vec(b, nb)) if na == nb && a != b => Some(4),
+            _ => None,
+        };
+    }
+    let scalar_cost = |from: ScalarTy, to: ScalarTy| -> u32 {
+        if from == to {
+            0
+        } else if matches!(
+            (from, to),
+            (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Float)
+        ) {
+            1
+        } else {
+            2
+        }
+    };
+    match (arg_ty, param_ty) {
+        (Ty::Scalar(a), Ty::Scalar(b)) => Some(scalar_cost(*a, *b)),
+        (Ty::Vec(a, na), Ty::Vec(b, nb)) if na == nb => Some(scalar_cost(*a, *b)),
+        (Ty::Scalar(a), Ty::Vec(b, _)) => Some(3 + scalar_cost(*a, *b)),
+        (Ty::Scalar(a), Ty::Mat { elem: b, .. }) => Some(3 + scalar_cost(*a, *b)),
+        (Ty::Vec(a, na), Ty::Vec(b, nb)) if na > nb => Some(5 + scalar_cost(*a, *b)),
+        (Ty::Vec(a, _), Ty::Scalar(b)) => Some(5 + scalar_cost(*a, *b)),
+        (
+            Ty::Mat {
+                elem: a,
+                rows: ra,
+                cols: ca,
+                ..
+            },
+            Ty::Mat {
+                elem: b,
+                rows: rb,
+                cols: cb,
+                ..
+            },
+        ) if ra >= rb && ca >= cb => Some(5 + scalar_cost(*a, *b)),
+        _ => None,
+    }
+}
+
+fn infer_member_ty(
+    base_ty: &Ty,
+    field: &str,
+    structs: &BTreeMap<String, StructDecl>,
+) -> Option<Ty> {
+    match base_ty {
+        Ty::Struct(sname) => {
+            let st = structs.get(sname)?;
+            let f = st.fields.iter().find(|f| f.name == field)?;
+            Some(if let Some(len) = f.array_len {
+                Ty::Array(Box::new(f.ty.clone()), len)
+            } else {
+                f.ty.clone()
+            })
+        }
+        Ty::Scalar(s) | Ty::Vec(s, _) => {
+            let lanes = parse_swizzle_str(field)?;
+            Some(if lanes.len() == 1 {
+                Ty::Scalar(*s)
+            } else {
+                Ty::Vec(*s, lanes.len() as u8)
+            })
+        }
+        _ => None,
+    }
+}
+
 fn collect_expr_idents(e: &Expr, out: &mut BTreeSet<String>) {
+    let mut unused_calls = Vec::new();
+    collect_expr_idents_and_calls(e, out, &mut unused_calls);
+}
+
+fn collect_expr_idents_and_calls(
+    e: &Expr,
+    out: &mut BTreeSet<String>,
+    calls: &mut Vec<(String, usize)>,
+) {
     match &e.kind {
         ExprKind::Ident(s) => {
             out.insert(s.clone());
         }
         ExprKind::Call(name, args) => {
             out.insert(name.clone());
+            calls.push((name.clone(), args.len()));
             for a in args {
-                collect_expr_idents(a, out);
+                collect_expr_idents_and_calls(a, out, calls);
             }
         }
         ExprKind::MethodCall(obj, _, args) => {
-            collect_expr_idents(obj, out);
+            collect_expr_idents_and_calls(obj, out, calls);
             for a in args {
-                collect_expr_idents(a, out);
+                collect_expr_idents_and_calls(a, out, calls);
             }
         }
         ExprKind::Member(b, _) | ExprKind::Cast(_, b) | ExprKind::Unary(_, b) => {
-            collect_expr_idents(b, out)
+            collect_expr_idents_and_calls(b, out, calls)
         }
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
-            collect_expr_idents(a, out);
-            collect_expr_idents(b, out);
+            collect_expr_idents_and_calls(a, out, calls);
+            collect_expr_idents_and_calls(b, out, calls);
         }
         ExprKind::Ternary(a, b, c) => {
-            collect_expr_idents(a, out);
-            collect_expr_idents(b, out);
-            collect_expr_idents(c, out);
+            collect_expr_idents_and_calls(a, out, calls);
+            collect_expr_idents_and_calls(b, out, calls);
+            collect_expr_idents_and_calls(c, out, calls);
         }
         ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Comma(args) => {
             for a in args {
-                collect_expr_idents(a, out);
+                collect_expr_idents_and_calls(a, out, calls);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmt_idents(s: &Stmt, out: &mut BTreeSet<String>) {
+fn collect_stmt_idents_and_calls(
+    s: &Stmt,
+    out: &mut BTreeSet<String>,
+    calls: &mut Vec<(String, usize)>,
+) {
     match s {
-        Stmt::Block(v) => v.iter().for_each(|x| collect_stmt_idents(x, out)),
+        Stmt::Block(v) => v
+            .iter()
+            .for_each(|x| collect_stmt_idents_and_calls(x, out, calls)),
         Stmt::VarDecl { items, .. } => {
             for it in items {
                 if let Some(init) = &it.init {
-                    collect_expr_idents(init, out);
+                    collect_expr_idents_and_calls(init, out, calls);
                 }
             }
         }
-        Stmt::Expr(e) | Stmt::Return(Some(e), _) => collect_expr_idents(e, out),
+        Stmt::Expr(e) | Stmt::Return(Some(e), _) => collect_expr_idents_and_calls(e, out, calls),
         Stmt::If {
             cond,
             then_br,
             else_br,
             ..
         } => {
-            collect_expr_idents(cond, out);
-            collect_stmt_idents(then_br, out);
+            collect_expr_idents_and_calls(cond, out, calls);
+            collect_stmt_idents_and_calls(then_br, out, calls);
             if let Some(eb) = else_br {
-                collect_stmt_idents(eb, out);
+                collect_stmt_idents_and_calls(eb, out, calls);
             }
         }
         Stmt::For {
@@ -7060,29 +7714,30 @@ fn collect_stmt_idents(s: &Stmt, out: &mut BTreeSet<String>) {
                 ForInit::VarDecl { items, .. } => {
                     for it in items {
                         if let Some(i) = &it.init {
-                            collect_expr_idents(i, out);
+                            collect_expr_idents_and_calls(i, out, calls);
                         }
                     }
                 }
-                ForInit::Expr(e) => collect_expr_idents(e, out),
+                ForInit::Expr(e) => collect_expr_idents_and_calls(e, out, calls),
                 ForInit::Empty => {}
             }
             if let Some(c) = cond {
-                collect_expr_idents(c, out);
+                collect_expr_idents_and_calls(c, out, calls);
             }
             if let Some(st) = step {
-                collect_expr_idents(st, out);
+                collect_expr_idents_and_calls(st, out, calls);
             }
-            collect_stmt_idents(body, out);
+            collect_stmt_idents_and_calls(body, out, calls);
         }
         Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
-            collect_expr_idents(cond, out);
-            collect_stmt_idents(body, out);
+            collect_expr_idents_and_calls(cond, out, calls);
+            collect_stmt_idents_and_calls(body, out, calls);
         }
         Stmt::Switch { expr, cases, .. } => {
-            collect_expr_idents(expr, out);
+            collect_expr_idents_and_calls(expr, out, calls);
             for (_, v) in cases {
-                v.iter().for_each(|x| collect_stmt_idents(x, out));
+                v.iter()
+                    .for_each(|x| collect_stmt_idents_and_calls(x, out, calls));
             }
         }
         _ => {}
