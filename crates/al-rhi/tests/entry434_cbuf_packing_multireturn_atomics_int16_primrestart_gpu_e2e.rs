@@ -1529,14 +1529,10 @@ uint4 evalEarlyReturnRow(uint idx, uint rowKind) {
         check_uav("lib_6_5", ID_RT_OUT);
     }
 
-    // Follow-up finding in crates/al-shader/src/hlsl/lower.rs:3983-3985 (outside al-rhi scope):
-    // SM5 lowering emits `OP_BREAK` for `return` inside a `switch` nested in a loop, which exits
-    // the `switch` instead of the loop and lets the next iteration overwrite `ret_val`.
-    // Verify cs_6_5 and ps_6_5 match each other identically and pin the 12/32 mismatch count so a
-    // future al-shader fix immediately signals tightening both to the CPU reference.
+    // Entry #439 fixed SM5 lowering for `return` inside a `switch` nested in a loop; verify
+    // cs_6_5 and ps_6_5 both match the CPU ground truth across all 32 cases.
     let cs_words = read_u32_vec(find_rb(&out.readback_buffers, ID_CS_OUT), 32 * 4);
     let ps_rb = find_rb(&out.readback_buffers, ID_PS_RB);
-    let mut sm5_mismatches = 0usize;
     for idx in 0..8 {
         for rk in 0..4 {
             let i = idx * 4 + rk;
@@ -1548,20 +1544,17 @@ uint4 evalEarlyReturnRow(uint idx, uint rowKind) {
             ];
             let ps_row = read_u32_at_px(ps_rb, RT_PITCH as usize, idx, rk);
             assert_eq!(
-                cs_row, ps_row,
-                "cs_6_5 vs ps_6_5 parity mismatch at idx={idx} rk={rk}"
+                cs_row, expected[i],
+                "cs_6_5 mismatch vs CPU ref at idx={idx} rk={rk}"
             );
-            if cs_row != expected[i] {
-                sm5_mismatches += 1;
-            }
+            assert_eq!(
+                ps_row, expected[i],
+                "ps_6_5 mismatch vs CPU ref at idx={idx} rk={rk}"
+            );
         }
     }
-    assert_eq!(
-        sm5_mismatches, 12,
-        "lower.rs switch-in-loop early-return behavior changed (update to strict CPU ref if fixed)"
-    );
     eprintln!(
-        "[entry434] test2 PASS on `{}` (ms={} + as->ms={} + rt={} 32/32 bit-exact; cs/ps parity exact with pinned lower.rs switch-return finding={sm5_mismatches}/32)",
+        "[entry434] test2 PASS on `{}` (cs_6_5 + ps_6_5 + ms={} + as->ms={} + rt={} all 32/32 bit-exact)",
         env.info.device_name, ran_mesh, ran_task, ran_rt
     );
 }
@@ -1650,26 +1643,6 @@ fn ref_int16_eval(idx: u32) -> [u32; 4] {
     let packed_i = (i32::from(i_wrap_add) as u32) ^ ((i32::from(i_wrap_sub) as u32) << 1);
     let w2 = u32::from(u_wrap_mul) ^ (u32::from(u_from_neg) << 16);
     let w3 = (i32::from(i_sign_ext) as u32) ^ (i32::from(i_ashr) as u32).rotate_left(8);
-    [packed_u, packed_i, w2, w3]
-}
-
-fn ref_int16_unmasked_32bit(idx: u32) -> [u32; 4] {
-    // Matches current crates/al-shader/src/hlsl/lower.rs:9015-9078 SM5 lowering where casts
-    // narrow to 16 bits, but binary +, -, * results stay in 32-bit registers until cast.
-    let iu = idx;
-    let ii = idx as i32;
-    let u_wrap_add = 65530u32.wrapping_add(iu.wrapping_add(20u32));
-    let u_wrap_sub = 3u32.wrapping_sub(iu.wrapping_add(10u32));
-    let u_wrap_mul = (300u32.wrapping_add(iu)).wrapping_mul(300u32);
-    let i_wrap_add = 32760i32.wrapping_add(ii.wrapping_add(20i32));
-    let i_wrap_sub = (-32768i32).wrapping_sub(ii.wrapping_add(1i32));
-    let i_ashr = (-5i32 - ii) >> 1;
-    let u_from_neg = (i_ashr as u32) & 0xFFFF;
-    let i_sign_ext = ((32773u32.wrapping_add(iu)) as u16) as i16 as i32;
-    let packed_u = u_wrap_add | (u_wrap_sub << 16);
-    let packed_i = (i_wrap_add as u32) ^ ((i_wrap_sub as u32) << 1);
-    let w2 = u_wrap_mul ^ (u_from_neg << 16);
-    let w3 = (i_sign_ext as u32) ^ (i_ashr as u32).rotate_left(8);
     [packed_u, packed_i, w2, w3]
 }
 
@@ -2122,14 +2095,8 @@ uint4 runInt16Eval(uint idx) {
 
     check_uav4("cs_6_6 atom_out", ID_CS_OUT, &exp_atom_out);
     check_slots("cs_6_6 atom_buf", ID_CS_ATOM);
-    // Follow-up finding in crates/al-shader/src/hlsl/lower.rs:9015-9078 (outside al-rhi scope):
-    // SM5 lowering narrows explicit int16_t/uint16_t on casts but omits post-op 16-bit masking /
-    // sign-extension on binary +, -, *, allowing upper bits to leak into subsequent 32-bit ops.
-    let mut exp_i16_sm5 = [[0u32; 4]; 8];
-    for (i, slot) in exp_i16_sm5.iter_mut().enumerate() {
-        *slot = ref_int16_unmasked_32bit(i as u32);
-    }
-    check_uav4("cs_6_6 int16 (lower.rs pinned)", ID_CS_I16, &exp_i16_sm5);
+    // Entry #439 fixed SM5 16-bit wrapping in lower.rs; assert exact 16-bit ground truth.
+    check_uav4("cs_6_6 int16", ID_CS_I16, &exp_i16_out);
     if ran_mesh_atom {
         check_uav4("ms_6_5 atom_out", ID_MS_OUT, &exp_atom_out);
         check_slots("ms_6_5 atom_buf", ID_MS_ATOM);
