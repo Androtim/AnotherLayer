@@ -207,140 +207,6 @@ fn expand_hlsl_includes(
     out
 }
 
-/// Temporary `cs_*`-only lowering for compute entry points that take a struct parameter
-/// whose members carry `SV_*` semantics (for example `SPIRV_Cross_Input` emitted by `sokol-shdc`).
-/// Retire once `al-shader` natively accepts struct parameters with system-value semantics in compute shaders.
-fn flatten_compute_input_struct_params<'a>(
-    source: &'a str,
-    entry_point: &str,
-) -> std::borrow::Cow<'a, str> {
-    if !source.contains("struct ") || !source.contains("SV_") {
-        return std::borrow::Cow::Borrowed(source);
-    }
-
-    // Collect `struct Name { <type> <field> : SV_<sem>; ... };` definitions.
-    let mut structs: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
-    let mut pos = 0usize;
-    while let Some(rel) = source[pos..].find("struct ") {
-        let kw_start = pos + rel;
-        let after_kw = kw_start + 7;
-        let rest = &source[after_kw..];
-        let trimmed = rest.trim_start();
-        let name_end = trimmed
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(trimmed.len());
-        let name = &trimmed[..name_end];
-        let after_name = trimmed[name_end..].trim_start();
-        if !name.is_empty() && after_name.starts_with('{') {
-            if let Some(brace_close) = after_name.find('}') {
-                let body = &after_name[1..brace_close];
-                let mut fields = Vec::new();
-                let mut all_sv = true;
-                for stmt in body.split(';') {
-                    let s = stmt.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    let Some((lhs, rhs)) = s.split_once(':') else {
-                        all_sv = false;
-                        break;
-                    };
-                    let sem = rhs.trim();
-                    if !sem.starts_with("SV_") {
-                        all_sv = false;
-                        break;
-                    }
-                    let parts: Vec<&str> = lhs.split_whitespace().collect();
-                    if parts.len() != 2 {
-                        all_sv = false;
-                        break;
-                    }
-                    fields.push((parts[0].to_owned(), parts[1].to_owned(), sem.to_owned()));
-                }
-                if all_sv && !fields.is_empty() {
-                    structs.insert(name.to_owned(), fields);
-                }
-                let brace_abs = source.len() - after_name.len() + brace_close + 1;
-                pos = brace_abs;
-                continue;
-            }
-        }
-        pos = after_kw;
-    }
-
-    if structs.is_empty() {
-        return std::borrow::Cow::Borrowed(source);
-    }
-
-    // Find `void <entry_point>(<StructType> <param_name>) { ... }`
-    let pattern = format!("void {entry_point}(");
-    let Some(sig_start) = source.find(&pattern) else {
-        return std::borrow::Cow::Borrowed(source);
-    };
-    let params_start = sig_start + pattern.len();
-    let Some(params_rel_end) = source[params_start..].find(')') else {
-        return std::borrow::Cow::Borrowed(source);
-    };
-    let params_end = params_start + params_rel_end;
-    let params_str = source[params_start..params_end].trim();
-    if params_str.contains(':') || params_str.contains(',') {
-        return std::borrow::Cow::Borrowed(source);
-    }
-    let parts: Vec<&str> = params_str.split_whitespace().collect();
-    if parts.len() != 2 {
-        return std::borrow::Cow::Borrowed(source);
-    }
-    let (struct_type, param_name) = (parts[0], parts[1]);
-    let Some(fields) = structs.get(struct_type) else {
-        return std::borrow::Cow::Borrowed(source);
-    };
-
-    // Locate matching `{ ... }` body of the entry point.
-    let after_paren = &source[params_end + 1..];
-    let Some(open_rel) = after_paren.find('{') else {
-        return std::borrow::Cow::Borrowed(source);
-    };
-    let body_start = params_end + 1 + open_rel;
-    let mut depth = 0i32;
-    let mut body_end = None;
-    for (off, ch) in source[body_start..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    body_end = Some(body_start + off + 1);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(body_end) = body_end else {
-        return std::borrow::Cow::Borrowed(source);
-    };
-
-    let flat_params = fields
-        .iter()
-        .map(|(ty, field, sem)| format!("{ty} __al_cs_in_{field} : {sem}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut body = source[body_start..body_end].to_owned();
-    for (_, field, _) in fields {
-        let needle = format!("{param_name}.{field}");
-        let replacement = format!("__al_cs_in_{field}");
-        body = body.replace(&needle, &replacement);
-    }
-
-    let mut out = String::with_capacity(source.len() + 64);
-    out.push_str(&source[..params_start]);
-    out.push_str(&flat_params);
-    out.push_str(&source[params_end..body_start]);
-    out.push_str(&body);
-    out.push_str(&source[body_end..]);
-    std::borrow::Cow::Owned(out)
-}
-
 struct CompileHlslArgs<'a> {
     source: &'a str,
     source_name: &'a str,
@@ -388,14 +254,9 @@ unsafe fn compile_hlsl_core(args: CompileHlslArgs<'_>) -> i32 {
         return E_INVALIDARG;
     };
     let defines = unsafe { read_defines(p_defines) };
-    let lowered_source = if target.starts_with("cs_") {
-        flatten_compute_input_struct_params(source, &entry_point)
-    } else {
-        std::borrow::Cow::Borrowed(source)
-    };
 
     let res = compile_hlsl_to_dxbc(
-        lowered_source.as_ref(),
+        source,
         &HlslCompileOptions {
             source_name,
             entry_point: &entry_point,
@@ -1057,8 +918,10 @@ float4 main(PS_INPUT input) : SV_Target\n\
     }
 
     #[test]
-    fn flatten_compute_input_struct_params_handles_spirv_cross_compute_entry() {
-        let src = "\
+    fn d3d_compile_accepts_unmodified_spirv_cross_compute_struct_params_natively() {
+        let bridge = test_bridge();
+        let src = b"\
+RWStructuredBuffer<float4> out_buf : register(u0);\n\
 static uint3 gl_GlobalInvocationID;\n\
 struct SPIRV_Cross_Input\n\
 {\n\
@@ -1068,11 +931,44 @@ struct SPIRV_Cross_Input\n\
 void main(SPIRV_Cross_Input stage_input)\n\
 {\n\
     gl_GlobalInvocationID = stage_input.gl_GlobalInvocationID;\n\
-}\n";
-        let out = flatten_compute_input_struct_params(src, "main");
-        assert!(
-            out.contains("void main(uint3 __al_cs_in_gl_GlobalInvocationID : SV_DispatchThreadID)")
-        );
-        assert!(out.contains("gl_GlobalInvocationID = __al_cs_in_gl_GlobalInvocationID;"));
+    out_buf[gl_GlobalInvocationID.x] = float4(1.0f, 0.5f, 0.25f, 1.0f);\n\
+}\n\0";
+        let mut code_blob: *mut GuestComObject = std::ptr::null_mut();
+        let mut err_blob: *mut GuestComObject = std::ptr::null_mut();
+        let hr = unsafe {
+            hle_d3d_compile(
+                src.as_ptr(),
+                src.len() - 1,
+                c"spirv_cross_cs.hlsl".as_ptr().cast::<u8>(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c"main".as_ptr().cast::<u8>(),
+                c"cs_5_0".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut code_blob,
+                &mut err_blob,
+                &bridge,
+            )
+        };
+        if !err_blob.is_null() {
+            let err_sz = unsafe { call_blob_size(err_blob) };
+            let err_ptr = unsafe { call_blob_ptr(err_blob) };
+            let msg = String::from_utf8_lossy(unsafe {
+                std::slice::from_raw_parts(err_ptr, err_sz.saturating_sub(1))
+            })
+            .into_owned();
+            assert_eq!(unsafe { call_blob_release(err_blob) }, 0);
+            panic!("D3DCompile failed on native compute struct-param sysval: {msg}");
+        }
+        assert_eq!(hr, S_OK);
+        assert!(!code_blob.is_null());
+        let ptr = unsafe { call_blob_ptr(code_blob) };
+        let len = unsafe { call_blob_size(code_blob) };
+        let dxbc = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let parsed = parse_dxbc_container(dxbc).expect("D3DCompile output must be valid DXBC");
+        assert!(parsed.sm5_program.is_some());
+        assert_eq!(unsafe { call_blob_release(code_blob) }, 0);
+        assert_eq!(bridge.stats().live_com_objects, 0);
     }
 }

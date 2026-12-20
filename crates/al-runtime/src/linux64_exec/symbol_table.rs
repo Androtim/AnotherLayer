@@ -1215,6 +1215,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         }
         ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRectEx") => hle_adjust_window_rect_ex as *const () as usize,
+        ("user32.dll", "AdjustWindowRectExForDpi") => {
+            hle_adjust_window_rect_ex_for_dpi as *const () as usize
+        }
         (
             "user32.dll",
             "SetWindowLongPtrW" | "SetWindowLongPtrA" | "SetWindowLongW" | "SetWindowLongA",

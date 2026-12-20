@@ -14116,6 +14116,25 @@ unsafe extern "win64" fn hle_adjust_window_rect_ex(
     1
 }
 
+/// Keeps `AdjustWindowRectExForDpi` aligned with `hle_adjust_window_rect_ex` and
+/// `WindowRuntime`'s client-rect-only window model (host compositor owns chrome).
+/// Without this, apps such as GLFW 3.4 and Raylib 5.5 inflate client rects by
+/// fake Win32 border/caption insets (+16/+39 or +2/+25), clipping the top edge.
+unsafe extern "win64" fn hle_adjust_window_rect_ex_for_dpi(
+    rect: *mut [i32; 4],
+    _style: u32,
+    _menu: i32,
+    _ex_style: u32,
+    _dpi: u32,
+) -> i32 {
+    if rect.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    set_last_error(0);
+    1
+}
+
 unsafe extern "win64" fn hle_set_window_long_ptr_w(
     hwnd: *mut c_void,
     index: i32,

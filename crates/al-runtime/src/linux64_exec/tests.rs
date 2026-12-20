@@ -8786,3 +8786,29 @@ fn entry321_live_autoload_delayload_pdata_and_tls_lifecycle() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adjust_window_rect_family_matches_client_rect_only_model() {
+    let mut r1 = [0, 0, 800, 450];
+    let mut r2 = [0, 0, 800, 450];
+    let mut r3 = [0, 0, 800, 450];
+    unsafe {
+        assert_eq!(hle_adjust_window_rect(&mut r1, 0x00CF_0000, 0), 1);
+        assert_eq!(hle_adjust_window_rect_ex(&mut r2, 0x00CF_0000, 0, 0), 1);
+        assert_eq!(
+            hle_adjust_window_rect_ex_for_dpi(&mut r3, 0x00CF_0000, 0, 0, 96),
+            1
+        );
+        assert_eq!(
+            hle_adjust_window_rect_ex_for_dpi(ptr::null_mut(), 0, 0, 0, 96),
+            0
+        );
+    }
+    assert_eq!(r1, [0, 0, 800, 450]);
+    assert_eq!(r2, [0, 0, 800, 450]);
+    assert_eq!(r3, [0, 0, 800, 450]);
+    assert_eq!(
+        hle_target_addr_for_symbol("user32.dll", "AdjustWindowRectExForDpi"),
+        Some(hle_adjust_window_rect_ex_for_dpi as *const () as usize as u64)
+    );
+}
