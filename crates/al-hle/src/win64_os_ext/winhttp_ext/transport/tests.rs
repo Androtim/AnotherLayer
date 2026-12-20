@@ -186,6 +186,40 @@ fn round3_loopback_transport(
 }
 
 #[test]
+fn winhttp_round6_f3_takeover_preserves_both_plaintext_buffers() {
+    let (mut transport, mut peer, mut tls) =
+        round3_loopback_transport(true, Duration::from_secs(2));
+    let tls = tls.as_mut().unwrap();
+    // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
+    let mut frame = vec![0x82, 96];
+    frame.extend((0u8..96).map(|byte| byte.wrapping_mul(17)));
+    let opening = [UPGRADE_HEAD, frame.as_slice()].concat();
+    peer.write_all(&tls.send_app_data(&opening)).unwrap();
+
+    let prefix = {
+        let mut reader = BufReader::with_capacity(32, &transport);
+        let response = parse_http11_response(&mut reader, None, false).unwrap();
+        assert_eq!(response.status_code, 101);
+        let prefix = reader.buffer();
+        assert!(!prefix.is_empty());
+        assert_eq!(prefix, &frame[..prefix.len()]);
+        let state = transport.reader.lock().unwrap();
+        let pending = &state.pending.get_ref()[state.pending.position() as usize..];
+        assert!(!pending.is_empty());
+        assert_eq!(pending, &frame[prefix.len()..]);
+        prefix.to_vec()
+    };
+    transport.preserve_prefix(prefix);
+    peer.write_all(&tls.send_app_data(FIRST_FRAME)).unwrap();
+    let mut received = vec![0; frame.len()];
+    (&transport).read_exact(&mut received).unwrap();
+    assert_eq!(received, frame);
+    let mut next = [0; FIRST_FRAME.len()];
+    (&transport).read_exact(&mut next).unwrap();
+    assert_eq!(&next, FIRST_FRAME);
+}
+
+#[test]
 fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_transport_live() {
     for secure in [false, true] {
         let timeout = Duration::from_secs(3);

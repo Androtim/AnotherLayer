@@ -1425,6 +1425,241 @@ fn winhttp_round5_f1_rejects_overlong_add_and_replace_without_poisoning_get() {
     );
 }
 
+#[test]
+fn winhttp_round6_f1_rejects_malformed_add_block_and_keeps_original_offer() {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpaddrequestheaders#remarks
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut failures = Vec::new();
+    for (case, field) in [
+        ("invalid name", "Bad Name: value\r\n"),
+        ("missing colon", "Bad-Name\r\n"),
+        ("control in value", "Bad-Value: value\u{1}\r\n"),
+    ] {
+        for option_first in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = WinHttpState::new();
+            let (session, connection, request) =
+                client_request(&state, listener.local_addr().unwrap().port(), false);
+            assert_eq!(
+                add_fields(
+                    &state,
+                    request,
+                    "Sec-WebSocket-Protocol: one\r\n",
+                    WINHTTP_ADDREQ_FLAG_ADD
+                ),
+                1
+            );
+            if option_first {
+                set_upgrade(&state, request);
+            }
+            let original = state.request_headers(request);
+            let add = add_fields(
+                &state,
+                request,
+                &format!("X-Trace: prefix\r\n{field}"),
+                WINHTTP_ADDREQ_FLAG_ADD_IF_NEW,
+            );
+            let add_error = state.last_error();
+            let unchanged = state.request_headers(request) == original;
+            if !option_first {
+                set_upgrade(&state, request);
+            }
+            let finished = AtomicBool::new(false);
+            let (send, send_error, clean_get) = thread::scope(|scope| {
+                let peer = scope.spawn(|| {
+                    let Some(mut io) =
+                        accept_test_connection(&listener, || finished.load(Ordering::Acquire))
+                    else {
+                        return false;
+                    };
+                    let head = io.read_request();
+                    let accept = request_accept(&head);
+                    let clean = head.starts_with("GET /test HTTP/1.1\r\n")
+                        && header_values(&head, "Sec-WebSocket-Protocol") == ["one"]
+                        && !head.contains("X-Trace:")
+                        && !head.contains(field);
+                    io.send(
+                        format!(
+                            "{}Sec-WebSocket-Protocol: one\r\n\r\n",
+                            switching_protocols(&accept)
+                        )
+                        .as_bytes(),
+                    );
+                    io.expect_eof();
+                    clean
+                });
+                let send = send_request(&state, request, "");
+                let error = state.last_error();
+                finished.store(true, Ordering::Release);
+                if send == 1 {
+                    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+                    drop(state.take_upgrade(request).unwrap());
+                }
+                for handle in [request, connection, session] {
+                    assert_eq!(state.close_handle(handle), 1);
+                }
+                (send, error, peer.join().unwrap())
+            });
+            let observed = (add, add_error, unchanged, send, send_error, clean_get);
+            if observed != (0, ERROR_INVALID_PARAMETER, true, 1, ERROR_SUCCESS, true) {
+                failures.push((case, option_first, observed));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "invalid case, option first, and (add result/error, unchanged fields, send result/error, clean GET): {failures:?}"
+    );
+}
+
+#[test]
+fn winhttp_round6_f2_validates_direct_http_headers_before_connecting_or_writing() {
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsendrequest#remarks
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let padding = "a".repeat(MAX_WSTRING_UNITS - "X-Pad: \r\n".len());
+    let prefix = format!("X-Pad: {padding}\r\n");
+    let oversized = wide(&format!("{prefix}X-End: dropped\r\n"));
+    let exact = wide(&prefix);
+    let malformed = wide("X-Trace: prefix\r\nBad Name: value\r\n");
+    let mut failures = Vec::new();
+    for deferred in [false, true] {
+        for (case, input, nul, valid) in [
+            ("overlong explicit", &oversized, false, false),
+            ("overlong NUL", &oversized, true, false),
+            ("exact explicit", &exact, false, true),
+            ("exact NUL", &exact, true, true),
+            ("malformed", &malformed, true, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = WinHttpState::new();
+            let (session, connection, get) =
+                client_request(&state, listener.local_addr().unwrap().port(), false);
+            let request = if deferred {
+                let verb = wide("POST");
+                let path = wide("/test");
+                // SAFETY: Verb and path are readable, NUL-terminated UTF-16.
+                let post = unsafe {
+                    state.open_request(
+                        connection,
+                        verb.as_ptr(),
+                        path.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                    )
+                };
+                assert_ne!(post, 0);
+                assert_eq!(
+                    state.set_timeouts(
+                        post,
+                        CLIENT_TIMEOUT_MS,
+                        CLIENT_TIMEOUT_MS,
+                        CLIENT_TIMEOUT_MS,
+                        CLIENT_TIMEOUT_MS
+                    ),
+                    1
+                );
+                assert_eq!(state.close_handle(get), 1);
+                post
+            } else {
+                get
+            };
+            let finished = AtomicBool::new(false);
+            let (sent, written, wire) = thread::scope(|scope| {
+                let peer = scope.spawn(|| {
+                    let mut io =
+                        accept_test_connection(&listener, || finished.load(Ordering::Acquire))?;
+                    let mut reader = io::BufReader::new(&mut io.socket);
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                        assert!(head.len() <= 32 * 1024);
+                    }
+                    assert!(head.starts_with(if deferred {
+                        "POST /test HTTP/1.1\r\n"
+                    } else {
+                        "GET /test HTTP/1.1\r\n"
+                    }));
+                    if deferred {
+                        let mut body = [0];
+                        reader.read_exact(&mut body).unwrap();
+                        assert_eq!(&body, b"x");
+                    }
+                    let pad_len = header_values(&head, "X-Pad")
+                        .first()
+                        .map(|value| value.len());
+                    let extra = head.contains("X-End:")
+                        || head.contains("X-Trace:")
+                        || head.contains("Bad Name:");
+                    io.send(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    io.expect_eof();
+                    Some((pad_len, extra))
+                });
+                let len = if nul {
+                    u32::MAX
+                } else {
+                    (input.len() - 1) as u32
+                };
+                // SAFETY: The entire header buffer is readable. There is no optional body.
+                let send = unsafe {
+                    state.send_request(
+                        request,
+                        input.as_ptr(),
+                        len,
+                        ptr::null(),
+                        0,
+                        u32::from(deferred),
+                        0,
+                    )
+                };
+                let sent = (send, state.last_error());
+                let written = deferred.then(|| {
+                    // SAFETY: The one-byte body is readable and the byte count output is optional.
+                    let result = unsafe {
+                        state.write_data(request, b"x".as_ptr().cast(), 1, ptr::null_mut())
+                    };
+                    (result, state.last_error())
+                });
+                if send == 1 {
+                    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+                    assert_eq!(query_status(&state, request), 200);
+                }
+                finished.store(true, Ordering::Release);
+                for handle in [request, connection, session] {
+                    assert_eq!(state.close_handle(handle), 1);
+                }
+                (sent, written, peer.join().unwrap())
+            });
+            let expected = if valid {
+                (
+                    (1, ERROR_SUCCESS),
+                    deferred.then_some((1, ERROR_SUCCESS)),
+                    Some((Some(padding.len()), false)),
+                )
+            } else {
+                (
+                    (0, ERROR_INVALID_PARAMETER),
+                    deferred.then_some((0, ERROR_WINHTTP_INCORRECT_HANDLE_STATE)),
+                    None,
+                )
+            };
+            if (sent, written, wire) != expected {
+                failures.push((case, deferred, sent, written, wire, expected));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "case, deferred body, SendRequest result/error, WriteData result/error, wire (padding/extra fields), and expected: {failures:?}"
+    );
+}
+
 #[derive(Clone, Copy)]
 enum RetryRead {
     UntilZero,
