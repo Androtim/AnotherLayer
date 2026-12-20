@@ -4318,12 +4318,16 @@ mod tests {
         // Reentrant wait on the owning thread succeeds immediately and requires matching releases
         assert_eq!(rt.wait_for_single_object(h1, 0, &rec), WAIT_OBJECT_0);
 
-        // Other thread times out while owned, then acquires once released twice
+        // Other thread times out while owned, then acquires once released twice.
+        // Synchronize with a channel instead of a fixed sleep so slow CI VMs
+        // cannot release the mutex before the worker thread finishes its timeout check.
+        let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel();
         let rt_t = Arc::clone(&rt);
         let rec_t = rec.clone();
         let worker = std::thread::spawn(move || {
             assert_eq!(rt_t.release_mutex(h2, &rec_t), Err(288)); // ERROR_NOT_OWNER
             assert_eq!(rt_t.wait_for_single_object(h2, 10, &rec_t), WAIT_TIMEOUT);
+            timed_out_tx.send(()).unwrap();
             assert_eq!(
                 rt_t.wait_for_multiple_objects(&[h2], false, 5_000, &rec_t),
                 WAIT_OBJECT_0
@@ -4331,7 +4335,9 @@ mod tests {
             assert_eq!(rt_t.release_mutex(h2, &rec_t), Ok(()));
         });
 
-        std::thread::sleep(Duration::from_millis(30));
+        timed_out_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker thread should observe WAIT_TIMEOUT while mutex is owned");
         assert_eq!(rt.release_mutex(h1, &rec), Ok(()));
         assert_eq!(rt.release_mutex(h1, &rec), Ok(()));
         assert_eq!(rt.release_mutex(h1, &rec), Err(288));
