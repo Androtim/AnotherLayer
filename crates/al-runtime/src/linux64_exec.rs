@@ -13280,6 +13280,10 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     // Route events already collected by Present with the old visibility.
     pump_virtual_hwnd_events(&env);
     let prev_visible = env.windows.show_window(h, cmd_show, &env.recorder);
+    if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+        let vis = env.windows.window_state(h).map(|s| s.visible);
+        eprintln!("[win-show] hwnd=0x{h:x} cmd={cmd_show} prev={prev_visible} now={vis:?}");
+    }
     if let Some(st) = env.windows.window_state(h).filter(|st| !st.destroyed) {
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_final_n_z
@@ -13833,6 +13837,145 @@ unsafe fn send_message_impl(
             }
             return wparam as isize;
         }
+        0x0404 => {
+            // RB_SETBARINFO (ReBar) / SB_SETPARTS (StatusBar)
+            if let Some(st) = env.windows.window_state(h) {
+                let cl = st.class_name.to_ascii_lowercase();
+                if cl.contains("rebarwindow") || cl.contains("statusbar") {
+                    return 1;
+                }
+            }
+        }
+        0x0406 => {
+            // SB_GETPARTS
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("statusbar") {
+                    if lparam >= 0x10000 {
+                        ptr::write_unaligned(lparam as usize as *mut i32, -1);
+                    }
+                    return 1;
+                }
+            }
+        }
+        0x0407 => {
+            // SB_GETBORDERS
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("statusbar") && lparam >= 0x10000 {
+                    ptr::write_unaligned(lparam as usize as *mut [i32; 3], [0, 0, 2]);
+                    return 1;
+                }
+            }
+        }
+        0x040A => {
+            // RB_INSERTBANDW (ReBar) / SB_GETRECT (StatusBar)
+            if let Some(st) = env.windows.window_state(h) {
+                let cl = st.class_name.to_ascii_lowercase();
+                if cl.contains("rebarwindow") {
+                    return 1;
+                }
+                if cl.contains("statusbar") && lparam >= 0x10000 {
+                    ptr::write_unaligned(
+                        lparam as usize as *mut [i32; 4],
+                        [0, 0, st.width.max(120) as i32, 22],
+                    );
+                    return 1;
+                }
+            }
+        }
+        0x040B => {
+            // SB_SETTEXTW (StatusBar)
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("statusbar") {
+                    let text = read_str(lparam as usize, true);
+                    if !text.is_empty() {
+                        al_hle::win64_os_ext::default_os_ext()
+                            .godot_user32_batch6
+                            .note_window_text(h, &text);
+                    }
+                    return 1;
+                }
+            }
+        }
+        0x040C | 0x040D => {
+            // RB_GETBANDCOUNT (0x040C) / RB_GETROWCOUNT (0x040D)
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("rebarwindow") {
+                    return 1;
+                }
+            }
+        }
+        0x040E | 0x041B => {
+            // RB_GETROWHEIGHT (0x040E) / RB_GETBARHEIGHT (0x041B)
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("rebarwindow") {
+                    return 28;
+                }
+            }
+        }
+        0x0418 => {
+            // TB_BUTTONCOUNT
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") {
+                    return 8;
+                }
+            }
+        }
+        0x041D => {
+            // TB_GETITEMRECT
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") && lparam >= 0x10000
+                {
+                    let idx = wparam as i32;
+                    ptr::write_unaligned(
+                        lparam as usize as *mut [i32; 4],
+                        [idx * 24, 0, (idx + 1) * 24, 24],
+                    );
+                    return 1;
+                }
+            }
+        }
+        0x0428 => {
+            // TB_GETROWS
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") {
+                    return 1;
+                }
+            }
+        }
+        0x043A => {
+            // TB_GETBUTTONSIZE
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") {
+                    return (22isize << 16) | 24;
+                }
+            }
+        }
+        0x0444 => {
+            // TB_ADDBUTTONSW
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") {
+                    return 1;
+                }
+            }
+        }
+        0x0453 | 0x0456 => {
+            // TB_GETMAXSIZE (0x0453 = WM_USER + 83)
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("toolbarwindow") && lparam >= 0x10000
+                {
+                    ptr::write_unaligned(lparam as usize as *mut [i32; 2], [192, 24]);
+                    return 1;
+                }
+            }
+        }
+        0x0154 => {
+            // CB_GETITEMHEIGHT
+            if let Some(st) = env.windows.window_state(h) {
+                if st.class_name.to_ascii_lowercase().contains("combobox") {
+                    return 20;
+                }
+            }
+        }
         0x1100 | 0x1132 => {
             // TVM_INSERTITEMA (0x1100) / TVM_INSERTITEMW (0x1132)
             let is_w = msg == 0x1132;
@@ -13897,7 +14040,25 @@ unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32;
         return 1;
     }
     if let Some(st) = win_state {
-        *rect = [0, 0, st.width as i32, st.height as i32];
+        let cls_lower = st.class_name.to_ascii_lowercase();
+        let eff_h = if cls_lower.contains("toolbarwindow") || cls_lower.contains("rebarwindow") {
+            if st.height <= 2 {
+                28
+            } else {
+                st.height
+            }
+        } else if cls_lower.contains("statusbar") {
+            if st.height <= 2 {
+                22
+            } else {
+                st.height
+            }
+        } else if cls_lower.contains("combobox") && (st.height <= 2 || st.height > 40) {
+            24
+        } else {
+            st.height
+        };
+        *rect = [0, 0, st.width as i32, eff_h as i32];
         return 1;
     }
     0
@@ -14037,6 +14198,9 @@ unsafe extern "win64" fn hle_set_window_pos(
         gb3_hook_poll_window_input();
     }
     let h = hwnd as usize as u64;
+    if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+        eprintln!("[win-pos] hwnd=0x{h:x} ({x},{y} {cx}x{cy}) flags=0x{flags:x}");
+    }
     al_hle::win64_os_ext::default_os_ext()
         .godot_batch3
         .note_window_pos(h, x, y, cx, cy, flags);
@@ -14714,8 +14878,13 @@ fn collect_toplevel_controls_recursive(
         if !visible {
             continue;
         }
+        let parent_state = env.windows.window_state(parent);
+        let parent_w = parent_state.as_ref().map_or(0i32, |s| s.width as i32);
+        let parent_h = parent_state.as_ref().map_or(0i32, |s| s.height as i32);
+        let kind =
+            al_hle::win64_os_ext::gdi_raster::DialogControlKind::classify(&c.class_name, c.style);
         let rect = os_ext.godot_batch3.window_rect_for(c.hwnd);
-        let (rx, ry, rw, rh) = if let Some([l, t, r, b]) = rect {
+        let (mut rx, mut ry, mut rw, mut rh) = if let Some([l, t, r, b]) = rect {
             (ox + l, oy + t, (r - l).max(4), (b - t).max(4))
         } else {
             (
@@ -14725,17 +14894,37 @@ fn collect_toplevel_controls_recursive(
                 st.as_ref().map_or(c.h, |s| s.height as i32).max(4),
             )
         };
+        // Standard Win32 docking when apps leave chrome strips unmeasured during init.
+        if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::StatusBar
+            && rh <= 4
+            && parent_w >= 80
+            && parent_h >= 60
+        {
+            rx = ox;
+            ry = oy + parent_h - 22;
+            rw = parent_w;
+            rh = 22;
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::Toolbar
+            && rh <= 4
+            && parent_w >= 80
+            && parent_h >= 60
+        {
+            rx = ox;
+            ry = oy;
+            rw = parent_w;
+            rh = 28;
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ComboBox && rh > 40 {
+            rh = 24;
+        }
         let has_children = linux_child_windows()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&c.hwnd)
             .is_some_and(|v| !v.is_empty());
-        if has_children && cls_lower.contains("content") {
+        if has_children && (cls_lower.contains("content") || cls_lower.contains("panel")) {
             collect_toplevel_controls_recursive(root, c.hwnd, rx, ry, depth + 1, out);
             continue;
         }
-        let kind =
-            al_hle::win64_os_ext::gdi_raster::DialogControlKind::classify(&c.class_name, c.style);
         let live_text = os_ext
             .godot_user32_batch6
             .window_title(c.hwnd)

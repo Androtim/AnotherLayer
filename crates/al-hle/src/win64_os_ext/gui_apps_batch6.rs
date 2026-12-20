@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
-const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 const E_POINTER: i32 = 0x8000_4003u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const CO_E_IIDSTRING: i32 = 0x8004_01F3u32 as i32;
@@ -405,11 +404,7 @@ b6_abi_fn!(pub hle_get_enh_meta_file_bits(
 // ---- shell32.dll ----
 
 b6_abi_fn!(pub hle_sh_get_desktop_folder(ppshf: *mut *mut c_void) -> i32 {
-    if !is_valid_mut_ptr(ppshf) {
-        return E_POINTER;
-    }
-    unsafe { ptr::write_unaligned(ppshf, ptr::null_mut()) };
-    E_NOTIMPL
+    unsafe { super::human_cpp_batch5::create_stub_desktop_folder(ppshf) }
 });
 
 // ---- icuuc.dll ----
@@ -815,8 +810,8 @@ mod tests {
             assert_eq!(needed, 0);
             assert_eq!(hle_find_window_ex_w(0, 0, ptr::null(), ptr::null()), 0);
             assert_eq!(hle_show_window_async(0x1000, 5), 1);
-            assert_eq!(hle_sh_get_desktop_folder(&mut desktop), E_NOTIMPL);
-            assert!(desktop.is_null());
+            assert_eq!(hle_sh_get_desktop_folder(&mut desktop), S_OK);
+            assert!(!desktop.is_null());
 
             assert_eq!(hle_winusb_initialize(1, &mut if_ptr), 0);
             assert!(if_ptr.is_null());

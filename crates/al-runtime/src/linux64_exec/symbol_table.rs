@@ -197,6 +197,99 @@ unsafe extern "win64" fn hle_send_message_a_entry341(
     hle_send_message_a(hwnd, msg, wparam, lparam)
 }
 
+// ---- Entry #390: Real child HWNDs for CreateStatusWindowW / CreateToolbarEx ----
+
+unsafe extern "win64" fn hle_create_status_window_w_entry390(
+    style: u32,
+    lpsz_text: *const u16,
+    hwnd_parent: *mut c_void,
+    w_id: usize,
+) -> *mut c_void {
+    let cls: Vec<u16> = "msctls_statusbar32\0".encode_utf16().collect();
+    hle_create_window_ex_w(
+        0,
+        cls.as_ptr(),
+        lpsz_text,
+        style | 0x4000_0000, // WS_CHILD
+        0,
+        0,
+        0,
+        22,
+        hwnd_parent,
+        w_id as *mut c_void,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn hle_create_toolbar_ex_entry390(
+    hwnd: *mut c_void,
+    ws: u32,
+    w_id: usize,
+    _n_bitmaps: i32,
+    _h_bm_inst: *mut c_void,
+    _w_bm_id: usize,
+    _lp_buttons: *const c_void,
+    _i_num_buttons: i32,
+    _dx_button: i32,
+    _dy_button: i32,
+    _dx_bitmap: i32,
+    _dy_bitmap: i32,
+    _u_struct_size: u32,
+) -> *mut c_void {
+    let cls: Vec<u16> = "ToolbarWindow32\0".encode_utf16().collect();
+    let empty: [u16; 1] = [0];
+    hle_create_window_ex_w(
+        0,
+        cls.as_ptr(),
+        empty.as_ptr(),
+        ws | 0x4000_0000, // WS_CHILD
+        0,
+        0,
+        0,
+        28,
+        hwnd,
+        w_id as *mut c_void,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    )
+}
+
+unsafe extern "win64" fn hle_set_window_placement_entry390(
+    hwnd: *mut c_void,
+    lpwndpl: *const c_void,
+) -> i32 {
+    let Some(base_fn) =
+        al_hle::win64_os_ext::lookup_win64_os_export("user32.dll", "SetWindowPlacement")
+    else {
+        return 0;
+    };
+    let func: unsafe extern "win64" fn(*mut c_void, *const c_void) -> i32 =
+        std::mem::transmute(base_fn as usize);
+    let ret = func(hwnd, lpwndpl);
+    if ret != 0 {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let h = hwnd as usize as u64;
+            if let Some(st) = env.windows.window_state(h).filter(|st| !st.destroyed) {
+                al_hle::win64_os_ext::default_os_ext()
+                    .godot_user32_final_n_z
+                    .note_window_visibility(h, st.visible);
+                let mut dirty = env
+                    .dirty_paint_hwnds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if st.visible && !st.minimized {
+                    dirty.insert(h);
+                } else {
+                    dirty.remove(&h);
+                }
+            }
+        }
+    }
+    ret
+}
+
 // ---- Entry #346: Named pipe creation/disconnect tracking for ConnectNamedPipe wait semantics ----
 
 #[allow(clippy::too_many_arguments)]
@@ -1113,6 +1206,13 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "SendMessageA") => hle_send_message_a_entry341 as *const () as usize,
         ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
         ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
+        ("comctl32.dll", "CreateStatusWindowW") => {
+            hle_create_status_window_w_entry390 as *const () as usize
+        }
+        ("comctl32.dll", "CreateToolbarEx") => hle_create_toolbar_ex_entry390 as *const () as usize,
+        ("user32.dll", "SetWindowPlacement") => {
+            hle_set_window_placement_entry390 as *const () as usize
+        }
         ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRectEx") => hle_adjust_window_rect_ex as *const () as usize,
         (
@@ -5128,4 +5228,31 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "?terminate@@YAXXZ"),
     ("msvcrt.dll", "__CxxFrameHandler"),
     ("msvcrt.dll", "_CxxThrowException"),
+    // Entry #390: human_cpp_batch5 (7zFM.exe 26.06, matepath.exe, minipath.exe)
+    ("advapi32.dll", "LsaOpenPolicy"),
+    ("advapi32.dll", "LsaClose"),
+    ("advapi32.dll", "LsaAddAccountRights"),
+    ("api-ms-win-core-path-l1-1-0.dll", "PathCchAddBackslash"),
+    ("api-ms-win-core-path-l1-1-0.dll", "PathCchAppend"),
+    ("api-ms-win-core-path-l1-1-0.dll", "PathCchCanonicalize"),
+    ("api-ms-win-core-path-l1-1-0.dll", "PathCchRenameExtension"),
+    ("comctl32.dll", "CreateToolbarEx"),
+    ("comctl32.dll", "PropertySheetW"),
+    ("gdi32.dll", "GetClipRgn"),
+    ("gdi32.dll", "EnumFontsW"),
+    ("kernel32.dll", "GetUserDefaultLangID"),
+    ("kernel32.dll", "lstrcmpiW"),
+    ("kernel32.dll", "SetThreadPreferredUILanguages"),
+    ("shell32.dll", "SHGetSpecialFolderLocation"),
+    ("shell32.dll", "SHGetKnownFolderIDList"),
+    ("shlwapi.dll", "PathIsSameRootW"),
+    ("shlwapi.dll", "StrCpyNW"),
+    ("user32.dll", "LoadBitmapW"),
+    ("user32.dll", "DdeInitializeW"),
+    ("user32.dll", "DdeUninitialize"),
+    ("user32.dll", "DdeCreateStringHandleW"),
+    ("user32.dll", "DdeFreeStringHandle"),
+    ("user32.dll", "DdeConnect"),
+    ("user32.dll", "DdeDisconnect"),
+    ("user32.dll", "DdeClientTransaction"),
 ];

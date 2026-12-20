@@ -448,6 +448,9 @@ impl GodotMsvcrtGdiFinalState {
         buf[12..16].copy_from_slice(&(b.word_stride as i32).to_le_bytes());
         buf[16..18].copy_from_slice(&b.planes.to_le_bytes());
         buf[18..20].copy_from_slice(&b.bit_count.to_le_bytes());
+        if !b.pixels.is_empty() {
+            buf[24..32].copy_from_slice(&(b.pixels.as_ptr() as u64).to_le_bytes());
+        }
         Some(buf)
     }
 
