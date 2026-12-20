@@ -1,0 +1,74 @@
+{
+  "entry": 321,
+  "milestone": "M14",
+  "title": "Wire Entry #320 PE64 delay-load imports, auto-loading export forwarders, .pdata unwind lookup, and post-relocation .tls lifecycle into al-runtime",
+  "branch": "entry321-runtime-delayload-forwarders-pdata-tls",
+  "base_commit": "a157ac1",
+  "features_wired": [
+    {
+      "area": "Export forwarders with lazy target DLL auto-loading",
+      "files": [
+        "crates/al-runtime/src/export_forwarder.rs",
+        "crates/al-runtime/src/linux64_exec.rs"
+      ],
+      "summary": "Added ExportResolveError and resolve_runtime_export_detailed preserving the missing forwarder target DLL name while keeping resolve_runtime_export compatible. Wired resolve_export_with_guest_autoload into both Linux import binding and hle_get_proc_address so chained DLL.Symbol and DLL.#Ordinal forwarders auto-load unloaded side-by-side DLLs while rejecting cycles and enforcing MAX_EXPORT_FORWARD_DEPTH (16)."
+    },
+    {
+      "area": "Delay-load import discovery and runtime resolution",
+      "files": [
+        "crates/al-runtime/src/linux64_exec.rs",
+        "crates/al-runtime/src/linux64_exec/symbol_table.rs",
+        "crates/al-runtime/src/binder.rs"
+      ],
+      "summary": "Stored parsed delay_imports and strict Entry #320 parse_delay_imports_table descriptors on primary EXE and loaded side-by-side DLL records. Implemented resolve_guest_delay_import_slot and exposed ResolveDelayLoadedAPI on kernel32.dll and kernelbase.dll, resolving API-Sets, ordinals, and chained forwarders before patching verified writable Delay IAT and phmod slots. Fixed split-section bug in binder::resolve_delay_import_rva when pIAT and phmod live in different writable sections."
+    },
+    {
+      "area": "Post-relocation .tls parsing and full DLL/EXE callback lifecycle",
+      "files": [
+        "crates/al-runtime/src/binder.rs",
+        "crates/al-runtime/src/external_exec.rs",
+        "crates/al-runtime/src/linux64_exec.rs"
+      ],
+      "summary": "Upgraded binder, Windows native runner, and Linux primary EXE and side-by-side DLL loaders from raw parse_static_tls to Entry #320 parse_static_tls_from_mapped so relocated TLS pointers and callback tables are preserved. Propagated install_index_in_image errors, logged slot-cap exhaustion, added reverse-order run_all_tls_process_detach and run_all_tls_thread_detach helpers across exit/thread-termination paths, and cleaned up dll_tls_templates plus ran DLL_PROCESS_DETACH callbacks on FreeLibrary and failed DllMain."
+    },
+    {
+      "area": "PE64 export parser integration and .pdata verification",
+      "files": [
+        "crates/al-runtime/src/linux64_exec.rs",
+        "crates/al-runtime/src/seh.rs"
+      ],
+      "summary": "Switched primary EXE and side-by-side DLL export parsing to Pe64Image::parse_exports and verified unsorted .pdata RUNTIME_FUNCTION sorting, binary-search lookup parity with al_loader::lookup_runtime_function, and clean unregister on FreeLibrary via hle_rtl_lookup_function_entry."
+    }
+  ],
+  "bugs_fixed": [
+    "binder::resolve_delay_import_rva failed or missed phmod writes when pIAT and module_handle_rva resided in separate writable sections (for example .didat and .data).",
+    "linux64_exec::hle_free_library left unloaded DLL entries in dll_tls_templates and skipped DLL_PROCESS_DETACH TLS callbacks, risking stale callback invocations on later worker threads.",
+    "linux64_exec::load_guest_pe64_module skipped TLS detach and dll_tls_templates cleanup when DllMain returned 0.",
+    "linux64_exec thread detach and process exit paths omitted loaded DLL TLS callbacks or detached DLLs in forward instead of reverse load order.",
+    "Removed pre-existing duplicate PRE_EMIT_HLE_CATALOG entries in crates/al-runtime/src/linux64_exec/symbol_table.rs (shell32.dll!ILFree and shell32.dll!ILCreateFromPathW) that broke all 36 catalog uniqueness unit tests on main."
+  ],
+  "new_tests": [
+    "entry321_runtime_delayload_forwarders_pdata_tls::entry321_chained_export_forwarders_ordinal_cycle_and_depth_rejection",
+    "entry321_runtime_delayload_forwarders_pdata_tls::entry321_binder_wires_split_delay_load_pdata_binary_search_and_relocated_tls",
+    "external_exec::linux64_exec::tests::entry321_live_autoload_delayload_pdata_and_tls_lifecycle"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_runtime_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_runtime": {
+      "passed": 214,
+      "failed": 0,
+      "ignored": 2,
+      "lib_unit_tests_passed": 195,
+      "lib_unit_tests_ignored": 2,
+      "al_run_bin_tests_passed": 11,
+      "entry321_integration_tests_passed": 2,
+      "frame_arena_runtime_passed": 1,
+      "live_mt_vfs_exec_passed": 2,
+      "live_pe64_exec_passed": 1,
+      "runtime_fuzz_hardening_passed": 2
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

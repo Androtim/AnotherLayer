@@ -16,10 +16,12 @@ use super::{
     detect_host_cpu_features, is_known_crt_data_export, ExternalExecConfig, ExternalExecReport,
     ExternalPe64Inspection, ExternalSymbolBindingKind,
 };
+#[cfg(test)]
+use crate::export_forwarder::resolve_runtime_export;
 use crate::export_forwarder::{
     build_synthetic_hle_forward_dirs, get_module_debug_id as extract_module_debug_id,
-    resolve_runtime_export, ExportLookupStart, GuestModuleExportRecord, HleExportLookup,
-    ModuleDebugId, ResolvedRuntimeExport,
+    resolve_runtime_export_detailed, ExportLookupStart, ExportResolveError,
+    GuestModuleExportRecord, HleExportLookup, ModuleDebugId, ResolvedRuntimeExport,
 };
 use crate::linux_abi::{
     call_win64_with_exit_guard, chkstk_stub_addr, clear_guest_veh_handlers,
@@ -58,11 +60,13 @@ use al_hle::{
     FILE_ATTRIBUTE_DIRECTORY, FLS_OUT_OF_INDEXES, INIT_ONCE_ASYNC, INIT_ONCE_INIT_FAILED,
     INVALID_SOCKET, SOCKET_ERROR, TLS_OUT_OF_INDEXES, WAIT_FAILED, WSAEINVAL,
 };
-use al_loader::debug_exports::{parse_export_directory, ExportDirectory, ForwardedSymbol};
+use al_loader::debug_exports::{ExportDirectory, ForwardedSymbol, MAX_EXPORT_FORWARD_DEPTH};
+use al_loader::delay_imports::DelayImportDescriptor as StrictDelayImportDescriptor;
 use al_loader::load_config::{parse_load_config, LoadConfig64, DEFAULT_SECURITY_COOKIE_64};
 use al_loader::{
-    apply_base_relocations, canonical_module_name, normalize_dll_name, parse_base_relocations,
-    parse_static_tls, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, ImportSymbol, Pe64Image,
+    apply_base_relocations, canonical_module_name, find_delay_import_slot, normalize_dll_name,
+    parse_base_relocations, parse_static_tls_from_mapped, rewrite_amd_isa_in_mapped_image,
+    scan_pdata_amd_isa, DelayImportDescriptor, DelayImportResolution, ImportSymbol, Pe64Image,
     TlsSlotManager,
 };
 use al_rhi::{
@@ -357,6 +361,8 @@ struct LoadedGuestModule {
     dont_resolve: bool,
     ref_count: u32,
     export_record: Arc<GuestModuleExportRecord>,
+    delay_imports: Vec<DelayImportDescriptor>,
+    delay_import_table: Vec<StrictDelayImportDescriptor>,
     debug_id: Option<ModuleDebugId>,
     _mapped: Option<MappedPe64Image>,
     _thunk_arena: Option<ExecutableThunkArena>,
@@ -1039,6 +1045,42 @@ impl LinuxExecEnv {
         is_first
     }
 
+    fn run_all_tls_process_detach(&self) {
+        let dll_tls: Vec<(Vec<u64>, u64)> = self
+            .dll_tls_templates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .map(|(_, cbs, base)| (cbs.clone(), *base))
+            .collect();
+        // SAFETY: Loaded DLLs and the primary EXE remain mapped until after process detach.
+        unsafe {
+            for (cbs, dll_base) in &dll_tls {
+                run_tls_callbacks(cbs, *dll_base, 0);
+            }
+            run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 0);
+        }
+    }
+
+    fn run_all_tls_thread_detach(&self) {
+        let dll_tls: Vec<(Vec<u64>, u64)> = self
+            .dll_tls_templates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .map(|(_, cbs, base)| (cbs.clone(), *base))
+            .collect();
+        // SAFETY: Live loaded DLLs and the primary EXE remain mapped during thread detach.
+        unsafe {
+            for (cbs, dll_base) in &dll_tls {
+                run_tls_callbacks(cbs, *dll_base, 3);
+            }
+            run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 3);
+        }
+    }
+
     fn finish_main(&self, outcome: GuestCallOutcome) -> u32 {
         let _teardown_guard = PostExitTeardownGuard::enter();
         // Normal host context, including after a fault jump.
@@ -1047,8 +1089,7 @@ impl LinuxExecEnv {
                 if self.begin_exit(code, "EntryReturn") {
                     self.run_guest_onexit_callbacks();
                     self.run_thread_local_atexit_callback();
-                    // SAFETY: The PE and its validated TLS callbacks remain mapped.
-                    unsafe { run_tls_callbacks(&self.tls_callback_vas, self.guest_base, 0) };
+                    self.run_all_tls_process_detach();
                 }
                 self.wake_all_for_process_exit();
                 code
@@ -1101,12 +1142,7 @@ impl LinuxExecEnv {
         if env.begin_exit(code, via) {
             env.run_guest_onexit_callbacks();
             env.run_thread_local_atexit_callback();
-            let cbs = env.tls_callback_vas.clone();
-            let base = env.guest_base;
-            // SAFETY: `cbs` are valid `PIMAGE_TLS_CALLBACK` addresses in the mapped PE64 image.
-            unsafe {
-                run_tls_callbacks(&cbs, base, 0);
-            }
+            env.run_all_tls_process_detach();
             env.wake_all_for_process_exit();
         }
     }
@@ -1865,6 +1901,230 @@ fn resolve_import_address_for_linux(
     )
 }
 
+fn resolve_export_with_guest_autoload(
+    env: &LinuxExecEnv,
+    start_guest_base: Option<u64>,
+    start_syn_canonical: Option<&str>,
+    query: &ForwardedSymbol,
+    allow_guest_load: bool,
+) -> Result<ResolvedRuntimeExport, ExportResolveError> {
+    let hle_lookup = LinuxHleLookup { env };
+    let mut attempted_loads: BTreeSet<String> = BTreeSet::new();
+
+    for _attempt in 0..=MAX_EXPORT_FORWARD_DEPTH {
+        let guest_records = env.snapshot_guest_export_records();
+        let start = if let Some(base) = start_guest_base {
+            let Some(rec) = guest_records
+                .iter()
+                .map(Arc::as_ref)
+                .find(|r| r.base_addr == base)
+            else {
+                return Err(ExportResolveError::NotFound);
+            };
+            ExportLookupStart::Guest(rec)
+        } else if let Some(canon) = start_syn_canonical {
+            ExportLookupStart::SyntheticHle(canon)
+        } else {
+            return Err(ExportResolveError::NotFound);
+        };
+
+        match resolve_runtime_export_detailed(
+            start,
+            query,
+            &guest_records,
+            synthetic_hle_forwarders(),
+            &hle_lookup,
+        ) {
+            Ok(resolved) => return Ok(resolved),
+            Err(ExportResolveError::ModuleNotFound { target_dll }) if allow_guest_load => {
+                let load_key = canonical_module_name(&target_dll);
+                if !attempted_loads.insert(load_key) {
+                    return Err(ExportResolveError::ModuleNotFound { target_dll });
+                }
+                let loaded = load_library_common(env, &target_dll, false, 0);
+                if loaded.is_null() {
+                    return Err(ExportResolveError::ModuleNotFound { target_dll });
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(ExportResolveError::DepthExceeded)
+}
+
+fn is_rw_mapped_slot(sections: &[(u32, u32, PageProtection)], image_size: u64, rva: u32) -> bool {
+    let Some(end_u64) = u64::from(rva).checked_add(8) else {
+        return false;
+    };
+    if end_u64 > image_size {
+        return false;
+    }
+    sections.iter().any(|&(sec_rva, sec_len, prot)| {
+        let sec_end = u64::from(sec_rva).saturating_add(u64::from(sec_len));
+        prot == PageProtection::ReadWrite
+            && u64::from(rva) >= u64::from(sec_rva)
+            && end_u64 <= sec_end
+    })
+}
+
+/// Resolves a single delay-load import slot (`DataDirectory[13]`, `ImgDelayDescr`) inside a
+/// loaded guest PE64 module (EXE or side-by-side DLL), supporting API-Set canonicalization,
+/// on-demand DLL loading, ordinal imports, and chained export forwarders.
+fn resolve_guest_delay_import_slot(
+    env: &LinuxExecEnv,
+    module_base: u64,
+    iat_slot_rva: u32,
+) -> Result<DelayImportResolution, u32> {
+    let (desc, slot_index, symbol, strict_entry_ok, image_size, sections) = {
+        let mods = env
+            .loaded_guest_modules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mod_entry) = mods.get(&module_base) else {
+            return Err(ERROR_MOD_NOT_FOUND);
+        };
+        if mod_entry.delay_imports.is_empty() {
+            return Err(ERROR_PROC_NOT_FOUND);
+        }
+        let Some((desc_ref, slot_idx, sym_ref)) =
+            find_delay_import_slot(&mod_entry.delay_imports, iat_slot_rva)
+        else {
+            return Err(ERROR_PROC_NOT_FOUND);
+        };
+        let strict_ok = mod_entry.delay_import_table.is_empty()
+            || mod_entry
+                .delay_import_table
+                .iter()
+                .any(|d| d.entry_by_iat_rva(iat_slot_rva).is_some());
+        (
+            desc_ref.clone(),
+            slot_idx,
+            sym_ref.clone(),
+            strict_ok,
+            mod_entry.image_size,
+            mod_entry.sections.clone(),
+        )
+    };
+    if !strict_entry_ok {
+        return Err(ERROR_PROC_NOT_FOUND);
+    }
+    if !is_rw_mapped_slot(&sections, image_size, iat_slot_rva) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+
+    let query = match &symbol {
+        ImportSymbol::ByName { name, .. } => ForwardedSymbol::Name(name.clone()),
+        ImportSymbol::ByOrdinal(ord) => ForwardedSymbol::Ordinal(*ord),
+    };
+    let target_canonical = canonical_module_name(&desc.dll_name);
+    let hle_lookup = LinuxHleLookup { env };
+
+    let resolved = if hle_lookup.has_synthetic_dll(&target_canonical) {
+        resolve_export_with_guest_autoload(env, None, Some(&target_canonical), &query, true)
+            .ok()
+            .map(|r| {
+                let hmod = find_synthetic_hmod_handle(env, &target_canonical).unwrap_or(0);
+                (hmod, r.address())
+            })
+    } else {
+        let mut guest_handle = find_loaded_guest_handle(env, &desc.dll_name, false);
+        if guest_handle.is_none() {
+            let loaded = load_library_common(env, &desc.dll_name, false, 0);
+            if !loaded.is_null() {
+                guest_handle = Some(loaded as usize as u64);
+            }
+        }
+        let Some(base) = guest_handle else {
+            return Err(ERROR_MOD_NOT_FOUND);
+        };
+        resolve_export_with_guest_autoload(env, Some(base), None, &query, true)
+            .ok()
+            .map(|r| (base, r.address()))
+    };
+
+    let Some((module_handle, resolved_address)) = resolved else {
+        return Err(ERROR_PROC_NOT_FOUND);
+    };
+
+    // SAFETY: `iat_slot_rva` (8 bytes) was verified within `image_size` inside a `ReadWrite` section
+    // of the live mapped module at `module_base`.
+    unsafe {
+        let slot_ptr = module_base.wrapping_add(u64::from(iat_slot_rva)) as usize as *mut u64;
+        ptr::write_unaligned(slot_ptr, resolved_address);
+    }
+
+    if desc.module_handle_rva != 0
+        && module_handle != 0
+        && is_rw_mapped_slot(&sections, image_size, desc.module_handle_rva)
+    {
+        // SAFETY: `desc.module_handle_rva` (8 bytes) was verified within `image_size` inside a
+        // `ReadWrite` section of the live mapped module at `module_base`.
+        unsafe {
+            let hmod_ptr =
+                module_base.wrapping_add(u64::from(desc.module_handle_rva)) as usize as *mut u64;
+            if ptr::read_unaligned(hmod_ptr) == 0 {
+                ptr::write_unaligned(hmod_ptr, module_handle);
+            }
+        }
+    }
+
+    env.recorder.record_hle_call(
+        &desc.dll_name,
+        "ResolveDelayLoadedAPI",
+        HleCallDisposition::Handled,
+    );
+
+    Ok(DelayImportResolution {
+        dll_name: desc.dll_name,
+        canonical_dll_name: desc.canonical_dll_name,
+        symbol,
+        slot_index,
+        iat_slot_rva,
+        module_handle_rva: desc.module_handle_rva,
+        module_handle,
+        resolved_address,
+    })
+}
+
+unsafe extern "win64" fn hle_resolve_delay_loaded_api(
+    parent_module_base: *mut c_void,
+    _delayload_descriptor: *const c_void,
+    _failure_dll_hook: *const c_void,
+    _failure_system_hook: *const c_void,
+    thunk_address: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        set_last_error(ERROR_INVALID_HANDLE);
+        return ptr::null_mut();
+    };
+    if parent_module_base.is_null() || thunk_address.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    }
+    let parent_base = parent_module_base as usize as u64;
+    let thunk_va = thunk_address as usize as u64;
+    let Some(iat_rva_u64) = thunk_va.checked_sub(parent_base) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let Ok(iat_slot_rva) = u32::try_from(iat_rva_u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    match resolve_guest_delay_import_slot(&env, parent_base, iat_slot_rva) {
+        Ok(res) => {
+            set_last_error(0);
+            res.resolved_address as usize as *mut c_void
+        }
+        Err(err) => {
+            set_last_error(err);
+            ptr::null_mut()
+        }
+    }
+}
+
 fn resolve_import_address_for_linux_staged(
     env: &LinuxExecEnv,
     desc_dll_name: &str,
@@ -1924,27 +2184,31 @@ fn resolve_import_address_for_linux_staged(
 
     let hle_lookup = LinuxHleLookup { env };
     if hle_lookup.has_synthetic_dll(&canonical) {
-        if let Ok(resolved) = resolve_runtime_export(
-            ExportLookupStart::SyntheticHle(&canonical),
+        if let Ok(resolved) = resolve_export_with_guest_autoload(
+            env,
+            None,
+            Some(&canonical),
             &query,
-            &env.snapshot_guest_export_records(),
-            synthetic_hle_forwarders(),
-            &hle_lookup,
+            allow_guest_load,
         ) {
             return Ok((resolved.address(), false));
         }
     }
 
     let mut guest_records = env.snapshot_guest_export_records();
-    let mut guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
-    if guest_rec.is_none() && allow_guest_load {
+    let mut guest_rec_base =
+        crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name)
+            .map(|r| r.base_addr);
+    if guest_rec_base.is_none() && allow_guest_load {
         *env.last_dll_load_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let loaded = load_library_common(env, desc_dll_name, false, 0);
         if !loaded.is_null() {
             guest_records = env.snapshot_guest_export_records();
-            guest_rec = crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name);
+            guest_rec_base =
+                crate::export_forwarder::find_guest_module(&guest_records, desc_dll_name)
+                    .map(|r| r.base_addr);
         } else if let Some(detail) = env
             .last_dll_load_error
             .lock()
@@ -1954,14 +2218,10 @@ fn resolve_import_address_for_linux_staged(
             return Err(format!("{desc_dll_name}!{sym_name} ({detail})"));
         }
     }
-    if let Some(rec) = guest_rec {
-        if let Ok(resolved) = resolve_runtime_export(
-            ExportLookupStart::Guest(rec),
-            &query,
-            &guest_records,
-            synthetic_hle_forwarders(),
-            &hle_lookup,
-        ) {
+    if let Some(base) = guest_rec_base {
+        if let Ok(resolved) =
+            resolve_export_with_guest_autoload(env, Some(base), None, &query, allow_guest_load)
+        {
             return Ok((resolved.address(), false));
         }
     }
@@ -2159,8 +2419,11 @@ fn load_guest_pe64_module(
     }
 
     let mut dll_tls_cb_vas: Vec<u64> = Vec::new();
+    let mut installed_tls_entry = false;
     if !is_datafile && !dont_resolve {
-        if let Ok(Some(plan)) = parse_static_tls(pe_bytes, &pe, Some(&env.recorder)) {
+        if let Ok(Some(plan)) =
+            parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&env.recorder))
+        {
             let tls_idx = env.next_dll_tls_index.fetch_add(1, Ordering::Relaxed);
             if tls_idx < 64 {
                 let cb_vas: Vec<u64> = plan
@@ -2168,19 +2431,12 @@ fn load_guest_pe64_module(
                     .iter()
                     .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
                     .collect();
-                let mut tmpl = GuestStaticTlsTemplate::from_plan(&plan, tls_idx);
-                let raw_start_rva =
-                    plan.directory
-                        .start_address_of_raw_data
-                        .saturating_sub(pe.optional.image_base) as usize;
-                let raw_end = raw_start_rva.saturating_add(tmpl.template_data.len());
-                let mapped_slice = mapped.as_slice();
-                if raw_end <= mapped_slice.len() {
-                    tmpl.template_data
-                        .copy_from_slice(&mapped_slice[raw_start_rva..raw_end]);
-                }
-                if let Ok(slice) = mapped.as_mut_slice() {
-                    let _ = TlsSlotManager::new(plan, tls_idx).install_index_in_image(slice);
+                let tmpl = GuestStaticTlsTemplate::from_plan(&plan, tls_idx);
+                {
+                    let slice = mapped.as_mut_slice().map_err(|_| ERROR_INVALID_PARAMETER)?;
+                    TlsSlotManager::new(plan, tls_idx)
+                        .install_index_in_image(slice)
+                        .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
                 }
                 unsafe { install_dll_tls_slot_for_current_thread(&tmpl) };
                 env.dll_tls_templates
@@ -2188,6 +2444,23 @@ fn load_guest_pe64_module(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push((tmpl, cb_vas.clone(), actual_base));
                 dll_tls_cb_vas = cb_vas;
+                installed_tls_entry = true;
+            } else {
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "tls_index".to_owned(),
+                    TelemetryValue::U64(u64::from(tls_idx)),
+                );
+                fields.insert("base_address".to_owned(), TelemetryValue::U64(actual_base));
+                env.recorder.emit_event(
+                    SubsystemDomain::Loader,
+                    "runtime.tls_slot_exhausted",
+                    None,
+                    format!(
+                        "Static TLS slot limit (64) reached for {guest_path} (index={tls_idx})"
+                    ),
+                    fields,
+                );
             }
         }
     }
@@ -2232,7 +2505,10 @@ fn load_guest_pe64_module(
         (None, None)
     };
 
-    let exports = parse_export_directory(pe_bytes, &pe).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    let exports = pe
+        .parse_exports(pe_bytes)
+        .map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    let delay_import_table = pe.parse_delay_imports_table(pe_bytes).unwrap_or_default();
     let debug_id = extract_module_debug_id(pe_bytes, &pe);
     let sections = mapped
         .section_protections()
@@ -2288,6 +2564,8 @@ fn load_guest_pe64_module(
                 dont_resolve: is_datafile || dont_resolve,
                 ref_count: 1,
                 export_record,
+                delay_imports: pe.delay_imports.clone(),
+                delay_import_table,
                 debug_id,
                 _mapped: Some(mapped),
                 _thunk_arena: thunk_arena,
@@ -2308,6 +2586,16 @@ fn load_guest_pe64_module(
             dll_main(actual_base, 1, 0)
         };
         if ok == 0 {
+            if installed_tls_entry {
+                env.dll_tls_templates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|(_, _, base)| *base != actual_base);
+                if !dll_tls_cb_vas.is_empty() {
+                    // SAFETY: Module remains mapped until `loaded_guest_modules.remove` below.
+                    unsafe { run_tls_callbacks(&dll_tls_cb_vas, actual_base, 0) };
+                }
+            }
             if has_rsrc {
                 al_hle::win64_os_ext::default_os_ext()
                     .kernel32_rsrc
@@ -2671,12 +2959,32 @@ unsafe extern "win64" fn hle_free_library(h_module: *mut c_void) -> i32 {
             }
         };
         if let Some(mut mod_entry) = removed {
+            let removed_tls_cbs: Vec<u64> = {
+                let mut templates = env
+                    .dll_tls_templates
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cbs = Vec::new();
+                templates.retain(|(_, mod_cbs, base)| {
+                    if *base == mod_entry.base_addr {
+                        cbs.extend_from_slice(mod_cbs);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                cbs
+            };
             if mod_entry.is_dll && !mod_entry.dont_resolve {
                 if let Some(ep) = mod_entry.entry_point_addr {
                     // SAFETY: `ep` is the relocated, RX-finalized PE64 DLL entry point (`DllMain`).
                     let dll_main: unsafe extern "win64" fn(u64, u32, u64) -> i32 =
                         std::mem::transmute(ep as usize);
                     let _ = dll_main(mod_entry.base_addr, 0, 0);
+                }
+                if !removed_tls_cbs.is_empty() {
+                    // SAFETY: `mod_entry._mapped` is still live until dropped below.
+                    run_tls_callbacks(&removed_tls_cbs, mod_entry.base_addr, 0);
                 }
             }
             al_hle::win64_os_ext::default_os_ext()
@@ -2730,22 +3038,21 @@ unsafe extern "win64" fn hle_get_proc_address(
         None
     };
 
-    let start = if let Some(rec) = start_guest {
-        ExportLookupStart::Guest(rec)
+    let (start_guest_base, start_syn_canon) = if let Some(rec) = start_guest {
+        (Some(rec.base_addr), None)
     } else if let Some(ref canon) = syn_canon {
-        ExportLookupStart::SyntheticHle(canon)
+        (None, Some(canon.as_str()))
     } else {
         set_last_error(ERROR_PROC_NOT_FOUND);
         return ptr::null();
     };
 
-    let hle_lookup = LinuxHleLookup { env: &env };
-    match resolve_runtime_export(
-        start,
+    match resolve_export_with_guest_autoload(
+        &env,
+        start_guest_base,
+        start_syn_canon,
         &query_sym,
-        &guest_records,
-        synthetic_hle_forwarders(),
-        &hle_lookup,
+        true,
     ) {
         Ok(ResolvedRuntimeExport::Guest { address, .. }) => {
             env.recorder.record_hle_call(
@@ -2868,16 +3175,13 @@ unsafe extern "win64" fn hle_terminate_process(h_process: *mut c_void, exit_code
 
 unsafe extern "win64" fn hle_exit_thread(exit_code: u32) -> ! {
     GuestThreadGuard::stop_main_thread_output();
-    if let Some((base, cbs)) = LinuxExecEnv::get_env()
-        .filter(|env| GuestThreadGuard::owns(&env.input_runtime))
-        .map(|env| {
-            env.recorder
-                .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
-            (env.guest_base, env.tls_callback_vas.clone())
-        })
+    if let Some(env) =
+        LinuxExecEnv::get_env().filter(|env| GuestThreadGuard::owns(&env.input_runtime))
     {
+        env.recorder
+            .record_hle_call("KERNEL32.dll", "ExitThread", HleCallDisposition::Handled);
         if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
-            run_tls_callbacks(&cbs, base, 3);
+            env.run_all_tls_thread_detach();
         }
     }
     exit_current_guest_thread(exit_code)
@@ -4766,12 +5070,7 @@ unsafe extern "win64" fn hle_create_thread(
                 unsafe { call_win64_with_exit_guard(worker_args.start_addr, worker_args.param) };
             let _teardown_guard = PostExitTeardownGuard::enter();
             if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
-                unsafe {
-                    for (_, cbs, dll_base) in &dll_tls {
-                        run_tls_callbacks(cbs, *dll_base, 3);
-                    }
-                    run_tls_callbacks(&tls_cbs, base, 3);
-                }
+                worker_args.env.run_all_tls_thread_detach();
             }
             DLL_TLS_BLOCKS.with(|b| b.borrow_mut().clear());
             worker_args.env.threading.cleanup_current_thread_tls_fls();
@@ -18077,15 +18376,10 @@ fn k32_final_hook_terminate_thread(handle: u64, exit_code: u32) -> Result<bool, 
         handle == ((!1usize) as u64) || env.threading.thread_win_tid(handle) == Some(cur_tid);
     if is_self {
         GuestThreadGuard::stop_main_thread_output();
-        let base = env.guest_base;
-        let cbs = env.tls_callback_vas.clone();
-        drop(env);
         if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
-            // SAFETY: Running guest TLS thread detach callbacks before exiting current thread.
-            unsafe {
-                run_tls_callbacks(&cbs, base, 3);
-            }
+            env.run_all_tls_thread_detach();
         }
+        drop(env);
         // SAFETY: Unwinds current guest thread cleanly via its exit guard.
         unsafe { exit_current_guest_thread(exit_code) }
     }
@@ -18506,15 +18800,10 @@ fn srw_hook_free_library_and_exit_thread(h_module: *mut c_void, exit_code: u32) 
         let _ = hle_free_library(h_module);
     }
     if let Some(env) = LinuxExecEnv::get_env() {
-        let base = env.guest_base;
-        let cbs = env.tls_callback_vas.clone();
-        drop(env);
         if !THREAD_DETACH_RAN.with(|c| c.replace(true)) {
-            // SAFETY: Running guest TLS thread detach callbacks before exiting current thread.
-            unsafe {
-                run_tls_callbacks(&cbs, base, 3);
-            }
+            env.run_all_tls_thread_detach();
         }
+        drop(env);
     }
     // SAFETY: Unwinds current guest thread cleanly via its exit guard.
     unsafe { exit_current_guest_thread(exit_code) }
@@ -20055,24 +20344,15 @@ pub(super) fn run_native_linux64(
     };
     let _ = init_pe64_security_cookie(&pe, pe_bytes, &mut mapped);
 
-    let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
+    let tls_plan =
+        parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&recorder))?;
     let (tls_template, tls_callback_vas) = if let Some(plan) = tls_plan {
         let cb_vas: Vec<u64> = plan
             .callback_rvas
             .iter()
             .map(|&rva| actual_base.wrapping_add(u64::from(rva)))
             .collect();
-        let mut tmpl = GuestStaticTlsTemplate::from_plan(&plan, 0);
-        let raw_start_rva = plan
-            .directory
-            .start_address_of_raw_data
-            .saturating_sub(pe.optional.image_base) as usize;
-        let raw_end = raw_start_rva.saturating_add(tmpl.template_data.len());
-        let mapped_slice = mapped.as_slice();
-        if raw_end <= mapped_slice.len() {
-            tmpl.template_data
-                .copy_from_slice(&mapped_slice[raw_start_rva..raw_end]);
-        }
+        let tmpl = GuestStaticTlsTemplate::from_plan(&plan, 0);
         TlsSlotManager::new(plan, 0).install_index_in_image(mapped.as_mut_slice()?)?;
         (Some(tmpl), cb_vas)
     } else {
@@ -20208,7 +20488,8 @@ pub(super) fn run_native_linux64(
         .iter()
         .map(|s| (s.rva, s.mapped_bytes as u32, s.protection))
         .collect();
-    let primary_exports = parse_export_directory(pe_bytes, &pe).ok().flatten();
+    let primary_exports = pe.parse_exports(pe_bytes).ok().flatten();
+    let primary_delay_import_table = pe.parse_delay_imports_table(pe_bytes).unwrap_or_default();
     let primary_debug_id = extract_module_debug_id(pe_bytes, &pe);
     let primary_mod_name = guest_exe_path
         .rsplit(['\\', '/'])
@@ -20344,6 +20625,8 @@ pub(super) fn run_native_linux64(
                     dont_resolve: false,
                     ref_count: 1,
                     export_record: primary_export_record,
+                    delay_imports: pe.delay_imports.clone(),
+                    delay_import_table: primary_delay_import_table,
                     debug_id: primary_debug_id.clone(),
                     _mapped: None,
                     _thunk_arena: None,

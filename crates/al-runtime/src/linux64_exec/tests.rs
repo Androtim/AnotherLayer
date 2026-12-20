@@ -8254,3 +8254,525 @@ fn entry209_linux_3d_bringup_raise_exception_and_time_exports() {
         assert_eq!(hle_set_system_time(ptr::null()), 0);
     }
 }
+
+/// Builds a synthetic PE64 DLL combining:
+/// - Split writable sections: `.didat` (`0x5000`) holds delay IAT, `.data` (`0x6000`) holds `phmod`,
+///   TLS `AddressOfIndex` (`0x6010`), TLS callback event ring index (`0x6018`) and log (`0x6020`).
+/// - Two delay-load imports from `mod_a.dll!FwdToB` (chained forwarder -> `mod_b.dll` -> `mod_c.dll.#22`)
+///   and `mod_c.dll.#22` (direct ordinal).
+/// - Unsorted `.pdata` entries covering both TLS callbacks and an interior helper range.
+/// - Relocated `.tls` directory with 2 real x86-64 callbacks recording `(cb_id << 8) | reason`.
+fn build_entry321_live_dll_pe64() -> Vec<u8> {
+    use al_loader::{
+        IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+        IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_DIRECTORY_ENTRY_TLS, IMAGE_DOS_SIGNATURE,
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
+        IMAGE_ORDINAL_FLAG64,
+    };
+
+    let write_u16 = |buf: &mut [u8], off: usize, val: u16| {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    };
+    let write_u32 = |buf: &mut [u8], off: usize, val: u32| {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    };
+    let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    };
+
+    let preferred_base: u64 = 0x0000_0001_8000_0000;
+    let mut img = vec![0u8; 0x1000];
+
+    write_u16(&mut img, 0, IMAGE_DOS_SIGNATURE);
+    let pe_off = 0x80usize;
+    write_u32(&mut img, 0x3C, pe_off as u32);
+    write_u32(&mut img, pe_off, IMAGE_NT_SIGNATURE);
+
+    let coff_off = pe_off + 4;
+    write_u16(&mut img, coff_off, IMAGE_FILE_MACHINE_AMD64);
+    write_u16(&mut img, coff_off + 2, 6);
+    write_u16(&mut img, coff_off + 16, 240);
+    write_u16(&mut img, coff_off + 18, 0x2022); // EXECUTABLE | LARGE_ADDRESS_AWARE | DLL
+
+    let opt_off = coff_off + 20;
+    write_u16(&mut img, opt_off, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+    write_u32(&mut img, opt_off + 4, 0x200);
+    write_u32(&mut img, opt_off + 16, 0x1000); // DllMain @ 0x1000
+    write_u64(&mut img, opt_off + 24, preferred_base);
+    write_u32(&mut img, opt_off + 32, 0x1000);
+    write_u32(&mut img, opt_off + 36, 0x200);
+    write_u32(&mut img, opt_off + 56, 0x7000);
+    write_u32(&mut img, opt_off + 60, 0x400);
+    write_u16(&mut img, opt_off + 68, 3);
+    write_u32(&mut img, opt_off + 108, 16);
+
+    let dd_off = opt_off + 112;
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8,
+        0x3000,
+    );
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+        36,
+    );
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8,
+        0x4000,
+    );
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_BASERELOC * 8 + 4,
+        12,
+    );
+    write_u32(&mut img, dd_off + IMAGE_DIRECTORY_ENTRY_TLS * 8, 0x2100);
+    write_u32(&mut img, dd_off + IMAGE_DIRECTORY_ENTRY_TLS * 8 + 4, 40);
+    // 3 * 32 bytes: mod_a.dll, mod_c.dll, null terminator
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8,
+        0x2000,
+    );
+    write_u32(
+        &mut img,
+        dd_off + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8 + 4,
+        96,
+    );
+
+    let sec_base = opt_off + 240;
+    let sections = [
+        (
+            *b".text\0\0\0",
+            0x200u32,
+            0x1000u32,
+            0x200u32,
+            0x400u32,
+            0x6000_0020u32,
+        ),
+        (*b".rdata\0\0", 0x200, 0x2000, 0x200, 0x600, 0x4000_0040),
+        (*b".pdata\0\0", 36, 0x3000, 0x200, 0x800, 0x4000_0040),
+        (*b".reloc\0\0", 12, 0x4000, 0x200, 0xA00, 0x4200_0040),
+        (*b".didat\0\0", 0x200, 0x5000, 0x200, 0xC00, 0xC000_0040),
+        (*b".data\0\0\0", 0x200, 0x6000, 0x200, 0xE00, 0xC000_0040),
+    ];
+    for (i, (name, vsize, va, rsize, ptr, chars)) in sections.iter().enumerate() {
+        let off = sec_base + i * 40;
+        img[off..off + 8].copy_from_slice(name);
+        write_u32(&mut img, off + 8, *vsize);
+        write_u32(&mut img, off + 12, *va);
+        write_u32(&mut img, off + 16, *rsize);
+        write_u32(&mut img, off + 20, *ptr);
+        write_u32(&mut img, off + 36, *chars);
+    }
+
+    // .text (raw 0x400, RVA 0x1000)
+    img[0x400..0x600].fill(0xCC);
+    // DllMain @ 0x1000: mov eax, 1; ret
+    img[0x400..0x406].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+
+    // Helper emitting a TLS callback at `cb_rva` that appends `(cb_id << 8) | edx` (u32)
+    // to log at RVA `0x6020` using counter at RVA `0x6018`.
+    let emit_tls_cb = |buf: &mut [u8], cb_rva: u32, cb_id: u32| {
+        let off = 0x400 + (cb_rva as usize - 0x1000);
+        let mut c = Vec::new();
+        // mov eax, dword ptr [rip + disp(0x6018)]
+        let disp_cnt = (0x6018i32) - ((cb_rva as i32) + 6);
+        c.extend_from_slice(&[0x8B, 0x05]);
+        c.extend_from_slice(&disp_cnt.to_le_bytes());
+        // cmp eax, 16; jae done
+        c.extend_from_slice(&[0x83, 0xF8, 0x10, 0x73, 0x1A]);
+        // lea r8, [rip + disp(0x6020)]
+        let cur = cb_rva as i32 + c.len() as i32;
+        let disp_log = 0x6020i32 - (cur + 7);
+        c.extend_from_slice(&[0x4C, 0x8D, 0x05]);
+        c.extend_from_slice(&disp_log.to_le_bytes());
+        // mov r9d, edx; or r9d, (cb_id << 8)
+        c.extend_from_slice(&[0x41, 0x89, 0xD1]);
+        c.extend_from_slice(&[0x41, 0x81, 0xC9]);
+        c.extend_from_slice(&(cb_id << 8).to_le_bytes());
+        // mov dword ptr [r8 + rax*4], r9d
+        c.extend_from_slice(&[0x45, 0x89, 0x0C, 0x80]);
+        // inc eax; mov dword ptr [rip + disp(0x6018)], eax
+        c.extend_from_slice(&[0xFF, 0xC0]);
+        let cur2 = cb_rva as i32 + c.len() as i32;
+        let disp_cnt2 = 0x6018i32 - (cur2 + 6);
+        c.extend_from_slice(&[0x89, 0x05]);
+        c.extend_from_slice(&disp_cnt2.to_le_bytes());
+        // ret
+        c.push(0xC3);
+        // Patch jae rel8 target to `ret`
+        let ret_pos = c.len() - 1;
+        c[10] = (ret_pos - 11) as u8;
+        buf[off..off + c.len()].copy_from_slice(&c);
+    };
+    emit_tls_cb(&mut img, 0x1040, 1);
+    emit_tls_cb(&mut img, 0x1080, 2);
+
+    // .rdata (raw 0x600, RVA 0x2000): delay-import descriptor 0 (mod_a.dll!FwdToB)
+    write_u32(&mut img, 0x600, 1);
+    write_u32(&mut img, 0x604, 0x2080); // "mod_a.dll"
+    write_u32(&mut img, 0x608, 0x6000); // phmod in .data
+    write_u32(&mut img, 0x60C, 0x5000); // pIAT in .didat
+    write_u32(&mut img, 0x610, 0x20A0); // pINT
+
+    // delay-import descriptor 1 (mod_c.dll!#22)
+    write_u32(&mut img, 0x620, 1);
+    write_u32(&mut img, 0x624, 0x2090); // "mod_c.dll"
+    write_u32(&mut img, 0x628, 0x6008); // phmod in .data
+    write_u32(&mut img, 0x62C, 0x5010); // pIAT in .didat
+    write_u32(&mut img, 0x630, 0x20B0); // pINT
+                                        // descriptor 2 (0x640..0x660) is zero terminator
+
+    img[0x680..0x68A].copy_from_slice(b"mod_a.dll\0");
+    img[0x690..0x69A].copy_from_slice(b"mod_c.dll\0");
+    write_u64(&mut img, 0x6A0, 0x20C0); // FwdToB hint/name RVA
+    write_u64(&mut img, 0x6A8, 0);
+    write_u64(&mut img, 0x6B0, IMAGE_ORDINAL_FLAG64 | 22); // ordinal #22
+    write_u64(&mut img, 0x6B8, 0);
+    write_u16(&mut img, 0x6C0, 0);
+    img[0x6C2..0x6C9].copy_from_slice(b"FwdToB\0");
+
+    // IMAGE_TLS_DIRECTORY64 @ RVA 0x2100 (raw 0x700)
+    write_u64(&mut img, 0x700, preferred_base + 0x2140);
+    write_u64(&mut img, 0x708, preferred_base + 0x2148);
+    write_u64(&mut img, 0x710, preferred_base + 0x6010); // AddressOfIndex
+    write_u64(&mut img, 0x718, preferred_base + 0x2160); // AddressOfCallBacks
+    write_u32(&mut img, 0x720, 8);
+    write_u32(&mut img, 0x724, 0x0050_0000);
+    write_u64(&mut img, 0x740, 0xCAFE_BABE_1234_5678);
+    write_u64(&mut img, 0x760, preferred_base + 0x1040);
+    write_u64(&mut img, 0x768, preferred_base + 0x1080);
+    write_u64(&mut img, 0x770, 0);
+
+    // .pdata (raw 0x800): intentionally unsorted
+    let rf_entries = [
+        (0x1080u32, 0x10C0u32, 0x2200u32),
+        (0x1000u32, 0x1010u32, 0x2210u32),
+        (0x1040u32, 0x107Fu32, 0x2220u32),
+    ];
+    for (idx, (b, e, u)) in rf_entries.iter().enumerate() {
+        write_u32(&mut img, 0x800 + idx * 12, *b);
+        write_u32(&mut img, 0x800 + idx * 12 + 4, *e);
+        write_u32(&mut img, 0x800 + idx * 12 + 8, *u);
+    }
+
+    // .reloc (raw 0xA00): relocate TLS AddressOfCallBacks (0x2118) and cb[0] (0x2160)
+    write_u32(&mut img, 0xA00, 0x2000);
+    write_u32(&mut img, 0xA04, 12);
+    write_u16(&mut img, 0xA08, (10u16 << 12) | 0x118);
+    write_u16(&mut img, 0xA0A, (10u16 << 12) | 0x160);
+
+    // .data (raw 0xE00): sentinel TLS index
+    write_u32(&mut img, 0xE10, 0xFFFF_FFFF);
+
+    img
+}
+
+#[test]
+fn entry321_live_autoload_delayload_pdata_and_tls_lifecycle() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry321_live_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    write_three_test_dlls(&dir);
+    fs::write(
+        dir.join("entry321_host.dll"),
+        build_entry321_live_dll_pe64(),
+    )
+    .expect("write entry321_host.dll");
+
+    let recorder = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry321-live",
+        "AnotherLayer",
+        build_info().crate_version,
+        detect_host_cpu_features(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let next_handle = Arc::new(AtomicU64::new(0x5000_0000));
+    let threading = Arc::new(ThreadingRuntime::new(Arc::clone(&next_handle)));
+    let async_io = Arc::new(AsyncIoManager::new(
+        Arc::clone(&next_handle),
+        Arc::clone(&threading),
+    ));
+    let vfs = Arc::new(VfsRouter::new(Arc::new(AtomicU64::new(0x6000_0000))));
+    vfs.mount_root("T:\\", &dir).expect("mount T:\\");
+    let sim = SimulatedRhiDevice::vulkan_baseline("Sim", 1024 * 1024 * 1024);
+    let caps = sim.capabilities().clone();
+    let budget = sim.query_memory_budget().expect("budget");
+    let d3d12_com = D3D12ComBridge::new(
+        caps,
+        budget,
+        None,
+        Some(Arc::clone(&threading)),
+        recorder.clone(),
+    )
+    .expect("d3d12 bridge");
+    let dstorage_com = DStorageComBridge::new(
+        Arc::clone(&vfs),
+        Some(Arc::clone(&threading)),
+        Some(Arc::clone(&d3d12_com)),
+        recorder.clone(),
+    );
+    let input_runtime = Arc::new(InputRuntime::new());
+    let audio_input_com = AudioInputComBridge::new(recorder.clone(), Arc::clone(&input_runtime));
+    let peb = GuestPeb::new(
+        0x1_4000_0000,
+        r"T:\host_probe.exe",
+        "host_probe.exe",
+        PROCESS_HEAP_HANDLE,
+    );
+    let _teb = GuestTeb::install_with_context(Some(Arc::clone(&peb)), None).expect("install TEB");
+    let exe_c = Pin::new(b"T:\\host_probe.exe\0".to_vec().into_boxed_slice());
+    let exe_w = Pin::new(to_wide_z(r"T:\host_probe.exe").into_boxed_slice());
+    let cmdline_a = Pin::new(b"host_probe.exe\0".to_vec().into_boxed_slice());
+    let cmdline_w = Pin::new(to_wide_z("host_probe.exe").into_boxed_slice());
+    let argv_ptrs = Pin::new(vec![exe_c.as_ptr() as usize, 0].into_boxed_slice());
+    let argv_w_ptrs = Pin::new(vec![exe_w.as_ptr() as usize, 0].into_boxed_slice());
+    let env_ptrs_a = Pin::new(vec![0usize].into_boxed_slice());
+    let env_ptrs_w = Pin::new(vec![0usize].into_boxed_slice());
+    let crt_data = build_crt_data(&CrtDataInit {
+        cmdline_a: &cmdline_a,
+        cmdline_w: &cmdline_w,
+        exe_cstr: &exe_c,
+        exe_wstr: &exe_w,
+        argc: 1,
+        argv_ptrs: &argv_ptrs,
+        argv_w_ptrs: &argv_w_ptrs,
+        env_ptrs_a: &env_ptrs_a,
+        env_ptrs_w: &env_ptrs_w,
+    });
+    let (synthetic_hmods, hmod_to_canonical) = build_default_synthetic_hmods();
+
+    let env = Arc::new(LinuxExecEnv {
+        recorder,
+        live_gpu: false,
+        guest_base: 0x1_4000_0000,
+        guest_size: 0x1000,
+        guest_entry_va: 0x1_4000_1000,
+        guest_sections: Vec::new(),
+        guest_exe_path: dir.join("host_probe.exe").to_string_lossy().into_owned(),
+        peb,
+        tls_template: None,
+        tls_callback_vas: Vec::new(),
+        cmdline_a,
+        cmdline_w,
+        _exe_w: exe_w,
+        argv_cstrs: vec![exe_c],
+        _argv_wstrs: Vec::new(),
+        argv_ptrs: Mutex::new(argv_ptrs),
+        argv_w_ptrs: Mutex::new(argv_w_ptrs),
+        _env_cstrs: Vec::new(),
+        _env_wstrs: Vec::new(),
+        _env_ptrs_a: env_ptrs_a,
+        _env_ptrs_w: env_ptrs_w,
+        env_block_a: Pin::new(vec![0u8].into_boxed_slice()),
+        env_block_w: Pin::new(vec![0u16].into_boxed_slice()),
+        crt_data,
+        next_handle,
+        sys_services: Arc::new(SysServicesRuntime::new(
+            Arc::new(AtomicU64::new(0x8000_0000)),
+            Arc::clone(&threading),
+        )),
+        threading,
+        async_io,
+        vfs,
+        sandbox_c_root: None,
+        guest_cwd: Mutex::new("T:\\".to_owned()),
+        windows: Arc::new(WindowRuntime::new()),
+        winsock: Arc::new(WinsockSandbox::new()),
+        d3d12_com,
+        dstorage_com,
+        audio_input_com,
+        input_runtime,
+        vmem_regions: Mutex::new(BTreeMap::new()),
+        file_mappings: Mutex::new(BTreeMap::new()),
+        mapped_views: Mutex::new(BTreeMap::new()),
+        crt_fds: Mutex::new(BTreeMap::new()),
+        crt_streams: Mutex::new(BTreeMap::new()),
+        next_crt_fd: AtomicI32::new(3),
+        next_luid_seq: AtomicU64::new(1),
+        heap_allocs: (0..HEAP_ALLOC_SHARDS)
+            .map(|_| Mutex::new(BTreeMap::new()))
+            .collect(),
+        custom_heaps: Mutex::new(BTreeSet::new()),
+        files: Mutex::new(BTreeMap::new()),
+        named_pipes: Mutex::new(BTreeMap::new()),
+        named_pipe_names: Mutex::new(BTreeMap::new()),
+        conpty_bridges: Mutex::new(BTreeMap::new()),
+        conpty_children: Mutex::new(BTreeMap::new()),
+        iocp_file_keys: Mutex::new(BTreeMap::new()),
+        toolhelp_snapshots: Mutex::new(BTreeMap::new()),
+        stack_guarantee: AtomicU32::new(0x2000),
+        find_handles: Mutex::new(BTreeMap::new()),
+        crit_secs: Mutex::new(BTreeMap::new()),
+        window_classes: Mutex::new(BTreeMap::new()),
+        atom_to_wndproc: Mutex::new(BTreeMap::new()),
+        hwnd_procs: Mutex::new(BTreeMap::new()),
+        window_long_ptrs: Mutex::new(BTreeMap::new()),
+        dirty_paint_hwnds: Mutex::new(BTreeSet::new()),
+        getenv_cache: Mutex::new(BTreeMap::new()),
+        wgetenv_cache: Mutex::new(BTreeMap::new()),
+        named_events: Mutex::new(BTreeMap::new()),
+        tracked_hwnds: Mutex::new(Vec::new()),
+        pointer_lock: None,
+        next_class_atom: AtomicU32::new(0xC001),
+        suspended_threads: Mutex::new(BTreeMap::new()),
+        thread_os_tids: Mutex::new(BTreeMap::new()),
+        fiber_contexts: Mutex::new(BTreeMap::new()),
+        named_semaphores: Mutex::new(BTreeMap::new()),
+        next_tp_work: AtomicU64::new(0xC900_0001),
+        tp_works: Mutex::new(BTreeMap::new()),
+        terminated_thread_exit_codes: Mutex::new(BTreeMap::new()),
+        active_workers: (Mutex::new(0), Condvar::new()),
+        seh_dispatch: Arc::new(SehDispatcher::new()),
+        hle_thunks: Mutex::new(BTreeMap::new()),
+        synthetic_hmods: Mutex::new(synthetic_hmods),
+        hmod_to_canonical: Mutex::new(hmod_to_canonical),
+        loaded_guest_modules: Mutex::new(BTreeMap::new()),
+        loading_guest_dlls: Mutex::new(BTreeSet::new()),
+        last_dll_load_error: Mutex::new(None),
+        next_dll_tls_index: AtomicU32::new(1),
+        dll_tls_templates: Mutex::new(Vec::new()),
+        guest_veh_handles: Mutex::new(Vec::new()),
+        guest_onexit_callbacks: Mutex::new(Vec::new()),
+        thread_local_atexit_cb: Mutex::new(0),
+        guest_signal_handlers: Mutex::new(BTreeMap::new()),
+        counters: Mutex::new(Vec::new()),
+        rand_seed: AtomicU32::new(1),
+        dynamic_load_library_calls: AtomicU64::new(0),
+        dynamic_get_proc_address_calls: AtomicU64::new(0),
+        guest_exited: AtomicBool::new(false),
+        guest_exit_code: AtomicU32::new(0),
+        exit_via: Mutex::new("EntryReturn".to_owned()),
+    });
+
+    assert_eq!(
+        hle_target_addr_for(&env, "kernel32.dll", "ResolveDelayLoadedAPI"),
+        Some(hle_resolve_delay_loaded_api as *const () as usize as u64)
+    );
+    assert_eq!(
+        hle_target_addr_for(&env, "kernelbase.dll", "ResolveDelayLoadedAPI"),
+        Some(hle_resolve_delay_loaded_api as *const () as usize as u64)
+    );
+
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    unsafe {
+        // 1. Load entry321_host.dll (mod_a, mod_b, mod_c are NOT loaded yet!).
+        let h_host = hle_load_library_a(c"entry321_host.dll".as_ptr().cast());
+        assert!(!h_host.is_null());
+        let host_base = h_host as usize as u64;
+
+        // Verify TLS index allocation & DLL_PROCESS_ATTACH callback order [0x101, 0x201].
+        assert_eq!(*((host_base + 0x6010) as usize as *const u32), 1);
+        let cnt_attach = *((host_base + 0x6018) as usize as *const u32);
+        assert_eq!(cnt_attach, 2);
+        let log_ptr = (host_base + 0x6020) as usize as *const u32;
+        assert_eq!([*log_ptr, *log_ptr.add(1)], [0x101, 0x201]);
+
+        // Verify .pdata RtlLookupFunctionEntry hits unsorted sidecar DLL entries.
+        let mut found_base = 0u64;
+        let rf_ptr =
+            hle_rtl_lookup_function_entry(host_base + 0x1055, &mut found_base, ptr::null_mut());
+        assert!(!rf_ptr.is_null());
+        assert_eq!(found_base, host_base);
+        assert_eq!((*rf_ptr).begin_address, 0x1040);
+        assert_eq!((*rf_ptr).end_address, 0x107F);
+        assert!(hle_rtl_lookup_function_entry(
+            host_base + 0x107F,
+            &mut found_base,
+            ptr::null_mut()
+        )
+        .is_null());
+
+        // 2. Resolve delay-loaded chained forwarder mod_a.dll!FwdToB (auto-loads mod_a, mod_b, mod_c!).
+        let p_delay_fwd = hle_resolve_delay_loaded_api(
+            h_host,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            (host_base + 0x5000) as usize as *mut c_void,
+            0,
+        );
+        assert!(!p_delay_fwd.is_null());
+        assert_eq!(
+            *((host_base + 0x5000) as usize as *const u64),
+            p_delay_fwd as usize as u64
+        );
+        assert_ne!(*((host_base + 0x6000) as usize as *const u64), 0); // phmod cached!
+        let f_fwd: unsafe extern "win64" fn(u32) -> u32 = std::mem::transmute(p_delay_fwd);
+        assert_eq!(f_fwd(7), 21);
+
+        // 3. Resolve delay-loaded ordinal import mod_c.dll.#22.
+        let p_delay_ord = hle_resolve_delay_loaded_api(
+            h_host,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            (host_base + 0x5010) as usize as *mut c_void,
+            0,
+        );
+        assert_eq!(p_delay_ord, p_delay_fwd);
+        assert_ne!(*((host_base + 0x6008) as usize as *const u64), 0);
+
+        // 4. Verify TwoHopCycle and MissingDll fail cleanly even with autoload enabled.
+        let h_a = hle_get_module_handle_a(c"mod_a.dll".as_ptr().cast());
+        assert!(!h_a.is_null());
+        for bad_sym in [c"TwoHopCycle", c"MissingDll"] {
+            set_last_error(0);
+            assert!(hle_get_proc_address(h_a, bad_sym.as_ptr().cast()).is_null());
+            assert_eq!(get_last_error(), ERROR_PROC_NOT_FOUND);
+        }
+
+        // 5. Verify thread detach TLS callbacks run in order [0x103, 0x203].
+        env.run_all_tls_thread_detach();
+        assert_eq!(*((host_base + 0x6018) as usize as *const u32), 4);
+        assert_eq!([*log_ptr.add(2), *log_ptr.add(3)], [0x103, 0x203]);
+
+        // 6. Unload host DLL: removes .pdata entry, removes from dll_tls_templates, runs detach [0x100, 0x200].
+        // Record callback pointers before free (note: we verify template removal & pdata unregister).
+        assert_eq!(hle_free_library(h_host), 1);
+        assert!(hle_rtl_lookup_function_entry(
+            host_base + 0x1055,
+            &mut found_base,
+            ptr::null_mut()
+        )
+        .is_null());
+        assert!(env
+            .dll_tls_templates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .all(|(_, _, base)| *base != host_base));
+
+        // Clean up auto-loaded sidecar DLLs.
+        let h_b = hle_get_module_handle_a(c"mod_b.dll".as_ptr().cast());
+        let h_c = hle_get_module_handle_a(c"mod_c.dll".as_ptr().cast());
+        assert_eq!(hle_free_library(h_a), 1);
+        if !h_b.is_null() {
+            assert_eq!(hle_free_library(h_b), 1);
+        }
+        if !h_c.is_null() {
+            assert_eq!(hle_free_library(h_c), 1);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

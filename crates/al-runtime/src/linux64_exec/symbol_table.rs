@@ -74,6 +74,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "GetProcAddress") => {
             hle_get_proc_address as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "ResolveDelayLoadedAPI") => {
+            hle_resolve_delay_loaded_api as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "GetCommandLineA") => {
             hle_get_command_line_a as *const () as usize
         }
@@ -4079,8 +4082,6 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ole32.dll", "CoReleaseServerProcess"),
     ("ole32.dll", "CoResumeClassObjects"),
     ("ole32.dll", "CoAddRefServerProcess"),
-    ("shell32.dll", "ILFree"),
-    ("shell32.dll", "ILCreateFromPathW"),
     ("shell32.dll", "SHCreateItemFromIDList"),
     ("shell32.dll", "SHGetPathFromIDListEx"),
     ("shell32.dll", "SHOpenWithDialog"),

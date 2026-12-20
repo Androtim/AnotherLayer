@@ -126,6 +126,31 @@ pub enum ExportResolveFailure {
     InvalidRva,
 }
 
+/// Detailed failure returned by [`resolve_runtime_export_detailed`], preserving the
+/// missing target DLL name so runtime loaders can lazily load side-by-side modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportResolveError {
+    NotFound,
+    ModuleNotFound { target_dll: String },
+    CycleDetected,
+    DepthExceeded,
+    InvalidRva,
+}
+
+impl ExportResolveError {
+    /// Converts this detailed error into the compact [`ExportResolveFailure`] enum.
+    #[must_use]
+    pub const fn failure(&self) -> ExportResolveFailure {
+        match self {
+            Self::NotFound => ExportResolveFailure::NotFound,
+            Self::ModuleNotFound { .. } => ExportResolveFailure::ModuleNotFound,
+            Self::CycleDetected => ExportResolveFailure::CycleDetected,
+            Self::DepthExceeded => ExportResolveFailure::DepthExceeded,
+            Self::InvalidRva => ExportResolveFailure::InvalidRva,
+        }
+    }
+}
+
 /// Callback adapter supplying synthetic HLE symbol addresses during forwarder resolution.
 pub trait HleExportLookup {
     /// Returns `true` if `canonical_dll` is a recognized synthetic HLE module.
@@ -394,6 +419,25 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
     synthetic_forwarders: &BTreeMap<String, ExportDirectory>,
     hle_lookup: &H,
 ) -> Result<ResolvedRuntimeExport, ExportResolveFailure> {
+    resolve_runtime_export_detailed(
+        start,
+        symbol,
+        guest_modules,
+        synthetic_forwarders,
+        hle_lookup,
+    )
+    .map_err(|err| err.failure())
+}
+
+/// Same as [`resolve_runtime_export`], but returns [`ExportResolveError`] containing
+/// the missing forwarder target DLL name so callers can load side-by-side DLLs on demand.
+pub fn resolve_runtime_export_detailed<'a, H: HleExportLookup + ?Sized>(
+    start: ExportLookupStart<'a>,
+    symbol: &ForwardedSymbol,
+    guest_modules: &'a [Arc<GuestModuleExportRecord>],
+    synthetic_forwarders: &BTreeMap<String, ExportDirectory>,
+    hle_lookup: &H,
+) -> Result<ResolvedRuntimeExport, ExportResolveError> {
     let mut current = match start {
         ExportLookupStart::Guest(rec) => ActiveNode::Guest(rec),
         ExportLookupStart::SyntheticHle(dll) => {
@@ -421,11 +465,11 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
                 chain.push((label.clone(), current_symbol.clone()));
 
                 let Some(dir) = guest_rec.exports.as_ref() else {
-                    return Err(ExportResolveFailure::NotFound);
+                    return Err(ExportResolveError::NotFound);
                 };
                 let entry = dir
                     .find_symbol(&current_symbol)
-                    .ok_or(ExportResolveFailure::NotFound)?;
+                    .ok_or(ExportResolveError::NotFound)?;
 
                 let slot_key_dll = if dir.dll_name.is_empty() {
                     normalize_dll_name(&label)
@@ -433,18 +477,18 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
                     normalize_dll_name(&dir.dll_name)
                 };
                 if !visited_guest_slots.insert((slot_key_dll, entry.ordinal)) {
-                    return Err(ExportResolveFailure::CycleDetected);
+                    return Err(ExportResolveError::CycleDetected);
                 }
 
                 match &entry.target {
                     ExportTarget::LocalRva(rva) => {
                         if *rva == 0 || u64::from(*rva) >= guest_rec.image_size {
-                            return Err(ExportResolveFailure::InvalidRva);
+                            return Err(ExportResolveError::InvalidRva);
                         }
                         let addr = guest_rec
                             .base_addr
                             .checked_add(u64::from(*rva))
-                            .ok_or(ExportResolveFailure::InvalidRva)?;
+                            .ok_or(ExportResolveError::InvalidRva)?;
                         let resolved_mod = if dir.dll_name.is_empty() {
                             label
                         } else {
@@ -461,10 +505,12 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
                     }
                     ExportTarget::Forwarded { dll, symbol: next } => {
                         if hops >= MAX_EXPORT_FORWARD_DEPTH {
-                            return Err(ExportResolveFailure::DepthExceeded);
+                            return Err(ExportResolveError::DepthExceeded);
                         }
                         let next_node = resolve_target_node(dll, guest_modules, hle_lookup)
-                            .ok_or(ExportResolveFailure::ModuleNotFound)?;
+                            .ok_or_else(|| ExportResolveError::ModuleNotFound {
+                                target_dll: dll.clone(),
+                            })?;
                         current = next_node;
                         current_symbol = next.clone();
                     }
@@ -473,7 +519,7 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
             ActiveNode::SyntheticHle(canon_dll) => {
                 chain.push((canon_dll.clone(), current_symbol.clone()));
                 if !visited_hle_nodes.insert((canon_dll.clone(), current_symbol.clone())) {
-                    return Err(ExportResolveFailure::CycleDetected);
+                    return Err(ExportResolveError::CycleDetected);
                 }
 
                 // 1. Pre-emitted counter thunks on the exact synthetic DLL preserve telemetry.
@@ -494,10 +540,12 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
                     if let Some(entry) = fwd_dir.find_symbol(&current_symbol) {
                         if let ExportTarget::Forwarded { dll, symbol: next } = &entry.target {
                             if hops >= MAX_EXPORT_FORWARD_DEPTH {
-                                return Err(ExportResolveFailure::DepthExceeded);
+                                return Err(ExportResolveError::DepthExceeded);
                             }
                             let next_node = resolve_target_node(dll, guest_modules, hle_lookup)
-                                .ok_or(ExportResolveFailure::ModuleNotFound)?;
+                                .ok_or_else(|| ExportResolveError::ModuleNotFound {
+                                    target_dll: dll.clone(),
+                                })?;
                             current = next_node;
                             current_symbol = next.clone();
                             continue;
@@ -521,20 +569,22 @@ pub fn resolve_runtime_export<'a, H: HleExportLookup + ?Sized>(
                 // 4. Companion synthetic parent DLL fallback (e.g. kernelbase -> kernel32).
                 if let Some(parent_dll) = synthetic_parent_dll_fallback(&canon_dll) {
                     if hops >= MAX_EXPORT_FORWARD_DEPTH {
-                        return Err(ExportResolveFailure::DepthExceeded);
+                        return Err(ExportResolveError::DepthExceeded);
                     }
                     let next_node = resolve_target_node(parent_dll, guest_modules, hle_lookup)
-                        .ok_or(ExportResolveFailure::ModuleNotFound)?;
+                        .ok_or_else(|| ExportResolveError::ModuleNotFound {
+                            target_dll: parent_dll.to_owned(),
+                        })?;
                     current = next_node;
                     continue;
                 }
 
-                return Err(ExportResolveFailure::NotFound);
+                return Err(ExportResolveError::NotFound);
             }
         }
     }
 
-    Err(ExportResolveFailure::DepthExceeded)
+    Err(ExportResolveError::DepthExceeded)
 }
 
 #[cfg(test)]

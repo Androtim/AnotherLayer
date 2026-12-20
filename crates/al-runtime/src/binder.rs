@@ -17,9 +17,10 @@ use al_hle::{
     WAIT_FAILED,
 };
 use al_loader::{
-    apply_base_relocations, parse_base_relocations, parse_static_tls, resolve_delay_import,
-    rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa, DelayImportResolution, ImportSymbol,
-    IsaRewritePlan, PdataIsaScanReport, Pe64Image, RelocationApplyReport, TlsSlotManager,
+    apply_base_relocations, parse_base_relocations, parse_static_tls_from_mapped,
+    resolve_delay_import, rewrite_amd_isa_in_mapped_image, scan_pdata_amd_isa,
+    DelayImportResolution, ImportSymbol, IsaRewritePlan, PdataIsaScanReport, Pe64Image,
+    RelocationApplyReport, TlsSlotManager,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
@@ -494,34 +495,61 @@ impl Pe64Runtime {
                 format!("delay IAT slot RVA 0x{iat_slot_rva:08x} not found"),
             )
         })?;
-        let section_rva = desc_ref.iat_rva.min(if desc_ref.module_handle_rva != 0 {
-            desc_ref.module_handle_rva
-        } else {
-            desc_ref.iat_rva
-        });
-        let section = self
-            .pe
-            .sections
-            .iter()
-            .find(|s| {
-                section_rva >= s.virtual_address
-                    && section_rva < s.virtual_address.saturating_add(s.mapped_span())
-            })
-            .cloned()
-            .ok_or_else(|| {
-                AlError::parse(
-                    "runtime::binder",
-                    "delay-load IAT does not map into any PE section",
-                )
-            })?;
+        let find_slot_section = |rva: u32| -> Result<al_loader::SectionHeader, AlError> {
+            let slot_end = rva
+                .checked_add(8)
+                .ok_or_else(|| AlError::parse("runtime::binder", "delay-load slot RVA overflow"))?;
+            self.pe
+                .sections
+                .iter()
+                .find(|s| {
+                    rva >= s.virtual_address
+                        && slot_end <= s.virtual_address.saturating_add(s.mapped_span())
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    AlError::parse(
+                        "runtime::binder",
+                        format!("delay-load slot RVA 0x{rva:08x} does not map into any PE section"),
+                    )
+                })
+        };
 
-        let sec_start = section.virtual_address as usize;
-        let sec_len = section.mapped_span() as usize;
-        let mut stage = vec![0u8; sec_start + sec_len];
+        let iat_section = find_slot_section(iat_slot_rva)?;
+        let hmod_section = if desc_ref.module_handle_rva != 0 {
+            let sec = find_slot_section(desc_ref.module_handle_rva)?;
+            if sec.virtual_address == iat_section.virtual_address {
+                None
+            } else {
+                Some(sec)
+            }
+        } else {
+            None
+        };
+
+        let stage_end = {
+            let iat_end = (iat_section.virtual_address as usize)
+                .saturating_add(iat_section.mapped_span() as usize);
+            let hmod_end = hmod_section.as_ref().map_or(0, |s| {
+                (s.virtual_address as usize).saturating_add(s.mapped_span() as usize)
+            });
+            iat_end.max(hmod_end)
+        };
+        let mut stage = vec![0u8; stage_end];
         {
+            let sec_start = iat_section.virtual_address as usize;
+            let sec_len = iat_section.mapped_span() as usize;
             let cur_rw = self
                 .mapped
-                .writable_section_mut_slice(section.virtual_address, sec_len)?;
+                .writable_section_mut_slice(iat_section.virtual_address, sec_len)?;
+            stage[sec_start..sec_start + sec_len].copy_from_slice(cur_rw);
+        }
+        if let Some(ref sec) = hmod_section {
+            let sec_start = sec.virtual_address as usize;
+            let sec_len = sec.mapped_span() as usize;
+            let cur_rw = self
+                .mapped
+                .writable_section_mut_slice(sec.virtual_address, sec_len)?;
             stage[sec_start..sec_start + sec_len].copy_from_slice(cur_rw);
         }
 
@@ -531,9 +559,19 @@ impl Pe64Runtime {
         })?;
 
         {
+            let sec_start = iat_section.virtual_address as usize;
+            let sec_len = iat_section.mapped_span() as usize;
             let cur_rw = self
                 .mapped
-                .writable_section_mut_slice(section.virtual_address, sec_len)?;
+                .writable_section_mut_slice(iat_section.virtual_address, sec_len)?;
+            cur_rw.copy_from_slice(&stage[sec_start..sec_start + sec_len]);
+        }
+        if let Some(ref sec) = hmod_section {
+            let sec_start = sec.virtual_address as usize;
+            let sec_len = sec.mapped_span() as usize;
+            let cur_rw = self
+                .mapped
+                .writable_section_mut_slice(sec.virtual_address, sec_len)?;
             cur_rw.copy_from_slice(&stage[sec_start..sec_start + sec_len]);
         }
 
@@ -619,7 +657,9 @@ pub fn bind_and_prepare_pe64(
     };
 
     // 2. Initialize static TLS template, zero-fill slot, per-thread allocator, and callback VAs
-    let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
+    // using post-relocation mapped bytes so relocated TLS pointers and callback tables are preserved.
+    let tls_plan =
+        parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&recorder))?;
     let (tls, per_thread_tls) = if let Some(plan) = tls_plan {
         let mgr = TlsSlotManager::new(plan.clone(), config.tls_index);
         {

@@ -2302,7 +2302,10 @@ mod win64_exec {
         GuestComObject, InputRuntime, SimulatedRhiDevice, SysServicesRuntime, ThreadingRuntime,
         VfsRouter, Win32XInputPoller,
     };
-    use al_loader::{apply_base_relocations, rewrite_amd_isa_in_mapped_image, TlsSlotManager};
+    use al_loader::{
+        apply_base_relocations, parse_static_tls_from_mapped, rewrite_amd_isa_in_mapped_image,
+        TlsSlotManager,
+    };
     use al_rhi::{resolve_cache_root, D3D12Device, GraphicsDevice, VulkanDevice};
     use al_shader::LocalShaderCache;
     use std::collections::BTreeSet;
@@ -5747,7 +5750,8 @@ mod win64_exec {
             )?
         };
 
-        let tls_plan = parse_static_tls(pe_bytes, &pe, Some(&recorder))?;
+        let tls_plan =
+            parse_static_tls_from_mapped(mapped.as_slice(), &pe, actual_base, Some(&recorder))?;
         // Held until the guest has finished: dropping it releases the guest's TLS slot.
         let (_guest_tls, tls_callback_vas) = if let Some(plan) = tls_plan {
             let guest_tls = GuestTlsModule::load(&plan)?;
