@@ -372,6 +372,30 @@ const GLSL_FIND_S_MSB: u32 = 74;
 // Minimal SPIR-V Module Builder
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StructLayout {
+    None,
+    Uniform,
+    Storage,
+}
+
+impl StructLayout {
+    fn for_sc(sc: u32) -> Self {
+        match sc {
+            SC_UNIFORM => Self::Uniform,
+            SC_STORAGE_BUFFER => Self::Storage,
+            _ => Self::None,
+        }
+    }
+}
+
+fn unwrap_array_ty(mut ty: &Ty) -> &Ty {
+    while let Ty::Array(inner, _) = ty {
+        ty = inner;
+    }
+    ty
+}
+
 struct SpvBuilder {
     next_id: u32,
     caps: BTreeSet<u32>,
@@ -398,7 +422,7 @@ struct SpvBuilder {
     rt_arr_types: BTreeMap<(u32, u32), u32>,
     ptr_types: BTreeMap<(u32, u32), u32>,
     fn_types: BTreeMap<(u32, Vec<u32>), u32>,
-    struct_types: BTreeMap<(String, bool), u32>,
+    struct_types: BTreeMap<(String, StructLayout), u32>,
     image_types: BTreeMap<(u32, u32, u32, u32, u32, u32), u32>,
     t_sampler: Option<u32>,
     sampled_img_types: BTreeMap<u32, u32>,
@@ -940,6 +964,7 @@ enum ResourceBindingInfo {
     CBuffer {
         var_id: u32,
         fields: Vec<(String, Ty, u32)>,
+        single_value: bool,
     },
     StructuredBuf {
         var_id: u32,
@@ -1846,8 +1871,23 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
     let mut counter_used_bufs: BTreeSet<String> = BTreeSet::new();
     collect_counter_used_buffers(&entry.body, &mut counter_used_bufs);
     propagate_counter_used_buffers(&entry.body, &c.functions, &mut counter_used_bufs);
-    c.emit_cbuffers(&cbuffers)?;
-    c.emit_resources(&res_decls, &counter_used_bufs)?;
+    let mut used_b: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for cb in &cbuffers {
+        if let Some(ref reg) = cb.register {
+            if reg.kind == 'b' {
+                used_b.insert((reg.space, reg.slot));
+            }
+        }
+    }
+    for r in &res_decls {
+        if let Some(ref reg) = r.register {
+            if reg.kind == 'b' {
+                used_b.insert((reg.space, reg.slot));
+            }
+        }
+    }
+    c.emit_cbuffers(&cbuffers, &mut used_b)?;
+    c.emit_resources(&res_decls, &counter_used_bufs, &mut used_b)?;
 
     // Determine task payload variable (for `as_6_5` / `as_6_6`).
     let task_payload_name = if stage == ShaderStage::Amplification {
@@ -2000,15 +2040,11 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
 // ============================================================================
 
 impl<'a> Compiler<'a> {
-    fn emit_cbuffers(&mut self, cbuffers: &[CBufferDecl]) -> Result<(), HlslCompileError> {
-        let mut used_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
-        for cb in cbuffers {
-            if let Some(ref reg) = cb.register {
-                if reg.kind == 'b' {
-                    used_slots.insert((reg.space, reg.slot));
-                }
-            }
-        }
+    fn emit_cbuffers(
+        &mut self,
+        cbuffers: &[CBufferDecl],
+        used_slots: &mut BTreeSet<(u32, u32)>,
+    ) -> Result<(), HlslCompileError> {
         let mut next_auto = 0u32;
         for cb in cbuffers {
             let (slot, space) = if let Some(ref reg) = cb.register {
@@ -2033,12 +2069,16 @@ impl<'a> Compiler<'a> {
                     f.ty.clone()
                 };
                 let (size, align) = self.std140_size_align(&f_ty);
-                offset = align_up(offset, align);
-                let m_id = self.spv_type(&f_ty, true)?;
+                let m_off = if let Some((pv, pc)) = f.packoffset {
+                    pv * 16 + u32::from(pc) * 4
+                } else {
+                    align_up(offset, align)
+                };
+                let m_id = self.spv_type_layout(&f_ty, StructLayout::Uniform)?;
                 member_spv.push(m_id);
                 self.spv
-                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[offset]);
-                if let Ty::Mat { row_major, .. } = &f_ty {
+                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[m_off]);
+                if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f_ty) {
                     self.spv
                         .member_dec(struct_id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
                     self.spv.member_dec(
@@ -2052,7 +2092,7 @@ impl<'a> Compiler<'a> {
                         &[],
                     );
                 }
-                offset += size;
+                offset = offset.max(m_off + size);
                 fields_info.push((f.name.clone(), f_ty, idx as u32));
             }
             if member_spv.is_empty() {
@@ -2080,6 +2120,7 @@ impl<'a> Compiler<'a> {
                 ResourceBindingInfo::CBuffer {
                     var_id,
                     fields: fields_info,
+                    single_value: false,
                 },
             );
             self.bindings.push(DxbcSpirvBinding {
@@ -2097,6 +2138,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         res_decls: &[ResourceDecl],
         counter_used_bufs: &BTreeSet<String>,
+        used_b: &mut BTreeSet<(u32, u32)>,
     ) -> Result<(), HlslCompileError> {
         let mut used_t: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut used_u: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -2452,6 +2494,121 @@ impl<'a> Compiler<'a> {
                         space,
                         spirv_binding: spv_bind,
                         vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::ConstantBuffer(elem) => {
+                    if r.array_len.is_some() {
+                        return Err(err(
+                            self.source_name,
+                            r.span,
+                            "X3500",
+                            format!(
+                                "ConstantBuffer array `{}` is not yet supported in DX12U HLSL stage",
+                                r.name
+                            ),
+                        ));
+                    }
+                    let (slot, space) = alloc_slot(used_b, &r.register);
+                    let struct_id = self.spv.alloc();
+                    let mut member_spv = Vec::new();
+                    let mut fields_info = Vec::new();
+                    let mut offset = 0u32;
+                    let single_value = match elem.as_ref() {
+                        Ty::Struct(sname) => {
+                            let sfields = self
+                                .structs
+                                .get(sname)
+                                .map(|s| s.fields.clone())
+                                .ok_or_else(|| {
+                                    err(
+                                        self.source_name,
+                                        r.span,
+                                        "X3000",
+                                        format!("unknown struct `{sname}` in ConstantBuffer"),
+                                    )
+                                })?;
+                            for (idx, sf) in sfields.iter().enumerate() {
+                                let (size, align) = self.std140_size_align(&sf.ty);
+                                offset = align_up(offset, align);
+                                let m_id = self.spv_type_layout(&sf.ty, StructLayout::Uniform)?;
+                                member_spv.push(m_id);
+                                self.spv
+                                    .member_dec(struct_id, idx as u32, DEC_OFFSET, &[offset]);
+                                if let Ty::Mat { row_major, .. } = unwrap_array_ty(&sf.ty) {
+                                    self.spv.member_dec(
+                                        struct_id,
+                                        idx as u32,
+                                        DEC_MATRIX_STRIDE,
+                                        &[16],
+                                    );
+                                    self.spv.member_dec(
+                                        struct_id,
+                                        idx as u32,
+                                        if *row_major {
+                                            DEC_ROW_MAJOR
+                                        } else {
+                                            DEC_COL_MAJOR
+                                        },
+                                        &[],
+                                    );
+                                }
+                                offset += size;
+                                fields_info.push((sf.name.clone(), sf.ty.clone(), idx as u32));
+                            }
+                            if member_spv.is_empty() {
+                                member_spv.push(self.spv.t_vec(self.spv.t_f32, 4));
+                                self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
+                                offset = 16;
+                            }
+                            false
+                        }
+                        other => {
+                            let (size, _) = self.std140_size_align(other);
+                            let m_id = self.spv_type_layout(other, StructLayout::Uniform)?;
+                            member_spv.push(m_id);
+                            self.spv.member_dec(struct_id, 0, DEC_OFFSET, &[0]);
+                            if let Ty::Mat { row_major, .. } = unwrap_array_ty(other) {
+                                self.spv.member_dec(struct_id, 0, DEC_MATRIX_STRIDE, &[16]);
+                                self.spv.member_dec(
+                                    struct_id,
+                                    0,
+                                    if *row_major {
+                                        DEC_ROW_MAJOR
+                                    } else {
+                                        DEC_COL_MAJOR
+                                    },
+                                    &[],
+                                );
+                            }
+                            offset = size.max(16);
+                            fields_info.push((String::new(), other.clone(), 0));
+                            true
+                        }
+                    };
+                    let mut ops = vec![struct_id];
+                    ops.extend_from_slice(&member_spv);
+                    push_inst(&mut self.spv.types_globals, OP_TYPE_STRUCT, &ops);
+                    self.spv.dec(struct_id, DEC_BLOCK, &[]);
+
+                    let var_id = self.spv.global_var(SC_UNIFORM, struct_id);
+                    let spv_bind = spirv_binding_for_cbv(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::CBuffer {
+                            var_id,
+                            fields: fields_info,
+                            single_value,
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::ConstantBuffer,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: align_up(offset, 16) / 16,
                     });
                 }
                 _ => {
@@ -3158,7 +3315,15 @@ impl<'a> Compiler<'a> {
             Ty::Vec(_, 2) => (8, 8),
             Ty::Vec(_, 3) => (12, 16),
             Ty::Vec(_, 4) => (16, 16),
-            Ty::Mat { cols, .. } => ((*cols as u32) * 16, 16),
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                let vecs = if *row_major { *rows } else { *cols };
+                ((vecs as u32) * 16, 16)
+            }
             Ty::Array(elem, n) => {
                 let (es, ea) = self.std140_size_align(elem);
                 let stride = align_up(es, align_up(ea, 16));
@@ -3188,7 +3353,15 @@ impl<'a> Compiler<'a> {
             Ty::Vec(_, 2) => (8, 8),
             Ty::Vec(_, 3) => (12, 16),
             Ty::Vec(_, 4) => (16, 16),
-            Ty::Mat { cols, .. } => ((*cols as u32) * 16, 16),
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                let vecs = if *row_major { *rows } else { *cols };
+                ((vecs as u32) * 16, 16)
+            }
             Ty::Array(elem, n) => {
                 let (es, ea) = self.std430_size_align(elem);
                 let stride = align_up(es, ea);
@@ -3211,6 +3384,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn spv_type(&mut self, ty: &Ty, layout: bool) -> Result<u32, HlslCompileError> {
+        self.spv_type_layout(
+            ty,
+            if layout {
+                StructLayout::Storage
+            } else {
+                StructLayout::None
+            },
+        )
+    }
+
+    fn spv_type_layout(&mut self, ty: &Ty, layout: StructLayout) -> Result<u32, HlslCompileError> {
         match ty {
             Ty::Scalar(s) => Ok(self.scalar_spv(*s)),
             Ty::Vec(s, n) => {
@@ -3225,12 +3409,17 @@ impl<'a> Compiler<'a> {
                 Ok(self.spv.t_mat(col_ty, *cols))
             }
             Ty::Array(elem, n) => {
-                let es = self.spv_type(elem, layout)?;
-                let stride = if layout {
-                    let (sz, al) = self.std430_size_align(elem);
-                    Some(align_up(sz.max(4), al))
-                } else {
-                    None
+                let es = self.spv_type_layout(elem, layout)?;
+                let stride = match layout {
+                    StructLayout::Uniform => {
+                        let (sz, al) = self.std140_size_align(elem);
+                        Some(align_up(sz.max(4), align_up(al, 16)))
+                    }
+                    StructLayout::Storage => {
+                        let (sz, al) = self.std430_size_align(elem);
+                        Some(align_up(sz.max(4), al))
+                    }
+                    StructLayout::None => None,
                 };
                 Ok(self.spv.t_arr(es, *n as u32, stride))
             }
@@ -3252,13 +3441,17 @@ impl<'a> Compiler<'a> {
                 let mut members = Vec::with_capacity(info.fields.len());
                 let mut off = 0u32;
                 for (idx, f) in info.fields.iter().enumerate() {
-                    let mt = self.spv_type(&f.ty, layout)?;
+                    let mt = self.spv_type_layout(&f.ty, layout)?;
                     members.push(mt);
-                    if layout {
-                        let (sz, al) = self.std430_size_align(&f.ty);
+                    if layout != StructLayout::None {
+                        let (sz, al) = match layout {
+                            StructLayout::Uniform => self.std140_size_align(&f.ty),
+                            StructLayout::Storage => self.std430_size_align(&f.ty),
+                            StructLayout::None => unreachable!(),
+                        };
                         off = align_up(off, al);
                         self.spv.member_dec(id, idx as u32, DEC_OFFSET, &[off]);
-                        if let Ty::Mat { row_major, .. } = &f.ty {
+                        if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f.ty) {
                             self.spv
                                 .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
                             self.spv.member_dec(
@@ -4266,7 +4459,7 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some((cb_var, midx, ty)) = self.cbuffer_field_map.get(name).cloned() {
                     let m_id = self.spv.const_u32(midx);
-                    let pt = self.spv_type(&ty, true)?;
+                    let pt = self.spv_type_layout(&ty, StructLayout::Uniform)?;
                     let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
                     let ac = self.spv.alloc();
                     push_inst(
@@ -4279,6 +4472,29 @@ impl<'a> Compiler<'a> {
                         ty,
                         sc: SC_UNIFORM,
                     });
+                }
+                if let Some(ResourceBindingInfo::CBuffer {
+                    var_id,
+                    fields,
+                    single_value: true,
+                }) = self.lookup_resource(name)
+                {
+                    if let Some((_, ty, midx)) = fields.first() {
+                        let m_id = self.spv.const_u32(*midx);
+                        let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
+                        let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
+                        let ac = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_ty, ac, var_id, m_id],
+                        );
+                        return Ok(LValue::Ptr {
+                            id: ac,
+                            ty: ty.clone(),
+                            sc: SC_UNIFORM,
+                        });
+                    }
                 }
                 Err(err(
                     self.source_name,
@@ -4365,8 +4581,8 @@ impl<'a> Compiler<'a> {
                     }),
                     LValue::Ptr { id, ty, sc } => match ty {
                         Ty::Array(elem, _) => {
-                            let layout = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER);
-                            let et = self.spv_type(&elem, layout)?;
+                            let layout = StructLayout::for_sc(sc);
+                            let et = self.spv_type_layout(&elem, layout)?;
                             let ptr_ty = self.spv.t_ptr(sc, et);
                             let ac = self.spv.alloc();
                             push_inst(
@@ -4444,14 +4660,17 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Member(base, field) => {
-                // Handle cbuffer name.field syntax.
+                // Handle cbuffer / ConstantBuffer<T> name.field syntax.
                 if let ExprKind::Ident(bname) = &base.kind {
-                    if let Some(ResourceBindingInfo::CBuffer { var_id, fields }) =
-                        self.lookup_resource(bname)
+                    if let Some(ResourceBindingInfo::CBuffer {
+                        var_id,
+                        fields,
+                        single_value: false,
+                    }) = self.lookup_resource(bname)
                     {
                         if let Some((_, ty, midx)) = fields.iter().find(|(n, _, _)| n == field) {
                             let m_id = self.spv.const_u32(*midx);
-                            let pt = self.spv_type(ty, true)?;
+                            let pt = self.spv_type_layout(ty, StructLayout::Uniform)?;
                             let ptr_ty = self.spv.t_ptr(SC_UNIFORM, pt);
                             let ac = self.spv.alloc();
                             push_inst(
@@ -4620,8 +4839,8 @@ impl<'a> Compiler<'a> {
                                         format!("struct `{sname}` has no field `{field}`"),
                                     )
                                 })?;
-                            let layout = matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER);
-                            let ft = self.spv_type(&f.ty, layout)?;
+                            let layout = StructLayout::for_sc(sc);
+                            let ft = self.spv_type_layout(&f.ty, layout)?;
                             let ptr_ty = self.spv.t_ptr(sc, ft);
                             let m_id = self.spv.const_u32(midx as u32);
                             let ac = self.spv.alloc();
@@ -4691,15 +4910,15 @@ impl<'a> Compiler<'a> {
     fn load_lvalue(&mut self, lv: &LValue) -> Result<Val, HlslCompileError> {
         match lv {
             LValue::Ptr { id, ty, sc } => {
-                let layout = matches!(*sc, SC_UNIFORM | SC_STORAGE_BUFFER);
-                let spv_ty = self.spv_type(ty, layout)?;
+                let layout = StructLayout::for_sc(*sc);
+                let spv_ty = self.spv_type_layout(ty, layout)?;
                 let out = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, out, *id]);
-                // Normalize laid-out struct values to non-layout type when needed.
-                if layout && matches!(ty, Ty::Struct(_) | Ty::Array(_, _)) {
-                    let clean_ty = self.spv_type(ty, false)?;
+                // Normalize laid-out struct/array values to non-layout type when needed.
+                if layout != StructLayout::None && matches!(ty, Ty::Struct(_) | Ty::Array(_, _)) {
+                    let clean_ty = self.spv_type_layout(ty, StructLayout::None)?;
                     if clean_ty != spv_ty {
-                        let norm = self.copy_layout_to_plain(out, ty)?;
+                        let norm = self.copy_layout_to_plain(out, ty, layout)?;
                         return Ok(Val {
                             id: norm,
                             ty: ty.clone(),
@@ -4819,7 +5038,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn copy_layout_to_plain(&mut self, val_id: u32, ty: &Ty) -> Result<u32, HlslCompileError> {
+    fn copy_layout_to_plain(
+        &mut self,
+        val_id: u32,
+        ty: &Ty,
+        layout: StructLayout,
+    ) -> Result<u32, HlslCompileError> {
         match ty {
             Ty::Struct(sname) => {
                 let fields = self
@@ -4829,17 +5053,17 @@ impl<'a> Compiler<'a> {
                     .unwrap_or_default();
                 let mut fids = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
-                    let ft_lay = self.spv_type(&f.ty, true)?;
+                    let ft_lay = self.spv_type_layout(&f.ty, layout)?;
                     let ex = self.spv.alloc();
                     push_inst(
                         &mut self.fn_body,
                         OP_COMPOSITE_EXTRACT,
                         &[ft_lay, ex, val_id, i as u32],
                     );
-                    let plain = self.copy_layout_to_plain(ex, &f.ty)?;
+                    let plain = self.copy_layout_to_plain(ex, &f.ty, layout)?;
                     fids.push(plain);
                 }
-                let pt = self.spv_type(ty, false)?;
+                let pt = self.spv_type_layout(ty, StructLayout::None)?;
                 let out = self.spv.alloc();
                 let mut ops = vec![pt, out];
                 ops.extend_from_slice(&fids);
@@ -4849,16 +5073,16 @@ impl<'a> Compiler<'a> {
             Ty::Array(elem, n) => {
                 let mut eids = Vec::with_capacity(*n);
                 for i in 0..*n {
-                    let et_lay = self.spv_type(elem, true)?;
+                    let et_lay = self.spv_type_layout(elem, layout)?;
                     let ex = self.spv.alloc();
                     push_inst(
                         &mut self.fn_body,
                         OP_COMPOSITE_EXTRACT,
                         &[et_lay, ex, val_id, i as u32],
                     );
-                    eids.push(self.copy_layout_to_plain(ex, elem)?);
+                    eids.push(self.copy_layout_to_plain(ex, elem, layout)?);
                 }
-                let pt = self.spv_type(ty, false)?;
+                let pt = self.spv_type_layout(ty, StructLayout::None)?;
                 let out = self.spv.alloc();
                 let mut ops = vec![pt, out];
                 ops.extend_from_slice(&eids);
@@ -4869,7 +5093,12 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn copy_plain_to_layout(&mut self, val_id: u32, ty: &Ty) -> Result<u32, HlslCompileError> {
+    fn copy_plain_to_layout(
+        &mut self,
+        val_id: u32,
+        ty: &Ty,
+        layout: StructLayout,
+    ) -> Result<u32, HlslCompileError> {
         match ty {
             Ty::Struct(sname) => {
                 let fields = self
@@ -4879,16 +5108,16 @@ impl<'a> Compiler<'a> {
                     .unwrap_or_default();
                 let mut fids = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
-                    let ft_plain = self.spv_type(&f.ty, false)?;
+                    let ft_plain = self.spv_type_layout(&f.ty, StructLayout::None)?;
                     let ex = self.spv.alloc();
                     push_inst(
                         &mut self.fn_body,
                         OP_COMPOSITE_EXTRACT,
                         &[ft_plain, ex, val_id, i as u32],
                     );
-                    fids.push(self.copy_plain_to_layout(ex, &f.ty)?);
+                    fids.push(self.copy_plain_to_layout(ex, &f.ty, layout)?);
                 }
-                let lt = self.spv_type(ty, true)?;
+                let lt = self.spv_type_layout(ty, layout)?;
                 let out = self.spv.alloc();
                 let mut ops = vec![lt, out];
                 ops.extend_from_slice(&fids);
@@ -4898,16 +5127,16 @@ impl<'a> Compiler<'a> {
             Ty::Array(elem, n) => {
                 let mut eids = Vec::with_capacity(*n);
                 for i in 0..*n {
-                    let et_plain = self.spv_type(elem, false)?;
+                    let et_plain = self.spv_type_layout(elem, StructLayout::None)?;
                     let ex = self.spv.alloc();
                     push_inst(
                         &mut self.fn_body,
                         OP_COMPOSITE_EXTRACT,
                         &[et_plain, ex, val_id, i as u32],
                     );
-                    eids.push(self.copy_plain_to_layout(ex, elem)?);
+                    eids.push(self.copy_plain_to_layout(ex, elem, layout)?);
                 }
-                let lt = self.spv_type(ty, true)?;
+                let lt = self.spv_type_layout(ty, layout)?;
                 let out = self.spv.alloc();
                 let mut ops = vec![lt, out];
                 ops.extend_from_slice(&eids);
@@ -4921,10 +5150,12 @@ impl<'a> Compiler<'a> {
     fn store_lvalue(&mut self, lv: &LValue, val: Val, span: Span) -> Result<(), HlslCompileError> {
         match lv {
             LValue::Ptr { id, ty, sc } => {
-                let layout = matches!(*sc, SC_UNIFORM | SC_STORAGE_BUFFER);
+                let layout = StructLayout::for_sc(*sc);
                 let coerced = self.coerce_val(val, ty, span)?;
-                let store_id = if layout && matches!(ty, Ty::Struct(_) | Ty::Array(_, _)) {
-                    self.copy_plain_to_layout(coerced.id, ty)?
+                let store_id = if layout != StructLayout::None
+                    && matches!(ty, Ty::Struct(_) | Ty::Array(_, _))
+                {
+                    self.copy_plain_to_layout(coerced.id, ty, layout)?
                 } else {
                     coerced.id
                 };
@@ -5184,6 +5415,25 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn expr_rooted_in_buffer_resource(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => {
+                self.cbuffer_field_map.contains_key(n)
+                    || matches!(
+                        self.lookup_resource(n),
+                        Some(
+                            ResourceBindingInfo::CBuffer { .. }
+                                | ResourceBindingInfo::StructuredBuf { .. }
+                        )
+                    )
+            }
+            ExprKind::Member(inner, _) | ExprKind::Index(inner, _) => {
+                self.expr_rooted_in_buffer_resource(inner)
+            }
+            _ => false,
+        }
+    }
+
     fn apply_swizzle(
         &mut self,
         base: Val,
@@ -5315,6 +5565,10 @@ impl<'a> Compiler<'a> {
                         let lv = self.emit_lvalue(e)?;
                         return self.load_lvalue(&lv);
                     }
+                }
+                if self.expr_rooted_in_buffer_resource(base) {
+                    let lv = self.emit_lvalue(e)?;
+                    return self.load_lvalue(&lv);
                 }
                 let bv = self.emit_expr(base)?;
                 match &bv.ty {
@@ -7547,7 +7801,205 @@ impl<'a> Compiler<'a> {
                     ty: Ty::Scalar(ScalarTy::Double),
                 })
             }
+            "unpack_s8s32" | "unpack_s8s16" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                let x_raw = self.emit_expr(&args[0])?;
+                let x = self.coerce_val(x_raw, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                let c24 = self.spv.const_u32(24);
+                let mut lanes = [0u32; 4];
+                for lane in 0u32..4u32 {
+                    let left = (3 - lane) * 8;
+                    let shl = if left == 0 {
+                        x.id
+                    } else {
+                        let cl = self.spv.const_u32(left);
+                        let t = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[self.spv.t_i32, t, x.id, cl],
+                        );
+                        t
+                    };
+                    let val = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SHIFT_RIGHT_ARITHMETIC,
+                        &[self.spv.t_i32, val, shl, c24],
+                    );
+                    lanes[lane as usize] = val;
+                }
+                let v4i = self.spv.t_vec(self.spv.t_i32, 4);
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v4i, id, lanes[0], lanes[1], lanes[2], lanes[3]],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Vec(ScalarTy::Int, 4),
+                })
+            }
+            "unpack_u8u32" | "unpack_u8u16" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                let x_raw = self.emit_expr(&args[0])?;
+                let x = self.coerce_val(x_raw, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let c_ff = self.spv.const_u32(0xFF);
+                let mut lanes = [0u32; 4];
+                for lane in 0u32..4u32 {
+                    let shift = lane * 8;
+                    let shr = if shift == 0 {
+                        x.id
+                    } else {
+                        let cs = self.spv.const_u32(shift);
+                        let t = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SHIFT_RIGHT_LOGICAL,
+                            &[self.spv.t_u32, t, x.id, cs],
+                        );
+                        t
+                    };
+                    let val = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.spv.t_u32, val, shr, c_ff],
+                    );
+                    lanes[lane as usize] = val;
+                }
+                let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v4u, id, lanes[0], lanes[1], lanes[2], lanes[3]],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Vec(ScalarTy::Uint, 4),
+                })
+            }
+            "pack_s8" | "pack_u8" | "pack_clamp_s8" | "pack_clamp_u8" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                let v_raw = self.emit_expr(&args[0])?;
+                let v = self.coerce_val(v_raw, &Ty::Vec(ScalarTy::Int, 4), args[0].span)?;
+                let c_ff = self.spv.const_u32(0xFF);
+                let mut acc = self.spv.const_u32(0);
+                for lane in 0u32..4u32 {
+                    let elem_i = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.spv.t_i32, elem_i, v.id, lane],
+                    );
+                    let byte_u = match name {
+                        "pack_clamp_s8" => {
+                            let lo = self.spv.const_i32(-128);
+                            let hi = self.spv.const_i32(127);
+                            let cl = self
+                                .emit_glsl(
+                                    GLSL_S_CLAMP,
+                                    Ty::Scalar(ScalarTy::Int),
+                                    &[elem_i, lo, hi],
+                                )?
+                                .id;
+                            let u = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, u, cl]);
+                            let m = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_BITWISE_AND,
+                                &[self.spv.t_u32, m, u, c_ff],
+                            );
+                            m
+                        }
+                        "pack_clamp_u8" => {
+                            let lo = self.spv.const_i32(0);
+                            let hi = self.spv.const_i32(255);
+                            let cl = self
+                                .emit_glsl(
+                                    GLSL_S_CLAMP,
+                                    Ty::Scalar(ScalarTy::Int),
+                                    &[elem_i, lo, hi],
+                                )?
+                                .id;
+                            let u = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, u, cl]);
+                            u
+                        }
+                        _ => {
+                            let u = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, u, elem_i]);
+                            let m = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_BITWISE_AND,
+                                &[self.spv.t_u32, m, u, c_ff],
+                            );
+                            m
+                        }
+                    };
+                    let shifted = if lane == 0 {
+                        byte_u
+                    } else {
+                        let sh = self.spv.const_u32(lane * 8);
+                        let s = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[self.spv.t_u32, s, byte_u, sh],
+                        );
+                        s
+                    };
+                    acc = if lane == 0 {
+                        shifted
+                    } else {
+                        let o = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITWISE_OR,
+                            &[self.spv.t_u32, o, acc, shifted],
+                        );
+                        o
+                    };
+                }
+                Ok(Val {
+                    id: acc,
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                })
+            }
             "countbits" | "reversebits" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
                 let x = self.emit_expr(&args[0])?;
                 let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
                 let rt = make_vec_ty(ScalarTy::Uint, n);
@@ -7563,11 +8015,20 @@ impl<'a> Compiler<'a> {
                 Ok(Val { id, ty: rt })
             }
             "firstbitlow" | "firstbithigh" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
                 let x = self.emit_expr(&args[0])?;
                 let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
                 let is_i = x.ty.scalar_kind() == Some(ScalarTy::Int);
-                let rt = make_vec_ty(if is_i { ScalarTy::Int } else { ScalarTy::Uint }, n);
-                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let op_ty = make_vec_ty(if is_i { ScalarTy::Int } else { ScalarTy::Uint }, n);
+                let out_ty = make_vec_ty(ScalarTy::Uint, n);
+                let xc = self.coerce_val(x, &op_ty, args[0].span)?;
                 let op = if name == "firstbitlow" {
                     GLSL_FIND_I_LSB
                 } else if is_i {
@@ -7575,7 +8036,15 @@ impl<'a> Compiler<'a> {
                 } else {
                     GLSL_FIND_U_MSB
                 };
-                self.emit_glsl(op, rt, &[xc.id])
+                let raw = self.emit_glsl(op, op_ty, &[xc.id])?;
+                if is_i {
+                    let out_spv = self.spv_type(&out_ty, false)?;
+                    let bc = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITCAST, &[out_spv, bc, raw.id]);
+                    Ok(Val { id: bc, ty: out_ty })
+                } else {
+                    Ok(raw)
+                }
             }
             "f16tof32" => {
                 let x = self.emit_expr(&args[0])?;

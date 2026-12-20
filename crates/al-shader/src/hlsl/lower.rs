@@ -4782,6 +4782,7 @@ impl<'a> Lowerer<'a> {
                     self.structs.get(sname).cloned().ok_or_else(|| {
                         self.err(span, "X3000", format!("unknown struct `{sname}`"))
                     })?;
+                let base_v = if comp > 0 { vec4_idx + 1 } else { vec4_idx };
                 let (fields, _) =
                     pack_cbuffer_field_decls(&st.fields, &self.structs, &self.struct_layouts);
                 let mut regs = Vec::new();
@@ -4790,7 +4791,7 @@ impl<'a> Lowerer<'a> {
                         let fv = self.load_from_cb_dyn(
                             sym_id,
                             slot,
-                            vec4_idx + info.vec4_idx,
+                            base_v + info.vec4_idx,
                             info.comp,
                             &info.ty,
                             rel_reg,
@@ -7982,6 +7983,19 @@ impl<'a> Lowerer<'a> {
                     "WaveActiveBallot" => Some(Ty::Vec(ScalarTy::Uint, 4)),
                     "dot4add_u8packed" => Some(Ty::Scalar(ScalarTy::Uint)),
                     "dot4add_i8packed" => Some(Ty::Scalar(ScalarTy::Int)),
+                    "unpack_s8s32" | "unpack_s8s16" => Some(Ty::Vec(ScalarTy::Int, 4)),
+                    "unpack_u8u32" | "unpack_u8u16" => Some(Ty::Vec(ScalarTy::Uint, 4)),
+                    "pack_s8" | "pack_u8" | "pack_clamp_s8" | "pack_clamp_u8" => {
+                        Some(Ty::Scalar(ScalarTy::Uint))
+                    }
+                    "countbits" | "reversebits" | "firstbitlow" | "firstbithigh" => {
+                        args.first().and_then(|a| {
+                            self.infer_expr_ty(a).map(|t| match t {
+                                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, n),
+                                _ => Ty::Scalar(ScalarTy::Uint),
+                            })
+                        })
+                    }
                     "WaveActiveSum"
                     | "WaveActiveProduct"
                     | "WaveActiveMin"
@@ -8197,6 +8211,7 @@ impl<'a> Lowerer<'a> {
 
         let mut arg_vals = Vec::with_capacity(args.len());
         let mut res_bindings: Vec<(String, String)> = Vec::new();
+        let mut cb_bindings: Vec<(String, (usize, Ty))> = Vec::new();
         let mut out_bindings: Vec<(LValue, String)> = Vec::new();
         for (p, a) in func.params.iter().zip(args.iter()) {
             if p.ty.is_handle_resource() {
@@ -8208,6 +8223,13 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
                 if let ExprKind::Ident(arg_name) = &a.kind {
+                    if matches!(p.ty, Ty::ConstantBuffer(_)) {
+                        if let Some(cb_entry) = self.cb_var_map.get(arg_name).cloned() {
+                            self.used_cbs.insert(cb_entry.0);
+                            cb_bindings.push((p.name.clone(), cb_entry));
+                            continue;
+                        }
+                    }
                     let is_dyn_samp = matches!(p.ty, Ty::SamplerState { .. })
                         && self.lookup_var(arg_name).is_some();
                     if !is_dyn_samp {
@@ -8275,6 +8297,12 @@ impl<'a> Lowerer<'a> {
         for (pname, canon_res) in res_bindings {
             self.insert_resource_alias(pname, canon_res);
         }
+        let mut saved_cb_vars: Vec<(String, Option<(usize, Ty)>)> =
+            Vec::with_capacity(cb_bindings.len());
+        for (pname, cb_entry) in cb_bindings {
+            let prev = self.cb_var_map.insert(pname.clone(), cb_entry);
+            saved_cb_vars.push((pname, prev));
+        }
         for (name, val) in arg_vals {
             self.insert_var(name, val);
         }
@@ -8286,10 +8314,18 @@ impl<'a> Lowerer<'a> {
             this_struct: None,
             this_is_const: false,
         });
-        self.lower_stmt_list(&func.body)?;
+        let lower_res = self.lower_stmt_list(&func.body);
         let ctx = self.inline_stack.pop().unwrap();
+        for (pname, prev) in saved_cb_vars.into_iter().rev() {
+            if let Some(entry) = prev {
+                self.cb_var_map.insert(pname, entry);
+            } else {
+                self.cb_var_map.remove(&pname);
+            }
+        }
+        lower_res?;
 
-        // Copy out/inout parameters back before popping scope
+        // Store out/inout parameters back before popping scope
         for (lv, pname) in out_bindings {
             if let Some(pval) = self.lookup_var(&pname).cloned() {
                 self.write_lvalue(lv, &pval, span)?;
@@ -8373,6 +8409,7 @@ impl<'a> Lowerer<'a> {
 
         let mut arg_vals = Vec::with_capacity(args.len());
         let mut res_bindings: Vec<(String, String)> = Vec::new();
+        let mut cb_bindings: Vec<(String, (usize, Ty))> = Vec::new();
         let mut out_bindings: Vec<(LValue, String)> = Vec::new();
         for (p, a) in func.params.iter().zip(args.iter()) {
             if p.ty.is_handle_resource() {
@@ -8387,6 +8424,13 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
                 if let ExprKind::Ident(arg_name) = &a.kind {
+                    if matches!(p.ty, Ty::ConstantBuffer(_)) {
+                        if let Some(cb_entry) = self.cb_var_map.get(arg_name).cloned() {
+                            self.used_cbs.insert(cb_entry.0);
+                            cb_bindings.push((p.name.clone(), cb_entry));
+                            continue;
+                        }
+                    }
                     let is_dyn_samp = matches!(p.ty, Ty::SamplerState { .. })
                         && self.lookup_var(arg_name).is_some();
                     if !is_dyn_samp {
@@ -8458,6 +8502,12 @@ impl<'a> Lowerer<'a> {
         for (pname, canon_res) in res_bindings {
             self.insert_resource_alias(pname, canon_res);
         }
+        let mut saved_cb_vars: Vec<(String, Option<(usize, Ty)>)> =
+            Vec::with_capacity(cb_bindings.len());
+        for (pname, cb_entry) in cb_bindings {
+            let prev = self.cb_var_map.insert(pname.clone(), cb_entry);
+            saved_cb_vars.push((pname, prev));
+        }
         if let Some(ref tv) = this_val_opt {
             self.insert_var("this".to_owned(), tv.clone());
         }
@@ -8480,8 +8530,16 @@ impl<'a> Lowerer<'a> {
             },
             this_is_const: func.is_const_method,
         });
-        self.lower_stmt_list(&func.body)?;
+        let lower_res = self.lower_stmt_list(&func.body);
         let ctx = self.inline_stack.pop().unwrap();
+        for (pname, prev) in saved_cb_vars.into_iter().rev() {
+            if let Some(entry) = prev {
+                self.cb_var_map.insert(pname, entry);
+            } else {
+                self.cb_var_map.remove(&pname);
+            }
+        }
+        lower_res?;
 
         for (lv, pname) in out_bindings {
             if let Some(pval) = self.scopes[this_scope_idx].get(&pname).cloned() {

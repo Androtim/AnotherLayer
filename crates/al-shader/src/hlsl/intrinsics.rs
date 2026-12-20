@@ -1677,6 +1677,219 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        "unpack_s8s32" | "unpack_s8s16" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let a_raw = l.eval_expr(&args[0])?;
+            let a = l.cast_val(&a_raw, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+            l.free_val(&a_raw);
+            let dst = l.alloc_temp();
+            let tmp = l.alloc_temp();
+            for lane in 0u32..4u32 {
+                let left = (3 - lane) * 8;
+                let wmask = 1u8 << lane;
+                if left == 0 {
+                    l.sm5.emit_body(
+                        OP_ISHR,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, wmask),
+                            Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(24),
+                        ],
+                    );
+                } else {
+                    l.sm5.emit_body(
+                        OP_ISHL,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(tmp, 0x1),
+                            Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(left),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_ISHR,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, wmask),
+                            Op::src_r(tmp, [0, 0, 0, 0]),
+                            Op::imm1(24),
+                        ],
+                    );
+                }
+            }
+            l.free_regs(&[tmp]);
+            l.free_val(&a);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Int, 4),
+                regs: vec![dst],
+            })
+        }
+        "unpack_u8u32" | "unpack_u8u16" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let a_raw = l.eval_expr(&args[0])?;
+            let a = l.cast_val(&a_raw, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+            l.free_val(&a_raw);
+            let dst = l.alloc_temp();
+            let tmp = l.alloc_temp();
+            for lane in 0u32..4u32 {
+                let shift = lane * 8;
+                let wmask = 1u8 << lane;
+                if shift == 0 {
+                    l.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, wmask),
+                            Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(0xFF),
+                        ],
+                    );
+                } else {
+                    l.sm5.emit_body(
+                        OP_USHR,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(tmp, 0x1),
+                            Op::src_r(a.regs[0], [0, 0, 0, 0]),
+                            Op::imm1(shift),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, wmask),
+                            Op::src_r(tmp, [0, 0, 0, 0]),
+                            Op::imm1(0xFF),
+                        ],
+                    );
+                }
+            }
+            l.free_regs(&[tmp]);
+            l.free_val(&a);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Uint, 4),
+                regs: vec![dst],
+            })
+        }
+        "pack_s8" | "pack_u8" | "pack_clamp_s8" | "pack_clamp_u8" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let v_raw = l.eval_expr(&args[0])?;
+            let v = l.cast_val(&v_raw, &Ty::Vec(ScalarTy::Int, 4), args[0].span)?;
+            l.free_val(&v_raw);
+            let bytes = l.alloc_temp();
+            let tmp = l.alloc_temp();
+            match name {
+                "pack_clamp_s8" => {
+                    l.sm5.emit_body(
+                        OP_IMAX,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(tmp, 0xF),
+                            Op::src_r(v.regs[0], [0, 1, 2, 3]),
+                            Op::imm1((-128i32) as u32),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_IMIN,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(tmp, 0xF),
+                            Op::src_r(tmp, [0, 1, 2, 3]),
+                            Op::imm1(127),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(bytes, 0xF),
+                            Op::src_r(tmp, [0, 1, 2, 3]),
+                            Op::imm1(0xFF),
+                        ],
+                    );
+                }
+                "pack_clamp_u8" => {
+                    l.sm5.emit_body(
+                        OP_IMAX,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(tmp, 0xF),
+                            Op::src_r(v.regs[0], [0, 1, 2, 3]),
+                            Op::imm1(0),
+                        ],
+                    );
+                    l.sm5.emit_body(
+                        OP_IMIN,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(bytes, 0xF),
+                            Op::src_r(tmp, [0, 1, 2, 3]),
+                            Op::imm1(255),
+                        ],
+                    );
+                }
+                _ => {
+                    l.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(bytes, 0xF),
+                            Op::src_r(v.regs[0], [0, 1, 2, 3]),
+                            Op::imm1(0xFF),
+                        ],
+                    );
+                }
+            }
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(bytes, [0, 0, 0, 0])],
+            );
+            for lane in 1u8..4u8 {
+                l.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, 0x1),
+                        Op::src_r(bytes, [lane, lane, lane, lane]),
+                        Op::imm1(u32::from(lane) * 8),
+                    ],
+                );
+                l.sm5.emit_body(
+                    OP_OR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        Op::src_r(dst, [0, 0, 0, 0]),
+                        Op::src_r(tmp, [0, 0, 0, 0]),
+                    ],
+                );
+            }
+            l.free_regs(&[bytes, tmp]);
+            l.free_val(&v);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Uint),
+                regs: vec![dst],
+            })
+        }
         "WaveGetLaneCount"
         | "WaveGetLaneIndex"
         | "WaveIsFirstLane"

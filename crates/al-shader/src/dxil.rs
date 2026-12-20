@@ -8987,8 +8987,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 let prim_mode = match out_prim {
                     1 => Some(EXEC_MODE_POINT_MODE),
                     2 => None,
-                    4 => Some(EXEC_MODE_VERTEX_ORDER_CCW),
-                    _ => Some(EXEC_MODE_VERTEX_ORDER_CW),
+                    4 if ds.domain != 1 => Some(EXEC_MODE_VERTEX_ORDER_CCW),
+                    _ if ds.domain != 1 => Some(EXEC_MODE_VERTEX_ORDER_CW),
+                    _ => None,
                 };
                 if let Some(pm) = prim_mode {
                     SpvEmitter::inst(&mut self.spv.exec_modes, OP_EXECUTION_MODE, &[main_id, pm]);
@@ -16005,7 +16006,8 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                         self.bitcast_to(spv_ty, f, self.t_f32)
                     } else {
-                        self.const_f32_global(0)
+                        let z = self.const_f32_global(0);
+                        self.bitcast_to(spv_ty, z, self.t_f32)
                     };
                     self.val_map.insert(
                         rid,
@@ -16025,7 +16027,8 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, v_inv]);
                         self.bitcast_to(spv_ty, u, self.t_u32)
                     } else {
-                        self.const_u32(0)
+                        let z = self.const_u32(0);
+                        self.bitcast_to(spv_ty, z, self.t_u32)
                     };
                     self.val_map.insert(
                         rid,
@@ -16091,7 +16094,11 @@ impl<'a> DxilSpirvCtx<'a> {
                         &[self.t_u32, cp_idx, self.glsl_id, GLSL_U_MIN, cp_raw, max_cp],
                     );
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
-                    let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
+                    let sig = if self.module.stage == ShaderStage::Hull {
+                        self.module.outputs.iter().find(|s| s.sig_id == sig_id)
+                    } else {
+                        self.module.inputs.iter().find(|s| s.sig_id == sig_id)
+                    };
                     let is_pos = sig.is_some_and(|s| {
                         s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
                     });
@@ -16113,7 +16120,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                 SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                                 self.bitcast_to(spv_ty, f, self.t_f32)
                             } else {
-                                self.const_f32_global(0)
+                                let z = self.const_f32_global(0);
+                                self.bitcast_to(spv_ty, z, self.t_f32)
                             }
                         } else if let Some(&ov) = self.out_loc_vars.get(&loc) {
                             let ep = self.spv.alloc();
@@ -16126,7 +16134,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                             self.bitcast_to(spv_ty, f, self.t_f32)
                         } else {
-                            self.const_f32_global(0)
+                            let z = self.const_f32_global(0);
+                            self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     } else {
                         let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
@@ -16143,7 +16152,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                 SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                                 self.bitcast_to(spv_ty, f, self.t_f32)
                             } else {
-                                self.const_f32_global(0)
+                                let z = self.const_f32_global(0);
+                                self.bitcast_to(spv_ty, z, self.t_f32)
                             }
                         } else if let Some(&iv) = self.in_loc_vars.get(&loc) {
                             let ep = self.spv.alloc();
@@ -16156,7 +16166,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                             self.bitcast_to(spv_ty, f, self.t_f32)
                         } else {
-                            self.const_f32_global(0)
+                            let z = self.const_f32_global(0);
+                            self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     };
                     self.val_map.insert(
@@ -16208,7 +16219,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                             self.bitcast_to(spv_ty, f, self.t_f32)
                         } else {
-                            self.const_f32_global(0)
+                            let z = self.const_f32_global(0);
+                            self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     } else if is_inner {
                         if let Some(v_i) = self.tess_level_inner_var {
@@ -16223,7 +16235,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                             self.bitcast_to(spv_ty, f, self.t_f32)
                         } else {
-                            self.const_f32_global(0)
+                            let z = self.const_f32_global(0);
+                            self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     } else {
                         let loc = sig.map_or(sig_id, |s| s.start_row.saturating_add(row));
@@ -16240,7 +16253,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
                             self.bitcast_to(spv_ty, f, self.t_f32)
                         } else {
-                            self.const_f32_global(0)
+                            let z = self.const_f32_global(0);
+                            self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     };
                     self.val_map.insert(
@@ -16317,47 +16331,56 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.body_ops += 1;
             }
             DXOP_EMIT_STREAM => {
-                let stream_id = args
-                    .get(1)
-                    .and_then(|&a| self.resolve_const_u32(a, func_values))
-                    .unwrap_or(0);
-                self.flush_output_shadows();
-                if self.gs_use_streams {
-                    let stream_c = self.const_u32(stream_id);
-                    SpvEmitter::inst(&mut self.spv.body, OP_EMIT_STREAM_VERTEX, &[stream_c]);
-                } else {
-                    SpvEmitter::inst(&mut self.spv.body, OP_EMIT_VERTEX, &[]);
+                if self.module.stage == ShaderStage::Geometry {
+                    let stream_id = args
+                        .get(1)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0)
+                        .min(3);
+                    self.flush_output_shadows();
+                    if self.gs_use_streams {
+                        let stream_c = self.const_u32(stream_id);
+                        SpvEmitter::inst(&mut self.spv.body, OP_EMIT_STREAM_VERTEX, &[stream_c]);
+                    } else {
+                        SpvEmitter::inst(&mut self.spv.body, OP_EMIT_VERTEX, &[]);
+                    }
+                    self.body_ops += 1;
                 }
-                self.body_ops += 1;
             }
             DXOP_CUT_STREAM => {
-                let stream_id = args
-                    .get(1)
-                    .and_then(|&a| self.resolve_const_u32(a, func_values))
-                    .unwrap_or(0);
-                if self.gs_use_streams {
-                    let stream_c = self.const_u32(stream_id);
-                    SpvEmitter::inst(&mut self.spv.body, OP_END_STREAM_PRIMITIVE, &[stream_c]);
-                } else {
-                    SpvEmitter::inst(&mut self.spv.body, OP_END_PRIMITIVE, &[]);
+                if self.module.stage == ShaderStage::Geometry {
+                    let stream_id = args
+                        .get(1)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0)
+                        .min(3);
+                    if self.gs_use_streams {
+                        let stream_c = self.const_u32(stream_id);
+                        SpvEmitter::inst(&mut self.spv.body, OP_END_STREAM_PRIMITIVE, &[stream_c]);
+                    } else {
+                        SpvEmitter::inst(&mut self.spv.body, OP_END_PRIMITIVE, &[]);
+                    }
+                    self.body_ops += 1;
                 }
-                self.body_ops += 1;
             }
             DXOP_EMIT_THEN_CUT_STREAM => {
-                let stream_id = args
-                    .get(1)
-                    .and_then(|&a| self.resolve_const_u32(a, func_values))
-                    .unwrap_or(0);
-                self.flush_output_shadows();
-                if self.gs_use_streams {
-                    let stream_c = self.const_u32(stream_id);
-                    SpvEmitter::inst(&mut self.spv.body, OP_EMIT_STREAM_VERTEX, &[stream_c]);
-                    SpvEmitter::inst(&mut self.spv.body, OP_END_STREAM_PRIMITIVE, &[stream_c]);
-                } else {
-                    SpvEmitter::inst(&mut self.spv.body, OP_EMIT_VERTEX, &[]);
-                    SpvEmitter::inst(&mut self.spv.body, OP_END_PRIMITIVE, &[]);
+                if self.module.stage == ShaderStage::Geometry {
+                    let stream_id = args
+                        .get(1)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0)
+                        .min(3);
+                    self.flush_output_shadows();
+                    if self.gs_use_streams {
+                        let stream_c = self.const_u32(stream_id);
+                        SpvEmitter::inst(&mut self.spv.body, OP_EMIT_STREAM_VERTEX, &[stream_c]);
+                        SpvEmitter::inst(&mut self.spv.body, OP_END_STREAM_PRIMITIVE, &[stream_c]);
+                    } else {
+                        SpvEmitter::inst(&mut self.spv.body, OP_EMIT_VERTEX, &[]);
+                        SpvEmitter::inst(&mut self.spv.body, OP_END_PRIMITIVE, &[]);
+                    }
+                    self.body_ops += 1;
                 }
-                self.body_ops += 1;
             }
             DXOP_DISCARD => {
                 let (cond, _) = self.resolve_val_scalar(

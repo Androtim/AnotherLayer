@@ -2300,4 +2300,848 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
             );
         }
     }
+
+    fn iter_spv_words(words: &[u32]) -> Vec<(u16, &[u32])> {
+        let mut out = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = (words[i] & 0xFFFF) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            out.push((op, &words[i + 1..i + wc]));
+            i += wc;
+        }
+        out
+    }
+
+    fn rel(cur: usize, target: usize) -> u64 {
+        (cur - target) as u64
+    }
+
+    fn emit_call(
+        w: &mut BitcodeWriter,
+        cur: &mut usize,
+        has_ret: bool,
+        callee: usize,
+        args: &[usize],
+    ) -> usize {
+        let mut ops = vec![0u64, 0, rel(*cur, callee)];
+        for &a in args {
+            ops.push(rel(*cur, a));
+        }
+        w.write_unabbrev(4, FUNC_CODE_INST_CALL, &ops);
+        let id = *cur;
+        if has_ret {
+            *cur += 1;
+        }
+        id
+    }
+
+    fn validate_all_opt_tiers(spv: &[u32], label: &str) -> Vec<u32> {
+        crate::spirv::validate_spirv(spv)
+            .unwrap_or_else(|e| panic!("{label} pre-opt invalid SPIR-V: {e}"));
+        let opt1 = crate::spv_opt::optimize_spirv(spv.to_vec())
+            .unwrap_or_else(|e| panic!("{label} optimize_spirv pass 1 failed: {e}"));
+        crate::spirv::validate_spirv(&opt1)
+            .unwrap_or_else(|e| panic!("{label} post-opt invalid SPIR-V: {e}"));
+        let opt2 = crate::spv_opt::optimize_spirv(opt1.clone())
+            .unwrap_or_else(|e| panic!("{label} optimize_spirv pass 2 failed: {e}"));
+        crate::spirv::validate_spirv(&opt2)
+            .unwrap_or_else(|e| panic!("{label} double-opt invalid SPIR-V: {e}"));
+        opt1
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sig_md(
+        w: &mut BitcodeWriter,
+        next_md: &mut u64,
+        sig_id_val: u64,
+        sem_name: &str,
+        comp_ty_val: u64,
+        sem_kind_val: u64,
+        idx_zero_val: u64,
+        interp_val: u64,
+        rows_val: u64,
+        cols_val: u64,
+        start_row_val: u64,
+        start_col_val: u64,
+    ) -> u64 {
+        let md_str = *next_md;
+        write_str_rec(w, 4, METADATA_STRING, sem_name);
+        *next_md += 1;
+        let md_idx = *next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, idx_zero_val]);
+        *next_md += 1;
+        let md_idx_node = *next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_idx + 1]);
+        *next_md += 1;
+        let mk_val = |w: &mut BitcodeWriter, next_md: &mut u64, v: u64| -> u64 {
+            let id = *next_md;
+            w.write_unabbrev(4, METADATA_VALUE, &[2, v]);
+            *next_md += 1;
+            id + 1
+        };
+        let m_sid = mk_val(w, next_md, sig_id_val);
+        let m_comp = mk_val(w, next_md, comp_ty_val);
+        let m_kind = mk_val(w, next_md, sem_kind_val);
+        let m_interp = mk_val(w, next_md, interp_val);
+        let m_rows = mk_val(w, next_md, rows_val);
+        let m_cols = mk_val(w, next_md, cols_val);
+        let m_srow = mk_val(w, next_md, start_row_val);
+        let m_scol = mk_val(w, next_md, start_col_val);
+        let md_elem = *next_md;
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[
+                m_sid,
+                md_str + 1,
+                m_comp,
+                m_kind,
+                md_idx_node + 1,
+                m_interp,
+                m_rows,
+                m_cols,
+                m_srow,
+                m_scol,
+            ],
+        );
+        *next_md += 1;
+        md_elem + 1
+    }
+
+    fn build_gs65_multistream_dxbc() -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[9]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 4: void ()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2]); // 5: i32 (i32)
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 1]); // 6: storeOutput.f32
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2]); // 7: emitStream/cutStream/emitThenCutStream
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 2, 2, 3, 2]); // 8: loadInput.f32
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 0, 0]); // 0: main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 1, 0]); // 1: gsInstanceID
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 2: loadInput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 3: storeOutput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 4: emitStream
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 5: cutStream
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 6: emitThenCutStream
+
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, name) in [
+            (0u64, "main"),
+            (1, "dx.op.gsInstanceID"),
+            (2, "dx.op.loadInput.f32"),
+            (3, "dx.op.storeOutput.f32"),
+            (4, "dx.op.emitStream"),
+            (5, "dx.op.cutStream"),
+            (6, "dx.op.emitThenCutStream"),
+        ] {
+            let mut ops = vec![id];
+            ops.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, 1, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 7: 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 8: 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 9: 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 10: 3
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 11: 4
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 12: 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 13: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 14: 9 (f32 comp ty)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 15: 3 (SemanticKind Position)
+        w.end_subblock(4, cb);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        let mut next_md = 0u64;
+        let md_stage = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "gs");
+        next_md += 1;
+        let md_maj = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // 6
+        next_md += 1;
+        let md_min = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 5
+        next_md += 1;
+        let md_sm = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_stage + 1, md_maj + 1, md_min + 1]);
+        next_md += 1;
+        let md_ep_name = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "main");
+        next_md += 1;
+        let md_ep_fn = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[4, 0]);
+        next_md += 1;
+
+        let in_pos = emit_sig_md(&mut w, &mut next_md, 7, "SV_Position", 14, 15, 7, 7, 8, 11, 7, 7);
+        let out_pos = emit_sig_md(&mut w, &mut next_md, 7, "SV_Position", 14, 15, 7, 7, 8, 11, 7, 7);
+        let md_in_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[in_pos]);
+        next_md += 1;
+        let md_out_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[out_pos]);
+        next_md += 1;
+        let md_sigs = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_in_list + 1, md_out_list + 1, 0]);
+        next_md += 1;
+
+        // GS state: tag=1, !{inputPrimitive=3(tri), maxVertexCount=6, activeStreamMask=3, outputTopology=1(points), instanceCount=2}
+        let mk_md_i = |w: &mut BitcodeWriter, next_md: &mut u64, val_id: u64| -> u64 {
+            let id = *next_md;
+            w.write_unabbrev(4, METADATA_VALUE, &[2, val_id]);
+            *next_md += 1;
+            id + 1
+        };
+        let gs_tag = mk_md_i(&mut w, &mut next_md, 8); // tag 1
+        let gs_in_p = mk_md_i(&mut w, &mut next_md, 10); // 3 (triangle)
+        let gs_maxv = mk_md_i(&mut w, &mut next_md, 13); // 6
+        let gs_mask = mk_md_i(&mut w, &mut next_md, 10); // 3 (streams 0 and 1)
+        let gs_topo = mk_md_i(&mut w, &mut next_md, 8); // 1 (points)
+        let gs_inst = mk_md_i(&mut w, &mut next_md, 9); // 2
+        let md_gs_state = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[gs_in_p, gs_maxv, gs_mask, gs_topo, gs_inst]);
+        next_md += 1;
+        let md_props = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[gs_tag, md_gs_state + 1]);
+        next_md += 1;
+        let md_ep = next_md;
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[md_ep_fn + 1, md_ep_name + 1, md_sigs + 1, 0, md_props + 1],
+        );
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_sm]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_ep]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        let c_op_gsid = 16usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_GS_INSTANCE_ID))]);
+        let c_op_li = 17usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_LOAD_INPUT))]);
+        let c_op_so = 18usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_OUTPUT))]);
+        let c_op_es = 19usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_EMIT_STREAM))]);
+        let c_op_cs = 20usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_CUT_STREAM))]);
+        let c_op_etc = 21usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_EMIT_THEN_CUT_STREAM))]);
+        let c_i0 = 22usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        let c_i1 = 23usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        let c_c0 = 24usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        let c_f1 = 25usize;
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(1.0f32.to_bits())]);
+        w.end_subblock(4, fcb);
+
+        let mut cur = 26usize;
+        let _gsid = emit_call(&mut w, &mut cur, true, 1, &[c_op_gsid]);
+        let pos_x = emit_call(&mut w, &mut cur, true, 2, &[c_op_li, c_i0, c_i0, c_c0, c_i0]);
+        let _ = emit_call(&mut w, &mut cur, false, 3, &[c_op_so, c_i0, c_i0, c_c0, pos_x]);
+        let _ = emit_call(&mut w, &mut cur, false, 4, &[c_op_es, c_i0]);
+        let _ = emit_call(&mut w, &mut cur, false, 5, &[c_op_cs, c_i0]);
+        let _ = emit_call(&mut w, &mut cur, false, 3, &[c_op_so, c_i0, c_i0, c_c0, c_f1]);
+        let _ = emit_call(&mut w, &mut cur, false, 6, &[c_op_etc, c_i1]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let bitcode = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Geometry, 6, 5, &bitcode);
+        crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+    }
+
+    fn build_hs65_binary_dxbc(domain: u32, cp_count: u32) -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[9]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 4: void ()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 2, 2]); // 5: outputControlPointID
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 2, 2, 3, 2]); // 6: loadInput / loadOutputControlPoint
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 1]); // 7: storeOutput / storePatchConstant
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 1]); // 8: unused alias
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 0, 0]); // 0: main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 0, 0]); // 1: patch_const
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 1, 0]); // 2: outputControlPointID
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 3: loadInput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 4: storeOutput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 5: loadOutputControlPoint.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 6: storePatchConstant.f32
+
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, name) in [
+            (0u64, "main"),
+            (1, "patch_const"),
+            (2, "dx.op.outputControlPointID"),
+            (3, "dx.op.loadInput.f32"),
+            (4, "dx.op.storeOutput.f32"),
+            (5, "dx.op.loadOutputControlPoint.f32"),
+            (6, "dx.op.storePatchConstant.f32"),
+        ] {
+            let mut ops = vec![id];
+            ops.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, 1, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 7: 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 8: 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 9: 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 10: 3
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 11: 4
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 12: 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 13: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 14: 9 (f32)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(25)]); // 15: 25 (TessFactor)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(26)]); // 16: 26 (InsideTessFactor)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(domain))]); // 17: domain
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(cp_count))]); // 18: cp_count
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(64.0f32.to_bits())]); // 19: maxTess
+        w.end_subblock(4, cb);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        let mut next_md = 0u64;
+        let md_stage = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "hs");
+        next_md += 1;
+        let md_maj = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // 6
+        next_md += 1;
+        let md_min = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 5
+        next_md += 1;
+        let md_sm = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_stage + 1, md_maj + 1, md_min + 1]);
+        next_md += 1;
+        let md_ep_name = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "main");
+        next_md += 1;
+        let md_ep_fn = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[4, 0]);
+        next_md += 1;
+
+        // Deliberately use distinct sig_id=0 (start_row=0) in inputs and sig_id=1 (start_row=1) in outputs
+        // so loadOutputControlPoint(sig_id=1) verifies lookup targets `self.module.outputs`.
+        let in_pos = emit_sig_md(&mut w, &mut next_md, 7, "SV_Position", 14, 10, 7, 7, 8, 11, 7, 7);
+        let out_pos = emit_sig_md(&mut w, &mut next_md, 7, "SV_Position", 14, 10, 7, 7, 8, 11, 7, 7);
+        let out_tc = emit_sig_md(&mut w, &mut next_md, 8, "TEXCOORD", 14, 7, 7, 7, 8, 11, 8, 7);
+        let pc_outer = emit_sig_md(&mut w, &mut next_md, 7, "SV_TessFactor", 14, 15, 7, 7, 8, 8, 7, 7);
+        let pc_inner = emit_sig_md(&mut w, &mut next_md, 8, "SV_InsideTessFactor", 14, 16, 7, 7, 8, 8, 8, 7);
+        let pc_custom = emit_sig_md(&mut w, &mut next_md, 9, "PATCHDATA", 14, 7, 7, 7, 8, 11, 9, 7);
+
+        let md_in_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[in_pos]);
+        next_md += 1;
+        let md_out_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[out_pos, out_tc]);
+        next_md += 1;
+        let md_pc_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[pc_outer, pc_inner, pc_custom]);
+        next_md += 1;
+        let md_sigs = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_in_list + 1, md_out_list + 1, md_pc_list + 1]);
+        next_md += 1;
+
+        let mk_md_i = |w: &mut BitcodeWriter, next_md: &mut u64, val_id: u64| -> u64 {
+            let id = *next_md;
+            w.write_unabbrev(4, METADATA_VALUE, &[2, val_id]);
+            *next_md += 1;
+            id + 1
+        };
+        let md_pcf_fn = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[4, 1]);
+        next_md += 1;
+        let hs_tag = mk_md_i(&mut w, &mut next_md, 10); // tag 3
+        let hs_in_cp = mk_md_i(&mut w, &mut next_md, 18);
+        let hs_out_cp = mk_md_i(&mut w, &mut next_md, 18);
+        let hs_dom = mk_md_i(&mut w, &mut next_md, 17);
+        let hs_part = mk_md_i(&mut w, &mut next_md, 8); // integer (equal)
+        let hs_prim = mk_md_i(&mut w, &mut next_md, if domain == 1 { 9 } else { 10 });
+        let md_max_t = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 19]);
+        next_md += 1;
+        let md_hs_state = next_md;
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[md_pcf_fn + 1, hs_in_cp, hs_out_cp, hs_dom, hs_part, hs_prim, md_max_t + 1],
+        );
+        next_md += 1;
+        let md_props = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[hs_tag, md_hs_state + 1]);
+        next_md += 1;
+        let md_ep = next_md;
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[md_ep_fn + 1, md_ep_name + 1, md_sigs + 1, 0, md_props + 1],
+        );
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_sm]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_ep]);
+        w.end_subblock(4, mdb);
+
+        // Function 0: hs main
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        let c_op_cpid = 20usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_OUTPUT_CONTROL_POINT_ID))]);
+        let c_op_li = 21usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_LOAD_INPUT))]);
+        let c_op_so = 22usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_OUTPUT))]);
+        let c_i0 = 23usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        let c_i1 = 24usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        let c_c0 = 25usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        w.end_subblock(4, fcb);
+        let mut cur = 26usize;
+        let cp = emit_call(&mut w, &mut cur, true, 2, &[c_op_cpid]);
+        let px = emit_call(&mut w, &mut cur, true, 3, &[c_op_li, c_i0, c_i0, c_c0, cp]);
+        let _ = emit_call(&mut w, &mut cur, false, 4, &[c_op_so, c_i0, c_i0, c_c0, px]);
+        let _ = emit_call(&mut w, &mut cur, false, 4, &[c_op_so, c_i1, c_i0, c_c0, px]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+
+        // Function 1: patch constant function
+        let pfb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let pfcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        let p_op_locp = 20usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_LOAD_OUTPUT_CONTROL_POINT))]);
+        let p_op_spc = 21usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_PATCH_CONSTANT))]);
+        let p_i0 = 22usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        let p_i1 = 23usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+        let p_i2 = 24usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        let p_c0 = 25usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        let p_f4 = 26usize;
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(4.0f32.to_bits())]);
+        let p_f2 = 27usize;
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(2.0f32.to_bits())]);
+        w.end_subblock(4, pfcb);
+        let mut pcur = 28usize;
+        let out_cp_tc = emit_call(&mut w, &mut pcur, true, 5, &[p_op_locp, p_i1, p_i0, p_c0, p_i0]);
+        let _ = emit_call(&mut w, &mut pcur, false, 6, &[p_op_spc, p_i0, p_i0, p_c0, p_f4]);
+        let _ = emit_call(&mut w, &mut pcur, false, 6, &[p_op_spc, p_i1, p_i0, p_c0, p_f2]);
+        let _ = emit_call(&mut w, &mut pcur, false, 6, &[p_op_spc, p_i2, p_i0, p_c0, out_cp_tc]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, pfb);
+
+        w.end_subblock(2, mb);
+
+        let bitcode = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Hull, 6, 5, &bitcode);
+        crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+    }
+
+    fn build_ds65_binary_dxbc(domain: u32, cp_count: u32) -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[9]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[8]); // 3
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 4: void ()
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 3]); // 5: domainLocation.f32
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 2, 2, 3, 2]); // 6: loadOutputControlPoint
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 1, 2, 2, 2, 3]); // 7: loadPatchConstant
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 3, 1]); // 8: storeOutput.f32
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[4, 0, 0, 0]); // 0: main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 1, 0]); // 1: domainLocation.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 2: loadOutputControlPoint.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 3: loadPatchConstant.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 4: storeOutput.f32
+
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, name) in [
+            (0u64, "main"),
+            (1, "dx.op.domainLocation.f32"),
+            (2, "dx.op.loadOutputControlPoint.f32"),
+            (3, "dx.op.loadPatchConstant.f32"),
+            (4, "dx.op.storeOutput.f32"),
+        ] {
+            let mut ops = vec![id];
+            ops.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, 1, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 5: 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 6: 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 7: 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 8: 3
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 9: 4
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 10: 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 11: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 12: 9 (f32)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(25)]); // 13: 25 (TessFactor)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(domain))]); // 14
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(cp_count))]); // 15
+        w.end_subblock(4, cb);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        let mut next_md = 0u64;
+        let md_stage = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "ds");
+        next_md += 1;
+        let md_maj = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 11]); // 6
+        next_md += 1;
+        let md_min = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // 5
+        next_md += 1;
+        let md_sm = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_stage + 1, md_maj + 1, md_min + 1]);
+        next_md += 1;
+        let md_ep_name = next_md;
+        write_str_rec(&mut w, 4, METADATA_STRING, "main");
+        next_md += 1;
+        let md_ep_fn = next_md;
+        w.write_unabbrev(4, METADATA_VALUE, &[4, 0]);
+        next_md += 1;
+
+        let in_pos = emit_sig_md(&mut w, &mut next_md, 5, "SV_Position", 12, 8, 5, 5, 6, 9, 5, 5);
+        let out_pos = emit_sig_md(&mut w, &mut next_md, 5, "SV_Position", 12, 8, 5, 5, 6, 9, 5, 5);
+        let pc_outer = emit_sig_md(&mut w, &mut next_md, 5, "SV_TessFactor", 12, 13, 5, 5, 6, 6, 5, 5);
+        let pc_custom = emit_sig_md(&mut w, &mut next_md, 6, "PATCHDATA", 12, 5, 5, 5, 6, 9, 6, 5);
+
+        let md_in_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[in_pos]);
+        next_md += 1;
+        let md_out_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[out_pos]);
+        next_md += 1;
+        let md_pc_list = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[pc_outer, pc_custom]);
+        next_md += 1;
+        let md_sigs = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[md_in_list + 1, md_out_list + 1, md_pc_list + 1]);
+        next_md += 1;
+
+        let mk_md_i = |w: &mut BitcodeWriter, next_md: &mut u64, val_id: u64| -> u64 {
+            let id = *next_md;
+            w.write_unabbrev(4, METADATA_VALUE, &[2, val_id]);
+            *next_md += 1;
+            id + 1
+        };
+        let ds_tag = mk_md_i(&mut w, &mut next_md, 7); // tag 2
+        let ds_dom = mk_md_i(&mut w, &mut next_md, 14);
+        let ds_cp = mk_md_i(&mut w, &mut next_md, 15);
+        let md_ds_state = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[ds_dom, ds_cp]);
+        next_md += 1;
+        let md_props = next_md;
+        w.write_unabbrev(4, METADATA_NODE, &[ds_tag, md_ds_state + 1]);
+        next_md += 1;
+        let md_ep = next_md;
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[md_ep_fn + 1, md_ep_name + 1, md_sigs + 1, 0, md_props + 1],
+        );
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_sm]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[md_ep]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]);
+        let c_op_dom = 16usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_DOMAIN_LOCATION))]);
+        let c_op_locp = 17usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_LOAD_OUTPUT_CONTROL_POINT))]);
+        let c_op_lpc = 18usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_LOAD_PATCH_CONSTANT))]);
+        let c_op_so = 19usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_OUTPUT))]);
+        let c_i0 = 20usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        let c_i1 = 21usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]);
+        let c_c0 = 22usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]);
+        w.end_subblock(4, fcb);
+
+        let mut cur = 23usize;
+        let dom_u = emit_call(&mut w, &mut cur, true, 1, &[c_op_dom, c_c0]);
+        let cp0 = emit_call(&mut w, &mut cur, true, 2, &[c_op_locp, c_i0, c_i0, c_c0, c_i0]);
+        let pc0 = emit_call(&mut w, &mut cur, true, 3, &[c_op_lpc, c_i1, c_i0, c_c0]);
+        let sum = cur;
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, dom_u), rel(cur, cp0), 0]); // fadd
+        cur += 1;
+        let sum2 = cur;
+        w.write_unabbrev(4, FUNC_CODE_INST_BINOP, &[rel(cur, sum), rel(cur, pc0), 0]); // fadd
+        cur += 1;
+        let _ = emit_call(&mut w, &mut cur, false, 4, &[c_op_so, c_i0, c_i0, c_c0, sum2]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let bitcode = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Domain, 6, 5, &bitcode);
+        crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+    }
+
+    fn build_cs65_gs_stream_guard_dxbc() -> Vec<u8> {
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[4]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 1
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 2
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 1, 1]); // 3
+        w.end_subblock(4, tb);
+
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[2, 0, 0, 0]); // 0: main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[3, 0, 1, 0]); // 1: emitStream
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[3, 0, 1, 0]); // 2: cutStream
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[3, 0, 1, 0]); // 3: emitThenCutStream
+
+        let vst = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (id, name) in [
+            (0u64, "main"),
+            (1, "dx.op.emitStream"),
+            (2, "dx.op.cutStream"),
+            (3, "dx.op.emitThenCutStream"),
+        ] {
+            let mut ops = vec![id];
+            ops.extend(name.bytes().map(u64::from));
+            w.write_unabbrev(4, 1, &ops);
+        }
+        w.end_subblock(4, vst);
+
+        let cb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 4
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(4)]); // 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 7
+        w.end_subblock(4, cb);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "cs"); // 0
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 4]); // 1: 6
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 5]); // 2: 5
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // 3: sm
+        write_str_rec(&mut w, 4, METADATA_STRING, "main"); // 4
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 0]); // 5: fn main
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 6]); // 6: tag 4
+        w.write_unabbrev(4, METADATA_VALUE, &[1, 7]); // 7: 1
+        w.write_unabbrev(4, METADATA_NODE, &[8, 8, 8]); // 8: {1,1,1}
+        w.write_unabbrev(4, METADATA_NODE, &[7, 9]); // 9: props
+        w.write_unabbrev(4, METADATA_NODE, &[6, 5, 0, 0, 10]); // 10: ep
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[10]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]);
+        let c_op_es = 8usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_EMIT_STREAM))]);
+        let c_op_cs = 9usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_CUT_STREAM))]);
+        let c_op_etc = 10usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_EMIT_THEN_CUT_STREAM))]);
+        let c_i1 = 11usize;
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]);
+        w.end_subblock(4, fcb);
+
+        let mut cur = 12usize;
+        let _ = emit_call(&mut w, &mut cur, false, 1, &[c_op_es, c_i1]);
+        let _ = emit_call(&mut w, &mut cur, false, 2, &[c_op_cs, c_i1]);
+        let _ = emit_call(&mut w, &mut cur, false, 3, &[c_op_etc, c_i1]);
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+
+        let bitcode = w.finish();
+        let dxil_chunk = wrap_bitcode_as_dxil_chunk(DxbcProgramStage::Compute, 6, 5, &bitcode);
+        crate::dxbc::build_dxbc_container(&[(b"DXIL", &dxil_chunk)])
+    }
+
+    #[test]
+    fn entry426_binary_dxil_gs65_hs65_ds65_parity() {
+        // 1. gs_6_5 binary bitcode: multi-stream emit/cut/emitThenCut + gsInstanceID
+        let gs_dxbc = build_gs65_multistream_dxbc();
+        let (gs_compiled, _) = compile_dxil_to_spirv(
+            &gs_dxbc,
+            "entry426_gs65",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile binary gs_6_5 DXIL");
+        let gs_opt = validate_all_opt_tiers(&gs_compiled.spirv.words, "entry426_gs65");
+        let gs_insts = iter_spv_words(&gs_opt);
+        assert!(gs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_GEOMETRY]));
+        assert!(gs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_GEOMETRY_STREAMS]));
+        assert!(!gs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_TESSELLATION]));
+        assert!(gs_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_INVOCATIONS) && ops.get(2) == Some(&2)));
+        assert!(gs_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_OUTPUT_VERTICES) && ops.get(2) == Some(&6)));
+        assert!(gs_insts.iter().any(|&(op, _)| op == OP_EMIT_STREAM_VERTEX));
+        assert!(gs_insts.iter().any(|&(op, _)| op == OP_END_STREAM_PRIMITIVE));
+
+        // 2. hs_6_5 binary bitcode: IsoLines, Triangles, Quads
+        for (domain, cp_count) in [(1u32, 2u32), (2u32, 3u32), (3u32, 4u32)] {
+            let hs_dxbc = build_hs65_binary_dxbc(domain, cp_count);
+            let (hs_compiled, _) = compile_dxil_to_spirv(
+                &hs_dxbc,
+                "entry426_hs65",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("compile binary hs_6_5 domain={domain}: {e}"));
+            let hs_opt = validate_all_opt_tiers(
+                &hs_compiled.spirv.words,
+                &format!("entry426_hs65_d{domain}"),
+            );
+            let hs_insts = iter_spv_words(&hs_opt);
+            assert!(hs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_TESSELLATION]));
+            assert!(!hs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_GEOMETRY]));
+            assert!(hs_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_OUTPUT_VERTICES) && ops.get(2) == Some(&cp_count)));
+            assert!(hs_insts.iter().any(|&(op, _)| op == OP_CONTROL_BARRIER));
+            // Verify loadOutputControlPoint(sig_id=1) in Hull accessed output location 1, not missing input.
+            let has_out_loc1 = hs_insts.iter().any(|&(op, ops)| {
+                op == OP_DECORATE && ops.get(1) == Some(&DEC_LOCATION) && ops.get(2) == Some(&1)
+            });
+            assert!(has_out_loc1, "hs_6_5 must declare output control point location 1");
+        }
+
+        // 3. ds_6_5 binary bitcode: IsoLines, Triangles, Quads
+        for (domain, cp_count) in [(1u32, 2u32), (2u32, 3u32), (3u32, 4u32)] {
+            let ds_dxbc = build_ds65_binary_dxbc(domain, cp_count);
+            let (ds_compiled, _) = compile_dxil_to_spirv(
+                &ds_dxbc,
+                "entry426_ds65",
+                WaveTarget::Wave32,
+                None,
+                (0, 0, 0),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("compile binary ds_6_5 domain={domain}: {e}"));
+            let ds_opt = validate_all_opt_tiers(
+                &ds_compiled.spirv.words,
+                &format!("entry426_ds65_d{domain}"),
+            );
+            let ds_insts = iter_spv_words(&ds_opt);
+            assert!(ds_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_TESSELLATION]));
+            assert!(!ds_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && ops == [CAP_GEOMETRY]));
+            if domain == 1 {
+                assert!(ds_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_ISOLINES)));
+                assert!(!ds_insts.iter().any(|&(op, ops)| {
+                    op == OP_EXECUTION_MODE
+                        && matches!(ops.get(1), Some(&EXEC_MODE_VERTEX_ORDER_CW) | Some(&EXEC_MODE_VERTEX_ORDER_CCW))
+                }), "IsoLines domain shader must not emit VertexOrderCw/VertexOrderCcw");
+            } else if domain == 3 {
+                assert!(ds_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_QUADS)));
+            } else {
+                assert!(ds_insts.iter().any(|&(op, ops)| op == OP_EXECUTION_MODE && ops.get(1) == Some(&EXEC_MODE_TRIANGLES)));
+            }
+        }
+
+        // 4. cs_6_5 negative stage guard: GS stream ops must emit no GS instructions or capabilities.
+        let cs_dxbc = build_cs65_gs_stream_guard_dxbc();
+        let (cs_compiled, _) = compile_dxil_to_spirv(
+            &cs_dxbc,
+            "entry426_cs65_guard",
+            WaveTarget::Wave32,
+            None,
+            (0, 0, 0),
+            None,
+        )
+        .expect("compile binary cs_6_5 stream guard DXIL");
+        let cs_opt = validate_all_opt_tiers(&cs_compiled.spirv.words, "entry426_cs65_guard");
+        let cs_insts = iter_spv_words(&cs_opt);
+        assert!(!cs_insts.iter().any(|&(op, ops)| op == OP_CAPABILITY && matches!(ops.first(), Some(&CAP_GEOMETRY) | Some(&CAP_GEOMETRY_STREAMS))));
+        assert!(!cs_insts.iter().any(|&(op, _)| matches!(op, OP_EMIT_VERTEX | OP_END_PRIMITIVE | OP_EMIT_STREAM_VERTEX | OP_END_STREAM_PRIMITIVE)));
+    }
 }
