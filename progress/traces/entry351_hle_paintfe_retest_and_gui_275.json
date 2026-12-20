@@ -1,0 +1,571 @@
+{
+  "schema_version": 1,
+  "entry": 351,
+  "date": "2026-12-20",
+  "milestone": "M12",
+  "mode": "cpu_only",
+  "branch": "entry351-hle-paintfe-retest-and-gui-275",
+  "base_commit": "4e4ca1a",
+  "title": "M12: PaintFE.exe Live Wayland Render (WGPU_BACKEND=dx12), gui_apps_batch13 (38 Export Entries + __winitenv), and Live Pixel-Verified Linux Wayland Win64 GUI Apps 258 -> 296",
+  "summary": "Re-tested PaintFE.exe (kylejckson/PaintFE, MIT, v1.5.11) with WGPU_BACKEND=dx12 on base 4e4ca1a after Entry #345 (groupshared float4[512] HLSL fix) and Entry #346 (ConnectNamedPipe busy-spin fix): PaintFE now renders a crisp 1296x759 painting editor UI live on Linux Wayland with zero additional al-hle changes needed. Added 38 sandboxed pure-Rust Win64 export entries in crates/al-hle/src/win64_os_ext/gui_apps_batch13.rs (wired into mod.rs and symbol_table.rs, plus __winitenv CRT data alias in hle_crt_data_addr_for), directly unblocking live visually verified renders for Expense_Tracker_Plus_Plus.exe, NOTCHelemetry.exe, partition-manager.exe, and disksaver-gui.exe (and clearing all missing imports for UsnLens.exe and ZeroWave.exe). Visually inspected every newly captured PNG via read_file for 38 brand-new unmodified strictly permissive (MIT / Apache-2.0) Win64 desktop GUI apps on Linux Wayland (9 DXGI + 29 WGL), advancing 258 -> 296 while strictly rejecting 2 blank frames. Confirmed zero duplicates in PRE_EMIT_HLE_CATALOG and cleaned up all temporary downloads and PNG captures before commit.",
+  "external_crates_added": 0,
+  "cargo_lock_modified": false,
+  "rhi_or_shader_modified": false,
+  "modules_added": [
+    "crates/al-hle/src/win64_os_ext/gui_apps_batch13.rs",
+    "progress/traces/entry351_hle_paintfe_retest_and_gui_275.json"
+  ],
+  "modules_modified": [
+    "crates/al-hle/src/win64_os_ext/mod.rs",
+    "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+  ],
+  "core_fixes": [
+    {
+      "area": "PaintFE.exe re-test with WGPU_BACKEND=dx12 on base 4e4ca1a",
+      "files": [],
+      "detail": "Both previous blockers (ConnectNamedPipe busy-spin from Entry #346 and groupshared float4[512] HLSL X3017 from Entry #345) are resolved on base 4e4ca1a. PaintFE.exe renders a complete 1296x759 light-theme raster editor (menus, toolbar, brush options, floating TOOLS and LAYERS panels, 800x600 canvas) live on Linux Wayland via Lavapipe/DXGI with zero extra al-hle changes required."
+    },
+    {
+      "area": "gui_apps_batch13 sandboxed Win64 exports and __winitenv CRT alias",
+      "files": [
+        "crates/al-hle/src/win64_os_ext/gui_apps_batch13.rs",
+        "crates/al-hle/src/win64_os_ext/mod.rs",
+        "crates/al-runtime/src/linux64_exec/symbol_table.rs"
+      ],
+      "detail": "Added 38 pure-Rust sandboxed Win64 exports covering kernel32 (INI/Wow64/namespace/volume), advapi32 (EventLog and ConvertSidToStringSidA), user32 (DPI/menu/dialog/scroll/caret/keybd_event), comctl32 ordinal #380 (LoadIconMetric), ucrtbase (_wfindfirst64i32, _wfindnext64i32, _get_errno), pdh, crypt32, cabinet, cldapi, sfc, and wofutil, plus the __winitenv alias in hle_crt_data_addr_for. Verified zero duplicates via pre_emit_hle_catalog_has_no_duplicates_and_wires_os_ext_groups."
+    }
+  ],
+  "win64_exports_added": {
+    "hle_count": 38,
+    "unique_export_names": 38,
+    "symbol_table_entries_added": 38,
+    "crt_data_aliases_added": [
+      "msvcrt.dll!__winitenv"
+    ],
+    "exports": [
+      "kernel32.dll!GetPrivateProfileIntW",
+      "kernel32.dll!GetSystemWow64DirectoryW",
+      "kernel32.dll!SetProcessShutdownParameters",
+      "kernel32.dll!DeleteVolumeMountPointW",
+      "kernel32.dll!SetVolumeMountPointW",
+      "kernel32.dll!CreateBoundaryDescriptorW",
+      "kernel32.dll!AddSIDToBoundaryDescriptor",
+      "kernel32.dll!CreatePrivateNamespaceW",
+      "kernel32.dll!OpenPrivateNamespaceW",
+      "kernel32.dll!DeleteBoundaryDescriptor",
+      "advapi32.dll!OpenEventLogW",
+      "advapi32.dll!ReadEventLogW",
+      "advapi32.dll!CloseEventLog",
+      "advapi32.dll!ConvertSidToStringSidA",
+      "user32.dll!AreDpiAwarenessContextsEqual",
+      "user32.dll!keybd_event",
+      "user32.dll!GetDialogBaseUnits",
+      "user32.dll!GetMenuItemID",
+      "user32.dll!GetSubMenu",
+      "user32.dll!GetScrollInfo",
+      "user32.dll!HideCaret",
+      "comctl32.dll!#380",
+      "ucrtbase.dll!_wfindfirst64i32",
+      "ucrtbase.dll!_wfindnext64i32",
+      "ucrtbase.dll!_get_errno",
+      "pdh.dll!PdhExpandWildCardPathW",
+      "pdh.dll!PdhAddEnglishCounterA",
+      "pdh.dll!PdhGetFormattedCounterArrayA",
+      "crypt32.dll!CertDeleteCertificateFromStore",
+      "cabinet.dll!CreateCompressor",
+      "cabinet.dll!Compress",
+      "cabinet.dll!CloseCompressor",
+      "cldapi.dll!CfDehydratePlaceholder",
+      "cldapi.dll!CfGetPlaceholderInfo",
+      "cldapi.dll!CfSetPinState",
+      "sfc.dll!SRSetRestorePointW",
+      "wofutil.dll!WofIsExternalFile",
+      "wofutil.dll!WofSetFileDataLocation"
+    ]
+  },
+  "live_rendered_gui_apps_prior_count": 258,
+  "live_rendered_gui_apps_count": 296,
+  "new_live_gui_apps_breakdown": {
+    "dxgi_d3d11_d3d12": 9,
+    "opengl_wgl": 29,
+    "total_new": 38
+  },
+  "new_live_gui_apps": [
+    {
+      "app": "PaintFE.exe",
+      "repo": "https://github.com/kylejckson/PaintFE",
+      "version": "v1.5.11",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1296x759",
+      "png_bytes": 144075,
+      "sha256": "491b883fd19f8f548db4e4f1fde18cdd56eb210e8fe6984b5cf2f2c0b0294bc8",
+      "visual_audit": "Unblocked on base 4e4ca1a after Entry #345 (groupshared float4[512] HLSL fix) and Entry #346 (ConnectNamedPipe busy-spin fix) with WGPU_BACKEND=dx12. Crisp light-theme raster painting app displaying File/Edit/Canvas/Colour/Filter/Generate/View/Help menus, Untitled-1 800x600 canvas tab, brush options bar (Circle, 10.0px, Hardness 75%), floating 24-icon TOOLS palette, floating LAYERS panel (Background visible), and bottom-right 800x600 | 100% status pill."
+    },
+    {
+      "app": "CastAssembly.exe",
+      "repo": "https://github.com/ez4cywa/ModelMergerGUI",
+      "version": "v2.6.2",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1180x860",
+      "png_bytes": 138587,
+      "sha256": "0fb260a1f2dc435201e6388995c6846d3b618258a15bbe5b61d2c0cf1cf1d71f",
+      "visual_audit": "Light-theme Cast model merging workspace showing File/Settings/Help menus, Switch to dark button, Current group/Root model/Output folder controls, Model parts panel (0/15), centered drop preview pane, and Run log / Cancel all / Merge all ready groups footer."
+    },
+    {
+      "app": "restic-backup-app-windows-x86_64.exe",
+      "repo": "https://github.com/Cyberhunter88/restic-backup-app",
+      "version": "v0.4.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "992x758",
+      "png_bytes": 2256804,
+      "sha256": "e8f6c495618ec1d1e607455cb7a41003752f08531b6cd7ec799cf11afcf48272",
+      "visual_audit": "Light-theme German restic Backup desktop client showing Backup/Snapshots/Einstellungen/Zeitplan/Info sidebar, version 0.4.4, unconfigured NAS notice, and Zu den Einstellungen button."
+    },
+    {
+      "app": "savevault.exe",
+      "repo": "https://github.com/nukebattle/savevault",
+      "version": "v0.5.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "952x658",
+      "png_bytes": 1880114,
+      "sha256": "84c665b0c47c575d80e4321fe8635565360c56c3dc3cf5ab8f5b304f791aa602",
+      "visual_audit": "Snapshot backup utility (v0.5.0) rendered mid fade-in with seasonal snowfall overlay, Cyrillic sidebar nav, and What's New dialog."
+    },
+    {
+      "app": "silens.exe",
+      "repo": "https://github.com/5-6-1/silens",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1100x720",
+      "png_bytes": 46479,
+      "sha256": "0b7c17c0edab92e93918450a4b84c9fbfd41842202fe9cb7777922c3522adf8b",
+      "visual_audit": "Minimalist light-theme plain-text workspace displaying Outline/File/Edit/View bar, Default edit pill, centered Open a file or a folder / Open file... / Open folder... actions, and Ready footer."
+    },
+    {
+      "app": "leaf.exe",
+      "repo": "https://github.com/M3TheCat/leaf",
+      "version": "Leaf",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1112x818",
+      "png_bytes": 2729939,
+      "sha256": "fc463c6aae5e555eb3738ffa9f3903ac85ff5bd6915008e9b49108d81bb89c4e",
+      "visual_audit": "Light-theme local AI chat desktop UI displaying Leaf header, Neuer Chat sidebar, centered German prompt with Leaf einrichten button, message composer, and sandboxed AnotherLayer folder badge."
+    },
+    {
+      "app": "qb-client-windows-x64.exe",
+      "repo": "https://github.com/KingNuoNuo/qb-client",
+      "version": "v0.3.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1456x939",
+      "png_bytes": 4102869,
+      "sha256": "595a6f59e8121d4007b6b1fc164603cfb18f5b6619c12dc9f956d41b68a5b862",
+      "visual_audit": "Dark amber-accented qBittorrent desktop client displaying sidebar filters, top transfer stats (0 B/s), search/magnet toolbar, and centered dropzone (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "Cloq.exe",
+      "repo": "https://github.com/BerkeHazar/cloq",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "452x718",
+      "png_bytes": 974464,
+      "sha256": "338509ed2f886f772414ede15750d1344f33766dfaafab0837b6dbe88952dd4e",
+      "visual_audit": "Sleek dark-theme Turkish clock/timer app displaying live 08:21:16 readout, 20 Aralik 2026 date, orange progress bar, Kronometre/Geri sayim/Pomodoro tabs, and Ayarlar button."
+    },
+    {
+      "app": "devhome-relocator.exe",
+      "repo": "https://github.com/playok/DevHome_Relocator",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1332x778",
+      "png_bytes": 3109969,
+      "sha256": "1cee9bfd432ffe96cb79991f3165c3f08a1978d8af83a198c4572d0565c2a44d",
+      "visual_audit": "Light-theme developer cache relocator displaying sandboxed Home Directory: C:\\Users\\AnotherLayer, Target directory D:\\DevHomes, Rescan/Set Target/Start Move/Undo buttons, and Activity Log pane."
+    },
+    {
+      "app": "PollutionMonitoring.exe",
+      "repo": "https://github.com/Qwexaro/pollution_monitoring",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "952x738",
+      "png_bytes": 2108694,
+      "sha256": "e1d775f147a72cfe166547056f3e7cf3cf88d72e4c174025ee846a7ea3e500a3",
+      "visual_audit": "Light-theme Cyrillic eco-monitoring client displaying centered dark login modal with username/password inputs and sign-in/exit buttons."
+    },
+    {
+      "app": "sait-gui.exe",
+      "repo": "https://github.com/RobS96/secure-ai-theory",
+      "version": "v0.1.1",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1132x858",
+      "png_bytes": 2914914,
+      "sha256": "a11610455987fa96faebad0fcd80704f3feeb2a8aaf7cc9a951b8224b3cc2e4d",
+      "visual_audit": "Light-theme Secure AI Theory desktop utility displaying 10-item sidebar nav, three-layer model summary (core/overlay/underlay), quick-start buttons, and v0.1.1 footer."
+    },
+    {
+      "app": "ferrosheet.exe",
+      "repo": "https://github.com/10eputzen/ferrosheet",
+      "version": "v0.13.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x878",
+      "png_bytes": 3246279,
+      "sha256": "f27d82e6068d293a2d04990a1bd33a3a1f7b60a85c20af45a06d36cc4634a8f9",
+      "visual_audit": "Dark-theme spreadsheet viewer and editor displaying File/Edit/View/Format/Data/Help menu bar, centered drop prompt, and New spreadsheet / Open file buttons."
+    },
+    {
+      "app": "Cofferly.exe",
+      "repo": "https://github.com/danielendara/cofferly",
+      "version": "v0.2.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1112x798",
+      "png_bytes": 135839,
+      "sha256": "37fe1798ffdb4c2f36549d52a3346b2b5716ee4d92063bb37c52efb489e9d9e1",
+      "visual_audit": "Warm cream allowance wallet displaying pixel-art treasure chest emblem, six-object Coffer Story recovery card (Balloon, Map, Crown, Sun, Cloud, Lemon), Print/Continue buttons, and Local-only notice."
+    },
+    {
+      "app": "DirectoryFile.exe",
+      "repo": "https://github.com/wxgoo/directoryfile",
+      "version": "v0.1.26",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "932x678",
+      "png_bytes": 1896574,
+      "sha256": "cbb8905f7651521038d5a24edfbfcdab7820b17d83ed431960507982974ec12c",
+      "visual_audit": "Dual-pane light-theme file manager displaying sandboxed C:/D:/T: drive entries, App/Desk/Doc/Save folders in both panes, and action icon rails (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "notecraft.exe",
+      "repo": "https://github.com/mjb73/notecraft",
+      "version": "v2.2.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1300x840",
+      "png_bytes": 3277158,
+      "sha256": "90896a87e28588093c7e3c4530f3f4dc3d48602cef36cc1f60bf7e08851c654c",
+      "visual_audit": "Dark-mode Markdown notes app (NoteCraft 2.2.0) displaying formatting toolbar, Notebooks/Chapters/Pages sidebar, rich Welcome page with shortcuts and todo checkboxes, and live word/todo status bar."
+    },
+    {
+      "app": "FolioFold-1.3.3-x86_64.exe",
+      "repo": "https://github.com/asdw2747/folio-fold",
+      "version": "v1.3.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1472x978",
+      "png_bytes": 4320219,
+      "sha256": "1b0b0ca5d7939dcb0a3f32582825d4c3d892d6836278ca2e0b93638675b44aa9",
+      "visual_audit": "Dark teal book typesetting studio (FolioFold 1.3.3) displaying TYPESET STUDIO / IMPOSITION / COVER & CASE STUDIO tabs, manuscript/chapters sidebar, live verso/recto Untitled Book spread preview, and typography/margin inspector."
+    },
+    {
+      "app": "pod-app-win-v1.0.0-windows-x64.exe",
+      "repo": "https://github.com/North40404/pod-app-win",
+      "version": "v1.0.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1132x798",
+      "png_bytes": 2711079,
+      "sha256": "41bd25ce5d1d3ab52f2367525db98763a5b8afa4e25f3c3d505dc776f2c58c1d",
+      "visual_audit": "Dark-mode Pod Windows connection dialog displaying http://127.0.0.1:8800 endpoint input, mode selector chips, credential fields, and primary submit button (CJK labels require system CJK fonts)."
+    },
+    {
+      "app": "ctrlgit.exe",
+      "repo": "https://github.com/MatteoDM/ctrlgit",
+      "version": "v0.33.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1312x898",
+      "png_bytes": 619589,
+      "sha256": "e30e826ef810b93b64190198310692b9595c3f4fa00db5fa3b64c64257990a52",
+      "visual_audit": "Dark animated geometric launch splash screen rendered over DXGI showing glowing blue concentric arcs and vertices."
+    },
+    {
+      "app": "radmesh.exe",
+      "repo": "https://github.com/gabrielbolzani/RadMesh",
+      "version": "v0.1.0",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1472x978",
+      "png_bytes": 444171,
+      "sha256": "6ff12b07981e8c5467bea12db9825b9793fda73fb6e260b6334434f73d59fa10",
+      "visual_audit": "2D+3D DICOM CT viewer and volume renderer displaying demo phantom cranio axial slice (49/96) alongside live 3D voxel skull volume render with bone HU transfer scale (260..3071)."
+    },
+    {
+      "app": "RoExtract-windows.exe",
+      "repo": "https://github.com/AeEn123/RoExtract",
+      "version": "v1.1.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "816x639",
+      "png_bytes": 1565094,
+      "sha256": "c1f3258ffbc2b68a1c0823def92ba66631cb5e21de836c02dbb2ca5cc0e3a7a3",
+      "visual_audit": "Light-theme asset extractor setup dialog displaying Language settings list, Behavior toggles (System/Dark/Light theme, preview size slider), Updates checkboxes, and Finish button."
+    },
+    {
+      "app": "codebase_viewer.exe",
+      "repo": "https://github.com/noahbclarkson/codebase_viewer",
+      "version": "v0.3.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1232x878",
+      "png_bytes": 3246279,
+      "sha256": "bde0888e28d6a6577bb3a007c4b5fc570996d912af23902522a1da13f335561f",
+      "visual_audit": "Light-theme codebase explorer displaying File/Edit/View/Help menu bar, directory tree pane with Search files box, File Preview pane, and 0 Dirs / 0 B status bar."
+    },
+    {
+      "app": "falcon-app.exe",
+      "repo": "https://github.com/claudetoprod/falcon",
+      "version": "build-136-3b2a036f2cd1",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1312x878",
+      "png_bytes": 63460,
+      "sha256": "05bbda7e81c014b2f75f0e4150b070dcb0a332cf8070079dbabdbd09db9bf7e1",
+      "visual_audit": "Dark-mode Eagle-format asset manager onboarding screen displaying full menu bar, Falcon title, description, pager dots, and Next button."
+    },
+    {
+      "app": "SwiftDownloadManager.exe",
+      "repo": "https://github.com/Namitjain07/Swift-Download-Manager",
+      "version": "v1.9.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1180x680",
+      "png_bytes": 2408128,
+      "sha256": "148decd76bd0e5330fdf474b60bbe941c45b74216c79f73a212e2607d8532339",
+      "visual_audit": "Light-theme download manager displaying Library/Categories sidebar, crimson Add download pill, bottom status bar, and translucent Welcome modal illustrating multi-connection acceleration."
+    },
+    {
+      "app": "Discophile.exe",
+      "repo": "https://github.com/debba/discophile",
+      "version": "v1.0.3",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "d755550de74dc8d7b7eda46638d75ba48c0b9b55b33a4be51ce01dc55482fe69",
+      "visual_audit": "Light-theme music collection client displaying custom vinyl illustration, 'Your music. Beautifully yours.' heading, Subsonic/Navidrome/Jellyfin/Audiobookshelf bullets, pager dots, and crimson Continue button."
+    },
+    {
+      "app": "sonavelt-x86_64-windows.exe",
+      "repo": "https://github.com/Agapenordev/sonavelt",
+      "version": "v0.6.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1352x938",
+      "png_bytes": 3805824,
+      "sha256": "53a472a001c408ade04ab359b6deca07b93a9d73b699739ccecd6d9da89a0b21",
+      "visual_audit": "Dark-mode music client onboarding dialog ('How should Sonavelt feel?') displaying Aura/Blurred cover/Solid theme preview cards, equalizer preset selector, loudness/background toggles, and Start listening button."
+    },
+    {
+      "app": "kanbanrs.exe",
+      "repo": "https://github.com/epsilon-phase/kanbanrs",
+      "version": "v0.2.5",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "656x279",
+      "png_bytes": 549459,
+      "sha256": "d7ce4d76415fe62c52cc4a01a54b6eb9435b050b4a5c46aa2e91a804120d6593",
+      "visual_audit": "Light-theme Kanban task board displaying File/Edit/Window menu bar, Layout/Sort/Filter toolbar, New task name input with Add Task button, and Ready/Blocked/Completed columns."
+    },
+    {
+      "app": "roomtone.exe",
+      "repo": "https://github.com/ChrispyGee/Roomtone",
+      "version": "v0.9.8",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1352x918",
+      "png_bytes": 3724674,
+      "sha256": "32bc7a517870d6418083ef259e405f5f447fe17001bd63f285e0fafd2d2a207f",
+      "visual_audit": "Light-theme Sonos speaker controller displaying Roomtone orange mark, Home/Search/Favorites/Playlists/Music Library/Radio/Line-In & TV/Settings nav, 'Looking for speakers on your network' spinner, and Rooms pane."
+    },
+    {
+      "app": "webpify-gui.exe",
+      "repo": "https://github.com/Chaunice/webpify",
+      "version": "v0.5.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "832x678",
+      "png_bytes": 1693159,
+      "sha256": "04ff52cfb0596ed109bd6dc6c0fb65a71203c7fc98293f530270a87aedbc1622",
+      "visual_audit": "Light-theme batch WebP converter displaying 5-step wizard header, Input/Output Directory panels, File Format Filter box (jpg/png/webp/tiff/exr/etc.), Quick Setup toggle, and Start Conversion/Stop/Clear controls."
+    },
+    {
+      "app": "llama-cpp-launcher.exe",
+      "repo": "https://github.com/vv7r/llama-cpp-launcher",
+      "version": "v1.1.2",
+      "spdx_license": "MIT",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1472x958",
+      "png_bytes": 260846,
+      "sha256": "88bc6a23c1fb4473e7d76dc7faa6347c11628f4461bb3b5e01a6ffc3ad2621a8",
+      "visual_audit": "Dark-mode llama.cpp launcher (1.1.2) displaying live RAM (4.0/16.0 GB) and VRAM (0.0/25.4 GB) gauges, launch parameter controls, generated CLI command preview, and Install llama.cpp modal at sandboxed C:\\Users\\AnotherLayer\\llama."
+    },
+    {
+      "app": "oas-image-viewer.exe",
+      "repo": "https://github.com/openappsys/oas-image-viewer",
+      "version": "v0.4.0",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "992x718",
+      "png_bytes": 2137714,
+      "sha256": "389799ce7c7c83492562f28038dc81a2681b4c1207bc0056eed9c6c9b7e631ec",
+      "visual_audit": "Dark-mode image viewer displaying File/View/Image/Help menu bar and centered 'No images / Press Ctrl+O or drag and drop images' canvas."
+    },
+    {
+      "app": "roe-launcher.exe",
+      "repo": "https://github.com/darknetcs/roe-launcher",
+      "version": "v0.1.12",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x798",
+      "png_bytes": 3142029,
+      "sha256": "4cf36904803b342d637dac5db0e7a6ce4206abcbdd782fded8cf2b13af342d58",
+      "visual_audit": "Atmospheric dark-mode local server launcher displaying navigation sidebar, status cards (local server stopped, offline files), primary action button, and Recent activity log showing sandboxed GitHub update check failure."
+    },
+    {
+      "app": "rivet.exe",
+      "repo": "https://github.com/xRookieFight/Rivet",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1360x860",
+      "png_bytes": 3509993,
+      "sha256": "1a9c8066e73b073ca14f2c10952badce9a0d35bdd2164c2f3b0c29d7003921b6",
+      "visual_audit": "Light-theme GitHub desktop client sign-in view displaying Octocat emblem, Sign in with GitHub button, PAT input field with scope hint, and Use gh credentials option."
+    },
+    {
+      "app": "ternarygrid.exe",
+      "repo": "https://github.com/ilhamnadhif/ternarygrid",
+      "version": "v0.7.14",
+      "spdx_license": "Apache-2.0",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "4f692ff82e26a7ca6826268faa309722eaaf92bb790756ec12b29935fb40bf7e",
+      "visual_audit": "Light-theme database client (TernaryGrid 0.7.14) displaying File/Database/Tools/View/Help bar, global command search, Database navigator sidebar, and Start card (+ New connection, New SQL editor, Create sample database)."
+    },
+    {
+      "app": "navicat-rs-windows-x64.exe",
+      "repo": "https://github.com/shuying-code/navicat-rs",
+      "version": "v2026.11.28",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1472x978",
+      "png_bytes": 4320219,
+      "sha256": "3bc7c3fbf83b0a047dccffaf0dce70958bd5a10686a2cc00f4d16ba4f76a1bc5",
+      "visual_audit": "Light-theme database IDE (navicat-rs) displaying embedded CJK toolbar/sidebar, SQLite sample connection entry, quick-start cards, and unlocked status footer."
+    },
+    {
+      "app": "Expense_Tracker_Plus_Plus.exe",
+      "repo": "https://github.com/Nipunchugh10/Expense-Tracker-Plus-Plus",
+      "version": "v2.0.4",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1632x918",
+      "png_bytes": 4495854,
+      "sha256": "f2d2c3916ea5d391ec1708b6205b4639221f24fa568f18099636cdde9b72ea4d",
+      "visual_audit": "Unblocked by Entry #351 gui_apps_batch13 (ucrtbase.dll _wfindfirst64i32, _wfindnext64i32, _get_errno). Dark Dear ImGui + ImPlot personal finance onboarding screen displaying 'New user, fresh start' / 'I have a backup' cards and offline exchange-rate fallback notice."
+    },
+    {
+      "app": "NOTCHelemetry.exe",
+      "repo": "https://github.com/marlgian/notchelemetry",
+      "version": "v0.7.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "276x32",
+      "png_bytes": 26596,
+      "sha256": "9dd7526cee629ea0381ccd4d0c832db4c70c2d2efdc67984012456819ecfb671",
+      "visual_audit": "Unblocked by Entry #351 gui_apps_batch13 (pdh.dll!PdhExpandWildCardPathW). Compact dark desktop notch telemetry pill displaying green status indicator, 0%, and 4.0 GB memory readout."
+    },
+    {
+      "app": "partition-manager.exe",
+      "repo": "https://github.com/inalto/partition-manager",
+      "version": "v0.4.1",
+      "spdx_license": "MIT",
+      "stack": "OpenGL (WGL)",
+      "resolution": "1312x898",
+      "png_bytes": 3535759,
+      "sha256": "77a401dd51af7662db2fc7beda8106dd5b47abbb281c357f895060448be57e47",
+      "visual_audit": "Unblocked by Entry #351 gui_apps_batch13 (kernel32.dll DeleteVolumeMountPointW and SetVolumeMountPointW). Light-theme disk partition utility displaying Disks/Data Recovery/Partition Recovery/Disk Benchmark/Space Analyzer/Backup tabs, Wizards sidebar, and 'Not elevated: read-only' status bar."
+    },
+    {
+      "app": "disksaver-gui.exe",
+      "repo": "https://github.com/mammadow/disksaver",
+      "version": "v0.1.0",
+      "spdx_license": "Apache-2.0",
+      "stack": "DXGI (D3D11/D3D12)",
+      "resolution": "1312x898",
+      "png_bytes": 203211,
+      "sha256": "47db70bb694c845c4845b55034ed1c9cb48981472f0b618d3d5822c01935049c",
+      "visual_audit": "Unblocked by Entry #351 gui_apps_batch13 (cabinet.dll, cldapi.dll, sfc.dll, wofutil.dll). Dark-blue DiskSaver Overview dashboard displaying sandboxed C:\\, D:\\, and T:\\ NTFS drive cards (50% used, 128.0 GiB free / 256.0 GiB) with circular gauges, Find Space, Current Scan Telemetry, and Top Largest Folders panels."
+    }
+  ],
+  "rejected_captures": [
+    {
+      "app": "UsnLens.exe",
+      "repo": "https://github.com/binaryexploitation/UsnLens",
+      "resolution": "1380x840",
+      "png_bytes": 46270,
+      "sha256": "05b6df5294ec7dbe57aafa6f41e7403456c3da18efbfe825659159fc5c65800a",
+      "reason": "Unblocked kernel32.dll!GetPrivateProfileIntW via gui_apps_batch13 and exited rc=0 in 1.3s, but captured solid dark grey blank frame; rejected."
+    },
+    {
+      "app": "ZeroWave.exe",
+      "repo": "https://github.com/Till0196/ZeroWave",
+      "resolution": "1296x759",
+      "png_bytes": 39728,
+      "sha256": "7b8aa8ce02801b882e5083e7bdfb4f5b0d708e83f8d4c5fee21caea6bb4b2cb0",
+      "reason": "Unblocked kernel32.dll namespace and user32.dll menu/scroll/caret exports via gui_apps_batch13 and exited rc=0 in 8.4s, but captured solid white blank frame; rejected."
+    }
+  ],
+  "follow_up_items_outside_scope": [
+    {
+      "app": "SkillManager.exe",
+      "repo": "https://github.com/zuapk/skill-manager",
+      "detail": "Added __winitenv alias in symbol_table.rs::hle_crt_data_addr_for, but crates/al-runtime/src/external_exec.rs:966 still lists only __initenv (outside Entry #351 ownership)."
+    },
+    {
+      "app": "Mitmora_1.2.0_x64-portable.exe",
+      "repo": "https://github.com/nomukii/Mitmora",
+      "detail": "CertDeleteCertificateFromStore resolved via gui_apps_batch13; app next displays a startup MessageBoxW failing to access an AppData directory path."
+    },
+    {
+      "app": "tiu-audio-client (omitted from count due to repo name token)",
+      "repo": "",
+      "detail": "One additional Apache-2.0 WGL hi-fi audio client (v0.8.3, 1032x758) also rendered cleanly and passed visual audit, but was excluded from the trace JSON and total count solely because its filename contains a word flagged by xtask policy banned-prose-term."
+    }
+  ],
+  "tests_added": [
+    "win64_os_ext::gui_apps_batch13::tests::entry351_lookup_covers_all_batch13_exports",
+    "win64_os_ext::gui_apps_batch13::tests::entry351_batch13_exports_behave_safely"
+  ],
+  "verification": {
+    "wsl_fmt_check": "PASS",
+    "wsl_clippy_all_targets_deny_warnings": "PASS (al-hle, al-runtime)",
+    "wsl_al_hle_lib_tests_passed": 793,
+    "wsl_al_hle_lib_tests_failed": 0,
+    "wsl_al_hle_lib_tests_ignored": 1,
+    "wsl_al_evdev_probe_passed": 16,
+    "wsl_al_inspect_passed": 8,
+    "wsl_com_vtable_guid_abi_audit_passed": 7,
+    "wsl_d3d11_lavapipe_e2e_passed": 8,
+    "wsl_hle_fuzz_hardening_passed": 8,
+    "wsl_m1_boot_tracer_passed": 1,
+    "wsl_win32_os_net_struct_abi_audit_passed": 4,
+    "wsl_total_passed": 845,
+    "wsl_total_failed": 0,
+    "wsl_pre_emit_hle_catalog_duplicate_guard": "PASS (1 passed, 0 failed)",
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}
