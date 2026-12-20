@@ -2810,6 +2810,7 @@ pub struct VulkanDevice {
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
+    shader_float64_enabled: bool,
     shader_int16_enabled: bool,
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
@@ -2933,6 +2934,7 @@ struct InitializedDevice {
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
+    shader_float64_enabled: bool,
     shader_int16_enabled: bool,
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
@@ -3122,6 +3124,7 @@ impl VulkanDevice {
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
+            shader_float64_enabled,
             shader_int16_enabled,
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
@@ -3232,6 +3235,7 @@ impl VulkanDevice {
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
+            shader_float64_enabled,
             shader_int16_enabled,
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
@@ -3673,6 +3677,7 @@ impl VulkanDevice {
             36, // shaderStorageImageArrayDynamicIndexing
             37, // shaderClipDistance
             38, // shaderCullDistance
+            39, // shaderFloat64 (required for OpCapability Float64 / DXIL double)
             40, // shaderInt64 (required for OpCapability Int64 / Int64Atomics)
             41, // shaderInt16
             42, // shaderResourceResidency
@@ -3702,6 +3707,7 @@ impl VulkanDevice {
         let shader_cull_distance_enabled = feats2_enable.features.features[38] != 0;
         let wide_lines_enabled = feats2_enable.features.features[15] != 0;
         let shader_float16_enabled = vk12_enable.shader_float16 != 0;
+        let shader_float64_enabled = feats2_enable.features.features[39] != 0;
         let shader_int16_enabled = feats2_enable.features.features[41] != 0;
         let shader_int64_enabled = feats2_enable.features.features[40] != 0;
         let shader_buffer_int64_atomics_enabled = vk12_enable.shader_buffer_int64_atomics != 0;
@@ -3863,6 +3869,7 @@ impl VulkanDevice {
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
+            shader_float64_enabled,
             shader_int16_enabled,
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
@@ -4221,6 +4228,11 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_shader_float16(&self) -> bool {
         self.shader_float16_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_float64(&self) -> bool {
+        self.shader_float64_enabled
     }
 
     #[must_use]

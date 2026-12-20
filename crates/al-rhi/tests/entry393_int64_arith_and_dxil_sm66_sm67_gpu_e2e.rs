@@ -1268,20 +1268,7 @@ fn build_sm67_dp4a_quad_wavemp_bc() -> Vec<u8> {
         &[c_op_mp, val32, pmask, c_i0, c_i0, c_i0, c_i3],
     );
 
-    // Workaround for tracked follow-up bug in crates/al-shader/src/dxil.rs:
-    // IrInstruction::BinOp (line 9929) and IrInstruction::Cast (line 10025) call
-    // llvm_ty_to_spv (which falls back to i32 when t_i64 is not yet declared)
-    // instead of ensure_llvm_ty_to_spv. Calling waveMultiPrefixOp.i64 once with
-    // a direct i64 constant declares t_i64/t_u64 before zext/add/lshr below.
-    let _prime_i64 = emit_call(
-        &mut w,
-        &mut cur,
-        true,
-        13,
-        &[c_op_mp, c_u64_hi_base, pmask, c_i0, c_i0, c_i0, c_i0],
-    );
-
-    // val64 = 0x1_0000_0000 + u64(val32)
+    // val64 = 0x1_0000_0000 + u64(val32) (un-primed i64 after Entry #396 fix)
     let val32_z64 = cur;
     w.write_unabbrev(4, FUNC_CODE_INST_CAST, &[rel(cur, val32), 2, CAST_ZEXT]);
     cur += 1;
