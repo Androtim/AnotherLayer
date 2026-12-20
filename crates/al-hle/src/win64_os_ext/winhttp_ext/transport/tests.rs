@@ -11,7 +11,7 @@ fn winhttp_upgrade_head_at_each_http_split() {
     for split in 1..=wire.len() {
         // Chain returns the first slice on the first read, even when the buffer is larger.
         let mut reader = BufReader::new(wire[..split].chain(&wire[split..]));
-        let response = parse_http11_response(&mut reader, None).unwrap();
+        let response = parse_http11_response(&mut reader, None, false).unwrap();
         assert_eq!(response.status_code, 101);
         assert!(response.body.is_empty());
         let buffered_end = if split < UPGRADE_HEAD.len() {
@@ -33,12 +33,12 @@ fn winhttp_upgrade_head_rejects_bad_terminators_and_enforces_budget() {
         b"HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\r\n\r\n",
         b"HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\n",
     ] {
-        assert!(parse_http11_response(&mut Cursor::new(head), None).is_err());
+        assert!(parse_http11_response(&mut Cursor::new(head), None, false).is_err());
     }
     let status = b"HTTP/1.1 101 Switching\r\nHeader:";
     let oversized = Cursor::new(status).chain(io::repeat(b'a'));
     let mut reader = BufReader::new(oversized);
-    assert!(parse_http11_response(&mut reader, None).is_err());
+    assert!(parse_http11_response(&mut reader, None, false).is_err());
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn winhttp_upgrade_tls_record_tail_survives_http_head() {
             receive_tls(&mut client, &opening, |_| panic!("unexpected TLS response")).unwrap();
         let mut reader = BufReader::new(out.app_data.as_slice());
         assert_eq!(
-            parse_http11_response(&mut reader, None)
+            parse_http11_response(&mut reader, None, false)
                 .unwrap()
                 .status_code,
             101
@@ -89,13 +89,13 @@ fn winhttp_https_oversized_content_length_is_rejected() {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {count}\r\n\r\n");
     let body = io::repeat(b'x').take(count);
     let mut reader = BufReader::new(head.as_bytes().chain(body));
-    assert!(parse_http11_response(&mut reader, Some(MAX_BODY_BYTES as u64)).is_err());
+    assert!(parse_http11_response(&mut reader, Some(MAX_BODY_BYTES as u64), false).is_err());
 }
 
 #[test]
 fn winhttp_interim_100_exposes_only_final_200() {
     let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
-    let response = parse_http11_response(&mut Cursor::new(wire), None).unwrap();
+    let response = parse_http11_response(&mut Cursor::new(wire), None, false).unwrap();
     assert_eq!(response.status_code, 200);
     assert_eq!(response.body, b"OK");
 }
@@ -105,7 +105,7 @@ fn winhttp_interim_heads_share_the_header_budget() {
     let interim = b"HTTP/1.1 103 Early Hints\r\n\r\n";
     let mut wire = interim.repeat(MAX_HEADER_BYTES as usize / interim.len() + 1);
     wire.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
-    assert!(parse_http11_response(&mut Cursor::new(wire), None).is_err());
+    assert!(parse_http11_response(&mut Cursor::new(wire), None, false).is_err());
 }
 
 #[test]
@@ -117,10 +117,10 @@ fn winhttp_https_budget_includes_headers_and_chunk_metadata() {
     ] {
         let wire_size = wire.len() as u64;
         for budget in [wire_size, wire_size + 1] {
-            let response = parse_http11_response(&mut Cursor::new(wire), Some(budget)).unwrap();
+            let response = parse_http11_response(&mut Cursor::new(wire), Some(budget), false).unwrap();
             assert_eq!(response.body, b"OK");
         }
-        let error = parse_http11_response(&mut Cursor::new(wire), Some(wire_size - 1)).unwrap_err();
+        let error = parse_http11_response(&mut Cursor::new(wire), Some(wire_size - 1), false).unwrap_err();
         assert_eq!(error.to_string(), "response exceeded size cap");
     }
 }
@@ -129,7 +129,8 @@ fn winhttp_https_budget_includes_headers_and_chunk_metadata() {
 fn winhttp_https_budget_stops_at_upgrade_head() {
     let wire = [UPGRADE_HEAD, FIRST_FRAME].concat();
     let mut reader = BufReader::new(wire.as_slice());
-    let response = parse_http11_response(&mut reader, Some(UPGRADE_HEAD.len() as u64)).unwrap();
+    let response =
+        parse_http11_response(&mut reader, Some(UPGRADE_HEAD.len() as u64), false).unwrap();
     assert_eq!(response.status_code, 101);
     assert_eq!(reader.buffer(), FIRST_FRAME);
 }
@@ -152,4 +153,56 @@ fn winhttp_upgrade_header_string_can_fill_its_guest_budget() {
     assert!(!check(&units, u32::MAX).1);
     assert!(!check(&units, MAX_WSTRING_UNITS as u32 + 1).1);
     assert!(!check(&[b'x' as u16, 0, b'y' as u16], 3).1);
+}
+
+#[test]
+fn winhttp_head_response_preserves_content_length_without_reading_body() {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n";
+    let wire = [head.as_slice(), b"unread"].concat();
+    let mut reader = Cursor::new(wire);
+    let response = parse_http11_response(&mut reader, Some(head.len() as u64), true).unwrap();
+    assert_eq!(response.status_code, 200);
+    assert_eq!(response.headers, [("Content-Length".into(), "42".into())]);
+    assert!(response.body.is_empty());
+    assert_eq!(reader.position(), head.len() as u64);
+}
+
+#[test]
+fn winhttp_upgrade_reason_and_field_octets_are_preserved() {
+    let wire = b"HTTP/1.1 101 Andr\xe9\r\nX-Opaque: \xc3\xa9\xff\r\n\r\n";
+    let response = parse_http11_response(&mut Cursor::new(wire), None, false).unwrap();
+    assert_eq!(response.status_text, "André");
+    let bytes: Vec<_> = response.headers[0]
+        .1
+        .chars()
+        .map(|ch| u8::try_from(ch as u32).unwrap())
+        .collect();
+    assert_eq!(bytes, [0xc3, 0xa9, 0xff]);
+}
+
+#[test]
+fn winhttp_upgrade_host_authority_accepts_uri_host_syntax() {
+    for value in [
+        "virtual.example",
+        "virtual%21.example:123",
+        "[::1]",
+        "[vF.a:b!]:9",
+        "virtual.example:",
+    ] {
+        assert!(valid_upgrade_authority(value), "{value}");
+    }
+    for value in [
+        "",
+        ":80",
+        "host:abc",
+        "host/%20",
+        "host:%20",
+        "bad%1",
+        "[::1",
+        "[v.a]",
+        "[::1]trail",
+        "::1",
+    ] {
+        assert!(!valid_upgrade_authority(value), "{value}");
+    }
 }

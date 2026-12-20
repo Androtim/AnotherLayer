@@ -2,6 +2,7 @@ use super::*;
 use crate::tls13::{
     Tls13Client, Tls13ClientConfig, Tls13ClientOutput, Tls13ClientState, Tls13Error,
 };
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{MutexGuard, TryLockError};
@@ -404,6 +405,7 @@ fn response_limit_error() -> io::Error {
 fn parse_http11_response<R: BufRead>(
     reader: &mut R,
     https_budget: Option<u64>,
+    head_request: bool,
 ) -> io::Result<HttpResponseData> {
     let head_budget = https_budget.map_or(MAX_HEADER_BYTES, |budget| budget.min(MAX_HEADER_BYTES));
     let mut heads = reader.by_ref().take(head_budget);
@@ -415,7 +417,7 @@ fn parse_http11_response<R: BufRead>(
         }
     };
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-    if response.status_code == 101 {
+    if head_request || matches!(response.status_code, 101 | 204 | 304) {
         return Ok(response);
     }
 
@@ -462,30 +464,33 @@ fn parse_http11_response<R: BufRead>(
 }
 
 fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpResponseData> {
-    let mut status_line = String::new();
-    head.read_line(&mut status_line)?;
+    let mut status_line = Vec::new();
+    head.read_until(b'\n', &mut status_line)?;
     let trimmed_status = status_line
-        .strip_suffix("\r\n")
-        .unwrap_or_else(|| status_line.trim_end_matches('\n'));
-    let mut parts = trimmed_status.splitn(3, ' ');
-    let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
+        .strip_suffix(b"\r\n")
+        .or_else(|| status_line.strip_suffix(b"\n"))
+        .unwrap_or(&status_line);
+    let mut parts = trimmed_status.splitn(3, |&byte| byte == b' ');
+    let version = response_text(parts.next().unwrap_or(b"HTTP/1.1"), false)?.into_owned();
     let status_code = parts
         .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad status code"))?;
-    let status_text = parts.next().unwrap_or("").to_owned();
+        .and_then(|code| std::str::from_utf8(code).ok()?.parse::<u32>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
+    let switching = status_code == 101;
+    let status_text = response_text(parts.next().unwrap_or_default(), switching)?.into_owned();
 
     let mut headers = Vec::new();
+    let mut line = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = head.read_line(&mut line)?;
-        if head.limit() == 0 && !matches!(line.as_str(), "\r\n" | "\n") {
+        line.clear();
+        let n = head.read_until(b'\n', &mut line)?;
+        if head.limit() == 0 && !matches!(line.as_slice(), b"\r\n" | b"\n") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP response head too large",
             ));
         }
-        if status_code == 101 && !line.ends_with("\r\n") {
+        if switching && !line.ends_with(b"\r\n") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unterminated upgrade head",
@@ -494,7 +499,8 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         if n == 0 {
             break;
         }
-        let trimmed = if status_code == 101 {
+        let line = response_text(&line, switching)?;
+        let trimmed = if switching {
             line.strip_suffix("\r\n").expect("checked CRLF")
         } else {
             line.trim_end_matches(['\r', '\n'])
@@ -503,21 +509,16 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            if status_code == 101 && (!is_token(k) || !valid_field_value(v)) {
+            if switching && (!is_token(k) || !valid_field_value(v)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid upgrade response field",
                 ));
             }
             let key = k.trim().to_owned();
-            let val = if status_code == 101 {
-                trim_ows(v)
-            } else {
-                v.trim()
-            }
-            .to_owned();
+            let val = if switching { trim_ows(v) } else { v.trim() }.to_owned();
             headers.push((key, val));
-        } else if status_code == 101 {
+        } else if switching {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid upgrade response field",
@@ -525,14 +526,16 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         }
     }
 
-    if status_code == 101 {
-        if !status_line.starts_with("HTTP/1.1 101 ") && status_line != "HTTP/1.1 101\r\n" {
+    if switching {
+        if !status_line.starts_with(b"HTTP/1.1 101 ")
+            && status_line.as_slice() != b"HTTP/1.1 101\r\n"
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid upgrade status line",
             ));
         }
-        if !status_line.ends_with("\r\n") || !valid_field_value(&status_text) {
+        if !status_line.ends_with(b"\r\n") || !valid_field_value(&status_text) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid upgrade status line",
@@ -548,6 +551,18 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         body: Vec::new(),
         read_pos: 0,
     })
+}
+
+fn response_text(bytes: &[u8], switching: bool) -> io::Result<Cow<'_, str>> {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-4
+    // Map opaque octets reversibly to U+00xx for WinHTTP's UTF-16 queries.
+    if switching && !bytes.is_ascii() {
+        return Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()));
+    }
+    std::str::from_utf8(bytes)
+        .map(Cow::Borrowed)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
@@ -667,6 +682,59 @@ fn valid_field_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (b >= b' ' && b != 0x7f))
 }
 
+fn valid_upgrade_authority(value: &str) -> bool {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2
+    // Spec: https://www.rfc-editor.org/rfc/rfc3986.html#section-3.2.2
+    // Spec: https://www.rfc-editor.org/rfc/rfc3986.html#section-3.2.3
+    let valid_port = |port: &str| port.bytes().all(|byte| byte.is_ascii_digit());
+    if let Some(literal) = value.strip_prefix('[') {
+        let Some((address, suffix)) = literal.split_once(']') else {
+            return false;
+        };
+        return (address.parse::<Ipv6Addr>().is_ok() || is_ipvfuture(address))
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port));
+    }
+
+    let (name, port) = value.split_once(':').unwrap_or((value, ""));
+    if name.is_empty() || !valid_port(port) {
+        return false;
+    }
+    let mut name = name.as_bytes();
+    while let Some((&byte, rest)) = name.split_first() {
+        if byte == b'%'
+            && rest
+                .get(..2)
+                .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+        {
+            name = &rest[2..];
+        } else if reg_name_byte(byte) {
+            name = rest;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn reg_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte)
+}
+
+fn is_ipvfuture(address: &str) -> bool {
+    let Some((version, address)) = address
+        .strip_prefix(['v', 'V'])
+        .and_then(|literal| literal.split_once('.'))
+    else {
+        return false;
+    };
+    !version.is_empty()
+        && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !address.is_empty()
+        && address
+            .bytes()
+            .all(|byte| byte == b':' || reg_name_byte(byte))
+}
+
 fn upgrade_headers(
     fields: &mut Vec<(String, String)>,
     stored_headers: &[(u32, String)],
@@ -724,10 +792,7 @@ fn upgrade_headers(
                 continue;
             }
             "host" => {
-                if host_seen
-                    || value.is_empty()
-                    || value.chars().any(|c| c.is_whitespace() || c.is_control())
-                {
+                if host_seen || !valid_upgrade_authority(value) {
                     return Err(invalid_upgrade_request());
                 }
                 host_seen = true;
@@ -782,7 +847,9 @@ pub(super) fn exchange(
     transport.write_all(&wire).map_err(exchange_error)?;
 
     let mut reader = BufReader::new(&transport);
-    let response = parse_http11_response(&mut reader, https_budget).map_err(exchange_error)?;
+    let response =
+        parse_http11_response(&mut reader, https_budget, request.metadata.verb == "HEAD")
+            .map_err(exchange_error)?;
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
     let switching_framing = response.headers.iter().any(|(name, _)| {

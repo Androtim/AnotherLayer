@@ -324,6 +324,7 @@ enum FirstFrame {
     Coalesced,
     Split,
     AfterEarlyHints,
+    WithOpaqueField,
 }
 
 fn exchange(secure: bool, placement: FirstFrame) {
@@ -353,10 +354,14 @@ fn exchange(secure: bool, placement: FirstFrame) {
             Vec::new()
         };
         wire.extend_from_slice(switching_protocols(&accept).as_bytes());
+        // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
+        if matches!(placement, FirstFrame::WithOpaqueField) {
+            wire.extend_from_slice(b"X-Name: Andr\xe9\r\n");
+        }
         wire.extend_from_slice(b"Sec-WebSocket-Protocol: al.second\r\n\r\n");
         // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
         match placement {
-            FirstFrame::Coalesced | FirstFrame::AfterEarlyHints => {
+            FirstFrame::Coalesced | FirstFrame::AfterEarlyHints | FirstFrame::WithOpaqueField => {
                 wire.extend_from_slice(HI);
                 io.send(&wire);
             }
@@ -399,6 +404,9 @@ fn exchange(secure: bool, placement: FirstFrame) {
     assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
     assert_eq!(query_status(&state, request), 101);
     assert_query_header(&state, request, "Sec-WebSocket-Protocol", "al.second");
+    if matches!(placement, FirstFrame::WithOpaqueField) {
+        assert_query_header(&state, request, "X-Name", "André");
+    }
     let transport = state.take_upgrade(request).unwrap();
     assert_eq!(
         state.take_upgrade(request).err(),
@@ -465,6 +473,11 @@ fn wss_split_last_lf_and_first_frame_across_records() {
 #[test]
 fn ws_early_hints_then_upgrade_keeps_peer_open() {
     exchange(false, FirstFrame::AfterEarlyHints);
+}
+
+#[test]
+fn ws_opaque_response_field_keeps_header_and_first_frame() {
+    exchange(false, FirstFrame::WithOpaqueField);
 }
 
 #[test]
@@ -954,6 +967,105 @@ fn upgrade_recorder_distinguishes_rejections_from_consumed_upgrade() {
             let line = event.to_json_line();
             assert!(!line.contains(PRIVATE_REQUEST));
             assert!(!line.contains(PRIVATE_RESPONSE));
+        }
+    }
+}
+
+fn bodyless_upgrade_refusal(wire: &'static [u8], status: u32, length: Option<&str>) {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+    let peer = Peer::start(None, move |mut io| {
+        request_accept(&io.read_request());
+        io.send(wire);
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (_, _, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), status);
+    if let Some(length) = length {
+        assert_query_header(&state, request, "Content-Length", length);
+    }
+    let mut available = u32::MAX;
+    // SAFETY: The output is a writable u32.
+    assert_eq!(
+        unsafe { state.query_data_available(request, &mut available) },
+        1
+    );
+    assert_eq!(available, 0);
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+    );
+    peer.finish();
+}
+
+#[test]
+fn upgrade_refusal_204_finishes_with_peer_open() {
+    bodyless_upgrade_refusal(b"HTTP/1.1 204 No Content\r\n\r\n", 204, None);
+}
+
+#[test]
+fn upgrade_refusal_304_retains_length_metadata_with_no_body() {
+    bodyless_upgrade_refusal(
+        b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n",
+        304,
+        Some("42"),
+    );
+}
+
+fn send_with_host(state: &WinHttpState, request: usize, host: &str, via_add: bool) -> i32 {
+    let field = format!("hOSt: {host}\r\n");
+    if via_add {
+        let added = wide(&field);
+        // SAFETY: The header is a readable, NUL-terminated UTF-16 string.
+        if unsafe {
+            state.add_request_headers(request, added.as_ptr(), u32::MAX, WINHTTP_ADDREQ_FLAG_ADD)
+        } == 0
+        {
+            return 0;
+        }
+        send_request(state, request, "")
+    } else {
+        send_request(state, request, &field)
+    }
+}
+
+#[test]
+fn upgrade_host_override_validates_authority_before_connecting() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2
+    for (host, via_add) in [("[::1]:8080", true), ("service.invalid:8080", false)] {
+        let peer = Peer::start(None, move |mut io| {
+            let request = io.read_request();
+            assert_eq!(header_values(&request, "Host"), [host]);
+            let accept = request_accept(&request);
+            io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_with_host(&state, request, host, via_add), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        drop(state.take_upgrade(request).unwrap());
+        peer.finish();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let state = WinHttpState::new();
+    for host in ["service.invalid/path", "service.invalid:abc"] {
+        for via_add in [true, false] {
+            let (_, _, request) =
+                client_request(&state, listener.local_addr().unwrap().port(), false);
+            set_upgrade(&state, request);
+            let result = send_with_host(&state, request, host, via_add);
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+                "malformed Host reached the socket: {host}, via AddRequestHeaders={via_add}"
+            );
+            assert_eq!(result, 0);
         }
     }
 }
