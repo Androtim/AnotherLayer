@@ -45,12 +45,23 @@ fn tls_error(error: Tls13Error) -> io::Error {
     io::Error::other(TlsFailure(error))
 }
 
-fn exchange_error(error: io::Error) -> (u32, String) {
+fn is_socket_timeout(error: &io::Error) -> bool {
+    // All transport sockets are blocking. On Unix an expired socket wait can
+    // report WouldBlock. TimedOut also covers TcpStream::connect_timeout.
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
+fn exchange_error(error: io::Error, websocket_upgrade: bool) -> (u32, String) {
     let code = if error
         .get_ref()
         .is_some_and(|inner| inner.is::<TlsFailure>())
     {
         ERROR_WINHTTP_SECURE_FAILURE
+    } else if websocket_upgrade && is_socket_timeout(&error) {
+        ERROR_WINHTTP_TIMEOUT
     } else {
         ERROR_WINHTTP_CANNOT_CONNECT
     };
@@ -92,7 +103,7 @@ impl Transport {
         trust: Option<Tls13TrustStore>,
         websocket_upgrade: bool,
     ) -> io::Result<Self> {
-        let socket = connect_loopback_stream(host, port, timeouts)?;
+        let socket = connect_loopback_stream(host, port, timeouts, websocket_upgrade)?;
         let mut reader = ReadState::default();
         let tls = if let Some(trust_store) = trust {
             let mut cfg = Tls13ClientConfig::new(host);
@@ -291,6 +302,7 @@ fn connect_loopback_stream(
     server_name: &str,
     server_port: u16,
     timeouts: &WinHttpTimeouts,
+    websocket_upgrade: bool,
 ) -> std::io::Result<TcpStream> {
     let addr = resolve_loopback_addr(server_name, server_port)
         .or_else(|| {
@@ -312,6 +324,14 @@ fn connect_loopback_stream(
                 &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_port),
                 connect_timeout,
             )
+            .map_err(|fallback| {
+                // Both loopback addresses failed. Preserve an expired wait.
+                if websocket_upgrade && is_socket_timeout(&e) {
+                    e
+                } else {
+                    fallback
+                }
+            })
         } else {
             Err(e)
         }
@@ -872,20 +892,22 @@ pub(super) fn exchange(
         send_headers,
         body,
     )?;
+    let websocket_upgrade = upgrade.is_some();
+    let map_error = |error| exchange_error(error, websocket_upgrade);
     let mut transport = Transport::connect(
         &request.server_name,
         request.server_port,
         &request.metadata.timeouts,
         trust,
-        upgrade.is_some(),
+        websocket_upgrade,
     )
-    .map_err(exchange_error)?;
-    transport.write_all(&wire).map_err(exchange_error)?;
+    .map_err(map_error)?;
+    transport.write_all(&wire).map_err(map_error)?;
 
     let mut reader = BufReader::new(&transport);
     let response =
         parse_http11_response(&mut reader, https_budget, request.metadata.verb == "HEAD")
-            .map_err(exchange_error)?;
+            .map_err(map_error)?;
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
     let switching_framing = response.headers.iter().any(|(name, _)| {

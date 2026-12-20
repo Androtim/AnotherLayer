@@ -57,6 +57,10 @@ pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 /// `ICU_REJECT_USERPWD` flag for `WinHttpCrackUrl` (`0x00000080`).
 pub const ICU_REJECT_USERPWD: u32 = 0x0000_0080;
 
+/// WinHTTP error: an operation reached its timeout (`12002`).
+// Spec: https://learn.microsoft.com/en-us/windows/win32/winhttp/error-messages
+const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
+
 /// WinHTTP error: malformed URL (`12005`).
 pub const ERROR_WINHTTP_INVALID_URL: u32 = 12005;
 /// WinHTTP error: unrecognized URL scheme (`12006`).
@@ -1036,11 +1040,19 @@ impl WinHttpState {
                     None => ERROR_INVALID_HANDLE,
                 }
             };
-            let detail = format!("WinHttpSetOption(0x{h_internet:x}, opt={dw_option}) -> {code}");
             if code == ERROR_SUCCESS {
-                return self.succeed_with("WinHttpSetOption", detail, 1);
+                return self.succeed_with(
+                    "WinHttpSetOption",
+                    format!("WinHttpSetOption(0x{h_internet:x}, opt={dw_option}) -> TRUE"),
+                    1,
+                );
             }
-            return self.fail_with("WinHttpSetOption", code, detail, 0);
+            return self.fail_with(
+                "WinHttpSetOption",
+                code,
+                format!("WinHttpSetOption(0x{h_internet:x}, opt={dw_option}) -> {code}"),
+                0,
+            );
         }
         if dw_buffer_length > MAX_OPTION_BYTES {
             return self.fail_with(
@@ -1638,16 +1650,14 @@ impl WinHttpState {
                 };
                 let exchange = match req.state {
                     RequestState::Writing { .. } => {
-                        Some(RequestExchange::from_table(&table, &req.metadata)?)
+                        Ok(Some(RequestExchange::from_table(&table, &req.metadata)?))
                     }
-                    RequestState::Sent(_) => None,
-                    _ => {
-                        return Err((
-                            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
-                            "request is not sent".into(),
-                        ))
-                    }
-                };
+                    RequestState::Sent(_) => Ok(None),
+                    RequestState::Open => Err("request is not sent"),
+                    RequestState::Exchanging => Err("request exchange in progress"),
+                    RequestState::Received(_) => Err("response already received"),
+                }
+                .map_err(|detail| (ERROR_WINHTTP_INCORRECT_HANDLE_STATE, detail.into()))?;
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
                     unreachable!("request was checked under the same lock");
                 };
@@ -1706,45 +1716,36 @@ impl WinHttpState {
         lpdw_buffer_length: *mut u32,
         lpdw_index: *mut u32,
     ) -> i32 {
-        if let Some(err) = self.validate_request_handle(h_request) {
-            return self.fail_with(
+        let query_id = dw_info_level & 0xFFFF;
+        let fail = |code| {
+            self.fail_with(
                 "WinHttpQueryHeaders",
-                err,
-                format!("WinHttpQueryHeaders(0x{h_request:x}) -> {err}"),
+                code,
+                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> {code}"),
                 0,
-            );
+            )
+        };
+        let succeed = || {
+            self.succeed_with(
+                "WinHttpQueryHeaders",
+                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> TRUE"),
+                1,
+            )
+        };
+        if let Some(err) = self.validate_request_handle(h_request) {
+            return fail(err);
         }
         if !is_valid_guest_ptr(lpdw_buffer_length) {
-            return self.fail_with(
-                "WinHttpQueryHeaders",
-                ERROR_INVALID_PARAMETER,
-                "WinHttpQueryHeaders invalid buffer length pointer".to_owned(),
-                0,
-            );
+            return fail(ERROR_INVALID_PARAMETER);
         }
         if !pwsz_name.is_null() && !is_valid_guest_ptr(pwsz_name) {
-            return self.fail_with(
-                "WinHttpQueryHeaders",
-                ERROR_INVALID_PARAMETER,
-                "WinHttpQueryHeaders invalid header name pointer".to_owned(),
-                0,
-            );
+            return fail(ERROR_INVALID_PARAMETER);
         }
         if !lp_buffer.is_null() && !is_valid_guest_ptr(lp_buffer) {
-            return self.fail_with(
-                "WinHttpQueryHeaders",
-                ERROR_INVALID_PARAMETER,
-                "WinHttpQueryHeaders invalid output buffer pointer".to_owned(),
-                0,
-            );
+            return fail(ERROR_INVALID_PARAMETER);
         }
         if !lpdw_index.is_null() && !is_valid_guest_ptr(lpdw_index) {
-            return self.fail_with(
-                "WinHttpQueryHeaders",
-                ERROR_INVALID_PARAMETER,
-                "WinHttpQueryHeaders invalid index pointer".to_owned(),
-                0,
-            );
+            return fail(ERROR_INVALID_PARAMETER);
         }
 
         let response = {
@@ -1754,29 +1755,18 @@ impl WinHttpState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match table.entries.get(&h_request) {
                 Some(HandleEntry::Request(req)) => match &req.state {
-                    RequestState::Received(exchange) => exchange.response.clone(),
-                    _ => {
-                        return self.fail_with(
-                            "WinHttpQueryHeaders",
-                            ERROR_WINHTTP_HEADER_NOT_FOUND,
-                            format!("WinHttpQueryHeaders(0x{h_request:x}) -> HEADER_NOT_FOUND"),
-                            0,
-                        );
-                    }
+                    RequestState::Received(exchange) => Ok(exchange.response.clone()),
+                    _ => Err(ERROR_WINHTTP_HEADER_NOT_FOUND),
                 },
-                _ => {
-                    return self.fail_with(
-                        "WinHttpQueryHeaders",
-                        ERROR_INVALID_HANDLE,
-                        format!("WinHttpQueryHeaders(0x{h_request:x}) -> ERROR_INVALID_HANDLE"),
-                        0,
-                    );
-                }
+                _ => Err(ERROR_INVALID_HANDLE),
             }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return fail(error),
         };
 
         let as_number = (dw_info_level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
-        let query_id = dw_info_level & 0xFFFF;
         let start_idx = if !lpdw_index.is_null() {
             unsafe { ptr::read_unaligned(lpdw_index) as usize }
         } else {
@@ -1803,23 +1793,13 @@ impl WinHttpState {
             WINHTTP_QUERY_CONTENT_TYPE => match find_header("content-type") {
                 Some(pair) => pair,
                 None => {
-                    return self.fail_with(
-                        "WinHttpQueryHeaders",
-                        ERROR_WINHTTP_HEADER_NOT_FOUND,
-                        "WinHttpQueryHeaders(Content-Type) -> HEADER_NOT_FOUND".to_owned(),
-                        0,
-                    );
+                    return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                 }
             },
             WINHTTP_QUERY_CONTENT_LENGTH => match find_header("content-length") {
                 Some(pair) => pair,
                 None if response.status_code == 101 => {
-                    return self.fail_with(
-                        "WinHttpQueryHeaders",
-                        ERROR_WINHTTP_HEADER_NOT_FOUND,
-                        "WinHttpQueryHeaders(Content-Length) -> HEADER_NOT_FOUND".to_owned(),
-                        0,
-                    );
+                    return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                 }
                 None => (response.body.len().to_string(), start_idx),
             },
@@ -1852,55 +1832,30 @@ impl WinHttpState {
             }
             WINHTTP_QUERY_CUSTOM => {
                 if pwsz_name.is_null() {
-                    return self.fail_with(
-                        "WinHttpQueryHeaders",
-                        ERROR_INVALID_PARAMETER,
-                        "WinHttpQueryHeaders(CUSTOM) null header name".to_owned(),
-                        0,
-                    );
+                    return fail(ERROR_INVALID_PARAMETER);
                 }
                 let name = unsafe { read_len_or_nul_wstr(pwsz_name, u32::MAX) };
                 match find_header(&name) {
                     Some(pair) => pair,
                     None => {
-                        return self.fail_with(
-                            "WinHttpQueryHeaders",
-                            ERROR_WINHTTP_HEADER_NOT_FOUND,
-                            format!("WinHttpQueryHeaders({name}) -> HEADER_NOT_FOUND"),
-                            0,
-                        );
+                        return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
                     }
                 }
             }
             _ => {
-                return self.fail_with(
-                    "WinHttpQueryHeaders",
-                    ERROR_WINHTTP_HEADER_NOT_FOUND,
-                    format!("WinHttpQueryHeaders(id={query_id}) -> HEADER_NOT_FOUND"),
-                    0,
-                );
+                return fail(ERROR_WINHTTP_HEADER_NOT_FOUND);
             }
         };
 
         let avail = unsafe { ptr::read_unaligned(lpdw_buffer_length) };
         if as_number {
             let Ok(num) = value_str.trim().parse::<u32>() else {
-                return self.fail_with(
-                    "WinHttpQueryHeaders",
-                    ERROR_INVALID_PARAMETER,
-                    format!("WinHttpQueryHeaders numeric parse failed for {value_str:?}"),
-                    0,
-                );
+                return fail(ERROR_INVALID_PARAMETER);
             };
             let need = size_of::<u32>() as u32;
             if lp_buffer.is_null() || avail < need {
                 unsafe { ptr::write_unaligned(lpdw_buffer_length, need) };
-                return self.fail_with(
-                    "WinHttpQueryHeaders",
-                    ERROR_INSUFFICIENT_BUFFER,
-                    "WinHttpQueryHeaders numeric -> INSUFFICIENT_BUFFER".to_owned(),
-                    0,
-                );
+                return fail(ERROR_INSUFFICIENT_BUFFER);
             }
             unsafe {
                 ptr::write_unaligned(lp_buffer.cast::<u32>(), num);
@@ -1909,23 +1864,14 @@ impl WinHttpState {
                     ptr::write_unaligned(lpdw_index, next_idx as u32);
                 }
             }
-            return self.succeed_with(
-                "WinHttpQueryHeaders",
-                format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}, num={num}) -> TRUE"),
-                1,
-            );
+            return succeed();
         }
 
         let wide: Vec<u16> = value_str.encode_utf16().chain(std::iter::once(0)).collect();
         let need_bytes = (wide.len() * 2) as u32;
         if lp_buffer.is_null() || avail < need_bytes {
             unsafe { ptr::write_unaligned(lpdw_buffer_length, need_bytes) };
-            return self.fail_with(
-                "WinHttpQueryHeaders",
-                ERROR_INSUFFICIENT_BUFFER,
-                "WinHttpQueryHeaders string -> INSUFFICIENT_BUFFER".to_owned(),
-                0,
-            );
+            return fail(ERROR_INSUFFICIENT_BUFFER);
         }
         unsafe {
             ptr::copy_nonoverlapping(
@@ -1939,11 +1885,7 @@ impl WinHttpState {
                 ptr::write_unaligned(lpdw_index, next_idx as u32);
             }
         }
-        self.succeed_with(
-            "WinHttpQueryHeaders",
-            format!("WinHttpQueryHeaders(0x{h_request:x}, id={query_id}) -> TRUE"),
-            1,
-        )
+        succeed()
     }
 
     /// `WinHttpQueryDataAvailable` -> reports remaining unread response body bytes.
