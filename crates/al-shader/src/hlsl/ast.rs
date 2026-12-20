@@ -24,6 +24,14 @@ pub(crate) enum ScalarTy {
     Double,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacySamplerDim {
+    D1,
+    D2,
+    D3,
+    Cube,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ty {
     Scalar(ScalarTy),
@@ -36,6 +44,7 @@ pub(crate) enum Ty {
     },
     Struct(String),
     Array(Box<Ty>, usize),
+    Texture1D(Box<Ty>),
     Texture2D(Box<Ty>),
     Texture2DArray(Box<Ty>),
     Texture3D(Box<Ty>),
@@ -49,6 +58,7 @@ pub(crate) enum Ty {
     SamplerState {
         comparison: bool,
     },
+    LegacySampler(LegacySamplerDim),
     StructuredBuffer(Box<Ty>),
     RwStructuredBuffer(Box<Ty>),
     AppendStructuredBuffer(Box<Ty>),
@@ -95,7 +105,8 @@ impl Ty {
     pub const fn is_handle_resource(&self) -> bool {
         matches!(
             self,
-            Self::Texture2D(_)
+            Self::Texture1D(_)
+                | Self::Texture2D(_)
                 | Self::Texture2DArray(_)
                 | Self::Texture3D(_)
                 | Self::TextureCube(_)
@@ -106,6 +117,7 @@ impl Ty {
                 | Self::Buffer(_)
                 | Self::RwBuffer(_)
                 | Self::SamplerState { .. }
+                | Self::LegacySampler(_)
                 | Self::StructuredBuffer(_)
                 | Self::RwStructuredBuffer(_)
                 | Self::AppendStructuredBuffer(_)

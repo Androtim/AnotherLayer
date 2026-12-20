@@ -384,8 +384,12 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
         "uint64_t" => Some(Ty::Scalar(ScalarTy::Uint64)),
         "float" | "half" | "min16float" | "min10float" => Some(Ty::Scalar(ScalarTy::Float)),
         "double" => Some(Ty::Scalar(ScalarTy::Double)),
-        "SamplerState" => Some(Ty::SamplerState { comparison: false }),
+        "SamplerState" | "sampler" => Some(Ty::SamplerState { comparison: false }),
         "SamplerComparisonState" => Some(Ty::SamplerState { comparison: true }),
+        "sampler1D" => Some(Ty::LegacySampler(LegacySamplerDim::D1)),
+        "sampler2D" => Some(Ty::LegacySampler(LegacySamplerDim::D2)),
+        "sampler3D" => Some(Ty::LegacySampler(LegacySamplerDim::D3)),
+        "samplerCUBE" | "samplerCube" => Some(Ty::LegacySampler(LegacySamplerDim::Cube)),
         "ByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: false }),
         "RWByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: true }),
         "RaytracingAccelerationStructure" => Some(Ty::RaytracingAccelerationStructure),
@@ -542,7 +546,8 @@ impl<'a> Parser<'a> {
         parse_builtin_type_name(name).is_some()
             || matches!(
                 name,
-                "Texture2D"
+                "Texture1D"
+                    | "Texture2D"
                     | "Texture2DArray"
                     | "Texture3D"
                     | "TextureCube"
@@ -750,8 +755,9 @@ impl<'a> Parser<'a> {
             return Ok((ty.with_row_major(row_major), norm));
         }
         match name.as_str() {
-            "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray"
-            | "Texture2DMS" | "Texture2DMSArray" | "RWTexture2D" | "Buffer" | "RWBuffer" => {
+            "Texture1D" | "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube"
+            | "TextureCubeArray" | "Texture2DMS" | "Texture2DMSArray" | "RWTexture2D"
+            | "Buffer" | "RWBuffer" => {
                 let (elem, elem_norm) = if self.eat(&TokKind::Lt) {
                     let (t, en) = self.parse_type_with_norm()?;
                     if self.eat(&TokKind::Comma) {
@@ -774,6 +780,7 @@ impl<'a> Parser<'a> {
                     (Ty::Vec(ScalarTy::Float, 4), NormKind::None)
                 };
                 let res_ty = match name.as_str() {
+                    "Texture1D" => Ty::Texture1D(Box::new(elem)),
                     "Texture2D" => Ty::Texture2D(Box::new(elem)),
                     "Texture2DArray" => Ty::Texture2DArray(Box::new(elem)),
                     "Texture3D" => Ty::Texture3D(Box::new(elem)),
@@ -1186,7 +1193,8 @@ impl<'a> Parser<'a> {
                         && !groupshared
                         && matches!(
                             ty,
-                            Ty::Texture2D(_)
+                            Ty::Texture1D(_)
+                                | Ty::Texture2D(_)
                                 | Ty::Texture2DArray(_)
                                 | Ty::Texture3D(_)
                                 | Ty::TextureCube(_)
@@ -1197,6 +1205,7 @@ impl<'a> Parser<'a> {
                                 | Ty::Buffer(_)
                                 | Ty::RwBuffer(_)
                                 | Ty::SamplerState { .. }
+                                | Ty::LegacySampler(_)
                                 | Ty::StructuredBuffer(_)
                                 | Ty::RwStructuredBuffer(_)
                                 | Ty::AppendStructuredBuffer(_)

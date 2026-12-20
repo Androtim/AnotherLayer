@@ -4124,6 +4124,11 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        "tex1D" | "tex1Dlod" | "tex1Dbias" | "tex1Dgrad" | "tex2D" | "tex2Dlod" | "tex2Dbias"
+        | "tex2Dgrad" | "tex3D" | "tex3Dlod" | "tex3Dbias" | "tex3Dgrad" | "texCUBE"
+        | "texCUBElod" | "texCUBEbias" | "texCUBEgrad" => {
+            eval_legacy_tex_sample(l, name, args, span)
+        }
         "NonUniformResourceIndex" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -4145,6 +4150,287 @@ pub(crate) fn eval_builtin_call(
             format!("undeclared identifier or unsupported intrinsic `{name}`"),
         )),
     }
+}
+
+fn eval_legacy_tex_sample(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        AutoOrGrad,
+        Lod,
+        Bias,
+        Grad,
+    }
+    let (dim, mode, coord_comps): (LegacySamplerDim, Mode, u8) = match name {
+        "tex1D" => (LegacySamplerDim::D1, Mode::AutoOrGrad, 1),
+        "tex1Dlod" => (LegacySamplerDim::D1, Mode::Lod, 1),
+        "tex1Dbias" => (LegacySamplerDim::D1, Mode::Bias, 1),
+        "tex1Dgrad" => (LegacySamplerDim::D1, Mode::Grad, 1),
+        "tex2D" => (LegacySamplerDim::D2, Mode::AutoOrGrad, 2),
+        "tex2Dlod" => (LegacySamplerDim::D2, Mode::Lod, 2),
+        "tex2Dbias" => (LegacySamplerDim::D2, Mode::Bias, 2),
+        "tex2Dgrad" => (LegacySamplerDim::D2, Mode::Grad, 2),
+        "tex3D" => (LegacySamplerDim::D3, Mode::AutoOrGrad, 3),
+        "tex3Dlod" => (LegacySamplerDim::D3, Mode::Lod, 3),
+        "tex3Dbias" => (LegacySamplerDim::D3, Mode::Bias, 3),
+        "tex3Dgrad" => (LegacySamplerDim::D3, Mode::Grad, 3),
+        "texCUBE" => (LegacySamplerDim::Cube, Mode::AutoOrGrad, 3),
+        "texCUBElod" => (LegacySamplerDim::Cube, Mode::Lod, 3),
+        "texCUBEbias" => (LegacySamplerDim::Cube, Mode::Bias, 3),
+        "texCUBEgrad" => (LegacySamplerDim::Cube, Mode::Grad, 3),
+        _ => unreachable!(),
+    };
+    let use_grad = match mode {
+        Mode::AutoOrGrad => {
+            if args.len() != 2 && args.len() != 4 {
+                return Err(l.err(
+                    span,
+                    "X3013",
+                    format!("`{name}` expects 2 or 4 argument(s), got {}", args.len()),
+                ));
+            }
+            args.len() == 4
+        }
+        Mode::Lod | Mode::Bias => {
+            expect_arg_count(l, name, args, 2, span)?;
+            false
+        }
+        Mode::Grad => {
+            expect_arg_count(l, name, args, 4, span)?;
+            true
+        }
+    };
+
+    let (inner, _) = super::lower::peel_non_uniform(&args[0]);
+    let (tex_res, samp_res, idx_expr_opt) = match &inner.kind {
+        ExprKind::Ident(s_name) => {
+            let tex = l.lookup_resource(s_name).ok_or_else(|| {
+                l.err(
+                    args[0].span,
+                    "X3000",
+                    format!(
+                        "`{name}` sampler argument `{s_name}` must be a declared legacy sampler"
+                    ),
+                )
+            })?;
+            let samp_name = l
+                .legacy_sampler_pairs
+                .get(&tex.name)
+                .cloned()
+                .ok_or_else(|| {
+                    l.err(
+                        args[0].span,
+                        "X3017",
+                        format!("`{name}` expects a legacy sampler1D/2D/3D/CUBE resource"),
+                    )
+                })?;
+            let samp = l.resources.get(&samp_name).cloned().ok_or_else(|| {
+                l.err(
+                    args[0].span,
+                    "X3000",
+                    format!("internal error: missing paired sampler for `{s_name}`"),
+                )
+            })?;
+            (tex, samp, None)
+        }
+        ExprKind::Index(base, idx_expr) => {
+            let ExprKind::Ident(s_name) = &base.kind else {
+                return Err(l.err(
+                    args[0].span,
+                    "X3000",
+                    format!("`{name}` sampler argument must be a declared legacy sampler or indexed array"),
+                ));
+            };
+            let tex = l.lookup_resource(s_name).ok_or_else(|| {
+                l.err(
+                    args[0].span,
+                    "X3000",
+                    format!(
+                        "`{name}` sampler argument `{s_name}` must be a declared legacy sampler"
+                    ),
+                )
+            })?;
+            let samp_name = l
+                .legacy_sampler_pairs
+                .get(&tex.name)
+                .cloned()
+                .ok_or_else(|| {
+                    l.err(
+                        args[0].span,
+                        "X3017",
+                        format!("`{name}` expects a legacy sampler1D/2D/3D/CUBE resource"),
+                    )
+                })?;
+            let samp = l.resources.get(&samp_name).cloned().ok_or_else(|| {
+                l.err(
+                    args[0].span,
+                    "X3000",
+                    format!("internal error: missing paired sampler for `{s_name}`"),
+                )
+            })?;
+            (tex, samp, Some(idx_expr.as_ref()))
+        }
+        _ => {
+            return Err(l.err(
+                args[0].span,
+                "X3000",
+                format!("`{name}` sampler argument must be a declared legacy sampler"),
+            ));
+        }
+    };
+
+    let dim_ok = matches!(
+        (dim, &tex_res.ty),
+        (LegacySamplerDim::D1, Ty::Texture1D(_))
+            | (LegacySamplerDim::D2, Ty::Texture2D(_))
+            | (LegacySamplerDim::D3, Ty::Texture3D(_))
+            | (LegacySamplerDim::Cube, Ty::TextureCube(_))
+    );
+    if !dim_ok {
+        return Err(l.err(
+            args[0].span,
+            "X3017",
+            format!(
+                "`{name}` sampler dimension does not match declaration of `{}`",
+                tex_res.name
+            ),
+        ));
+    }
+
+    l.used_resources.insert(tex_res.name.clone());
+    l.used_resources.insert(samp_res.name.clone());
+
+    let (t_slot, s_slot, rel_reg, rel_val) = if let Some(idx_expr) = idx_expr_opt {
+        let (idx_inner, _) = super::lower::peel_non_uniform(idx_expr);
+        if let Some(ci) = eval_const_i32_scalar(idx_inner) {
+            if let Some(len) = tex_res.array_len {
+                if ci < 0 || (ci as usize) >= len {
+                    return Err(l.err(
+                        idx_expr.span,
+                        "X3504",
+                        format!(
+                            "legacy sampler array index {ci} out of bounds for `{}`[{len}]",
+                            tex_res.name
+                        ),
+                    ));
+                }
+            }
+            (
+                tex_res.slot.saturating_add(ci.max(0) as u32),
+                samp_res.slot.saturating_add(ci.max(0) as u32),
+                None,
+                None,
+            )
+        } else {
+            let iv = l.eval_expr(idx_inner)?;
+            let iu = l.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+            l.free_val(&iv);
+            let r0 = iu.regs[0];
+            (tex_res.slot, samp_res.slot, Some(r0), Some(iu))
+        }
+    } else {
+        (tex_res.slot, samp_res.slot, None, None)
+    };
+
+    let coord_swz = match coord_comps {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 0],
+        _ => [0, 1, 2, 3],
+    };
+    let dst = l.alloc_temp();
+    let res = match mode {
+        Mode::Lod | Mode::Bias => {
+            let uv_v = l.eval_expr(&args[1])?;
+            let uv4 = l.cast_val(&uv_v, &Ty::Vec(ScalarTy::Float, 4), args[1].span)?;
+            l.free_val(&uv_v);
+            let op = if matches!(mode, Mode::Lod) {
+                OP_SAMPLE_L
+            } else {
+                OP_SAMPLE_B
+            };
+            l.sm5.emit_body_ext(
+                op,
+                0,
+                false,
+                false,
+                None,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(uv4.regs[0], coord_swz),
+                    l.op_t_rel(tex_res.sym_id, t_slot, [0, 1, 2, 3], rel_reg),
+                    l.op_s_rel(samp_res.sym_id, s_slot, rel_reg),
+                    Op::src_r(uv4.regs[0], [3, 3, 3, 3]),
+                ],
+            );
+            l.free_val(&uv4);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 4),
+                regs: vec![dst],
+            })
+        }
+        _ => {
+            let coord_ty = if coord_comps == 1 {
+                Ty::Scalar(ScalarTy::Float)
+            } else {
+                Ty::Vec(ScalarTy::Float, coord_comps)
+            };
+            let uv_v = l.eval_expr(&args[1])?;
+            let uv = l.cast_val(&uv_v, &coord_ty, args[1].span)?;
+            l.free_val(&uv_v);
+            if use_grad {
+                let ddx_v = l.eval_expr(&args[2])?;
+                let ddx = l.cast_val(&ddx_v, &coord_ty, args[2].span)?;
+                l.free_val(&ddx_v);
+                let ddy_v = l.eval_expr(&args[3])?;
+                let ddy = l.cast_val(&ddy_v, &coord_ty, args[3].span)?;
+                l.free_val(&ddy_v);
+                l.sm5.emit_body_ext(
+                    OP_SAMPLE_D,
+                    0,
+                    false,
+                    false,
+                    None,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(tex_res.sym_id, t_slot, [0, 1, 2, 3], rel_reg),
+                        l.op_s_rel(samp_res.sym_id, s_slot, rel_reg),
+                        Op::src_r(ddx.regs[0], coord_swz),
+                        Op::src_r(ddy.regs[0], coord_swz),
+                    ],
+                );
+                l.free_val(&ddx);
+                l.free_val(&ddy);
+            } else {
+                l.sm5.emit_body_ext(
+                    OP_SAMPLE,
+                    0,
+                    false,
+                    false,
+                    None,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(tex_res.sym_id, t_slot, [0, 1, 2, 3], rel_reg),
+                        l.op_s_rel(samp_res.sym_id, s_slot, rel_reg),
+                    ],
+                );
+            }
+            l.free_val(&uv);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 4),
+                regs: vec![dst],
+            })
+        }
+    };
+    if let Some(rv) = &rel_val {
+        l.free_val(rv);
+    }
+    res
 }
 
 fn resolve_resource_by_expr(
@@ -4208,11 +4494,24 @@ fn resolve_sampler_by_expr(
                 l.used_resources.insert(res.name);
                 return Ok((res.slot, res.sym_id, None, None));
             }
+            if let Some(samp_name) = l.legacy_sampler_pairs.get(&res.name).cloned() {
+                if let Some(samp) = l.resources.get(&samp_name).cloned() {
+                    l.used_resources.insert(samp.name);
+                    return Ok((samp.slot, samp.sym_id, None, None));
+                }
+            }
         }
     } else if let ExprKind::Index(base, idx_expr) = &inner.kind {
         if let ExprKind::Ident(name) = &base.kind {
             if let Some(res) = l.lookup_resource(name) {
-                if matches!(res.ty, Ty::SamplerState { .. }) {
+                let samp_opt = if matches!(res.ty, Ty::SamplerState { .. }) {
+                    Some(res)
+                } else {
+                    l.legacy_sampler_pairs
+                        .get(&res.name)
+                        .and_then(|sn| l.resources.get(sn).cloned())
+                };
+                if let Some(res) = samp_opt {
                     l.used_resources.insert(res.name);
                     let (idx_inner, _) = super::lower::peel_non_uniform(idx_expr);
                     if let Some(ci) = eval_const_i32_scalar(idx_inner) {
@@ -5737,6 +6036,52 @@ pub(crate) fn eval_method_call(
     let t_rel = res.rel_reg;
     let t_tmp_val = res.tmp_val;
     let result = match res_ty {
+        Ty::Texture1D(elem) => {
+            let tgt = ResTarget {
+                label: "Texture1D",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                rel_reg: t_rel,
+                coord_comps: 1,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0], true, span),
+                "Load" => {
+                    expect_arg_count(l, "Texture1D.Load", args, 1, span)?;
+                    validate_tex_elem_ty(l, &elem, "Texture1D.Load", span)?;
+                    let loc_v = l.eval_expr(&args[0])?;
+                    let loc = l.cast_val(&loc_v, &Ty::Vec(ScalarTy::Int, 2), args[0].span)?;
+                    l.free_val(&loc_v);
+                    let dst = l.alloc_temp();
+                    let mask = ty_mask(&elem);
+                    l.sm5.emit_body_ext(
+                        crate::dxbc::SM5_OP_LD,
+                        0,
+                        false,
+                        false,
+                        None,
+                        &[
+                            Op::dst_r(dst, mask),
+                            Op::src_r(loc.regs[0], [0, 1, 1, 1]),
+                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        ],
+                    );
+                    l.free_val(&loc);
+                    Ok(Val {
+                        ty: *elem,
+                        regs: vec![dst],
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported Texture1D method `{method}`"),
+                )),
+            }
+        }
         Ty::Texture2D(elem) => {
             let tgt = ResTarget {
                 label: "Texture2D",

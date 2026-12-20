@@ -26,33 +26,48 @@ fn strip_comments_preserve_lines(src: &str, source_name: &str) -> Result<String,
     let mut i = 0usize;
     let mut line = 1usize;
     let mut in_string = false;
+    let mut in_char = false;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if in_string {
+        if in_string || in_char {
+            let quote = if in_string { b'"' } else { b'\'' };
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(b as char);
-                out.push(bytes[i + 1] as char);
-                if bytes[i + 1] == b'\n' {
+                out.push('\\');
+                let next = norm[i + 1..].chars().next().unwrap_or('\n');
+                out.push(next);
+                if next == '\n' {
                     line += 1;
                 }
-                i += 2;
+                i += 1 + next.len_utf8();
                 continue;
             }
-            if b == b'"' {
-                in_string = false;
+            if b == quote {
+                if in_string {
+                    in_string = false;
+                } else {
+                    in_char = false;
+                }
             } else if b == b'\n' {
                 in_string = false;
+                in_char = false;
                 line += 1;
             }
-            out.push(b as char);
-            i += 1;
+            let ch_len = norm[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&norm[i..i + ch_len]);
+            i += ch_len;
             continue;
         }
 
         if b == b'"' {
             in_string = true;
             out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_char = true;
+            out.push('\'');
             i += 1;
             continue;
         }
@@ -95,8 +110,9 @@ fn strip_comments_preserve_lines(src: &str, source_name: &str) -> Result<String,
         if b == b'\n' {
             line += 1;
         }
-        out.push(b as char);
-        i += 1;
+        let ch_len = norm[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&norm[i..i + ch_len]);
+        i += ch_len;
     }
     Ok(out)
 }
@@ -113,7 +129,6 @@ fn splice_lines(src: &str) -> Vec<String> {
             if trimmed_len > 0 && combined.as_bytes()[trimmed_len - 1] == b'\\' {
                 combined.truncate(trimmed_len - 1);
                 i += 1;
-                combined.push(' ');
                 combined.push_str(raw_lines[i]);
                 extra_blank += 1;
             } else {
@@ -309,12 +324,13 @@ fn expand_macros_inner(
             push_str_checked(&mut out, ident, budget)?;
             continue;
         }
-        if *budget == 0 {
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        if ch_len > *budget {
             return Err("macro expansion output exceeded safety limit");
         }
-        *budget -= 1;
-        out.push(b as char);
-        i += 1;
+        *budget -= ch_len;
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
     }
     Ok(out)
 }
@@ -643,6 +659,16 @@ fn tokenize_pp_expr(s: &str) -> Vec<PpTok> {
                     i += 1;
                 }
                 let val = u64::from_str_radix(&s[start + 2..i], 16).unwrap_or(0) as i64;
+                while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
+                    i += 1;
+                }
+                toks.push(PpTok::Num(val));
+            } else if b[i] == b'0' && i + 1 < b.len() && (b[i + 1] == b'b' || b[i + 1] == b'B') {
+                i += 2;
+                while i < b.len() && matches!(b[i], b'0' | b'1') {
+                    i += 1;
+                }
+                let val = u64::from_str_radix(&s[start + 2..i], 2).unwrap_or(0) as i64;
                 while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                     i += 1;
                 }
@@ -1056,25 +1082,28 @@ pub(crate) fn preprocess(
 
     let mut cond_stack: Vec<CondFrame> = Vec::new();
     let mut out = String::with_capacity(stripped.len());
+    let mut diag_file: String = source_name.to_owned();
+    let mut diag_line_offset: i64 = 0;
 
     let mut idx = 0usize;
     while idx < lines.len() {
         let line_str = &lines[idx];
-        let line_no = idx + 1;
+        let line_no = ((idx as i64 + 1).saturating_add(diag_line_offset)).max(1) as usize;
         let parent_active = cond_stack.last().map_or(true, |f| f.active);
         let trimmed = line_str.trim_start();
         if let Some(after_hash) = trimmed.strip_prefix('#') {
             let dir_trimmed = after_hash.trim_start();
-            let (kw, rest) = match dir_trimmed.find(|c: char| c.is_ascii_whitespace()) {
-                Some(pos) => (&dir_trimmed[..pos], &dir_trimmed[pos..]),
-                None => (dir_trimmed, ""),
-            };
+            let kw_end = dir_trimmed
+                .bytes()
+                .position(|b| !is_ident_cont(b))
+                .unwrap_or(dir_trimmed.len());
+            let (kw, rest) = (&dir_trimmed[..kw_end], &dir_trimmed[kw_end..]);
             match kw {
                 "ifdef" => {
                     let sym = rest.split_whitespace().next().unwrap_or("");
                     if sym.is_empty() {
                         return Err(HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1093,7 +1122,7 @@ pub(crate) fn preprocess(
                     let sym = rest.split_whitespace().next().unwrap_or("");
                     if sym.is_empty() {
                         return Err(HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1111,7 +1140,7 @@ pub(crate) fn preprocess(
                 "if" => {
                     let cond = if parent_active {
                         eval_pp_if_expr(rest, &macros).map_err(|msg| {
-                            HlslCompileError::new(source_name, line_no, 1, "X3000", msg)
+                            HlslCompileError::new(&diag_file, line_no, 1, "X3000", msg)
                         })?
                     } else {
                         false
@@ -1126,7 +1155,7 @@ pub(crate) fn preprocess(
                 "elif" => {
                     let top = cond_stack.last_mut().ok_or_else(|| {
                         HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1135,7 +1164,7 @@ pub(crate) fn preprocess(
                     })?;
                     if top.seen_else {
                         return Err(HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1144,7 +1173,7 @@ pub(crate) fn preprocess(
                     }
                     let take = if top.parent_active && !top.any_taken {
                         eval_pp_if_expr(rest, &macros).map_err(|msg| {
-                            HlslCompileError::new(source_name, line_no, 1, "X3000", msg)
+                            HlslCompileError::new(&diag_file, line_no, 1, "X3000", msg)
                         })?
                     } else {
                         false
@@ -1155,7 +1184,7 @@ pub(crate) fn preprocess(
                 "else" => {
                     let top = cond_stack.last_mut().ok_or_else(|| {
                         HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1164,7 +1193,7 @@ pub(crate) fn preprocess(
                     })?;
                     if top.seen_else {
                         return Err(HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1178,7 +1207,7 @@ pub(crate) fn preprocess(
                 "endif" => {
                     if cond_stack.pop().is_none() {
                         return Err(HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1189,7 +1218,7 @@ pub(crate) fn preprocess(
                 "define" if parent_active => {
                     let (name, def) = parse_define_directive(rest).ok_or_else(|| {
                         HlslCompileError::new(
-                            source_name,
+                            &diag_file,
                             line_no,
                             1,
                             "X3000",
@@ -1205,17 +1234,34 @@ pub(crate) fn preprocess(
                 }
                 "error" if parent_active => {
                     return Err(HlslCompileError::new(
-                        source_name,
+                        &diag_file,
                         line_no,
                         1,
                         "X3000",
                         format!("#error {}", rest.trim()),
                     ));
                 }
+                "line" if parent_active => {
+                    let mut parts = rest.split_whitespace();
+                    if let Some(num_tok) = parts.next() {
+                        if let Ok(target_line) = num_tok.parse::<i64>() {
+                            let next_physical = (idx as i64).saturating_add(2);
+                            diag_line_offset = target_line.saturating_sub(next_physical);
+                        }
+                    }
+                    if let Some(fname_tok) = parts.next() {
+                        if let Some(unquoted) = fname_tok
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                        {
+                            diag_file = unquoted.to_owned();
+                        }
+                    }
+                }
                 "pragma" | "line" | "warning" | "" => {}
                 "include" if parent_active => {
                     return Err(HlslCompileError::new(
-                        source_name,
+                        &diag_file,
                         line_no,
                         1,
                         "X1507",
@@ -1225,7 +1271,7 @@ pub(crate) fn preprocess(
                 _ if !parent_active => {}
                 other => {
                     return Err(HlslCompileError::new(
-                        source_name,
+                        &diag_file,
                         line_no,
                         1,
                         "X3000",
@@ -1255,7 +1301,7 @@ pub(crate) fn preprocess(
                 combined.push_str(next_line);
             }
             let expanded = expand_macros(&combined, &macros, &BTreeSet::new(), false)
-                .map_err(|msg| HlslCompileError::new(source_name, line_no, 1, "X3000", msg))?;
+                .map_err(|msg| HlslCompileError::new(&diag_file, line_no, 1, "X3000", msg))?;
             out.push_str(&expanded);
             for _ in 0..consumed_extra {
                 out.push('\n');
@@ -1267,9 +1313,11 @@ pub(crate) fn preprocess(
     }
 
     if !cond_stack.is_empty() {
+        let eof_line =
+            ((lines.len().max(1) as i64).saturating_add(diag_line_offset)).max(1) as usize;
         return Err(HlslCompileError::new(
-            source_name,
-            lines.len().max(1),
+            &diag_file,
+            eof_line,
             1,
             "X3000",
             "unterminated #if/#ifdef conditional block",

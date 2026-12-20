@@ -187,6 +187,9 @@ pub(crate) struct Lowerer<'a> {
     pub cb_field_map: BTreeMap<String, (usize, CBufferField)>,
     pub cb_var_map: BTreeMap<String, (usize, Ty)>,
     pub resources: BTreeMap<String, ResourceInfo>,
+    /// Maps canonical legacy sampler resource name (`sampler1D`/`2D`/`3D`/`CUBE`)
+    /// to its synthesized paired `SamplerState` resource name.
+    pub legacy_sampler_pairs: BTreeMap<String, String>,
     pub tgsms: BTreeMap<String, TgsmInfo>,
     pub static_globals: Vec<GlobalVarDecl>,
     pub functions: BTreeMap<String, Vec<FunctionDecl>>,
@@ -317,6 +320,7 @@ fn bindless_ty_suffix(ty: &Ty) -> String {
 
 fn bindless_type_key(ty: &Ty) -> Option<String> {
     match ty {
+        Ty::Texture1D(e) => Some(format!("t_tex1d_{}", bindless_ty_suffix(e))),
         Ty::Texture2D(e) => Some(format!("t_tex2d_{}", bindless_ty_suffix(e))),
         Ty::Texture2DArray(e) => Some(format!("t_tex2darr_{}", bindless_ty_suffix(e))),
         Ty::Texture3D(e) => Some(format!("t_tex3d_{}", bindless_ty_suffix(e))),
@@ -860,17 +864,26 @@ impl<'a> Lowerer<'a> {
         let mut used_t = BTreeSet::new();
         let mut used_s = BTreeSet::new();
         let mut used_u = BTreeSet::new();
+        let mut reserved_names: BTreeSet<String> =
+            non_cb_res_decls.iter().map(|r| r.name.clone()).collect();
         for r in &non_cb_res_decls {
             if let Some(reg) = &r.register {
+                let count = r.array_len.unwrap_or(1).max(1) as u32;
                 match reg.kind {
                     't' => {
-                        used_t.insert(reg.slot);
+                        for s in reg.slot..reg.slot.saturating_add(count) {
+                            used_t.insert(s);
+                        }
                     }
                     's' => {
-                        used_s.insert(reg.slot);
+                        for s in reg.slot..reg.slot.saturating_add(count) {
+                            used_s.insert(s);
+                        }
                     }
                     'u' => {
-                        used_u.insert(reg.slot);
+                        for s in reg.slot..reg.slot.saturating_add(count) {
+                            used_u.insert(s);
+                        }
                     }
                     _ => {
                         return Err(HlslCompileError::new(
@@ -891,11 +904,90 @@ impl<'a> Lowerer<'a> {
         let mut next_s = 0u32;
         let mut next_u = 0u32;
         let mut resources = BTreeMap::new();
+        let mut legacy_sampler_pairs = BTreeMap::new();
         for r in non_cb_res_decls {
+            if let Ty::LegacySampler(dim) = r.ty {
+                let count = r.array_len.unwrap_or(1).max(1) as u32;
+                let space = r.register.as_ref().map_or(0, |reg| reg.space);
+                let t_slot = match &r.register {
+                    Some(reg) if reg.kind == 't' => reg.slot,
+                    _ => {
+                        while (next_t..next_t.saturating_add(count)).any(|s| used_t.contains(&s)) {
+                            next_t += 1;
+                        }
+                        for s in next_t..next_t.saturating_add(count) {
+                            used_t.insert(s);
+                        }
+                        let base = next_t;
+                        next_t = next_t.saturating_add(count);
+                        base
+                    }
+                };
+                let s_slot = match &r.register {
+                    Some(reg) if reg.kind == 's' => reg.slot,
+                    _ => {
+                        while (next_s..next_s.saturating_add(count)).any(|s| used_s.contains(&s)) {
+                            next_s += 1;
+                        }
+                        for s in next_s..next_s.saturating_add(count) {
+                            used_s.insert(s);
+                        }
+                        let base = next_s;
+                        next_s = next_s.saturating_add(count);
+                        base
+                    }
+                };
+                let tex_elem = Box::new(Ty::Vec(ScalarTy::Float, 4));
+                let tex_ty = match dim {
+                    LegacySamplerDim::D1 => Ty::Texture1D(tex_elem),
+                    LegacySamplerDim::D2 => Ty::Texture2D(tex_elem),
+                    LegacySamplerDim::D3 => Ty::Texture3D(tex_elem),
+                    LegacySamplerDim::Cube => Ty::TextureCube(tex_elem),
+                };
+                let base_samp_name = format!("__al_legacy_samp_{}", r.name);
+                let mut samp_name = base_samp_name.clone();
+                let mut disambig = 0u32;
+                while reserved_names.contains(&samp_name) || resources.contains_key(&samp_name) {
+                    disambig += 1;
+                    samp_name = format!("{base_samp_name}_{disambig}");
+                }
+                reserved_names.insert(samp_name.clone());
+                resources.insert(
+                    r.name.clone(),
+                    ResourceInfo {
+                        ty: tex_ty,
+                        name: r.name.clone(),
+                        array_len: r.array_len,
+                        unbounded: false,
+                        slot: t_slot,
+                        space,
+                        sym_id: 0,
+                        globally_coherent: r.globally_coherent,
+                        elem_norm: r.elem_norm,
+                    },
+                );
+                resources.insert(
+                    samp_name.clone(),
+                    ResourceInfo {
+                        ty: Ty::SamplerState { comparison: false },
+                        name: samp_name.clone(),
+                        array_len: r.array_len,
+                        unbounded: false,
+                        slot: s_slot,
+                        space,
+                        sym_id: 0,
+                        globally_coherent: false,
+                        elem_norm: NormKind::None,
+                    },
+                );
+                legacy_sampler_pairs.insert(r.name, samp_name);
+                continue;
+            }
             let (slot, space) = match (&r.ty, &r.register) {
                 (_, Some(reg)) => (reg.slot, reg.space),
                 (
-                    Ty::Texture2D(_)
+                    Ty::Texture1D(_)
+                    | Ty::Texture2D(_)
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
                     | Ty::TextureCube(_)
@@ -1004,6 +1096,7 @@ impl<'a> Lowerer<'a> {
             cb_field_map,
             cb_var_map,
             resources,
+            legacy_sampler_pairs,
             tgsms,
             static_globals,
             functions,
@@ -1130,6 +1223,9 @@ impl<'a> Lowerer<'a> {
             }
             if self.resources.contains_key(id) {
                 self.used_resources.insert(id.clone());
+                if let Some(samp_name) = self.legacy_sampler_pairs.get(id).cloned() {
+                    self.used_resources.insert(samp_name);
+                }
             }
             if self.tgsms.contains_key(id) {
                 self.used_tgsms.insert(id.clone());
@@ -1853,7 +1949,8 @@ impl<'a> Lowerer<'a> {
                     any_nonzero_space = true;
                 }
                 match &res.ty {
-                    Ty::Texture2D(_)
+                    Ty::Texture1D(_)
+                    | Ty::Texture2D(_)
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
                     | Ty::TextureCube(_)
@@ -1926,7 +2023,8 @@ impl<'a> Lowerer<'a> {
                     .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1)
             };
             match &res.ty {
-                Ty::Texture2D(elem)
+                Ty::Texture1D(elem)
+                | Ty::Texture2D(elem)
                 | Ty::Texture2DArray(elem)
                 | Ty::Texture3D(elem)
                 | Ty::TextureCube(elem)
@@ -1936,6 +2034,7 @@ impl<'a> Lowerer<'a> {
                 | Ty::Buffer(elem) => {
                     let dim_code = match &res.ty {
                         Ty::Buffer(_) => 1u32,
+                        Ty::Texture1D(_) => 2,
                         Ty::Texture2D(_) => 3,
                         Ty::Texture2DMS(_) => 4,
                         Ty::Texture3D(_) => 5,
@@ -7537,7 +7636,8 @@ impl<'a> Lowerer<'a> {
                         Some(Ty::Vec(ScalarTy::Float, 2))
                     }
                     (
-                        Ty::Texture2D(e)
+                        Ty::Texture1D(e)
+                        | Ty::Texture2D(e)
                         | Ty::Texture2DArray(e)
                         | Ty::Texture3D(e)
                         | Ty::TextureCube(e)
@@ -7560,7 +7660,8 @@ impl<'a> Lowerer<'a> {
                         | "GatherCmpAlpha",
                     ) => Some(Ty::Vec(ScalarTy::Float, 4)),
                     (
-                        Ty::Texture2D(_)
+                        Ty::Texture1D(_)
+                        | Ty::Texture2D(_)
                         | Ty::Texture2DArray(_)
                         | Ty::Texture3D(_)
                         | Ty::TextureCube(_)
@@ -10951,6 +11052,7 @@ impl<'a> Lowerer<'a> {
             let res = &self.resources[rname];
             let (sit, ret, dim) = match &res.ty {
                 Ty::Buffer(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 1),
+                Ty::Texture1D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 2),
                 Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 4),
                 Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 6),
                 Ty::Texture2DMSArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 7),
