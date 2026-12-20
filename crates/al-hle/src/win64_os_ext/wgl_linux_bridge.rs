@@ -4548,6 +4548,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn session_capture_and_auto_close_queues_close_on_target_swap() {
         let _egl_guard = EGL_TEST_LOCK
             .lock()
