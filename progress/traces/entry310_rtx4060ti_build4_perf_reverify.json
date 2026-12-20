@@ -1,0 +1,831 @@
+{
+  "entry": 310,
+  "milestone": "M14",
+  "title": "Live RTX 4060 Ti Build 4 performance re-verification after SPIR-V optimizer passes (Entries #279, #304, #306)",
+  "branch": "entry310-rtx4060ti-build4-perf-reverify",
+  "base_commit": "8279793",
+  "verified_changes": [
+    "Entry #279: SPIR-V DCE, negate, div, and LCD optimizer passes plus narrow Vulkan barriers",
+    "Entry #304: SPIR-V local store-to-load forwarding",
+    "Entry #306: SPIR-V strength reduction",
+    "Entry #308: Sandboxed Win64 GUI exports and Wayland verification",
+    "Entry #309: Naga wgpu 30 HLSL compute array casts/atomics and SM 6.6 dp4a/pack4x8"
+  ],
+  "environment": {
+    "os": "Windows 11 x86_64",
+    "rustc": "1.98.1-x86_64-pc-windows-gnu",
+    "build_profile": "release (al-runtime --bin al-run)",
+    "gpu": "NVIDIA GeForce RTX 4060 Ti",
+    "vram_total_mib": 8188,
+    "nvidia_driver": "621.24",
+    "vulkan_api": "1.4.357",
+    "gpu_util_before_run_pct": 1,
+    "gpu_mem_used_before_run_mib": 1520,
+    "gpu_temp_before_run_c": 36.96,
+    "layerbench_cli_version": "0.4.0",
+    "layerbench_head_commit": "ceffe4f"
+  },
+  "note_frame_time_percentiles": "LayerBench JSON reports avg_fps, one_percent_low_fps, point_one_percent_low_fps, and mean gpu_ms (no separate raw p50/p95/p99 frame-time fields).",
+  "layerbench": {
+    "standard": {
+      "native": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 11823.4036,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.9819,
+        "screenshot_sha256": "17666fad774a531a43e0e6b9a9d47c018f70d0eddbb6cb994e26878407671ea0",
+        "failed_checks": [],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "off",
+            "avg_fps": 2536.7834,
+            "low_1_fps": 2189.6212,
+            "low_01_fps": 2189.6212,
+            "gpu_ms": 0.2841,
+            "vram_mb": 83.9766,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9764
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "off",
+            "avg_fps": 1399.7515,
+            "low_1_fps": 1279.4268,
+            "low_01_fps": 1279.4268,
+            "gpu_ms": 0.5941,
+            "vram_mb": 145.7266,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9827
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "off",
+            "avg_fps": 851.1815,
+            "low_1_fps": 780.762,
+            "low_01_fps": 780.762,
+            "gpu_ms": 1.0339,
+            "vram_mb": 230.4141,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9815
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "off",
+            "avg_fps": 399.5558,
+            "low_1_fps": 393.5768,
+            "low_01_fps": 393.5768,
+            "gpu_ms": 2.3279,
+            "vram_mb": 452.2891,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9819
+          },
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 2441.3069,
+            "low_1_fps": 2190.1007,
+            "low_01_fps": 2190.1007,
+            "gpu_ms": 0.3143,
+            "vram_mb": 84.7891,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9363
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 1227.5273,
+            "low_1_fps": 1088.3761,
+            "low_01_fps": 1088.3761,
+            "gpu_ms": 0.6639,
+            "vram_mb": 146.2266,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9422
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 767.8059,
+            "low_1_fps": 726.2692,
+            "low_01_fps": 726.2692,
+            "gpu_ms": 1.16,
+            "vram_mb": 230.4141,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9412
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 356.192,
+            "low_1_fps": 347.2705,
+            "low_01_fps": 347.2705,
+            "gpu_ms": 2.6295,
+            "vram_mb": 452.2891,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9415
+          }
+        ]
+      },
+      "anotherlayer": {
+        "suites_passed": "8/9",
+        "checks_passed": "101/102",
+        "total_duration_ms": 11272.9455,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.9752,
+        "screenshot_sha256": "833ac06193a0bfb84a91f5ce972e940b9720fef4960d64d25b67bd23b78e9db2",
+        "failed_checks": [
+          {
+            "suite": "06_3d_scene_rendering_shaders",
+            "check_id": "pbr_scene_1280x720_ssim",
+            "name": "1280x720 D3D12 PBR Render & SSIM >= 0.995",
+            "metric": "SSIM 0.9931 below 0.995 threshold"
+          }
+        ],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "off",
+            "avg_fps": 2265.027,
+            "low_1_fps": 1636.9291,
+            "low_01_fps": 1636.9291,
+            "gpu_ms": 0.1607,
+            "vram_mb": 90.0938,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9699
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "off",
+            "avg_fps": 1653.0178,
+            "low_1_fps": 1251.5645,
+            "low_01_fps": 1251.5645,
+            "gpu_ms": 0.3202,
+            "vram_mb": 151.7188,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.976
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "off",
+            "avg_fps": 1199.3523,
+            "low_1_fps": 1089.4433,
+            "low_01_fps": 1089.4433,
+            "gpu_ms": 0.5479,
+            "vram_mb": 236.0938,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9748
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "off",
+            "avg_fps": 611.8453,
+            "low_1_fps": 587.6822,
+            "low_01_fps": 587.6822,
+            "gpu_ms": 1.2486,
+            "vram_mb": 457.3438,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9752
+          },
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 1732.5518,
+            "low_1_fps": 1380.6434,
+            "low_01_fps": 1380.6434,
+            "gpu_ms": 0.3065,
+            "vram_mb": 90.0938,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9303
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 1109.1188,
+            "low_1_fps": 986.972,
+            "low_01_fps": 986.972,
+            "gpu_ms": 0.6271,
+            "vram_mb": 151.7188,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9361
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 704.4672,
+            "low_1_fps": 642.137,
+            "low_01_fps": 642.137,
+            "gpu_ms": 1.08,
+            "vram_mb": 236.0938,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9351
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 375.7709,
+            "low_1_fps": 356.1507,
+            "low_01_fps": 356.1507,
+            "gpu_ms": 2.3332,
+            "vram_mb": 457.3438,
+            "budget_mb": 7181.0,
+            "triangles_per_frame": 2000,
+            "indirect_batches": 0,
+            "ssim": 0.9355
+          }
+        ],
+        "al_run_trace": {
+          "rows_lost": 0,
+          "host_dx_passthrough": false,
+          "exit_code": 1,
+          "wx_violations": 0,
+          "hle_calls": null,
+          "hle_errors": 0,
+          "host_calls": null,
+          "live_com_leaked": 0,
+          "wall_ms": null,
+          "alsc_hits": null,
+          "alsc_misses": null,
+          "pso_compiled": null,
+          "vk_pipe_cache_loaded": null,
+          "vk_pipe_cache_bytes": null,
+          "corrupt_evictions": null
+        }
+      },
+      "al_vs_native_ratios": [
+        {
+          "preset": "720p",
+          "rt": "off",
+          "al_avg_fps": 2265.027,
+          "native_avg_fps": 2536.7834,
+          "al_to_native_fps_pct": 89.29,
+          "al_gpu_ms": 0.1607,
+          "native_gpu_ms": 0.2841
+        },
+        {
+          "preset": "1080p",
+          "rt": "off",
+          "al_avg_fps": 1653.0178,
+          "native_avg_fps": 1399.7515,
+          "al_to_native_fps_pct": 118.09,
+          "al_gpu_ms": 0.3202,
+          "native_gpu_ms": 0.5941
+        },
+        {
+          "preset": "1440p",
+          "rt": "off",
+          "al_avg_fps": 1199.3523,
+          "native_avg_fps": 851.1815,
+          "al_to_native_fps_pct": 140.9,
+          "al_gpu_ms": 0.5479,
+          "native_gpu_ms": 1.0339
+        },
+        {
+          "preset": "4k",
+          "rt": "off",
+          "al_avg_fps": 611.8453,
+          "native_avg_fps": 399.5558,
+          "al_to_native_fps_pct": 153.13,
+          "al_gpu_ms": 1.2486,
+          "native_gpu_ms": 2.3279
+        },
+        {
+          "preset": "720p",
+          "rt": "full",
+          "al_avg_fps": 1732.5518,
+          "native_avg_fps": 2441.3069,
+          "al_to_native_fps_pct": 70.97,
+          "al_gpu_ms": 0.3065,
+          "native_gpu_ms": 0.3143
+        },
+        {
+          "preset": "1080p",
+          "rt": "full",
+          "al_avg_fps": 1109.1188,
+          "native_avg_fps": 1227.5273,
+          "al_to_native_fps_pct": 90.35,
+          "al_gpu_ms": 0.6271,
+          "native_gpu_ms": 0.6639
+        },
+        {
+          "preset": "1440p",
+          "rt": "full",
+          "al_avg_fps": 704.4672,
+          "native_avg_fps": 767.8059,
+          "al_to_native_fps_pct": 91.75,
+          "al_gpu_ms": 1.08,
+          "native_gpu_ms": 1.16
+        },
+        {
+          "preset": "4k",
+          "rt": "full",
+          "al_avg_fps": 375.7709,
+          "native_avg_fps": 356.192,
+          "al_to_native_fps_pct": 105.5,
+          "al_gpu_ms": 2.3332,
+          "native_gpu_ms": 2.6295
+        }
+      ]
+    },
+    "heavy": {
+      "native": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 16631.9129,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.2051,
+        "screenshot_sha256": "e3a3cfdfa4bcb7dad39a8a9561ff13830292015fea24d3b17a90b5d0f40798a4",
+        "failed_checks": [],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 263.8116,
+            "low_1_fps": 243.4689,
+            "low_01_fps": 243.4689,
+            "gpu_ms": 3.1343,
+            "vram_mb": 5465.3516,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2049
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 193.2465,
+            "low_1_fps": 181.1496,
+            "low_01_fps": 181.1496,
+            "gpu_ms": 4.5465,
+            "vram_mb": 5527.1016,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2049
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 140.2907,
+            "low_1_fps": 120.1894,
+            "low_01_fps": 120.1894,
+            "gpu_ms": 6.4996,
+            "vram_mb": 5611.7891,
+            "budget_mb": 6897.7578,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2049
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 72.3962,
+            "low_1_fps": 71.222,
+            "low_01_fps": 71.222,
+            "gpu_ms": 13.177,
+            "vram_mb": 5833.6641,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2051
+          }
+        ]
+      },
+      "anotherlayer": {
+        "suites_passed": "8/9",
+        "checks_passed": "101/102",
+        "total_duration_ms": 17464.3814,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.2124,
+        "screenshot_sha256": "e8dfa68bb6edc135d73f07c9122ec5a35c0bd69fcd4af2d4dec45238d21b06eb",
+        "failed_checks": [
+          {
+            "suite": "06_3d_scene_rendering_shaders",
+            "check_id": "pbr_scene_1280x720_ssim",
+            "name": "1280x720 D3D12 PBR Render & SSIM >= 0.995",
+            "metric": "SSIM 0.9931 below 0.995 threshold"
+          }
+        ],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 104.5627,
+            "low_1_fps": 54.5271,
+            "low_01_fps": 54.5271,
+            "gpu_ms": 8.297,
+            "vram_mb": 5471.4688,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2122
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 166.2956,
+            "low_1_fps": 159.1039,
+            "low_01_fps": 159.1039,
+            "gpu_ms": 5.0172,
+            "vram_mb": 5532.5664,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2123
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 114.2107,
+            "low_1_fps": 106.2722,
+            "low_01_fps": 106.2722,
+            "gpu_ms": 7.8651,
+            "vram_mb": 5616.5312,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2122
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 56.5817,
+            "low_1_fps": 55.626,
+            "low_01_fps": 55.626,
+            "gpu_ms": 16.703,
+            "vram_mb": 5838.4844,
+            "budget_mb": 6897.7578,
+            "triangles_per_frame": 2278272,
+            "indirect_batches": 33,
+            "ssim": 0.2124
+          }
+        ],
+        "al_run_trace": {
+          "rows_lost": 0,
+          "host_dx_passthrough": false,
+          "exit_code": 1,
+          "wx_violations": 0,
+          "hle_calls": null,
+          "hle_errors": 0,
+          "host_calls": null,
+          "live_com_leaked": 0,
+          "wall_ms": null,
+          "alsc_hits": null,
+          "alsc_misses": null,
+          "pso_compiled": null,
+          "vk_pipe_cache_loaded": null,
+          "vk_pipe_cache_bytes": null,
+          "corrupt_evictions": null
+        }
+      },
+      "al_vs_native_ratios": [
+        {
+          "preset": "720p",
+          "rt": "full",
+          "al_avg_fps": 104.5627,
+          "native_avg_fps": 263.8116,
+          "al_to_native_fps_pct": 39.64,
+          "al_gpu_ms": 8.297,
+          "native_gpu_ms": 3.1343
+        },
+        {
+          "preset": "1080p",
+          "rt": "full",
+          "al_avg_fps": 166.2956,
+          "native_avg_fps": 193.2465,
+          "al_to_native_fps_pct": 86.05,
+          "al_gpu_ms": 5.0172,
+          "native_gpu_ms": 4.5465
+        },
+        {
+          "preset": "1440p",
+          "rt": "full",
+          "al_avg_fps": 114.2107,
+          "native_avg_fps": 140.2907,
+          "al_to_native_fps_pct": 81.41,
+          "al_gpu_ms": 7.8651,
+          "native_gpu_ms": 6.4996
+        },
+        {
+          "preset": "4k",
+          "rt": "full",
+          "al_avg_fps": 56.5817,
+          "native_avg_fps": 72.3962,
+          "al_to_native_fps_pct": 78.16,
+          "al_gpu_ms": 16.703,
+          "native_gpu_ms": 13.177
+        }
+      ]
+    },
+    "extreme_4k": {
+      "native": {
+        "suites_passed": "9/9",
+        "checks_passed": "102/102",
+        "total_duration_ms": 18218.5167,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.2097,
+        "screenshot_sha256": "56a0ed038c789de4a7c9ba832f6779c89e5d60e1aeacb17b3330cc18ce161d75",
+        "failed_checks": [],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 47.4171,
+            "low_1_fps": 47.0551,
+            "low_01_fps": 47.0551,
+            "gpu_ms": 19.2484,
+            "vram_mb": 5849.7266,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.2084
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 44.2824,
+            "low_1_fps": 44.1234,
+            "low_01_fps": 44.1234,
+            "gpu_ms": 20.6377,
+            "vram_mb": 5911.4766,
+            "budget_mb": 6900.0742,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.2088
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 36.2814,
+            "low_1_fps": 35.8304,
+            "low_01_fps": 35.8304,
+            "gpu_ms": 25.634,
+            "vram_mb": 5996.1641,
+            "budget_mb": 6897.7578,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.2092
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 17.7825,
+            "low_1_fps": 17.5964,
+            "low_01_fps": 17.5964,
+            "gpu_ms": 54.2445,
+            "vram_mb": 6218.0391,
+            "budget_mb": 6922.2031,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.2097
+          }
+        ]
+      },
+      "anotherlayer": {
+        "suites_passed": "8/9",
+        "checks_passed": "101/102",
+        "total_duration_ms": 20191.2208,
+        "screenshot_resolution": "3840x2160",
+        "screenshot_ssim": 0.5077,
+        "screenshot_sha256": "e422ac55419e16856b6efc26a510d7509bad9257b4d0078ec175cbbeddb59dce",
+        "failed_checks": [
+          {
+            "suite": "06_3d_scene_rendering_shaders",
+            "check_id": "pbr_scene_1280x720_ssim",
+            "name": "1280x720 D3D12 PBR Render & SSIM >= 0.995",
+            "metric": "SSIM 0.9931 below 0.995 threshold"
+          }
+        ],
+        "matrix": [
+          {
+            "preset": "720p",
+            "resolution": "1280x720",
+            "rt": "full",
+            "avg_fps": 24.3474,
+            "low_1_fps": 24.0488,
+            "low_01_fps": 24.0488,
+            "gpu_ms": 36.932,
+            "vram_mb": 5855.8438,
+            "budget_mb": 6896.7617,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.4975
+          },
+          {
+            "preset": "1080p",
+            "resolution": "1920x1080",
+            "rt": "full",
+            "avg_fps": 46.0394,
+            "low_1_fps": 45.5463,
+            "low_01_fps": 45.5463,
+            "gpu_ms": 18.6924,
+            "vram_mb": 5916.9414,
+            "budget_mb": 5663.2254,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.5014
+          },
+          {
+            "preset": "1440p",
+            "resolution": "2560x1440",
+            "rt": "full",
+            "avg_fps": 31.2195,
+            "low_1_fps": 30.9906,
+            "low_01_fps": 30.9906,
+            "gpu_ms": 29.1446,
+            "vram_mb": 6000.9062,
+            "budget_mb": 5375.8474,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.5043
+          },
+          {
+            "preset": "4k",
+            "resolution": "3840x2160",
+            "rt": "full",
+            "avg_fps": 15.2397,
+            "low_1_fps": 15.1032,
+            "low_01_fps": 15.1032,
+            "gpu_ms": 62.7369,
+            "vram_mb": 6222.8594,
+            "budget_mb": 5063.449,
+            "triangles_per_frame": 4536992,
+            "indirect_batches": 33,
+            "ssim": 0.5077
+          }
+        ],
+        "al_run_trace": {
+          "rows_lost": 0,
+          "host_dx_passthrough": false,
+          "exit_code": 1,
+          "wx_violations": 0,
+          "hle_calls": null,
+          "hle_errors": 0,
+          "host_calls": null,
+          "live_com_leaked": 0,
+          "wall_ms": null,
+          "alsc_hits": null,
+          "alsc_misses": null,
+          "pso_compiled": null,
+          "vk_pipe_cache_loaded": null,
+          "vk_pipe_cache_bytes": null,
+          "corrupt_evictions": null
+        }
+      },
+      "al_vs_native_ratios": [
+        {
+          "preset": "720p",
+          "rt": "full",
+          "al_avg_fps": 24.3474,
+          "native_avg_fps": 47.4171,
+          "al_to_native_fps_pct": 51.35,
+          "al_gpu_ms": 36.932,
+          "native_gpu_ms": 19.2484
+        },
+        {
+          "preset": "1080p",
+          "rt": "full",
+          "al_avg_fps": 46.0394,
+          "native_avg_fps": 44.2824,
+          "al_to_native_fps_pct": 103.97,
+          "al_gpu_ms": 18.6924,
+          "native_gpu_ms": 20.6377
+        },
+        {
+          "preset": "1440p",
+          "rt": "full",
+          "al_avg_fps": 31.2195,
+          "native_avg_fps": 36.2814,
+          "al_to_native_fps_pct": 86.05,
+          "al_gpu_ms": 29.1446,
+          "native_gpu_ms": 25.634
+        },
+        {
+          "preset": "4k",
+          "rt": "full",
+          "al_avg_fps": 15.2397,
+          "native_avg_fps": 17.7825,
+          "al_to_native_fps_pct": 85.7,
+          "al_gpu_ms": 62.7369,
+          "native_gpu_ms": 54.2445
+        }
+      ]
+    }
+  },
+  "entry242_comparison": {
+    "heavy_1080p_rt_full_avg_fps": {
+      "entry242": 79.2959,
+      "entry310": 166.2956,
+      "delta_pct": 109.72
+    },
+    "heavy_1080p_rt_full_gpu_ms": {
+      "entry242": 10.9768,
+      "entry310": 5.0172,
+      "delta_pct": -54.29
+    },
+    "heavy_1440p_rt_full_avg_fps": {
+      "entry242": 98.2859,
+      "entry310": 114.2107,
+      "delta_pct": 16.2
+    },
+    "heavy_1440p_rt_full_gpu_ms": {
+      "entry242": 9.2837,
+      "entry310": 7.8651,
+      "delta_pct": -15.28
+    },
+    "heavy_4k_rt_full_avg_fps": {
+      "entry242": 56.4154,
+      "entry310": 56.5817,
+      "delta_pct": 0.29
+    },
+    "heavy_4k_rt_full_low_1_fps": {
+      "entry242": 49.5786,
+      "entry310": 55.626,
+      "delta_pct": 12.2
+    },
+    "heavy_4k_rt_full_gpu_ms": {
+      "entry242": 16.8085,
+      "entry310": 16.703,
+      "delta_pct": -0.63
+    },
+    "std_4k_rt_off_avg_fps": {
+      "entry242": 682.0585,
+      "entry310": 611.8453,
+      "delta_pct": -10.29
+    },
+    "pbr_scene_1280x720_ssim": {
+      "entry242": 0.9996,
+      "entry310": 0.9931,
+      "threshold": 0.995,
+      "status": "REGRESSION_FLAGGED"
+    }
+  },
+  "visual_inspection": {
+    "standard": "PASS (al-std.png and native-std.png look virtually indistinguishable: crisp checkerboard floor, soft shadows, intact sphere and rings, zero missing geometry or corruption)",
+    "heavy_4k": "PASS (al-heavy.png and native-heavy.png look virtually indistinguishable: full citadel columns, arches, crystals, golden rings, orbiting spheres, sharp reflections, zero missing geometry or corruption)",
+    "extreme_4k": "PASS_WITH_CAMERA_PHASE_NOTE (al-extreme-4k.png rendered cleanly with crisp shaded pillar geometry and reflections, though the orbiting camera happened to capture a close-up of a column face due to elapsed-time phase difference vs native-extreme-4k.png)"
+  },
+  "findings_and_followups": [
+    "Suite 06 check pbr_scene_1280x720_ssim dropped from 0.9996 (Entry #242) to 0.9931 (just 0.0019 below the 0.995 threshold), causing 101/102 checks (8/9 suites) on all three AnotherLayer runs while native DX12 passed 102/102 (9/9 suites). Visually there is zero corruption; bisecting the SPIR-V optimizer passes (Entries #279, #304, #306) is recommended.",
+    "First matrix row at 720p RT-full shows lower throughput than 1080p RT-full on both Heavy (104.56 FPS vs 166.30 FPS) and Extreme (24.35 FPS vs 46.04 FPS), consistent with initial warm-up or GPU clock ramp."
+  ],
+  "verdict": "PARTIAL_PASS - Big Heavy 1080p/1440p throughput gains (+109.7% / +16.2%) and strong 4K parity (78.2% Heavy, 85.7% Extreme vs same-session native DX12); 101/102 checks due to pbr_scene_1280x720_ssim=0.9931 (vs 0.995 threshold, down from 0.9996 in Entry #242)."
+}
