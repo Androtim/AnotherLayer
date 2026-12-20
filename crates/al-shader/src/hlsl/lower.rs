@@ -37,6 +37,7 @@ pub(crate) struct CBufferInfo {
     pub slot: u32,
     pub space: u32,
     pub array_len: Option<usize>,
+    pub unbounded: bool,
     pub sym_id: u32,
     pub vec4_count: u32,
     pub fields: BTreeMap<String, CBufferField>,
@@ -60,6 +61,7 @@ pub(crate) struct ResourceInfo {
     pub ty: Ty,
     pub name: String,
     pub array_len: Option<usize>,
+    pub unbounded: bool,
     pub slot: u32,
     pub space: u32,
     pub sym_id: u32,
@@ -210,6 +212,11 @@ pub(crate) struct Lowerer<'a> {
     pub entry_input_regs: BTreeMap<(String, Vec<String>), (u32, u8, Ty)>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
     pub sampler_dyn_sources: BTreeMap<u32, (String, u32, u32)>,
+    pub bindless_res_sources: BTreeMap<u32, (String, u32, u32, Ty, bool)>,
+    pub bindless_cb_sources: BTreeMap<u32, (usize, Ty, bool)>,
+    bindless_type_to_res: BTreeMap<String, String>,
+    bindless_type_to_cb: BTreeMap<String, usize>,
+    next_bindless_space: u32,
     pub gs_stream_var: Option<(String, Ty)>,
     inline_stack: Vec<InlineFnCtx>,
     loop_continue_stack: Vec<LoopContinueAction>,
@@ -252,6 +259,81 @@ pub(crate) fn peel_non_uniform(mut expr: &Expr) -> (&Expr, bool) {
             }
             _ => return (expr, nu),
         }
+    }
+}
+
+pub(crate) fn peel_descriptor_heap_index(expr: &Expr) -> Option<(&'static str, &Expr, bool)> {
+    let (inner, outer_nu) = peel_non_uniform(expr);
+    if let ExprKind::Index(base, idx_expr) = &inner.kind {
+        let (base_inner, base_nu) = peel_non_uniform(base);
+        if let ExprKind::Ident(hname) = &base_inner.kind {
+            let heap = match hname.as_str() {
+                "ResourceDescriptorHeap" => "ResourceDescriptorHeap",
+                "SamplerDescriptorHeap" => "SamplerDescriptorHeap",
+                _ => return None,
+            };
+            let (idx_inner, idx_nu) = peel_non_uniform(idx_expr);
+            return Some((heap, idx_inner, outer_nu || base_nu || idx_nu));
+        }
+    }
+    None
+}
+
+pub(crate) fn peel_typed_descriptor_heap(expr: &Expr) -> Option<(&Ty, &'static str, &Expr, bool)> {
+    let (inner, outer_nu) = peel_non_uniform(expr);
+    if let ExprKind::Cast(ty, target) = &inner.kind {
+        if ty.is_handle_resource() {
+            if let Some((heap, idx_inner, inner_nu)) = peel_descriptor_heap_index(target) {
+                return Some((ty, heap, idx_inner, outer_nu || inner_nu));
+            }
+        }
+    }
+    None
+}
+
+fn bindless_ty_suffix(ty: &Ty) -> String {
+    match ty {
+        Ty::Scalar(ScalarTy::Float) => "f".to_owned(),
+        Ty::Scalar(ScalarTy::Int) => "i".to_owned(),
+        Ty::Scalar(ScalarTy::Uint) => "u".to_owned(),
+        Ty::Scalar(ScalarTy::Bool) => "b".to_owned(),
+        Ty::Scalar(ScalarTy::Double) => "d".to_owned(),
+        Ty::Scalar(ScalarTy::Void) => "v".to_owned(),
+        Ty::Vec(s, n) => format!("{}{n}", bindless_ty_suffix(&Ty::Scalar(*s))),
+        Ty::Mat {
+            elem, rows, cols, ..
+        } => {
+            format!("m{}{rows}x{cols}", bindless_ty_suffix(&Ty::Scalar(*elem)))
+        }
+        Ty::Struct(name) => format!("st_{name}"),
+        Ty::Array(elem, len) => format!("arr{len}_{}", bindless_ty_suffix(elem)),
+        _ => "x".to_owned(),
+    }
+}
+
+fn bindless_type_key(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Texture2D(e) => Some(format!("t_tex2d_{}", bindless_ty_suffix(e))),
+        Ty::Texture2DArray(e) => Some(format!("t_tex2darr_{}", bindless_ty_suffix(e))),
+        Ty::Texture3D(e) => Some(format!("t_tex3d_{}", bindless_ty_suffix(e))),
+        Ty::TextureCube(e) => Some(format!("t_texcube_{}", bindless_ty_suffix(e))),
+        Ty::TextureCubeArray(e) => Some(format!("t_texcubearr_{}", bindless_ty_suffix(e))),
+        Ty::Texture2DMS(e) => Some(format!("t_tex2dms_{}", bindless_ty_suffix(e))),
+        Ty::Texture2DMSArray(e) => Some(format!("t_tex2dmsarr_{}", bindless_ty_suffix(e))),
+        Ty::RwTexture2D(e) => Some(format!("u_rwtex2d_{}", bindless_ty_suffix(e))),
+        Ty::Buffer(e) => Some(format!("t_buf_{}", bindless_ty_suffix(e))),
+        Ty::RwBuffer(e) => Some(format!("u_rwbuf_{}", bindless_ty_suffix(e))),
+        Ty::StructuredBuffer(e) => Some(format!("t_sbuf_{}", bindless_ty_suffix(e))),
+        Ty::RwStructuredBuffer(e) => Some(format!("u_rwsbuf_{}", bindless_ty_suffix(e))),
+        Ty::AppendStructuredBuffer(e) => Some(format!("u_appsbuf_{}", bindless_ty_suffix(e))),
+        Ty::ConsumeStructuredBuffer(e) => Some(format!("u_consbuf_{}", bindless_ty_suffix(e))),
+        Ty::ByteAddressBuffer { rw: false } => Some("t_bab".to_owned()),
+        Ty::ByteAddressBuffer { rw: true } => Some("u_rwbab".to_owned()),
+        Ty::ConstantBuffer(e) => Some(format!("b_cb_{}", bindless_ty_suffix(e))),
+        Ty::SamplerState { comparison: false } => Some("s_samp".to_owned()),
+        Ty::SamplerState { comparison: true } => Some("s_cmp".to_owned()),
+        Ty::RaytracingAccelerationStructure => Some("t_tlas".to_owned()),
+        _ => None,
     }
 }
 
@@ -398,6 +480,12 @@ impl<'a> Lowerer<'a> {
                 self.sampler_dyn_sources.remove(&r);
             }
         }
+        if v.ty.is_handle_resource() {
+            for &r in &v.regs {
+                self.bindless_res_sources.remove(&r);
+                self.bindless_cb_sources.remove(&r);
+            }
+        }
         for &r in &v.regs {
             self.free_temps.push(r);
         }
@@ -424,6 +512,7 @@ impl<'a> Lowerer<'a> {
                     .sum()
             }),
             Ty::Array(elem, len) => self.reg_count_for(elem) * (*len),
+            other if other.is_handle_resource() => 1,
             _ => 0,
         }
     }
@@ -706,6 +795,7 @@ impl<'a> Lowerer<'a> {
                 slot,
                 space,
                 array_len: None,
+                unbounded: false,
                 sym_id: 0,
                 vec4_count,
                 fields,
@@ -754,6 +844,7 @@ impl<'a> Lowerer<'a> {
                 slot,
                 space,
                 array_len: r.array_len,
+                unbounded: false,
                 sym_id: 0,
                 vec4_count,
                 fields,
@@ -864,6 +955,7 @@ impl<'a> Lowerer<'a> {
                     ty: r.ty,
                     name: r.name,
                     array_len: r.array_len,
+                    unbounded: false,
                     slot,
                     space,
                     sym_id: 0,
@@ -926,6 +1018,11 @@ impl<'a> Lowerer<'a> {
             entry_input_regs: BTreeMap::new(),
             compute_sys_regs: BTreeMap::new(),
             sampler_dyn_sources: BTreeMap::new(),
+            bindless_res_sources: BTreeMap::new(),
+            bindless_cb_sources: BTreeMap::new(),
+            bindless_type_to_res: BTreeMap::new(),
+            bindless_type_to_cb: BTreeMap::new(),
+            next_bindless_space: 100,
             gs_stream_var: None,
             inline_stack: Vec::new(),
             loop_continue_stack: Vec::new(),
@@ -971,6 +1068,15 @@ impl<'a> Lowerer<'a> {
             let site_start = called_sites.len();
             for stmt in &f.body {
                 collect_stmt_idents_and_calls(stmt, &mut referenced_idents, &mut called_sites);
+            }
+            let mut local_handle_tys: BTreeMap<String, Ty> = BTreeMap::new();
+            for p in &f.params {
+                if p.ty.is_handle_resource() {
+                    local_handle_tys.insert(p.name.clone(), p.ty.clone());
+                }
+            }
+            for stmt in &f.body {
+                self.collect_bindless_decls_stmt(stmt, &mut local_handle_tys);
             }
             for (cname, arity) in called_sites[site_start..].iter().cloned() {
                 if let Some(ov) = self.functions.get(&cname) {
@@ -1187,13 +1293,399 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    pub fn ensure_bindless_decl(&mut self, ty: &Ty) {
+        let Some(key) = bindless_type_key(ty) else {
+            return;
+        };
+        if let Ty::ConstantBuffer(elem_ty) = ty {
+            if let Some(&cb_idx) = self.bindless_type_to_cb.get(&key) {
+                self.used_cbs.insert(cb_idx);
+                return;
+            }
+            let (fields, vec4_count) = match elem_ty.as_ref() {
+                Ty::Struct(sname) => {
+                    if let Some(sd) = self.structs.get(sname) {
+                        pack_cbuffer_field_decls(&sd.fields, &self.structs, &self.struct_layouts)
+                    } else {
+                        (BTreeMap::new(), 1)
+                    }
+                }
+                other => {
+                    let (_, _, nv, nc) =
+                        pack_cbuffer_ty(other, &self.structs, &self.struct_layouts, 0, 0);
+                    let vc = if nc > 0 { nv + 1 } else { nv }.max(1);
+                    (BTreeMap::new(), vc)
+                }
+            };
+            let space = self.next_bindless_space;
+            self.next_bindless_space = self.next_bindless_space.saturating_add(1);
+            let cb_idx = self.cbuffers.len();
+            let name = format!("__bindless_{key}");
+            self.cbuffers.push(CBufferInfo {
+                name,
+                slot: 0,
+                space,
+                array_len: None,
+                unbounded: true,
+                sym_id: 0,
+                vec4_count,
+                fields,
+            });
+            self.bindless_type_to_cb.insert(key, cb_idx);
+            self.used_cbs.insert(cb_idx);
+            return;
+        }
+        if let Some(rname) = self.bindless_type_to_res.get(&key).cloned() {
+            self.used_resources.insert(rname);
+            return;
+        }
+        let space = self.next_bindless_space;
+        self.next_bindless_space = self.next_bindless_space.saturating_add(1);
+        let name = format!("__bindless_{key}");
+        self.resources.insert(
+            name.clone(),
+            ResourceInfo {
+                ty: ty.clone(),
+                name: name.clone(),
+                array_len: None,
+                unbounded: true,
+                slot: 0,
+                space,
+                sym_id: 0,
+                globally_coherent: false,
+                elem_norm: NormKind::None,
+            },
+        );
+        self.bindless_type_to_res.insert(key, name.clone());
+        self.used_resources.insert(name);
+    }
+
+    fn collect_bindless_decls_stmt(
+        &mut self,
+        stmt: &Stmt,
+        local_handles: &mut BTreeMap<String, Ty>,
+    ) {
+        match stmt {
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    self.collect_bindless_decls_stmt(s, local_handles);
+                }
+            }
+            Stmt::VarDecl { ty, items } => {
+                for item in items {
+                    if ty.is_handle_resource() {
+                        local_handles.insert(item.name.clone(), ty.clone());
+                    }
+                    if let Some(init) = &item.init {
+                        if ty.is_handle_resource()
+                            && (peel_descriptor_heap_index(init).is_some()
+                                || peel_typed_descriptor_heap(init).is_some())
+                        {
+                            self.ensure_bindless_decl(ty);
+                        }
+                        self.collect_bindless_decls_expr(init, local_handles);
+                    }
+                }
+            }
+            Stmt::Expr(e) => self.collect_bindless_decls_expr(e, local_handles),
+            Stmt::Return(Some(e), _) => self.collect_bindless_decls_expr(e, local_handles),
+            Stmt::Return(None, _) => {}
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                self.collect_bindless_decls_expr(cond, local_handles);
+                self.collect_bindless_decls_stmt(then_br, local_handles);
+                if let Some(eb) = else_br {
+                    self.collect_bindless_decls_stmt(eb, local_handles);
+                }
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                self.collect_bindless_decls_expr(cond, local_handles);
+                self.collect_bindless_decls_stmt(body, local_handles);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                match init {
+                    ForInit::Empty => {}
+                    ForInit::VarDecl { ty, items } => {
+                        for item in items {
+                            if let Some(e) = &item.init {
+                                self.collect_bindless_decls_expr(e, local_handles);
+                            }
+                        }
+                        if ty.is_handle_resource() {
+                            for item in items {
+                                local_handles.insert(item.name.clone(), ty.clone());
+                                if item.init.as_ref().is_some_and(|e| {
+                                    peel_descriptor_heap_index(e).is_some()
+                                        || peel_typed_descriptor_heap(e).is_some()
+                                }) {
+                                    self.ensure_bindless_decl(ty);
+                                }
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => self.collect_bindless_decls_expr(e, local_handles),
+                }
+                if let Some(c) = cond {
+                    self.collect_bindless_decls_expr(c, local_handles);
+                }
+                if let Some(s) = step {
+                    self.collect_bindless_decls_expr(s, local_handles);
+                }
+                self.collect_bindless_decls_stmt(body, local_handles);
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                self.collect_bindless_decls_expr(expr, local_handles);
+                for (_, body) in cases {
+                    for s in body {
+                        self.collect_bindless_decls_stmt(s, local_handles);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_bindless_decls_expr(&mut self, expr: &Expr, local_handles: &BTreeMap<String, Ty>) {
+        if let Some((ty, _, idx_e, _)) = peel_typed_descriptor_heap(expr) {
+            self.ensure_bindless_decl(ty);
+            self.collect_bindless_decls_expr(idx_e, local_handles);
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Assign(_, lhs, rhs) => {
+                if let ExprKind::Ident(name) = &lhs.kind {
+                    if let Some(ht) = local_handles.get(name) {
+                        if peel_descriptor_heap_index(rhs).is_some()
+                            || peel_typed_descriptor_heap(rhs).is_some()
+                        {
+                            self.ensure_bindless_decl(ht);
+                        }
+                    }
+                }
+                self.collect_bindless_decls_expr(lhs, local_handles);
+                self.collect_bindless_decls_expr(rhs, local_handles);
+            }
+            ExprKind::Cast(_, inner) | ExprKind::Unary(_, inner) | ExprKind::Member(inner, _) => {
+                self.collect_bindless_decls_expr(inner, local_handles);
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                self.collect_bindless_decls_expr(a, local_handles);
+                self.collect_bindless_decls_expr(b, local_handles);
+            }
+            ExprKind::Ternary(a, b, c) => {
+                self.collect_bindless_decls_expr(a, local_handles);
+                self.collect_bindless_decls_expr(b, local_handles);
+                self.collect_bindless_decls_expr(c, local_handles);
+            }
+            ExprKind::Construct(_, args)
+            | ExprKind::Call(_, args)
+            | ExprKind::InitList(args)
+            | ExprKind::Comma(args) => {
+                for a in args {
+                    self.collect_bindless_decls_expr(a, local_handles);
+                }
+            }
+            ExprKind::MethodCall(obj, method, args)
+            | ExprKind::TemplatedMethodCall(obj, method, _, args) => {
+                self.collect_bindless_decls_expr(obj, local_handles);
+                if matches!(
+                    method.as_str(),
+                    "Sample"
+                        | "SampleLevel"
+                        | "SampleBias"
+                        | "SampleGrad"
+                        | "SampleCmp"
+                        | "SampleCmpLevelZero"
+                        | "Gather"
+                        | "GatherRed"
+                        | "GatherGreen"
+                        | "GatherBlue"
+                        | "GatherAlpha"
+                        | "GatherCmp"
+                        | "GatherCmpRed"
+                        | "GatherCmpGreen"
+                        | "GatherCmpBlue"
+                        | "GatherCmpAlpha"
+                        | "CalculateLevelOfDetail"
+                        | "CalculateLevelOfDetailUnclamped"
+                ) {
+                    if let Some(a0) = args.first() {
+                        if let Some(("SamplerDescriptorHeap", idx_e, _)) =
+                            peel_descriptor_heap_index(a0)
+                        {
+                            let is_cmp = matches!(
+                                method.as_str(),
+                                "SampleCmp"
+                                    | "SampleCmpLevelZero"
+                                    | "GatherCmp"
+                                    | "GatherCmpRed"
+                                    | "GatherCmpGreen"
+                                    | "GatherCmpBlue"
+                                    | "GatherCmpAlpha"
+                            );
+                            self.ensure_bindless_decl(&Ty::SamplerState { comparison: is_cmp });
+                            self.collect_bindless_decls_expr(idx_e, local_handles);
+                            for a in args.iter().skip(1) {
+                                self.collect_bindless_decls_expr(a, local_handles);
+                            }
+                            return;
+                        }
+                    }
+                }
+                for a in args {
+                    self.collect_bindless_decls_expr(a, local_handles);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn eval_bindless_handle(
+        &mut self,
+        res_ty: &Ty,
+        idx_expr: &Expr,
+        non_uniform: bool,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let Some(key) = bindless_type_key(res_ty) else {
+            return Err(self.err(
+                span,
+                "X3000",
+                "unsupported SM 6.6 descriptor heap target type",
+            ));
+        };
+        let iv = self.eval_expr(idx_expr)?;
+        let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+        self.free_val(&iv);
+        let idx_reg = iu.regs[0];
+        if let Ty::ConstantBuffer(elem_ty) = res_ty {
+            let cb_idx = *self.bindless_type_to_cb.get(&key).ok_or_else(|| {
+                self.err(
+                    span,
+                    "X3000",
+                    format!(
+                        "internal error: missing bindless ConstantBuffer declaration for `{key}`"
+                    ),
+                )
+            })?;
+            self.used_cbs.insert(cb_idx);
+            self.bindless_cb_sources
+                .insert(idx_reg, (cb_idx, (**elem_ty).clone(), non_uniform));
+            return Ok(Val {
+                ty: res_ty.clone(),
+                regs: vec![idx_reg],
+            });
+        }
+        let rname = self
+            .bindless_type_to_res
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| {
+                self.err(
+                    span,
+                    "X3000",
+                    format!("internal error: missing bindless resource declaration for `{key}`"),
+                )
+            })?;
+        let res = self.resources[&rname].clone();
+        self.used_resources.insert(rname.clone());
+        if matches!(res_ty, Ty::SamplerState { .. }) {
+            self.sampler_dyn_sources
+                .insert(idx_reg, (rname, res.sym_id, res.slot));
+        } else {
+            self.bindless_res_sources.insert(
+                idx_reg,
+                (rname, res.sym_id, res.slot, res_ty.clone(), non_uniform),
+            );
+        }
+        Ok(Val {
+            ty: res_ty.clone(),
+            regs: vec![idx_reg],
+        })
+    }
+
+    pub fn is_uint_lvalue_expr(&mut self, expr: &Expr) -> bool {
+        if self.infer_expr_ty(expr) != Some(Ty::Scalar(ScalarTy::Uint)) {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).is_some(),
+            ExprKind::Member(base, field) => {
+                if let ExprKind::Ident(name) = &base.kind {
+                    self.lookup_var(name).is_some()
+                        && (parse_swizzle_str(field).is_some_and(|s| s.len() == 1)
+                            || self.try_infer_struct_ty(base).is_some())
+                } else {
+                    false
+                }
+            }
+            ExprKind::Index(base, _) => match &base.kind {
+                ExprKind::Ident(name) => self.lookup_var(name).is_some(),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn resolve_resource_target(
         &mut self,
         expr: &Expr,
         span: Span,
     ) -> Result<ResolvedResource, HlslCompileError> {
         let (inner, outer_nu) = peel_non_uniform(expr);
+        if let Some((ty, heap, idx_inner, inner_nu)) = peel_typed_descriptor_heap(inner) {
+            if heap == "SamplerDescriptorHeap" && !matches!(ty, Ty::SamplerState { .. }) {
+                return Err(self.err(
+                    span,
+                    "X3000",
+                    "SamplerDescriptorHeap can only be cast to SamplerState or SamplerComparisonState",
+                ));
+            }
+            let hval = self.eval_bindless_handle(ty, idx_inner, outer_nu || inner_nu, span)?;
+            let r0 = hval.regs[0];
+            if let Some((rname, sym_id, slot, rty, nu)) =
+                self.bindless_res_sources.get(&r0).cloned()
+            {
+                self.used_resources.insert(rname);
+                return Ok(ResolvedResource {
+                    ty: rty,
+                    sym_id,
+                    slot,
+                    rel_reg: Some(r0),
+                    tmp_val: Some(hval),
+                    non_uniform: outer_nu || nu,
+                });
+            }
+            self.free_val(&hval);
+        }
         if let ExprKind::Ident(name) = &inner.kind {
+            if let Some(v) = self.lookup_var(name).cloned() {
+                if let Some(&r0) = v.regs.first() {
+                    if let Some((rname, sym_id, slot, rty, nu)) =
+                        self.bindless_res_sources.get(&r0).cloned()
+                    {
+                        self.used_resources.insert(rname);
+                        return Ok(ResolvedResource {
+                            ty: rty,
+                            sym_id,
+                            slot,
+                            rel_reg: Some(r0),
+                            tmp_val: None,
+                            non_uniform: outer_nu || nu,
+                        });
+                    }
+                }
+            }
             if let Some(res) = self.lookup_resource(name) {
                 self.used_resources.insert(res.name.clone());
                 return Ok(ResolvedResource {
@@ -1264,8 +1756,51 @@ impl<'a> Lowerer<'a> {
         expr: &Expr,
     ) -> Result<Option<ResolvedResource>, HlslCompileError> {
         let (inner, outer_nu) = peel_non_uniform(expr);
+        if let Some((ty, heap, idx_inner, inner_nu)) = peel_typed_descriptor_heap(inner) {
+            if heap == "SamplerDescriptorHeap" {
+                return Ok(None);
+            }
+            if matches!(ty, Ty::ConstantBuffer(_)) {
+                return Ok(None);
+            }
+            let hval =
+                self.eval_bindless_handle(ty, idx_inner, outer_nu || inner_nu, inner.span)?;
+            let r0 = hval.regs[0];
+            if let Some((rname, sym_id, slot, rty, nu)) =
+                self.bindless_res_sources.get(&r0).cloned()
+            {
+                self.used_resources.insert(rname);
+                return Ok(Some(ResolvedResource {
+                    ty: rty,
+                    sym_id,
+                    slot,
+                    rel_reg: Some(r0),
+                    tmp_val: Some(hval),
+                    non_uniform: outer_nu || nu,
+                }));
+            }
+            self.free_val(&hval);
+            return Ok(None);
+        }
         match &inner.kind {
             ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name).cloned() {
+                    if let Some(&r0) = v.regs.first() {
+                        if let Some((rname, sym_id, slot, rty, nu)) =
+                            self.bindless_res_sources.get(&r0).cloned()
+                        {
+                            self.used_resources.insert(rname);
+                            return Ok(Some(ResolvedResource {
+                                ty: rty,
+                                sym_id,
+                                slot,
+                                rel_reg: Some(r0),
+                                tmp_val: None,
+                                non_uniform: outer_nu || nu,
+                            }));
+                        }
+                    }
+                }
                 if let Some(res) = self.lookup_resource(name) {
                     if res.array_len.is_none() {
                         self.used_resources.insert(res.name.clone());
@@ -1300,7 +1835,7 @@ impl<'a> Lowerer<'a> {
         for (next_cb, &cb_idx) in self.used_cbs.iter().enumerate() {
             let cb = &mut self.cbuffers[cb_idx];
             cb.sym_id = next_cb as u32;
-            if cb.space != 0 || cb.array_len.is_some() {
+            if cb.space != 0 || cb.array_len.is_some() || cb.unbounded {
                 any_nonzero_space = true;
             }
         }
@@ -1310,7 +1845,7 @@ impl<'a> Lowerer<'a> {
         let res_names: Vec<String> = self.used_resources.iter().cloned().collect();
         for rname in res_names {
             if let Some(res) = self.resources.get_mut(&rname) {
-                if res.space != 0 || res.array_len.is_some() {
+                if res.space != 0 || res.array_len.is_some() || res.unbounded {
                     any_nonzero_space = true;
                 }
                 match &res.ty {
@@ -1352,9 +1887,12 @@ impl<'a> Lowerer<'a> {
         let is_sm51 = self.sm5.is_sm51;
         for &cb_idx in &self.used_cbs.clone() {
             let cb = &self.cbuffers[cb_idx];
-            let hi = cb
-                .slot
-                .saturating_add(cb.array_len.unwrap_or(1).max(1) as u32 - 1);
+            let hi = if cb.unbounded {
+                u32::MAX
+            } else {
+                cb.slot
+                    .saturating_add(cb.array_len.unwrap_or(1).max(1) as u32 - 1)
+            };
             if is_sm51 {
                 self.sm5.emit_decl_words(
                     u32::from(OP_DCL_CONSTANT_BUFFER),
@@ -1377,9 +1915,12 @@ impl<'a> Lowerer<'a> {
         let res_names: Vec<String> = self.used_resources.iter().cloned().collect();
         for rname in res_names {
             let res = self.resources[&rname].clone();
-            let hi = res
-                .slot
-                .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1);
+            let hi = if res.unbounded {
+                u32::MAX
+            } else {
+                res.slot
+                    .saturating_add(res.array_len.unwrap_or(1).max(1) as u32 - 1)
+            };
             match &res.ty {
                 Ty::Texture2D(elem)
                 | Ty::Texture2DArray(elem)
@@ -1948,6 +2489,61 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    pub fn replace_var(&mut self, name: &str, val: Val) {
+        let mut old = None;
+        for sc in self.scopes.iter_mut().rev() {
+            if let Some(slot) = sc.get_mut(name) {
+                old = Some(std::mem::replace(slot, val));
+                break;
+            }
+        }
+        if let Some(prev) = old {
+            self.free_val(&prev);
+        }
+    }
+
+    fn eval_swizzle_or_field(
+        &mut self,
+        val: &Val,
+        field: &str,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let lanes = parse_swizzle_str(field).ok_or_else(|| {
+            self.err(
+                span,
+                "X3018",
+                format!("invalid swizzle or field `{field}` on non-struct ConstantBuffer"),
+            )
+        })?;
+        let s = val.ty.scalar_kind().ok_or_else(|| {
+            self.err(
+                span,
+                "X3018",
+                format!("cannot swizzle field `{field}` on this ConstantBuffer type"),
+            )
+        })?;
+        let out_ty = if lanes.len() == 1 {
+            Ty::Scalar(s)
+        } else {
+            Ty::Vec(s, lanes.len() as u8)
+        };
+        let dst = self.alloc_temp();
+        let swz = swizzle_4(&lanes);
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, ty_mask(&out_ty)),
+                Op::src_r(val.regs[0], swz),
+            ],
+        );
+        Ok(Val {
+            ty: out_ty,
+            regs: vec![dst],
+        })
+    }
+
     pub fn lookup_resource(&self, name: &str) -> Option<ResourceInfo> {
         for sc in self.resource_scopes.iter().rev() {
             if let Some(canon) = sc.get(name) {
@@ -1997,6 +2593,16 @@ impl<'a> Lowerer<'a> {
             if let (Some(&s0), Some(&d0)) = (src.regs.first(), regs.first()) {
                 if let Some(info) = self.sampler_dyn_sources.get(&s0).cloned() {
                     self.sampler_dyn_sources.insert(d0, info);
+                }
+            }
+        }
+        if src.ty.is_handle_resource() {
+            if let (Some(&s0), Some(&d0)) = (src.regs.first(), regs.first()) {
+                if let Some(info) = self.bindless_res_sources.get(&s0).cloned() {
+                    self.bindless_res_sources.insert(d0, info);
+                }
+                if let Some(info) = self.bindless_cb_sources.get(&s0).cloned() {
+                    self.bindless_cb_sources.insert(d0, info);
                 }
             }
         }
@@ -2389,10 +2995,59 @@ impl<'a> Lowerer<'a> {
                     }
                     if full_ty.is_handle_resource() {
                         if let Some(init_expr) = &item.init {
+                            if let Some((_, heap, idx_inner, nu)) =
+                                peel_typed_descriptor_heap(init_expr)
+                            {
+                                if heap == "SamplerDescriptorHeap"
+                                    && !matches!(full_ty, Ty::SamplerState { .. })
+                                {
+                                    return Err(self.err(
+                                        init_expr.span,
+                                        "X3000",
+                                        "SamplerDescriptorHeap can only be assigned to SamplerState or SamplerComparisonState",
+                                    ));
+                                }
+                                let hval = self.eval_bindless_handle(
+                                    &full_ty,
+                                    idx_inner,
+                                    nu,
+                                    init_expr.span,
+                                )?;
+                                self.insert_var(item.name.clone(), hval);
+                                continue;
+                            }
+                            if let Some((heap, idx_inner, nu)) =
+                                peel_descriptor_heap_index(init_expr)
+                            {
+                                if heap == "SamplerDescriptorHeap"
+                                    && !matches!(full_ty, Ty::SamplerState { .. })
+                                {
+                                    return Err(self.err(
+                                        init_expr.span,
+                                        "X3000",
+                                        "SamplerDescriptorHeap can only be assigned to SamplerState or SamplerComparisonState",
+                                    ));
+                                }
+                                let hval = self.eval_bindless_handle(
+                                    &full_ty,
+                                    idx_inner,
+                                    nu,
+                                    init_expr.span,
+                                )?;
+                                self.insert_var(item.name.clone(), hval);
+                                continue;
+                            }
                             if let ExprKind::Ident(rname) = &init_expr.kind {
                                 let is_dyn_samp = matches!(full_ty, Ty::SamplerState { .. })
                                     && self.lookup_var(rname).is_some();
-                                if !is_dyn_samp {
+                                let is_dyn_res = self
+                                    .lookup_var(rname)
+                                    .and_then(|v| v.regs.first())
+                                    .is_some_and(|r0| {
+                                        self.bindless_res_sources.contains_key(r0)
+                                            || self.bindless_cb_sources.contains_key(r0)
+                                    });
+                                if !is_dyn_samp && !is_dyn_res {
                                     if let Some(res) = self.lookup_resource(rname) {
                                         self.used_resources.insert(res.name.clone());
                                         self.insert_resource_alias(item.name.clone(), res.name);
@@ -3265,6 +3920,19 @@ impl<'a> Lowerer<'a> {
                 ))
             }
             ExprKind::Cast(ty, inner) => {
+                if ty.is_handle_resource() {
+                    if let Some((heap, idx_inner, nu)) = peel_descriptor_heap_index(inner) {
+                        if heap == "SamplerDescriptorHeap" && !matches!(ty, Ty::SamplerState { .. })
+                        {
+                            return Err(self.err(
+                                expr.span,
+                                "X3000",
+                                "SamplerDescriptorHeap can only be cast to SamplerState or SamplerComparisonState",
+                            ));
+                        }
+                        return self.eval_bindless_handle(ty, idx_inner, nu, expr.span);
+                    }
+                }
                 if matches!(inner.kind, ExprKind::InitList(_)) {
                     return self.eval_init(ty, inner);
                 }
@@ -3345,6 +4013,158 @@ impl<'a> Lowerer<'a> {
                 expr.span,
                 "X3000",
                 "initializer list only valid in variable declaration",
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_cb_dyn(
+        &mut self,
+        sym_id: u32,
+        slot: u32,
+        vec4_idx: u32,
+        comp: u8,
+        ty: &Ty,
+        rel_reg: u32,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        match ty {
+            Ty::Scalar(_) | Ty::Vec(_, _) => {
+                let r = self.alloc_temp();
+                let swz = [comp, comp + 1, comp + 2, comp + 3].map(|c| c.min(3));
+                let cb_op = Op::src_cb_sm51_arr_rel(sym_id, slot, vec4_idx, rel_reg, 0, swz);
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(r, ty_mask(ty)), cb_op]);
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![r],
+                })
+            }
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                let mut regs = Vec::with_capacity(usize::from(*rows));
+                if *row_major {
+                    for r_i in 0..u32::from(*rows) {
+                        let r = self.alloc_temp();
+                        let cb_op = Op::src_cb_sm51_arr_rel(
+                            sym_id,
+                            slot,
+                            vec4_idx + r_i,
+                            rel_reg,
+                            0,
+                            [0, 1, 2, 3],
+                        );
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(r, ((1u32 << u32::from(*cols)) - 1) as u8), cb_op],
+                        );
+                        regs.push(r);
+                    }
+                } else {
+                    let mut tmp_cols = Vec::with_capacity(usize::from(*cols));
+                    for c_i in 0..u32::from(*cols) {
+                        let tc = self.alloc_temp();
+                        let cb_op = Op::src_cb_sm51_arr_rel(
+                            sym_id,
+                            slot,
+                            vec4_idx + c_i,
+                            rel_reg,
+                            0,
+                            [0, 1, 2, 3],
+                        );
+                        self.sm5
+                            .emit_body(OP_MOV, false, false, &[Op::dst_r(tc, 0xF), cb_op]);
+                        tmp_cols.push(tc);
+                    }
+                    for r_i in 0..*rows {
+                        let dst = self.alloc_temp();
+                        for c_i in 0..*cols {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(dst, 1 << c_i),
+                                    Op::src_r(tmp_cols[usize::from(c_i)], [r_i; 4]),
+                                ],
+                            );
+                        }
+                        regs.push(dst);
+                    }
+                    self.free_regs(&tmp_cols);
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            Ty::Struct(sname) => {
+                let st =
+                    self.structs.get(sname).cloned().ok_or_else(|| {
+                        self.err(span, "X3000", format!("unknown struct `{sname}`"))
+                    })?;
+                let (fields, _) =
+                    pack_cbuffer_field_decls(&st.fields, &self.structs, &self.struct_layouts);
+                let mut regs = Vec::new();
+                for f in &st.fields {
+                    if let Some(info) = fields.get(&f.name) {
+                        let fv = self.load_from_cb_dyn(
+                            sym_id,
+                            slot,
+                            vec4_idx + info.vec4_idx,
+                            info.comp,
+                            &info.ty,
+                            rel_reg,
+                            span,
+                        )?;
+                        regs.extend_from_slice(&fv.regs);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            Ty::Array(elem, len) => {
+                let mut regs = Vec::new();
+                let mut cur_v = vec4_idx;
+                let cur_c = comp;
+                for _ in 0..*len {
+                    let ev =
+                        self.load_from_cb_dyn(sym_id, slot, cur_v, cur_c, elem, rel_reg, span)?;
+                    regs.extend_from_slice(&ev.regs);
+                    let stride_v = match elem.as_ref() {
+                        Ty::Mat {
+                            rows,
+                            cols,
+                            row_major,
+                            ..
+                        } => {
+                            if *row_major {
+                                u32::from(*rows)
+                            } else {
+                                u32::from(*cols)
+                            }
+                        }
+                        _ => (self.byte_size_for(elem).div_ceil(16)).max(1),
+                    };
+                    cur_v += stride_v;
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs,
+                })
+            }
+            _ => Err(self.err(
+                span,
+                "X3000",
+                "unsupported field type in dynamic ConstantBuffer load",
             )),
         }
     }
@@ -4556,7 +5376,81 @@ impl<'a> Lowerer<'a> {
         field: &str,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        if let Some((ty, heap, idx_inner, nu)) = peel_typed_descriptor_heap(base) {
+            if let Ty::ConstantBuffer(elem_ty) = ty {
+                if heap == "SamplerDescriptorHeap" {
+                    return Err(self.err(
+                        span,
+                        "X3000",
+                        "SamplerDescriptorHeap cannot be cast to ConstantBuffer",
+                    ));
+                }
+                let hval = self.eval_bindless_handle(ty, idx_inner, nu, span)?;
+                let r0 = hval.regs[0];
+                let res = if let Some((cb_idx, _, _)) = self.bindless_cb_sources.get(&r0).cloned() {
+                    let (sym_id, slot) = (self.cbuffers[cb_idx].sym_id, self.cbuffers[cb_idx].slot);
+                    if let Some(info) = self.cbuffers[cb_idx].fields.get(field).cloned() {
+                        self.load_from_cb_dyn(
+                            sym_id,
+                            slot,
+                            info.vec4_idx,
+                            info.comp,
+                            &info.ty,
+                            r0,
+                            span,
+                        )
+                    } else if !matches!(elem_ty.as_ref(), Ty::Struct(_)) {
+                        let cb_val =
+                            self.load_from_cb_dyn(sym_id, slot, 0, 0, elem_ty, r0, span)?;
+                        let swz = self.eval_swizzle_or_field(&cb_val, field, span);
+                        self.free_val(&cb_val);
+                        swz
+                    } else {
+                        Err(self.err(
+                            span,
+                            "X3018",
+                            format!("bindless ConstantBuffer has no field `{field}`"),
+                        ))
+                    }
+                } else {
+                    Err(self.err(span, "X3000", "failed to resolve bindless ConstantBuffer"))
+                };
+                self.free_val(&hval);
+                return res;
+            }
+        }
         if let ExprKind::Ident(cb_var) = &base.kind {
+            if let Some(v) = self.lookup_var(cb_var).cloned() {
+                if let Some(&r0) = v.regs.first() {
+                    if let Some((cb_idx, elem_ty, _)) = self.bindless_cb_sources.get(&r0).cloned() {
+                        let (sym_id, slot) =
+                            (self.cbuffers[cb_idx].sym_id, self.cbuffers[cb_idx].slot);
+                        if let Some(info) = self.cbuffers[cb_idx].fields.get(field).cloned() {
+                            return self.load_from_cb_dyn(
+                                sym_id,
+                                slot,
+                                info.vec4_idx,
+                                info.comp,
+                                &info.ty,
+                                r0,
+                                span,
+                            );
+                        }
+                        if !matches!(elem_ty, Ty::Struct(_)) {
+                            let cb_val =
+                                self.load_from_cb_dyn(sym_id, slot, 0, 0, &elem_ty, r0, span)?;
+                            let swz = self.eval_swizzle_or_field(&cb_val, field, span);
+                            self.free_val(&cb_val);
+                            return swz;
+                        }
+                        return Err(self.err(
+                            span,
+                            "X3018",
+                            format!("ConstantBuffer `{cb_var}` has no field `{field}`"),
+                        ));
+                    }
+                }
+            }
             if let Some((cb_idx, elem_ty)) = self.cb_var_map.get(cb_var).cloned() {
                 if self.cbuffers[cb_idx].array_len.is_some() {
                     return Err(self.err(
@@ -6060,6 +6954,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let bt = self.infer_expr_ty(base)?;
+                if let Ty::ConstantBuffer(elem_ty) = &bt {
+                    return infer_member_ty(elem_ty, field, &self.structs);
+                }
                 infer_member_ty(&bt, field, &self.structs)
             }
             ExprKind::Index(base, _) => {
@@ -6223,9 +7120,10 @@ impl<'a> Lowerer<'a> {
                     "WaveGetLaneCount" | "WaveGetLaneIndex" | "WavePrefixCountBits" => {
                         Some(Ty::Scalar(ScalarTy::Uint))
                     }
-                    "WaveIsFirstLane" | "WaveActiveAllTrue" | "WaveActiveAnyTrue" => {
-                        Some(Ty::Scalar(ScalarTy::Bool))
-                    }
+                    "WaveIsFirstLane"
+                    | "WaveActiveAllTrue"
+                    | "WaveActiveAnyTrue"
+                    | "CheckAccessFullyMapped" => Some(Ty::Scalar(ScalarTy::Bool)),
                     "WaveActiveBallot" => Some(Ty::Vec(ScalarTy::Uint, 4)),
                     "WaveActiveSum"
                     | "WaveActiveProduct"
@@ -6334,9 +7232,23 @@ impl<'a> Lowerer<'a> {
                         | Ty::Texture3D(e)
                         | Ty::TextureCube(e)
                         | Ty::TextureCubeArray(e),
-                        "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "Load" | "Gather"
-                        | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha",
+                        "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "Load",
                     ) => Some(*e),
+                    (
+                        Ty::Texture2D(e)
+                        | Ty::Texture2DArray(e)
+                        | Ty::TextureCube(e)
+                        | Ty::TextureCubeArray(e),
+                        "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha",
+                    ) => Some(Ty::Vec(e.scalar_kind().unwrap_or(ScalarTy::Float), 4)),
+                    (
+                        Ty::Texture2D(_)
+                        | Ty::Texture2DArray(_)
+                        | Ty::TextureCube(_)
+                        | Ty::TextureCubeArray(_),
+                        "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                        | "GatherCmpAlpha",
+                    ) => Some(Ty::Vec(ScalarTy::Float, 4)),
                     (
                         Ty::Texture2D(_)
                         | Ty::Texture2DArray(_)
@@ -6345,7 +7257,6 @@ impl<'a> Lowerer<'a> {
                         | Ty::TextureCubeArray(_),
                         "SampleCmp"
                         | "SampleCmpLevelZero"
-                        | "GatherCmp"
                         | "CalculateLevelOfDetail"
                         | "CalculateLevelOfDetailUnclamped",
                     ) => Some(Ty::Scalar(ScalarTy::Float)),
@@ -7453,6 +8364,50 @@ impl<'a> Lowerer<'a> {
         rhs: &Expr,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        if op == AssignOp::Set {
+            if let ExprKind::Ident(name) = &lhs.kind {
+                if let Some(existing) = self.lookup_var(name).cloned() {
+                    if existing.ty.is_handle_resource() {
+                        if let Some((_, heap, idx_inner, nu)) = peel_typed_descriptor_heap(rhs) {
+                            if heap == "SamplerDescriptorHeap"
+                                && !matches!(existing.ty, Ty::SamplerState { .. })
+                            {
+                                return Err(self.err(
+                                    span,
+                                    "X3000",
+                                    "SamplerDescriptorHeap can only be assigned to SamplerState or SamplerComparisonState",
+                                ));
+                            }
+                            let hval =
+                                self.eval_bindless_handle(&existing.ty, idx_inner, nu, span)?;
+                            self.replace_var(name, hval);
+                            return Ok(Val {
+                                ty: Ty::Scalar(ScalarTy::Void),
+                                regs: Vec::new(),
+                            });
+                        }
+                        if let Some((heap, idx_inner, nu)) = peel_descriptor_heap_index(rhs) {
+                            if heap == "SamplerDescriptorHeap"
+                                && !matches!(existing.ty, Ty::SamplerState { .. })
+                            {
+                                return Err(self.err(
+                                    span,
+                                    "X3000",
+                                    "SamplerDescriptorHeap can only be assigned to SamplerState or SamplerComparisonState",
+                                ));
+                            }
+                            let hval =
+                                self.eval_bindless_handle(&existing.ty, idx_inner, nu, span)?;
+                            self.replace_var(name, hval);
+                            return Ok(Val {
+                                ty: Ty::Scalar(ScalarTy::Void),
+                                regs: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let lv = self.resolve_lvalue(lhs)?;
         if op == AssignOp::Set {
             if let LValue::TgsmArray {
@@ -8845,7 +9800,11 @@ impl<'a> Lowerer<'a> {
                     dimension: 0,
                     num_samples: 0,
                     bind_point: cb.slot,
-                    bind_count: cb.array_len.unwrap_or(1) as u32,
+                    bind_count: if cb.unbounded {
+                        u32::MAX
+                    } else {
+                        cb.array_len.unwrap_or(1) as u32
+                    },
                     flags: 0,
                 },
                 cb.space,
@@ -8885,7 +9844,11 @@ impl<'a> Lowerer<'a> {
                     dimension: dim,
                     num_samples: 0,
                     bind_point: res.slot,
-                    bind_count: res.array_len.unwrap_or(1) as u32,
+                    bind_count: if res.unbounded {
+                        u32::MAX
+                    } else {
+                        res.array_len.unwrap_or(1) as u32
+                    },
                     flags: 0,
                 },
                 res.space,

@@ -270,6 +270,17 @@ pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_PRIMITIVE_INDEX: u16 = 0x328;
 pub(crate) const SM5_OP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX: u16 = 0x329;
 pub(crate) const SM5_OP_RAY_QUERY_CANDIDATE_TYPE: u16 = 0x32A;
 pub(crate) const SM5_OP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T: u16 = 0x32B;
+// Internal SM5.1/6.x extension opcodes for sparse residency feedback (CheckAccessFullyMapped / Sample/Load/Gather status).
+pub(crate) const SM5_OP_CHECK_ACCESS_FULLY_MAPPED: u16 = 0x330;
+pub(crate) const SM5_OP_SPARSE_SAMPLE: u16 = 0x331;
+pub(crate) const SM5_OP_SPARSE_SAMPLE_L: u16 = 0x332;
+pub(crate) const SM5_OP_SPARSE_SAMPLE_B: u16 = 0x333;
+pub(crate) const SM5_OP_SPARSE_SAMPLE_D: u16 = 0x334;
+pub(crate) const SM5_OP_SPARSE_SAMPLE_C: u16 = 0x335;
+pub(crate) const SM5_OP_SPARSE_SAMPLE_C_LZ: u16 = 0x336;
+pub(crate) const SM5_OP_SPARSE_LD: u16 = 0x337;
+pub(crate) const SM5_OP_SPARSE_GATHER4: u16 = 0x338;
+pub(crate) const SM5_OP_SPARSE_GATHER4_C: u16 = 0x339;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -556,6 +567,7 @@ pub struct Sm5Operand {
     pub negate: bool,
     pub abs: bool,
     pub rel_index: Option<Box<Sm5Operand>>,
+    pub rel_index_dim: Option<u8>,
 }
 
 /// Decoded SM4/SM5 opcode kind.
@@ -782,6 +794,16 @@ pub enum Sm5Opcode {
     RayQueryCommittedGeometryIndex,
     RayQueryCandidateType,
     RayQueryCandidateTriangleRayT,
+    CheckAccessFullyMapped,
+    SparseSample,
+    SparseSampleL,
+    SparseSampleB,
+    SparseSampleD,
+    SparseSampleC,
+    SparseSampleCLz,
+    SparseLd,
+    SparseGather4,
+    SparseGather4C,
     Ret,
     Retc,
     Unknown(u16),
@@ -1726,6 +1748,16 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_RAY_QUERY_COMMITTED_GEOMETRY_INDEX => Sm5Opcode::RayQueryCommittedGeometryIndex,
         SM5_OP_RAY_QUERY_CANDIDATE_TYPE => Sm5Opcode::RayQueryCandidateType,
         SM5_OP_RAY_QUERY_CANDIDATE_TRIANGLE_RAY_T => Sm5Opcode::RayQueryCandidateTriangleRayT,
+        SM5_OP_CHECK_ACCESS_FULLY_MAPPED => Sm5Opcode::CheckAccessFullyMapped,
+        SM5_OP_SPARSE_SAMPLE => Sm5Opcode::SparseSample,
+        SM5_OP_SPARSE_SAMPLE_L => Sm5Opcode::SparseSampleL,
+        SM5_OP_SPARSE_SAMPLE_B => Sm5Opcode::SparseSampleB,
+        SM5_OP_SPARSE_SAMPLE_D => Sm5Opcode::SparseSampleD,
+        SM5_OP_SPARSE_SAMPLE_C => Sm5Opcode::SparseSampleC,
+        SM5_OP_SPARSE_SAMPLE_C_LZ => Sm5Opcode::SparseSampleCLz,
+        SM5_OP_SPARSE_LD => Sm5Opcode::SparseLd,
+        SM5_OP_SPARSE_GATHER4 => Sm5Opcode::SparseGather4,
+        SM5_OP_SPARSE_GATHER4_C => Sm5Opcode::SparseGather4C,
         other => Sm5Opcode::Unknown(other),
     }
 }
@@ -1820,6 +1852,7 @@ fn parse_operand_depth(
 
     let mut indices = Vec::with_capacity(index_dim);
     let mut rel_index = None;
+    let mut rel_index_dim = None;
     for dim in 0..index_dim {
         let rep = (token >> (22 + dim * 3)) & 0x7;
         // Spec: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
@@ -1847,6 +1880,7 @@ fn parse_operand_depth(
                 // Relative indexing `[reg]`
                 let rel = parse_operand_depth(words, cursor, stage, depth + 1)?;
                 rel_index = Some(Box::new(rel));
+                rel_index_dim = Some(dim as u8);
                 indices.push(0);
             }
             3 => {
@@ -1858,6 +1892,7 @@ fn parse_operand_depth(
                 *cursor += 1;
                 let rel = parse_operand_depth(words, cursor, stage, depth + 1)?;
                 rel_index = Some(Box::new(rel));
+                rel_index_dim = Some(dim as u8);
                 indices.push(idx);
             }
             _ => {
@@ -1893,6 +1928,7 @@ fn parse_operand_depth(
         negate,
         abs,
         rel_index,
+        rel_index_dim,
     })
 }
 

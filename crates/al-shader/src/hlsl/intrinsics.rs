@@ -3906,6 +3906,24 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&v);
             Ok(out)
         }
+        "CheckAccessFullyMapped" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let sv = l.eval_expr(&args[0])?;
+            let su = l.cast_val(&sv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+            l.free_val(&sv);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_CHECK_ACCESS_FULLY_MAPPED,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(su.regs[0], [0, 0, 0, 0])],
+            );
+            l.free_val(&su);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Bool),
+                regs: vec![dst],
+            })
+        }
         "NonUniformResourceIndex" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -3940,9 +3958,40 @@ fn resolve_resource_by_expr(
 fn resolve_sampler_by_expr(
     l: &mut Lowerer<'_>,
     expr: &Expr,
+    is_cmp_ctx: bool,
     span: Span,
 ) -> Result<(u32, u32, Option<u32>, Option<Val>), HlslCompileError> {
     let (inner, _) = super::lower::peel_non_uniform(expr);
+    if let Some((ty, heap, idx_inner, nu)) = super::lower::peel_typed_descriptor_heap(inner) {
+        if !matches!(ty, Ty::SamplerState { .. }) {
+            return Err(l.err(
+                span,
+                "X3000",
+                format!("{heap} cast target in sampler position must be SamplerState or SamplerComparisonState"),
+            ));
+        }
+        let sval = l.eval_bindless_handle(ty, idx_inner, nu, span)?;
+        let r0 = sval.regs[0];
+        if let Some((rname, sym_id, slot)) = l.sampler_dyn_sources.get(&r0).cloned() {
+            l.used_resources.insert(rname);
+            return Ok((slot, sym_id, Some(r0), Some(sval)));
+        }
+        l.free_val(&sval);
+    }
+    if let Some(("SamplerDescriptorHeap", idx_inner, nu)) =
+        super::lower::peel_descriptor_heap_index(inner)
+    {
+        let sty = Ty::SamplerState {
+            comparison: is_cmp_ctx,
+        };
+        let sval = l.eval_bindless_handle(&sty, idx_inner, nu, span)?;
+        let r0 = sval.regs[0];
+        if let Some((rname, sym_id, slot)) = l.sampler_dyn_sources.get(&r0).cloned() {
+            l.used_resources.insert(rname);
+            return Ok((slot, sym_id, Some(r0), Some(sval)));
+        }
+        l.free_val(&sval);
+    }
     if let ExprKind::Ident(name) = &inner.kind {
         if let Some(v) = l.lookup_var(name).cloned() {
             if matches!(v.ty, Ty::SamplerState { .. }) {
@@ -4603,6 +4652,27 @@ struct ResTarget<'a> {
     is_uav: bool,
 }
 
+fn try_split_status_arg<'a>(
+    l: &mut Lowerer<'_>,
+    args: &'a [Expr],
+    min_status_len: usize,
+    force_status_len: Option<usize>,
+) -> (&'a [Expr], Option<&'a Expr>) {
+    if let Some(fl) = force_status_len {
+        if args.len() == fl {
+            return (&args[..args.len() - 1], args.last());
+        }
+    }
+    if args.len() >= min_status_len {
+        if let Some(last) = args.last() {
+            if l.is_uint_lvalue_expr(last) {
+                return (&args[..args.len() - 1], Some(last));
+            }
+        }
+    }
+    (args, None)
+}
+
 fn emit_texture_sample(
     l: &mut Lowerer<'_>,
     tgt: &ResTarget<'_>,
@@ -4616,7 +4686,8 @@ fn emit_texture_sample(
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
     let t_rel = tgt.rel_reg;
-    if matches!(method, "SampleCmp" | "SampleCmpLevelZero") && !supports_cmp {
+    let is_cmp = matches!(method, "SampleCmp" | "SampleCmpLevelZero");
+    if is_cmp && !supports_cmp {
         return Err(l.err(
             span,
             "X3020",
@@ -4630,7 +4701,45 @@ fn emit_texture_sample(
             format!("`{res_label}.{method}` requires >= 2 args"),
         ));
     }
-    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let off_comps = match res_label {
+        "Texture2D" | "Texture2DArray" => 2usize,
+        "Texture3D" => 3usize,
+        _ => 0usize,
+    };
+    let (min_status_len, force_status_len) = match method {
+        "Sample" => {
+            if off_comps > 0 {
+                (3, Some(5))
+            } else {
+                (3, Some(4))
+            }
+        }
+        "SampleLevel" => {
+            if off_comps > 0 {
+                (4, Some(5))
+            } else {
+                (4, Some(4))
+            }
+        }
+        "SampleBias" | "SampleCmp" | "SampleCmpLevelZero" => {
+            if off_comps > 0 {
+                (4, Some(6))
+            } else {
+                (4, Some(5))
+            }
+        }
+        "SampleGrad" => {
+            if off_comps > 0 {
+                (5, Some(7))
+            } else {
+                (5, Some(6))
+            }
+        }
+        _ => unreachable!(),
+    };
+    let (args, status_expr) = try_split_status_arg(l, args, min_status_len, force_status_len);
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) =
+        resolve_sampler_by_expr(l, &args[0], is_cmp, span)?;
     let uv_v = l.eval_expr(&args[1])?;
     let uv_ty = if coord_comps == 1 {
         Ty::Scalar(ScalarTy::Float)
@@ -4640,25 +4749,63 @@ fn emit_texture_sample(
     let uv = l.cast_val(&uv_v, &uv_ty, span)?;
     l.free_val(&uv_v);
     let dst = l.alloc_temp();
+    let status_reg = status_expr.map(|_| l.alloc_temp());
     let coord_swz = match coord_comps {
         1 => [0, 0, 0, 0],
         2 => [0, 1, 0, 0],
         _ => [0, 1, 2, 3],
     };
+    let parse_opt_offset =
+        |l: &Lowerer<'_>, off_expr: Option<&Expr>| -> Result<Option<[i32; 3]>, HlslCompileError> {
+            let Some(oe) = off_expr else {
+                return Ok(None);
+            };
+            if off_comps == 0 {
+                return Ok(None);
+            }
+            if let Some(off) = try_const_ivec_offset(oe, off_comps) {
+                return Ok(Some(off));
+            }
+            Err(l.err(
+                oe.span,
+                "X3017",
+                format!("{res_label}.{method} offset must be a constant int{off_comps}"),
+            ))
+        };
 
     match method {
         "Sample" => {
-            l.sm5.emit_body(
-                OP_SAMPLE,
-                false,
-                false,
-                &[
-                    Op::dst_r(dst, 0xF),
-                    Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                ],
-            );
+            let aoffimmi = parse_opt_offset(l, args.get(2))?;
+            if let Some(sr) = status_reg {
+                l.sm5.emit_body_ext(
+                    OP_SPARSE_SAMPLE,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    ],
+                );
+            } else {
+                l.sm5.emit_body_ext(
+                    OP_SAMPLE,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                    ],
+                );
+            }
         }
         "SampleGrad" => {
             if args.len() < 4 {
@@ -4667,6 +4814,9 @@ fn emit_texture_sample(
                 }
                 l.free_val(&uv);
                 l.free_regs(&[dst]);
+                if let Some(sr) = status_reg {
+                    l.free_regs(&[sr]);
+                }
                 return Err(l.err(
                     span,
                     "X3013",
@@ -4693,50 +4843,71 @@ fn emit_texture_sample(
             let ddy_f = l.cast_val(&ddy_v, &grad_ty, span)?;
             l.free_val(&ddy_v);
             let aoffimmi = if let Some(off_expr) = args.get(4) {
-                let off_comps = match res_label {
-                    "Texture2D" | "Texture2DArray" => 2usize,
-                    "Texture3D" => 3usize,
-                    _ => 0usize,
-                };
                 if off_comps == 0 {
-                    if let Some(sv) = &s_tmp_val {
-                        l.free_val(sv);
+                    if status_reg.is_some() {
+                        None
+                    } else {
+                        if let Some(sv) = &s_tmp_val {
+                            l.free_val(sv);
+                        }
+                        l.free_val(&uv);
+                        l.free_val(&ddx_f);
+                        l.free_val(&ddy_f);
+                        l.free_regs(&[dst]);
+                        return Err(l.err(
+                            off_expr.span,
+                            "X3017",
+                            format!("`{res_label}.SampleGrad` does not support texel offsets"),
+                        ));
                     }
-                    l.free_val(&uv);
-                    l.free_val(&ddx_f);
-                    l.free_val(&ddy_f);
-                    l.free_regs(&[dst]);
-                    return Err(l.err(
-                        off_expr.span,
-                        "X3017",
-                        format!("`{res_label}.SampleGrad` does not support texel offsets"),
-                    ));
+                } else {
+                    Some(try_const_ivec_offset(off_expr, off_comps).ok_or_else(|| {
+                        l.err(
+                            off_expr.span,
+                            "X3017",
+                            format!(
+                                "{res_label}.SampleGrad offset must be a constant int{off_comps}"
+                            ),
+                        )
+                    })?)
                 }
-                Some(try_const_ivec_offset(off_expr, off_comps).ok_or_else(|| {
-                    l.err(
-                        off_expr.span,
-                        "X3017",
-                        format!("{res_label}.SampleGrad offset must be a constant int{off_comps}"),
-                    )
-                })?)
             } else {
                 None
             };
-            l.sm5.emit_body_ext(
-                OP_SAMPLE_D,
-                0,
-                false,
-                false,
-                aoffimmi,
-                &[
-                    Op::dst_r(dst, 0xF),
-                    Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                    Op::src_r(ddx_f.regs[0], grad_swz),
-                    Op::src_r(ddy_f.regs[0], grad_swz),
-                ],
-            );
+            if let Some(sr) = status_reg {
+                l.sm5.emit_body_ext(
+                    OP_SPARSE_SAMPLE_D,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                        Op::src_r(ddx_f.regs[0], grad_swz),
+                        Op::src_r(ddy_f.regs[0], grad_swz),
+                    ],
+                );
+            } else {
+                l.sm5.emit_body_ext(
+                    OP_SAMPLE_D,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, 0xF),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                        Op::src_r(ddx_f.regs[0], grad_swz),
+                        Op::src_r(ddy_f.regs[0], grad_swz),
+                    ],
+                );
+            }
             l.free_val(&ddx_f);
             l.free_val(&ddy_f);
         }
@@ -4747,6 +4918,9 @@ fn emit_texture_sample(
                 }
                 l.free_val(&uv);
                 l.free_regs(&[dst]);
+                if let Some(sr) = status_reg {
+                    l.free_regs(&[sr]);
+                }
                 return Err(l.err(
                     span,
                     "X3013",
@@ -4756,26 +4930,55 @@ fn emit_texture_sample(
             let third_v = l.eval_expr(&args[2])?;
             let f1 = l.cast_val(&third_v, &Ty::Scalar(ScalarTy::Float), span)?;
             l.free_val(&third_v);
-            let (op, mask) = match method {
-                "SampleLevel" => (OP_SAMPLE_L, 0xF),
-                "SampleBias" => (OP_SAMPLE_B, 0xF),
-                "SampleCmp" => (OP_SAMPLE_C, 0x1),
-                _ => (OP_SAMPLE_C_LZ, 0x1),
+            let aoffimmi = parse_opt_offset(l, args.get(3))?;
+            let (op, mask) = match (method, status_reg.is_some()) {
+                ("SampleLevel", false) => (OP_SAMPLE_L, 0xF),
+                ("SampleLevel", true) => (OP_SPARSE_SAMPLE_L, 0xF),
+                ("SampleBias", false) => (OP_SAMPLE_B, 0xF),
+                ("SampleBias", true) => (OP_SPARSE_SAMPLE_B, 0xF),
+                ("SampleCmp", false) => (OP_SAMPLE_C, 0x1),
+                ("SampleCmp", true) => (OP_SPARSE_SAMPLE_C, 0x1),
+                (_, false) => (OP_SAMPLE_C_LZ, 0x1),
+                (_, true) => (OP_SPARSE_SAMPLE_C_LZ, 0x1),
             };
-            l.sm5.emit_body(
-                op,
-                false,
-                false,
-                &[
-                    Op::dst_r(dst, mask),
-                    Op::src_r(uv.regs[0], coord_swz),
-                    l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                    l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
-                    Op::src_r(f1.regs[0], [0, 0, 0, 0]),
-                ],
-            );
+            if let Some(sr) = status_reg {
+                l.sm5.emit_body_ext(
+                    op,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, mask),
+                        Op::dst_r(sr, 0x1),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                        Op::src_r(f1.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+            } else {
+                l.sm5.emit_body_ext(
+                    op,
+                    0,
+                    false,
+                    false,
+                    aoffimmi,
+                    &[
+                        Op::dst_r(dst, mask),
+                        Op::src_r(uv.regs[0], coord_swz),
+                        l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        l.op_s_rel(s_sym_id, s_slot, s_rel_reg),
+                        Op::src_r(f1.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+            }
             l.free_val(&f1);
-            if matches!(method, "SampleCmp" | "SampleCmpLevelZero") {
+            if let (Some(se), Some(sr)) = (status_expr, status_reg) {
+                write_u32_out_arg(l, se, sr, 0, se.span)?;
+                l.free_regs(&[sr]);
+            }
+            if is_cmp {
                 if let Some(sv) = &s_tmp_val {
                     l.free_val(sv);
                 }
@@ -4785,8 +4988,20 @@ fn emit_texture_sample(
                     regs: vec![dst],
                 });
             }
+            if let Some(sv) = &s_tmp_val {
+                l.free_val(sv);
+            }
+            l.free_val(&uv);
+            return Ok(Val {
+                ty: Ty::Vec(ScalarTy::Float, 4),
+                regs: vec![dst],
+            });
         }
         _ => unreachable!(),
+    }
+    if let (Some(se), Some(sr)) = (status_expr, status_reg) {
+        write_u32_out_arg(l, se, sr, 0, se.span)?;
+        l.free_regs(&[sr]);
     }
     if let Some(sv) = &s_tmp_val {
         l.free_val(sv);
@@ -4811,16 +5026,26 @@ fn emit_texture_gather(
     let t_sym_id = tgt.sym_id;
     let t_slot = tgt.slot;
     let t_rel = tgt.rel_reg;
-    let is_cmp = method == "GatherCmp";
+    let is_cmp = matches!(
+        method,
+        "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue" | "GatherCmpAlpha"
+    );
     let comp = match method {
-        "Gather" | "GatherRed" | "GatherCmp" => 0u8,
-        "GatherGreen" => 1,
-        "GatherBlue" => 2,
-        "GatherAlpha" => 3,
+        "Gather" | "GatherRed" | "GatherCmp" | "GatherCmpRed" => 0u8,
+        "GatherGreen" | "GatherCmpGreen" => 1,
+        "GatherBlue" | "GatherCmpBlue" => 2,
+        "GatherAlpha" | "GatherCmpAlpha" => 3,
         _ => unreachable!(),
     };
+    let has_off = matches!(res_label, "Texture2D" | "Texture2DArray");
     let min_args = if is_cmp { 3 } else { 2 };
-    let max_args = min_args + 1;
+    let (args, status_expr) = try_split_status_arg(
+        l,
+        args,
+        min_args + 1,
+        Some(min_args + if has_off { 2 } else { 1 }),
+    );
+    let max_args = min_args + usize::from(has_off);
     if args.len() < min_args || args.len() > max_args {
         return Err(l.err(
             span,
@@ -4831,7 +5056,8 @@ fn emit_texture_gather(
             ),
         ));
     }
-    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) =
+        resolve_sampler_by_expr(l, &args[0], is_cmp, span)?;
     let uv_v = l.eval_expr(&args[1])?;
     let uv_ty = Ty::Vec(ScalarTy::Float, coord_comps);
     let uv = l.cast_val(&uv_v, &uv_ty, args[1].span)?;
@@ -4867,9 +5093,43 @@ fn emit_texture_gather(
     };
 
     let dst = l.alloc_temp();
+    let status_reg = status_expr.map(|_| l.alloc_temp());
     let t_op = l.op_t_rel(t_sym_id, t_slot, [comp, comp, comp, comp], t_rel);
     let s_op = l.op_s_rel(s_sym_id, s_slot, s_rel_reg);
-    if let Some(ref dv) = dyn_off {
+    if let Some(sr) = status_reg {
+        if let Some(ref rv) = ref_val {
+            l.sm5.emit_body_ext(
+                OP_SPARSE_GATHER4_C,
+                0,
+                false,
+                false,
+                const_off,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::dst_r(sr, 0x1),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    t_op,
+                    s_op,
+                    Op::src_r(rv.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+        } else {
+            l.sm5.emit_body_ext(
+                OP_SPARSE_GATHER4,
+                0,
+                false,
+                false,
+                const_off,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::dst_r(sr, 0x1),
+                    Op::src_r(uv.regs[0], coord_swz),
+                    t_op,
+                    s_op,
+                ],
+            );
+        }
+    } else if let Some(ref dv) = dyn_off {
         if let Some(ref rv) = ref_val {
             l.sm5.emit_body(
                 OP_GATHER4_PO_C,
@@ -4929,6 +5189,11 @@ fn emit_texture_gather(
         );
     }
 
+    if let (Some(se), Some(sr)) = (status_expr, status_reg) {
+        write_u32_out_arg(l, se, sr, 0, se.span)?;
+        l.free_regs(&[sr]);
+    }
+
     if let Some(sv) = &s_tmp_val {
         l.free_val(sv);
     }
@@ -4975,7 +5240,8 @@ fn emit_texture_lod(
             format!("`{res_label}.{method}` is only valid in pixel shaders"),
         ));
     }
-    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) = resolve_sampler_by_expr(l, &args[0], span)?;
+    let (s_slot, s_sym_id, s_rel_reg, s_tmp_val) =
+        resolve_sampler_by_expr(l, &args[0], false, span)?;
     let uv_v = l.eval_expr(&args[1])?;
     let uv_ty = if coord_comps == 1 {
         Ty::Scalar(ScalarTy::Float)
@@ -5234,19 +5500,21 @@ pub(crate) fn eval_method_call(
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
-                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                | "GatherCmpAlpha" => emit_texture_gather(l, &tgt, method, &elem, args, span),
                 "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
                     emit_texture_lod(l, &tgt, method, args, span)
                 }
                 "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1], true, span),
                 "Load" => {
+                    let (args, status_expr) = try_split_status_arg(l, args, 2, Some(3));
                     if args.is_empty() || args.len() > 2 {
                         return Err(l.err(
                             span,
                             "X3013",
                             format!(
-                                "`Texture2D.Load` expects 1 or 2 argument(s), got {}",
-                                args.len()
+                                "`Texture2D.Load` expects 1..=3 argument(s), got {}",
+                                args.len() + usize::from(status_expr.is_some())
                             ),
                         ));
                     }
@@ -5279,18 +5547,37 @@ pub(crate) fn eval_method_call(
                     };
                     let dst = l.alloc_temp();
                     let mask = ty_mask(&elem);
-                    l.sm5.emit_body_ext(
-                        crate::dxbc::SM5_OP_LD,
-                        0,
-                        false,
-                        false,
-                        aoffimmi,
-                        &[
-                            Op::dst_r(dst, mask),
-                            Op::src_r(coord.regs[0], [0, 1, 2, 2]),
-                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        ],
-                    );
+                    if let Some(se) = status_expr {
+                        let sr = l.alloc_temp();
+                        l.sm5.emit_body_ext(
+                            OP_SPARSE_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, mask),
+                                Op::dst_r(sr, 0x1),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 2]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                        write_u32_out_arg(l, se, sr, 0, se.span)?;
+                        l.free_regs(&[sr]);
+                    } else {
+                        l.sm5.emit_body_ext(
+                            crate::dxbc::SM5_OP_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, mask),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 2]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                    }
                     l.free_val(&coord);
                     Ok(Val {
                         ty: *elem,
@@ -5317,7 +5604,8 @@ pub(crate) fn eval_method_call(
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
-                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                | "GatherCmpAlpha" => emit_texture_gather(l, &tgt, method, &elem, args, span),
                 "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
                     emit_texture_lod(l, &tgt, method, args, span)
                 }
@@ -5325,13 +5613,14 @@ pub(crate) fn eval_method_call(
                     emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
                 }
                 "Load" => {
+                    let (args, status_expr) = try_split_status_arg(l, args, 2, Some(3));
                     if args.is_empty() || args.len() > 2 {
                         return Err(l.err(
                             span,
                             "X3013",
                             format!(
-                                "`Texture2DArray.Load` expects 1 or 2 argument(s), got {}",
-                                args.len()
+                                "`Texture2DArray.Load` expects 1..=3 argument(s), got {}",
+                                args.len() + usize::from(status_expr.is_some())
                             ),
                         ));
                     }
@@ -5363,18 +5652,37 @@ pub(crate) fn eval_method_call(
                         None
                     };
                     let dst = l.alloc_temp();
-                    l.sm5.emit_body_ext(
-                        crate::dxbc::SM5_OP_LD,
-                        0,
-                        false,
-                        false,
-                        aoffimmi,
-                        &[
-                            Op::dst_r(dst, ty_mask(&elem)),
-                            Op::src_r(coord.regs[0], [0, 1, 2, 3]),
-                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        ],
-                    );
+                    if let Some(se) = status_expr {
+                        let sr = l.alloc_temp();
+                        l.sm5.emit_body_ext(
+                            OP_SPARSE_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, ty_mask(&elem)),
+                                Op::dst_r(sr, 0x1),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                        write_u32_out_arg(l, se, sr, 0, se.span)?;
+                        l.free_regs(&[sr]);
+                    } else {
+                        l.sm5.emit_body_ext(
+                            crate::dxbc::SM5_OP_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, ty_mask(&elem)),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                    }
                     l.free_val(&coord);
                     Ok(Val {
                         ty: *elem,
@@ -5407,14 +5715,24 @@ pub(crate) fn eval_method_call(
                 "GetDimensions" => {
                     emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1, 2], true, span)
                 }
+                "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
+                | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                | "GatherCmpAlpha" => Err(l.err(
+                    span,
+                    "X3020",
+                    format!(
+                        "`Texture3D.{method}` is not supported by HLSL or SPIR-V 1.5 (OpImageGather only supports 2D, 2DArray, Cube, and CubeArray)"
+                    ),
+                )),
                 "Load" => {
+                    let (args, status_expr) = try_split_status_arg(l, args, 2, Some(3));
                     if args.is_empty() || args.len() > 2 {
                         return Err(l.err(
                             span,
                             "X3013",
                             format!(
-                                "`Texture3D.Load` expects 1 or 2 argument(s), got {}",
-                                args.len()
+                                "`Texture3D.Load` expects 1..=3 argument(s), got {}",
+                                args.len() + usize::from(status_expr.is_some())
                             ),
                         ));
                     }
@@ -5446,18 +5764,37 @@ pub(crate) fn eval_method_call(
                         None
                     };
                     let dst = l.alloc_temp();
-                    l.sm5.emit_body_ext(
-                        crate::dxbc::SM5_OP_LD,
-                        0,
-                        false,
-                        false,
-                        aoffimmi,
-                        &[
-                            Op::dst_r(dst, ty_mask(&elem)),
-                            Op::src_r(coord.regs[0], [0, 1, 2, 3]),
-                            l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                        ],
-                    );
+                    if let Some(se) = status_expr {
+                        let sr = l.alloc_temp();
+                        l.sm5.emit_body_ext(
+                            OP_SPARSE_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, ty_mask(&elem)),
+                                Op::dst_r(sr, 0x1),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                        write_u32_out_arg(l, se, sr, 0, se.span)?;
+                        l.free_regs(&[sr]);
+                    } else {
+                        l.sm5.emit_body_ext(
+                            crate::dxbc::SM5_OP_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, ty_mask(&elem)),
+                                Op::src_r(coord.regs[0], [0, 1, 2, 3]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                    }
                     l.free_val(&coord);
                     Ok(Val {
                         ty: *elem,
@@ -5484,7 +5821,8 @@ pub(crate) fn eval_method_call(
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
-                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                | "GatherCmpAlpha" => emit_texture_gather(l, &tgt, method, &elem, args, span),
                 "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
                     emit_texture_lod(l, &tgt, method, args, span)
                 }
@@ -5509,7 +5847,8 @@ pub(crate) fn eval_method_call(
                 "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
                 | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
                 "Gather" | "GatherRed" | "GatherGreen" | "GatherBlue" | "GatherAlpha"
-                | "GatherCmp" => emit_texture_gather(l, &tgt, method, &elem, args, span),
+                | "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue"
+                | "GatherCmpAlpha" => emit_texture_gather(l, &tgt, method, &elem, args, span),
                 "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
                     emit_texture_lod(l, &tgt, method, args, span)
                 }

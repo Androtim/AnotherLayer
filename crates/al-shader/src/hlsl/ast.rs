@@ -109,6 +109,7 @@ impl Ty {
                 | Self::AppendStructuredBuffer(_)
                 | Self::ConsumeStructuredBuffer(_)
                 | Self::ByteAddressBuffer { .. }
+                | Self::ConstantBuffer(_)
                 | Self::RaytracingAccelerationStructure
         )
     }

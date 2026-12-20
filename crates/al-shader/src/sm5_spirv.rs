@@ -71,6 +71,14 @@ const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_GATHER: u16 = 96;
 const OP_IMAGE_DREF_GATHER: u16 = 97;
+const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
+const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 307;
+const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 308;
+const OP_IMAGE_SPARSE_FETCH: u16 = 313;
+const OP_IMAGE_SPARSE_GATHER: u16 = 314;
+const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
 const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
 const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
@@ -227,12 +235,14 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_CLIP_DISTANCE: u32 = 32;
 const CAP_CULL_DISTANCE: u32 = 33;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
+const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -258,9 +268,14 @@ const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 5304;
+const CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 5305;
+const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
 const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
+const CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5311;
+const CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5312;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
 const EXEC_MODEL_TESSELLATION_EVALUATION: u32 = 2;
@@ -508,6 +523,7 @@ struct ProgramDecls {
     indexable_temps: BTreeMap<u32, (u32, u32)>,
     icb_data: Vec<[u32; 4]>,
     cb_slots: BTreeMap<(u32, u32), u32>,
+    cb_arrays: BTreeMap<u32, (u32, u32, u32, u32)>, // sym_id -> (space, lo, hi, vec4s)
     tex_srvs: BTreeMap<(u32, u32), Sm5TexDecl>,
     tex_srv_arrays: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)>, // sym_id -> (space, lo, hi, decl)
     accel_srvs: BTreeSet<(u32, u32)>,
@@ -654,6 +670,8 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut indexable_temps: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut icb_data: Vec<[u32; 4]> = Vec::new();
     let mut cb_slots = BTreeMap::new();
+    let mut cb_arrays_all: BTreeMap<u32, (u32, u32, u32, u32)> = BTreeMap::new();
+    let mut dyn_cb_syms: BTreeSet<u32> = BTreeSet::new();
     let mut tex_srvs = BTreeMap::new();
     let mut tex_srv_arrays_all: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)> = BTreeMap::new();
     let mut accel_srvs = BTreeSet::new();
@@ -917,10 +935,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
                         let lo = op.indices[1];
-                        let hi = op.indices[2].max(lo).min(lo.saturating_add(63));
+                        let hi_raw = op.indices[2].max(lo);
+                        let hi = hi_raw.min(lo.saturating_add(63));
                         let vec4s = insn.scalar_args.first().copied().unwrap_or(1).max(1);
                         let space = insn.scalar_args.last().copied().unwrap_or(0);
                         cb_id_space.insert(sym_id, space);
+                        if hi_raw > lo {
+                            cb_arrays_all.insert(sym_id, (space, lo, hi_raw, vec4s));
+                        }
                         for reg in lo..=hi {
                             let entry = cb_slots.entry((space, reg)).or_insert(1);
                             *entry = (*entry).max(vec4s);
@@ -1479,6 +1501,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 if is_sm51 && op.indices.len() >= 2 {
                     let sym_id = op.indices[0];
                     match op.reg_type {
+                        Sm5RegType::ConstantBuffer
+                            if op.indices.len() >= 3 && op.rel_index_dim == Some(1) =>
+                        {
+                            dyn_cb_syms.insert(sym_id);
+                        }
                         Sm5RegType::Resource => {
                             dyn_srv_syms.insert(sym_id);
                         }
@@ -1772,6 +1799,16 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
 
     // Promote SM5.1 resource arrays that are dynamically indexed (or span > 64 slots)
     // to true SPIR-V descriptor arrays instead of flattened scalar bindings.
+    let mut cb_arrays = BTreeMap::new();
+    for (sym_id, (space, lo, hi, vec4s)) in cb_arrays_all {
+        if dyn_cb_syms.contains(&sym_id) || hi.saturating_sub(lo) >= 64 {
+            let cap_hi = hi.min(lo.saturating_add(63));
+            for reg in lo..=cap_hi {
+                cb_slots.remove(&(space, reg));
+            }
+            cb_arrays.insert(sym_id, (space, lo, hi, vec4s));
+        }
+    }
     let mut tex_srv_arrays = BTreeMap::new();
     for (sym_id, (space, lo, hi, decl)) in tex_srv_arrays_all {
         if dyn_srv_syms.contains(&sym_id) || hi.saturating_sub(lo) >= 64 {
@@ -1898,6 +1935,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         indexable_temps,
         icb_data,
         cb_slots,
+        cb_arrays,
         tex_srvs,
         tex_srv_arrays,
         accel_srvs,
@@ -2034,6 +2072,7 @@ struct ResolvedBufInfo {
 #[derive(Default)]
 struct Sm5BindingPlan {
     cb: BTreeMap<(u32, u32), u32>,
+    cb_arr: BTreeMap<u32, u32>,
     tex: BTreeMap<(u32, u32), u32>,
     tex_arr: BTreeMap<u32, u32>,
     accel: BTreeMap<(u32, u32), u32>,
@@ -2070,6 +2109,17 @@ fn build_sm5_binding_plan(decls: &ProgramDecls) -> Sm5BindingPlan {
             space,
             spirv_binding: spv_b,
             vec4_count_or_stride: vec4s,
+        });
+    }
+    for (&sym_id, &(space, lo, hi, vec4s)) in &decls.cb_arrays {
+        let spv_b = assign(space, lo, 16, spirv_binding_for_cbv);
+        plan.cb_arr.insert(sym_id, spv_b);
+        plan.bindings.push(DxbcSpirvBinding {
+            kind: DxbcBindingKind::ConstantBuffer,
+            register: lo,
+            space,
+            spirv_binding: spv_b,
+            vec4_count_or_stride: if hi == u32::MAX { 0 } else { vec4s },
         });
     }
     for (&(space, reg), decl) in &decls.tex_srvs {
@@ -2185,7 +2235,11 @@ fn build_sm5_binding_plan(decls: &ProgramDecls) -> Sm5BindingPlan {
             register: lo,
             space,
             spirv_binding: spv_b,
-            vec4_count_or_stride: hi.saturating_sub(lo).saturating_add(1),
+            vec4_count_or_stride: if hi == u32::MAX {
+                0
+            } else {
+                hi.saturating_sub(lo).saturating_add(1)
+            },
         });
     }
     for (&sym_id, &(space, lo, _hi, stride, _is_raw)) in &decls.struct_srv_arrays {
@@ -2611,6 +2665,8 @@ struct LowerCtx<'a> {
 
     // Resource / IO vars
     cb_vars: BTreeMap<(u32, u32), (u32, u32)>, // (space, reg) -> (var_id, ptr_v4u32)
+    cb_arr_vars: BTreeMap<u32, (u32, u32, u32, u32, u32)>, // sym_id -> (arr_var, ptr_struct, ptr_v4u32, lo, vec4s)
+    sparse_struct_types: BTreeMap<u32, u32>, // texel_ty -> OpTypeStruct { u32, texel_ty }
     tex_vars: TexVarMap,
     tex_arr_vars: TexArrVarMap,
     sampler_vars: BTreeMap<(u32, u32), u32>,
@@ -2835,6 +2891,8 @@ impl<'a> LowerCtx<'a> {
             image_types: BTreeMap::new(),
             sampled_image_types: BTreeMap::new(),
             cb_vars: BTreeMap::new(),
+            cb_arr_vars: BTreeMap::new(),
+            sparse_struct_types: BTreeMap::new(),
             tex_vars: BTreeMap::new(),
             tex_arr_vars: BTreeMap::new(),
             sampler_vars: BTreeMap::new(),
@@ -3166,6 +3224,66 @@ impl<'a> LowerCtx<'a> {
             self.cb_vars.insert(key, (var_id, ptr_elem));
             iface_vars.push(var_id);
         }
+        // Constant buffer arrays (b#[lo..hi]) and SM 6.6 unbounded ConstantBuffer heaps
+        if !self.decls.cb_arrays.is_empty() {
+            self.b.ext("SPV_EXT_descriptor_indexing");
+            self.b.cap(CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING);
+            self.b.cap(CAP_SHADER_NON_UNIFORM);
+            self.b.cap(CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+            let cb_arrs: Vec<(u32, (u32, u32, u32, u32))> =
+                self.decls.cb_arrays.iter().map(|(&k, &v)| (k, v)).collect();
+            for (sym_id, (_space, lo, hi, vec4s)) in cb_arrs {
+                let len_id = self.const_u32(vec4s.max(1));
+                let t_vec_arr = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_ARRAY,
+                    &[t_vec_arr, self.t_v4u32, len_id],
+                );
+                self.b.dec(t_vec_arr, DEC_ARRAY_STRIDE, &[16]);
+
+                let t_struct = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[t_struct, t_vec_arr],
+                );
+                self.b.dec(t_struct, DEC_BLOCK, &[]);
+                self.b.member_dec(t_struct, 0, DEC_OFFSET, &[0]);
+
+                let t_arr = self.b.alloc();
+                if hi == u32::MAX {
+                    self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_RUNTIME_ARRAY,
+                        &[t_arr, t_struct],
+                    );
+                } else {
+                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                    let arr_len_id = self.const_u32(count);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[t_arr, t_struct, arr_len_id],
+                    );
+                }
+                let ptr_arr = self.ptr_type(SC_UNIFORM, t_arr);
+                let ptr_struct = self.ptr_type(SC_UNIFORM, t_struct);
+                let ptr_elem = self.ptr_type(SC_UNIFORM, self.t_v4u32);
+                let var_id = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_arr, var_id, SC_UNIFORM],
+                );
+                self.b.dec(var_id, DEC_DESCRIPTOR_SET, &[0]);
+                self.b.dec(var_id, DEC_BINDING, &[plan.cb_arr[&sym_id]]);
+                self.cb_arr_vars
+                    .insert(sym_id, (var_id, ptr_struct, ptr_elem, lo, vec4s.max(1)));
+                iface_vars.push(var_id);
+            }
+        }
 
         // Typed Texture / Buffer SRVs (t#)
         let texs: Vec<((u32, u32), Sm5TexDecl)> =
@@ -3192,9 +3310,26 @@ impl<'a> LowerCtx<'a> {
         // Sampled Texture / Buffer SRV arrays (t#[lo..hi])
         if !self.decls.tex_srv_arrays.is_empty() {
             self.b.ext("SPV_EXT_descriptor_indexing");
-            self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING);
             self.b.cap(CAP_SHADER_NON_UNIFORM);
-            self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            let has_texel_buf = self
+                .decls
+                .tex_srv_arrays
+                .values()
+                .any(|&(_, _, _, d)| d.dim == Sm5ResDim::Buffer);
+            let has_sampled_img = self
+                .decls
+                .tex_srv_arrays
+                .values()
+                .any(|&(_, _, _, d)| d.dim != Sm5ResDim::Buffer);
+            if has_texel_buf {
+                self.b.cap(CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING);
+                self.b
+                    .cap(CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+            }
+            if has_sampled_img {
+                self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING);
+                self.b.cap(CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            }
             let tex_arrs: Vec<(u32, (u32, u32, u32, Sm5TexDecl))> = self
                 .decls
                 .tex_srv_arrays
@@ -3202,20 +3337,29 @@ impl<'a> LowerCtx<'a> {
                 .map(|(&k, &v)| (k, v))
                 .collect();
             for (sym_id, (_space, lo, hi, decl)) in tex_arrs {
-                let count = hi.saturating_sub(lo).saturating_add(1).max(1);
                 let t_img = self.get_image_type(decl.dim, decl.ret, false, 0);
                 let can_sample = !matches!(
                     decl.dim,
                     Sm5ResDim::Buffer | Sm5ResDim::Tex2DMS | Sm5ResDim::Tex2DMSArray
                 );
                 let t_sampled = can_sample.then(|| self.get_sampled_image_type(t_img));
-                let len_id = self.const_u32(count);
                 let t_arr = self.b.alloc();
-                SpvBuilder::push_inst(
-                    &mut self.b.types_globals,
-                    OP_TYPE_ARRAY,
-                    &[t_arr, t_img, len_id],
-                );
+                if hi == u32::MAX {
+                    self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_RUNTIME_ARRAY,
+                        &[t_arr, t_img],
+                    );
+                } else {
+                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                    let len_id = self.const_u32(count);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[t_arr, t_img, len_id],
+                    );
+                }
                 let ptr_arr = self.ptr_type(SC_UNIFORM_CONSTANT, t_arr);
                 let var_id = self.b.alloc();
                 SpvBuilder::push_inst(
@@ -3263,9 +3407,26 @@ impl<'a> LowerCtx<'a> {
         // Typed StorageImage / StorageTexelBuffer UAV arrays (u#[lo..hi])
         if !self.decls.uav_img_arrays.is_empty() {
             self.b.ext("SPV_EXT_descriptor_indexing");
-            self.b.cap(CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING);
             self.b.cap(CAP_SHADER_NON_UNIFORM);
-            self.b.cap(CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            let has_texel_buf = self
+                .decls
+                .uav_img_arrays
+                .values()
+                .any(|&(_, _, _, d)| d.dim == Sm5ResDim::Buffer);
+            let has_storage_img = self
+                .decls
+                .uav_img_arrays
+                .values()
+                .any(|&(_, _, _, d)| d.dim != Sm5ResDim::Buffer);
+            if has_texel_buf {
+                self.b.cap(CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING);
+                self.b
+                    .cap(CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+            }
+            if has_storage_img {
+                self.b.cap(CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING);
+                self.b.cap(CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+            }
             let img_arrs: Vec<(u32, (u32, u32, u32, Sm5TexDecl))> = self
                 .decls
                 .uav_img_arrays
@@ -3273,7 +3434,6 @@ impl<'a> LowerCtx<'a> {
                 .map(|(&k, &v)| (k, v))
                 .collect();
             for (sym_id, (_space, lo, hi, decl)) in img_arrs {
-                let count = hi.saturating_sub(lo).saturating_add(1).max(1);
                 let img_fmt = if self.decls.atomic_uav_img_arrays.contains(&sym_id) {
                     if decl.ret == Sm5RetKind::S32 {
                         24 // ImageFormat::R32i
@@ -3284,13 +3444,23 @@ impl<'a> LowerCtx<'a> {
                     0
                 };
                 let t_img = self.get_image_type(decl.dim, decl.ret, true, img_fmt);
-                let len_id = self.const_u32(count);
                 let t_arr = self.b.alloc();
-                SpvBuilder::push_inst(
-                    &mut self.b.types_globals,
-                    OP_TYPE_ARRAY,
-                    &[t_arr, t_img, len_id],
-                );
+                if hi == u32::MAX {
+                    self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_RUNTIME_ARRAY,
+                        &[t_arr, t_img],
+                    );
+                } else {
+                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                    let len_id = self.const_u32(count);
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[t_arr, t_img, len_id],
+                    );
+                }
                 let ptr_arr = self.ptr_type(SC_UNIFORM_CONSTANT, t_arr);
                 let var_id = self.b.alloc();
                 SpvBuilder::push_inst(
@@ -3348,14 +3518,23 @@ impl<'a> LowerCtx<'a> {
                     .map(|(&k, &v)| (k, v))
                     .collect();
                 for (sym_id, (_space, lo, hi)) in accel_arrs {
-                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
-                    let len_id = self.const_u32(count);
                     let t_arr = self.b.alloc();
-                    SpvBuilder::push_inst(
-                        &mut self.b.types_globals,
-                        OP_TYPE_ARRAY,
-                        &[t_arr, t_as, len_id],
-                    );
+                    if hi == u32::MAX {
+                        self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_RUNTIME_ARRAY,
+                            &[t_arr, t_as],
+                        );
+                    } else {
+                        let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                        let len_id = self.const_u32(count);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_ARRAY,
+                            &[t_arr, t_as, len_id],
+                        );
+                    }
                     let ptr_arr = self.ptr_type(SC_UNIFORM_CONSTANT, t_arr);
                     let var_id = self.b.alloc();
                     SpvBuilder::push_inst(
@@ -3557,14 +3736,23 @@ impl<'a> LowerCtx<'a> {
                     .map(|(&k, &v)| (k, v))
                     .collect();
                 for (sym_id, (_space, lo, hi, stride, is_raw)) in srv_arrs {
-                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
-                    let len_id = self.const_u32(count);
                     let t_arr = self.b.alloc();
-                    SpvBuilder::push_inst(
-                        &mut self.b.types_globals,
-                        OP_TYPE_ARRAY,
-                        &[t_arr, t_ssbo, len_id],
-                    );
+                    if hi == u32::MAX {
+                        self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_RUNTIME_ARRAY,
+                            &[t_arr, t_ssbo],
+                        );
+                    } else {
+                        let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                        let len_id = self.const_u32(count);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_ARRAY,
+                            &[t_arr, t_ssbo, len_id],
+                        );
+                    }
                     let ptr_arr = self.ptr_type(SC_STORAGE_BUFFER, t_arr);
                     let var_id = self.b.alloc();
                     SpvBuilder::push_inst(
@@ -3586,14 +3774,23 @@ impl<'a> LowerCtx<'a> {
                     .map(|(&k, &v)| (k, v))
                     .collect();
                 for (sym_id, (_space, lo, hi, stride, is_raw)) in uav_arrs {
-                    let count = hi.saturating_sub(lo).saturating_add(1).max(1);
-                    let len_id = self.const_u32(count);
                     let t_arr = self.b.alloc();
-                    SpvBuilder::push_inst(
-                        &mut self.b.types_globals,
-                        OP_TYPE_ARRAY,
-                        &[t_arr, t_ssbo, len_id],
-                    );
+                    if hi == u32::MAX {
+                        self.b.cap(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_RUNTIME_ARRAY,
+                            &[t_arr, t_ssbo],
+                        );
+                    } else {
+                        let count = hi.saturating_sub(lo).saturating_add(1).max(1);
+                        let len_id = self.const_u32(count);
+                        SpvBuilder::push_inst(
+                            &mut self.b.types_globals,
+                            OP_TYPE_ARRAY,
+                            &[t_arr, t_ssbo, len_id],
+                        );
+                    }
                     let ptr_arr = self.ptr_type(SC_STORAGE_BUFFER, t_arr);
                     let var_id = self.b.alloc();
                     SpvBuilder::push_inst(
@@ -5757,6 +5954,53 @@ impl<'a> LowerCtx<'a> {
                 Ok(lane)
             }
             Sm5RegType::ConstantBuffer => {
+                if self.decls.is_sm51 && op.indices.len() >= 3 {
+                    let sym_id = op.indices[0];
+                    if let Some(&(arr_var, ptr_struct, ptr_elem, lo, vec4s)) =
+                        self.cb_arr_vars.get(&sym_id)
+                    {
+                        let base_slot = op.indices[1];
+                        let vec_idx = op.indices[2];
+                        let base_off = base_slot.saturating_sub(lo);
+                        let (cb_idx, is_dyn) = if op.rel_index_dim == Some(1) {
+                            if let Some(rel_op) = op.rel_index.as_deref() {
+                                let rel_comp = if rel_op.num_components <= 1 {
+                                    0usize
+                                } else {
+                                    usize::from(rel_op.swizzle[0] & 3)
+                                };
+                                let mut rl = self.read_src_comp_lane(rel_op, rel_comp)?;
+                                let rv = self.resolve_lane_id(&mut rl, RegValKind::U32Raw);
+                                self.write_back_src_lane_cache(rel_op, rel_comp, rl);
+                                let idx = if base_off != 0 {
+                                    let b = self.const_u32(base_off);
+                                    self.emit(OP_I_ADD, self.t_u32, &[rv, b])
+                                } else {
+                                    rv
+                                };
+                                (idx, true)
+                            } else {
+                                (self.const_u32(base_off), false)
+                            }
+                        } else {
+                            (self.const_u32(base_off), false)
+                        };
+                        let ptr_cb = self.emit(OP_ACCESS_CHAIN, ptr_struct, &[arr_var, cb_idx]);
+                        if is_dyn {
+                            self.b.dec(ptr_cb, DEC_NON_UNIFORM, &[]);
+                        }
+                        let c0 = self.const_u32(0);
+                        let ci = self.const_u32(vec_idx.min(vec4s.saturating_sub(1)));
+                        let ptr = self.emit(OP_ACCESS_CHAIN, ptr_elem, &[ptr_cb, c0, ci]);
+                        if is_dyn {
+                            self.b.dec(ptr, DEC_NON_UNIFORM, &[]);
+                        }
+                        let vec_val = self.load(self.t_v4u32, ptr);
+                        let elem =
+                            self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[vec_val, comp as u32]);
+                        return Ok(CachedLane::from_u32(elem));
+                    }
+                }
                 let (key, vec_idx) = self.resolve_cb_key(op);
                 if let Some(rel_op) = op.rel_index.as_deref() {
                     let (cb_var, ptr_elem) = *self.cb_vars.get(&key).ok_or_else(|| {
@@ -5952,7 +6196,11 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Sm5RegType::ConstantBuffer => {
-                if op.rel_index.is_some() {
+                if op.rel_index.is_some()
+                    || (self.decls.is_sm51
+                        && op.indices.len() >= 3
+                        && self.cb_arr_vars.contains_key(&op.indices[0]))
+                {
                     return;
                 }
                 let key = self.resolve_cb_key(op);
@@ -8633,6 +8881,475 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, swizzled, out_kind, sat)?;
             }
 
+            Sm5Opcode::CheckAccessFullyMapped => {
+                // check_access_fully_mapped dst, srcStatus
+                let (dst, s_status) = ops2(insn)?;
+                self.b.cap(CAP_SPARSE_RESIDENCY);
+                let code_u32 = self.eval_src_masked(s_status, RegValKind::U32Raw, 0x1)?[0];
+                let resident_b =
+                    self.emit(OP_IMAGE_SPARSE_TEXELS_RESIDENT, self.t_bool, &[code_u32]);
+                let c_true = self.const_u32(0xFFFF_FFFF);
+                let c_false = self.const_u32(0);
+                let res_mask = self.emit(OP_SELECT, self.t_u32, &[resident_b, c_true, c_false]);
+                self.write_dst(
+                    dst,
+                    [res_mask, c_false, c_false, c_false],
+                    RegValKind::U32Raw,
+                    false,
+                )?;
+            }
+
+            Sm5Opcode::SparseSample
+            | Sm5Opcode::SparseSampleL
+            | Sm5Opcode::SparseSampleB
+            | Sm5Opcode::SparseSampleD
+            | Sm5Opcode::SparseSampleC
+            | Sm5Opcode::SparseSampleCLz => {
+                // sparse_sample* dst_texel, dst_status, coord, t#, s# [, extra...]
+                let dst = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_sample missing dst"))?;
+                let dst_status = insn.operands.get(1).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_sample missing dst_status")
+                })?;
+                let s_coord = insn
+                    .operands
+                    .get(2)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_sample missing coord"))?;
+                let s_tex = insn.operands.get(3).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_sample missing texture")
+                })?;
+                let s_samp = insn.operands.get(4).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_sample missing sampler")
+                })?;
+                self.b.cap(CAP_SPARSE_RESIDENCY);
+                let (img_val, _t_img, t_sampled_opt, decl, tex_non_uniform) =
+                    self.resolve_tex_srv_for_op(s_tex)?;
+                let t_sampled_img = t_sampled_opt.ok_or_else(|| {
+                    let t_key =
+                        Self::resolve_res_key(self.decls.is_sm51, &self.decls.srv_id_space, s_tex);
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!(
+                            "cannot sample non-sampled Buffer t{} (space {})",
+                            t_key.1, t_key.0
+                        ),
+                    )
+                })?;
+                let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
+                let coord_comps = decl.dim.sample_coord_comps();
+                let coord_mask = (1u8 << coord_comps) - 1;
+                let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
+                let uv = self.build_float_coord(coord_comps, coord_c);
+                let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
+                let sampled_img = self.emit(OP_SAMPLED_IMAGE, t_sampled_img, &[img_val, samp_val]);
+                if tex_non_uniform || samp_non_uniform {
+                    self.b.dec(sampled_img, DEC_NON_UNIFORM, &[]);
+                }
+                let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
+                let out_mask = dst_mask(dst);
+
+                let (sp_res, is_dref) = match insn.opcode {
+                    Sm5Opcode::SparseSample => {
+                        let st = self.sparse_struct_type(ret_vec4_ty);
+                        let res = if self.stage == ShaderStage::Fragment {
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv],
+                                )
+                            }
+                        } else {
+                            let f0 = self.const_f32_as_f32(0.0);
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                    st,
+                                    &[
+                                        sampled_img,
+                                        uv,
+                                        IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                        f0,
+                                        off_id,
+                                    ],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, IMAGE_OPERAND_LOD, f0],
+                                )
+                            }
+                        };
+                        (res, false)
+                    }
+                    Sm5Opcode::SparseSampleL => {
+                        let s_lod = insn.operands.get(5).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_l missing lod")
+                        })?;
+                        let lod = self.eval_src_masked(s_lod, RegValKind::F32, 0x1)?[0];
+                        let st = self.sparse_struct_type(ret_vec4_ty);
+                        let res = if let Some(off_id) = const_off {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[
+                                    sampled_img,
+                                    uv,
+                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                    lod,
+                                    off_id,
+                                ],
+                            )
+                        } else {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[sampled_img, uv, IMAGE_OPERAND_LOD, lod],
+                            )
+                        };
+                        (res, false)
+                    }
+                    Sm5Opcode::SparseSampleB => {
+                        let s_bias = insn.operands.get(5).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_b missing bias")
+                        })?;
+                        let bias = self.eval_src_masked(s_bias, RegValKind::F32, 0x1)?[0];
+                        let st = self.sparse_struct_type(ret_vec4_ty);
+                        let res = if self.stage == ShaderStage::Fragment {
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    st,
+                                    &[
+                                        sampled_img,
+                                        uv,
+                                        IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET,
+                                        bias,
+                                        off_id,
+                                    ],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, IMAGE_OPERAND_BIAS, bias],
+                                )
+                            }
+                        } else if let Some(off_id) = const_off {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[
+                                    sampled_img,
+                                    uv,
+                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                    bias,
+                                    off_id,
+                                ],
+                            )
+                        } else {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[sampled_img, uv, IMAGE_OPERAND_LOD, bias],
+                            )
+                        };
+                        (res, false)
+                    }
+                    Sm5Opcode::SparseSampleD => {
+                        let s_ddx = insn.operands.get(5).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_d missing ddx")
+                        })?;
+                        let s_ddy = insn.operands.get(6).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_d missing ddy")
+                        })?;
+                        let gc = decl.dim.grad_comps();
+                        let g_mask = (1u8 << gc) - 1;
+                        let ddx_c = self.eval_src_masked(s_ddx, RegValKind::F32, g_mask)?;
+                        let ddy_c = self.eval_src_masked(s_ddy, RegValKind::F32, g_mask)?;
+                        let dx = self.build_float_coord(gc, ddx_c);
+                        let dy = self.build_float_coord(gc, ddy_c);
+                        let st = self.sparse_struct_type(ret_vec4_ty);
+                        let res = if let Some(off_id) = const_off {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[
+                                    sampled_img,
+                                    uv,
+                                    IMAGE_OPERAND_GRAD | IMAGE_OPERAND_CONST_OFFSET,
+                                    dx,
+                                    dy,
+                                    off_id,
+                                ],
+                            )
+                        } else {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD,
+                                st,
+                                &[sampled_img, uv, IMAGE_OPERAND_GRAD, dx, dy],
+                            )
+                        };
+                        (res, false)
+                    }
+                    Sm5Opcode::SparseSampleC => {
+                        let s_ref = insn.operands.get(5).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_c missing dref")
+                        })?;
+                        let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                        let st = self.sparse_struct_type(self.t_f32);
+                        let res = if self.stage == ShaderStage::Fragment {
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, dref],
+                                )
+                            }
+                        } else {
+                            let f0 = self.const_f32_as_f32(0.0);
+                            if let Some(off_id) = const_off {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
+                                    st,
+                                    &[
+                                        sampled_img,
+                                        uv,
+                                        dref,
+                                        IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                        f0,
+                                        off_id,
+                                    ],
+                                )
+                            } else {
+                                self.emit(
+                                    OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
+                                    st,
+                                    &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                                )
+                            }
+                        };
+                        (res, true)
+                    }
+                    Sm5Opcode::SparseSampleCLz => {
+                        let s_ref = insn.operands.get(5).ok_or_else(|| {
+                            AlError::parse("shader::dxbc", "sparse_sample_c_lz missing dref")
+                        })?;
+                        let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                        let f0 = self.const_f32_as_f32(0.0);
+                        let st = self.sparse_struct_type(self.t_f32);
+                        let res = if let Some(off_id) = const_off {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
+                                st,
+                                &[
+                                    sampled_img,
+                                    uv,
+                                    dref,
+                                    IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                                    f0,
+                                    off_id,
+                                ],
+                            )
+                        } else {
+                            self.emit(
+                                OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD,
+                                st,
+                                &[sampled_img, uv, dref, IMAGE_OPERAND_LOD, f0],
+                            )
+                        };
+                        (res, true)
+                    }
+                    _ => unreachable!(),
+                };
+
+                let status_code = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[sp_res, 0]);
+                let c0 = self.const_u32(0);
+                self.write_dst(
+                    dst_status,
+                    [status_code, c0, c0, c0],
+                    RegValKind::U32Raw,
+                    false,
+                )?;
+                if is_dref {
+                    let d = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[sp_res, 1]);
+                    self.write_dst(dst, [d, d, d, d], RegValKind::F32, sat)?;
+                } else {
+                    let texel = self.emit(OP_COMPOSITE_EXTRACT, ret_vec4_ty, &[sp_res, 1]);
+                    let swizzled =
+                        self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, out_mask);
+                    self.write_dst(dst, swizzled, decl.ret.reg_val_kind(), sat)?;
+                }
+            }
+
+            Sm5Opcode::SparseLd => {
+                // sparse_ld dst_texel, dst_status, srcAddress, t#
+                let (dst, dst_status, s_coord, s_tex) = ops4(insn)?;
+                self.b.cap(CAP_SPARSE_RESIDENCY);
+                let (img_val, _t_img, _, decl, _) = self.resolve_tex_srv_for_op(s_tex)?;
+                let coord_mask = int_coord_mask(decl.dim)
+                    | if decl.dim != Sm5ResDim::Buffer {
+                        0x8
+                    } else {
+                        0
+                    };
+                let coord_c = self.eval_src_masked(s_coord, RegValKind::S32, coord_mask)?;
+                let coord = self.build_int_coord(decl.dim, coord_c);
+                let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
+                let (ret_comp_ty, ret_vec4_ty) = self.ret_vec4_ty(decl.ret);
+                let st = self.sparse_struct_type(ret_vec4_ty);
+                let sp_res = if decl.dim == Sm5ResDim::Buffer {
+                    self.emit(OP_IMAGE_SPARSE_FETCH, st, &[img_val, coord])
+                } else if let Some(off_id) = const_off {
+                    self.emit(
+                        OP_IMAGE_SPARSE_FETCH,
+                        st,
+                        &[
+                            img_val,
+                            coord,
+                            IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET,
+                            coord_c[3],
+                            off_id,
+                        ],
+                    )
+                } else {
+                    self.emit(
+                        OP_IMAGE_SPARSE_FETCH,
+                        st,
+                        &[img_val, coord, IMAGE_OPERAND_LOD, coord_c[3]],
+                    )
+                };
+                let status_code = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[sp_res, 0]);
+                let c0 = self.const_u32(0);
+                self.write_dst(
+                    dst_status,
+                    [status_code, c0, c0, c0],
+                    RegValKind::U32Raw,
+                    false,
+                )?;
+                let texel = self.emit(OP_COMPOSITE_EXTRACT, ret_vec4_ty, &[sp_res, 1]);
+                let swizzled =
+                    self.extract_swizzled_masked(ret_comp_ty, texel, s_tex, dst_mask(dst));
+                self.write_dst(dst, swizzled, decl.ret.reg_val_kind(), sat)?;
+            }
+
+            Sm5Opcode::SparseGather4 | Sm5Opcode::SparseGather4C => {
+                // sparse_gather4[_c] dst_texel, dst_status, coord, t#.comp, s# [, refVal]
+                let is_cmp = insn.opcode == Sm5Opcode::SparseGather4C;
+                let dst = insn
+                    .operands
+                    .first()
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_gather4 missing dst"))?;
+                let dst_status = insn.operands.get(1).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_gather4 missing dst_status")
+                })?;
+                let s_coord = insn.operands.get(2).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_gather4 missing coord")
+                })?;
+                let s_tex = insn
+                    .operands
+                    .get(3)
+                    .ok_or_else(|| AlError::parse("shader::dxbc", "sparse_gather4 missing tex"))?;
+                let s_samp = insn.operands.get(4).ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "sparse_gather4 missing sampler")
+                })?;
+                let s_ref_opt = if is_cmp {
+                    Some(insn.operands.get(5).ok_or_else(|| {
+                        AlError::parse("shader::dxbc", "sparse_gather4_c missing refVal")
+                    })?)
+                } else {
+                    None
+                };
+                self.b.cap(CAP_SPARSE_RESIDENCY);
+                let (img_val, _t_img, t_sampled_opt, decl, tex_non_uniform) =
+                    self.resolve_tex_srv_for_op(s_tex)?;
+                let t_sampled_img = t_sampled_opt.ok_or_else(|| {
+                    let t_key =
+                        Self::resolve_res_key(self.decls.is_sm51, &self.decls.srv_id_space, s_tex);
+                    AlError::parse(
+                        "shader::dxbc",
+                        format!("cannot gather from Buffer t{} (space {})", t_key.1, t_key.0),
+                    )
+                })?;
+                let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
+                let coord_comps = decl.dim.sample_coord_comps();
+                let coord_mask = (1u8 << coord_comps) - 1;
+                let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
+                let uv = self.build_float_coord(coord_comps, coord_c);
+                let const_off = self.decode_sample_const_offset(&insn.raw_words, decl.dim);
+                let sampled_img = self.emit(OP_SAMPLED_IMAGE, t_sampled_img, &[img_val, samp_val]);
+                if tex_non_uniform || samp_non_uniform {
+                    self.b.dec(sampled_img, DEC_NON_UNIFORM, &[]);
+                }
+                let (out_comp_ty, out_vec4_ty, out_kind) = if is_cmp {
+                    (self.t_f32, self.t_v4f32, RegValKind::F32)
+                } else {
+                    let (ct, vt) = self.ret_vec4_ty(decl.ret);
+                    (ct, vt, decl.ret.reg_val_kind())
+                };
+                let st = self.sparse_struct_type(out_vec4_ty);
+                let sp_res = if let Some(s_ref) = s_ref_opt {
+                    let dref = self.eval_src_masked(s_ref, RegValKind::F32, 0x1)?[0];
+                    if let Some(off_id) = const_off {
+                        self.emit(
+                            OP_IMAGE_SPARSE_DREF_GATHER,
+                            st,
+                            &[sampled_img, uv, dref, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                        )
+                    } else {
+                        self.emit(OP_IMAGE_SPARSE_DREF_GATHER, st, &[sampled_img, uv, dref])
+                    }
+                } else {
+                    let comp = u32::from(s_tex.swizzle[0] & 3);
+                    if comp != 0 {
+                        self.b.cap(CAP_IMAGE_GATHER_EXTENDED);
+                    }
+                    let comp_id = self.const_u32(comp);
+                    if let Some(off_id) = const_off {
+                        self.emit(
+                            OP_IMAGE_SPARSE_GATHER,
+                            st,
+                            &[sampled_img, uv, comp_id, IMAGE_OPERAND_CONST_OFFSET, off_id],
+                        )
+                    } else {
+                        self.emit(OP_IMAGE_SPARSE_GATHER, st, &[sampled_img, uv, comp_id])
+                    }
+                };
+                let status_code = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[sp_res, 0]);
+                let c0 = self.const_u32(0);
+                self.write_dst(
+                    dst_status,
+                    [status_code, c0, c0, c0],
+                    RegValKind::U32Raw,
+                    false,
+                )?;
+                let gathered = self.emit(OP_COMPOSITE_EXTRACT, out_vec4_ty, &[sp_res, 1]);
+                let mask = dst_mask(dst);
+                let mut lanes = [self.const_u32(0); 4];
+                for (lane, out_l) in lanes.iter_mut().enumerate() {
+                    if (mask & (1 << lane)) != 0 {
+                        *out_l =
+                            self.emit(OP_COMPOSITE_EXTRACT, out_comp_ty, &[gathered, lane as u32]);
+                    }
+                }
+                self.write_dst(dst, lanes, out_kind, sat)?;
+            }
+
             Sm5Opcode::Ld => {
                 // ld dst, srcAddress, t#
                 let (dst, s_coord, s_tex) = ops3(insn)?;
@@ -10197,6 +10914,20 @@ impl<'a> LowerCtx<'a> {
                 format!("undeclared RayQuery handle {rq_id}"),
             )
         })
+    }
+
+    fn sparse_struct_type(&mut self, texel_ty: u32) -> u32 {
+        if let Some(&ty) = self.sparse_struct_types.get(&texel_ty) {
+            return ty;
+        }
+        let st = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_TYPE_STRUCT,
+            &[st, self.t_u32, texel_ty],
+        );
+        self.sparse_struct_types.insert(texel_ty, st);
+        st
     }
 
     fn resolve_accel_for_op(&mut self, s_tlas: &Sm5Operand) -> Result<u32, AlError> {

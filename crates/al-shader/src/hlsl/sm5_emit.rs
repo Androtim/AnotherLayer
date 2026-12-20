@@ -46,6 +46,7 @@ pub(crate) struct Op {
     pub neg: bool,
     pub abs: bool,
     pub rel_index: Option<(u32, u8)>,
+    pub rel_dim: Option<u8>,
 }
 
 impl Op {
@@ -62,6 +63,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -78,6 +80,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -94,6 +97,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -110,6 +114,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -126,6 +131,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -142,6 +148,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -158,6 +165,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -174,6 +182,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -190,6 +199,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -206,6 +216,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -222,6 +233,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -238,6 +250,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -254,6 +267,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -270,6 +284,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -286,6 +301,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -302,6 +318,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -318,6 +335,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -334,6 +352,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -350,6 +369,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -366,6 +386,31 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
+        }
+    }
+
+    pub const fn src_cb_sm51_arr_rel(
+        sym_id: u32,
+        slot: u32,
+        vec_idx: u32,
+        rel_reg: u32,
+        rel_comp: u8,
+        swizzle: [u8; 4],
+    ) -> Self {
+        Self {
+            reg: Reg::ConstantBuffer,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [sym_id, slot, vec_idx],
+            index_dim: 3,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: Some((rel_reg, rel_comp)),
+            rel_dim: Some(1),
         }
     }
 
@@ -382,6 +427,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -398,6 +444,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -418,6 +465,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -434,6 +482,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -450,6 +499,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -472,6 +522,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: Some((rel_reg, comp)),
+            rel_dim: None,
         }
     }
 
@@ -488,6 +539,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -504,6 +556,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -526,6 +579,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: Some((rel_reg, comp)),
+            rel_dim: None,
         }
     }
 
@@ -542,6 +596,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -558,6 +613,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -580,6 +636,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: Some((rel_reg, comp)),
+            rel_dim: None,
         }
     }
 
@@ -596,6 +653,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -612,6 +670,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -628,6 +687,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -644,6 +704,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -660,6 +721,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: Some((rel_reg, comp)),
+            rel_dim: None,
         }
     }
 
@@ -676,6 +738,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -693,6 +756,7 @@ impl Op {
             neg: false,
             abs: false,
             rel_index: None,
+            rel_dim: None,
         }
     }
 
@@ -736,8 +800,13 @@ impl Op {
             0
         };
         let ext = self.neg || self.abs;
-        let rel_bits = if self.rel_index.is_some() && self.index_dim > 0 {
-            3u32 << (22 + u32::from(self.index_dim - 1) * 3)
+        let rel_target_dim = if self.rel_index.is_some() && self.index_dim > 0 {
+            Some(self.rel_dim.unwrap_or(self.index_dim - 1))
+        } else {
+            None
+        };
+        let rel_bits = if let Some(d) = rel_target_dim {
+            3u32 << (22 + u32::from(d) * 3)
         } else {
             0
         };
@@ -758,12 +827,14 @@ impl Op {
             }
             out.push(1 | (mods << 6));
         }
-        for &idx in self.indices.iter().take(usize::from(self.index_dim)) {
-            out.push(idx);
-        }
-        if let Some((rel_reg, comp)) = self.rel_index {
-            let c = comp & 3;
-            Self::src_r(rel_reg, [c, c, c, c]).encode(out);
+        for dim in 0..usize::from(self.index_dim) {
+            out.push(self.indices[dim]);
+            if rel_target_dim == Some(dim as u8) {
+                if let Some((rel_reg, comp)) = self.rel_index {
+                    let c = comp & 3;
+                    Self::src_r(rel_reg, [c, c, c, c]).encode(out);
+                }
+            }
         }
         if self.reg == Reg::Immediate32 {
             let cnt = usize::from(self.num_components.max(1));
@@ -1064,3 +1135,13 @@ pub(crate) const OP_WAVE_READ_LANE_FIRST: u16 = 0x317;
 pub(crate) const OP_QUAD_READ_ACROSS_X: u16 = 0x318;
 pub(crate) const OP_QUAD_READ_ACROSS_Y: u16 = 0x319;
 pub(crate) const OP_QUAD_READ_ACROSS_DIAG: u16 = 0x31A;
+pub(crate) const OP_CHECK_ACCESS_FULLY_MAPPED: u16 = crate::dxbc::SM5_OP_CHECK_ACCESS_FULLY_MAPPED;
+pub(crate) const OP_SPARSE_SAMPLE: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE;
+pub(crate) const OP_SPARSE_SAMPLE_L: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_L;
+pub(crate) const OP_SPARSE_SAMPLE_B: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_B;
+pub(crate) const OP_SPARSE_SAMPLE_D: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_D;
+pub(crate) const OP_SPARSE_SAMPLE_C: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_C;
+pub(crate) const OP_SPARSE_SAMPLE_C_LZ: u16 = crate::dxbc::SM5_OP_SPARSE_SAMPLE_C_LZ;
+pub(crate) const OP_SPARSE_LD: u16 = crate::dxbc::SM5_OP_SPARSE_LD;
+pub(crate) const OP_SPARSE_GATHER4: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4;
+pub(crate) const OP_SPARSE_GATHER4_C: u16 = crate::dxbc::SM5_OP_SPARSE_GATHER4_C;

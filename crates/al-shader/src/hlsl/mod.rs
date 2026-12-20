@@ -808,12 +808,12 @@ mod tests {
     #[test]
     fn texture2d_load_rejects_unsupported_calls() {
         for (element, args, code, expected) in [
-            ("float4", "", "X3013", "expects 1 or 2 argument"),
+            ("float4", "", "X3013", "expects 1..=3 argument"),
             (
                 "float4",
-                "int3(0,0,0), int2(1,1), int2(0,0)",
+                "int3(0,0,0), int2(1,1), int2(0,0), int2(0,0)",
                 "X3013",
-                "expects 1 or 2 argument",
+                "expects 1..=3 argument",
             ),
             ("float4", "int2(1,0)", "X3017", "int3(x, y, mip)"),
         ] {

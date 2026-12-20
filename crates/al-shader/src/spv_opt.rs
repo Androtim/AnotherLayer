@@ -5324,36 +5324,42 @@ fn peephole_and_gvn_pass(
             }
 
             if let Some(rep) = replaced_with {
-                remap.insert(res_id, rep);
-                *changed = true;
-                stats.peephole_folds += 1;
-                continue;
+                if !tbl.protected_ids.contains(&res_id) {
+                    remap.insert(res_id, rep);
+                    *changed = true;
+                    stats.peephole_folds += 1;
+                    continue;
+                }
             }
 
             // Dominator-Tree GVN on pure ops & immutable loads.
-            let gvn_key =
-                if inst.op == OP_LOAD && inst.ops.len() == 3 && !tbl.has_coherent_or_volatile {
-                    let ptr = inst.ops[2];
-                    let is_immutable = !tbl.decorated_ids.non_uniform.contains(&ptr)
-                        && match ptr_sc.get(&ptr).copied() {
-                            Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
-                            Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
-                            _ => false,
-                        };
-                    if is_immutable {
-                        Some(GvnKey {
-                            op: OP_LOAD,
-                            ty: res_ty,
-                            args: vec![ptr],
-                        })
-                    } else {
-                        None
-                    }
-                } else if inst.is_pure_for_gvn() {
-                    canonicalize_gvn_key(inst.op, res_ty, &inst.ops, tbl.glsl_ext_id)
+            // Never merge or drop IDs carrying NonUniform or other decorations/names.
+            let gvn_key = if tbl.decorated_ids.non_uniform.contains(&res_id)
+                || tbl.protected_ids.contains(&res_id)
+            {
+                None
+            } else if inst.op == OP_LOAD && inst.ops.len() == 3 && !tbl.has_coherent_or_volatile {
+                let ptr = inst.ops[2];
+                let is_immutable = !tbl.decorated_ids.non_uniform.contains(&ptr)
+                    && match ptr_sc.get(&ptr).copied() {
+                        Some(SC_UNIFORM_CONSTANT | SC_INPUT | SC_UNIFORM) => true,
+                        Some(SC_STORAGE_BUFFER) if !tbl.has_ssbo_write => true,
+                        _ => false,
+                    };
+                if is_immutable {
+                    Some(GvnKey {
+                        op: OP_LOAD,
+                        ty: res_ty,
+                        args: vec![ptr],
+                    })
                 } else {
                     None
-                };
+                }
+            } else if inst.is_pure_for_gvn() {
+                canonicalize_gvn_key(inst.op, res_ty, &inst.ops, tbl.glsl_ext_id)
+            } else {
+                None
+            };
 
             if let Some(key) = gvn_key {
                 if let Some(&existing) = gvn_map.get(&key) {
