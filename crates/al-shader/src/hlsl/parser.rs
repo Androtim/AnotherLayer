@@ -9,6 +9,8 @@ enum TokKind {
     Ident(String),
     IntLit(i64),
     UintLit(u64),
+    Int64Lit(i64),
+    Uint64Lit(u64),
     FloatLit(f32),
     StringLit(String),
     LParen,
@@ -141,21 +143,29 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
                 }
                 let raw = u64::from_str_radix(&src[hex_start..i], 16).unwrap_or(0);
                 let mut is_uint = false;
+                let mut l_count = 0u32;
                 while i < b.len() && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                     if b[i] == b'u' || b[i] == b'U' {
                         is_uint = true;
+                    } else {
+                        l_count += 1;
                     }
                     i += 1;
                 }
                 // Spec: HLSL/C 32-bit hex literals > 0x7FFF_FFFF are unsigned `uint`.
-                toks.push(Token {
-                    kind: if is_uint || raw > i32::MAX as u64 {
-                        TokKind::UintLit(raw)
+                // Explicit `LL`/`ULL` suffixes preserve 64-bit integer type even for small values.
+                let kind = if l_count >= 2 {
+                    if is_uint || raw > i64::MAX as u64 {
+                        TokKind::Uint64Lit(raw)
                     } else {
-                        TokKind::IntLit(raw as i64)
-                    },
-                    span,
-                });
+                        TokKind::Int64Lit(raw as i64)
+                    }
+                } else if is_uint || raw > i32::MAX as u64 {
+                    TokKind::UintLit(raw)
+                } else {
+                    TokKind::IntLit(raw as i64)
+                };
+                toks.push(Token { kind, span });
                 continue;
             }
 
@@ -183,6 +193,7 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
             let num_end = i;
             let mut float_suffix = false;
             let mut uint_suffix = false;
+            let mut l_count = 0u32;
             while i < b.len()
                 && matches!(b[i], b'f' | b'F' | b'h' | b'H' | b'u' | b'U' | b'l' | b'L')
             {
@@ -191,6 +202,9 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
                 }
                 if matches!(b[i], b'u' | b'U') {
                     uint_suffix = true;
+                }
+                if matches!(b[i], b'l' | b'L') {
+                    l_count += 1;
                 }
                 i += 1;
             }
@@ -219,14 +233,18 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
                         format!("invalid integer literal `{num_slice}`"),
                     )
                 })?;
-                toks.push(Token {
-                    kind: if uint_suffix {
-                        TokKind::UintLit(val)
+                let kind = if l_count >= 2 {
+                    if uint_suffix || val > i64::MAX as u64 {
+                        TokKind::Uint64Lit(val)
                     } else {
-                        TokKind::IntLit(val as i64)
-                    },
-                    span,
-                });
+                        TokKind::Int64Lit(val as i64)
+                    }
+                } else if uint_suffix {
+                    TokKind::UintLit(val)
+                } else {
+                    TokKind::IntLit(val as i64)
+                };
+                toks.push(Token { kind, span });
             }
             continue;
         }
@@ -658,11 +676,11 @@ impl<'a> Parser<'a> {
         }
         let span = self.cur().span;
         match self.cur().kind.clone() {
-            TokKind::UintLit(u) => {
+            TokKind::UintLit(u) | TokKind::Uint64Lit(u) => {
                 self.pos += 1;
                 Ok(u as u32)
             }
-            TokKind::IntLit(i) => {
+            TokKind::IntLit(i) | TokKind::Int64Lit(i) => {
                 self.pos += 1;
                 Ok(i as u32)
             }
@@ -741,7 +759,11 @@ impl<'a> Parser<'a> {
                         // (advance without calling parse_expr(), which would consume `>` as a comparison op).
                         if matches!(
                             self.cur().kind,
-                            TokKind::IntLit(_) | TokKind::UintLit(_) | TokKind::Ident(_)
+                            TokKind::IntLit(_)
+                                | TokKind::UintLit(_)
+                                | TokKind::Int64Lit(_)
+                                | TokKind::Uint64Lit(_)
+                                | TokKind::Ident(_)
                         ) {
                             self.pos += 1;
                         }
@@ -806,11 +828,11 @@ impl<'a> Parser<'a> {
                 let elem = self.parse_type()?;
                 self.expect(&TokKind::Comma, "`,`")?;
                 let n = match self.cur().kind {
-                    TokKind::IntLit(v) => {
+                    TokKind::IntLit(v) | TokKind::Int64Lit(v) => {
                         self.pos += 1;
                         v.clamp(1, 32) as usize
                     }
-                    TokKind::UintLit(v) => {
+                    TokKind::UintLit(v) | TokKind::Uint64Lit(v) => {
                         self.pos += 1;
                         (v as i64).clamp(1, 32) as usize
                     }
@@ -1052,6 +1074,8 @@ impl<'a> Parser<'a> {
                         &e.kind,
                         ExprKind::IntLit(_)
                             | ExprKind::UintLit(_)
+                            | ExprKind::Int64Lit(_)
+                            | ExprKind::Uint64Lit(_)
                             | ExprKind::FloatLit(_)
                             | ExprKind::BoolLit(_)
                             | ExprKind::Unary(
@@ -2397,6 +2421,14 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(Expr::new(ExprKind::UintLit(v), tok.span))
             }
+            TokKind::Int64Lit(v) => {
+                self.pos += 1;
+                Ok(Expr::new(ExprKind::Int64Lit(v), tok.span))
+            }
+            TokKind::Uint64Lit(v) => {
+                self.pos += 1;
+                Ok(Expr::new(ExprKind::Uint64Lit(v), tok.span))
+            }
             TokKind::Ident(ref s) if s == "true" => {
                 self.pos += 1;
                 Ok(Expr::new(ExprKind::BoolLit(true), tok.span))
@@ -2445,8 +2477,8 @@ pub(crate) fn eval_const_i64(expr: &Expr) -> Option<i64> {
 
 pub(crate) fn eval_const_i64_with(expr: &Expr, const_ints: &BTreeMap<String, i64>) -> Option<i64> {
     match &expr.kind {
-        ExprKind::IntLit(v) => Some(*v),
-        ExprKind::UintLit(v) => Some(*v as i64),
+        ExprKind::IntLit(v) | ExprKind::Int64Lit(v) => Some(*v),
+        ExprKind::UintLit(v) | ExprKind::Uint64Lit(v) => Some(*v as i64),
         ExprKind::BoolLit(b) => Some(i64::from(*b)),
         ExprKind::Ident(name) => const_ints.get(name).copied(),
         ExprKind::Cast(_, inner) => eval_const_i64_with(inner, const_ints),

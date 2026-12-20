@@ -420,6 +420,8 @@ pub(crate) enum ExprKind {
     BoolLit(bool),
     IntLit(i64),
     UintLit(u64),
+    Int64Lit(i64),
+    Uint64Lit(u64),
     FloatLit(f32),
     Ident(String),
     InitList(Vec<Expr>),

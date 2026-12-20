@@ -234,6 +234,9 @@ pub(crate) fn ty_mask(ty: &Ty) -> u8 {
     match ty {
         Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => 0x3,
         Ty::Scalar(_) => 0x1,
+        Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => {
+            ((1u32 << (u32::from(*n).min(2) * 2)) - 1) as u8
+        }
         Ty::Vec(_, n) => ((1u32 << (*n as u32)) - 1) as u8,
         _ => 0xF,
     }
@@ -244,6 +247,7 @@ pub(crate) fn ty_lanes(ty: &Ty) -> u8 {
         Ty::Scalar(ScalarTy::Void) => 0,
         Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => 2,
         Ty::Scalar(_) => 1,
+        Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => (*n).saturating_mul(2),
         Ty::Vec(_, n) => *n,
         _ => 4,
     }
@@ -3066,7 +3070,10 @@ impl<'a> Lowerer<'a> {
             .scalar_kind()
             .ok_or_else(|| self.err(span, "X3017", format!("invalid operand type {b:?}")))?;
         let s = match (sa, sb) {
+            (ScalarTy::Double, _) | (_, ScalarTy::Double) => ScalarTy::Double,
             (ScalarTy::Float, _) | (_, ScalarTy::Float) => ScalarTy::Float,
+            (ScalarTy::Uint64, _) | (_, ScalarTy::Uint64) => ScalarTy::Uint64,
+            (ScalarTy::Int64, _) | (_, ScalarTy::Int64) => ScalarTy::Int64,
             (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
             (ScalarTy::Int, _) | (_, ScalarTy::Int) => ScalarTy::Int,
             (ScalarTy::Bool, ScalarTy::Bool) => ScalarTy::Bool,
@@ -4012,6 +4019,45 @@ impl<'a> Lowerer<'a> {
                     })
                 }
             }
+            ExprKind::Int64Lit(v) => {
+                let r = self.alloc_temp();
+                let bits = *v as u64;
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x1), Op::imm1(bits as u32)],
+                );
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x2), Op::imm1((bits >> 32) as u32)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Int64),
+                    regs: vec![r],
+                })
+            }
+            ExprKind::Uint64Lit(v) => {
+                let r = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x1), Op::imm1(*v as u32)],
+                );
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(r, 0x2), Op::imm1((*v >> 32) as u32)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Uint64),
+                    regs: vec![r],
+                })
+            }
             ExprKind::FloatLit(v) => {
                 let r = self.alloc_temp();
                 self.sm5
@@ -4153,7 +4199,11 @@ impl<'a> Lowerer<'a> {
                     return self.eval_init(ty, inner);
                 }
                 let is_zero_lit = match &inner.kind {
-                    ExprKind::IntLit(0) | ExprKind::UintLit(0) | ExprKind::BoolLit(false) => true,
+                    ExprKind::IntLit(0)
+                    | ExprKind::UintLit(0)
+                    | ExprKind::Int64Lit(0)
+                    | ExprKind::Uint64Lit(0)
+                    | ExprKind::BoolLit(false) => true,
                     ExprKind::FloatLit(f) => *f == 0.0,
                     _ => false,
                 };
@@ -5432,6 +5482,12 @@ impl<'a> Lowerer<'a> {
         let mut evaluated = Vec::with_capacity(args.len());
         for a in args {
             evaluated.push(self.eval_expr(a)?);
+        }
+        // Single-scalar conversion constructor (e.g. `uint64_t(x)`, `int64_t(x)`, `uint(x64)`).
+        if matches!(ty, Ty::Scalar(_)) && evaluated.len() == 1 {
+            let res = self.cast_val(&evaluated[0], ty, span);
+            self.free_val(&evaluated[0]);
+            return res;
         }
         // Single-scalar broadcast: `float3(0.0)`
         if evaluated.len() == 1 && matches!(evaluated[0].ty, Ty::Scalar(_)) && needed > 1 {
@@ -7125,8 +7181,20 @@ impl<'a> Lowerer<'a> {
     pub(super) fn infer_expr_ty(&self, expr: &Expr) -> Option<Ty> {
         match &expr.kind {
             ExprKind::BoolLit(_) => Some(Ty::Scalar(ScalarTy::Bool)),
-            ExprKind::IntLit(_) => Some(Ty::Scalar(ScalarTy::Int)),
-            ExprKind::UintLit(_) => Some(Ty::Scalar(ScalarTy::Uint)),
+            ExprKind::IntLit(v) => Some(Ty::Scalar(
+                if *v < i64::from(i32::MIN) || *v > i64::from(i32::MAX) {
+                    ScalarTy::Int64
+                } else {
+                    ScalarTy::Int
+                },
+            )),
+            ExprKind::UintLit(v) => Some(Ty::Scalar(if *v > u64::from(u32::MAX) {
+                ScalarTy::Uint64
+            } else {
+                ScalarTy::Uint
+            })),
+            ExprKind::Int64Lit(_) => Some(Ty::Scalar(ScalarTy::Int64)),
+            ExprKind::Uint64Lit(_) => Some(Ty::Scalar(ScalarTy::Uint64)),
             ExprKind::FloatLit(_) => Some(Ty::Scalar(ScalarTy::Float)),
             ExprKind::Ident(name) => {
                 if let Some(v) = self.lookup_var_in_current_scope(name) {
@@ -7239,8 +7307,14 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 let promo_s = |a: ScalarTy, b: ScalarTy| -> ScalarTy {
-                    if a == ScalarTy::Float || b == ScalarTy::Float {
+                    if a == ScalarTy::Double || b == ScalarTy::Double {
+                        ScalarTy::Double
+                    } else if a == ScalarTy::Float || b == ScalarTy::Float {
                         ScalarTy::Float
+                    } else if a == ScalarTy::Uint64 || b == ScalarTy::Uint64 {
+                        ScalarTy::Uint64
+                    } else if a == ScalarTy::Int64 || b == ScalarTy::Int64 {
+                        ScalarTy::Int64
                     } else if a == ScalarTy::Uint || b == ScalarTy::Uint {
                         ScalarTy::Uint
                     } else {
@@ -7281,7 +7355,16 @@ impl<'a> Lowerer<'a> {
                     _ => Some(lt),
                 }
             }
-            ExprKind::Ternary(_, t, f) => self.infer_expr_ty(t).or_else(|| self.infer_expr_ty(f)),
+            ExprKind::Ternary(_, t, f) => match (self.infer_expr_ty(t), self.infer_expr_ty(f)) {
+                (Some(tt), Some(ft)) if tt == ft => Some(tt),
+                (Some(tt), Some(ft)) => self
+                    .unify_binary_types(&tt, &ft, expr.span)
+                    .ok()
+                    .or(Some(tt)),
+                (Some(tt), None) => Some(tt),
+                (None, Some(ft)) => Some(ft),
+                (None, None) => None,
+            },
             ExprKind::Assign(_, lhs, _) => self.infer_expr_ty(lhs),
             ExprKind::Comma(es) => es.last().and_then(|e| self.infer_expr_ty(e)),
             ExprKind::Call(name, args) => {
@@ -7874,6 +7957,27 @@ impl<'a> Lowerer<'a> {
                             ],
                         );
                     }
+                    ScalarTy::Int64 | ScalarTy::Uint64 => {
+                        let one = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(one, 0x1), Op::imm1(1)],
+                        );
+                        self.sm5.emit_body(
+                            OP_MOV,
+                            false,
+                            false,
+                            &[Op::dst_r(one, 0x2), Op::imm1(0)],
+                        );
+                        if delta > 0 {
+                            self.emit_add_i64(next, old.regs[0], one);
+                        } else {
+                            self.emit_sub_i64(next, old.regs[0], one);
+                        }
+                        self.free_regs(&[one]);
+                    }
                     _ => {
                         self.sm5.emit_body(
                             OP_IADD,
@@ -7914,6 +8018,7 @@ impl<'a> Lowerer<'a> {
                             false,
                             &[Op::dst_r(d, mask), Op::src_r(sr, [0, 1, 2, 3]).with_neg()],
                         ),
+                        ScalarTy::Int64 | ScalarTy::Uint64 => self.emit_neg_i64(d, sr),
                         _ => self.sm5.emit_body(
                             OP_INEG,
                             false,
@@ -8021,14 +8126,24 @@ impl<'a> Lowerer<'a> {
 
         let lv = self.eval_expr(lhs)?;
         let rv = self.eval_expr(rhs)?;
-        let unified = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+        let is_shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+        let unified = if is_shift {
             lv.ty.clone()
         } else {
             self.unify_binary_types(&lv.ty, &rv.ty, span)?
         };
         let scalar = unified.scalar_kind().unwrap_or(ScalarTy::Float);
+        let is_i64 = matches!(scalar, ScalarTy::Int64 | ScalarTy::Uint64);
         let a = self.cast_val(&lv, &unified, span)?;
-        let b = self.cast_val(&rv, &unified, span)?;
+        let b = if is_shift && is_i64 {
+            let sh_ty = match &unified {
+                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, *n),
+                _ => Ty::Scalar(ScalarTy::Uint),
+            };
+            self.cast_val(&rv, &sh_ty, span)?
+        } else {
+            self.cast_val(&rv, &unified, span)?
+        };
         self.free_val(&lv);
         self.free_val(&rv);
 
@@ -8053,6 +8168,11 @@ impl<'a> Lowerer<'a> {
             let sa = Op::src_r(ra, [0, 1, 2, 3]);
             let sb = Op::src_r(rb, [0, 1, 2, 3]);
             let dst = Op::dst_r(d, mask);
+
+            if is_i64 {
+                self.emit_binary_i64(op, scalar == ScalarTy::Int64, d, ra, rb, span)?;
+                continue;
+            }
 
             match (op, scalar) {
                 (BinaryOp::Add, ScalarTy::Float) => {
@@ -8179,6 +8299,756 @@ impl<'a> Lowerer<'a> {
             ty: out_ty,
             regs: out_regs,
         })
+    }
+
+    fn emit_neg_i64(&mut self, dst: u32, src: u32) {
+        // Two's complement 64-bit negation: 0 - (lo, hi) with borrow from lo to hi.
+        let neg_lo = self.alloc_temp();
+        let borrow = self.alloc_temp();
+        let neg_hi = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(neg_lo, 0x1),
+                Op::dst_r(borrow, 0x1),
+                Op::imm1(0),
+                Op::src_r(src, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(neg_hi, 0x1),
+                Op::null(),
+                Op::imm1(0),
+                Op::src_r(src, [1, 1, 1, 1]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::null(),
+                Op::src_r(neg_hi, [0, 0, 0, 0]),
+                Op::src_r(borrow, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(dst, 0x1), Op::src_r(neg_lo, [0, 0, 0, 0])],
+        );
+        self.free_regs(&[neg_lo, borrow, neg_hi]);
+    }
+
+    fn emit_add_i64(&mut self, dst: u32, a: u32, b: u32) {
+        let sum_lo = self.alloc_temp();
+        let carry = self.alloc_temp();
+        let sum_hi = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_UADDC,
+            false,
+            false,
+            &[
+                Op::dst_r(sum_lo, 0x1),
+                Op::dst_r(carry, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(sum_hi, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(b, [1, 1, 1, 1]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::src_r(sum_hi, [0, 0, 0, 0]),
+                Op::src_r(carry, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(dst, 0x1), Op::src_r(sum_lo, [0, 0, 0, 0])],
+        );
+        self.free_regs(&[sum_lo, carry, sum_hi]);
+    }
+
+    fn emit_sub_i64(&mut self, dst: u32, a: u32, b: u32) {
+        let diff_lo = self.alloc_temp();
+        let borrow = self.alloc_temp();
+        let diff_hi = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(diff_lo, 0x1),
+                Op::dst_r(borrow, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(diff_hi, 0x1),
+                Op::null(),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(b, [1, 1, 1, 1]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USUBB,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::null(),
+                Op::src_r(diff_hi, [0, 0, 0, 0]),
+                Op::src_r(borrow, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(dst, 0x1), Op::src_r(diff_lo, [0, 0, 0, 0])],
+        );
+        self.free_regs(&[diff_lo, borrow, diff_hi]);
+    }
+
+    fn emit_mul_i64(&mut self, dst: u32, a: u32, b: u32) {
+        let prod_hi = self.alloc_temp();
+        let prod_lo = self.alloc_temp();
+        let t1 = self.alloc_temp();
+        let t2 = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_UMUL,
+            false,
+            false,
+            &[
+                Op::dst_r(prod_hi, 0x1),
+                Op::dst_r(prod_lo, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_UMUL,
+            false,
+            false,
+            &[
+                Op::null(),
+                Op::dst_r(t1, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(b, [1, 1, 1, 1]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_UMUL,
+            false,
+            false,
+            &[
+                Op::null(),
+                Op::dst_r(t2, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(t1, 0x1),
+                Op::src_r(prod_hi, [0, 0, 0, 0]),
+                Op::src_r(t1, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::src_r(t1, [0, 0, 0, 0]),
+                Op::src_r(t2, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(dst, 0x1), Op::src_r(prod_lo, [0, 0, 0, 0])],
+        );
+        self.free_regs(&[prod_hi, prod_lo, t1, t2]);
+    }
+
+    fn emit_shl_i64(&mut self, dst: u32, a: u32, shift_reg: u32) {
+        let s = self.alloc_temp();
+        let is_big = self.alloc_temp();
+        let is_zero = self.alloc_temp();
+        let s_sub = self.alloc_temp();
+        let neg_s = self.alloc_temp();
+        let inv_s = self.alloc_temp();
+        let lo_small = self.alloc_temp();
+        let hi_small_a = self.alloc_temp();
+        let hi_small_b = self.alloc_temp();
+        let hi_small = self.alloc_temp();
+        let hi_big = self.alloc_temp();
+        let res_lo = self.alloc_temp();
+        let res_hi = self.alloc_temp();
+
+        self.sm5.emit_body(
+            OP_AND,
+            false,
+            false,
+            &[
+                Op::dst_r(s, 0x1),
+                Op::src_r(shift_reg, [0, 0, 0, 0]),
+                Op::imm1(63),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_UGE,
+            false,
+            false,
+            &[
+                Op::dst_r(is_big, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1(32),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IEQ,
+            false,
+            false,
+            &[
+                Op::dst_r(is_zero, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1(0),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(s_sub, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1((-32i32) as u32),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_INEG,
+            false,
+            false,
+            &[Op::dst_r(neg_s, 0x1), Op::src_r(s, [0, 0, 0, 0])],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(inv_s, 0x1),
+                Op::imm1(32),
+                Op::src_r(neg_s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[
+                Op::dst_r(lo_small, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[
+                Op::dst_r(hi_small_a, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USHR,
+            false,
+            false,
+            &[
+                Op::dst_r(hi_small_b, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(inv_s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_OR,
+            false,
+            false,
+            &[
+                Op::dst_r(hi_small, 0x1),
+                Op::src_r(hi_small_a, [0, 0, 0, 0]),
+                Op::src_r(hi_small_b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[
+                Op::dst_r(hi_big, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(s_sub, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(res_lo, 0x1),
+                Op::src_r(is_big, [0, 0, 0, 0]),
+                Op::imm1(0),
+                Op::src_r(lo_small, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(res_hi, 0x1),
+                Op::src_r(is_big, [0, 0, 0, 0]),
+                Op::src_r(hi_big, [0, 0, 0, 0]),
+                Op::src_r(hi_small, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x1),
+                Op::src_r(is_zero, [0, 0, 0, 0]),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(res_lo, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::src_r(is_zero, [0, 0, 0, 0]),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(res_hi, [0, 0, 0, 0]),
+            ],
+        );
+        self.free_regs(&[
+            s, is_big, is_zero, s_sub, neg_s, inv_s, lo_small, hi_small_a, hi_small_b, hi_small,
+            hi_big, res_lo, res_hi,
+        ]);
+    }
+
+    fn emit_shr_i64(&mut self, dst: u32, a: u32, shift_reg: u32, is_signed: bool) {
+        let s = self.alloc_temp();
+        let is_big = self.alloc_temp();
+        let is_zero = self.alloc_temp();
+        let s_sub = self.alloc_temp();
+        let neg_s = self.alloc_temp();
+        let inv_s = self.alloc_temp();
+        let lo_small_a = self.alloc_temp();
+        let lo_small_b = self.alloc_temp();
+        let lo_small = self.alloc_temp();
+        let hi_small = self.alloc_temp();
+        let lo_big = self.alloc_temp();
+        let hi_big = self.alloc_temp();
+        let res_lo = self.alloc_temp();
+        let res_hi = self.alloc_temp();
+        let hi_shr_op = if is_signed { OP_ISHR } else { OP_USHR };
+
+        self.sm5.emit_body(
+            OP_AND,
+            false,
+            false,
+            &[
+                Op::dst_r(s, 0x1),
+                Op::src_r(shift_reg, [0, 0, 0, 0]),
+                Op::imm1(63),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_UGE,
+            false,
+            false,
+            &[
+                Op::dst_r(is_big, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1(32),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IEQ,
+            false,
+            false,
+            &[
+                Op::dst_r(is_zero, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1(0),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(s_sub, 0x1),
+                Op::src_r(s, [0, 0, 0, 0]),
+                Op::imm1((-32i32) as u32),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_INEG,
+            false,
+            false,
+            &[Op::dst_r(neg_s, 0x1), Op::src_r(s, [0, 0, 0, 0])],
+        );
+        self.sm5.emit_body(
+            OP_IADD,
+            false,
+            false,
+            &[
+                Op::dst_r(inv_s, 0x1),
+                Op::imm1(32),
+                Op::src_r(neg_s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_USHR,
+            false,
+            false,
+            &[
+                Op::dst_r(lo_small_a, 0x1),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[
+                Op::dst_r(lo_small_b, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(inv_s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_OR,
+            false,
+            false,
+            &[
+                Op::dst_r(lo_small, 0x1),
+                Op::src_r(lo_small_a, [0, 0, 0, 0]),
+                Op::src_r(lo_small_b, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            hi_shr_op,
+            false,
+            false,
+            &[
+                Op::dst_r(hi_small, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(s, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            hi_shr_op,
+            false,
+            false,
+            &[
+                Op::dst_r(lo_big, 0x1),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(s_sub, [0, 0, 0, 0]),
+            ],
+        );
+        if is_signed {
+            self.sm5.emit_body(
+                OP_ISHR,
+                false,
+                false,
+                &[
+                    Op::dst_r(hi_big, 0x1),
+                    Op::src_r(a, [1, 1, 1, 1]),
+                    Op::imm1(31),
+                ],
+            );
+        } else {
+            self.sm5
+                .emit_body(OP_MOV, false, false, &[Op::dst_r(hi_big, 0x1), Op::imm1(0)]);
+        }
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(res_lo, 0x1),
+                Op::src_r(is_big, [0, 0, 0, 0]),
+                Op::src_r(lo_big, [0, 0, 0, 0]),
+                Op::src_r(lo_small, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(res_hi, 0x1),
+                Op::src_r(is_big, [0, 0, 0, 0]),
+                Op::src_r(hi_big, [0, 0, 0, 0]),
+                Op::src_r(hi_small, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x1),
+                Op::src_r(is_zero, [0, 0, 0, 0]),
+                Op::src_r(a, [0, 0, 0, 0]),
+                Op::src_r(res_lo, [0, 0, 0, 0]),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_MOVC,
+            false,
+            false,
+            &[
+                Op::dst_r(dst, 0x2),
+                Op::src_r(is_zero, [0, 0, 0, 0]),
+                Op::src_r(a, [1, 1, 1, 1]),
+                Op::src_r(res_hi, [0, 0, 0, 0]),
+            ],
+        );
+        self.free_regs(&[
+            s, is_big, is_zero, s_sub, neg_s, inv_s, lo_small_a, lo_small_b, lo_small, hi_small,
+            lo_big, hi_big, res_lo, res_hi,
+        ]);
+    }
+
+    fn emit_cmp_i64(&mut self, dst: u32, op: BinaryOp, a: u32, b: u32, is_signed: bool) {
+        let hi_eq = self.alloc_temp();
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let lo_eq = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_IEQ,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(hi_eq, 0x1),
+                        Op::src_r(a, [1, 1, 1, 1]),
+                        Op::src_r(b, [1, 1, 1, 1]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_IEQ,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(lo_eq, 0x1),
+                        Op::src_r(a, [0, 0, 0, 0]),
+                        Op::src_r(b, [0, 0, 0, 0]),
+                    ],
+                );
+                if op == BinaryOp::Eq {
+                    self.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(hi_eq, [0, 0, 0, 0]),
+                            Op::src_r(lo_eq, [0, 0, 0, 0]),
+                        ],
+                    );
+                } else {
+                    let both_eq = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_AND,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(both_eq, 0x1),
+                            Op::src_r(hi_eq, [0, 0, 0, 0]),
+                            Op::src_r(lo_eq, [0, 0, 0, 0]),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_NOT,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, 0x1), Op::src_r(both_eq, [0, 0, 0, 0])],
+                    );
+                    self.free_regs(&[both_eq]);
+                }
+                self.free_regs(&[lo_eq]);
+            }
+            BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => {
+                // Compare high words with signed/unsigned op; low words are always unsigned.
+                let (lhs, rhs, negate) = match op {
+                    BinaryOp::Lt => (a, b, false),
+                    BinaryOp::Gt => (b, a, false),
+                    BinaryOp::Ge => (a, b, true),
+                    BinaryOp::Le => (b, a, true),
+                    _ => unreachable!(),
+                };
+                let hi_lt = self.alloc_temp();
+                let lo_lt = self.alloc_temp();
+                let tie_lt = self.alloc_temp();
+                let lt_op = if is_signed { OP_ILT } else { OP_ULT };
+                self.sm5.emit_body(
+                    lt_op,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(hi_lt, 0x1),
+                        Op::src_r(lhs, [1, 1, 1, 1]),
+                        Op::src_r(rhs, [1, 1, 1, 1]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_IEQ,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(hi_eq, 0x1),
+                        Op::src_r(lhs, [1, 1, 1, 1]),
+                        Op::src_r(rhs, [1, 1, 1, 1]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_ULT,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(lo_lt, 0x1),
+                        Op::src_r(lhs, [0, 0, 0, 0]),
+                        Op::src_r(rhs, [0, 0, 0, 0]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tie_lt, 0x1),
+                        Op::src_r(hi_eq, [0, 0, 0, 0]),
+                        Op::src_r(lo_lt, [0, 0, 0, 0]),
+                    ],
+                );
+                if negate {
+                    let is_lt = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_OR,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(is_lt, 0x1),
+                            Op::src_r(hi_lt, [0, 0, 0, 0]),
+                            Op::src_r(tie_lt, [0, 0, 0, 0]),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_NOT,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, 0x1), Op::src_r(is_lt, [0, 0, 0, 0])],
+                    );
+                    self.free_regs(&[is_lt]);
+                } else {
+                    self.sm5.emit_body(
+                        OP_OR,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(hi_lt, [0, 0, 0, 0]),
+                            Op::src_r(tie_lt, [0, 0, 0, 0]),
+                        ],
+                    );
+                }
+                self.free_regs(&[hi_lt, lo_lt, tie_lt]);
+            }
+            _ => unreachable!(),
+        }
+        self.free_regs(&[hi_eq]);
+    }
+
+    fn emit_binary_i64(
+        &mut self,
+        op: BinaryOp,
+        is_signed: bool,
+        dst: u32,
+        a: u32,
+        b: u32,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let sa = Op::src_r(a, [0, 1, 2, 3]);
+        let sb = Op::src_r(b, [0, 1, 2, 3]);
+        let d64 = Op::dst_r(dst, 0x3);
+        match op {
+            BinaryOp::Add => self.emit_add_i64(dst, a, b),
+            BinaryOp::Sub => self.emit_sub_i64(dst, a, b),
+            BinaryOp::Mul => self.emit_mul_i64(dst, a, b),
+            BinaryOp::Shl => self.emit_shl_i64(dst, a, b),
+            BinaryOp::Shr => self.emit_shr_i64(dst, a, b, is_signed),
+            BinaryOp::BitAnd => self.sm5.emit_body(OP_AND, false, false, &[d64, sa, sb]),
+            BinaryOp::BitOr => self.sm5.emit_body(OP_OR, false, false, &[d64, sa, sb]),
+            BinaryOp::BitXor => self.sm5.emit_body(OP_XOR, false, false, &[d64, sa, sb]),
+            BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Ne => self.emit_cmp_i64(dst, op, a, b, is_signed),
+            _ => {
+                return Err(self.err(
+                    span,
+                    "X3000",
+                    format!("unsupported binary op {op:?} on 64-bit integer"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn emit_signed_idiv_irem(&mut self, is_div: bool, mask: u8, dst_r: u32, a_r: u32, b_r: u32) {
@@ -8322,8 +9192,26 @@ impl<'a> Lowerer<'a> {
             self.sm5
                 .emit_body(OP_IF, false, if_nz, &[Op::src_r(cb.regs[0], [0, 0, 0, 0])]);
             self.free_val(&cb);
-            let tv = self.eval_expr(first_e)?;
-            let out_ty = tv.ty.clone();
+            let tv_raw = self.eval_expr(first_e)?;
+            let out_ty = if matches!(second_e.kind, ExprKind::InitList(_)) {
+                tv_raw.ty.clone()
+            } else if let Some(st) = self.infer_expr_ty(second_e) {
+                if st == tv_raw.ty {
+                    tv_raw.ty.clone()
+                } else {
+                    self.unify_binary_types(&tv_raw.ty, &st, span)
+                        .unwrap_or_else(|_| tv_raw.ty.clone())
+                }
+            } else {
+                tv_raw.ty.clone()
+            };
+            let tv = if tv_raw.ty == out_ty {
+                tv_raw
+            } else {
+                let c = self.cast_val(&tv_raw, &out_ty, span)?;
+                self.free_val(&tv_raw);
+                c
+            };
             let out_regs = self.alloc_temps_for(&out_ty);
             for (&d, &s) in out_regs.iter().zip(tv.regs.iter()) {
                 self.sm5.emit_body(
@@ -8681,19 +9569,40 @@ impl<'a> Lowerer<'a> {
         };
         let old = self.read_lvalue(&lv, span)?;
         let rv = self.eval_expr(rhs)?;
-        let unified = if matches!(bin_op, BinaryOp::Shl | BinaryOp::Shr) {
+        let is_shift = matches!(bin_op, BinaryOp::Shl | BinaryOp::Shr);
+        let unified = if is_shift {
             old.ty.clone()
         } else {
             self.unify_binary_types(&old.ty, &rv.ty, span)?
         };
+        let scalar = unified.scalar_kind().unwrap_or(ScalarTy::Float);
+        let is_i64 = matches!(scalar, ScalarTy::Int64 | ScalarTy::Uint64);
         let a = self.cast_val(&old, &unified, span)?;
-        let b = self.cast_val(&rv, &unified, span)?;
+        let b = if is_shift && is_i64 {
+            let sh_ty = match &unified {
+                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, *n),
+                _ => Ty::Scalar(ScalarTy::Uint),
+            };
+            self.cast_val(&rv, &sh_ty, span)?
+        } else {
+            self.cast_val(&rv, &unified, span)?
+        };
         self.free_val(&old);
         self.free_val(&rv);
-        let scalar = unified.scalar_kind().unwrap_or(ScalarTy::Float);
         let mask = ty_mask(&unified);
         let res_regs = self.alloc_temps_for(&unified);
         for (i, &res_reg) in res_regs.iter().enumerate() {
+            if is_i64 {
+                self.emit_binary_i64(
+                    bin_op,
+                    scalar == ScalarTy::Int64,
+                    res_reg,
+                    a.regs[i],
+                    b.regs[i],
+                    span,
+                )?;
+                continue;
+            }
             let dst = Op::dst_r(res_reg, mask);
             let sa = Op::src_r(a.regs[i], [0, 1, 2, 3]);
             let sb = Op::src_r(b.regs[i], [0, 1, 2, 3]);
@@ -10311,7 +11220,11 @@ fn is_zero_init_expr(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::InitList(elems) => elems.is_empty(),
         ExprKind::Cast(_, inner) => match &inner.kind {
-            ExprKind::IntLit(0) | ExprKind::UintLit(0) | ExprKind::BoolLit(false) => true,
+            ExprKind::IntLit(0)
+            | ExprKind::UintLit(0)
+            | ExprKind::Int64Lit(0)
+            | ExprKind::Uint64Lit(0)
+            | ExprKind::BoolLit(false) => true,
             ExprKind::FloatLit(f) => *f == 0.0,
             ExprKind::InitList(elems) => elems.is_empty(),
             _ => false,
@@ -10745,6 +11658,8 @@ fn expr_mutates_var(e: &Expr, var_name: &str) -> bool {
         ExprKind::BoolLit(_)
         | ExprKind::IntLit(_)
         | ExprKind::UintLit(_)
+        | ExprKind::Int64Lit(_)
+        | ExprKind::Uint64Lit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::Ident(_) => false,
     }

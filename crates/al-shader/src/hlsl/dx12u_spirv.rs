@@ -986,8 +986,8 @@ fn parse_swizzle(name: &str, vec_len: u8) -> Option<Vec<u8>> {
 
 fn eval_const_i64_expr(e: &Expr, consts: &BTreeMap<String, i64>) -> Option<i64> {
     match &e.kind {
-        ExprKind::IntLit(v) => Some(*v),
-        ExprKind::UintLit(v) => i64::try_from(*v).ok(),
+        ExprKind::IntLit(v) | ExprKind::Int64Lit(v) => Some(*v),
+        ExprKind::UintLit(v) | ExprKind::Uint64Lit(v) => i64::try_from(*v).ok(),
         ExprKind::BoolLit(b) => Some(if *b { 1 } else { 0 }),
         ExprKind::Ident(n) => {
             if let Some(&v) = consts.get(n) {
@@ -3945,6 +3945,14 @@ impl<'a> Compiler<'a> {
                     })
                 }
             }
+            ExprKind::Int64Lit(v) => Ok(Val {
+                id: self.spv.const_i64(*v),
+                ty: Ty::Scalar(ScalarTy::Int64),
+            }),
+            ExprKind::Uint64Lit(v) => Ok(Val {
+                id: self.spv.const_u64(*v),
+                ty: Ty::Scalar(ScalarTy::Uint64),
+            }),
             ExprKind::FloatLit(v) => Ok(Val {
                 id: self.spv.const_f32(*v),
                 ty: Ty::Scalar(ScalarTy::Float),
@@ -3971,8 +3979,13 @@ impl<'a> Compiler<'a> {
                 e.span,
             ),
             ExprKind::Cast(ty, inner) => {
-                if matches!(&inner.kind, ExprKind::IntLit(0) | ExprKind::UintLit(0))
-                    && matches!(ty, Ty::Struct(_) | Ty::Array(_, _))
+                if matches!(
+                    &inner.kind,
+                    ExprKind::IntLit(0)
+                        | ExprKind::UintLit(0)
+                        | ExprKind::Int64Lit(0)
+                        | ExprKind::Uint64Lit(0)
+                ) && matches!(ty, Ty::Struct(_) | Ty::Array(_, _))
                 {
                     let spv_ty = self.spv_type(ty, false)?;
                     return Ok(Val {

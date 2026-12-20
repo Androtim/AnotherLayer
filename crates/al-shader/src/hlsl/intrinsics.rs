@@ -462,8 +462,8 @@ fn emit_atan2_approx(
 fn const_nonneg_float_expr(expr: &Expr) -> Option<f32> {
     match &expr.kind {
         ExprKind::FloatLit(v) if v.is_finite() && *v >= 0.0 => Some(*v),
-        ExprKind::IntLit(v) if *v >= 0 => Some(*v as f32),
-        ExprKind::UintLit(v) => Some(*v as f32),
+        ExprKind::IntLit(v) | ExprKind::Int64Lit(v) if *v >= 0 => Some(*v as f32),
+        ExprKind::UintLit(v) | ExprKind::Uint64Lit(v) => Some(*v as f32),
         ExprKind::Cast(Ty::Scalar(ScalarTy::Float), inner) => const_nonneg_float_expr(inner),
         _ => None,
     }
@@ -4252,8 +4252,8 @@ fn resolve_sampler_by_expr(
 
 fn eval_const_i32_scalar(expr: &Expr) -> Option<i32> {
     match &expr.kind {
-        ExprKind::IntLit(v) => Some(*v as i32),
-        ExprKind::UintLit(v) => Some(*v as i32),
+        ExprKind::IntLit(v) | ExprKind::Int64Lit(v) => Some(*v as i32),
+        ExprKind::UintLit(v) | ExprKind::Uint64Lit(v) => Some(*v as i32),
         ExprKind::Unary(UnaryOp::Neg, inner) => {
             eval_const_i32_scalar(inner).map(|v| v.wrapping_neg())
         }
@@ -4292,7 +4292,11 @@ fn try_const_ivec_offset(expr: &Expr, comps: usize) -> Option<[i32; 3]> {
             out[..comps].copy_from_slice(&vals[..comps]);
             Some(out)
         }
-        ExprKind::IntLit(_) | ExprKind::UintLit(_) | ExprKind::Unary(_, _) => {
+        ExprKind::IntLit(_)
+        | ExprKind::UintLit(_)
+        | ExprKind::Int64Lit(_)
+        | ExprKind::Uint64Lit(_)
+        | ExprKind::Unary(_, _) => {
             let v = eval_const_i32_scalar(expr)?;
             let mut out = [0i32; 3];
             for slot in out.iter_mut().take(comps) {
