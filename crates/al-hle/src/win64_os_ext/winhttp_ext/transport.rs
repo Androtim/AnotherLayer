@@ -933,7 +933,6 @@ fn apply_request_header(
 enum ChunkSize {
     #[default]
     Start,
-    Sign,
     Digits(usize),
     Whitespace(usize),
     Extension(usize),
@@ -946,13 +945,11 @@ impl ChunkSize {
             let space = byte.is_ascii() && char::from(byte).is_whitespace();
             *self = match *self {
                 Self::Start if space => Self::Start,
-                // Preserve the leading plus accepted by usize::from_str_radix.
-                Self::Start if byte == b'+' => Self::Sign,
                 Self::Digits(size) | Self::Whitespace(size) if byte == b';' => {
                     Self::Extension(size)
                 }
                 Self::Digits(size) | Self::Whitespace(size) if space => Self::Whitespace(size),
-                Self::Start | Self::Sign | Self::Digits(_) => {
+                Self::Start | Self::Digits(_) => {
                     let previous = match *self {
                         Self::Digits(size) => size,
                         _ => 0,
