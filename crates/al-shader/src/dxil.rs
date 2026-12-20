@@ -8403,37 +8403,43 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.in_pos_var = Some(v);
                     iface_vars.push(v);
                 }
-            } else if created_in_locs.insert(inp.start_row) {
-                let ptr_ty = gs_ptr_in_arr.unwrap_or(ptr_in_v4f32);
-                let v = self.spv.alloc();
-                SpvEmitter::inst(
-                    &mut self.spv.types_globals,
-                    OP_VARIABLE,
-                    &[ptr_ty, v, SC_INPUT],
-                );
-                self.spv.dec(v, DEC_LOCATION, &[inp.start_row]);
-                if self.module.stage == ShaderStage::Fragment {
-                    match inp.interp_mode {
-                        1 => self.spv.dec(v, DEC_FLAT, &[]),
-                        3 => self.spv.dec(v, DEC_CENTROID, &[]),
-                        4 => self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]),
-                        5 => {
-                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
-                            self.spv.dec(v, DEC_CENTROID, &[]);
+            } else {
+                let row_count = inp.rows.max(1);
+                for row_off in 0..row_count {
+                    let row_loc = inp.start_row.saturating_add(row_off);
+                    if created_in_locs.insert(row_loc) {
+                        let ptr_ty = gs_ptr_in_arr.unwrap_or(ptr_in_v4f32);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_INPUT],
+                        );
+                        self.spv.dec(v, DEC_LOCATION, &[row_loc]);
+                        if self.module.stage == ShaderStage::Fragment {
+                            match inp.interp_mode {
+                                1 => self.spv.dec(v, DEC_FLAT, &[]),
+                                3 => self.spv.dec(v, DEC_CENTROID, &[]),
+                                4 => self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]),
+                                5 => {
+                                    self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                                    self.spv.dec(v, DEC_CENTROID, &[]);
+                                }
+                                6 => self.spv.dec(v, DEC_SAMPLE, &[]),
+                                7 => {
+                                    self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                                    self.spv.dec(v, DEC_SAMPLE, &[]);
+                                }
+                                _ if matches!(inp.comp_type, 1 | 2) => {
+                                    self.spv.dec(v, DEC_FLAT, &[]);
+                                }
+                                _ => {}
+                            }
                         }
-                        6 => self.spv.dec(v, DEC_SAMPLE, &[]),
-                        7 => {
-                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
-                            self.spv.dec(v, DEC_SAMPLE, &[]);
-                        }
-                        _ if matches!(inp.comp_type, 1 | 2) => {
-                            self.spv.dec(v, DEC_FLAT, &[]);
-                        }
-                        _ => {}
+                        self.in_loc_vars.insert(row_loc, v);
+                        iface_vars.push(v);
                     }
                 }
-                self.in_loc_vars.insert(inp.start_row, v);
-                iface_vars.push(v);
             }
         }
 
@@ -14343,9 +14349,34 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_EVAL_CENTROID | DXOP_EVAL_SAMPLE_INDEX | DXOP_EVAL_SNAPPED => {
+                if self.module.stage != ShaderStage::Fragment {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        "dx.op.eval* attribute interpolation intrinsics are only valid in pixel shaders",
+                    ));
+                }
+                let min_args = match opcode {
+                    DXOP_EVAL_CENTROID => 4,
+                    DXOP_EVAL_SAMPLE_INDEX => 5,
+                    DXOP_EVAL_SNAPPED => 6,
+                    _ => unreachable!(),
+                };
+                if args.len() < min_args {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "dx.op.eval* opcode {opcode} requires at least {min_args} args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     let sig_id = args
                         .get(1)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0);
+                    let row = args
+                        .get(2)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
                     let col = args
@@ -14355,7 +14386,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         .min(3);
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
-                    let loc = sig.map_or(sig_id, |s| s.start_row);
+                    let loc = sig.map_or(sig_id.saturating_add(row), |s| {
+                        s.start_row.saturating_add(row)
+                    });
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
                     let out_f32 = if let Some(&var_id) = self.in_loc_vars.get(&loc) {
                         let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
@@ -15804,20 +15837,19 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_QUAD_READ_LANE_AT => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("quadReadLaneAt requires 3 args (got {})", args.len()),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
-                    let (val, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(spv_ty),
-                    );
-                    let (quad_lane, _) = self.resolve_val_scalar(
-                        args.get(2).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let (val, _) = self.resolve_val_scalar(args[1], func_values, Some(spv_ty));
+                    let (quad_lane, _) =
+                        self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let out = self.spv.alloc();
                     SpvEmitter::inst(
@@ -15836,13 +15868,19 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_CHECK_ACCESS_FULLY_MAPPED => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "checkAccessFullyMapped requires 2 args (got {})",
+                            args.len()
+                        ),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_SPARSE_RESIDENCY);
-                    let (status, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let (status, _) =
+                        self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
                     let out_b = self.spv.alloc();
                     SpvEmitter::inst(
                         &mut self.spv.body,
@@ -15895,26 +15933,32 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_QUAD_OP => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("quadOp requires 3 args (got {})", args.len()),
+                    ));
+                }
+                // DXIL QuadOp dir: 0=ReadAcrossX (Horizontal), 1=ReadAcrossY (Vertical), 2=ReadAcrossDiagonal.
+                let dir_val = self
+                    .resolve_const_u32(args[2], func_values)
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxil",
+                            "dx.op.quadOp direction must be a constant integer in 0..=2",
+                        )
+                    })?;
+                if dir_val > 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("invalid dx.op.quadOp direction {dir_val} (expected 0..=2)"),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_QUAD);
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
-                    let (val, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(spv_ty),
-                    );
-                    // DXIL QuadOp dir: 0=ReadAcrossX (Horizontal), 1=ReadAcrossY (Vertical), 2=ReadAcrossDiagonal.
-                    let dir_val = args
-                        .get(2)
-                        .and_then(|&a| self.resolve_const_u32(a, func_values))
-                        .unwrap_or(0);
-                    if dir_val > 2 {
-                        return Err(AlError::parse(
-                            "shader::dxil",
-                            format!("invalid dx.op.quadOp direction {dir_val} (expected 0..=2)"),
-                        ));
-                    }
+                    let (val, _) = self.resolve_val_scalar(args[1], func_values, Some(spv_ty));
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let dir_id = self.const_u32(dir_val);
                     let out = self.spv.alloc();

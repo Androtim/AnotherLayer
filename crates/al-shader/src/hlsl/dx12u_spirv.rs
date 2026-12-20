@@ -38,6 +38,7 @@ const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_MIN_LOD: u32 = 42;
 const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_DERIVATIVE_CONTROL: u32 = 51;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -49,6 +50,7 @@ const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
+const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 
 const ADDR_MODEL_LOGICAL: u32 = 0;
 const MEM_MODEL_GLSL450: u32 = 1;
@@ -68,6 +70,7 @@ const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
+const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -222,6 +225,7 @@ const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_IMAGE_QUERY_SAMPLES: u16 = 107;
 const OP_IMAGE_SPARSE_GATHER: u16 = 314;
 const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
+const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
@@ -284,6 +288,13 @@ const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
 const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
+const OP_DPDX: u16 = 207;
+const OP_DPDY: u16 = 208;
+const OP_FWIDTH: u16 = 209;
+const OP_DPDX_FINE: u16 = 210;
+const OP_DPDY_FINE: u16 = 211;
+const OP_DPDX_COARSE: u16 = 213;
+const OP_DPDY_COARSE: u16 = 214;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
@@ -1250,6 +1261,7 @@ struct Compiler<'a> {
     inline_ret_slot: Option<InlineRetCtx>,
     inline_depth: usize,
     rt_sample_count_spec_id: Option<u32>,
+    uses_compute_derivs: bool,
 }
 
 fn err(file: &str, span: Span, code: &'static str, msg: impl Into<String>) -> HlslCompileError {
@@ -2031,6 +2043,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         inline_ret_slot: None,
         inline_depth: 0,
         rt_sample_count_spec_id: None,
+        uses_compute_derivs: false,
     };
 
     // Emit declared cbuffers and resources.
@@ -2181,6 +2194,9 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         ep.push(iv);
     }
     c.spv.entry_points.push(ep);
+    if c.uses_compute_derivs {
+        exec_modes.push(vec![EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR]);
+    }
     for em in exec_modes {
         let mut full = vec![fn_id];
         full.extend(em);
@@ -7709,6 +7725,105 @@ impl<'a> Compiler<'a> {
                     ty: Ty::Vec(ScalarTy::Float, 2),
                 })
             }
+            "CheckAccessFullyMapped" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "CheckAccessFullyMapped expects 1 argument (status)",
+                    ));
+                }
+                self.spv.caps.insert(CAP_SPARSE_RESIDENCY);
+                let sv = self.emit_expr(&args[0])?;
+                let su = self.coerce_val(sv, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_IMAGE_SPARSE_TEXELS_RESIDENT,
+                    &[self.spv.t_bool, out, su.id],
+                );
+                Ok(Val {
+                    id: out,
+                    ty: Ty::Scalar(ScalarTy::Bool),
+                })
+            }
+            "ddx" | "ddy" | "ddx_coarse" | "ddy_coarse" | "ddx_fine" | "ddy_fine" | "fwidth" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                if !matches!(self.stage, ShaderStage::Mesh | ShaderStage::Amplification) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3500",
+                        format!(
+                            "`{name}` is only valid in mesh or amplification shaders in this target"
+                        ),
+                    ));
+                }
+                let raw = self.emit_expr(&args[0])?;
+                let target_ty = match &raw.ty {
+                    Ty::Scalar(ScalarTy::Double) | Ty::Vec(ScalarTy::Double, _) => {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3017",
+                            format!("`{name}` expects 32-bit float scalar or vector"),
+                        ));
+                    }
+                    Ty::Scalar(_) => Ty::Scalar(ScalarTy::Float),
+                    Ty::Vec(_, n) => Ty::Vec(ScalarTy::Float, *n),
+                    _ => {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3017",
+                            format!("`{name}` expects float scalar or vector"),
+                        ));
+                    }
+                };
+                let fv = self.coerce_val(raw, &target_ty, args[0].span)?;
+                self.uses_compute_derivs = true;
+                self.spv
+                    .exts
+                    .insert("SPV_KHR_compute_shader_derivatives".to_owned());
+                self.spv.caps.insert(CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR);
+                let op = match name {
+                    "ddx" => OP_DPDX,
+                    "ddy" => OP_DPDY,
+                    "fwidth" => OP_FWIDTH,
+                    "ddx_coarse" => {
+                        self.spv.caps.insert(CAP_DERIVATIVE_CONTROL);
+                        OP_DPDX_COARSE
+                    }
+                    "ddy_coarse" => {
+                        self.spv.caps.insert(CAP_DERIVATIVE_CONTROL);
+                        OP_DPDY_COARSE
+                    }
+                    "ddx_fine" => {
+                        self.spv.caps.insert(CAP_DERIVATIVE_CONTROL);
+                        OP_DPDX_FINE
+                    }
+                    "ddy_fine" => {
+                        self.spv.caps.insert(CAP_DERIVATIVE_CONTROL);
+                        OP_DPDY_FINE
+                    }
+                    _ => unreachable!(),
+                };
+                let rt = self.spv_type(&target_ty, false)?;
+                let out = self.spv.alloc();
+                push_inst(&mut self.fn_body, op, &[rt, out, fv.id]);
+                Ok(Val {
+                    id: out,
+                    ty: target_ty,
+                })
+            }
             "EvaluateAttributeAtCentroid"
             | "EvaluateAttributeAtSample"
             | "EvaluateAttributeSnapped" => Err(err(
@@ -8759,7 +8874,12 @@ impl<'a> Compiler<'a> {
                 );
                 Ok(Val { id, ty: val.ty })
             }
-            "QuadReadAcrossX" | "QuadReadAcrossY" | "QuadReadAcrossDiagonal" => {
+            "QuadReadAcrossX"
+            | "QuadReadAcrossY"
+            | "QuadReadAcrossDiagonal"
+            | "QuadSwapX"
+            | "QuadSwapY"
+            | "QuadSwapDiagonal" => {
                 if args.len() != 1 {
                     return Err(err(
                         self.source_name,
@@ -8772,8 +8892,8 @@ impl<'a> Compiler<'a> {
                 self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_QUAD);
                 let val = self.emit_expr(&args[0])?;
                 let dir_val = match name {
-                    "QuadReadAcrossX" => 0u32,
-                    "QuadReadAcrossY" => 1u32,
+                    "QuadReadAcrossX" | "QuadSwapX" => 0u32,
+                    "QuadReadAcrossY" | "QuadSwapY" => 1u32,
                     _ => 2u32,
                 };
                 let scope = self.spv.const_u32(SCOPE_SUBGROUP);

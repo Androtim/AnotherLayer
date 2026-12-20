@@ -280,6 +280,7 @@ const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
+const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -323,6 +324,7 @@ const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
 const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
+const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -639,6 +641,7 @@ struct ProgramDecls {
     uses_subgroup_ballot: bool,
     uses_subgroup_shuffle: bool,
     uses_subgroup_quad: bool,
+    uses_deriv_ops: bool,
     uses_wmp_u32: bool,
     uses_wmp_f32: bool,
     uses_wmp_u64: bool,
@@ -794,6 +797,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_subgroup_ballot = false;
     let mut uses_subgroup_shuffle = false;
     let mut uses_subgroup_quad = false;
+    let mut uses_deriv_ops = false;
     let mut uses_wmp_u32 = false;
     let mut uses_wmp_f32 = false;
     let mut uses_wmp_u64 = false;
@@ -1785,6 +1789,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 uses_subgroup = true;
                 uses_subgroup_quad = true;
             }
+            Sm5Opcode::DerivRtx
+            | Sm5Opcode::DerivRty
+            | Sm5Opcode::DerivRtxCoarse
+            | Sm5Opcode::DerivRtxFine
+            | Sm5Opcode::DerivRtyCoarse
+            | Sm5Opcode::DerivRtyFine => {
+                uses_deriv_ops = true;
+            }
             Sm5Opcode::WaveMultiPrefixCountBits => {
                 uses_subgroup = true;
                 uses_subgroup_ballot = true;
@@ -2234,6 +2246,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_subgroup_ballot,
         uses_subgroup_shuffle,
         uses_subgroup_quad,
+        uses_deriv_ops,
         uses_wmp_u32,
         uses_wmp_f32,
         uses_wmp_u64,
@@ -3054,6 +3067,10 @@ impl<'a> LowerCtx<'a> {
         }
         if decls.uses_subgroup_quad {
             b.cap(CAP_GROUP_NON_UNIFORM_QUAD);
+        }
+        if stage == ShaderStage::Compute && decls.uses_deriv_ops {
+            b.ext("SPV_KHR_compute_shader_derivatives");
+            b.cap(CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR);
         }
         if decls.uses_view_id.is_some() {
             b.cap(CAP_MULTI_VIEW);
@@ -5202,6 +5219,13 @@ impl<'a> LowerCtx<'a> {
                         self.decls.workgroup_size[2].max(1),
                     ],
                 );
+                if self.decls.uses_deriv_ops {
+                    SpvBuilder::push_inst(
+                        &mut self.b.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR],
+                    );
+                }
             }
             ShaderStage::Fragment => {
                 SpvBuilder::push_inst(

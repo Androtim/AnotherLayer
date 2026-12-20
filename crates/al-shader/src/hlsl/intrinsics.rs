@@ -1965,7 +1965,10 @@ pub(crate) fn eval_builtin_call(
         | "QuadReadLaneAt"
         | "QuadReadAcrossX"
         | "QuadReadAcrossY"
-        | "QuadReadAcrossDiagonal" => emit_wave_intrinsic(l, name, args, span),
+        | "QuadReadAcrossDiagonal"
+        | "QuadSwapX"
+        | "QuadSwapY"
+        | "QuadSwapDiagonal" => emit_wave_intrinsic(l, name, args, span),
         "abs" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -4420,7 +4423,9 @@ pub(crate) fn eval_builtin_call(
             let v = l.eval_expr(&args[0])?;
             let (ft, _) = float_or_vec_ty(&v)
                 .ok_or_else(|| l.err(span, "X3017", "derivative intrinsic expects float/vector"))?;
-            if l.target.stage != super::ShaderStageKind::Pixel {
+            let allows_derivs = l.target.stage == super::ShaderStageKind::Pixel
+                || (l.target.stage == super::ShaderStageKind::Compute && l.target.is_sm6());
+            if !allows_derivs {
                 l.free_val(&v);
                 return Ok(l.make_zero_val(&ft));
             }
@@ -5140,13 +5145,19 @@ fn emit_wave_intrinsic(
                 regs: vec![dst],
             })
         }
-        "WaveReadLaneFirst" | "QuadReadAcrossX" | "QuadReadAcrossY" | "QuadReadAcrossDiagonal" => {
+        "WaveReadLaneFirst"
+        | "QuadReadAcrossX"
+        | "QuadReadAcrossY"
+        | "QuadReadAcrossDiagonal"
+        | "QuadSwapX"
+        | "QuadSwapY"
+        | "QuadSwapDiagonal" => {
             expect_arg_count(l, name, args, 1, span)?;
             let val = l.eval_expr(&args[0])?;
             let op = match name {
                 "WaveReadLaneFirst" => OP_WAVE_READ_LANE_FIRST,
-                "QuadReadAcrossX" => OP_QUAD_READ_ACROSS_X,
-                "QuadReadAcrossY" => OP_QUAD_READ_ACROSS_Y,
+                "QuadReadAcrossX" | "QuadSwapX" => OP_QUAD_READ_ACROSS_X,
+                "QuadReadAcrossY" | "QuadSwapY" => OP_QUAD_READ_ACROSS_Y,
                 _ => OP_QUAD_READ_ACROSS_DIAG,
             };
             let mask = ty_mask(&val.ty);

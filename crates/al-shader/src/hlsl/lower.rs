@@ -8172,11 +8172,15 @@ impl<'a> Lowerer<'a> {
                     | "QuadReadLaneAt"
                     | "QuadReadAcrossX"
                     | "QuadReadAcrossY"
-                    | "QuadReadAcrossDiagonal" => args.first().and_then(|a| self.infer_expr_ty(a)),
+                    | "QuadReadAcrossDiagonal"
+                    | "QuadSwapX"
+                    | "QuadSwapY"
+                    | "QuadSwapDiagonal" => args.first().and_then(|a| self.infer_expr_ty(a)),
                     "abs" | "min" | "max" | "clamp" | "lerp" | "saturate" | "normalize"
                     | "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "exp" | "exp2" | "log"
                     | "log2" | "pow" | "floor" | "ceil" | "round" | "trunc" | "frac" | "rcp"
-                    | "sign" | "step" | "smoothstep" | "fma" | "mad" | "ddx" | "ddy" => {
+                    | "sign" | "step" | "smoothstep" | "fma" | "mad" | "ddx" | "ddy"
+                    | "ddx_coarse" | "ddy_coarse" | "ddx_fine" | "ddy_fine" | "fwidth" => {
                         args.first().and_then(|a| self.infer_expr_ty(a))
                     }
                     "transpose" if args.len() == 1 => match self.infer_expr_ty(&args[0])? {
