@@ -198,6 +198,35 @@ fn winhttp_https_budget_includes_headers_and_chunk_metadata() {
 }
 
 #[test]
+fn winhttp_chunk_metadata_streams_with_small_buffers() {
+    let prefix = b" +0003;note=\"";
+    let suffix = b"Andr\xe9\"\r\nhey\r\n0\r\nX-Name: Andr\xe9\r\n\r\n";
+    let extension_len = 128 * 1024;
+    let wire_len = prefix.len() as u64 + extension_len + suffix.len() as u64;
+    let make_wire = || {
+        prefix
+            .as_slice()
+            .chain(io::repeat(b'a').take(extension_len))
+            .chain(suffix.as_slice())
+    };
+    for capacity in [1, 2, 7] {
+        for budget in [None, Some(wire_len)] {
+            let mut reader = BufReader::with_capacity(capacity, make_wire());
+            assert_eq!(read_chunked_body(&mut reader, budget).unwrap(), b"hey");
+        }
+        let mut reader = BufReader::with_capacity(capacity, make_wire());
+        let error = read_chunked_body(&mut reader, Some(wire_len - 1)).unwrap_err();
+        assert_eq!(error.to_string(), "response exceeded size cap");
+
+        for malformed in ["Q\r\n", &format!("{:x}0\r\n", usize::MAX)] {
+            let mut reader = BufReader::with_capacity(capacity, malformed.as_bytes());
+            let error = read_chunked_body(&mut reader, Some(malformed.len() as u64)).unwrap_err();
+            assert_eq!(error.to_string(), "bad chunk size");
+        }
+    }
+}
+
+#[test]
 fn winhttp_https_budget_stops_at_upgrade_head() {
     let wire = [UPGRADE_HEAD, FIRST_FRAME].concat();
     let mut reader = BufReader::new(wire.as_slice());

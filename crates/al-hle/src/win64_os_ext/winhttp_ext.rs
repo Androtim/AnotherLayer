@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod transport;
-use transport::Transport;
+use transport::{Transport, UpgradeCancellation};
 
 const WINHTTP_DLL: &str = "winhttp.dll";
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -277,7 +277,7 @@ enum RequestState {
         send_headers: Option<String>,
         body: Vec<u8>,
     },
-    Exchanging,
+    Exchanging(Option<Arc<UpgradeCancellation>>),
     Sent(HttpExchange),
     Received(HttpExchange),
 }
@@ -350,6 +350,20 @@ enum HandleEntry {
 }
 
 impl HandleEntry {
+    fn close(self) {
+        if let Self::Request(req) = self {
+            match req.state {
+                RequestState::Exchanging(Some(cancel)) => cancel.cancel(),
+                RequestState::Sent(mut exchange) | RequestState::Received(mut exchange) => {
+                    if let Some(transport) = exchange.take_upgrade() {
+                        let _ = transport.shutdown();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn timeouts_mut(&mut self) -> &mut WinHttpTimeouts {
         match self {
             Self::Session(s) => &mut s.timeouts,
@@ -491,7 +505,9 @@ impl WinHttpState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .entries,
         );
-        drop(entries);
+        for entry in entries.into_values() {
+            entry.close();
+        }
         self.last_error_fallback
             .store(ERROR_SUCCESS, Ordering::Release);
     }
@@ -636,7 +652,7 @@ impl WinHttpState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(handle) = table.allocate(HandleEntry::Session(SessionHandle {
-            user_agent: user_agent.clone(),
+            user_agent,
             complete_user_agent,
             access_type: dw_access_type,
             proxy,
@@ -654,10 +670,9 @@ impl WinHttpState {
         };
         drop(table);
 
-        let agent_desc = user_agent.as_deref().unwrap_or("<none>");
         self.succeed_with(
             "WinHttpOpen",
-            format!("WinHttpOpen(agent={agent_desc:?}, access={dw_access_type}) -> 0x{handle:x}"),
+            format!("WinHttpOpen(access={dw_access_type}) -> 0x{handle:x}"),
             handle,
         )
     }
@@ -874,8 +889,8 @@ impl WinHttpState {
         let Some(handle) = table.allocate(HandleEntry::Request(Box::new(RequestHandle {
             metadata: RequestMetadata {
                 connect_handle: h_connect,
-                verb: verb.clone(),
-                object_name: object_name.clone(),
+                verb,
+                object_name,
                 version,
                 complete_request_line: complete_verb && complete_object && complete_version,
                 referrer: referrer_opt,
@@ -900,9 +915,7 @@ impl WinHttpState {
 
         self.succeed_with(
             "WinHttpOpenRequest",
-            format!(
-                "WinHttpOpenRequest(connect=0x{h_connect:x}, {verb} {object_name}) -> 0x{handle:x}"
-            ),
+            format!("WinHttpOpenRequest(connect=0x{h_connect:x}) -> 0x{handle:x}"),
             handle,
         )
     }
@@ -923,23 +936,15 @@ impl WinHttpState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = table.entries.remove(&h_internet);
         drop(table);
-        if removed.is_none() {
+        let Some(entry) = removed else {
             return self.fail_with(
                 "WinHttpCloseHandle",
                 ERROR_INVALID_HANDLE,
                 format!("WinHttpCloseHandle(0x{h_internet:x}) -> ERROR_INVALID_HANDLE"),
                 0,
             );
-        }
-        if let Some(HandleEntry::Request(req)) = removed {
-            if let RequestState::Sent(mut exchange) | RequestState::Received(mut exchange) =
-                req.state
-            {
-                if let Some(transport) = exchange.take_upgrade() {
-                    let _ = transport.shutdown();
-                }
-            }
-        }
+        };
+        entry.close();
         self.succeed_with(
             "WinHttpCloseHandle",
             format!("WinHttpCloseHandle(0x{h_internet:x}) -> TRUE"),
@@ -1408,7 +1413,7 @@ impl WinHttpState {
             (None, true)
         };
         let result = (|| {
-            let (request, old_state) = {
+            let (request, old_state, cancellation) = {
                 let mut table = self
                     .handles
                     .lock()
@@ -1416,7 +1421,7 @@ impl WinHttpState {
                 let Some(HandleEntry::Request(req)) = table.entries.get(&h_request) else {
                     return Err((ERROR_INVALID_HANDLE, "request was closed".into()));
                 };
-                if matches!(req.state, RequestState::Exchanging)
+                if matches!(req.state, RequestState::Exchanging(_))
                     || (req.metadata.upgrade && !matches!(req.state, RequestState::Open))
                 {
                     return Err((
@@ -1445,10 +1450,15 @@ impl WinHttpState {
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
                     unreachable!("request was checked under the same lock");
                 };
-                (
-                    request,
-                    std::mem::replace(&mut req.state, RequestState::Exchanging),
-                )
+                let cancellation = req
+                    .metadata
+                    .upgrade
+                    .then(|| Arc::new(UpgradeCancellation::default()));
+                let old_state = std::mem::replace(
+                    &mut req.state,
+                    RequestState::Exchanging(cancellation.clone()),
+                );
+                (request, old_state, cancellation)
             };
             let result = self.exchange_trust(&request).and_then(|trust| {
                 let mut body = vec![0u8; dw_optional_length as usize];
@@ -1461,8 +1471,14 @@ impl WinHttpState {
                 if (dw_total_length as usize) > body.len() {
                     return Ok(RequestState::Writing { send_headers, body });
                 }
-                transport::exchange(&request, send_headers.as_deref(), &body, trust)
-                    .map(RequestState::Sent)
+                transport::exchange(
+                    &request,
+                    send_headers.as_deref(),
+                    &body,
+                    trust,
+                    cancellation.as_deref(),
+                )
+                .map(RequestState::Sent)
             });
             self.finish_exchange(h_request, old_state, result)
         })();
@@ -1515,7 +1531,7 @@ impl WinHttpState {
                     "request was closed during exchange".into(),
                 ));
             };
-            debug_assert!(matches!(req.state, RequestState::Exchanging));
+            debug_assert!(matches!(req.state, RequestState::Exchanging(_)));
             req.state = next_state;
         }
         error.map_or(Ok(rejection), Err)
@@ -1654,14 +1670,14 @@ impl WinHttpState {
                     }
                     RequestState::Sent(_) => Ok(None),
                     RequestState::Open => Err("request is not sent"),
-                    RequestState::Exchanging => Err("request exchange in progress"),
+                    RequestState::Exchanging(_) => Err("request exchange in progress"),
                     RequestState::Received(_) => Err("response already received"),
                 }
                 .map_err(|detail| (ERROR_WINHTTP_INCORRECT_HANDLE_STATE, detail.into()))?;
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
                     unreachable!("request was checked under the same lock");
                 };
-                match std::mem::replace(&mut req.state, RequestState::Exchanging) {
+                match std::mem::replace(&mut req.state, RequestState::Exchanging(None)) {
                     RequestState::Sent(response) => {
                         req.state = RequestState::Received(response);
                         return Ok(None);
@@ -1675,7 +1691,7 @@ impl WinHttpState {
                 }
             };
             let response = self.exchange_trust(&request).and_then(|trust| {
-                transport::exchange(&request, send_headers.as_deref(), &body, trust)
+                transport::exchange(&request, send_headers.as_deref(), &body, trust, None)
                     .map(RequestState::Received)
             });
             self.finish_exchange(h_request, RequestState::Open, response)

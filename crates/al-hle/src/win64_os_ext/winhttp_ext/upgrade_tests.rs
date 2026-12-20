@@ -1256,6 +1256,327 @@ fn winhttp_upgrade_response_timeout_differs_from_ordinary_http() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CancelUpgrade {
+    Close,
+    Reset,
+    Detach,
+}
+
+#[test]
+fn winhttp_upgrade_close_cancels_unbounded_send() {
+    assert_unbounded_upgrade_send_is_cancelled(CancelUpgrade::Close);
+}
+
+#[test]
+fn winhttp_upgrade_reset_cancels_unbounded_send() {
+    assert_unbounded_upgrade_send_is_cancelled(CancelUpgrade::Reset);
+}
+
+#[test]
+fn winhttp_upgrade_detach_cancels_unbounded_send() {
+    assert_unbounded_upgrade_send_is_cancelled(CancelUpgrade::Detach);
+}
+
+fn assert_unbounded_upgrade_send_is_cancelled(action: CancelUpgrade) {
+    let mut missing_eof = Vec::new();
+    for (secure, timeout) in [(false, 0), (false, -1), (true, 0), (true, -1)] {
+        let (ready, request_seen) = mpsc::channel();
+        let (cancelled, observe_eof) = mpsc::channel();
+        let (peer_result, eof) = mpsc::channel();
+        let peer = Peer::start(None, move |mut io| {
+            if secure {
+                // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-5.1
+                let mut header = [0; 5];
+                io.socket.read_exact(&mut header).unwrap();
+                assert_eq!(header[0], 0x16);
+                let length = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                assert!((1..=16_384).contains(&length));
+                let mut hello = vec![0; length];
+                io.socket.read_exact(&mut hello).unwrap();
+                assert_eq!(hello[0], 1); // ClientHello
+            } else {
+                request_accept(&io.read_request());
+            }
+            ready.send(()).unwrap();
+            observe_eof.recv_timeout(SERVER_TIMEOUT).unwrap();
+            io.socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let closed = match io.socket.read(&mut [0]) {
+                Ok(0) => true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    // Release the blocked client even when cancellation is broken.
+                    io.socket.shutdown(std::net::Shutdown::Both).unwrap();
+                    false
+                }
+                result => panic!("expected client EOF, got {result:?}"),
+            };
+            peer_result.send(closed).unwrap();
+        });
+        let state = WinHttpState::new();
+        if secure {
+            state.enable_loopback_tls(tls_peer().0);
+        }
+        let (session, connection, request) = client_request(&state, peer.address.port(), secure);
+        set_upgrade(&state, request);
+        assert_eq!(
+            state.set_timeouts(
+                request,
+                CLIENT_TIMEOUT_MS,
+                CLIENT_TIMEOUT_MS,
+                CLIENT_TIMEOUT_MS,
+                timeout,
+            ),
+            1
+        );
+        let (completed, outcome) = mpsc::channel();
+        thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                completed.send(send_request(state, request, "")).unwrap();
+            });
+            request_seen.recv_timeout(SERVER_TIMEOUT).unwrap();
+            match action {
+                CancelUpgrade::Close => assert_eq!(state.close_handle(request), 1),
+                CancelUpgrade::Reset => state.reset(),
+                CancelUpgrade::Detach => state.detach_runtime_hooks(),
+            };
+            cancelled.send(()).unwrap();
+            if !eof.recv_timeout(SERVER_TIMEOUT).unwrap() {
+                missing_eof.push((secure, timeout));
+            }
+            assert_eq!(outcome.recv_timeout(SERVER_TIMEOUT).unwrap(), 0);
+        });
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_INVALID_HANDLE)
+        );
+        if matches!(action, CancelUpgrade::Close) {
+            assert_eq!(state.close_handle(connection), 1);
+            assert_eq!(state.close_handle(session), 1);
+        }
+        assert_eq!(state.open_handle_count(), 0);
+        peer.finish();
+    }
+    assert!(
+        missing_eof.is_empty(),
+        "{action:?} needed peer rescue for {missing_eof:?}"
+    );
+}
+
+#[test]
+fn winhttp_upgrade_close_and_reset_cancel_before_socket_registration() {
+    for action in [CancelUpgrade::Close, CancelUpgrade::Reset] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = WinHttpState::new();
+        state.enable_loopback_tls(tls_peer().0);
+        let (session, connection, request) =
+            client_request(&state, listener.local_addr().unwrap().port(), true);
+        set_upgrade(&state, request);
+        thread::scope(|scope| {
+            // Gate the TLS trust lookup after SendRequest leaves the handle table.
+            let trust = state.loopback_tls_policy.write().unwrap();
+            let sender = scope.spawn(|| send_request(&state, request, ""));
+            let deadline = Instant::now() + SERVER_TIMEOUT;
+            loop {
+                let table = state.handles.lock().unwrap();
+                if matches!(
+                    table.entries.get(&request),
+                    Some(HandleEntry::Request(req)) if matches!(req.state, RequestState::Exchanging(_))
+                ) {
+                    break;
+                }
+                drop(table);
+                assert!(Instant::now() < deadline, "sender did not enter Exchanging");
+                thread::yield_now();
+            }
+            match action {
+                CancelUpgrade::Close => assert_eq!(state.close_handle(request), 1),
+                CancelUpgrade::Reset => state.reset(),
+                CancelUpgrade::Detach => unreachable!(),
+            }
+            drop(trust);
+            assert_eq!(sender.join().unwrap(), 0);
+        });
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "cancelled request opened a socket after {action:?}"
+        );
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_INVALID_HANDLE)
+        );
+        if matches!(action, CancelUpgrade::Close) {
+            assert_eq!(state.close_handle(connection), 1);
+            assert_eq!(state.close_handle(session), 1);
+        }
+        assert_eq!(state.open_handle_count(), 0);
+    }
+}
+
+#[test]
+fn upgrade_recorder_omits_request_target_agent_and_fields() {
+    const PATH: &str = "/socket-synthetic-94936";
+    const TICKET: &str = "synthetic-ticket-bad807";
+    const AGENT: &str = "synthetic-agent-e80741";
+    const FIELD: &str = "synthetic-request-field-8bc068";
+    const RESPONSE: &str = "synthetic-response-field-3a1977";
+
+    for accepted in [true, false] {
+        let peer = Peer::start(None, move |mut io| {
+            let request = io.read_request();
+            assert!(request.starts_with(&format!("GET {PATH}?ticket={TICKET} HTTP/1.1\r\n")));
+            assert_eq!(header_values(&request, "User-Agent"), [AGENT]);
+            assert_eq!(header_values(&request, "X-Request"), [FIELD]);
+            let mut accept = request_accept(&request);
+            if !accepted {
+                accept.push_str("bad");
+            }
+            io.send(
+                format!(
+                    "{}X-Probe: {RESPONSE}\r\n\r\n",
+                    switching_protocols(&accept)
+                )
+                .as_bytes(),
+            );
+            io.expect_eof();
+        });
+        let (state, recorder) = recording_state();
+        let agent = wide(AGENT);
+        let host = wide("127.0.0.1");
+        let target = wide(&format!("{PATH}?ticket={TICKET}"));
+        // SAFETY: The supplied UTF-16 strings are NUL-terminated. Other pointers are optional.
+        let (session, connection, request) = unsafe {
+            let session = state.open(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+            let connection = state.connect(session, host.as_ptr(), peer.address.port(), 0);
+            let request = state.open_request(
+                connection,
+                ptr::null(),
+                target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+            (session, connection, request)
+        };
+        assert_ne!(request, 0);
+        assert_eq!(state.session_user_agent(session).as_deref(), Some(AGENT));
+        assert_eq!(
+            state.set_timeouts(
+                request,
+                CLIENT_TIMEOUT_MS,
+                CLIENT_TIMEOUT_MS,
+                CLIENT_TIMEOUT_MS,
+                CLIENT_TIMEOUT_MS
+            ),
+            1
+        );
+        set_upgrade(&state, request);
+        assert_eq!(
+            send_request(&state, request, &format!("X-Request: {FIELD}\r\n")),
+            1
+        );
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 101);
+        assert_query_header(&state, request, "X-Probe", RESPONSE);
+        assert_eq!(state.take_upgrade(request).is_ok(), accepted);
+        for handle in [request, connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+        assert_eq!(state.open_handle_count(), 0);
+        peer.finish();
+
+        let events = recorder.events();
+        for (symbol, handle) in [
+            ("WinHttpOpen", session),
+            ("WinHttpConnect", connection),
+            ("WinHttpOpenRequest", request),
+        ] {
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == "hle.winhttp"
+                        && event.fields.get("symbol")
+                            == Some(&TelemetryValue::Str(symbol.to_owned()))
+                        && event.fields.get("error_code") == Some(&TelemetryValue::U64(0))
+                        && event.message.ends_with(&format!("-> 0x{handle:x}"))
+                }),
+                "missing success event for {symbol}"
+            );
+        }
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| event.message.contains("upgrade rejected:")),
+            !accepted
+        );
+        let lines: Vec<_> = events.iter().map(|event| event.to_json_line()).collect();
+        let exposed: Vec<_> = [PATH, TICKET, AGENT, FIELD, RESPONSE]
+            .into_iter()
+            .filter(|marker| lines.iter().any(|line| line.contains(marker)))
+            .collect();
+        assert!(
+            exposed.is_empty(),
+            "accepted={accepted}, markers in serialized events: {exposed:?}"
+        );
+    }
+}
+
+#[test]
+fn upgrade_refusal_preserves_body_with_opaque_chunk_metadata() {
+    for chunk_size in [b"3".as_slice(), b"3;note=\"Andr\xe9\""] {
+        let peer = Peer::start(None, move |mut io| {
+            request_accept(&io.read_request());
+            io.send(
+                &[
+                    b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\nTrailer: X-Name\r\n\r\n".as_slice(),
+                    chunk_size,
+                    b"\r\nhey\r\n0\r\nX-Name: Andr\xe9\r\n\r\n",
+                ]
+                .concat(),
+            );
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (_, _, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_request(&state, request, ""), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 403);
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_CUSTOM, Some("X-Name")),
+            None
+        );
+        let mut bytes = 0;
+        let mut body = [0; 3];
+        // SAFETY: The body and byte count point to writable buffers of the stated sizes.
+        assert_eq!(
+            unsafe { state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes) },
+            1
+        );
+        assert_eq!(bytes, 3);
+        assert_eq!(&body, b"hey");
+        assert_eq!(
+            state.take_upgrade(request).err(),
+            Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+        );
+        peer.finish();
+    }
+}
+
 #[test]
 fn upgrade_recorder_reports_option_and_receive_states() {
     let (got_request, request_seen) = mpsc::channel();

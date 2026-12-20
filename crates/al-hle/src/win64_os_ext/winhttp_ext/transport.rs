@@ -18,6 +18,56 @@ struct ReadState {
     eof: bool,
 }
 
+#[derive(Debug, Default)]
+enum UpgradeSocket {
+    #[default]
+    Pending,
+    Connected(TcpStream),
+    Cancelled,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct UpgradeCancellation(Mutex<UpgradeSocket>);
+
+impl UpgradeCancellation {
+    fn check_active(&self) -> io::Result<()> {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*state, UpgradeSocket::Cancelled) {
+            return Err(io::Error::other("upgrade request closed"));
+        }
+        Ok(())
+    }
+
+    fn register(&self, socket: &TcpStream) -> io::Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*state, UpgradeSocket::Cancelled) {
+            return Err(io::Error::other("upgrade request closed"));
+        }
+        debug_assert!(matches!(*state, UpgradeSocket::Pending));
+        *state = UpgradeSocket::Connected(socket.try_clone()?);
+        Ok(())
+    }
+
+    pub(super) fn cancel(&self) {
+        let previous = {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *state, UpgradeSocket::Cancelled)
+        };
+        if let UpgradeSocket::Connected(socket) = previous {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Transport {
     socket: TcpStream,
@@ -101,9 +151,12 @@ impl Transport {
         port: u16,
         timeouts: &WinHttpTimeouts,
         trust: Option<Tls13TrustStore>,
-        websocket_upgrade: bool,
+        cancellation: Option<&UpgradeCancellation>,
     ) -> io::Result<Self> {
-        let socket = connect_loopback_stream(host, port, timeouts, websocket_upgrade)?;
+        let socket = connect_loopback_stream(host, port, timeouts, cancellation)?;
+        if let Some(cancel) = cancellation {
+            cancel.register(&socket)?;
+        }
         let mut reader = ReadState::default();
         let tls = if let Some(trust_store) = trust {
             let mut cfg = Tls13ClientConfig::new(host);
@@ -136,7 +189,7 @@ impl Transport {
             receive_timeout: socket.read_timeout()?,
             send_timeout: socket.write_timeout()?,
             secure: tls.is_some(),
-            websocket_upgrade,
+            websocket_upgrade: cancellation.is_some(),
             socket,
             reader: Mutex::new(reader),
             writer: Mutex::new(tls),
@@ -302,8 +355,11 @@ fn connect_loopback_stream(
     server_name: &str,
     server_port: u16,
     timeouts: &WinHttpTimeouts,
-    websocket_upgrade: bool,
-) -> std::io::Result<TcpStream> {
+    cancellation: Option<&UpgradeCancellation>,
+) -> io::Result<TcpStream> {
+    if let Some(cancel) = cancellation {
+        cancel.check_active()?;
+    }
     let addr = resolve_loopback_addr(server_name, server_port)
         .or_else(|| {
             if server_name.eq_ignore_ascii_case("localhost") {
@@ -320,13 +376,16 @@ fn connect_loopback_stream(
     let connect_timeout = Duration::from_millis(timeouts.connect_ms.clamp(100, 30_000) as u64);
     let stream = TcpStream::connect_timeout(&addr, connect_timeout).or_else(|e| {
         if server_name.eq_ignore_ascii_case("localhost") && addr.is_ipv4() {
+            if let Some(cancel) = cancellation {
+                cancel.check_active()?;
+            }
             TcpStream::connect_timeout(
                 &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_port),
                 connect_timeout,
             )
             .map_err(|fallback| {
                 // Both loopback addresses failed. Preserve an expired wait.
-                if websocket_upgrade && is_socket_timeout(&e) {
+                if cancellation.is_some() && is_socket_timeout(&e) {
                     e
                 } else {
                     fallback
@@ -632,46 +691,125 @@ fn append_parsed_headers(out: &mut Vec<(String, String)>, raw: &str) {
     }
 }
 
+// Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
+#[derive(Clone, Copy, Default)]
+enum ChunkSize {
+    #[default]
+    Start,
+    Sign,
+    Digits(usize),
+    Whitespace(usize),
+    Extension(usize),
+    Invalid,
+}
+
+impl ChunkSize {
+    fn push(&mut self, data: &[u8]) {
+        for &byte in data {
+            let space = byte.is_ascii() && char::from(byte).is_whitespace();
+            *self = match *self {
+                Self::Start if space => Self::Start,
+                // Preserve the leading plus accepted by usize::from_str_radix.
+                Self::Start if byte == b'+' => Self::Sign,
+                Self::Digits(size) | Self::Whitespace(size) if byte == b';' => {
+                    Self::Extension(size)
+                }
+                Self::Digits(size) | Self::Whitespace(size) if space => Self::Whitespace(size),
+                Self::Start | Self::Sign | Self::Digits(_) => {
+                    let previous = match *self {
+                        Self::Digits(size) => size,
+                        _ => 0,
+                    };
+                    let next = char::from(byte)
+                        .to_digit(16)
+                        .and_then(|digit| previous.checked_mul(16)?.checked_add(digit as usize));
+                    next.map_or(Self::Invalid, Self::Digits)
+                }
+                Self::Extension(_) | Self::Invalid => return,
+                Self::Whitespace(_) => Self::Invalid,
+            };
+        }
+    }
+
+    fn value(self) -> io::Result<usize> {
+        match self {
+            Self::Digits(size) | Self::Whitespace(size) | Self::Extension(size) => Ok(size),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk size")),
+        }
+    }
+}
+
+struct ChunkLine {
+    len: usize,
+    blank: bool,
+    ends_with_crlf: bool,
+}
+
+fn read_chunk_line<R: BufRead>(
+    reader: &mut R,
+    mut size: Option<&mut ChunkSize>,
+) -> io::Result<ChunkLine> {
+    let mut len = 0usize;
+    let mut blank = true;
+    let mut tail = [0; 2];
+    loop {
+        let buf = match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        let newline = buf.iter().position(|&byte| byte == b'\n');
+        let data = &buf[..newline.map_or(buf.len(), |index| index + 1)];
+        tail = match *data {
+            [] => break,
+            [byte] => [tail[1], byte],
+            [.., previous, last] => [previous, last],
+        };
+        if let Some(size) = size.as_deref_mut() {
+            size.push(data);
+        }
+        let count = data.len();
+        len = len.saturating_add(count);
+        blank &= data.iter().all(|byte| matches!(byte, b'\r' | b'\n'));
+        reader.consume(count);
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(ChunkLine {
+        len,
+        blank,
+        ends_with_crlf: tail == *b"\r\n",
+    })
+}
+
 fn read_chunked_body<R: BufRead>(reader: &mut R, budget: Option<u64>) -> io::Result<Vec<u8>> {
     let mut reader = reader.take(budget.unwrap_or(u64::MAX));
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if budget.is_some() && !size_line.ends_with("\r\n") {
+        let mut size = ChunkSize::default();
+        let size_line = read_chunk_line(&mut reader, Some(&mut size))?;
+        if budget.is_some() && !size_line.ends_with_crlf {
             return Err(incomplete_chunked_response(reader.limit()));
         }
-        if n == 0 {
+        if size_line.len == 0 {
             break;
         }
-        let hex = size_line
-            .trim_end_matches(['\r', '\n'])
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let chunk_size = usize::from_str_radix(hex, 16)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
+        let chunk_size = size.value()?;
         if chunk_size == 0 {
-            // Drain trailing headers until empty line.
             loop {
-                let mut trailer = String::new();
-                let n = reader.read_line(&mut trailer)?;
-                if budget.is_some() && !trailer.ends_with("\r\n") {
+                let trailer = read_chunk_line(&mut reader, None)?;
+                if budget.is_some() && !trailer.ends_with_crlf {
                     return Err(incomplete_chunked_response(reader.limit()));
                 }
-                if n == 0 {
-                    break;
-                }
-                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                if trailer.blank {
                     break;
                 }
             }
             break;
         }
         if out.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "chunked body too large",
             ));
         }
@@ -681,9 +819,8 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, budget: Option<u64>) -> io::Res
         let start = out.len();
         out.resize(start + chunk_size, 0);
         reader.read_exact(&mut out[start..])?;
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf)?;
-        if budget.is_some() && crlf != "\r\n" {
+        let crlf = read_chunk_line(&mut reader, None)?;
+        if budget.is_some() && !(crlf.len == 2 && crlf.ends_with_crlf) {
             return Err(incomplete_chunked_response(reader.limit()));
         }
     }
@@ -876,6 +1013,7 @@ pub(super) fn exchange(
     send_headers: Option<&str>,
     body: &[u8],
     trust: Option<Tls13TrustStore>,
+    cancellation: Option<&UpgradeCancellation>,
 ) -> Result<HttpExchange, (u32, String)> {
     let https_budget = trust.as_ref().map(|_| MAX_BODY_BYTES as u64);
     let default_port = if trust.is_some() {
@@ -899,7 +1037,7 @@ pub(super) fn exchange(
         request.server_port,
         &request.metadata.timeouts,
         trust,
-        websocket_upgrade,
+        cancellation,
     )
     .map_err(map_error)?;
     transport.write_all(&wire).map_err(map_error)?;
