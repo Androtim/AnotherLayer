@@ -2,7 +2,9 @@
 //! Includes session, connection and request handles, option and header APIs,
 //! response and body I/O (including `WinHttpWriteData`), proxy queries and
 //! URL helpers (`WinHttpCrackUrl` and `WinHttpCreateUrl`).
-//! HTTPS requires explicit trust configuration.
+//! HTTPS and WebSocket over TLS require explicit trust configuration.
+//! Synchronous WebSocket calls use the codec's [frame](crate::websocket::MAX_FRAME_LEN)
+//! and [message](crate::websocket::MAX_MESSAGE_LEN) size limits.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/
 
 use super::{
@@ -634,17 +636,23 @@ impl WinHttpState {
 
     fn fail_with<T>(&self, symbol: &str, code: u32, detail: String, ret: T) -> T {
         self.set_last_error(code);
-        self.record_call(symbol, detail, code);
+        self.record_call(symbol, detail, code, None);
         ret
     }
 
     fn succeed_with<T>(&self, symbol: &str, detail: String, ret: T) -> T {
         self.set_last_error(ERROR_SUCCESS);
-        self.record_call(symbol, detail, ERROR_SUCCESS);
+        self.record_call(symbol, detail, ERROR_SUCCESS, None);
         ret
     }
 
-    fn record_call(&self, symbol: &str, detail: String, error: u32) {
+    fn record_call(
+        &self,
+        symbol: &str,
+        detail: String,
+        error: u32,
+        protocol_failure: Option<&'static str>,
+    ) {
         let attached = self
             .attached_recorder
             .read()
@@ -658,6 +666,12 @@ impl WinHttpState {
                 "error_code".to_owned(),
                 TelemetryValue::U64(u64::from(error)),
             );
+            if let Some(category) = protocol_failure {
+                fields.insert(
+                    "protocol_failure".to_owned(),
+                    TelemetryValue::Str(category.to_owned()),
+                );
+            }
             rec.emit_event(SubsystemDomain::Hle, "hle.winhttp", None, detail, fields);
         }
     }

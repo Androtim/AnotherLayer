@@ -175,9 +175,9 @@ impl WebSocket {
     ) -> Result<(Vec<u8>, u32), u32> {
         let socket = Self::new(transport, 0);
         let mut data = (Vec::new(), 0);
-        socket.receive(16, |bytes, kind| data = (bytes.to_vec(), kind))?;
+        socket.receive(16, &mut None, |bytes, kind| data = (bytes.to_vec(), kind))?;
         if finish {
-            socket.end(true, 1000, &[])?;
+            socket.end(true, 1000, &[], &mut None)?;
             assert_eq!(
                 lock(&socket.peer_close).as_ref().map(|close| close.code),
                 Some(1000)
@@ -269,14 +269,20 @@ impl WebSocket {
     }
 
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-7.1.7
-    fn report_protocol_failure(&self, error: ProtocolError, deadline: Option<Instant>) -> u32 {
+    fn report_protocol_failure(
+        &self,
+        error: ProtocolError,
+        deadline: Option<Instant>,
+        protocol_failure: &mut Option<&'static str>,
+    ) -> u32 {
+        let (code, category) = match error {
+            ProtocolError::InvalidUtf8 => (1007, "invalid_utf8"),
+            ProtocolError::Limit => (1009, "size_limit"),
+            _ => (1002, "invalid_frame"),
+        };
+        *protocol_failure = Some(category);
         if let Ok(mut sender) = try_direction(&self.sender) {
             if !sender.closed && self.phase.load(Ordering::Acquire) == OPEN {
-                let code = match error {
-                    ProtocolError::InvalidUtf8 => 1007,
-                    ProtocolError::Limit => 1009,
-                    _ => 1002,
-                };
                 if let Ok(wire) = sender.encoder.close(Some(code), &[]) {
                     sender.closed = true;
                     let slice = Instant::now() + READ_SLICE;
@@ -294,6 +300,7 @@ impl WebSocket {
         rx: &mut Receiver,
         phase: u32,
         deadline: Option<Instant>,
+        protocol_failure: &mut Option<&'static str>,
     ) -> Result<Option<PendingData>, u32> {
         loop {
             self.check_phase(phase, true)?;
@@ -305,7 +312,7 @@ impl WebSocket {
             let event = rx
                 .decoder
                 .consume(&mut input)
-                .map_err(|error| self.report_protocol_failure(error, deadline))?;
+                .map_err(|error| self.report_protocol_failure(error, deadline, protocol_failure))?;
             rx.offset = rx.wire.len() - input.len();
             match event {
                 Some(Frame::Data { kind, fin, payload }) => {
@@ -360,7 +367,12 @@ impl WebSocket {
     }
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketreceive
-    fn receive(&self, capacity: usize, deliver: impl FnOnce(&[u8], u32)) -> Result<(), u32> {
+    fn receive(
+        &self,
+        capacity: usize,
+        protocol_failure: &mut Option<&'static str>,
+        deliver: impl FnOnce(&[u8], u32),
+    ) -> Result<(), u32> {
         let mut rx = try_direction(&self.receiver)?;
         self.check_phase(OPEN, false)?;
         if lock(&self.peer_close).is_some() {
@@ -371,7 +383,7 @@ impl WebSocket {
                 .transport
                 .receive_timeout()
                 .map(|delay| Instant::now() + delay);
-            match self.next_data(&mut rx, OPEN, deadline) {
+            match self.next_data(&mut rx, OPEN, deadline, protocol_failure) {
                 Ok(data) => rx.pending = data,
                 Err(code) => {
                     if matches!(
@@ -416,7 +428,13 @@ impl WebSocket {
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketshutdown
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketclose
-    fn end(&self, close: bool, code: u16, reason: &[u8]) -> Result<(), u32> {
+    fn end(
+        &self,
+        close: bool,
+        code: u16,
+        reason: &[u8],
+        protocol_failure: &mut Option<&'static str>,
+    ) -> Result<(), u32> {
         let wire = Encoder::default()
             .close((code != NO_CLOSE_STATUS).then_some(code), reason)
             .map_err(encode_code)?;
@@ -447,7 +465,7 @@ impl WebSocket {
                     let mut rx =
                         lock_until(&self.receiver, deadline).map_err(|error| io_code(&error))?;
                     while lock(&self.peer_close).is_none() {
-                        self.next_data(&mut rx, CLOSING, deadline)?;
+                        self.next_data(&mut rx, CLOSING, deadline, protocol_failure)?;
                     }
                 }
                 self.check_phase(CLOSING, true)?;
@@ -510,17 +528,19 @@ impl WinHttpState {
         &self,
         symbol: &str,
         handle: usize,
-        perform: impl FnOnce(&WebSocket) -> Result<(), u32>,
+        perform: impl FnOnce(&WebSocket, &mut Option<&'static str>) -> Result<(), u32>,
     ) -> u32 {
+        let mut protocol_failure = None;
         let code = self
             .websocket(handle)
-            .and_then(|socket| perform(&socket))
+            .and_then(|socket| perform(&socket, &mut protocol_failure))
             .err()
             .unwrap_or(ERROR_SUCCESS);
         self.record_call(
             symbol,
             format!("{symbol}(socket=0x{handle:x}) -> {code}"),
             code,
+            protocol_failure.filter(|_| code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE),
         );
         code
     }
@@ -549,7 +569,7 @@ win64_abi_fn!(hle_complete_upgrade(request: usize, context: usize) -> usize {
 });
 
 win64_abi_fn!(hle_send(handle: usize, kind: u32, buffer: *const c_void, len: u32) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketSend", handle, |socket| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketSend", handle, |socket, _| {
         // SAFETY: The guest must supply the documented readable input buffer.
         socket.send(kind, unsafe { input_bytes(buffer, len, MAX_FRAME_LEN)? })
     })
@@ -558,14 +578,14 @@ win64_abi_fn!(hle_send(handle: usize, kind: u32, buffer: *const c_void, len: u32
 win64_abi_fn!(hle_receive(
     handle: usize, buffer: *mut c_void, capacity: u32, used: *mut u32, kind: *mut u32,
 ) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketReceive", handle, |socket| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketReceive", handle, |socket, protocol_failure| {
         if capacity == 0 || !valid_buffer(buffer, capacity as usize)
             || used.is_null() || !valid_buffer(used, size_of::<u32>())
             || kind.is_null() || !valid_buffer(kind, size_of::<u32>())
         {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        socket.receive(capacity as usize, |bytes, buffer_type| {
+        socket.receive(capacity as usize, protocol_failure, |bytes, buffer_type| {
             // SAFETY: The guest must supply the documented writable output ranges.
             unsafe {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.cast(), bytes.len());
@@ -577,16 +597,18 @@ win64_abi_fn!(hle_receive(
 });
 
 win64_abi_fn!(hle_shutdown(handle: usize, code: u16, reason: *const c_void, len: u32) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketShutdown", handle, |socket| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketShutdown", handle, |socket, protocol_failure| {
         // SAFETY: The guest must supply the documented readable input buffer.
-        socket.end(false, code, unsafe { input_bytes(reason, len, MAX_CLOSE_REASON)? })
+        let reason = unsafe { input_bytes(reason, len, MAX_CLOSE_REASON)? };
+        socket.end(false, code, reason, protocol_failure)
     })
 });
 
 win64_abi_fn!(hle_close(handle: usize, code: u16, reason: *const c_void, len: u32) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketClose", handle, |socket| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketClose", handle, |socket, protocol_failure| {
         // SAFETY: The guest must supply the documented readable input buffer.
-        socket.end(true, code, unsafe { input_bytes(reason, len, MAX_CLOSE_REASON)? })
+        let reason = unsafe { input_bytes(reason, len, MAX_CLOSE_REASON)? };
+        socket.end(true, code, reason, protocol_failure)
     })
 });
 
@@ -594,7 +616,7 @@ win64_abi_fn!(hle_close(handle: usize, code: u16, reason: *const c_void, len: u3
 win64_abi_fn!(hle_query_close_status(
     handle: usize, status: *mut u16, reason: *mut c_void, capacity: u32, used: *mut u32,
 ) -> u32 {
-    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketQueryCloseStatus", handle, |socket| {
+    default_os_ext().winhttp_ext.websocket_call("WinHttpWebSocketQueryCloseStatus", handle, |socket, _| {
         if status.is_null() || !valid_buffer(status, size_of::<u16>())
             || used.is_null() || !valid_buffer(used, size_of::<u32>())
             || !valid_buffer(reason, capacity as usize)

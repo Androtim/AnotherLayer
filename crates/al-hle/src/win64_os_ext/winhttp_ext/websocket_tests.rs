@@ -883,27 +883,43 @@ fn ws_releasing_request_before_complete_upgrade_aborts_transport() {
 
 #[test]
 fn ws_early_eof_and_invalid_server_reply_preserve_receive_outputs() {
+    const RECEIVE: &str = "WinHttpWebSocketReceive";
+    const CLOSE_CALL: &str = "WinHttpWebSocketClose";
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
+    let recorder = Arc::new(FlightRecorder::new(ProvenanceMetadata::new(
+        "winhttp-websocket-rejected-frame-test",
+        "AnotherLayer",
+        "dev",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    )));
+    state().attach_recorder(Arc::clone(&recorder));
+
+    let mut expected = Vec::new();
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-7.4.1
-    for (first_frame, error, close_payload) in [
-        (&b"\x82\x03\xFF"[..], CONNECTION_ERROR, None),
+    for (first_frame, error, close_payload, category) in [
         (
             &b"\xC1\x00"[..],
             INVALID_SERVER_RESPONSE,
             Some(&b"\x03\xEA"[..]),
+            Some("invalid_frame"),
         ),
         (
             &b"\x81\x01\xFF"[..],
             INVALID_SERVER_RESPONSE,
             Some(&b"\x03\xEF"[..]),
+            Some("invalid_utf8"),
         ),
         // A 64-bit length of 1 MiB + 1 exceeds the frame limit without a payload allocation.
         (
             &b"\x82\x7F\x00\x00\x00\x00\x00\x10\x00\x01"[..],
             INVALID_SERVER_RESPONSE,
             Some(&b"\x03\xF1"[..]),
+            Some("size_limit"),
         ),
+        (&b"\x82\x03\xFF"[..], CONNECTION_ERROR, None, None),
     ] {
         let server = peer(false, first_frame, move |mut wire| {
             if let Some(payload) = close_payload {
@@ -916,6 +932,58 @@ fn ws_early_eof_and_invalid_server_reply_preserve_receive_outputs() {
         server.finish();
         http.release(socket);
         assert_eq!(state().open_handle_count(), 0);
+        expected.push((RECEIVE, socket, error, category));
+    }
+
+    let server = peer(false, b"", |mut wire| {
+        wire.expect_frame(0x88, b"\x03\xE8private reason");
+        wire.send(b"\xC1\x00");
+        wire.eof();
+    });
+    let socket = upgrade(http, ws, server.address.port(), false);
+    assert_eq!(
+        ws.end(socket, NORMAL_CLOSURE, b"private reason", false),
+        INVALID_SERVER_RESPONSE
+    );
+    server.finish();
+    http.release(socket);
+    assert_eq!(state().open_handle_count(), 0);
+    expected.push((
+        CLOSE_CALL,
+        socket,
+        INVALID_SERVER_RESPONSE,
+        Some("invalid_frame"),
+    ));
+
+    let events = recorder.events();
+    let actual: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "hle.winhttp"
+                && matches!(
+                    event.fields.get("symbol"),
+                    Some(TelemetryValue::Str(symbol)) if matches!(symbol.as_str(), RECEIVE | CLOSE_CALL)
+                )
+        })
+        .collect();
+    assert_eq!(actual.len(), expected.len());
+    for (event, (symbol, socket, code, category)) in actual.into_iter().zip(expected) {
+        assert_eq!(
+            event.message,
+            format!("{symbol}(socket=0x{socket:x}) -> {code}")
+        );
+        let mut fields = BTreeMap::from([
+            ("symbol".to_owned(), TelemetryValue::Str(symbol.to_owned())),
+            ("error_code".to_owned(), TelemetryValue::U64(code.into())),
+        ]);
+        if let Some(category) = category {
+            fields.insert(
+                "protocol_failure".to_owned(),
+                TelemetryValue::Str(category.to_owned()),
+            );
+        }
+        // Only fixed metadata is allowed. No message bytes, headers or close reasons.
+        assert_eq!(event.fields, fields);
     }
 }
 
