@@ -2,7 +2,8 @@
 //! and Vulkan `VkPipelineCache` integration.
 
 use super::descriptors::{
-    extract_storage_image_kinds_into, validate_spirv_declared_bindings, CompiledPsoSetLayout,
+    extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
+    validate_spirv_declared_bindings, CompiledPsoSetLayout, DescriptorArrayLen,
     StorageImageScalarKind,
 };
 use super::ffi::{
@@ -882,8 +883,14 @@ impl D3d12VkExecutor {
             return Ok(());
         }
         validate_spirv_declared_bindings("cs", spec.id, &spec.cs_spirv, &spec.bindings)?;
-        let mut layout =
-            self.build_layout_for_bindings(&spec.bindings, VK_SHADER_STAGE_COMPUTE_BIT)?;
+        let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        extract_descriptor_array_counts_into(&spec.cs_spirv, &mut array_counts);
+        let mut layout = self.build_layout_for_bindings_with_arrays(
+            &spec.bindings,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            true,
+            &array_counts,
+        )?;
         let mut storage_kinds = BTreeMap::new();
         extract_storage_image_kinds_into(&spec.cs_spirv, &mut storage_kinds);
         layout.storage_image_kinds = Arc::new(storage_kinds);
@@ -1058,7 +1065,33 @@ impl D3d12VkExecutor {
         } else {
             VK_SHADER_STAGE_ALL_GRAPHICS
         };
-        let mut layout = self.build_layout_for_bindings(&spec.bindings, stage_flags)?;
+        let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        if let Some(ms_words) = &spec.ms_spirv {
+            extract_descriptor_array_counts_into(ms_words, &mut array_counts);
+        } else {
+            extract_descriptor_array_counts_into(&spec.vs_spirv, &mut array_counts);
+        }
+        if let Some(hs_words) = &ext.hull_spirv {
+            extract_descriptor_array_counts_into(hs_words, &mut array_counts);
+        }
+        if let Some(ds_words) = &ext.domain_spirv {
+            extract_descriptor_array_counts_into(ds_words, &mut array_counts);
+        }
+        if let Some(as_words) = &spec.as_spirv {
+            extract_descriptor_array_counts_into(as_words, &mut array_counts);
+        }
+        if let Some(gs_words) = &spec.gs_spirv {
+            extract_descriptor_array_counts_into(gs_words, &mut array_counts);
+        }
+        if let Some(ps_words) = &spec.ps_spirv {
+            extract_descriptor_array_counts_into(ps_words, &mut array_counts);
+        }
+        let mut layout = self.build_layout_for_bindings_with_arrays(
+            &spec.bindings,
+            stage_flags,
+            true,
+            &array_counts,
+        )?;
         let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
         if let Some(ms_words) = &spec.ms_spirv {
             extract_storage_image_kinds_into(ms_words, &mut storage_kinds);

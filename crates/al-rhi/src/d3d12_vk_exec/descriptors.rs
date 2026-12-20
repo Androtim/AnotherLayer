@@ -242,6 +242,138 @@ pub fn extract_storage_image_kinds_into(
     }
 }
 
+/// Descriptor array length declared on a Set 0 SPIR-V resource variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[doc(hidden)]
+pub enum DescriptorArrayLen {
+    Fixed(u32),
+    Runtime,
+}
+
+impl DescriptorArrayLen {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Runtime, _) | (_, Self::Runtime) => Self::Runtime,
+            (Self::Fixed(a), Self::Fixed(b)) => Self::Fixed(a.max(b)),
+        }
+    }
+}
+
+/// Scans a SPIR-V module for Set 0 descriptor array variables (`OpTypeArray` or
+/// `OpTypeRuntimeArray` directly pointed to by a `UniformConstant`, `Uniform`, or
+/// `StorageBuffer` `OpVariable`) and records each logical binding's array length.
+///
+/// Crucially, this only unwraps the variable's outer `OpTypePointer` once, so an ordinary
+/// `StructuredBuffer` whose block struct contains an `OpTypeRuntimeArray` is NOT mistaken for
+/// a descriptor array.
+#[doc(hidden)]
+pub fn extract_descriptor_array_counts_into(
+    spirv: &[u32],
+    out: &mut BTreeMap<u32, DescriptorArrayLen>,
+) {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return;
+    }
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut int_widths: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut const_ints: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut fixed_arrays: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut runtime_arrays: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut ptr_pointee: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vars: Vec<(u32, u32, u32)> = Vec::new();
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > spirv.len() - idx {
+            break;
+        }
+        match op {
+            71 if wc >= 4 => {
+                let target = spirv[idx + 1];
+                let dec = spirv[idx + 2];
+                if dec == 33 {
+                    bindings.insert(target, spirv[idx + 3]);
+                } else if dec == 34 {
+                    dsets.insert(target, spirv[idx + 3]);
+                }
+            }
+            21 if wc >= 4 => {
+                // OpTypeInt: result, width, signedness
+                int_widths.insert(spirv[idx + 1], spirv[idx + 2]);
+            }
+            43 if wc >= 4 => {
+                // OpConstant: result_type, result, value...
+                if let Some(&width) = int_widths.get(&spirv[idx + 1]) {
+                    let val = if width <= 32 {
+                        spirv[idx + 3]
+                    } else if width == 64 && wc >= 5 {
+                        let lo = u64::from(spirv[idx + 3]);
+                        let hi = u64::from(spirv[idx + 4]);
+                        lo.saturating_add(hi << 32).min(u32::MAX as u64) as u32
+                    } else {
+                        0
+                    };
+                    if val > 0 {
+                        const_ints.insert(spirv[idx + 2], val);
+                    }
+                }
+            }
+            28 if wc >= 4 => {
+                // OpTypeArray: result, element_type, length_const_id
+                fixed_arrays.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            29 if wc >= 3 => {
+                // OpTypeRuntimeArray: result, element_type
+                runtime_arrays.insert(spirv[idx + 1]);
+            }
+            32 if wc >= 4 => {
+                // OpTypePointer: result, storage_class, pointee_type
+                ptr_pointee.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            59 if wc >= 4 => {
+                // OpVariable: result_type, result, storage_class
+                vars.push((spirv[idx + 2], spirv[idx + 1], spirv[idx + 3]));
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    for (var_id, ptr_ty_id, storage_class) in vars {
+        // UniformConstant (0), Uniform (2), StorageBuffer (12)
+        if !matches!(storage_class, 0 | 2 | 12) {
+            continue;
+        }
+        if dsets.get(&var_id).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let Some(&binding) = bindings.get(&var_id) else {
+            continue;
+        };
+        let Some(&val_ty) = ptr_pointee.get(&ptr_ty_id) else {
+            continue;
+        };
+        let detected = if runtime_arrays.contains(&val_ty) {
+            Some(DescriptorArrayLen::Runtime)
+        } else if let Some(&len_id) = fixed_arrays.get(&val_ty) {
+            const_ints
+                .get(&len_id)
+                .copied()
+                .filter(|&n| n > 0)
+                .map(DescriptorArrayLen::Fixed)
+        } else {
+            None
+        };
+        if let Some(len) = detected {
+            out.entry(binding)
+                .and_modify(|cur| *cur = cur.merge(len))
+                .or_insert(len);
+        }
+    }
+}
+
 /// Validates that every descriptor `OpVariable` (`UniformConstant`, `Uniform`, `StorageBuffer`)
 /// with a `Binding` decoration in `spirv` is declared in Set 0 of `declared_bindings`.
 /// Returning `InvalidInput` here prevents Vulkan drivers (including Mesa Lavapipe) from reading
@@ -365,6 +497,8 @@ pub(super) struct CompiledPsoSetLayout {
     pub binding_remap: BTreeMap<u32, u32>,
     /// Expected scalar element kind for each `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` logical binding.
     pub storage_image_kinds: Arc<BTreeMap<u32, StorageImageScalarKind>>,
+    /// Declared descriptor array lengths (`count > 1`) keyed by logical SPIR-V binding.
+    pub binding_counts: Arc<BTreeMap<u32, u32>>,
 }
 
 #[repr(C)]
@@ -1124,76 +1258,136 @@ impl D3d12VkExecutor {
         Ok(handle)
     }
 
+    #[cfg(test)]
     pub(super) fn build_layout_for_bindings(
         &self,
         bindings: &[D3d12ExecShaderBindingSpec],
         default_stages: u32,
     ) -> Result<CompiledPsoSetLayout, AlError> {
-        self.build_layout_for_bindings_opt(bindings, default_stages, true)
+        let empty = BTreeMap::new();
+        self.build_layout_for_bindings_with_arrays(bindings, default_stages, true, &empty)
     }
 
-    pub(super) fn build_layout_for_bindings_opt(
+    pub(super) fn build_layout_for_bindings_with_arrays(
         &self,
         bindings: &[D3d12ExecShaderBindingSpec],
         default_stages: u32,
         allow_push_descriptor: bool,
+        array_counts: &BTreeMap<u32, DescriptorArrayLen>,
     ) -> Result<CompiledPsoSetLayout, AlError> {
         let mut seen: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
         let mut any_bindless = false;
+        let mut any_array = false;
         let allow_bindless = self.vk_dev.adapter_info().capabilities.descriptor_indexing;
         for b in bindings {
+            let spv_arr_len = array_counts.get(&b.spirv_binding).copied();
+            let resolve_scalar_or_array = |base_count: u32| -> (u32, bool) {
+                match spv_arr_len {
+                    Some(DescriptorArrayLen::Runtime) => (
+                        if allow_bindless {
+                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
+                        } else {
+                            1
+                        },
+                        true,
+                    ),
+                    Some(DescriptorArrayLen::Fixed(n)) if n > 1 => {
+                        (n.min(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY), true)
+                    }
+                    _ => (base_count, base_count > 1),
+                }
+            };
             let (vk_ty, count) = match b.kind {
-                0 => (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1),
-                1 => (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1),
-                2 | 4 | 9 => (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1),
-                3 => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
+                0 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, c)
+                }
+                1 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c)
+                }
+                2 | 4 | 9 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, c)
+                }
+                3 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_SAMPLER, c)
+                }
                 10 if is_bindless_storage_image_spec(b) => {
                     any_bindless = true;
-                    (
-                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                        if allow_bindless {
-                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
-                        } else {
-                            1
-                        },
-                    )
+                    let c = match spv_arr_len {
+                        Some(DescriptorArrayLen::Fixed(n)) if n > 1 => {
+                            n.min(BINDLESS_DESCRIPTOR_ARRAY_CAPACITY)
+                        }
+                        _ if allow_bindless => BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+                        _ => 1,
+                    };
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c)
                 }
-                10 => (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1),
+                10 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, c)
+                }
                 11 => (VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1),
-                12 => (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1),
-                13 => (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1),
+                12 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, c)
+                }
+                13 => {
+                    let (c, is_arr) = resolve_scalar_or_array(1);
+                    any_bindless |= is_arr;
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, c)
+                }
                 5 | 8 => {
                     any_bindless = true;
-                    (
-                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                        if allow_bindless {
-                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
-                        } else {
-                            1
-                        },
-                    )
+                    let c = match spv_arr_len {
+                        Some(DescriptorArrayLen::Fixed(n)) => {
+                            n.clamp(1, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY)
+                        }
+                        _ if allow_bindless => BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+                        _ => 1,
+                    };
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, c)
                 }
                 6 => {
                     any_bindless = true;
-                    (
-                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        if allow_bindless {
-                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
-                        } else {
-                            1
-                        },
-                    )
+                    let c = match spv_arr_len {
+                        Some(DescriptorArrayLen::Fixed(n)) => {
+                            n.clamp(1, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY)
+                        }
+                        _ if allow_bindless => BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+                        _ => 1,
+                    };
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, c)
                 }
                 7 => {
                     any_bindless = true;
-                    (
-                        VK_DESCRIPTOR_TYPE_SAMPLER,
-                        if allow_bindless {
-                            BINDLESS_DESCRIPTOR_ARRAY_CAPACITY
-                        } else {
-                            1
-                        },
-                    )
+                    let c = match spv_arr_len {
+                        Some(DescriptorArrayLen::Fixed(n)) => {
+                            n.clamp(1, BINDLESS_DESCRIPTOR_ARRAY_CAPACITY)
+                        }
+                        _ if allow_bindless => BINDLESS_DESCRIPTOR_ARRAY_CAPACITY,
+                        _ => 1,
+                    };
+                    any_array |= c > 1;
+                    (VK_DESCRIPTOR_TYPE_SAMPLER, c)
                 }
                 _ => (VK_DESCRIPTOR_TYPE_SAMPLER, 1),
             };
@@ -1245,6 +1439,7 @@ impl D3d12VkExecutor {
             .fold(0u32, u32::saturating_add);
         let uses_push_descriptor = allow_push_descriptor
             && !any_bindless
+            && !any_array
             && !has_binding_flags
             && total_descriptors > 0
             && total_descriptors <= 32
@@ -1368,6 +1563,10 @@ impl D3d12VkExecutor {
                 }
             }
         }
+        let binding_counts: BTreeMap<u32, u32> = seen
+            .iter()
+            .filter_map(|(&b, &(_, _, count))| (count > 1).then_some((b, count)))
+            .collect();
         let binding_defs: Arc<[(u32, u32, u32)]> = seen
             .into_iter()
             .map(|(b, (ty, _, _))| {
@@ -1385,6 +1584,7 @@ impl D3d12VkExecutor {
             uses_push_descriptor,
             binding_remap,
             storage_image_kinds: Arc::new(BTreeMap::new()),
+            binding_counts: Arc::new(binding_counts),
         })
     }
 
@@ -1542,6 +1742,7 @@ impl D3d12VkExecutor {
         set_layout: VkDescriptorSetLayout,
         binding_defs: &[(u32, u32, u32)],
         storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
+        binding_counts: Option<&BTreeMap<u32, u32>>,
         uses_push_descriptor: bool,
         provided: &'cmd [D3d12ExecBoundSlot],
         scratch: &mut DescriptorWriteScratch,
@@ -1565,6 +1766,7 @@ impl D3d12VkExecutor {
                     binding_defs,
                     provided,
                     storage_image_kinds,
+                    binding_counts,
                 )?;
                 build_writes_from_scratch(scratch, VK_NULL_HANDLE);
                 if !scratch.writes.is_empty() {
@@ -1594,6 +1796,7 @@ impl D3d12VkExecutor {
             binding_defs,
             provided,
             storage_image_kinds,
+            binding_counts,
             scratch,
             Some(dset_cache),
         )?;
@@ -1627,6 +1830,7 @@ impl D3d12VkExecutor {
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
         storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
+        binding_counts: Option<&BTreeMap<u32, u32>>,
         scratch: &mut DescriptorWriteScratch,
         dset_cache: Option<&mut BatchDsetCache>,
     ) -> Result<VkDescriptorSet, AlError> {
@@ -1638,6 +1842,7 @@ impl D3d12VkExecutor {
             binding_defs,
             provided,
             storage_image_kinds,
+            binding_counts,
         )?;
         if let Some(cache) = &dset_cache {
             if let Some(cached) = cache.lookup(set_layout, &scratch.infos) {
@@ -1737,6 +1942,7 @@ impl D3d12VkExecutor {
         binding_defs: &[(u32, u32, u32)],
         provided: &[D3d12ExecBoundSlot],
         storage_image_kinds: Option<&BTreeMap<u32, StorageImageScalarKind>>,
+        binding_counts: Option<&BTreeMap<u32, u32>>,
     ) -> Result<(), AlError> {
         type InfoKind = ResolvedDescInfo;
         let infos = &mut scratch.infos;
@@ -1812,14 +2018,17 @@ impl D3d12VkExecutor {
                     }
                 } else {
                     let caps = &self.vk_dev.adapter_info().capabilities;
-                    let max_arr_idx = if caps.descriptor_indexing
-                        && caps.partially_bound
-                        && caps.runtime_descriptor_array
-                    {
-                        BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1
-                    } else {
-                        0
-                    };
+                    let max_arr_idx =
+                        match binding_counts.and_then(|m| m.get(&logical_binding).copied()) {
+                            Some(c) => c.saturating_sub(1),
+                            None if caps.descriptor_indexing
+                                && caps.partially_bound
+                                && caps.runtime_descriptor_array =>
+                            {
+                                BINDLESS_DESCRIPTOR_ARRAY_CAPACITY - 1
+                            }
+                            None => 0,
+                        };
                     for (arr_idx, sub) in entries {
                         let dst_idx = (*arr_idx).min(max_arr_idx);
                         match (vk_ty, sub) {
@@ -2638,5 +2847,58 @@ mod tests {
         assert_eq!(aniso, 1.0);
         assert_eq!(mn.to_bits(), 0.0f32.to_bits());
         assert_eq!(mx, 3.0);
+    }
+
+    #[test]
+    fn extract_descriptor_array_counts_distinguishes_arrays_from_ssbo_blocks() {
+        use super::{extract_descriptor_array_counts_into, DescriptorArrayLen};
+        use std::collections::BTreeMap;
+
+        fn push(out: &mut Vec<u32>, op: u16, ops: &[u32]) {
+            out.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+            out.extend_from_slice(ops);
+        }
+
+        let mut spv = vec![0x0723_0203, 0x0001_0500, 0, 64, 0];
+        // Binding 16: StructuredBuffer array[3] (OpTypePointer(StorageBuffer, OpTypeArray(block, 3)))
+        // Binding 17: Scalar StructuredBuffer (OpTypePointer(StorageBuffer, block)) -> must NOT appear
+        // Binding 64: StorageImage array[2]
+        // Binding 82: Runtime sampler array
+        push(&mut spv, 71, &[40, 34, 0]);
+        push(&mut spv, 71, &[40, 33, 16]);
+        push(&mut spv, 71, &[41, 34, 0]);
+        push(&mut spv, 71, &[41, 33, 17]);
+        push(&mut spv, 71, &[42, 34, 0]);
+        push(&mut spv, 71, &[42, 33, 64]);
+        push(&mut spv, 71, &[43, 34, 0]);
+        push(&mut spv, 71, &[43, 33, 82]);
+        // Types
+        push(&mut spv, 21, &[1, 32, 0]); // u32
+        push(&mut spv, 43, &[1, 2, 3]); // const 3
+        push(&mut spv, 43, &[1, 3, 2]); // const 2
+        push(&mut spv, 29, &[4, 1]); // u32[]
+        push(&mut spv, 30, &[5, 4]); // block struct { u32[] }
+        push(&mut spv, 28, &[6, 5, 2]); // block[3]
+        push(&mut spv, 32, &[7, 12, 6]); // ptr StorageBuffer block[3]
+        push(&mut spv, 32, &[8, 12, 5]); // ptr StorageBuffer block
+        push(&mut spv, 22, &[9, 32]); // f32
+        push(&mut spv, 25, &[10, 9, 1, 0, 0, 0, 2, 0]); // storage image 2D
+        push(&mut spv, 28, &[11, 10, 3]); // image[2]
+        push(&mut spv, 32, &[12, 0, 11]); // ptr UniformConstant image[2]
+        push(&mut spv, 26, &[13]); // sampler
+        push(&mut spv, 29, &[14, 13]); // sampler[]
+        push(&mut spv, 32, &[15, 0, 14]); // ptr UniformConstant sampler[]
+                                          // Variables
+        push(&mut spv, 59, &[7, 40, 12]);
+        push(&mut spv, 59, &[8, 41, 12]);
+        push(&mut spv, 59, &[12, 42, 0]);
+        push(&mut spv, 59, &[15, 43, 0]);
+
+        let mut counts = BTreeMap::new();
+        extract_descriptor_array_counts_into(&spv, &mut counts);
+        assert_eq!(counts.get(&16), Some(&DescriptorArrayLen::Fixed(3)));
+        assert_eq!(counts.get(&17), None);
+        assert_eq!(counts.get(&64), Some(&DescriptorArrayLen::Fixed(2)));
+        assert_eq!(counts.get(&82), Some(&DescriptorArrayLen::Runtime));
     }
 }

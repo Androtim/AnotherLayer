@@ -1,0 +1,91 @@
+{
+  "entry": 361,
+  "milestone": "M12 / RHI Hardware Verification",
+  "title": "Add live Vulkan GPU E2E tests for Entry #359 HLSL indexed resource arrays and NonUniformResourceIndex, and fix SPIR-V descriptor array sizing and push-descriptor handling in D3d12VkExecutor across RTX 4060 Ti and Mesa Lavapipe",
+  "branch": "entry361-rhi-indexed-resource-arrays-gpu-e2e",
+  "base_commit": "4da22ce",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry361_rhi_indexed_resource_arrays_gpu_e2e.json"
+  ],
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry361_indexed_resource_arrays_gpu_e2e.rs",
+    "shader_pipeline": "Pure-Rust HLSL (vs_5_0/ps_5_0/cs_5_0) -> compile_hlsl_to_dxbc -> compile_dxbc_to_spirv -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv -> D3d12VkExecutor live draw/dispatch + readback",
+    "rhi_bugs_found": [
+      {
+        "file": "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs, pipelines.rs, submit.rs, rt.rs",
+        "area": "VkDescriptorSetLayoutBinding::descriptor_count, push descriptors, and dst_array_element clamping for SPIR-V OpTypeArray descriptor arrays",
+        "issue": "Entry #359 lowers dynamically indexed StructuredBuffer<T>[N], RWStructuredBuffer<T>[N], and RWTexture2D<T>[N] to SPIR-V OpTypeArray descriptor arrays while emitting scalar DxbcBindingKind metadata (StructuredSrv=2, StructuredUav=4, StorageImage=10). build_layout_for_bindings_opt sized descriptor_count strictly from DxbcBindingKind (defaulting 2, 4, and 10 to 1), left uses_push_descriptor=true for small array layouts, and bloated fixed-size TextureSrvArray (kind=8) bindings to BINDLESS_DESCRIPTOR_ARRAY_CAPACITY. On RTX 4060 Ti, entry361_compute_structured_buffer_arrays_gpu_e2e silently dropped dst_bufs[1] writes (read back 0 instead of 44573). resolve_descriptor_infos_into_scratch also clamped dst_array_element using caps.runtime_descriptor_array instead of each binding's actual declared descriptor_count.",
+        "fix": "Added DescriptorArrayLen and extract_descriptor_array_counts_into in descriptors.rs (unwrapping the variable outer OpTypePointer exactly once so ordinary StructuredBuffer structs containing an OpTypeRuntimeArray are never treated as descriptor arrays). Wired SPIR-V array extraction into ensure_compute_pso, ensure_graphics_pso (pipelines.rs), and RT pipeline creation (rt.rs) via build_layout_for_bindings_with_arrays. Fixed-size OpTypeArray bindings now receive their exact descriptor_count (clamped to BINDLESS_DESCRIPTOR_ARRAY_CAPACITY), Runtime arrays retain BINDLESS_DESCRIPTOR_ARRAY_CAPACITY, push descriptors are disabled when any binding is an array, and CompiledPsoSetLayout::binding_counts is threaded through submit.rs, rt.rs, and descriptors.rs so dst_array_element is clamped strictly to declared_count - 1. Removed unused build_layout_for_bindings_opt and gated build_layout_for_bindings behind #[cfg(test)]. Added unit test extract_descriptor_array_counts_distinguishes_arrays_from_ssbo_blocks."
+      }
+    ],
+    "coverage": [
+      "CactusViewer PSMain-style Texture2D<float4> textures[4] : register(t1) + SamplerState samplers[2] : register(s0) drawn live to an RGBA8_UNORM render target with constant indexing (textures[0..3]) verifying all 4 distinct 2x2 split texture colors and both sampler modes (point vs linear).",
+      "Dynamic NonUniformResourceIndex(col) texture and NonUniformResourceIndex(sidx) sampler array indexing mixed with constant textures[0] and textures[2] rows in the same pixel shader, verifying all 4 distinct textures and both point and linear sampling modes.",
+      "Compute shader with StructuredBuffer<uint> src_bufs[3] : register(t0) and RWStructuredBuffer<uint> dst_bufs[2] : register(u0) using constant (src_bufs[0], src_bufs[2]) and lane-divergent NonUniformResourceIndex(tid % 3) / NonUniformResourceIndex(tid & 1) indexing with full per-element readback verification.",
+      "Compute shader with RWTexture2D<float4> uav_imgs[2] : register(u0) using lane-divergent NonUniformResourceIndex((dtid.x + dtid.y) & 1) indexed writes across both target textures with full per-texel CopyTextureToBuffer readback verification.",
+      "Cross-pass compute RWTexture2D<float4> uav_imgs[2] write followed by graphics Texture2D<float4> textures[4] NonUniformResourceIndex sample verifying UAV-to-SRV layout transitions across DescriptorArray elements."
+    ],
+    "hardware_observations": [
+      "Before the fix on RTX 4060 Ti, 4/5 new E2E tests passed and entry361_compute_structured_buffer_arrays_gpu_e2e failed with 'sbuf secondary mismatch tid=0 d_idx=0: left: 0, right: 44573' because dst_bufs[1] was pushed past descriptor_count=1.",
+      "Note on SamplerState arrays: al-shader emits BindlessSamplerArray (kind=7, spirv_binding=82, OpTypeRuntimeArray) whenever SamplerState samplers[N] is declared, even when only constant indices are used.",
+      "After the fix, both NVIDIA GeForce RTX 4060 Ti and Mesa Lavapipe (llvmpipe LLVM 21.1.8, 256 bits) passed 5/5 strict assertions identically with zero driver carve-outs."
+    ],
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "capabilities": {
+        "descriptor_indexing": true,
+        "partially_bound": true,
+        "update_after_bind": true,
+        "runtime_descriptor_array": true
+      },
+      "results": {
+        "entry361_cactusviewer_psmain_const_tex_sampler_arrays_gpu_e2e": "PASS",
+        "entry361_dynamic_nonuniform_tex_sampler_arrays_gpu_e2e": "PASS",
+        "entry361_compute_structured_buffer_arrays_gpu_e2e": "PASS",
+        "entry361_compute_rwtexture2d_array_gpu_e2e": "PASS",
+        "entry361_cross_pass_uav_array_to_srv_array_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.71
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "capabilities": {
+        "descriptor_indexing": true,
+        "partially_bound": true,
+        "update_after_bind": true,
+        "runtime_descriptor_array": true
+      },
+      "results": {
+        "entry361_cactusviewer_psmain_const_tex_sampler_arrays_gpu_e2e": "PASS",
+        "entry361_dynamic_nonuniform_tex_sampler_arrays_gpu_e2e": "PASS",
+        "entry361_compute_structured_buffer_arrays_gpu_e2e": "PASS",
+        "entry361_compute_rwtexture2d_array_gpu_e2e": "PASS",
+        "entry361_cross_pass_uav_array_to_srv_array_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.16
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 33,
+      "passed": 424,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry361_test": {
+      "passed": 5,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo test -p al-rhi --no-fail-fast",
+      "wsl cargo test -p al-rhi --test entry361_indexed_resource_arrays_gpu_e2e -- --nocapture"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry361_rhi_indexed_resource_arrays_gpu_e2e.json only)."
+  }
+}

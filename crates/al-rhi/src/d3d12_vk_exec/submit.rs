@@ -4829,26 +4829,40 @@ impl D3d12VkExecutor {
                                 pipe_layout,
                                 bindings,
                             );
-                        let (pso_db, pso_slope_db, pso_uses_depth_bounds, gfx_storage_kinds) =
-                            match self.gfx_pso_data.get(pso_id) {
-                                Some(d) => {
-                                    let kinds = if !desc_hit
-                                        && !binding_defs.is_empty()
-                                        && !d.layout.storage_image_kinds.is_empty()
-                                    {
-                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
-                                    } else {
-                                        None
-                                    };
-                                    (
-                                        d.spec.depth_bias as f32,
-                                        d.spec.slope_scaled_depth_bias,
-                                        d.spec.depth_bounds_test_enable,
-                                        kinds,
-                                    )
-                                }
-                                None => (0.0, 0.0, false, None),
-                            };
+                        let (
+                            pso_db,
+                            pso_slope_db,
+                            pso_uses_depth_bounds,
+                            gfx_storage_kinds,
+                            gfx_binding_counts,
+                        ) = match self.gfx_pso_data.get(pso_id) {
+                            Some(d) => {
+                                let kinds = if !desc_hit
+                                    && !binding_defs.is_empty()
+                                    && !d.layout.storage_image_kinds.is_empty()
+                                {
+                                    Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
+                                } else {
+                                    None
+                                };
+                                let counts = if !desc_hit
+                                    && !binding_defs.is_empty()
+                                    && !d.layout.binding_counts.is_empty()
+                                {
+                                    Some(std::sync::Arc::clone(&d.layout.binding_counts))
+                                } else {
+                                    None
+                                };
+                                (
+                                    d.spec.depth_bias as f32,
+                                    d.spec.slope_scaled_depth_bias,
+                                    d.spec.depth_bounds_test_enable,
+                                    kinds,
+                                    counts,
+                                )
+                            }
+                            None => (0.0, 0.0, false, None, None),
+                        };
                         let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                         let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                             raw_bias.0,
@@ -4942,6 +4956,7 @@ impl D3d12VkExecutor {
                             set_layout,
                             &binding_defs,
                             gfx_storage_kinds.as_deref(),
+                            gfx_binding_counts.as_deref(),
                             uses_push_descriptor,
                             bindings,
                             &mut desc_scratch,
@@ -5905,28 +5920,40 @@ impl D3d12VkExecutor {
                                     pipe_layout,
                                     bindings,
                                 );
-                            let (pso_db, pso_slope_db, pso_uses_depth_bounds, gfx_storage_kinds) =
-                                match self.gfx_pso_data.get(pso_id) {
-                                    Some(d) => {
-                                        let kinds = if !sec_desc_hit
-                                            && !binding_defs.is_empty()
-                                            && !d.layout.storage_image_kinds.is_empty()
-                                        {
-                                            Some(std::sync::Arc::clone(
-                                                &d.layout.storage_image_kinds,
-                                            ))
-                                        } else {
-                                            None
-                                        };
-                                        (
-                                            d.spec.depth_bias as f32,
-                                            d.spec.slope_scaled_depth_bias,
-                                            d.spec.depth_bounds_test_enable,
-                                            kinds,
-                                        )
-                                    }
-                                    None => (0.0, 0.0, false, None),
-                                };
+                            let (
+                                pso_db,
+                                pso_slope_db,
+                                pso_uses_depth_bounds,
+                                gfx_storage_kinds,
+                                gfx_binding_counts,
+                            ) = match self.gfx_pso_data.get(pso_id) {
+                                Some(d) => {
+                                    let kinds = if !sec_desc_hit
+                                        && !binding_defs.is_empty()
+                                        && !d.layout.storage_image_kinds.is_empty()
+                                    {
+                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
+                                    } else {
+                                        None
+                                    };
+                                    let counts = if !sec_desc_hit
+                                        && !binding_defs.is_empty()
+                                        && !d.layout.binding_counts.is_empty()
+                                    {
+                                        Some(std::sync::Arc::clone(&d.layout.binding_counts))
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        d.spec.depth_bias as f32,
+                                        d.spec.slope_scaled_depth_bias,
+                                        d.spec.depth_bounds_test_enable,
+                                        kinds,
+                                        counts,
+                                    )
+                                }
+                                None => (0.0, 0.0, false, None, None),
+                            };
                             let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                             let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
                                 raw_bias.0,
@@ -6019,6 +6046,7 @@ impl D3d12VkExecutor {
                                 set_layout,
                                 &binding_defs,
                                 gfx_storage_kinds.as_deref(),
+                                gfx_binding_counts.as_deref(),
                                 uses_push_descriptor,
                                 bindings,
                                 desc_scratch,
@@ -6393,6 +6421,7 @@ impl D3d12VkExecutor {
             set_layout,
             binding_defs,
             storage_image_kinds,
+            binding_counts,
             uses_push_descriptor,
         ) = {
             let cp = self.cmp_pipelines.get(&pso_id).ok_or_else(|| {
@@ -6415,12 +6444,21 @@ impl D3d12VkExecutor {
             } else {
                 None
             };
+            let counts = if !desc_hit
+                && !cp.layout.binding_defs.is_empty()
+                && !cp.layout.binding_counts.is_empty()
+            {
+                Some(std::sync::Arc::clone(&cp.layout.binding_counts))
+            } else {
+                None
+            };
             (
                 cp.pipeline,
                 cp.layout.pipe_layout,
                 cp.layout.set_layout,
                 cp.layout.binding_defs.clone(),
                 kinds,
+                counts,
                 cp.layout.uses_push_descriptor,
             )
         };
@@ -6442,6 +6480,7 @@ impl D3d12VkExecutor {
             set_layout,
             &binding_defs,
             storage_image_kinds.as_deref(),
+            binding_counts.as_deref(),
             uses_push_descriptor,
             bindings,
             desc_scratch,

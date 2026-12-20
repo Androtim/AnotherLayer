@@ -4,8 +4,8 @@
 
 use super::barriers::{direct_global_rw_stage_mask, transition_image_layout_for_queue};
 use super::descriptors::{
-    extract_storage_image_kinds_into, for_each_storage_image_id, CompiledPsoSetLayout,
-    DescriptorWriteScratch,
+    extract_descriptor_array_counts_into, extract_storage_image_kinds_into,
+    for_each_storage_image_id, CompiledPsoSetLayout, DescriptorArrayLen, DescriptorWriteScratch,
 };
 use super::ffi::{
     VK_ACCESS_SHADER_READ_BIT,
@@ -1331,10 +1331,15 @@ impl D3d12VkExecutor {
         for s in &spec.shaders {
             merged_bindings.extend_from_slice(&s.bindings);
         }
-        let mut layout = self.build_layout_for_bindings_opt(
+        let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        for s in &spec.shaders {
+            extract_descriptor_array_counts_into(&s.spirv, &mut array_counts);
+        }
+        let mut layout = self.build_layout_for_bindings_with_arrays(
             &merged_bindings,
             VK_SHADER_STAGE_ALL_RT_KHR,
             false,
+            &array_counts,
         )?;
         let mut storage_kinds = BTreeMap::new();
         for s in &spec.shaders {
@@ -2144,7 +2149,7 @@ impl D3d12VkExecutor {
         }
         *vk_barriers += 1;
 
-        let (pipe, pipe_layout, set_layout, binding_defs, storage_image_kinds) = {
+        let (pipe, pipe_layout, set_layout, binding_defs, storage_image_kinds, binding_counts) = {
             let rp = self.rt_pipelines.get(&pso_id).ok_or_else(|| {
                 AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown RT PSO {pso_id}"))
             })?;
@@ -2154,6 +2159,7 @@ impl D3d12VkExecutor {
                 rp.layout.set_layout,
                 rp.layout.binding_defs.clone(),
                 rp.layout.storage_image_kinds.clone(),
+                rp.layout.binding_counts.clone(),
             )
         };
         let mut desc_scratch = DescriptorWriteScratch::default();
@@ -2163,6 +2169,7 @@ impl D3d12VkExecutor {
             &binding_defs,
             bindings,
             Some(&storage_image_kinds),
+            Some(&binding_counts),
             &mut desc_scratch,
             None,
         )?;
