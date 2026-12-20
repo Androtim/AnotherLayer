@@ -108,6 +108,7 @@ const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
 const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
 pub(crate) const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
+pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO: u32 = 41;
 pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub(crate) const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER: u32 = 44;
 pub(crate) const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
@@ -117,6 +118,8 @@ pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53
 const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1_000_044_000;
 const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1_000_044_001;
 const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: u32 = 1_000_044_002;
+pub(crate) const VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO: u32 = 1_000_044_004;
+pub(crate) const VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: VkFlags = 0x0000_0001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
@@ -237,7 +240,11 @@ pub(crate) const VK_SHARING_MODE_CONCURRENT: u32 = 1;
 pub(crate) const VK_SAMPLE_COUNT_1_BIT: VkFlags = 0x1;
 pub(crate) const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x2;
 pub(crate) const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
+pub(crate) const VK_COMMAND_BUFFER_LEVEL_SECONDARY: u32 = 1;
 pub(crate) const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x1;
+pub(crate) const VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT: VkFlags = 0x2;
+#[allow(dead_code)]
+pub(crate) const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: VkFlags = 0x4;
 
 pub(crate) const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: VkFlags = 0x0000_0004;
@@ -910,6 +917,31 @@ pub(crate) struct VkCommandBufferAllocateInfo {
 }
 
 #[repr(C)]
+pub(crate) struct VkCommandBufferInheritanceInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub render_pass: u64,
+    pub subpass: u32,
+    pub framebuffer: u64,
+    pub occlusion_query_enable: VkBool32,
+    pub query_flags: VkFlags,
+    pub pipeline_statistics: VkFlags,
+}
+
+#[repr(C)]
+pub(crate) struct VkCommandBufferInheritanceRenderingInfo {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub flags: VkFlags,
+    pub view_mask: u32,
+    pub color_attachment_count: u32,
+    pub p_color_attachment_formats: *const u32,
+    pub depth_attachment_format: u32,
+    pub stencil_attachment_format: u32,
+    pub rasterization_samples: VkFlags,
+}
+
+#[repr(C)]
 pub(crate) struct VkCommandBufferBeginInfo {
     pub s_type: u32,
     pub p_next: *const c_void,
@@ -1412,6 +1444,8 @@ type FnResetCommandBuffer = unsafe extern "system" fn(VkCommandBuffer, VkFlags) 
 type FnBeginCommandBuffer =
     unsafe extern "system" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult;
 type FnEndCommandBuffer = unsafe extern "system" fn(VkCommandBuffer) -> VkResult;
+pub(crate) type FnCmdExecuteCommands =
+    unsafe extern "system" fn(VkCommandBuffer, u32, *const VkCommandBuffer);
 type FnQueueSubmit =
     unsafe extern "system" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
 type FnQueueWaitIdle = unsafe extern "system" fn(VkQueue) -> VkResult;
@@ -1850,6 +1884,7 @@ pub(crate) struct DeviceFns {
     pub(crate) cmd_draw: FnCmdDraw,
     pub(crate) cmd_draw_indexed: FnCmdDrawIndexed,
     pub(crate) cmd_push_constants: FnCmdPushConstants,
+    pub(crate) cmd_execute_commands: FnCmdExecuteCommands,
 }
 
 pub(crate) unsafe fn device_proc<T: Copy>(
@@ -2576,6 +2611,7 @@ impl DeviceFns {
             cmd_draw: device_proc(gdpa, device, b"vkCmdDraw\0")?,
             cmd_draw_indexed: device_proc(gdpa, device, b"vkCmdDrawIndexed\0")?,
             cmd_push_constants: device_proc(gdpa, device, b"vkCmdPushConstants\0")?,
+            cmd_execute_commands: device_proc(gdpa, device, b"vkCmdExecuteCommands\0")?,
         })
     }
 }
@@ -4162,6 +4198,127 @@ impl VulkanDevice {
         unsafe {
             (self.device_fns.free_command_buffers)(self.device, pool, 1, &cmd);
         }
+    }
+
+    /// Validates `VkCommandBufferInheritanceRenderingInfo` parameters against Vulkan 1.3/1.4
+    /// rules before beginning a dynamic-rendering secondary command buffer.
+    pub(crate) fn validate_secondary_inheritance_rendering(
+        color_formats: &[u32],
+        depth_format: u32,
+        stencil_format: u32,
+        rasterization_samples: VkFlags,
+    ) -> Result<(), AlError> {
+        if !matches!(rasterization_samples, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan",
+                format!(
+                    "invalid secondary command buffer rasterization_samples={rasterization_samples}"
+                ),
+            ));
+        }
+        if color_formats.len() > 8 {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan",
+                format!(
+                    "secondary command buffer color_attachment_count {} exceeds limit 8",
+                    color_formats.len()
+                ),
+            ));
+        }
+        if depth_format != 0 && stencil_format != 0 && depth_format != stencil_format {
+            return Err(AlError::invalid_input(
+                "rhi::vulkan",
+                format!(
+                    "mismatched depth ({depth_format}) and stencil ({stencil_format}) inheritance formats"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Allocates and begins a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer configured for
+    /// execution inside a primary dynamic rendering pass carrying
+    /// `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_and_begin_secondary_cmd_in_pool(
+        &self,
+        pool: VkCommandPool,
+        color_formats: &[u32],
+        depth_format: u32,
+        stencil_format: u32,
+        rasterization_samples: VkFlags,
+        view_mask: u32,
+        usage_flags: VkFlags,
+    ) -> Result<VkCommandBuffer, AlError> {
+        Self::validate_secondary_inheritance_rendering(
+            color_formats,
+            depth_format,
+            stencil_format,
+            rasterization_samples,
+        )?;
+        let alloc_info = VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool: pool,
+            level: VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+            command_buffer_count: 1,
+        };
+        let mut cmd: VkCommandBuffer = ptr::null_mut();
+        let res = unsafe {
+            (self.device_fns.allocate_command_buffers)(self.device, &alloc_info, &mut cmd)
+        };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkAllocateCommandBuffers(secondary) failed: {res}"),
+            ));
+        }
+        let inheritance_rendering = VkCommandBufferInheritanceRenderingInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+            p_next: ptr::null(),
+            // Per VUID-VkCommandBufferInheritanceRenderingInfo-flags-06008, secondary flags
+            // remain 0 for standard single-pass dynamic rendering inheritance.
+            flags: 0,
+            view_mask,
+            color_attachment_count: color_formats.len() as u32,
+            p_color_attachment_formats: if color_formats.is_empty() {
+                ptr::null()
+            } else {
+                color_formats.as_ptr()
+            },
+            depth_attachment_format: depth_format,
+            stencil_attachment_format: stencil_format,
+            rasterization_samples,
+        };
+        let inheritance = VkCommandBufferInheritanceInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+            p_next: (&raw const inheritance_rendering).cast(),
+            render_pass: VK_NULL_HANDLE,
+            subpass: 0,
+            framebuffer: VK_NULL_HANDLE,
+            occlusion_query_enable: 0,
+            query_flags: 0,
+            pipeline_statistics: 0,
+        };
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | usage_flags,
+            p_inheritance_info: (&raw const inheritance).cast(),
+        };
+        let res = unsafe { (self.device_fns.begin_command_buffer)(cmd, &begin_info) };
+        if res != VK_SUCCESS {
+            unsafe {
+                (self.device_fns.free_command_buffers)(self.device, pool, 1, &cmd);
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::vulkan",
+                format!("vkBeginCommandBuffer(secondary) failed: {res}"),
+            ));
+        }
+        Ok(cmd)
     }
 
     pub(crate) fn create_timeline_semaphore(
@@ -5758,5 +5915,117 @@ mod tests {
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         )
         .is_none());
+    }
+
+    #[test]
+    fn secondary_inheritance_rendering_abi_and_validation() {
+        assert_eq!(VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, 41);
+        assert_eq!(
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+            1_000_044_004
+        );
+        assert_eq!(VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1);
+        assert_eq!(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, 0x2);
+        assert_eq!(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, 0x1);
+
+        assert_eq!(std::mem::size_of::<VkCommandBufferInheritanceInfo>(), 56);
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, s_type),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, p_next),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, render_pass),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, subpass),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, framebuffer),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, occlusion_query_enable),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, query_flags),
+            44
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceInfo, pipeline_statistics),
+            48
+        );
+
+        assert_eq!(
+            std::mem::size_of::<VkCommandBufferInheritanceRenderingInfo>(),
+            56
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceRenderingInfo, s_type),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceRenderingInfo, p_next),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceRenderingInfo, flags),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkCommandBufferInheritanceRenderingInfo, view_mask),
+            20
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                color_attachment_count
+            ),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                p_color_attachment_formats
+            ),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                depth_attachment_format
+            ),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                stencil_attachment_format
+            ),
+            44
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkCommandBufferInheritanceRenderingInfo,
+                rasterization_samples
+            ),
+            48
+        );
+
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37], 0, 0, 1).is_ok());
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37], 130, 130, 4).is_ok());
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[], 126, 0, 1).is_ok());
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37], 0, 0, 0).is_err());
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37], 0, 0, 3).is_err());
+        assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37; 9], 0, 0, 1).is_err());
+        assert!(
+            VulkanDevice::validate_secondary_inheritance_rendering(&[37], 126, 130, 1).is_err()
+        );
     }
 }

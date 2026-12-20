@@ -1340,6 +1340,10 @@ pub enum D3d12ExecCommand {
         arg_buf_id: u64,
         arg_offset: u64,
     },
+    /// Executes a D3D12 command bundle via a Vulkan `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command
+    /// buffer with `VkCommandBufferInheritanceRenderingInfo` inside a dynamic rendering pass
+    /// carrying `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`.
+    ExecuteBundle(Vec<D3d12ExecCommand>),
 }
 
 /// Resolved query payload written back to a D3D12 destination readback buffer.

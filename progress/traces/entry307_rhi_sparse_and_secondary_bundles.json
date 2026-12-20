@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "entry": 307,
+  "title": "Harden dynamic rendering secondary command buffers (ExecuteBundle / vkCmdExecuteCommands) and sparse/reserved tiled resources (vkGetImageSparseMemoryRequirements2 / vkQueueBindSparse), verified live on Mesa Lavapipe",
+  "branch": "entry307-rhi-sparse-and-secondary-bundles",
+  "base_commit": "24dad7b",
+  "scope": "crates/al-rhi and progress/traces/entry307_rhi_sparse_and_secondary_bundles.json only (zero external crates, zero al-hle/al-shader/index/milestones edits)",
+  "files": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/memory.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/tests/sparse_and_secondary_bundles_lavapipe_e2e.rs",
+    "progress/traces/entry307_rhi_sparse_and_secondary_bundles.json"
+  ],
+  "changes": {
+    "dynamic_rendering_secondary_command_buffers": {
+      "vulkan_api": [
+        "VK_COMMAND_BUFFER_LEVEL_SECONDARY (1)",
+        "VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT (0x2)",
+        "VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT (0x4)",
+        "VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO (41)",
+        "VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO (1000044004)",
+        "VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT (0x1)",
+        "vkCmdExecuteCommands"
+      ],
+      "details": "Added ABI-verified VkCommandBufferInheritanceInfo (56 B) and VkCommandBufferInheritanceRenderingInfo (56 B), loaded core vkCmdExecuteCommands in DeviceFns, added validate_secondary_inheritance_rendering and alloc_and_begin_secondary_cmd_in_pool on VulkanDevice, added D3d12ExecCommand::ExecuteBundle without altering sibling crates, flattened nested bundles, performed all barriers on the primary command buffer prior to vkCmdBeginRendering(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT), tracked secondary command buffers on PendingTimelineSubmit/DeferredQueueOp for fence-safe free, and reset primary dynamic state caches after vkCmdExecuteCommands."
+    },
+    "sparse_reserved_tiled_resources": {
+      "vulkan_api": [
+        "sparseBinding (feature index 44)",
+        "sparseResidencyBuffer (feature index 45)",
+        "sparseResidencyImage2D (feature index 46)",
+        "vkGetImageSparseMemoryRequirements2 (with vkGetImageSparseMemoryRequirements fallback)",
+        "vkQueueBindSparse"
+      ],
+      "details": "Added ABI-verified VkImageSparseMemoryRequirementsInfo2 (24 B, sType 1000146002) and VkSparseImageMemoryRequirements2 (64 B, sType 1000146004), loaded vkGetImageSparseMemoryRequirements2 when sparseBinding and Vulkan >= 1.1 are active, propagated real color/depth aspect masks into SparseImageState and VkSparseImageMemoryBind, extracted pure build_sparse_bind_plan validating heap existence, memory type bits, alignment, resource/heap bounds, partial edge tile extents, and mip-tail limits, committed CPU tile tracking only after validation and vkQueueBindSparse succeed, and added read-only sparse inspection helpers on D3d12VkExecutor."
+    }
+  },
+  "lavapipe_e2e": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "api_version": "1.4.335",
+    "headless_ci_safe": true,
+    "headless_skip_verified": true,
+    "runtime_caps": {
+      "sparse_binding": true,
+      "sparse_residency_buffer": true,
+      "sparse_residency_image_2d": true
+    },
+    "tests": [
+      {
+        "suite": "sparse_and_secondary_bundles_lavapipe_e2e",
+        "name": "live_lavapipe_secondary_bundle_draws_exact_pixels_and_preserves_inline",
+        "result": "pass",
+        "inline_red_rgba": [255, 0, 0, 255],
+        "bundle_green_rgba": [0, 255, 0, 255],
+        "nested_bundle_yellow_rgba": [255, 255, 0, 255],
+        "post_bundle_inline_cyan_rgba": [0, 255, 255, 255],
+        "draw_calls": 4
+      },
+      {
+        "suite": "sparse_and_secondary_bundles_lavapipe_e2e",
+        "name": "live_lavapipe_secondary_bundle_depth_stencil_and_msaa_inheritance",
+        "result": "pass",
+        "msaa_clear_red_rgba": [255, 0, 0, 255],
+        "secondary_msaa_d32s8_blue_rgba": [0, 0, 255, 255]
+      },
+      {
+        "suite": "sparse_and_secondary_bundles_lavapipe_e2e",
+        "name": "live_lavapipe_secondary_bundle_dynamic_depth_bias_override",
+        "result": "pass",
+        "biased_magenta_rgba": [255, 0, 255, 255]
+      },
+      {
+        "suite": "sparse_and_secondary_bundles_lavapipe_e2e",
+        "name": "live_lavapipe_sparse_caps_and_reserved_buffer_and_image_2d_bind_unbind",
+        "result": "pass",
+        "color_2d_tiles": 22,
+        "color_2d_tile_shape": [128, 128],
+        "color_2d_gpu_backed": true,
+        "color_2d_alignment_bytes": 65536,
+        "buffer_gpu_roundtrip_verified": true,
+        "oob_rejection_no_drift_verified": true,
+        "depth_aspect_mask_verified": true
+      }
+    ]
+  },
+  "verification": {
+    "rustfmt_check": "pass",
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 388,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_entry307_e2e_passed": 4,
+    "wsl_entry307_headless_skip_passed": 4,
+    "wsl_entry307_unit_tests_added": 3
+  }
+}

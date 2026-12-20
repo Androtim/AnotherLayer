@@ -409,6 +409,34 @@ pub(super) struct VkSparseImageFormatProperties {
     pub flags: VkFlags,
 }
 
+pub(super) const VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2: u32 = 1_000_146_002;
+pub(super) const VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2: u32 = 1_000_146_004;
+
+#[repr(C)]
+pub(super) struct VkImageSparseMemoryRequirementsInfo2 {
+    pub s_type: u32,
+    pub p_next: *const c_void,
+    pub image: VkImage,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkSparseImageMemoryRequirements2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub memory_requirements: VkSparseImageMemoryRequirements,
+}
+
+impl Default for VkSparseImageMemoryRequirements2 {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2,
+            p_next: std::ptr::null_mut(),
+            memory_requirements: VkSparseImageMemoryRequirements::default(),
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct VkSparseImageMemoryRequirements {
@@ -640,6 +668,12 @@ pub(super) type FnCmdSetScissorWithCount =
     unsafe extern "system" fn(VkCommandBuffer, u32, *const VkRect2D);
 pub(super) type FnGetImageSparseMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
+pub(super) type FnGetImageSparseMemoryRequirements2 = unsafe extern "system" fn(
+    VkDevice,
+    *const VkImageSparseMemoryRequirementsInfo2,
+    *mut u32,
+    *mut VkSparseImageMemoryRequirements2,
+);
 pub(super) type FnQueueBindSparse =
     unsafe extern "system" fn(VkQueue, u32, *const VkBindSparseInfo, VkFence) -> VkResult;
 pub(super) type FnCmdFillBuffer =
@@ -707,6 +741,7 @@ pub(super) struct D3d12VkFns {
     pub cmd_set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
     pub cmd_set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub get_image_sparse_memory_requirements: Option<FnGetImageSparseMemoryRequirements>,
+    pub get_image_sparse_memory_requirements2: Option<FnGetImageSparseMemoryRequirements2>,
     pub queue_bind_sparse: Option<FnQueueBindSparse>,
 }
 
@@ -845,6 +880,22 @@ impl D3d12VkFns {
             },
             get_image_sparse_memory_requirements: if vk_dev.supports_sparse_binding() {
                 device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements\0").ok()
+            } else {
+                None
+            },
+            get_image_sparse_memory_requirements2: if vk_dev.supports_sparse_binding() {
+                let info = vk_dev.adapter_info();
+                if info.api_version_major > 1
+                    || (info.api_version_major == 1 && info.api_version_minor >= 1)
+                {
+                    device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements2\0")
+                        .or_else(|_| {
+                            device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements2KHR\0")
+                        })
+                        .ok()
+                } else {
+                    None
+                }
             } else {
                 None
             },
@@ -1726,5 +1777,48 @@ mod tests {
             .flat_map(f32::to_le_bytes)
             .collect();
         assert_eq!(fill_buffer_uniform_word(&distinct_f4), None);
+    }
+
+    #[test]
+    fn sparse_requirements2_struct_abi_matches_vulkan_spec() {
+        assert_eq!(
+            VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+            1_000_146_002
+        );
+        assert_eq!(
+            VK_STRUCTURE_TYPE_SPARSE_IMAGE_MEMORY_REQUIREMENTS_2,
+            1_000_146_004
+        );
+        assert_eq!(std::mem::size_of::<VkSparseImageFormatProperties>(), 20);
+        assert_eq!(std::mem::size_of::<VkSparseImageMemoryRequirements>(), 48);
+        assert_eq!(
+            std::mem::offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_first_lod),
+            20
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_size),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_offset),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkSparseImageMemoryRequirements, image_mip_tail_stride),
+            40
+        );
+        assert_eq!(
+            std::mem::size_of::<VkImageSparseMemoryRequirementsInfo2>(),
+            24
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkImageSparseMemoryRequirementsInfo2, image),
+            16
+        );
+        assert_eq!(std::mem::size_of::<VkSparseImageMemoryRequirements2>(), 64);
+        assert_eq!(
+            std::mem::offset_of!(VkSparseImageMemoryRequirements2, memory_requirements),
+            16
+        );
     }
 }

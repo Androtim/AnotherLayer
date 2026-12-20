@@ -580,6 +580,7 @@ impl D3d12VkExecutor {
                         queue: D3d12ExecQueueKind::Direct,
                         pool,
                         cmd: acq_cmd,
+                        secondary_cmds: Vec::new(),
                         desc_pool: VK_NULL_HANDLE,
                         inline_ubos: Vec::new(),
                         inline_ubo_chunks: Vec::new(),
@@ -763,66 +764,79 @@ impl D3d12VkExecutor {
             prof.counters.cpu_retire_ns += t.elapsed().as_nanos() as u64;
         }
         let mut batch_uav_ids = Vec::<u64>::new();
-        for cmd in commands {
-            match cmd {
-                D3d12ExecCommand::Dispatch { bindings, .. }
-                | D3d12ExecCommand::DispatchIndirect { bindings, .. }
-                | D3d12ExecCommand::DrawInstanced { bindings, .. }
-                | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
-                | D3d12ExecCommand::DrawIndirect { bindings, .. }
-                | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
-                | D3d12ExecCommand::DispatchMesh { bindings, .. }
-                | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. }
-                | D3d12ExecCommand::TraceRays { bindings, .. }
-                | D3d12ExecCommand::DispatchRaysIndirect { bindings, .. } => {
-                    descriptors::for_each_storage_image_id(bindings, |id| {
-                        let newly_seen = self.uav_image_ids.insert(id);
-                        if newly_seen || self.images.get(&id).is_some_and(|i| !i.has_storage_usage)
-                        {
-                            batch_uav_ids.push(id);
-                        }
-                    });
-                }
-                D3d12ExecCommand::ResourceBarrier {
-                    resource_id,
-                    before,
-                    after,
-                } => {
-                    if ((*before | *after) & 0x8) != 0 {
-                        let newly_seen = self.uav_image_ids.insert(*resource_id);
-                        if newly_seen
-                            || self
-                                .images
-                                .get(resource_id)
-                                .is_some_and(|i| !i.has_storage_usage)
-                        {
-                            batch_uav_ids.push(*resource_id);
+        fn scan_uav_ids(
+            commands: &[D3d12ExecCommand],
+            uav_image_ids: &mut BTreeSet<u64>,
+            images: &BTreeMap<u64, memory::GpuImageRes>,
+            batch_uav_ids: &mut Vec<u64>,
+        ) {
+            for cmd in commands {
+                match cmd {
+                    D3d12ExecCommand::Dispatch { bindings, .. }
+                    | D3d12ExecCommand::DispatchIndirect { bindings, .. }
+                    | D3d12ExecCommand::DrawInstanced { bindings, .. }
+                    | D3d12ExecCommand::DrawIndexedInstanced { bindings, .. }
+                    | D3d12ExecCommand::DrawIndirect { bindings, .. }
+                    | D3d12ExecCommand::DrawIndexedIndirect { bindings, .. }
+                    | D3d12ExecCommand::DispatchMesh { bindings, .. }
+                    | D3d12ExecCommand::DispatchMeshIndirect { bindings, .. }
+                    | D3d12ExecCommand::TraceRays { bindings, .. }
+                    | D3d12ExecCommand::DispatchRaysIndirect { bindings, .. } => {
+                        descriptors::for_each_storage_image_id(bindings, |id| {
+                            let newly_seen = uav_image_ids.insert(id);
+                            if newly_seen || images.get(&id).is_some_and(|i| !i.has_storage_usage) {
+                                batch_uav_ids.push(id);
+                            }
+                        });
+                    }
+                    D3d12ExecCommand::ResourceBarrier {
+                        resource_id,
+                        before,
+                        after,
+                    } => {
+                        if ((*before | *after) & 0x8) != 0 {
+                            let newly_seen = uav_image_ids.insert(*resource_id);
+                            if newly_seen
+                                || images
+                                    .get(resource_id)
+                                    .is_some_and(|i| !i.has_storage_usage)
+                            {
+                                batch_uav_ids.push(*resource_id);
+                            }
                         }
                     }
-                }
-                D3d12ExecCommand::EnhancedBarriers(barriers) => {
-                    for b in barriers {
-                        if let D3d12ExecEnhancedBarrier::Texture(tb) = b {
-                            let is_uav_barrier = matches!(tb.layout_before, 3 | 20 | 26)
-                                || matches!(tb.layout_after, 3 | 20 | 26)
-                                || ((tb.access_before | tb.access_after) & 0x10) != 0;
-                            if is_uav_barrier {
-                                let newly_seen = self.uav_image_ids.insert(tb.resource_id);
-                                if newly_seen
-                                    || self
-                                        .images
-                                        .get(&tb.resource_id)
-                                        .is_some_and(|i| !i.has_storage_usage)
-                                {
-                                    batch_uav_ids.push(tb.resource_id);
+                    D3d12ExecCommand::EnhancedBarriers(barriers) => {
+                        for b in barriers {
+                            if let D3d12ExecEnhancedBarrier::Texture(tb) = b {
+                                let is_uav_barrier = matches!(tb.layout_before, 3 | 20 | 26)
+                                    || matches!(tb.layout_after, 3 | 20 | 26)
+                                    || ((tb.access_before | tb.access_after) & 0x10) != 0;
+                                if is_uav_barrier {
+                                    let newly_seen = uav_image_ids.insert(tb.resource_id);
+                                    if newly_seen
+                                        || images
+                                            .get(&tb.resource_id)
+                                            .is_some_and(|i| !i.has_storage_usage)
+                                    {
+                                        batch_uav_ids.push(tb.resource_id);
+                                    }
                                 }
                             }
                         }
                     }
+                    D3d12ExecCommand::ExecuteBundle(sub) => {
+                        scan_uav_ids(sub, uav_image_ids, images, batch_uav_ids);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        scan_uav_ids(
+            commands,
+            &mut self.uav_image_ids,
+            &self.images,
+            &mut batch_uav_ids,
+        );
         let t_res0 = if prof_on { Some(Instant::now()) } else { None };
         for res in resources {
             self.ensure_resource(res)?;

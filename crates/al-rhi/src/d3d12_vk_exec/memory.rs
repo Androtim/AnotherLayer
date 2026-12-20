@@ -4,8 +4,9 @@
 use super::ffi::{
     bc_block_bytes, d3d12_srv_view_type, decode_d3d12_shader_4_component_mapping,
     dxgi_format_byte_size, dxgi_to_vk_image_format, VkBindSparseInfo, VkExtent3D,
-    VkImageFormatListCreateInfo, VkImageSubresource, VkOffset3D, VkSparseBufferMemoryBindInfo,
-    VkSparseImageMemoryBind, VkSparseImageMemoryBindInfo, VkSparseImageMemoryRequirements,
+    VkImageFormatListCreateInfo, VkImageSparseMemoryRequirementsInfo2, VkImageSubresource,
+    VkOffset3D, VkSparseBufferMemoryBindInfo, VkSparseImageMemoryBind, VkSparseImageMemoryBindInfo,
+    VkSparseImageMemoryRequirements, VkSparseImageMemoryRequirements2,
     VkSparseImageOpaqueMemoryBindInfo, VkSparseMemoryBind, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT,
     VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
@@ -13,6 +14,7 @@ use super::ffi::{
     VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D_ARRAY,
     VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_VAL, VK_IMAGE_VIEW_TYPE_3D,
     VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
 };
 use super::types::{
     compute_resource_tiling, D3d12ExecHeapSpec, D3d12ExecResourceKind, D3d12ExecResourceSpec,
@@ -673,10 +675,213 @@ pub(super) struct PendingResourceDestroy {
 pub(super) struct SparseImageState {
     pub tiling: D3d12ExecResourceTiling,
     pub is_buffer: bool,
+    pub gpu_backed: bool,
+    pub aspect_mask: VkFlags,
     pub memory_type_bits: u32,
+    pub mem_alignment: u64,
     pub mip_tail_offset: u64,
     pub mip_tail_size: u64,
+    pub mip_tail_stride: u64,
+    pub sparse_format_flags: VkFlags,
     pub mappings: Vec<Option<(u64, u32)>>,
+}
+
+#[derive(Default)]
+struct SparseBindPlan {
+    buf_binds: Vec<VkSparseMemoryBind>,
+    img_binds: Vec<VkSparseImageMemoryBind>,
+    opaque_binds: Vec<VkSparseMemoryBind>,
+    accepted_updates: Vec<(u32, Option<(u64, u32)>)>,
+    rejected_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SparseBindTargetDesc<'a> {
+    is_buffer: bool,
+    tiling: &'a D3d12ExecResourceTiling,
+    buffer_size: u64,
+    width: u32,
+    height: u32,
+    aspect_mask: VkFlags,
+    mem_type_bits: u32,
+    mem_alignment: u64,
+    mip_tail_offset: u64,
+    mip_tail_size: u64,
+}
+
+/// Validates and lowers D3D12 tile mapping updates into spec-compliant Vulkan sparse bind structs.
+/// Returns both the Vulkan bind arrays and the subset of updates that passed bounds, alignment,
+/// and memory-type validation (so CPU state stays in sync with GPU bindings).
+fn build_sparse_bind_plan<F>(
+    desc: SparseBindTargetDesc<'_>,
+    updates: &[(u32, Option<(u64, u32)>)],
+    mut resolve_heap: F,
+) -> SparseBindPlan
+where
+    F: FnMut(u64) -> Option<(VkDeviceMemory, u32, u64)>,
+{
+    let mut plan = SparseBindPlan::default();
+    let tw = desc.tiling.tile_shape.width_in_texels.max(1);
+    let th = desc.tiling.tile_shape.height_in_texels.max(1);
+    let td = desc.tiling.tile_shape.depth_in_texels.max(1);
+    let align = desc.mem_alignment.max(1);
+    let aspect = if desc.aspect_mask != 0 {
+        desc.aspect_mask
+    } else {
+        VK_IMAGE_ASPECT_COLOR_BIT
+    };
+
+    for &(tile_idx, target) in updates {
+        if tile_idx >= desc.tiling.num_tiles_for_entire_resource {
+            plan.rejected_count += 1;
+            continue;
+        }
+        let (mem, mem_off, is_null) = match target {
+            Some((hid, heap_tile)) => {
+                let Some((heap_mem, heap_mem_type_idx, heap_size)) = resolve_heap(hid) else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                if heap_mem == VK_NULL_HANDLE {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                if desc.mem_type_bits != 0
+                    && (desc.mem_type_bits & (1u32 << heap_mem_type_idx)) == 0
+                {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                let Some(byte_off) =
+                    u64::from(heap_tile).checked_mul(D3D12_STANDARD_TILE_SIZE_BYTES)
+                else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                if byte_off % align != 0 {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                if byte_off.saturating_add(D3D12_STANDARD_TILE_SIZE_BYTES) > heap_size {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                (heap_mem, byte_off, false)
+            }
+            None => (VK_NULL_HANDLE, 0, true),
+        };
+
+        if desc.is_buffer {
+            let Some(off) = u64::from(tile_idx).checked_mul(D3D12_STANDARD_TILE_SIZE_BYTES) else {
+                plan.rejected_count += 1;
+                continue;
+            };
+            if off >= desc.buffer_size || off % align != 0 {
+                plan.rejected_count += 1;
+                continue;
+            }
+            let bind_size = D3D12_STANDARD_TILE_SIZE_BYTES.min(desc.buffer_size - off);
+            if bind_size == 0 || (off + bind_size < desc.buffer_size && bind_size % align != 0) {
+                plan.rejected_count += 1;
+                continue;
+            }
+            plan.buf_binds.push(VkSparseMemoryBind {
+                resource_offset: off,
+                size: bind_size,
+                memory: mem,
+                memory_offset: if is_null { 0 } else { mem_off },
+                flags: 0,
+            });
+            plan.accepted_updates.push((tile_idx, target));
+            continue;
+        }
+
+        match tile_index_to_location(desc.tiling, tile_idx) {
+            Some(TileIndexLoc::Standard { mip, x, y, z }) => {
+                let mw = (desc.width.max(1) >> mip).max(1);
+                let mh = (desc.height.max(1) >> mip).max(1);
+                let Some(ox) = x.checked_mul(tw) else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                let Some(oy) = y.checked_mul(th) else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                let Some(oz) = z.checked_mul(td) else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                if ox >= mw || oy >= mh {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                plan.img_binds.push(VkSparseImageMemoryBind {
+                    subresource: VkImageSubresource {
+                        aspect_mask: aspect,
+                        mip_level: mip,
+                        array_layer: 0,
+                    },
+                    offset: VkOffset3D {
+                        x: ox as i32,
+                        y: oy as i32,
+                        z: oz as i32,
+                    },
+                    extent: VkExtent3D {
+                        width: tw.min(mw - ox),
+                        height: th.min(mh - oy),
+                        depth: 1,
+                    },
+                    memory: mem,
+                    memory_offset: if is_null { 0 } else { mem_off },
+                    flags: 0,
+                });
+                plan.accepted_updates.push((tile_idx, target));
+            }
+            Some(TileIndexLoc::Packed(packed_idx)) => {
+                let Some(tile_byte_off) =
+                    u64::from(packed_idx).checked_mul(D3D12_STANDARD_TILE_SIZE_BYTES)
+                else {
+                    plan.rejected_count += 1;
+                    continue;
+                };
+                if desc.mip_tail_size > 0 && tile_byte_off >= desc.mip_tail_size {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                let res_off = desc.mip_tail_offset.saturating_add(tile_byte_off);
+                if res_off % align != 0 {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                let bind_size = if desc.mip_tail_size > tile_byte_off {
+                    D3D12_STANDARD_TILE_SIZE_BYTES.min(desc.mip_tail_size - tile_byte_off)
+                } else {
+                    D3D12_STANDARD_TILE_SIZE_BYTES
+                };
+                if bind_size == 0
+                    || (desc.mip_tail_size > 0
+                        && tile_byte_off + bind_size < desc.mip_tail_size
+                        && bind_size % align != 0)
+                {
+                    plan.rejected_count += 1;
+                    continue;
+                }
+                plan.opaque_binds.push(VkSparseMemoryBind {
+                    resource_offset: res_off,
+                    size: bind_size,
+                    memory: mem,
+                    memory_offset: if is_null { 0 } else { mem_off },
+                    flags: 0,
+                });
+                plan.accepted_updates.push((tile_idx, target));
+            }
+            None => {
+                plan.rejected_count += 1;
+            }
+        }
+    }
+    plan
 }
 
 pub(super) const COMMITTED_SLAB_BYTES: u64 = 4 * 1024 * 1024;
@@ -1677,9 +1882,14 @@ impl D3d12VkExecutor {
                 SparseImageState {
                     tiling: tiling.clone(),
                     is_buffer: true,
+                    gpu_backed: false,
+                    aspect_mask: 0,
                     memory_type_bits: 0,
+                    mem_alignment: 1,
                     mip_tail_offset: 0,
                     mip_tail_size: 0,
+                    mip_tail_stride: 0,
+                    sparse_format_flags: 0,
                     mappings: vec![None; tile_count as usize],
                 },
             );
@@ -1698,9 +1908,14 @@ impl D3d12VkExecutor {
             SparseImageState {
                 tiling: tiling.clone(),
                 is_buffer: true,
+                gpu_backed: true,
+                aspect_mask: 0,
                 memory_type_bits: reqs.memory_type_bits,
+                mem_alignment: reqs.alignment.max(1),
                 mip_tail_offset: 0,
                 mip_tail_size: 0,
+                mip_tail_stride: 0,
+                sparse_format_flags: 0,
                 mappings: vec![None; tile_count as usize],
             },
         );
@@ -1738,15 +1953,25 @@ impl D3d12VkExecutor {
         if !self.vk_dev.supports_sparse_residency_image_2d() {
             let tiling = compute_resource_tiling(w, h, mips, dxgi_format, None, None, None);
             let mapping_len = tiling.num_tiles_for_entire_resource as usize;
+            let aspect_mask = if is_depth {
+                VK_IMAGE_ASPECT_DEPTH_BIT
+            } else {
+                VK_IMAGE_ASPECT_COLOR_BIT
+            };
             self.sparse_images.insert(
                 res_id,
                 SparseImageState {
                     tiling: tiling.clone(),
                     is_buffer: false,
+                    gpu_backed: false,
+                    aspect_mask,
                     memory_type_bits: 0,
+                    mem_alignment: 1,
                     mip_tail_offset: 0,
                     mip_tail_size: u64::from(tiling.packed_mip_info.num_tiles_for_packed_mips)
                         * D3D12_STANDARD_TILE_SIZE_BYTES,
+                    mip_tail_stride: 0,
+                    sparse_format_flags: 0,
                     mappings: vec![None; mapping_len],
                 },
             );
@@ -1764,29 +1989,53 @@ impl D3d12VkExecutor {
             is_rtv,
             VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
         )?;
+        let target_aspect = if eff_depth {
+            VK_IMAGE_ASPECT_DEPTH_BIT
+        } else {
+            VK_IMAGE_ASPECT_COLOR_BIT
+        };
         let mut vk_gran: Option<[u32; 3]> = None;
         let mut vk_tail_lod: Option<u32> = None;
         let mut vk_tail_size: Option<u64> = None;
         let mut tail_offset = 0u64;
-        if let Some(get_sparse) = self.fns.get_image_sparse_memory_requirements {
-            let dev = self.vk_dev.vk_device();
+        let mut tail_stride = 0u64;
+        let mut sparse_format_flags: VkFlags = 0;
+        let mut reqs_list: Vec<VkSparseImageMemoryRequirements> = Vec::new();
+        let dev = self.vk_dev.vk_device();
+        if let Some(get_sparse2) = self.fns.get_image_sparse_memory_requirements2 {
+            let info = VkImageSparseMemoryRequirementsInfo2 {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+                p_next: ptr::null(),
+                image: img,
+            };
+            let mut count = 0u32;
+            unsafe { get_sparse2(dev, &info, &mut count, ptr::null_mut()) };
+            if count > 0 {
+                let mut reqs2 = vec![VkSparseImageMemoryRequirements2::default(); count as usize];
+                unsafe { get_sparse2(dev, &info, &mut count, reqs2.as_mut_ptr()) };
+                reqs_list = reqs2.into_iter().map(|r| r.memory_requirements).collect();
+            }
+        } else if let Some(get_sparse) = self.fns.get_image_sparse_memory_requirements {
             let mut count = 0u32;
             unsafe { get_sparse(dev, img, &mut count, ptr::null_mut()) };
             if count > 0 {
                 let mut reqs = vec![VkSparseImageMemoryRequirements::default(); count as usize];
                 unsafe { get_sparse(dev, img, &mut count, reqs.as_mut_ptr()) };
-                let chosen = reqs
-                    .iter()
-                    .find(|r| (r.format_properties.aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0)
-                    .or_else(|| reqs.first());
-                if let Some(r) = chosen {
-                    let g = r.format_properties.image_granularity;
-                    vk_gran = Some([g.width, g.height, g.depth]);
-                    vk_tail_lod = Some(r.image_mip_tail_first_lod);
-                    vk_tail_size = Some(r.image_mip_tail_size);
-                    tail_offset = r.image_mip_tail_offset;
-                }
+                reqs_list = reqs;
             }
+        }
+        let chosen = reqs_list
+            .iter()
+            .find(|r| (r.format_properties.aspect_mask & target_aspect) != 0)
+            .or_else(|| reqs_list.first());
+        if let Some(r) = chosen {
+            let g = r.format_properties.image_granularity;
+            vk_gran = Some([g.width, g.height, g.depth]);
+            vk_tail_lod = Some(r.image_mip_tail_first_lod);
+            vk_tail_size = Some(r.image_mip_tail_size);
+            tail_offset = r.image_mip_tail_offset;
+            tail_stride = r.image_mip_tail_stride;
+            sparse_format_flags = r.format_properties.flags;
         }
         let tiling =
             compute_resource_tiling(w, h, mips, dxgi_format, vk_gran, vk_tail_lod, vk_tail_size);
@@ -1796,12 +2045,17 @@ impl D3d12VkExecutor {
             SparseImageState {
                 tiling: tiling.clone(),
                 is_buffer: false,
+                gpu_backed: true,
+                aspect_mask: target_aspect,
                 memory_type_bits: mem_reqs.memory_type_bits,
+                mem_alignment: mem_reqs.alignment.max(1),
                 mip_tail_offset: tail_offset,
                 mip_tail_size: vk_tail_size.unwrap_or(
                     u64::from(tiling.packed_mip_info.num_tiles_for_packed_mips)
                         * D3D12_STANDARD_TILE_SIZE_BYTES,
                 ),
+                mip_tail_stride: tail_stride,
+                sparse_format_flags,
                 mappings: vec![None; mapping_len],
             },
         );
@@ -1840,6 +2094,52 @@ impl D3d12VkExecutor {
     #[must_use]
     pub fn reserved_resource_tiling(&self, res_id: u64) -> Option<&D3d12ExecResourceTiling> {
         self.sparse_images.get(&res_id).map(|s| &s.tiling)
+    }
+
+    /// Returns whether a reserved resource is backed by a live Vulkan sparse buffer/image
+    /// (as opposed to CPU-only tiling fallback when hardware sparse binding is unavailable).
+    #[must_use]
+    pub fn reserved_resource_is_gpu_backed(&self, res_id: u64) -> bool {
+        self.sparse_images
+            .get(&res_id)
+            .is_some_and(|s| s.gpu_backed)
+    }
+
+    /// Returns the cached tile-to-heap mapping for `tile_index` on a reserved resource.
+    #[must_use]
+    pub fn reserved_resource_tile_mapping(
+        &self,
+        res_id: u64,
+        tile_index: u32,
+    ) -> Option<Option<(u64, u32)>> {
+        self.sparse_images
+            .get(&res_id)
+            .and_then(|s| s.mappings.get(tile_index as usize).copied())
+    }
+
+    /// Returns the Vulkan aspect mask (`COLOR`/`DEPTH`/`0` for buffers) tracked for a reserved resource.
+    #[must_use]
+    pub fn reserved_resource_aspect_mask(&self, res_id: u64) -> Option<u32> {
+        self.sparse_images.get(&res_id).map(|s| s.aspect_mask)
+    }
+
+    /// Returns the Vulkan sparse memory alignment in bytes for a reserved resource.
+    #[must_use]
+    pub fn reserved_resource_mem_alignment(&self, res_id: u64) -> Option<u64> {
+        self.sparse_images.get(&res_id).map(|s| s.mem_alignment)
+    }
+
+    /// Returns `(mip_tail_offset, mip_tail_size, mip_tail_stride, sparse_format_flags)` for a reserved resource.
+    #[must_use]
+    pub fn reserved_resource_mip_tail_info(&self, res_id: u64) -> Option<(u64, u64, u64, u32)> {
+        self.sparse_images.get(&res_id).map(|s| {
+            (
+                s.mip_tail_offset,
+                s.mip_tail_size,
+                s.mip_tail_stride,
+                s.sparse_format_flags,
+            )
+        })
     }
 
     /// Executes `ID3D12CommandQueue::UpdateTileMappings` via real `vkQueueBindSparse` when supported.
@@ -1935,188 +2235,145 @@ impl D3d12VkExecutor {
         let _ = self.wait_all_pending_submissions();
         let (
             is_buffer,
+            gpu_backed,
             tiling,
             buffer_handle,
             buffer_size,
             image_handle,
+            aspect_mask,
             mem_type_bits,
+            mem_alignment,
             width,
             height,
             mip_tail_offset,
             mip_tail_size,
         ) = {
-            let Some(sparse) = self.sparse_images.get_mut(&res_id) else {
+            let Some(sparse) = self.sparse_images.get(&res_id) else {
                 return Ok(());
             };
-            for &(tile_idx, val) in updates {
-                if let Some(slot) = sparse.mappings.get_mut(tile_idx as usize) {
-                    *slot = val;
-                }
-            }
             if sparse.is_buffer {
-                let Some(buf) = self.buffers.get(&res_id) else {
-                    return Ok(());
+                let (buf_handle, buf_size) = match self.buffers.get(&res_id) {
+                    Some(b) => (b.buffer, b.size_bytes),
+                    None => (
+                        VK_NULL_HANDLE,
+                        u64::from(sparse.tiling.num_tiles_for_entire_resource)
+                            * D3D12_STANDARD_TILE_SIZE_BYTES,
+                    ),
                 };
                 (
                     true,
+                    sparse.gpu_backed && buf_handle != VK_NULL_HANDLE,
                     sparse.tiling.clone(),
-                    buf.buffer,
-                    buf.size_bytes,
+                    buf_handle,
+                    buf_size,
                     VK_NULL_HANDLE,
+                    sparse.aspect_mask,
                     sparse.memory_type_bits,
+                    sparse.mem_alignment,
                     1,
                     1,
                     0,
                     0,
                 )
             } else {
-                let Some(img) = self.images.get(&res_id) else {
-                    return Ok(());
+                let (img_handle, img_w, img_h) = match self.images.get(&res_id) {
+                    Some(i) => (i.image, i.width, i.height),
+                    None => (VK_NULL_HANDLE, 1, 1),
                 };
                 (
                     false,
+                    sparse.gpu_backed && img_handle != VK_NULL_HANDLE,
                     sparse.tiling.clone(),
                     VK_NULL_HANDLE,
                     0,
-                    img.image,
+                    img_handle,
+                    sparse.aspect_mask,
                     sparse.memory_type_bits,
-                    img.width,
-                    img.height,
+                    sparse.mem_alignment,
+                    img_w,
+                    img_h,
                     sparse.mip_tail_offset,
                     sparse.mip_tail_size,
                 )
             }
         };
-        let Some(bind_sparse) = self.fns.queue_bind_sparse else {
-            return Ok(());
+
+        let bind_sparse = if gpu_backed {
+            self.fns.queue_bind_sparse
+        } else {
+            None
         };
-
-        let mut buf_binds: Vec<VkSparseMemoryBind> = Vec::new();
-        let mut img_binds: Vec<VkSparseImageMemoryBind> = Vec::new();
-        let mut opaque_binds: Vec<VkSparseMemoryBind> = Vec::new();
-        let tw = tiling.tile_shape.width_in_texels.max(1);
-        let th = tiling.tile_shape.height_in_texels.max(1);
-        let td = tiling.tile_shape.depth_in_texels.max(1);
-
-        for &(tile_idx, target) in updates {
-            let (mem, mem_off) = match target {
-                Some((hid, heap_tile)) => {
-                    let Some(heap) = self.heaps.get(&hid) else {
-                        continue;
-                    };
-                    if mem_type_bits != 0 && (mem_type_bits & (1u32 << heap.memory_type_index)) == 0
-                    {
-                        continue;
+        if bind_sparse.is_none() {
+            // CPU fallback mode: commit only in-bounds tile mappings.
+            if let Some(sparse) = self.sparse_images.get_mut(&res_id) {
+                for &(tile_idx, val) in updates {
+                    if let Some(slot) = sparse.mappings.get_mut(tile_idx as usize) {
+                        *slot = val;
                     }
-                    let byte_off = u64::from(heap_tile) * D3D12_STANDARD_TILE_SIZE_BYTES;
-                    if byte_off.saturating_add(D3D12_STANDARD_TILE_SIZE_BYTES) > heap.size_bytes {
-                        continue;
-                    }
-                    (heap.memory, byte_off)
                 }
-                None => (VK_NULL_HANDLE, 0),
-            };
-            if is_buffer {
-                let off = u64::from(tile_idx) * D3D12_STANDARD_TILE_SIZE_BYTES;
-                if off < buffer_size {
-                    let bind_size = D3D12_STANDARD_TILE_SIZE_BYTES.min(buffer_size - off);
-                    buf_binds.push(VkSparseMemoryBind {
-                        resource_offset: off,
-                        size: bind_size,
-                        memory: mem,
-                        memory_offset: mem_off,
-                        flags: 0,
-                    });
-                }
-                continue;
             }
-            match tile_index_to_location(&tiling, tile_idx) {
-                Some(TileIndexLoc::Standard { mip, x, y, z }) => {
-                    let mw = (width >> mip).max(1);
-                    let mh = (height >> mip).max(1);
-                    let ox = x * tw;
-                    let oy = y * th;
-                    let oz = z * td;
-                    if ox >= mw || oy >= mh {
-                        continue;
-                    }
-                    img_binds.push(VkSparseImageMemoryBind {
-                        subresource: VkImageSubresource {
-                            aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
-                            mip_level: mip,
-                            array_layer: 0,
-                        },
-                        offset: VkOffset3D {
-                            x: ox as i32,
-                            y: oy as i32,
-                            z: oz as i32,
-                        },
-                        extent: VkExtent3D {
-                            width: tw.min(mw - ox),
-                            height: th.min(mh - oy),
-                            depth: 1,
-                        },
-                        memory: mem,
-                        memory_offset: mem_off,
-                        flags: 0,
-                    });
-                }
-                Some(TileIndexLoc::Packed(packed_idx)) => {
-                    let tile_byte_off = u64::from(packed_idx) * D3D12_STANDARD_TILE_SIZE_BYTES;
-                    let bind_size = if mip_tail_size > tile_byte_off {
-                        D3D12_STANDARD_TILE_SIZE_BYTES.min(mip_tail_size - tile_byte_off)
-                    } else {
-                        D3D12_STANDARD_TILE_SIZE_BYTES
-                    };
-                    opaque_binds.push(VkSparseMemoryBind {
-                        resource_offset: mip_tail_offset.saturating_add(tile_byte_off),
-                        size: bind_size,
-                        memory: mem,
-                        memory_offset: mem_off,
-                        flags: 0,
-                    });
-                }
-                None => {}
-            }
+            return Ok(());
         }
+        let bind_sparse = bind_sparse.expect("checked above");
 
-        if buf_binds.is_empty() && img_binds.is_empty() && opaque_binds.is_empty() {
+        let plan = build_sparse_bind_plan(
+            SparseBindTargetDesc {
+                is_buffer,
+                tiling: &tiling,
+                buffer_size,
+                width,
+                height,
+                aspect_mask,
+                mem_type_bits,
+                mem_alignment,
+                mip_tail_offset,
+                mip_tail_size,
+            },
+            updates,
+            |hid| {
+                self.heaps
+                    .get(&hid)
+                    .map(|h| (h.memory, h.memory_type_index, h.size_bytes))
+            },
+        );
+
+        if plan.buf_binds.is_empty() && plan.img_binds.is_empty() && plan.opaque_binds.is_empty() {
             return Ok(());
         }
         let buf_bind_info = VkSparseBufferMemoryBindInfo {
             buffer: buffer_handle,
-            bind_count: buf_binds.len() as u32,
-            p_binds: buf_binds.as_ptr(),
+            bind_count: plan.buf_binds.len() as u32,
+            p_binds: plan.buf_binds.as_ptr(),
         };
         let img_bind_info = VkSparseImageMemoryBindInfo {
             image: image_handle,
-            bind_count: img_binds.len() as u32,
-            p_binds: img_binds.as_ptr(),
+            bind_count: plan.img_binds.len() as u32,
+            p_binds: plan.img_binds.as_ptr(),
         };
         let opaque_bind_info = VkSparseImageOpaqueMemoryBindInfo {
             image: image_handle,
-            bind_count: opaque_binds.len() as u32,
-            p_binds: opaque_binds.as_ptr(),
+            bind_count: plan.opaque_binds.len() as u32,
+            p_binds: plan.opaque_binds.as_ptr(),
         };
         let bind_info = VkBindSparseInfo {
             s_type: VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
             p_next: ptr::null(),
             wait_semaphore_count: 0,
             p_wait_semaphores: ptr::null::<VkSemaphore>(),
-            buffer_bind_count: u32::from(!buf_binds.is_empty()),
-            p_buffer_binds: if buf_binds.is_empty() {
+            buffer_bind_count: u32::from(!plan.buf_binds.is_empty()),
+            p_buffer_binds: if plan.buf_binds.is_empty() {
                 ptr::null()
             } else {
                 &buf_bind_info
             },
-            image_opaque_bind_count: u32::from(!opaque_binds.is_empty()),
-            p_image_opaque_binds: if opaque_binds.is_empty() {
+            image_opaque_bind_count: u32::from(!plan.opaque_binds.is_empty()),
+            p_image_opaque_binds: if plan.opaque_binds.is_empty() {
                 ptr::null()
             } else {
                 &opaque_bind_info
             },
-            image_bind_count: u32::from(!img_binds.is_empty()),
-            p_image_binds: if img_binds.is_empty() {
+            image_bind_count: u32::from(!plan.img_binds.is_empty()),
+            p_image_binds: if plan.img_binds.is_empty() {
                 ptr::null()
             } else {
                 &img_bind_info
@@ -2135,6 +2392,14 @@ impl D3d12VkExecutor {
         }
         unsafe {
             (self.vk_dev.device_fns().queue_wait_idle)(q);
+        }
+        // Commit CPU tile tracking only after validation and vkQueueBindSparse succeed.
+        if let Some(sparse) = self.sparse_images.get_mut(&res_id) {
+            for (tile_idx, val) in plan.accepted_updates {
+                if let Some(slot) = sparse.mappings.get_mut(tile_idx as usize) {
+                    *slot = val;
+                }
+            }
         }
         Ok(())
     }
@@ -4156,5 +4421,136 @@ mod tests {
         // Free Slab 1's remaining allocation -> Slab 1 immediately drains and returns backing 1.
         assert_eq!(pool.free_immediate(1), Some(1));
         assert_eq!(pool.active_slab_count(), 1);
+    }
+
+    #[test]
+    fn sparse_bind_plan_validates_buffer_image_depth_and_bounds() {
+        // 1. Buffer bind + null unbind + out-of-bounds / wrong-mem-type / missing-heap rejection.
+        let buf_tiling = D3d12ExecResourceTiling {
+            num_tiles_for_entire_resource: 4,
+            packed_mip_info: D3d12PackedMipInfo::default(),
+            tile_shape: D3d12ExecTileShape {
+                width_in_texels: D3D12_STANDARD_TILE_SIZE_BYTES as u32,
+                height_in_texels: 1,
+                depth_in_texels: 1,
+            },
+            subresource_tilings: vec![D3d12ExecSubresourceTiling {
+                width_in_tiles: 4,
+                height_in_tiles: 1,
+                depth_in_tiles: 1,
+                start_tile_index_in_overall_resource: 0,
+            }],
+        };
+        let buf_plan = build_sparse_bind_plan(
+            SparseBindTargetDesc {
+                is_buffer: true,
+                tiling: &buf_tiling,
+                buffer_size: 4 * D3D12_STANDARD_TILE_SIZE_BYTES,
+                width: 1,
+                height: 1,
+                aspect_mask: 0,
+                mem_type_bits: 0b0100, // only memory type 2
+                mem_alignment: D3D12_STANDARD_TILE_SIZE_BYTES,
+                mip_tail_offset: 0,
+                mip_tail_size: 0,
+            },
+            &[
+                (0, Some((1, 0))), // valid
+                (1, None),         // valid null unbind
+                (2, Some((1, 4))), // OOB heap tile
+                (2, Some((2, 0))), // incompatible memory type
+                (2, Some((9, 0))), // missing heap
+                (9, Some((1, 0))), // OOB resource tile
+            ],
+            |hid| match hid {
+                1 => Some((0x1111, 2, 4 * D3D12_STANDARD_TILE_SIZE_BYTES)),
+                2 => Some((0x2222, 0, 4 * D3D12_STANDARD_TILE_SIZE_BYTES)),
+                _ => None,
+            },
+        );
+        assert_eq!(buf_plan.buf_binds.len(), 2);
+        assert_eq!(buf_plan.buf_binds[0].resource_offset, 0);
+        assert_eq!(buf_plan.buf_binds[0].memory, 0x1111);
+        assert_eq!(buf_plan.buf_binds[0].size, D3D12_STANDARD_TILE_SIZE_BYTES);
+        assert_eq!(
+            buf_plan.buf_binds[1].resource_offset,
+            D3D12_STANDARD_TILE_SIZE_BYTES
+        );
+        assert_eq!(buf_plan.buf_binds[1].memory, VK_NULL_HANDLE);
+        assert_eq!(buf_plan.accepted_updates.len(), 2);
+        assert_eq!(buf_plan.rejected_count, 4);
+
+        // 2. Depth 2D image propagates VK_IMAGE_ASPECT_DEPTH_BIT and clamps partial edge tiles.
+        let img_tiling = compute_resource_tiling(
+            200,
+            150,
+            3,
+            40,
+            Some([128, 128, 1]),
+            Some(1),
+            Some(D3D12_STANDARD_TILE_SIZE_BYTES),
+        );
+        let img_plan = build_sparse_bind_plan(
+            SparseBindTargetDesc {
+                is_buffer: false,
+                tiling: &img_tiling,
+                buffer_size: 0,
+                width: 200,
+                height: 150,
+                aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
+                mem_type_bits: 0b0001,
+                mem_alignment: D3D12_STANDARD_TILE_SIZE_BYTES,
+                mip_tail_offset: 2 * D3D12_STANDARD_TILE_SIZE_BYTES,
+                mip_tail_size: D3D12_STANDARD_TILE_SIZE_BYTES,
+            },
+            &[
+                (0, Some((1, 0))), // standard (0,0) -> full 128x128
+                (1, Some((1, 1))), // standard (1,0) -> edge 72x128
+                (3, Some((1, 2))), // standard (1,1) -> corner 72x22
+                (4, Some((1, 3))), // packed mip tail tile 0 -> opaque bind
+                (4, None),         // packed mip tail null unbind
+            ],
+            |_| Some((0xABCD, 0, 8 * D3D12_STANDARD_TILE_SIZE_BYTES)),
+        );
+        assert_eq!(img_plan.img_binds.len(), 3);
+        assert_eq!(
+            img_plan.img_binds[0].subresource.aspect_mask,
+            VK_IMAGE_ASPECT_DEPTH_BIT
+        );
+        assert_eq!(img_plan.img_binds[0].extent.width, 128);
+        assert_eq!(img_plan.img_binds[0].extent.height, 128);
+        assert_eq!(img_plan.img_binds[1].offset.x, 128);
+        assert_eq!(img_plan.img_binds[1].extent.width, 72);
+        assert_eq!(img_plan.img_binds[2].offset.x, 128);
+        assert_eq!(img_plan.img_binds[2].offset.y, 128);
+        assert_eq!(img_plan.img_binds[2].extent.width, 72);
+        assert_eq!(img_plan.img_binds[2].extent.height, 22);
+        assert_eq!(img_plan.opaque_binds.len(), 2);
+        assert_eq!(
+            img_plan.opaque_binds[0].resource_offset,
+            2 * D3D12_STANDARD_TILE_SIZE_BYTES
+        );
+        assert_eq!(img_plan.opaque_binds[1].memory, VK_NULL_HANDLE);
+        assert_eq!(img_plan.rejected_count, 0);
+
+        // 3. Misaligned resource offset rejected when alignment exceeds tile size.
+        let unaligned_plan = build_sparse_bind_plan(
+            SparseBindTargetDesc {
+                is_buffer: true,
+                tiling: &buf_tiling,
+                buffer_size: 4 * D3D12_STANDARD_TILE_SIZE_BYTES,
+                width: 1,
+                height: 1,
+                aspect_mask: 0,
+                mem_type_bits: 0b0001,
+                mem_alignment: 2 * D3D12_STANDARD_TILE_SIZE_BYTES,
+                mip_tail_offset: 0,
+                mip_tail_size: 0,
+            },
+            &[(1, Some((1, 0)))],
+            |_| Some((0x5555, 0, 4 * D3D12_STANDARD_TILE_SIZE_BYTES)),
+        );
+        assert!(unaligned_plan.buf_binds.is_empty());
+        assert_eq!(unaligned_plan.rejected_count, 1);
     }
 }
