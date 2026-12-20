@@ -7,7 +7,7 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-edata-section-image-only
 
 use crate::apiset::{canonical_module_name, is_api_set_name, normalize_dll_name};
-use crate::{rva_to_offset, DataDirectory, Pe64Image, IMAGE_DIRECTORY_ENTRY_EXPORT};
+use crate::{rva_raw_remaining, DataDirectory, Pe64Image, IMAGE_DIRECTORY_ENTRY_EXPORT};
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -381,21 +381,12 @@ fn rva_tail_in_pe<'a>(
     context: &'static str,
     what: &str,
 ) -> Result<&'a [u8], AlError> {
-    let off = rva_to_offset(&pe.sections, rva).ok_or_else(|| {
+    let (off, sec_remaining) = rva_raw_remaining(&pe.sections, rva).ok_or_else(|| {
         AlError::parse(
             context,
             format!("{what} RVA 0x{rva:08x} does not map to any PE section"),
         )
     })?;
-    let sec_remaining = pe
-        .sections
-        .iter()
-        .find(|s| s.rva_to_file_offset(rva).is_some())
-        .map(|s| {
-            let delta = (rva - s.virtual_address) as usize;
-            (s.size_of_raw_data as usize).saturating_sub(delta)
-        })
-        .unwrap_or(0);
     let file_tail = bytes.get(off..).ok_or_else(|| {
         AlError::parse(
             context,
@@ -789,10 +780,12 @@ pub fn parse_forwarder_string(raw: &str) -> Result<(String, ForwardedSymbol), Al
             format!("forwarder string `{raw}` has empty DLL or symbol component"),
         ));
     }
-    if dll.chars().any(char::is_whitespace) || sym.chars().any(char::is_whitespace) {
+    if dll.chars().any(|c| c.is_whitespace() || c.is_control())
+        || sym.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(AlError::parse(
             "pe64::exports",
-            format!("forwarder string `{raw}` contains invalid whitespace"),
+            format!("forwarder string `{raw}` contains invalid whitespace or control characters"),
         ));
     }
 
@@ -1005,6 +998,14 @@ fn parse_export_directory_with_backing(
 
         let target = if is_forwarded_export_rva(func_rva, export_rva, export_size) {
             let rel = (func_rva - export_rva) as usize;
+            if rel < IMAGE_EXPORT_DIRECTORY_SIZE {
+                return Err(AlError::parse(
+                    "pe64::exports",
+                    format!(
+                        "forwarder RVA 0x{func_rva:08x} points inside IMAGE_EXPORT_DIRECTORY header"
+                    ),
+                ));
+            }
             let fwd_tail = dir_slice.get(rel..).ok_or_else(|| {
                 AlError::parse("pe64::exports", "forwarder string offset out of bounds")
             })?;

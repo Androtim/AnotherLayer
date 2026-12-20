@@ -10,13 +10,14 @@
 use al_core::AlError;
 
 use crate::{
-    apiset::canonical_module_name, parse_thunk_table64, read_c_string, read_u32, rva_to_offset,
-    DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
-    IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
+    apiset::canonical_module_name, parse_thunk_table64, read_c_string, read_u32, rva_raw_remaining,
+    rva_to_offset, DataDirectory, ImportSymbol, OptionalHeader64, SectionHeader,
+    IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_ORDINAL_FLAG64, IMPORT_ORDINAL_RESERVED_MASK64,
 };
 
 const DELAY_IMPORT_DESCRIPTOR_SIZE: usize = 32;
-const MAX_DELAY_IMPORT_DESCRIPTORS: usize = 256;
+const MAX_DELAY_IMPORT_DESCRIPTORS: usize = 4096;
+const MAX_DELAY_THUNKS_PER_DLL: usize = 65_536;
 const DELAY_LOAD_ATTR_RVA: u32 = 1;
 
 /// Parsed PE32+ `ImgDelayDescr` delay-load import entry.
@@ -84,20 +85,82 @@ pub fn parse_delay_imports(
         return Ok(Vec::new());
     };
 
-    let mut desc_off = rva_to_offset(sections, delay_dir.virtual_address).ok_or_else(|| {
+    let dir_size = delay_dir.size as usize;
+    if dir_size < DELAY_IMPORT_DESCRIPTOR_SIZE {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            format!(
+                "delay-import directory size {dir_size} smaller than {DELAY_IMPORT_DESCRIPTOR_SIZE}-byte ImgDelayDescr"
+            ),
+        ));
+    }
+    if dir_size % DELAY_IMPORT_DESCRIPTOR_SIZE != 0 {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            format!(
+                "delay-import directory size {dir_size} is not a multiple of {DELAY_IMPORT_DESCRIPTOR_SIZE} bytes"
+            ),
+        ));
+    }
+
+    let (base_desc_off, sec_remaining) = rva_raw_remaining(sections, delay_dir.virtual_address)
+        .ok_or_else(|| {
+            AlError::parse(
+                "pe64.delay_import",
+                "delay-import directory RVA does not map to any section",
+            )
+        })?;
+    if dir_size > sec_remaining {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            format!(
+                "delay-import directory size {dir_size} exceeds containing section raw bounds ({sec_remaining} bytes)"
+            ),
+        ));
+    }
+    let dir_end = base_desc_off.checked_add(dir_size).ok_or_else(|| {
         AlError::parse(
             "pe64.delay_import",
-            "delay-import directory RVA does not map to any section",
+            "delay-import directory offset overflow",
         )
     })?;
+    if dir_end > bytes.len() {
+        return Err(AlError::parse(
+            "pe64.delay_import",
+            "delay-import directory extends past end of PE buffer",
+        ));
+    }
+    let mut desc_off = base_desc_off;
 
     let mut descriptors = Vec::new();
     let mut terminated = false;
-    for _ in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
-        if desc_off.saturating_add(DELAY_IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
+    for idx in 0..MAX_DELAY_IMPORT_DESCRIPTORS {
+        let byte_off = idx
+            .checked_mul(DELAY_IMPORT_DESCRIPTOR_SIZE)
+            .ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import descriptor byte offset overflow",
+                )
+            })?;
+        if byte_off >= dir_size {
             return Err(AlError::parse(
                 "pe64.delay_import",
-                "delay-import descriptor extends past end of PE buffer",
+                "delay-import descriptor table reached directory size without terminator",
+            ));
+        }
+        let desc_end = desc_off
+            .checked_add(DELAY_IMPORT_DESCRIPTOR_SIZE)
+            .ok_or_else(|| {
+                AlError::parse(
+                    "pe64.delay_import",
+                    "delay-import descriptor offset overflow",
+                )
+            })?;
+        if desc_end > dir_end {
+            return Err(AlError::parse(
+                "pe64.delay_import",
+                "delay-import descriptor extends past directory or PE buffer bounds",
             ));
         }
 
@@ -194,22 +257,42 @@ fn parse_delay_int_table64(
     if uses_rva {
         return parse_thunk_table64(bytes, sections, table_rva);
     }
-    let mut thunk_off = rva_to_offset(sections, table_rva).ok_or_else(|| {
-        AlError::parse(
-            "pe64.delay_import",
-            format!("delay-import INT RVA 0x{table_rva:08x} unmapped"),
-        )
-    })?;
+    let (base_thunk_off, sec_remaining) =
+        rva_raw_remaining(sections, table_rva).ok_or_else(|| {
+            AlError::parse(
+                "pe64.delay_import",
+                format!("delay-import INT RVA 0x{table_rva:08x} unmapped"),
+            )
+        })?;
+    let max_thunk_bytes = sec_remaining.min(bytes.len().saturating_sub(base_thunk_off));
+    let thunk_limit_end = base_thunk_off
+        .checked_add(max_thunk_bytes)
+        .ok_or_else(|| AlError::parse("pe64.delay_import", "delay-import INT offset overflow"))?;
+    let mut thunk_off = base_thunk_off;
     let mut symbols = Vec::new();
-    const MAX_DELAY_THUNKS: usize = 16_384;
     let mut terminated = false;
-    for _ in 0..MAX_DELAY_THUNKS {
+    for _ in 0..MAX_DELAY_THUNKS_PER_DLL {
+        let thunk_end = thunk_off.checked_add(8).ok_or_else(|| {
+            AlError::parse("pe64.delay_import", "delay-import thunk offset overflow")
+        })?;
+        if thunk_end > thunk_limit_end {
+            return Err(AlError::parse(
+                "pe64.delay_import",
+                "delay-import INT extends past section or buffer bounds",
+            ));
+        }
         let entry = crate::read_u64(bytes, thunk_off)?;
         if entry == 0 {
             terminated = true;
             break;
         }
-        if (entry & (1u64 << 63)) != 0 {
+        if (entry & IMAGE_ORDINAL_FLAG64) != 0 {
+            if (entry & IMPORT_ORDINAL_RESERVED_MASK64) != 0 {
+                return Err(AlError::parse(
+                    "pe64.delay_import",
+                    format!("delay-import ordinal entry 0x{entry:016x} has non-zero reserved bits"),
+                ));
+            }
             symbols.push(ImportSymbol::ByOrdinal((entry & 0xFFFF) as u16));
         } else {
             let delta = entry.checked_sub(image_base).ok_or_else(|| {
@@ -224,6 +307,12 @@ fn parse_delay_int_table64(
                     "legacy delay-import INT RVA exceeds 32-bit range",
                 )
             })?;
+            if hint_name_rva == 0 {
+                return Err(AlError::parse(
+                    "pe64.delay_import",
+                    "legacy delay-import hint/name RVA resolved to 0",
+                ));
+            }
             let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
                 AlError::parse(
                     "pe64.delay_import",
@@ -240,9 +329,7 @@ fn parse_delay_int_table64(
             let name = read_c_string(bytes, name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
-        thunk_off = thunk_off.checked_add(8).ok_or_else(|| {
-            AlError::parse("pe64.delay_import", "delay-import thunk offset overflow")
-        })?;
+        thunk_off = thunk_end;
     }
     if !terminated {
         return Err(AlError::parse(

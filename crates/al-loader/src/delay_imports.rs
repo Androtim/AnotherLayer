@@ -6,9 +6,10 @@
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#delay-load-import-tables-image-only
 
 use crate::{
-    read_u16, read_u32, read_u64, rva_to_offset, DataDirectory, ImportSymbol, Pe64Image,
+    read_u16, read_u32, read_u64, rva_raw_remaining, DataDirectory, ImportSymbol, Pe64Image,
     IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DOS_SIGNATURE, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-    IMAGE_NT_SIGNATURE, IMAGE_ORDINAL_FLAG64,
+    IMAGE_NT_SIGNATURE, IMAGE_ORDINAL_FLAG64, IMPORT_NAME_RVA_RESERVED_MASK64,
+    IMPORT_ORDINAL_RESERVED_MASK64,
 };
 use al_core::AlError;
 use std::collections::BTreeSet;
@@ -166,21 +167,12 @@ fn rva_tail_in_pe<'a>(
     rva: u32,
     what: &str,
 ) -> Result<&'a [u8], LoaderError> {
-    let off = rva_to_offset(&pe.sections, rva).ok_or_else(|| {
+    let (off, sec_remaining) = rva_raw_remaining(&pe.sections, rva).ok_or_else(|| {
         AlError::parse(
             "pe64::delay_imports",
             format!("{what} RVA 0x{rva:08x} does not map to any PE section"),
         )
     })?;
-    let sec_remaining = pe
-        .sections
-        .iter()
-        .find(|s| s.rva_to_file_offset(rva).is_some())
-        .map(|s| {
-            let delta = (rva - s.virtual_address) as usize;
-            (s.size_of_raw_data as usize).saturating_sub(delta)
-        })
-        .unwrap_or(0);
     let file_tail = bytes.get(off..).ok_or_else(|| {
         AlError::parse(
             "pe64::delay_imports",
@@ -500,9 +492,27 @@ fn parse_delay_int_entries64(
         }
 
         let symbol = if (raw_thunk & IMAGE_ORDINAL_FLAG64) != 0 {
+            if (raw_thunk & IMPORT_ORDINAL_RESERVED_MASK64) != 0 {
+                return Err(AlError::parse(
+                    "pe64::delay_imports",
+                    format!(
+                        "delay-import ordinal entry 0x{raw_thunk:016x} has non-zero reserved bits"
+                    ),
+                ));
+            }
             ImportSymbol::ByOrdinal((raw_thunk & 0xFFFF) as u16)
         } else {
             let hint_name_rva = if uses_rva {
+                // Spec: PE32+ Import Lookup Table entries without bit 63 set store a 31-bit RVA
+                // in bits [30:0]; bits [62:31] must be zero.
+                if (raw_thunk & IMPORT_NAME_RVA_RESERVED_MASK64) != 0 {
+                    return Err(AlError::parse(
+                        "pe64::delay_imports",
+                        format!(
+                            "delay-import Hint/Name entry 0x{raw_thunk:016x} has non-zero reserved bits"
+                        ),
+                    ));
+                }
                 u32::try_from(raw_thunk).map_err(|_| {
                     AlError::parse(
                         "pe64::delay_imports",

@@ -1,13 +1,22 @@
 //! From-scratch PE32+ Base Relocation Directory (`.reloc`, `DataDirectory[5]`) parser and applier.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-reloc-section-image-only
 
-use crate::{read_u16, read_u32, Pe64Image, IMAGE_DIRECTORY_ENTRY_BASERELOC};
+use crate::{read_u16, read_u32, rva_raw_remaining, Pe64Image, IMAGE_DIRECTORY_ENTRY_BASERELOC};
 use al_core::{AlError, FlightRecorder, RelocKindMetric};
 use std::time::Instant;
 
-const RELOC_BLOCK_HEADER_SIZE: usize = 8;
+/// Byte size of an `IMAGE_BASE_RELOCATION` block header (`VirtualAddress` + `SizeOfBlock`).
+pub const RELOC_BLOCK_HEADER_SIZE: usize = 8;
 const MAX_RELOC_BLOCKS: usize = 65_536;
 const MAX_RELOC_ENTRIES: usize = 1_048_576;
+
+/// Canonical PE/COFF base relocation type codes (`IMAGE_REL_BASED_*`).
+pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+pub const IMAGE_REL_BASED_HIGH: u16 = 1;
+pub const IMAGE_REL_BASED_LOW: u16 = 2;
+pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
+pub const IMAGE_REL_BASED_HIGHADJ: u16 = 4;
+pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 /// Base relocation type codes defined in Microsoft PE/COFF `.reloc` blocks.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#base-relocation-types
@@ -33,12 +42,12 @@ impl RelocationType {
     #[must_use]
     pub const fn from_raw(raw: u16) -> Self {
         match raw {
-            0 => Self::Absolute,
-            1 => Self::High,
-            2 => Self::Low,
-            3 => Self::HighLow,
-            4 => Self::HighAdj(0),
-            10 => Self::Dir64,
+            IMAGE_REL_BASED_ABSOLUTE => Self::Absolute,
+            IMAGE_REL_BASED_HIGH => Self::High,
+            IMAGE_REL_BASED_LOW => Self::Low,
+            IMAGE_REL_BASED_HIGHLOW => Self::HighLow,
+            IMAGE_REL_BASED_HIGHADJ => Self::HighAdj(0),
+            IMAGE_REL_BASED_DIR64 => Self::Dir64,
             other => Self::Unknown(other),
         }
     }
@@ -93,17 +102,26 @@ pub fn parse_base_relocations(
         return Ok(BaseRelocationTable::default());
     };
 
-    let base_off = pe.rva_to_file_offset(dir.virtual_address).ok_or_else(|| {
-        AlError::parse(
-            "pe64::reloc",
-            format!(
-                "base relocation directory RVA 0x{:08x} unmapped",
-                dir.virtual_address
-            ),
-        )
-    })?;
+    let (base_off, section_remaining) = rva_raw_remaining(&pe.sections, dir.virtual_address)
+        .ok_or_else(|| {
+            AlError::parse(
+                "pe64::reloc",
+                format!(
+                    "base relocation directory RVA 0x{:08x} unmapped",
+                    dir.virtual_address
+                ),
+            )
+        })?;
 
     let dir_size = dir.size as usize;
+    if dir_size > section_remaining {
+        return Err(AlError::parse(
+            "pe64::reloc",
+            format!(
+                "base relocation directory size {dir_size} exceeds containing section raw bounds ({section_remaining} bytes)"
+            ),
+        ));
+    }
     let dir_end = base_off
         .checked_add(dir_size)
         .ok_or_else(|| AlError::parse("pe64::reloc", "relocation directory offset overflow"))?;

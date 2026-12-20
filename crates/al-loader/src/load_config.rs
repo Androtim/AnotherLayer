@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    read_u16, read_u32, read_u64, rva_to_offset, DataDirectory, Pe64Image, IMAGE_DOS_SIGNATURE,
+    read_u16, read_u32, read_u64, rva_raw_remaining, DataDirectory, Pe64Image, IMAGE_DOS_SIGNATURE,
     IMAGE_NT_OPTIONAL_HDR64_MAGIC, IMAGE_NT_SIGNATURE,
 };
 use al_core::AlError;
@@ -301,21 +301,12 @@ pub fn parse_load_config_from_mapped(image: &[u8]) -> Result<Option<LoadConfig64
 }
 
 fn rva_tail_in_pe<'a>(bytes: &'a [u8], pe: &Pe64Image, rva: u32) -> Result<&'a [u8], LoaderError> {
-    let off = rva_to_offset(&pe.sections, rva).ok_or_else(|| {
+    let (off, sec_remaining) = rva_raw_remaining(&pe.sections, rva).ok_or_else(|| {
         AlError::parse(
             "pe64::load_config",
             format!("load config directory RVA 0x{rva:08x} does not map to any PE section"),
         )
     })?;
-    let sec_remaining = pe
-        .sections
-        .iter()
-        .find(|s| s.rva_to_file_offset(rva).is_some())
-        .map(|s| {
-            let delta = (rva - s.virtual_address) as usize;
-            (s.size_of_raw_data as usize).saturating_sub(delta)
-        })
-        .unwrap_or(0);
     let file_tail = bytes.get(off..).ok_or_else(|| {
         AlError::parse(
             "pe64::load_config",

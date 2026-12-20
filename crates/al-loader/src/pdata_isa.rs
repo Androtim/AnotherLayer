@@ -5,11 +5,12 @@
 // Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24594.pdf
 // Spec: https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/26568.pdf
 
-use crate::{read_u32, Pe64Image};
+use crate::{read_u32, rva_raw_remaining, Pe64Image};
 use al_core::{AlError, AmdIsaInstruction, FlightRecorder};
 use std::time::Instant;
 
-const RUNTIME_FUNCTION_SIZE: usize = 12;
+/// Byte size of one `.pdata` `RUNTIME_FUNCTION` entry.
+pub const RUNTIME_FUNCTION_SIZE: usize = 12;
 /// Generous OOM sanity guard for `.pdata` (`4_000_000` entries ~= 48 MiB).
 const MAX_RUNTIME_FUNCTIONS_GUARD: usize = 4_000_000;
 
@@ -158,14 +159,23 @@ pub fn parse_runtime_functions(
         ));
     }
 
-    let base_off = pe.rva_to_file_offset(dir.virtual_address).ok_or_else(|| {
-        AlError::parse(
-            "pe64::pdata",
-            format!(".pdata RVA 0x{:08x} unmapped", dir.virtual_address),
-        )
-    })?;
+    let (base_off, section_remaining) = rva_raw_remaining(&pe.sections, dir.virtual_address)
+        .ok_or_else(|| {
+            AlError::parse(
+                "pe64::pdata",
+                format!(".pdata RVA 0x{:08x} unmapped", dir.virtual_address),
+            )
+        })?;
 
     let dir_size = dir.size as usize;
+    if dir_size > section_remaining {
+        return Err(AlError::parse(
+            "pe64::pdata",
+            format!(
+                ".pdata directory size {dir_size} exceeds containing section raw bounds ({section_remaining} bytes)"
+            ),
+        ));
+    }
     let dir_end = base_off
         .checked_add(dir_size)
         .ok_or_else(|| AlError::parse("pe64::pdata", ".pdata directory offset overflow"))?;
@@ -174,23 +184,6 @@ pub fn parse_runtime_functions(
             "pe64::pdata",
             ".pdata directory extends past end of file",
         ));
-    }
-
-    if let Some(sec) = pe.sections.iter().find(|s| {
-        dir.virtual_address >= s.virtual_address
-            && dir.virtual_address.saturating_sub(s.virtual_address) < s.size_of_raw_data
-    }) {
-        let delta = dir.virtual_address.saturating_sub(sec.virtual_address) as usize;
-        let section_remaining = (sec.size_of_raw_data as usize).saturating_sub(delta);
-        if dir_size > section_remaining {
-            return Err(AlError::parse(
-                "pe64::pdata",
-                format!(
-                    ".pdata directory size {dir_size} exceeds section `{}` raw bounds ({section_remaining} bytes)",
-                    sec.name
-                ),
-            ));
-        }
     }
 
     let count = dir_size / RUNTIME_FUNCTION_SIZE;
@@ -306,11 +299,19 @@ pub fn resolve_unwind_info(
     mut rf: RuntimeFunction,
 ) -> Result<UnwindInfoHeader, AlError> {
     const MAX_INDIRECTION_DEPTH: usize = 16;
-    for _ in 0..MAX_INDIRECTION_DEPTH {
+    let mut visited = [0usize; MAX_INDIRECTION_DEPTH];
+    for hop in 0..MAX_INDIRECTION_DEPTH {
         if (rf.unwind_info_rva & 1) == 0 {
             return parse_unwind_info(mapped_image, rf.unwind_info_rva as usize);
         }
         let target_off = (rf.unwind_info_rva & !1) as usize;
+        if visited[..hop].contains(&target_off) {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("cyclic indirect RUNTIME_FUNCTION at 0x{target_off:x}"),
+            ));
+        }
+        visited[hop] = target_off;
         let target_end = target_off
             .checked_add(RUNTIME_FUNCTION_SIZE)
             .ok_or_else(|| {
@@ -353,6 +354,18 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
         ));
     }
     let flags = hdr[0] >> 3;
+    if (flags & !0x07) != 0 {
+        return Err(AlError::parse(
+            "pe64::pdata",
+            format!("UNWIND_INFO has reserved flag bits 0x{flags:02x} at 0x{offset:x}"),
+        ));
+    }
+    if (flags & 0x04) != 0 && (flags & 0x03) != 0 {
+        return Err(AlError::parse(
+            "pe64::pdata",
+            format!("UNWIND_INFO combines CHAININFO with EHANDLER/UHANDLER at 0x{offset:x}"),
+        ));
+    }
     let size_of_prolog = hdr[1];
     let count_of_codes = hdr[2];
     let frame_register = hdr[3] & 0x0F;
@@ -376,6 +389,13 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
         let code_offset = codes_bytes[off];
         let unwind_op = codes_bytes[off + 1] & 0x0F;
         let op_info = codes_bytes[off + 1] >> 4;
+        // Spec: UWOP_ALLOC_LARGE (1) only defines OpInfo 0 (2 slots) and 1 (3 slots).
+        if unwind_op == 1 && op_info > 1 {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!("UNWIND_CODE UWOP_ALLOC_LARGE has invalid op_info {op_info} at slot {idx}"),
+            ));
+        }
         let slots = unwind_code_slot_count(unwind_op, op_info);
         if idx + slots > code_count {
             return Err(AlError::parse(
@@ -432,10 +452,21 @@ pub fn parse_unwind_info(bytes: &[u8], offset: usize) -> Result<UnwindInfoHeader
                 "UNWIND_INFO chained RUNTIME_FUNCTION extends past buffer bounds",
             ));
         }
+        let begin_rva = read_u32(bytes, aligned_after_codes)?;
+        let end_rva = read_u32(bytes, aligned_after_codes + 4)?;
+        let unwind_info_rva = read_u32(bytes, aligned_after_codes + 8)?;
+        if end_rva < begin_rva {
+            return Err(AlError::parse(
+                "pe64::pdata",
+                format!(
+                    "UNWIND_INFO chained RUNTIME_FUNCTION has end_rva 0x{end_rva:08x} < begin_rva 0x{begin_rva:08x}"
+                ),
+            ));
+        }
         Some(RuntimeFunction {
-            begin_rva: read_u32(bytes, aligned_after_codes)?,
-            end_rva: read_u32(bytes, aligned_after_codes + 4)?,
-            unwind_info_rva: read_u32(bytes, aligned_after_codes + 8)?,
+            begin_rva,
+            end_rva,
+            unwind_info_rva,
         })
     } else {
         None

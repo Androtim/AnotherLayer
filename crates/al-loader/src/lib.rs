@@ -18,6 +18,12 @@ pub use apiset::{
     canonical_module_name, is_api_set_name, normalize_dll_name, resolve_api_set, ApiSetResolution,
     ApiSetResolver,
 };
+pub use debug_exports::{
+    debug_directory, export_directory, is_forwarded_export_rva, parse_export_directory,
+    parse_export_directory_from_mapped, parse_forwarder_string, resolve_export_chain,
+    ExportDirectory, ExportEntry, ExportTarget, ForwardedSymbol, ResolvedExport,
+    IMAGE_DIRECTORY_ENTRY_DEBUG,
+};
 pub use delay_import::{
     find_delay_import_slot, parse_delay_imports, patch_delay_slot_in_image, resolve_delay_import,
     DelayImportDescriptor, DelayImportResolution,
@@ -53,10 +59,16 @@ pub const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D;
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#signature-image-only
 pub const IMAGE_NT_SIGNATURE: u32 = 0x0000_4550;
 
+/// COFF machine constant for x86 / i386 (`0x014C`).
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
 /// COFF machine constant for x86-64 / AMD64 (`0x8664`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#machine-types
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+/// COFF machine constant for ARM64 (`0xAA64`).
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
 
+/// Optional Header magic for PE32 (`0x010B`).
+pub const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010B;
 /// Optional Header magic for PE32+ (`0x020B`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-image-only
 pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
@@ -64,19 +76,42 @@ pub const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 /// Bit 63 ordinal import flag in PE32+ Import Lookup Tables (`0x8000_0000_0000_0000`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#import-lookup-table
 pub const IMAGE_ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
+/// Mask for reserved bits `[62:16]` in a PE32+ ordinal import thunk (must be zero per spec).
+pub(crate) const IMPORT_ORDINAL_RESERVED_MASK64: u64 = 0x7FFF_FFFF_FFFF_0000;
+/// Mask for reserved bits `[63:31]` in a PE32+ Hint/Name RVA import thunk (must be zero per spec).
+pub(crate) const IMPORT_NAME_RVA_RESERVED_MASK64: u64 = !0x7FFF_FFFF;
 
-/// Well-known data directory indices.
+/// Well-known PE/COFF Optional Header Data Directory indices (`0..=15`).
 // Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#optional-header-data-directories-image-only
 pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+pub const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;
 pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
+pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+pub const IMAGE_DIRECTORY_ENTRY_ARCHITECTURE: usize = 7;
+pub const IMAGE_DIRECTORY_ENTRY_GLOBALPTR: usize = 8;
 pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
 pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
+pub const IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT: usize = 11;
+pub const IMAGE_DIRECTORY_ENTRY_IAT: usize = 12;
 pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
+pub const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
+pub const IMAGE_DIRECTORY_ENTRY_RESERVED: usize = 15;
 
+/// Section header characteristics flags from Microsoft PE/COFF spec.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#section-flags
+pub const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+pub const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+pub const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+pub const IMAGE_SCN_MEM_NOT_CACHED: u32 = 0x0400_0000;
+pub const IMAGE_SCN_MEM_NOT_PAGED: u32 = 0x0800_0000;
+pub const IMAGE_SCN_MEM_SHARED: u32 = 0x1000_0000;
 /// Section header characteristic: section is executable (`IMAGE_SCN_MEM_EXECUTE`).
 pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+/// Section header characteristic: section is readable (`IMAGE_SCN_MEM_READ`).
+pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 /// Section header characteristic: section is writable (`IMAGE_SCN_MEM_WRITE`).
 pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
@@ -85,13 +120,19 @@ pub const IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE: u16 = 0x0040;
 /// OptionalHeader `DllCharacteristics`: image is compatible with NX / Data Execution Prevention.
 pub const IMAGE_DLLCHARACTERISTICS_NX_COMPAT: u16 = 0x0100;
 
-const DOS_HEADER_SIZE: usize = 64;
+/// Byte size of the MS-DOS header (`IMAGE_DOS_HEADER`).
+pub const DOS_HEADER_SIZE: usize = 64;
 const DOS_LFANEW_OFFSET: usize = 0x3C;
-const COFF_HEADER_SIZE: usize = 20;
-const PE64_OPTIONAL_HEADER_MIN_SIZE: usize = 112;
-const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
-const SECTION_HEADER_SIZE: usize = 40;
-const IMPORT_DESCRIPTOR_SIZE: usize = 20;
+/// Byte size of the COFF file header (`IMAGE_FILE_HEADER`).
+pub const COFF_HEADER_SIZE: usize = 20;
+/// Minimum byte size of the PE32+ optional header excluding data directories.
+pub const PE64_OPTIONAL_HEADER_MIN_SIZE: usize = 112;
+/// Byte size of one `IMAGE_DATA_DIRECTORY` entry.
+pub const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
+/// Byte size of one `IMAGE_SECTION_HEADER` entry.
+pub const SECTION_HEADER_SIZE: usize = 40;
+/// Byte size of one `IMAGE_IMPORT_DESCRIPTOR` entry.
+pub const IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const MAX_DATA_DIRECTORIES: usize = 16;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
@@ -378,54 +419,114 @@ impl Pe64Image {
         rva_to_offset(&self.sections, rva)
     }
 
-    /// Returns the `.pdata` exception directory entry if present.
+    /// Returns the data directory at `index` if present and non-empty.
+    #[must_use]
+    pub fn data_directory(&self, index: usize) -> Option<DataDirectory> {
+        self.optional
+            .data_directories
+            .get(index)
+            .copied()
+            .filter(DataDirectory::is_present)
+    }
+
+    /// Returns the export directory (`DataDirectory[0]`) if present.
+    #[must_use]
+    pub fn export_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_EXPORT)
+    }
+
+    /// Returns the import directory (`DataDirectory[1]`) if present.
+    #[must_use]
+    pub fn import_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_IMPORT)
+    }
+
+    /// Returns the resource directory (`DataDirectory[2]`) if present.
+    #[must_use]
+    pub fn resource_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_RESOURCE)
+    }
+
+    /// Returns the `.pdata` exception directory entry (`DataDirectory[3]`) if present.
     #[must_use]
     pub fn exception_directory(&self) -> Option<DataDirectory> {
-        self.optional
-            .data_directories
-            .get(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
-            .copied()
-            .filter(DataDirectory::is_present)
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_EXCEPTION)
     }
 
-    /// Returns the `.reloc` base relocation directory entry if present.
+    /// Returns the certificate/security directory (`DataDirectory[4]`) if present.
+    /// Note: per PE/COFF spec, `virtual_address` is a raw file offset, not an RVA.
+    #[must_use]
+    pub fn security_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
+    }
+
+    /// Returns the `.reloc` base relocation directory entry (`DataDirectory[5]`) if present.
     #[must_use]
     pub fn reloc_directory(&self) -> Option<DataDirectory> {
-        self.optional
-            .data_directories
-            .get(IMAGE_DIRECTORY_ENTRY_BASERELOC)
-            .copied()
-            .filter(DataDirectory::is_present)
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_BASERELOC)
     }
 
-    /// Returns the `.tls` static TLS directory entry if present.
+    /// Returns the debug directory (`DataDirectory[6]`) if present.
+    #[must_use]
+    pub fn debug_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_DEBUG)
+    }
+
+    /// Returns the `.tls` static TLS directory entry (`DataDirectory[9]`) if present.
     #[must_use]
     pub fn tls_directory(&self) -> Option<DataDirectory> {
-        self.optional
-            .data_directories
-            .get(IMAGE_DIRECTORY_ENTRY_TLS)
-            .copied()
-            .filter(DataDirectory::is_present)
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_TLS)
     }
 
     /// Returns the load configuration directory entry (`DataDirectory[10]`) if present.
     #[must_use]
     pub fn load_config_directory(&self) -> Option<DataDirectory> {
-        self.optional
-            .data_directories
-            .get(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
-            .copied()
-            .filter(DataDirectory::is_present)
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
     }
 
-    /// Returns the delay-load import directory entry if present.
+    /// Returns the bound import directory (`DataDirectory[11]`) if present.
+    #[must_use]
+    pub fn bound_import_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)
+    }
+
+    /// Returns the import address table directory (`DataDirectory[12]`) if present.
+    #[must_use]
+    pub fn iat_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_IAT)
+    }
+
+    /// Returns the delay-load import directory entry (`DataDirectory[13]`) if present.
     #[must_use]
     pub fn delay_import_directory(&self) -> Option<DataDirectory> {
-        self.optional
-            .data_directories
-            .get(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
-            .copied()
-            .filter(DataDirectory::is_present)
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+    }
+
+    /// Returns the CLR/COM descriptor directory (`DataDirectory[14]`) if present.
+    #[must_use]
+    pub fn com_descriptor_directory(&self) -> Option<DataDirectory> {
+        self.data_directory(IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+    }
+
+    /// Parses the export directory (`DataDirectory[0]`), including forwarders, from raw PE bytes.
+    pub fn parse_exports(&self, bytes: &[u8]) -> Result<Option<ExportDirectory>, AlError> {
+        parse_export_directory(bytes, self)
+    }
+
+    /// Returns all forwarded export entries (`DLL.Symbol` / `DLL.#Ordinal`) from raw PE bytes.
+    pub fn forwarded_exports(&self, bytes: &[u8]) -> Result<Vec<ExportEntry>, AlError> {
+        let Some(dir) = self.parse_exports(bytes)? else {
+            return Ok(Vec::new());
+        };
+        Ok(dir.forwarded_entries().cloned().collect())
+    }
+
+    /// Parses delay-load imports with per-slot IAT RVAs using the strict `delay_imports` parser.
+    pub fn parse_delay_imports_table(
+        &self,
+        bytes: &[u8],
+    ) -> Result<Vec<delay_imports::DelayImportDescriptor>, AlError> {
+        delay_imports::parse_delay_imports(self, bytes)
     }
 
     /// Returns `true` when `IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE` is set.
@@ -652,6 +753,19 @@ pub(crate) fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<usiz
     sections.iter().find_map(|s| s.rva_to_file_offset(rva))
 }
 
+/// Returns `(file_offset, section_raw_bytes_remaining)` for the first file-backed section
+/// covering `rva`.
+pub(crate) fn rva_raw_remaining(sections: &[SectionHeader], rva: u32) -> Option<(usize, usize)> {
+    for s in sections {
+        if let Some(off) = s.rva_to_file_offset(rva) {
+            let delta = (rva - s.virtual_address) as usize;
+            let remaining = (s.size_of_raw_data as usize).saturating_sub(delta);
+            return Some((off, remaining));
+        }
+    }
+    None
+}
+
 fn parse_imports(
     bytes: &[u8],
     optional: &OptionalHeader64,
@@ -666,17 +780,26 @@ fn parse_imports(
         return Ok(Vec::new());
     };
 
-    let mut desc_off = rva_to_offset(sections, import_dir.virtual_address).ok_or_else(|| {
-        AlError::parse("pe64", "import directory RVA does not map to any section")
-    })?;
+    let (base_desc_off, sec_remaining) = rva_raw_remaining(sections, import_dir.virtual_address)
+        .ok_or_else(|| {
+            AlError::parse("pe64", "import directory RVA does not map to any section")
+        })?;
+    let max_desc_bytes = sec_remaining.min(bytes.len().saturating_sub(base_desc_off));
+    let desc_limit_end = base_desc_off
+        .checked_add(max_desc_bytes)
+        .ok_or_else(|| AlError::parse("pe64", "import directory offset overflow"))?;
+    let mut desc_off = base_desc_off;
 
     let mut entries = Vec::new();
     let mut terminated = false;
     for _ in 0..MAX_IMPORT_DESCRIPTORS {
-        if desc_off.saturating_add(IMPORT_DESCRIPTOR_SIZE) > bytes.len() {
+        let desc_end = desc_off
+            .checked_add(IMPORT_DESCRIPTOR_SIZE)
+            .ok_or_else(|| AlError::parse("pe64", "import descriptor offset overflow"))?;
+        if desc_end > desc_limit_end {
             return Err(AlError::parse(
                 "pe64",
-                "import descriptor extends past end of buffer",
+                "import descriptor extends past section or buffer bounds",
             ));
         }
 
@@ -722,7 +845,7 @@ fn parse_imports(
             symbols,
         });
 
-        desc_off += IMPORT_DESCRIPTOR_SIZE;
+        desc_off = desc_end;
     }
 
     if !terminated {
@@ -740,28 +863,50 @@ pub(crate) fn parse_thunk_table64(
     sections: &[SectionHeader],
     table_rva: u32,
 ) -> Result<Vec<ImportSymbol>, AlError> {
-    let mut thunk_off = rva_to_offset(sections, table_rva).ok_or_else(|| {
-        AlError::parse(
-            "pe64",
-            format!("import thunk table RVA 0x{table_rva:08x} unmapped"),
-        )
-    })?;
+    let (base_thunk_off, sec_remaining) =
+        rva_raw_remaining(sections, table_rva).ok_or_else(|| {
+            AlError::parse(
+                "pe64",
+                format!("import thunk table RVA 0x{table_rva:08x} unmapped"),
+            )
+        })?;
+    let max_thunk_bytes = sec_remaining.min(bytes.len().saturating_sub(base_thunk_off));
+    let thunk_limit_end = base_thunk_off
+        .checked_add(max_thunk_bytes)
+        .ok_or_else(|| AlError::parse("pe64", "import thunk table offset overflow"))?;
+    let mut thunk_off = base_thunk_off;
 
     let mut symbols = Vec::new();
     let mut terminated = false;
     for _ in 0..MAX_THUNKS_PER_DLL {
+        let thunk_end = thunk_off
+            .checked_add(8)
+            .ok_or_else(|| AlError::parse("pe64", "import thunk offset overflow"))?;
+        if thunk_end > thunk_limit_end {
+            return Err(AlError::parse(
+                "pe64",
+                "import thunk table extends past section or buffer bounds",
+            ));
+        }
         let entry = read_u64(bytes, thunk_off)?;
         if entry == 0 {
             terminated = true;
             break;
         }
         if (entry & IMAGE_ORDINAL_FLAG64) != 0 {
+            // Spec: PE32+ Import Lookup Table ordinal entries must have bits [62:16] cleared.
+            if (entry & IMPORT_ORDINAL_RESERVED_MASK64) != 0 {
+                return Err(AlError::parse(
+                    "pe64",
+                    format!("import ordinal entry 0x{entry:016x} has non-zero reserved bits"),
+                ));
+            }
             let ordinal = (entry & 0xFFFF) as u16;
             symbols.push(ImportSymbol::ByOrdinal(ordinal));
         } else {
             // Spec: PE32+ Import Lookup Table entries without bit 63 set store a 31-bit RVA
             // in bits [30:0]; bits [62:31] must be zero.
-            if (entry & !0x7FFF_FFFF) != 0 {
+            if (entry & IMPORT_NAME_RVA_RESERVED_MASK64) != 0 {
                 return Err(AlError::parse(
                     "pe64",
                     format!("import hint/name entry 0x{entry:016x} has non-zero reserved bits"),
@@ -769,6 +914,9 @@ pub(crate) fn parse_thunk_table64(
             }
             let hint_name_rva = u32::try_from(entry)
                 .map_err(|_| AlError::parse("pe64", "import hint/name RVA exceeds 32-bit range"))?;
+            if hint_name_rva == 0 {
+                return Err(AlError::parse("pe64", "import hint/name RVA resolved to 0"));
+            }
             let hint_name_off = rva_to_offset(sections, hint_name_rva).ok_or_else(|| {
                 AlError::parse(
                     "pe64",
@@ -782,9 +930,7 @@ pub(crate) fn parse_thunk_table64(
             let name = read_c_string(bytes, name_off)?;
             symbols.push(ImportSymbol::ByName { hint, name });
         }
-        thunk_off = thunk_off
-            .checked_add(8)
-            .ok_or_else(|| AlError::parse("pe64", "import thunk offset overflow"))?;
+        thunk_off = thunk_end;
     }
 
     if !terminated {

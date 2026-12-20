@@ -1,0 +1,85 @@
+{
+  "entry": 320,
+  "milestone": "M14",
+  "title": "PE64 loader specification audit and hardening across delay-load imports, export forwarders, ordinal imports, .pdata, .tls, and .reloc",
+  "branch": "entry320-loader-pe64-delayload-pdata-tls-audit",
+  "base_commit": "75a8774",
+  "spec_reference": {
+    "source": "Microsoft PE/COFF 64-bit specification and x64 exception handling ABI",
+    "covered_directories": [
+      "DataDirectory[0] IMAGE_DIRECTORY_ENTRY_EXPORT",
+      "DataDirectory[1] IMAGE_DIRECTORY_ENTRY_IMPORT",
+      "DataDirectory[3] IMAGE_DIRECTORY_ENTRY_EXCEPTION (.pdata/.xdata)",
+      "DataDirectory[5] IMAGE_DIRECTORY_ENTRY_BASERELOC (.reloc)",
+      "DataDirectory[9] IMAGE_DIRECTORY_ENTRY_TLS (.tls)",
+      "DataDirectory[10] IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG",
+      "DataDirectory[13] IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (.didat)"
+    ]
+  },
+  "bugs_and_gaps_fixed": [
+    {
+      "file": "crates/al-loader/src/lib.rs",
+      "summary": "Exposed all 16 canonical PE/COFF DataDirectory indices, machine IDs, section flags, and struct size constants; added Pe64Image directory accessors, parse_exports, forwarded_exports, parse_delay_imports_table, and crate-root export/forwarder re-exports; enforced shared rva_raw_remaining section bounds in parse_imports and parse_thunk_table64; enforced checked_add on descriptor offset advancement; rejected non-zero reserved bits [62:16] on ordinal imports and zero hint/name RVAs."
+    },
+    {
+      "file": "crates/al-loader/src/delay_import.rs",
+      "summary": "Validated delay_dir.size (>= 32, multiple of 32, bounded by containing section raw bytes and file length) and required terminator within dir_size; aligned safety caps with delay_imports.rs (4096 descriptors, 65536 thunks); switched legacy VA INT parser to IMAGE_ORDINAL_FLAG64, enforced section raw bounds, rejected non-zero reserved bits [62:16] on ordinal delay imports, and rejected zero legacy hint/name RVAs."
+    },
+    {
+      "file": "crates/al-loader/src/delay_imports.rs",
+      "summary": "Rejected non-zero reserved bits [62:16] on ordinal delay imports and non-zero bits [63:31] on RVA-based delay-import Hint/Name thunks; reused crate::rva_raw_remaining to avoid duplicate linear section scans."
+    },
+    {
+      "file": "crates/al-loader/src/debug_exports.rs",
+      "summary": "Rejected export forwarder RVAs pointing inside the 40-byte IMAGE_EXPORT_DIRECTORY header; rejected control characters in forwarder strings; reused crate::rva_raw_remaining."
+    },
+    {
+      "file": "crates/al-loader/src/pdata_isa.rs",
+      "summary": "Fixed parse_runtime_functions section bounds check to use crate::rva_raw_remaining so unbacked .bss sections cannot shadow file-backed sections; added zero-heap cycle detection to resolve_unwind_info; rejected reserved UNWIND_INFO flag bits, conflicting CHAININFO with EHANDLER/UHANDLER, invalid UWOP_ALLOC_LARGE op_info > 1, and inverted chained RUNTIME_FUNCTION ranges; exported RUNTIME_FUNCTION_SIZE."
+    },
+    {
+      "file": "crates/al-loader/src/tls.rs",
+      "summary": "Enforced containing section raw bounds for IMAGE_TLS_DIRECTORY64 and AddressOfCallBacks table in parse_static_tls; required NULL terminator within MAX_TLS_CALLBACKS in both raw and mapped parsers; validated dir.size >= 40 in parse_static_tls_from_mapped; validated AddressOfIndex has 4 full bytes within SizeOfImage (and mapped slice); exported TLS_DIRECTORY64_SIZE (MSRV 1.80 compatible)."
+    },
+    {
+      "file": "crates/al-loader/src/reloc.rs",
+      "summary": "Exported canonical IMAGE_REL_BASED_* constants and RELOC_BLOCK_HEADER_SIZE; enforced containing section raw bounds on the relocation directory span in parse_base_relocations."
+    },
+    {
+      "file": "crates/al-loader/src/load_config.rs",
+      "summary": "Reused crate::rva_raw_remaining in rva_tail_in_pe; verified all IMAGE_LOAD_CONFIG_DIRECTORY64 field offsets from 0 to 328 match winnt.h."
+    },
+    {
+      "file": "crates/al-loader/tests/loader_fuzz_hardening.rs",
+      "summary": "Updated regression #7 because Pe64Image::parse now strictly rejects a 32-byte delay-import directory lacking a null terminator."
+    }
+  ],
+  "new_tests": [
+    "pe64_spec_abi_and_fuzz::pe64_spec_abi_constants_and_struct_sizes_match_microsoft_spec",
+    "pe64_spec_abi_and_fuzz::pe64_image_exposes_all_directories_exports_and_delay_imports",
+    "pe64_spec_abi_and_fuzz::entry320_delay_import_and_ordinal_import_hardening_regressions",
+    "pe64_spec_abi_and_fuzz::entry320_pdata_tls_reloc_and_section_bounds_regressions",
+    "pe64_spec_abi_and_fuzz::entry320_deterministic_pe64_audit_fuzz_2560_cases"
+  ],
+  "fuzz_coverage": {
+    "new_entry320_deterministic_fuzz_cases": 2560,
+    "existing_loader_mutation_fuzz_cases": 3200,
+    "panics": 0,
+    "ooms": 0
+  },
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_loader_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_loader": {
+      "passed": 67,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 55,
+      "loader_fuzz_hardening": 2,
+      "pe64_fuzz_hardening": 5,
+      "pe64_spec_abi_and_fuzz": 5
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}

@@ -275,11 +275,13 @@ fn loader_security_regressions_fixed() {
     let rwx_pe = Pe64Image::parse(&rwx).expect("RWX PE parses");
     assert_eq!(rwx_pe.writable_executable_sections().len(), 1);
 
-    // 7. Oversized delay-import directory without terminator stops at dir_size.
+    // 7. Delay-import directory without terminator stops at dir_size in both parsers.
     let mut bad_delay = build_seed_pe64();
     let dd_delay = 0x84 + 20 + 112 + IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT * 8;
     write_u32(&mut bad_delay, dd_delay + 4, 32); // only 1 descriptor, non-zero
-    let bad_delay_pe = Pe64Image::parse(&bad_delay).expect("base parse");
+    assert!(Pe64Image::parse(&bad_delay).is_err());
+    let mut bad_delay_pe = Pe64Image::parse(&build_seed_pe64()).expect("base parse");
+    bad_delay_pe.optional.data_directories[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].size = 32;
     assert!(parse_delay_imports_v2(&bad_delay_pe, &bad_delay).is_err());
 
     // 8. 14 legacy prefixes + REX + CLZERO (> 15 bytes) must never emit len > 15.
