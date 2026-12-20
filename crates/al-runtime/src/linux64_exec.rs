@@ -15100,17 +15100,32 @@ unsafe extern "win64" fn hle_message_box_a(
 }
 
 unsafe extern "win64" fn hle_set_process_dpi_aware() -> i32 {
-    al_hle::win64_os_ext::default_os_ext()
-        .godot_user32_batch6
-        .set_process_dpi_aware(true);
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    os_ext.godot_user32_batch6.set_process_dpi_aware(true);
+    if os_ext.engine_ui.dpi_awareness() <= 0 {
+        os_ext.engine_ui.set_dpi_awareness(1);
+    }
     1
 }
 
-unsafe extern "win64" fn hle_set_process_dpi_awareness_context(_ctx: isize) -> i32 {
-    al_hle::win64_os_ext::default_os_ext()
-        .godot_user32_batch6
-        .set_process_dpi_aware(true);
+unsafe extern "win64" fn hle_set_process_dpi_awareness_context(ctx: isize) -> i32 {
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    let aware = !matches!(ctx, -1 | -5);
+    os_ext.godot_user32_batch6.set_process_dpi_aware(aware);
+    let _ = os_ext.engine_ui.set_dpi_awareness_context(ctx);
     1
+}
+
+fn linux_accel_get_key_state(vkey: i32) -> i16 {
+    // SAFETY: Mirrors Win64 HLE call on active guest thread.
+    unsafe { hle_get_key_state(vkey) }
+}
+
+fn linux_accel_send_command(hwnd: usize, cmd_id: u16, wide: bool) -> isize {
+    const WM_COMMAND: u32 = 0x0111;
+    let wparam = u64::from(cmd_id) | (1u64 << 16); // HIWORD = 1 indicates accelerator
+                                                   // SAFETY: Caller supplies a valid Win32 HWND value on the active guest thread.
+    unsafe { send_message_impl(hwnd as *mut c_void, WM_COMMAND, wparam, 0, wide) }
 }
 
 unsafe extern "win64" fn hle_get_dpi_for_window(_hwnd: *mut c_void) -> u32 {
@@ -22413,6 +22428,7 @@ pub(super) fn run_native_linux64(
         fn drop(&mut self) {
             let os_ext = al_hle::win64_os_ext::default_os_ext();
             os_ext.kernel32_rsrc.clear();
+            os_ext.reset_manifest_dpi_awareness();
             os_ext.wintrust_ext.reset();
             os_ext.alacritty_ext.reset();
             os_ext.cli_batch_ext.reset();
@@ -22441,6 +22457,7 @@ pub(super) fn run_native_linux64(
     }
     let os_ext = al_hle::win64_os_ext::default_os_ext();
     os_ext.kernel32_rsrc.clear();
+    os_ext.reset_manifest_dpi_awareness();
     os_ext.winhttp_ext.reset();
     os_ext.wininet_ext.reset();
     os_ext.secur32_ext.reset();
@@ -22497,6 +22514,15 @@ pub(super) fn run_native_linux64(
     os_ext
         .kernel32_rsrc
         .set_primary_module(actual_base as usize);
+    if let Ok(Some(manifest)) = al_loader::extract_decoded_manifest_in_pe(pe_bytes, &pe) {
+        os_ext.apply_manifest_dpi_awareness(manifest.dpi_awareness);
+    }
+    al_hle::win64_os_ext::human_cpp_batch1::set_accelerator_hooks(Some(
+        al_hle::win64_os_ext::human_cpp_batch1::AcceleratorRuntimeHooks {
+            get_key_state: linux_accel_get_key_state,
+            send_command: linux_accel_send_command,
+        },
+    ));
     {
         let mut active = ACTIVE_ENV
             .lock()

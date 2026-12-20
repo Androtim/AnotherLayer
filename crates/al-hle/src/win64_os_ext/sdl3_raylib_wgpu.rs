@@ -3441,6 +3441,31 @@ win64_abi_fn!(hle_load_image_w(
             h as *mut c_void
         }
         IMAGE_BITMAP => {
+            if (fu_load & LR_LOADFROMFILE) == 0 {
+                let res_id = if (name as usize) <= 0xFFFF {
+                    Some(al_loader::resources::ResourceId::Id(name as usize as u32))
+                } else {
+                    (unsafe { read_wstr_bounded(name, MAX_STR_UNITS) }).and_then(|text| {
+                        super::kernel32_rsrc::parse_resource_str_or_hash_id(&text).ok()
+                    })
+                };
+                if let Some(res_name) = res_id {
+                    let ext = default_os_ext();
+                    if let Some(decoded) = ext
+                        .kernel32_rsrc
+                        .load_bitmap_resource(h_inst as usize, &res_name)
+                    {
+                        if let Some(handle) = ext.godot_msvcrt_gdi_final.register_rgba8_bitmap(
+                            decoded.width,
+                            decoded.height,
+                            &decoded.pixels_rgba8,
+                        ) {
+                            st.set_last_error(ERROR_SUCCESS);
+                            return handle as *mut c_void;
+                        }
+                    }
+                }
+            }
             let w = if cx > 0 { cx } else { 16 };
             let h = if cy > 0 { cy } else { 16 };
             if let Some(addr) = lookup_win64_os_export(GDI32_DLL, "CreateBitmap") {

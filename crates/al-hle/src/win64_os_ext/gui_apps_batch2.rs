@@ -9,6 +9,8 @@
 //! Authored from public Microsoft Win32 SDK documentation.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/
 
+use super::default_os_ext;
+use super::human_cpp_batch1::translate_accelerator_msg;
 use super::ole32::hle_co_task_mem_alloc;
 use super::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, E_FAIL, E_NOTIMPL, E_POINTER,
@@ -1003,27 +1005,39 @@ b2_abi_fn!(pub hle_get_window_info(
     1
 });
 
+b2_abi_fn!(pub hle_translate_accelerator_a(
+    h_wnd: *mut c_void,
+    h_acc_table: *mut c_void,
+    lp_msg: *const c_void,
+) -> i32 {
+    unsafe { translate_accelerator_msg(h_wnd, h_acc_table, lp_msg, false) }
+});
+
 b2_abi_fn!(pub hle_translate_accelerator_w(
     h_wnd: *mut c_void,
     h_acc_table: *mut c_void,
     lp_msg: *const c_void,
 ) -> i32 {
-    let _ = (h_wnd, h_acc_table, lp_msg);
-    0
+    unsafe { translate_accelerator_msg(h_wnd, h_acc_table, lp_msg, true) }
 });
 
 b2_abi_fn!(pub hle_get_awareness_from_dpi_awareness_context(value: isize) -> i32 {
-    let _ = value;
-    2 // DPI_AWARENESS_PER_MONITOR_AWARE
+    match value {
+        -1 | -5 => 0, // DPI_AWARENESS_UNAWARE
+        -2 => 1,      // DPI_AWARENESS_SYSTEM_AWARE
+        -3 | -4 => 2, // DPI_AWARENESS_PER_MONITOR_AWARE
+        _ => default_os_ext().engine_ui.dpi_awareness().max(0),
+    }
 });
 
 b2_abi_fn!(pub hle_get_thread_dpi_awareness_context() -> isize {
-    -4 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    default_os_ext().engine_ui.dpi_awareness_context()
 });
 
 b2_abi_fn!(pub hle_set_thread_dpi_awareness_context(dpi_context: isize) -> isize {
-    let _ = dpi_context;
-    -4 // previous context: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    default_os_ext()
+        .engine_ui
+        .set_dpi_awareness_context(dpi_context)
 });
 
 b2_abi_fn!(pub hle_get_icon_info(
@@ -2201,7 +2215,7 @@ b2_abi_fn!(pub hle_extract_icon_w(
 });
 
 b2_abi_fn!(pub hle_get_window_dpi_awareness_context(_hwnd: *mut c_void) -> isize {
-    -4 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    default_os_ext().engine_ui.dpi_awareness_context()
 });
 
 b2_abi_fn!(pub hle_system_parameters_info_for_dpi(
@@ -3118,6 +3132,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
             hle_co_register_class_object as *const () as usize
         }
         ("user32.dll", "GetWindowInfo") => hle_get_window_info as *const () as usize,
+        ("user32.dll", "TranslateAcceleratorA") => {
+            hle_translate_accelerator_a as *const () as usize
+        }
         ("user32.dll", "TranslateAcceleratorW") => {
             hle_translate_accelerator_w as *const () as usize
         }
@@ -3475,6 +3492,7 @@ mod tests {
             ("kernel32.dll", "DiscardVirtualMemory"),
             ("ole32.dll", "CoRegisterClassObject"),
             ("user32.dll", "GetWindowInfo"),
+            ("user32.dll", "TranslateAcceleratorA"),
             ("user32.dll", "TranslateAcceleratorW"),
             ("user32.dll", "GetAwarenessFromDpiAwarenessContext"),
             ("user32.dll", "GetThreadDpiAwarenessContext"),
@@ -3863,7 +3881,10 @@ mod tests {
             );
             assert_eq!(ret_buf[0], 0);
             assert!(hle_extract_icon_w(ptr::null_mut(), ptr::null(), 0).is_null());
-            assert_eq!(hle_get_window_dpi_awareness_context(ptr::null_mut()), -4);
+            assert!(matches!(
+                hle_get_window_dpi_awareness_context(ptr::null_mut()),
+                -5..=-1
+            ));
 
             let mut rect = [0i32; 4];
             assert_eq!(

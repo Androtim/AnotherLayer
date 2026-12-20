@@ -562,10 +562,45 @@ impl Win64OsExtContext {
         self.msvcp140_ext.detach_runtime_hooks();
         self.gui_apps_ext.detach_runtime_hooks();
         self.uv_ext.detach_runtime_hooks();
+        human_cpp_batch1::set_accelerator_hooks(None);
         *self
             .recorder
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Applies manifest-declared DPI awareness from `al_loader::extract_decoded_manifest_in_pe`.
+    pub fn apply_manifest_dpi_awareness(&self, awareness: al_loader::resources::DpiAwareness) {
+        use al_loader::resources::DpiAwareness;
+        match awareness {
+            DpiAwareness::Unaware => {
+                self.godot_user32_batch6.set_process_dpi_aware(false);
+                self.engine_ui.set_dpi_awareness(0);
+                let _ = self.engine_ui.set_dpi_awareness_context(-1);
+            }
+            DpiAwareness::System => {
+                self.godot_user32_batch6.set_process_dpi_aware(true);
+                self.engine_ui.set_dpi_awareness(1);
+                let _ = self.engine_ui.set_dpi_awareness_context(-2);
+            }
+            DpiAwareness::PerMonitor => {
+                self.godot_user32_batch6.set_process_dpi_aware(true);
+                self.engine_ui.set_dpi_awareness(2);
+                let _ = self.engine_ui.set_dpi_awareness_context(-3);
+            }
+            DpiAwareness::PerMonitorV2 => {
+                self.godot_user32_batch6.set_process_dpi_aware(true);
+                self.engine_ui.set_dpi_awareness(2);
+                let _ = self.engine_ui.set_dpi_awareness_context(-4);
+            }
+            DpiAwareness::Unknown => {}
+        }
+    }
+
+    /// Resets manifest/process DPI awareness state back to defaults.
+    pub fn reset_manifest_dpi_awareness(&self) {
+        self.godot_user32_batch6.set_process_dpi_aware(false);
+        self.engine_ui.reset_dpi_awareness();
     }
 
     pub(crate) fn recorder(&self) -> Option<&FlightRecorder> {
@@ -880,9 +915,10 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             | "FillRect",
         ) => Some(ImportResolution::HleImplemented),
         ("user32.dll", "WaitForInputIdle") => Some(ImportResolution::HleStubbed),
-        ("shcore.dll", "GetDpiForMonitor" | "SetProcessDpiAwareness") => {
-            Some(ImportResolution::HleImplemented)
-        }
+        (
+            "shcore.dll",
+            "GetDpiForMonitor" | "GetProcessDpiAwareness" | "SetProcessDpiAwareness",
+        ) => Some(ImportResolution::HleImplemented),
         (
             "dwmapi.dll",
             "DwmGetWindowAttribute"

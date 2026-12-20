@@ -7,10 +7,13 @@
 //! Authored from public Microsoft Win32 SDK documentation.
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/
 
+use super::default_os_ext;
 use super::gui_apps_batch2::hle_il_create_from_path_w;
+use super::kernel32_rsrc::parse_resource_str_or_hash_id;
 use super::ole32::hle_co_task_mem_alloc;
 use crate::resolver::ImportResolution;
 use al_loader::canonical_module_name;
+use al_loader::resources::ResourceId;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
@@ -638,9 +641,31 @@ hcb5_abi_fn!(pub hle_str_copy_n_w(
 
 // ---- 8. USER32.dll (LoadBitmapW + DDEML) ----
 
-hcb5_abi_fn!(pub hle_load_bitmap_w(_h_instance: *mut c_void, lp_bitmap_name: *const u16) -> *mut c_void {
+hcb5_abi_fn!(pub hle_load_bitmap_w(h_instance: *mut c_void, lp_bitmap_name: *const u16) -> *mut c_void {
     if lp_bitmap_name.is_null() {
         return ptr::null_mut();
+    }
+    let res_id = if (lp_bitmap_name as usize) <= 0xFFFF {
+        Some(ResourceId::Id(lp_bitmap_name as usize as u32))
+    } else {
+        let units = unsafe { read_wstr_vec(lp_bitmap_name, 1024) };
+        let text = String::from_utf16_lossy(&units);
+        parse_resource_str_or_hash_id(&text).ok()
+    };
+    if let Some(res_name) = res_id {
+        let ext = default_os_ext();
+        if let Some(decoded) = ext
+            .kernel32_rsrc
+            .load_bitmap_resource(h_instance as usize, &res_name)
+        {
+            if let Some(handle) = ext.godot_msvcrt_gdi_final.register_rgba8_bitmap(
+                decoded.width,
+                decoded.height,
+                &decoded.pixels_rgba8,
+            ) {
+                return handle as *mut c_void;
+            }
+        }
     }
     NEXT_BITMAP_HANDLE.fetch_add(1, Ordering::Relaxed) as *mut c_void
 });
@@ -1130,5 +1155,96 @@ mod tests {
             assert!(!pidl.is_null());
             hle_il_free(pidl);
         }
+    }
+
+    #[test]
+    fn load_bitmap_w_and_load_image_w_decode_rt_bitmap_resource() {
+        use super::super::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
+        use al_loader::resources::{LANG_NEUTRAL, RT_BITMAP};
+
+        // 2x2 top-down 24-bpp BI_RGB DIB (40-byte BITMAPINFOHEADER, 8-byte aligned rows).
+        let mut dib = Vec::with_capacity(40 + 16);
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&2i32.to_le_bytes()); // biWidth = 2
+        dib.extend_from_slice(&(-2i32).to_le_bytes()); // biHeight = -2 (top-down)
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes = 1
+        dib.extend_from_slice(&24u16.to_le_bytes()); // biBitCount = 24
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+        dib.extend_from_slice(&16u32.to_le_bytes()); // biSizeImage
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        // Row 0 (BGR): red (0,0,255), green (0,255,0), 2 bytes padding.
+        dib.extend_from_slice(&[0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00]);
+        // Row 1 (BGR): blue (255,0,0), white (255,255,255), 2 bytes padding.
+        dib.extend_from_slice(&[0xFF, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00]);
+
+        let hmod = 0x7F39_8001usize;
+        let dir = ResourceDirectory {
+            has_rsrc: true,
+            entries: vec![ResourceDirectoryItem {
+                res_type: ResourceId::Id(RT_BITMAP),
+                res_name: ResourceId::Id(42),
+                language: LANG_NEUTRAL,
+                code_page: 0,
+                data: dib,
+            }],
+        };
+        let ext = default_os_ext();
+        ext.kernel32_rsrc.register_directory(hmod, dir);
+
+        unsafe {
+            let hbm = hle_load_bitmap_w(hmod as *mut c_void, 42usize as *const u16);
+            assert!(!hbm.is_null());
+            let obj = ext
+                .godot_msvcrt_gdi_final
+                .query_bitmap_object(hbm as usize)
+                .expect("decoded RT_BITMAP registered in GDI state");
+            assert_eq!(i32::from_le_bytes([obj[4], obj[5], obj[6], obj[7]]), 2);
+            assert_eq!(i32::from_le_bytes([obj[8], obj[9], obj[10], obj[11]]), 2);
+            assert_eq!(u16::from_le_bytes([obj[18], obj[19]]), 32);
+
+            let (w, h, bpp, bgra) = ext
+                .godot_msvcrt_gdi_final
+                .query_bitmap_pixels(hbm as usize)
+                .expect("pixels stored");
+            assert_eq!((w, h, bpp), (2, 2, 32));
+            assert_eq!(&bgra[0..4], &[0x00, 0x00, 0xFF, 0xFF]); // red in BGRA
+            assert_eq!(&bgra[4..8], &[0x00, 0xFF, 0x00, 0xFF]); // green in BGRA
+            assert_eq!(&bgra[8..12], &[0xFF, 0x00, 0x00, 0xFF]); // blue in BGRA
+            assert_eq!(&bgra[12..16], &[0xFF, 0xFF, 0xFF, 0xFF]); // white in BGRA
+
+            let load_image_addr =
+                super::super::lookup_win64_os_export("user32.dll", "LoadImageW").unwrap();
+            #[cfg(target_arch = "x86_64")]
+            let load_image_w: unsafe extern "win64" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                i32,
+                i32,
+                u32,
+            ) -> *mut c_void = std::mem::transmute(load_image_addr as usize);
+            #[cfg(not(target_arch = "x86_64"))]
+            let load_image_w: unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                u32,
+                i32,
+                i32,
+                u32,
+            ) -> *mut c_void = std::mem::transmute(load_image_addr as usize);
+            let hbm2 = load_image_w(hmod as *mut c_void, 42usize as *const u16, 0, 0, 0, 0);
+            assert!(!hbm2.is_null());
+            let (w2, h2, _, bgra2) = ext
+                .godot_msvcrt_gdi_final
+                .query_bitmap_pixels(hbm2 as usize)
+                .expect("LoadImageW decoded pixels");
+            assert_eq!((w2, h2), (2, 2));
+            assert_eq!(bgra2, bgra);
+        }
+
+        ext.kernel32_rsrc.unregister_module(hmod);
     }
 }

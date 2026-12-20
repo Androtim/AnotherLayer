@@ -171,6 +171,12 @@ pub const IID_ID3D11_TEXTURE2D1: Guid = Guid::new(
     0x4617,
     [0x9c, 0xcb, 0x4d, 0x3a, 0x43, 0x67, 0xe7, 0xbb],
 );
+pub const IID_ID3D11_TEXTURE3D: Guid = Guid::new(
+    0x037e_866e,
+    0xf56d,
+    0x4357,
+    [0xa8, 0xaf, 0x9d, 0xab, 0xbe, 0x6e, 0x25, 0x0e],
+);
 pub const IID_ID3D11_VIEW: Guid = Guid::new(
     0x839d_1216,
     0xbb2e,
@@ -310,6 +316,20 @@ pub struct D3d11Texture2dDesc1 {
     pub cpu_access_flags: u32,
     pub misc_flags: u32,
     pub texture_layout: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3d11Texture3dDesc {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub format: u32,
+    pub usage: u32,
+    pub bind_flags: u32,
+    pub cpu_access_flags: u32,
+    pub misc_flags: u32,
 }
 
 #[repr(C)]
@@ -822,6 +842,7 @@ fn acquire_bridge_for_create(
 enum D3d11ResourceMeta {
     Buffer { desc: D3d11BufferDesc },
     Texture2D { desc: D3d11Texture2dDesc },
+    Texture3D { desc: D3d11Texture3dDesc },
 }
 
 #[derive(Debug)]
@@ -853,6 +874,7 @@ impl D3d11ResourceEntry {
             D3d11ResourceMeta::Texture2D { desc } => {
                 (desc.mip_levels.max(1) as usize) * (desc.array_size.max(1) as usize)
             }
+            D3d11ResourceMeta::Texture3D { desc } => desc.mip_levels.max(1) as usize,
         };
         self.readback_valid_subs.insert(subresource);
         if self.readback_valid_subs.len() >= total {
@@ -894,6 +916,13 @@ impl D3d11ResourceEntry {
                 desc.array_size.max(1),
                 desc.format,
             )),
+            D3d11ResourceMeta::Texture3D { desc } => Some((
+                desc.width.max(1),
+                desc.height.max(1),
+                desc.mip_levels.max(1),
+                1,
+                desc.format,
+            )),
             D3d11ResourceMeta::Buffer { .. } => None,
         }
     }
@@ -901,7 +930,7 @@ impl D3d11ResourceEntry {
     fn buffer_byte_width(&self) -> Option<u32> {
         match self.meta {
             D3d11ResourceMeta::Buffer { desc } => Some(desc.byte_width),
-            D3d11ResourceMeta::Texture2D { .. } => None,
+            D3d11ResourceMeta::Texture2D { .. } | D3d11ResourceMeta::Texture3D { .. } => None,
         }
     }
 }
@@ -1216,6 +1245,42 @@ impl D3d11DeviceState {
                 src_offset: 0,
                 num_bytes: byte_len,
             });
+        } else if let D3d11ResourceMeta::Texture3D { desc } = res.meta {
+            let bytes = res.cpu_bytes.clone();
+            let byte_len = bytes.len() as u64;
+            res.cpu_dirty = false;
+            let scratch_id = bridge.alloc_next_id();
+            inner
+                .pending
+                .scratch_uploads
+                .push((scratch_id, bytes, byte_len));
+            let mips = desc.mip_levels.max(1);
+            let mut off = 0usize;
+            for mip in 0..mips {
+                let mw = (desc.width >> mip).max(1);
+                let mh = (desc.height >> mip).max(1);
+                let md = (desc.depth >> mip).max(1);
+                let rp = dxgi_format_row_bytes(desc.format, mw);
+                let rows = dxgi_format_row_count(desc.format, mh);
+                let mip_bytes = (rp as usize)
+                    .saturating_mul(rows as usize)
+                    .saturating_mul(md as usize);
+                upload_cmds.push(D3d12ExecCommand::CopyBufferToTexture {
+                    dst_tex_id: res_id,
+                    dst_mip: mip,
+                    dst_array_slice: 0,
+                    dst_x: 0,
+                    dst_y: 0,
+                    dst_z: 0,
+                    src_buf_id: scratch_id,
+                    src_offset: off as u64,
+                    row_pitch: rp,
+                    width: mw,
+                    height: mh,
+                    depth: md,
+                });
+                off = off.saturating_add(mip_bytes);
+            }
         } else if let Some((w, h, mips, array_size, format)) = res.texture_dims() {
             let bytes = res.cpu_bytes.clone();
             let byte_len = bytes.len() as u64;
@@ -1382,6 +1447,19 @@ impl D3d11DeviceState {
                         res.is_readback_host_visible(),
                     )),
                 ),
+                D3d11ResourceMeta::Texture3D { desc } => {
+                    let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+                    let mw = (desc.width >> mip).max(1);
+                    let mh = (desc.height >> mip).max(1);
+                    let md = (desc.depth >> mip).max(1);
+                    let rp = dxgi_format_row_bytes(desc.format, mw);
+                    let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
+                    let total = (dp as usize).saturating_mul(md as usize);
+                    (
+                        Some(res.spec.clone()),
+                        Some((false, total, mip, 0, mw, mh, rp, 0, false)),
+                    )
+                }
                 D3d11ResourceMeta::Texture2D { desc } => {
                     let (mip, slice, mw, mh) = resolve_subresource_dims(
                         desc.width,
@@ -1633,6 +1711,10 @@ enum D3d11Payload {
         state: Arc<D3d11DeviceState>,
         id: u64,
     },
+    Texture3D {
+        state: Arc<D3d11DeviceState>,
+        id: u64,
+    },
     DxgiSurface {
         state: Arc<D3d11DeviceState>,
         id: u64,
@@ -1702,6 +1784,7 @@ impl D3d11Payload {
             Self::CommandList(cl) => &cl.state,
             Self::Buffer { state, .. }
             | Self::Texture2D { state, .. }
+            | Self::Texture3D { state, .. }
             | Self::DxgiSurface { state, .. }
             | Self::Rtv { state, .. }
             | Self::Srv { state, .. }
@@ -1729,6 +1812,7 @@ impl D3d11Payload {
             Self::CommandList(cl) => cl.id,
             Self::Buffer { id, .. }
             | Self::Texture2D { id, .. }
+            | Self::Texture3D { id, .. }
             | Self::DxgiSurface { id, .. }
             | Self::Rtv { id, .. }
             | Self::Srv { id, .. }
@@ -1748,9 +1832,10 @@ impl D3d11Payload {
 
     fn resource_id(&self) -> Option<u64> {
         match self {
-            Self::Buffer { id, .. } | Self::Texture2D { id, .. } | Self::DxgiSurface { id, .. } => {
-                Some(*id)
-            }
+            Self::Buffer { id, .. }
+            | Self::Texture2D { id, .. }
+            | Self::Texture3D { id, .. }
+            | Self::DxgiSurface { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -1832,6 +1917,11 @@ fn supports_iid(payload: &D3d11Payload, iid: &Guid) -> bool {
                 || *iid == IID_ID3D11_RESOURCE
                 || *iid == IID_ID3D11_TEXTURE2D
                 || *iid == IID_ID3D11_TEXTURE2D1
+        }
+        D3d11Payload::Texture3D { .. } => {
+            *iid == IID_ID3D11_DEVICE_CHILD
+                || *iid == IID_ID3D11_RESOURCE
+                || *iid == IID_ID3D11_TEXTURE3D
         }
         D3d11Payload::DxgiSurface { .. } => {
             *iid == IID_IDXGI_OBJECT
@@ -2230,6 +2320,7 @@ unsafe fn res_get_type_impl(this: *mut D3d11ComObject, p_dim: *mut u32) {
         D3d11Payload::Texture2D { .. } | D3d11Payload::DxgiSurface { .. } => {
             D3D11_RESOURCE_DIMENSION_TEXTURE2D
         }
+        D3d11Payload::Texture3D { .. } => D3D11_RESOURCE_DIMENSION_TEXTURE3D,
         _ => 0,
     };
 }
@@ -2306,6 +2397,30 @@ unsafe fn tex2d_get_desc_impl(this: *mut D3d11ComObject, p_desc: *mut D3d11Textu
         return;
     };
     if let Some(D3d11ResourceMeta::Texture2D { desc }) = obj
+        .payload
+        .state()
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .resources
+        .get(&rid)
+        .map(|r| &r.meta)
+    {
+        ptr::write_unaligned(p_desc, *desc);
+    }
+}
+
+unsafe fn tex3d_get_desc_impl(this: *mut D3d11ComObject, p_desc: *mut D3d11Texture3dDesc) {
+    if !is_valid_mut_ptr(p_desc) {
+        return;
+    }
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(rid) = obj.payload.resource_id() else {
+        return;
+    };
+    if let Some(D3d11ResourceMeta::Texture3D { desc }) = obj
         .payload
         .state()
         .inner
@@ -2876,6 +2991,113 @@ unsafe fn dev_create_texture2d_impl(
     S_OK
 }
 
+unsafe fn dev_create_texture3d_impl(
+    this: *mut D3d11ComObject,
+    p_desc: *const D3d11Texture3dDesc,
+    p_init: *const D3d11SubresourceData,
+    pp_tex: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_tex) {
+        *pp_tex = ptr::null_mut();
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    if !is_valid_ptr(p_desc) {
+        return E_INVALIDARG;
+    }
+    let mut desc = ptr::read_unaligned(p_desc);
+    if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+        return E_INVALIDARG;
+    }
+    if desc.mip_levels == 0 {
+        let max_dim = desc.width.max(desc.height).max(desc.depth);
+        desc.mip_levels = 32 - max_dim.leading_zeros();
+    }
+    let s = Arc::clone(obj.payload.state());
+    let id = s.alloc_id();
+
+    let mut total_bytes = 0usize;
+    let mut mip_offsets = Vec::with_capacity(desc.mip_levels as usize);
+    for mip in 0..desc.mip_levels {
+        let mw = (desc.width >> mip).max(1);
+        let mh = (desc.height >> mip).max(1);
+        let md = (desc.depth >> mip).max(1);
+        let rp = dxgi_format_row_bytes(desc.format, mw) as usize;
+        let rows = dxgi_format_row_count(desc.format, mh) as usize;
+        let dp = rp.saturating_mul(rows);
+        mip_offsets.push((total_bytes, rp, rows, dp, md as usize));
+        total_bytes = total_bytes.saturating_add(dp.saturating_mul(md as usize));
+    }
+    let mut cpu_bytes = vec![0u8; total_bytes];
+    let mut cpu_dirty = false;
+    if is_valid_ptr(p_init) {
+        for (mip, &(dst_off, dst_rp, rows, dst_dp, md)) in mip_offsets.iter().enumerate() {
+            let init = ptr::read_unaligned(p_init.add(mip));
+            if !is_valid_ptr(init.p_sys_mem) {
+                continue;
+            }
+            let src_rp = if init.sys_mem_pitch == 0 {
+                dst_rp
+            } else {
+                init.sys_mem_pitch as usize
+            };
+            let src_dp = if init.sys_mem_slice_pitch == 0 {
+                src_rp.saturating_mul(rows)
+            } else {
+                init.sys_mem_slice_pitch as usize
+            };
+            let copy_w = dst_rp.min(src_rp);
+            for z in 0..md {
+                for y in 0..rows {
+                    let s_ptr = init.p_sys_mem.cast::<u8>().add(z * src_dp + y * src_rp);
+                    let d_off = dst_off + z * dst_dp + y * dst_rp;
+                    if d_off + copy_w <= cpu_bytes.len() {
+                        ptr::copy_nonoverlapping(s_ptr, cpu_bytes.as_mut_ptr().add(d_off), copy_w);
+                    }
+                }
+            }
+            cpu_dirty = true;
+        }
+    }
+
+    let is_rtv = (desc.bind_flags & D3D11_BIND_RENDER_TARGET) != 0;
+    let entry = D3d11ResourceEntry {
+        meta: D3d11ResourceMeta::Texture3D { desc },
+        spec: D3d12ExecResourceSpec {
+            id,
+            kind: D3d12ExecResourceKind::Texture {
+                dimension: 4, // D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                width: desc.width,
+                height: desc.height,
+                depth_or_array_size: desc.depth,
+                mip_levels: desc.mip_levels,
+                sample_count: 1,
+                dxgi_format: desc.format,
+                is_depth: false,
+                is_rtv,
+            },
+            placed_heap: None,
+        },
+        cpu_bytes,
+        cpu_dirty,
+        gpu_dirty: false,
+        readback_valid_subs: BTreeSet::new(),
+        eviction_priority: 0,
+        mapped_mode: None,
+    };
+    s.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .resources
+        .insert(id, entry);
+    s.record_call("ID3D11Device::CreateTexture3D");
+    if is_valid_mut_ptr(pp_tex) {
+        *pp_tex = alloc_obj(D3d11Payload::Texture3D { state: s, id }).cast();
+    }
+    S_OK
+}
+
 unsafe fn dev_create_rtv_impl(
     this: *mut D3d11ComObject,
     p_res: *mut D3d11ComObject,
@@ -2956,6 +3178,10 @@ unsafe fn dev_create_srv_impl(
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let is_tex3d = inner
+        .resources
+        .get(&rid)
+        .is_some_and(|r| matches!(r.meta, D3d11ResourceMeta::Texture3D { .. }));
     let tex_info = inner
         .resources
         .get(&rid)
@@ -2969,7 +3195,7 @@ unsafe fn dev_create_srv_impl(
     } else if let Some((_, _, mips, _, fmt)) = tex_info {
         D3d11ShaderResourceViewDesc {
             format: fmt,
-            view_dimension: 4, // TEXTURE2D
+            view_dimension: if is_tex3d { 8 } else { 4 }, // TEXTURE3D or TEXTURE2D
             data: [0, mips, 0, 0],
         }
     } else {
@@ -3760,6 +3986,17 @@ fn srv_subresource_range(
             };
             (first_mip, mips, first_slice, slices)
         }
+        // D3D11_SRV_DIMENSION_TEXTURE3D (8)
+        8 => {
+            let first_mip = desc.data[0].min(total_mips.saturating_sub(1));
+            let rem = total_mips.saturating_sub(first_mip).max(1);
+            let mips = if desc.data[1] == 0 || desc.data[1] == u32::MAX {
+                rem
+            } else {
+                desc.data[1].min(rem)
+            };
+            (first_mip, mips, 0, 1)
+        }
         _ => (0, total_mips, 0, 1),
     }
 }
@@ -3864,7 +4101,11 @@ fn collect_bound_slots_for_stage(
                                     D3d11ViewKind::Srv(d) => {
                                         let (fm, mc, fs, sc) =
                                             srv_subresource_range(&d, tex_desc.as_ref());
-                                        let vd = if d.view_dimension == 5 { 5 } else { 4 };
+                                        let vd = match d.view_dimension {
+                                            5 => 5,
+                                            8 => 8,
+                                            _ => 4,
+                                        };
                                         (d.format, fm, mc, fs, sc, vd)
                                     }
                                     _ => (0, 0, 1, 0, 1, 4),
@@ -5024,7 +5265,7 @@ unsafe fn ctx_update_subresource_impl(
     p_dst_box: *const D3d11Box,
     p_src_data: *const c_void,
     src_row_pitch: u32,
-    _src_depth_pitch: u32,
+    src_depth_pitch: u32,
 ) {
     let Some(obj) = valid_obj(this) else {
         return;
@@ -5079,6 +5320,76 @@ unsafe fn ctx_update_subresource_impl(
                         num_bytes: len as u64,
                     });
                 }
+            }
+            D3d11ResourceMeta::Texture3D { desc } => {
+                let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+                let mw = (desc.width >> mip).max(1);
+                let mh = (desc.height >> mip).max(1);
+                let md = (desc.depth >> mip).max(1);
+                let (bx, by, bz, bw, bh, bd) = match box_opt {
+                    Some(b) => (
+                        b.left.min(mw),
+                        b.top.min(mh),
+                        b.front.min(md),
+                        b.right
+                            .saturating_sub(b.left)
+                            .min(mw.saturating_sub(b.left)),
+                        b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                        b.back
+                            .saturating_sub(b.front)
+                            .min(md.saturating_sub(b.front)),
+                    ),
+                    None => (0, 0, 0, mw, mh, md),
+                };
+                if bw == 0 || bh == 0 || bd == 0 {
+                    return;
+                }
+                let copy_w_bytes = dxgi_format_row_bytes(desc.format, bw) as usize;
+                let src_rp = if src_row_pitch == 0 {
+                    copy_w_bytes
+                } else {
+                    src_row_pitch as usize
+                };
+                let rows = dxgi_format_row_count(desc.format, bh) as usize;
+                let src_dp = if src_depth_pitch == 0 {
+                    src_rp.saturating_mul(rows)
+                } else {
+                    src_depth_pitch as usize
+                };
+                let dst_dp = copy_w_bytes.saturating_mul(rows);
+                let mut bytes = vec![0u8; dst_dp.saturating_mul(bd as usize)];
+                for z in 0..bd as usize {
+                    for y in 0..rows {
+                        let s_ptr = p_src_data.cast::<u8>().add(z * src_dp + y * src_rp);
+                        ptr::copy_nonoverlapping(
+                            s_ptr,
+                            bytes.as_mut_ptr().add(z * dst_dp + y * copy_w_bytes),
+                            copy_w_bytes,
+                        );
+                    }
+                }
+                let sid = s.alloc_id();
+                d.pending.referenced_res_ids.insert(dst_id);
+                d.dirty_gpu_res_ids.insert(dst_id);
+                d.pending
+                    .scratch_uploads
+                    .push((sid, bytes, (dst_dp * bd as usize) as u64));
+                d.pending
+                    .commands
+                    .push(D3d12ExecCommand::CopyBufferToTexture {
+                        dst_tex_id: dst_id,
+                        dst_mip: mip,
+                        dst_array_slice: 0,
+                        dst_x: bx,
+                        dst_y: by,
+                        dst_z: bz,
+                        src_buf_id: sid,
+                        src_offset: 0,
+                        row_pitch: copy_w_bytes as u32,
+                        width: bw,
+                        height: bh,
+                        depth: bd,
+                    });
             }
             D3d11ResourceMeta::Texture2D { desc } => {
                 let (mip, slice, mw, mh) = resolve_subresource_dims(
@@ -5170,6 +5481,69 @@ unsafe fn ctx_update_subresource_impl(
                 res.cpu_bytes[left as usize..right as usize].copy_from_slice(src);
                 res.cpu_dirty = true;
             }
+        }
+        D3d11ResourceMeta::Texture3D { desc } => {
+            let mip = dst_subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+            let mw = (desc.width >> mip).max(1);
+            let mh = (desc.height >> mip).max(1);
+            let md = (desc.depth >> mip).max(1);
+            let mut base_off = 0usize;
+            for m in 0..mip {
+                let pmw = (desc.width >> m).max(1);
+                let pmh = (desc.height >> m).max(1);
+                let pmd = (desc.depth >> m).max(1);
+                let prp = dxgi_format_row_bytes(desc.format, pmw) as usize;
+                let prows = dxgi_format_row_count(desc.format, pmh) as usize;
+                base_off = base_off.saturating_add(prp * prows * pmd as usize);
+            }
+            let dst_rp = dxgi_format_row_bytes(desc.format, mw) as usize;
+            let dst_rows = dxgi_format_row_count(desc.format, mh) as usize;
+            let dst_dp = dst_rp.saturating_mul(dst_rows);
+            let (bx, by, bz, bw, bh, bd) = match box_opt {
+                Some(b) => (
+                    b.left.min(mw),
+                    b.top.min(mh),
+                    b.front.min(md),
+                    b.right
+                        .saturating_sub(b.left)
+                        .min(mw.saturating_sub(b.left)),
+                    b.bottom.saturating_sub(b.top).min(mh.saturating_sub(b.top)),
+                    b.back
+                        .saturating_sub(b.front)
+                        .min(md.saturating_sub(b.front)),
+                ),
+                None => (0, 0, 0, mw, mh, md),
+            };
+            let bpp = dxgi_format_byte_size(desc.format) as usize;
+            let copy_w_bytes = dxgi_format_row_bytes(desc.format, bw) as usize;
+            let src_rp = if src_row_pitch == 0 {
+                copy_w_bytes
+            } else {
+                src_row_pitch as usize
+            };
+            let rows = dxgi_format_row_count(desc.format, bh) as usize;
+            let src_dp = if src_depth_pitch == 0 {
+                src_rp.saturating_mul(rows)
+            } else {
+                src_depth_pitch as usize
+            };
+            let y0 = dxgi_format_row_count(desc.format, by) as usize;
+            let x0_bytes = (bx as usize) * bpp;
+            for z in 0..bd as usize {
+                for y in 0..rows {
+                    let s_ptr = p_src_data.cast::<u8>().add(z * src_dp + y * src_rp);
+                    let d_off =
+                        base_off + (bz as usize + z) * dst_dp + (y0 + y) * dst_rp + x0_bytes;
+                    if d_off + copy_w_bytes <= res.cpu_bytes.len() {
+                        ptr::copy_nonoverlapping(
+                            s_ptr,
+                            res.cpu_bytes.as_mut_ptr().add(d_off),
+                            copy_w_bytes,
+                        );
+                    }
+                }
+            }
+            res.cpu_dirty = true;
         }
         D3d11ResourceMeta::Texture2D { desc } => {
             let (_mip, _slice, mw, mh) = resolve_subresource_dims(
@@ -5274,6 +5648,15 @@ unsafe fn ctx_map_impl(
                 D3d11ResourceMeta::Buffer { desc } => {
                     (desc.byte_width, desc.byte_width, desc.byte_width as usize)
                 }
+                D3d11ResourceMeta::Texture3D { desc } => {
+                    let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+                    let mw = (desc.width >> mip).max(1);
+                    let mh = (desc.height >> mip).max(1);
+                    let md = (desc.depth >> mip).max(1);
+                    let rp = dxgi_format_row_bytes(desc.format, mw);
+                    let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
+                    (rp, dp, (dp as usize).saturating_mul(md as usize))
+                }
                 D3d11ResourceMeta::Texture2D { desc } => {
                     let (_off, rp, dp) = subresource_offset_and_pitch(
                         desc.width,
@@ -5338,6 +5721,23 @@ unsafe fn ctx_map_impl(
     res.mapped_mode = Some(map_type);
     let (off, rp, dp) = match res.meta {
         D3d11ResourceMeta::Buffer { desc } => (0usize, desc.byte_width, desc.byte_width),
+        D3d11ResourceMeta::Texture3D { desc } => {
+            let mip = subresource.min(desc.mip_levels.max(1).saturating_sub(1));
+            let mut off = 0usize;
+            for m in 0..mip {
+                let pmw = (desc.width >> m).max(1);
+                let pmh = (desc.height >> m).max(1);
+                let pmd = (desc.depth >> m).max(1);
+                let prp = dxgi_format_row_bytes(desc.format, pmw) as usize;
+                let prows = dxgi_format_row_count(desc.format, pmh) as usize;
+                off = off.saturating_add(prp * prows * pmd as usize);
+            }
+            let mw = (desc.width >> mip).max(1);
+            let mh = (desc.height >> mip).max(1);
+            let rp = dxgi_format_row_bytes(desc.format, mw);
+            let dp = rp.saturating_mul(dxgi_format_row_count(desc.format, mh));
+            (off, rp, dp)
+        }
         D3d11ResourceMeta::Texture2D { desc } => subresource_offset_and_pitch(
             desc.width,
             desc.height,
@@ -5400,6 +5800,30 @@ unsafe fn ctx_unmap_impl(this: *mut D3d11ComObject, p_res: *mut D3d11ComObject, 
                         src_offset: 0,
                         num_bytes: byte_len,
                     });
+                }
+                D3d11ResourceMeta::Texture3D { desc } => {
+                    let mip = map_entry
+                        .subresource
+                        .min(desc.mip_levels.max(1).saturating_sub(1));
+                    let mw = (desc.width >> mip).max(1);
+                    let mh = (desc.height >> mip).max(1);
+                    let md = (desc.depth >> mip).max(1);
+                    d.pending
+                        .commands
+                        .push(D3d12ExecCommand::CopyBufferToTexture {
+                            dst_tex_id: rid,
+                            dst_mip: mip,
+                            dst_array_slice: 0,
+                            dst_x: 0,
+                            dst_y: 0,
+                            dst_z: 0,
+                            src_buf_id: sid,
+                            src_offset: 0,
+                            row_pitch: map_entry.row_pitch,
+                            width: mw,
+                            height: mh,
+                            depth: md,
+                        });
                 }
                 D3d11ResourceMeta::Texture2D { desc } => {
                     let (mip, slice, mw, mh) = resolve_subresource_dims(
@@ -5481,6 +5905,7 @@ unsafe fn ctx_copy_resource_impl(
     let (src_is_buf, src_len, src_mips, src_slices) = match inner.resources.get(&src_id) {
         Some(r) => match r.meta {
             D3d11ResourceMeta::Buffer { desc } => (true, desc.byte_width as u64, 1, 1),
+            D3d11ResourceMeta::Texture3D { desc } => (false, 0, desc.mip_levels.max(1), 1),
             D3d11ResourceMeta::Texture2D { desc } => {
                 (false, 0, desc.mip_levels.max(1), desc.array_size.max(1))
             }
@@ -6538,6 +6963,7 @@ d11p_abi_fn!(r_get_ev(this: *mut D3d11ComObject) -> u32 => res_get_eviction_impl
 d11p_abi_fn!(b_desc(this: *mut D3d11ComObject, p: *mut D3d11BufferDesc) => buffer_get_desc_impl);
 d11p_abi_fn!(t2_desc(this: *mut D3d11ComObject, p: *mut D3d11Texture2dDesc) => tex2d_get_desc_impl);
 d11p_abi_fn!(t2_desc1(this: *mut D3d11ComObject, p: *mut D3d11Texture2dDesc1) => tex2d_get_desc1_impl);
+d11p_abi_fn!(t3_desc(this: *mut D3d11ComObject, p: *mut D3d11Texture3dDesc) => tex3d_get_desc_impl);
 d11p_abi_fn!(sf_desc(this: *mut D3d11ComObject, p: *mut DxgiSurfaceDesc) -> i32 => dxgi_surface_get_desc_impl);
 d11p_abi_fn!(sf_dev(this: *mut D3d11ComObject, r: *const Guid, p: *mut *mut c_void) -> i32 => dxgi_surface_get_device_impl);
 d11p_abi_fn!(v_res(this: *mut D3d11ComObject, pp: *mut *mut c_void) => view_get_resource_impl);
@@ -6554,6 +6980,7 @@ d11p_abi_fn!(q_desc(this: *mut D3d11ComObject, p: *mut D3d11QueryDesc) => query_
 
 d11p_abi_fn!(dv_buf(this: *mut D3d11ComObject, d: *const D3d11BufferDesc, i: *const D3d11SubresourceData, pp: *mut *mut c_void) -> i32 => dev_create_buffer_impl);
 d11p_abi_fn!(dv_t2d(this: *mut D3d11ComObject, d: *const D3d11Texture2dDesc, i: *const D3d11SubresourceData, pp: *mut *mut c_void) -> i32 => dev_create_texture2d_impl);
+d11p_abi_fn!(dv_t3d(this: *mut D3d11ComObject, d: *const D3d11Texture3dDesc, i: *const D3d11SubresourceData, pp: *mut *mut c_void) -> i32 => dev_create_texture3d_impl);
 d11p_abi_fn!(dv_srv(this: *mut D3d11ComObject, r: *mut D3d11ComObject, d: *const D3d11ShaderResourceViewDesc, pp: *mut *mut c_void) -> i32 => dev_create_srv_impl);
 d11p_abi_fn!(dv_uav(this: *mut D3d11ComObject, r: *mut D3d11ComObject, d: *const D3d11UnorderedAccessViewDesc, pp: *mut *mut c_void) -> i32 => dev_create_uav_impl);
 d11p_abi_fn!(dv_rtv(this: *mut D3d11ComObject, r: *mut D3d11ComObject, d: *const D3d11RenderTargetViewDesc, pp: *mut *mut c_void) -> i32 => dev_create_rtv_impl);
@@ -6762,7 +7189,7 @@ static VTBL_DEVICE1: VTable<69> = {
     t[3] = dv_buf as *const () as *const c_void;
     t[4] = s_ni(); // CreateTexture1D
     t[5] = dv_t2d as *const () as *const c_void;
-    t[6] = s_ni(); // CreateTexture3D
+    t[6] = dv_t3d as *const () as *const c_void;
     t[7] = dv_srv as *const () as *const c_void;
     t[8] = dv_uav as *const () as *const c_void;
     t[9] = dv_rtv as *const () as *const c_void;
@@ -6949,6 +7376,20 @@ static VTBL_TEXTURE2D: VTable<12> = VTable([
     t2_desc1 as *const () as *const c_void, // 11: ID3D11Texture2D1::GetDesc1
 ]);
 
+static VTBL_TEXTURE3D: VTable<11> = VTable([
+    qi(),
+    ar(),
+    rl(),
+    ch_dev(),
+    g_pd(),
+    s_pd(),
+    s_pdi(),
+    r_type as *const () as *const c_void,
+    r_set_ev as *const () as *const c_void,
+    r_get_ev as *const () as *const c_void,
+    t3_desc as *const () as *const c_void,
+]);
+
 static VTBL_DXGI_SURFACE: VTable<14> = VTable([
     qi(),
     ar(),
@@ -7120,6 +7561,7 @@ fn vtable_for(payload: &D3d11Payload) -> *const *const c_void {
         D3d11Payload::UserDefinedAnnotation(_) => VTBL_USER_DEFINED_ANNOTATION.0.as_ptr(),
         D3d11Payload::Buffer { .. } => VTBL_BUFFER.0.as_ptr(),
         D3d11Payload::Texture2D { .. } => VTBL_TEXTURE2D.0.as_ptr(),
+        D3d11Payload::Texture3D { .. } => VTBL_TEXTURE3D.0.as_ptr(),
         D3d11Payload::DxgiSurface { .. } => VTBL_DXGI_SURFACE.0.as_ptr(),
         D3d11Payload::Rtv { .. } => VTBL_RTV.0.as_ptr(),
         D3d11Payload::Srv { .. } => VTBL_SRV.0.as_ptr(),

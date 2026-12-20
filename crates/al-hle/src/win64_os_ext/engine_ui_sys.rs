@@ -222,6 +222,7 @@ pub struct EngineUiSysState {
     cursor_x: AtomicI32,
     cursor_y: AtomicI32,
     dpi_awareness: AtomicI32,
+    dpi_awareness_context: std::sync::atomic::AtomicIsize,
     next_timer_id: AtomicU64,
     timers: Mutex<BTreeMap<(u64, usize), TimerEntry>>,
     raw_input_devices: Mutex<BTreeMap<(u16, u16), RawInputReg>>,
@@ -281,6 +282,7 @@ impl EngineUiSysState {
             cursor_x: AtomicI32::new(VIRTUAL_DISPLAY_WIDTH / 2),
             cursor_y: AtomicI32::new(VIRTUAL_DISPLAY_HEIGHT / 2),
             dpi_awareness: AtomicI32::new(-1),
+            dpi_awareness_context: std::sync::atomic::AtomicIsize::new(0),
             next_timer_id: AtomicU64::new(0x1001),
             timers: Mutex::new(BTreeMap::new()),
             raw_input_devices: Mutex::new(BTreeMap::new()),
@@ -348,6 +350,61 @@ impl EngineUiSysState {
             .last_error_hook
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = setter;
+    }
+
+    /// Returns the stored `PROCESS_DPI_AWARENESS` value (`-1` when unset).
+    #[must_use]
+    pub fn dpi_awareness(&self) -> i32 {
+        self.dpi_awareness.load(Ordering::Acquire)
+    }
+
+    /// Stores `PROCESS_DPI_AWARENESS` (`0`, `1`, or `2`) and syncs its matching context value.
+    pub fn set_dpi_awareness(&self, awareness: i32) {
+        self.dpi_awareness.store(awareness, Ordering::Release);
+        let ctx = match awareness {
+            0 => -1,
+            1 => -2,
+            2 => -3,
+            _ => 0,
+        };
+        if ctx != 0 {
+            self.dpi_awareness_context.store(ctx, Ordering::Release);
+        }
+    }
+
+    /// Returns the active `DPI_AWARENESS_CONTEXT` (`-4` default when unset).
+    #[must_use]
+    pub fn dpi_awareness_context(&self) -> isize {
+        let cur = self.dpi_awareness_context.load(Ordering::Acquire);
+        if cur == 0 {
+            -4
+        } else {
+            cur
+        }
+    }
+
+    /// Sets the active `DPI_AWARENESS_CONTEXT` and returns the previous context.
+    pub fn set_dpi_awareness_context(&self, ctx: isize) -> isize {
+        let prev = self.dpi_awareness_context();
+        if matches!(ctx, -5..=-1) {
+            self.dpi_awareness_context.store(ctx, Ordering::Release);
+            let awareness = match ctx {
+                -1 | -5 => 0,
+                -2 => 1,
+                -3 | -4 => 2,
+                _ => -1,
+            };
+            if awareness >= 0 {
+                self.dpi_awareness.store(awareness, Ordering::Release);
+            }
+        }
+        prev
+    }
+
+    /// Resets manifest/process DPI awareness back to unset defaults.
+    pub fn reset_dpi_awareness(&self) {
+        self.dpi_awareness.store(-1, Ordering::Release);
+        self.dpi_awareness_context.store(0, Ordering::Release);
     }
 
     /// Attaches an optional host event pump callback invoked from `MsgWaitForMultipleObjects`.
@@ -1731,7 +1788,25 @@ win64_abi_fn!(hle_set_process_dpi_awareness(value: i32) -> i32 {
     if !(0..=2).contains(&value) {
         return E_INVALIDARG;
     }
-    ctx.engine_ui.dpi_awareness.store(value, Ordering::Release);
+    ctx.engine_ui.set_dpi_awareness(value);
+    S_OK
+});
+
+win64_abi_fn!(hle_get_process_dpi_awareness(_hprocess: *mut c_void, value: *mut i32) -> i32 {
+    let ctx = default_os_ext();
+    ctx.engine_ui.record_call(
+        SHCORE_DLL,
+        "GetProcessDpiAwareness",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_ptr(value) {
+        return E_INVALIDARG;
+    }
+    let stored = ctx.engine_ui.dpi_awareness();
+    let out = if (0..=2).contains(&stored) { stored } else { 0 };
+    unsafe {
+        std::ptr::write_unaligned(value, out);
+    }
     S_OK
 });
 
@@ -2298,6 +2373,9 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (USER32_DLL, "WaitForInputIdle") => hle_wait_for_input_idle as *const () as usize,
         (USER32_DLL, "FillRect") => hle_fill_rect as *const () as usize,
         (SHCORE_DLL, "GetDpiForMonitor") => hle_get_dpi_for_monitor as *const () as usize,
+        (SHCORE_DLL, "GetProcessDpiAwareness") => {
+            hle_get_process_dpi_awareness as *const () as usize
+        }
         (SHCORE_DLL, "SetProcessDpiAwareness") => {
             hle_set_process_dpi_awareness as *const () as usize
         }
@@ -2445,6 +2523,7 @@ mod tests {
                 "shcore.dll",
                 &[
                     ("GetDpiForMonitor", ImportResolution::HleImplemented),
+                    ("GetProcessDpiAwareness", ImportResolution::HleImplemented),
                     ("SetProcessDpiAwareness", ImportResolution::HleImplemented),
                 ],
             ),
@@ -2958,6 +3037,7 @@ mod tests {
         assert_eq!(unsafe { dpi_fn(hmon, 99, &mut dx, &mut dy) }, E_INVALIDARG);
         assert_eq!(unsafe { aware_fn(2) }, S_OK);
         assert_eq!(unsafe { aware_fn(7) }, E_INVALIDARG);
+        default_os_ext().engine_ui.reset_dpi_awareness();
 
         // DwmSetWindowAttribute / DwmGetWindowAttribute roundtrip
         let dwm_set: abi_fn!(fn(*mut c_void, u32, *const c_void, u32) -> i32) = unsafe {

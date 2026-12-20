@@ -17,7 +17,7 @@ use super::gui_apps_ext;
 use super::read_cstr_bounded;
 use crate::resolver::ImportResolution;
 use al_loader::canonical_module_name;
-use al_loader::resource_decoders::MenuTemplate;
+use al_loader::resource_decoders::{DecodedAccelerator, MenuTemplate};
 use al_loader::resources::ResourceId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -67,6 +67,7 @@ static DLG_LIST_ITEMS: OnceLock<Mutex<DlgListMap>> = OnceLock::new();
 static DLG_CUR_SEL: OnceLock<Mutex<BTreeMap<(usize, i32), i32>>> = OnceLock::new();
 static PALETTE_ENTRIES: OnceLock<Mutex<BTreeMap<usize, Vec<u32>>>> = OnceLock::new();
 static LOADED_MENUS: OnceLock<Mutex<BTreeMap<usize, MenuTemplate>>> = OnceLock::new();
+static LOADED_ACCELS: OnceLock<Mutex<BTreeMap<usize, Vec<DecodedAccelerator>>>> = OnceLock::new();
 static LOADED_ICONS: OnceLock<Mutex<BTreeMap<usize, (u32, u32)>>> = OnceLock::new();
 static NEXT_MENU_HANDLE: AtomicUsize = AtomicUsize::new(0x4D4E_0001);
 static NEXT_ICON_HANDLE: AtomicUsize = AtomicUsize::new(0x4943_0001);
@@ -100,7 +101,16 @@ pub struct DialogRuntimeHooks {
 pub type ApplyWindowPosFn =
     fn(h_wnd: usize, h_wnd_insert_after: usize, x: i32, y: i32, cx: i32, cy: i32, u_flags: u32);
 
+/// Runtime hooks enabling `TranslateAcceleratorA/W` to read live modifier key state
+/// and dispatch `WM_COMMAND` messages through `al-runtime`.
+#[derive(Clone, Copy)]
+pub struct AcceleratorRuntimeHooks {
+    pub get_key_state: fn(vkey: i32) -> i16,
+    pub send_command: fn(hwnd: usize, cmd_id: u16, wide: bool) -> isize,
+}
+
 static ACTIVE_DIALOG_HOOKS: RwLock<Option<DialogRuntimeHooks>> = RwLock::new(None);
+static ACTIVE_ACCEL_HOOKS: RwLock<Option<AcceleratorRuntimeHooks>> = RwLock::new(None);
 static ACTIVE_DEFER_POS_HOOK: RwLock<Option<ApplyWindowPosFn>> = RwLock::new(None);
 #[derive(Debug, Clone, Copy)]
 struct DeferredWindowPosOp {
@@ -149,6 +159,135 @@ fn dlg_cur_sel() -> &'static Mutex<BTreeMap<(usize, i32), i32>> {
 
 fn loaded_menus() -> &'static Mutex<BTreeMap<usize, MenuTemplate>> {
     LOADED_MENUS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn loaded_accels() -> &'static Mutex<BTreeMap<usize, Vec<DecodedAccelerator>>> {
+    LOADED_ACCELS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Installs or clears runtime hooks for `TranslateAcceleratorA/W`.
+pub fn set_accelerator_hooks(hooks: Option<AcceleratorRuntimeHooks>) {
+    *ACTIVE_ACCEL_HOOKS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+}
+
+/// Returns the currently installed accelerator runtime hooks, if any.
+#[must_use]
+pub fn active_accelerator_hooks() -> Option<AcceleratorRuntimeHooks> {
+    *ACTIVE_ACCEL_HOOKS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Registers decoded accelerator entries and returns a fresh `HACCEL` handle.
+#[must_use]
+pub fn register_accelerator_entries(entries: Vec<DecodedAccelerator>) -> usize {
+    let handle = NEXT_ACCEL_HANDLE.fetch_add(1, Ordering::Relaxed);
+    loaded_accels()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, entries);
+    handle
+}
+
+/// Loads and decodes an `RT_ACCELERATOR` resource from `kernel32_rsrc`, allocating an `HACCEL`.
+#[must_use]
+pub fn load_accelerators_from_rsrc(h_instance: usize, res_name: &ResourceId) -> Option<usize> {
+    let entries = default_os_ext()
+        .kernel32_rsrc
+        .load_accelerator_table(h_instance, res_name)?;
+    Some(register_accelerator_entries(entries))
+}
+
+/// Returns a cloned copy of the decoded accelerator entries for `h_accel`.
+#[must_use]
+pub fn lookup_loaded_accelerators(h_accel: usize) -> Option<Vec<DecodedAccelerator>> {
+    loaded_accels()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h_accel)
+        .cloned()
+}
+
+/// Translates a Win64 `MSG` pointer against a loaded `RT_ACCELERATOR` table and dispatches
+/// `WM_COMMAND` (with `HIWORD(wParam) = 1`) via the active accelerator runtime hook.
+///
+/// # Safety
+/// If non-null, `lp_msg` must point to a readable 48-byte Win64 `MSG` struct.
+pub unsafe fn translate_accelerator_msg(
+    h_wnd: *mut c_void,
+    h_acc_table: *mut c_void,
+    lp_msg: *const c_void,
+    wide: bool,
+) -> i32 {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCHAR: u32 = 0x0106;
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+
+    if h_wnd.is_null() || h_acc_table.is_null() || !is_valid_ptr(lp_msg) {
+        return 0;
+    }
+    let Some(entries) = lookup_loaded_accelerators(h_acc_table as usize) else {
+        return 0;
+    };
+    let msg_bytes = unsafe { std::slice::from_raw_parts(lp_msg.cast::<u8>(), 32) };
+    let message = u32::from_le_bytes([msg_bytes[8], msg_bytes[9], msg_bytes[10], msg_bytes[11]]);
+    if !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {
+        return 0;
+    }
+    let w_param = u64::from_le_bytes([
+        msg_bytes[16],
+        msg_bytes[17],
+        msg_bytes[18],
+        msg_bytes[19],
+        msg_bytes[20],
+        msg_bytes[21],
+        msg_bytes[22],
+        msg_bytes[23],
+    ]);
+    let l_param = i64::from_le_bytes([
+        msg_bytes[24],
+        msg_bytes[25],
+        msg_bytes[26],
+        msg_bytes[27],
+        msg_bytes[28],
+        msg_bytes[29],
+        msg_bytes[30],
+        msg_bytes[31],
+    ]);
+    let hooks = active_accelerator_hooks();
+    let key_down =
+        |vk: i32| -> bool { hooks.is_some_and(|h| ((h.get_key_state)(vk) as u16 & 0x8000) != 0) };
+    let shift_down = key_down(VK_SHIFT);
+    let ctrl_down = key_down(VK_CONTROL);
+    let alt_down = key_down(VK_MENU) || (l_param & (1i64 << 29)) != 0;
+    let key_code = (w_param & 0xFFFF) as u16;
+
+    for entry in entries {
+        let matched = if entry.is_virt_key() {
+            matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && key_code == entry.key
+                && shift_down == entry.is_shift()
+                && ctrl_down == entry.is_control()
+                && alt_down == entry.is_alt()
+        } else {
+            matches!(message, WM_CHAR | WM_SYSCHAR)
+                && key_code == entry.key
+                && alt_down == entry.is_alt()
+        };
+        if matched {
+            if let Some(h) = hooks {
+                let _ = (h.send_command)(h_wnd as usize, entry.id, wide);
+            }
+            return 1;
+        }
+    }
+    0
 }
 
 fn loaded_icons() -> &'static Mutex<BTreeMap<usize, (u32, u32)>> {
@@ -2088,11 +2227,36 @@ hcb1_abi_fn!(pub hle_draw_frame_control(
     1
 });
 
-hcb1_abi_fn!(pub hle_load_accelerators_w(
-    _h_instance: *mut c_void,
-    _lp_table_name: *const u16,
+hcb1_abi_fn!(pub hle_load_accelerators_a(
+    h_instance: *mut c_void,
+    lp_table_name: *const u8,
 ) -> *mut c_void {
-    NEXT_ACCEL_HANDLE.fetch_add(1, Ordering::Relaxed) as *mut c_void
+    let Some(res_name) = (unsafe { parse_res_id_a(lp_table_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let Some(handle) = load_accelerators_from_rsrc(h_instance as usize, &res_name) else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    set_last_error(ERROR_SUCCESS);
+    handle as *mut c_void
+});
+
+hcb1_abi_fn!(pub hle_load_accelerators_w(
+    h_instance: *mut c_void,
+    lp_table_name: *const u16,
+) -> *mut c_void {
+    let Some(res_name) = (unsafe { parse_res_id_w(lp_table_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let Some(handle) = load_accelerators_from_rsrc(h_instance as usize, &res_name) else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    set_last_error(ERROR_SUCCESS);
+    handle as *mut c_void
 });
 
 hcb1_abi_fn!(pub hle_load_image_a(
@@ -2667,6 +2831,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("user32.dll", "DrawEdge") => hle_draw_edge as *const () as usize,
         ("user32.dll", "DrawFocusRect") => hle_draw_focus_rect as *const () as usize,
         ("user32.dll", "DrawFrameControl") => hle_draw_frame_control as *const () as usize,
+        ("user32.dll", "LoadAcceleratorsA") => hle_load_accelerators_a as *const () as usize,
         ("user32.dll", "LoadAcceleratorsW") => hle_load_accelerators_w as *const () as usize,
         ("user32.dll", "LoadImageA") => hle_load_image_a as *const () as usize,
         ("user32.dll", "MessageBoxIndirectW") => hle_message_box_indirect_w as *const () as usize,
@@ -2971,5 +3136,110 @@ mod tests {
             clear_dlg_state(dlg as usize);
         }
         rsrc.unregister_module(hmod);
+    }
+
+    #[test]
+    fn accelerator_decode_and_translate_dispatch_wm_command() {
+        use super::super::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
+        use al_loader::resources::{LANG_NEUTRAL, RT_ACCELERATOR};
+        use std::sync::atomic::AtomicU16;
+
+        static LAST_CMD: AtomicU16 = AtomicU16::new(0);
+        fn test_key_state(vk: i32) -> i16 {
+            if vk == 0x11 {
+                -32768i16 // VK_CONTROL down
+            } else {
+                0
+            }
+        }
+        fn test_send_cmd(_hwnd: usize, cmd_id: u16, _wide: bool) -> isize {
+            LAST_CMD.store(cmd_id, Ordering::Release);
+            1
+        }
+
+        // Entry 0: FCONTROL | FVIRTKEY, key='S' (0x53), id=1001
+        // Entry 1: FEND | FVIRTKEY | FSHIFT, key=0x70 (VK_F1), id=1002
+        let mut accel_raw = Vec::with_capacity(16);
+        for (flags, key, id) in [
+            (0x0008u16 | 0x0001u16, 0x53u16, 1001u16),
+            (0x0080 | 0x0001 | 0x0004, 0x70, 1002),
+        ] {
+            accel_raw.extend_from_slice(&flags.to_le_bytes());
+            accel_raw.extend_from_slice(&key.to_le_bytes());
+            accel_raw.extend_from_slice(&id.to_le_bytes());
+            accel_raw.extend_from_slice(&0u16.to_le_bytes());
+        }
+
+        let hmod = 0x7F39_8002usize;
+        let rsrc = &default_os_ext().kernel32_rsrc;
+        rsrc.register_directory(
+            hmod,
+            ResourceDirectory {
+                has_rsrc: true,
+                entries: vec![ResourceDirectoryItem {
+                    res_type: ResourceId::Id(RT_ACCELERATOR),
+                    res_name: ResourceId::Id(101),
+                    language: LANG_NEUTRAL,
+                    code_page: 0,
+                    data: accel_raw,
+                }],
+            },
+        );
+
+        LAST_CMD.store(0, Ordering::Release);
+        set_accelerator_hooks(Some(AcceleratorRuntimeHooks {
+            get_key_state: test_key_state,
+            send_command: test_send_cmd,
+        }));
+
+        unsafe {
+            let hacc = hle_load_accelerators_w(hmod as *mut c_void, 101usize as *const u16);
+            assert!(!hacc.is_null());
+            let mut msg = [0u8; 48];
+            msg[8..12].copy_from_slice(&0x0100u32.to_le_bytes()); // WM_KEYDOWN
+            msg[16..24].copy_from_slice(&0x53u64.to_le_bytes()); // 'S'
+            assert_eq!(
+                translate_accelerator_msg(
+                    0x1001usize as *mut c_void,
+                    hacc,
+                    msg.as_ptr().cast(),
+                    true
+                ),
+                1
+            );
+            assert_eq!(LAST_CMD.load(Ordering::Acquire), 1001);
+
+            // Missing resource returns null.
+            assert!(hle_load_accelerators_a(hmod as *mut c_void, 999usize as *const u8).is_null());
+        }
+
+        set_accelerator_hooks(None);
+        rsrc.unregister_module(hmod);
+    }
+
+    #[test]
+    fn manifest_dpi_awareness_updates_and_resets_queries() {
+        use al_loader::resources::DpiAwareness;
+
+        let ext = super::super::Win64OsExtContext::new();
+        ext.reset_manifest_dpi_awareness();
+        ext.apply_manifest_dpi_awareness(DpiAwareness::System);
+        assert_eq!(ext.godot_user32_batch6.is_process_dpi_aware(), 1);
+        assert_eq!(ext.engine_ui.dpi_awareness(), 1);
+        assert_eq!(ext.engine_ui.dpi_awareness_context(), -2);
+
+        ext.apply_manifest_dpi_awareness(DpiAwareness::PerMonitorV2);
+        assert_eq!(ext.godot_user32_batch6.is_process_dpi_aware(), 1);
+        assert_eq!(ext.engine_ui.dpi_awareness(), 2);
+        assert_eq!(ext.engine_ui.dpi_awareness_context(), -4);
+
+        ext.apply_manifest_dpi_awareness(DpiAwareness::Unaware);
+        assert_eq!(ext.godot_user32_batch6.is_process_dpi_aware(), 0);
+        assert_eq!(ext.engine_ui.dpi_awareness(), 0);
+        assert_eq!(ext.engine_ui.dpi_awareness_context(), -1);
+
+        ext.reset_manifest_dpi_awareness();
+        assert_eq!(ext.engine_ui.dpi_awareness(), -1);
+        assert_eq!(ext.engine_ui.dpi_awareness_context(), -4);
     }
 }

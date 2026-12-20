@@ -454,6 +454,57 @@ impl GodotMsvcrtGdiFinalState {
         Some(buf)
     }
 
+    /// Registers a decoded top-down RGBA8 bitmap (for example from an embedded
+    /// `RT_BITMAP` resource) in Win32 32-bpp BGRA byte order and returns its `HBITMAP`.
+    pub fn register_rgba8_bitmap(&self, width: u32, height: u32, rgba: &[u8]) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let stride_u64 = u64::from(width).checked_mul(4)?;
+        let total_u64 = stride_u64.checked_mul(u64::from(height))?;
+        if total_u64 == 0 || total_u64 > MAX_DIB_BYTES {
+            return None;
+        }
+        let total = total_u64 as usize;
+        if rgba.len() < total {
+            return None;
+        }
+        let mut bgra = vec![0u8; total];
+        for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba[..total].chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let handle = self.next_gdi_handle.fetch_add(1, Ordering::Relaxed);
+        self.bitmaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                handle,
+                TrackedBitmap {
+                    width,
+                    height,
+                    planes: 1,
+                    bit_count: 32,
+                    word_stride: stride_u64 as usize,
+                    pixels: bgra,
+                },
+            );
+        Some(handle)
+    }
+
+    /// Returns a cloned copy of the stored `(width, height, bit_count, pixels)` for a bitmap handle.
+    #[must_use]
+    pub fn query_bitmap_pixels(&self, handle: usize) -> Option<(u32, u32, u16, Vec<u8>)> {
+        let map = self
+            .bitmaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = map.get(&handle)?;
+        Some((b.width, b.height, b.bit_count, b.pixels.clone()))
+    }
+
     /// Attaches a sandboxed [`VfsRouter`] for standalone CRT file calls.
     pub fn attach_vfs(&self, vfs: Arc<VfsRouter>) {
         *self

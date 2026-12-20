@@ -8,14 +8,15 @@
 use super::{default_os_ext, ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
 use al_core::{AlError, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use al_loader::resource_decoders::{
-    parse_dialog_template, parse_group_icon, parse_icon_image_info, parse_menu_template,
-    parse_string_table_entry, parse_version_info, string_table_location, DialogTemplate,
-    GroupIconDirectory, IconImageInfo, MenuTemplate, VersionInfo,
+    decode_accelerator_table, decode_bitmap, parse_dialog_template, parse_group_icon,
+    parse_icon_image_info, parse_menu_template, parse_string_table_entry, parse_version_info,
+    string_table_location, DecodedAccelerator, DecodedBitmap, DialogTemplate, GroupIconDirectory,
+    IconImageInfo, MenuTemplate, VersionInfo,
 };
 use al_loader::resources::{
     list_resources, list_resources_in_pe, read_resource_data, read_resource_data_in_pe,
-    resource_directory as pe_resource_directory, ResourceId, LANG_EN_US, LANG_NEUTRAL, RT_DIALOG,
-    RT_GROUP_ICON, RT_ICON, RT_MENU, RT_STRING, RT_VERSION,
+    resource_directory as pe_resource_directory, ResourceId, LANG_EN_US, LANG_NEUTRAL,
+    RT_ACCELERATOR, RT_BITMAP, RT_DIALOG, RT_GROUP_ICON, RT_ICON, RT_MENU, RT_STRING, RT_VERSION,
 };
 use al_loader::Pe64Image;
 use std::collections::{BTreeMap, BTreeSet};
@@ -991,6 +992,44 @@ impl Kernel32RsrcState {
                 }
             })?;
         parse_menu_template(&data).ok()
+    }
+
+    /// Decodes an `RT_BITMAP` DIB resource from `h_module` into top-down RGBA8 pixels.
+    #[must_use]
+    pub fn load_bitmap_resource(
+        &self,
+        h_module: usize,
+        res_name: &ResourceId,
+    ) -> Option<DecodedBitmap> {
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_BITMAP), res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_BITMAP), res_name)
+                } else {
+                    None
+                }
+            })?;
+        decode_bitmap(&data).ok()
+    }
+
+    /// Decodes an `RT_ACCELERATOR` table (`ACCELTABLEENTRY` records) from `h_module`.
+    #[must_use]
+    pub fn load_accelerator_table(
+        &self,
+        h_module: usize,
+        res_name: &ResourceId,
+    ) -> Option<Vec<DecodedAccelerator>> {
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_ACCELERATOR), res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_ACCELERATOR), res_name)
+                } else {
+                    None
+                }
+            })?;
+        decode_accelerator_table(&data).ok()
     }
 
     /// Decodes an `RT_GROUP_ICON` directory from `h_module`.
