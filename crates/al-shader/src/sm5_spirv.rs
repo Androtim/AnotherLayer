@@ -266,6 +266,8 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_SHADER_LAYER: u32 = 69;
+const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
@@ -4632,6 +4634,7 @@ impl<'a> LowerCtx<'a> {
             {
                 let builtin = if info.is_layer {
                     if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                        self.b.cap(CAP_SHADER_LAYER);
                         self.b.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
                         self.b.ext("SPV_EXT_shader_viewport_index_layer");
                     } else {
@@ -4640,6 +4643,7 @@ impl<'a> LowerCtx<'a> {
                     BUILTIN_LAYER
                 } else if info.is_viewport_index {
                     if matches!(self.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                        self.b.cap(CAP_SHADER_VIEWPORT_INDEX);
                         self.b.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
                         self.b.ext("SPV_EXT_shader_viewport_index_layer");
                     } else {
@@ -4758,6 +4762,7 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        let mut sample_mask_arr_ty: Option<u32> = None;
         if self.decls.uses_coverage_in && self.stage == ShaderStage::Fragment {
             let c1 = self.const_u32(1);
             let arr_u32_1 = self.b.alloc();
@@ -4766,6 +4771,7 @@ impl<'a> LowerCtx<'a> {
                 OP_TYPE_ARRAY,
                 &[arr_u32_1, self.t_u32, c1],
             );
+            sample_mask_arr_ty = Some(arr_u32_1);
             let ptr_in_mask = self.ptr_type(SC_INPUT, arr_u32_1);
             let v = self.b.alloc();
             SpvBuilder::push_inst(
@@ -4791,13 +4797,19 @@ impl<'a> LowerCtx<'a> {
         }
 
         if self.decls.uses_coverage_out && self.stage == ShaderStage::Fragment {
-            let c1 = self.const_u32(1);
-            let arr_u32_1 = self.b.alloc();
-            SpvBuilder::push_inst(
-                &mut self.b.types_globals,
-                OP_TYPE_ARRAY,
-                &[arr_u32_1, self.t_u32, c1],
-            );
+            let arr_u32_1 = match sample_mask_arr_ty {
+                Some(t) => t,
+                None => {
+                    let c1 = self.const_u32(1);
+                    let t = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_TYPE_ARRAY,
+                        &[t, self.t_u32, c1],
+                    );
+                    t
+                }
+            };
             let ptr_out_mask = self.ptr_type(SC_OUTPUT, arr_u32_1);
             let v = self.b.alloc();
             SpvBuilder::push_inst(

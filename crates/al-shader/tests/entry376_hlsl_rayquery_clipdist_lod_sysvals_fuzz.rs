@@ -731,7 +731,12 @@ fn entry376_negative_diagnostics_and_spirv_validator_checks() {
         while i < pre_vs.len() {
             let wc = (pre_vs[i] >> 16) as usize;
             let op = (pre_vs[i] & 0xFFFF) as u16;
-            if op == OP_CAPABILITY && wc == 2 && pre_vs[i + 1] == strip_cap {
+            if op == OP_CAPABILITY
+                && wc == 2
+                && (pre_vs[i + 1] == strip_cap
+                    || (strip_cap == CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT
+                        && matches!(pre_vs[i + 1], 69 | 70)))
+            {
                 i += wc;
                 continue;
             }

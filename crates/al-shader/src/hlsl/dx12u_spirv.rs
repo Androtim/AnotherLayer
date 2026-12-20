@@ -24,9 +24,12 @@ const CAP_SHADER: u32 = 1;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_IMAGE_1D: u32 = 44;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_SHADER_LAYER: u32 = 69;
+const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 
@@ -81,6 +84,8 @@ const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_INSTANCE_ID: u32 = 6;
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
+const BUILTIN_LAYER: u32 = 9;
+const BUILTIN_VIEWPORT_INDEX: u32 = 10;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -104,7 +109,9 @@ const BUILTIN_HIT_KIND_KHR: u32 = 5333;
 const BUILTIN_INCOMING_RAY_FLAGS_KHR: u32 = 5351;
 const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
 
+const DIM_1D: u32 = 0;
 const DIM_2D: u32 = 1;
+const DIM_3D: u32 = 2;
 const IMAGE_FORMAT_UNKNOWN: u32 = 0;
 const IMAGE_FORMAT_RGBA32F: u32 = 1;
 const IMAGE_FORMAT_RGBA32I: u32 = 17;
@@ -339,7 +346,7 @@ struct SpvBuilder {
     ptr_types: BTreeMap<(u32, u32), u32>,
     fn_types: BTreeMap<(u32, Vec<u32>), u32>,
     struct_types: BTreeMap<(String, bool), u32>,
-    image_types: BTreeMap<(u32, u32, u32, u32), u32>,
+    image_types: BTreeMap<(u32, u32, u32, u32, u32), u32>,
     t_sampler: Option<u32>,
     sampled_img_types: BTreeMap<u32, u32>,
     c_true: Option<u32>,
@@ -548,8 +555,15 @@ impl SpvBuilder {
         id
     }
 
-    fn t_image(&mut self, sampled_ty: u32, dim: u32, sampled_flag: u32, fmt: u32) -> u32 {
-        let key = (sampled_ty, dim, sampled_flag, fmt);
+    fn t_image(
+        &mut self,
+        sampled_ty: u32,
+        dim: u32,
+        arrayed: u32,
+        sampled_flag: u32,
+        fmt: u32,
+    ) -> u32 {
+        let key = (sampled_ty, dim, arrayed, sampled_flag, fmt);
         if let Some(&id) = self.image_types.get(&key) {
             return id;
         }
@@ -557,7 +571,7 @@ impl SpvBuilder {
         push_inst(
             &mut self.types_globals,
             OP_TYPE_IMAGE,
-            &[id, sampled_ty, dim, 0, 0, 0, sampled_flag, fmt],
+            &[id, sampled_ty, dim, 0, arrayed, 0, sampled_flag, fmt],
         );
         self.image_types.insert(key, id);
         id
@@ -815,9 +829,12 @@ enum ResourceBindingInfo {
         var_id: u32,
         elem_ty: Ty,
     },
-    RwTexture2D {
+    RwTexture {
         var_id: u32,
         elem_ty: Ty,
+        dim: u32,
+        arrayed: u32,
+        coord_comps: u8,
     },
     Sampler {
         var_id: u32,
@@ -858,7 +875,10 @@ enum LValue {
     ImageElem {
         img_var: u32,
         elem_ty: Ty,
+        dim: u32,
+        arrayed: u32,
         coord_id: u32,
+        mask: Option<Vec<u8>>,
     },
 }
 
@@ -1759,7 +1779,7 @@ impl<'a> Compiler<'a> {
                     let sampled_ty = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
                     let img_ty = self
                         .spv
-                        .t_image(sampled_ty, DIM_2D, 1, IMAGE_FORMAT_UNKNOWN);
+                        .t_image(sampled_ty, DIM_2D, 0, 1, IMAGE_FORMAT_UNKNOWN);
                     let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
                     let spv_bind = spirv_binding_for_srv(slot);
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
@@ -1780,7 +1800,21 @@ impl<'a> Compiler<'a> {
                         vec4_count_or_stride: 0,
                     });
                 }
-                Ty::RwTexture2D(elem) => {
+                Ty::RwTexture1D(elem)
+                | Ty::RwTexture1DArray(elem)
+                | Ty::RwTexture2D(elem)
+                | Ty::RwTexture2DArray(elem)
+                | Ty::RwTexture3D(elem) => {
+                    let (dim, arrayed, coord_comps) = match &r.ty {
+                        Ty::RwTexture1D(_) => (DIM_1D, 0u32, 1u8),
+                        Ty::RwTexture1DArray(_) => (DIM_1D, 1, 2),
+                        Ty::RwTexture2D(_) => (DIM_2D, 0, 2),
+                        Ty::RwTexture2DArray(_) => (DIM_2D, 1, 3),
+                        _ => (DIM_3D, 0, 3),
+                    };
+                    if dim == DIM_1D {
+                        self.spv.caps.insert(CAP_IMAGE_1D);
+                    }
                     let (slot, space) = alloc_slot(&mut used_u, &r.register);
                     let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
                     let sampled_ty = self.scalar_spv(sk);
@@ -1789,7 +1823,7 @@ impl<'a> Compiler<'a> {
                         ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
                         _ => IMAGE_FORMAT_RGBA32F,
                     };
-                    let img_ty = self.spv.t_image(sampled_ty, DIM_2D, 2, fmt);
+                    let img_ty = self.spv.t_image(sampled_ty, dim, arrayed, 2, fmt);
                     let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
                     let spv_bind = spirv_binding_for_uav(slot);
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
@@ -1797,9 +1831,12 @@ impl<'a> Compiler<'a> {
                     self.interface_vars.insert(var_id);
                     self.resources.insert(
                         r.name.clone(),
-                        ResourceBindingInfo::RwTexture2D {
+                        ResourceBindingInfo::RwTexture {
                             var_id,
                             elem_ty: (**elem).clone(),
+                            dim,
+                            arrayed,
+                            coord_comps,
                         },
                     );
                     self.bindings.push(DxbcSpirvBinding {
@@ -2093,11 +2130,8 @@ impl<'a> Compiler<'a> {
                         }],
                     };
                     for f in fields {
-                        let is_cull = f
-                            .semantic
-                            .as_ref()
-                            .is_some_and(|s| s.name.eq_ignore_ascii_case("SV_CULLPRIMITIVE"));
-                        if is_cull {
+                        let sem_upper = f.semantic.as_ref().map(|s| s.name.to_ascii_uppercase());
+                        if sem_upper.as_deref() == Some("SV_CULLPRIMITIVE") {
                             let arr_ty = self.spv.t_arr(self.spv.t_bool, max_p, None);
                             let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
                             self.spv
@@ -2108,6 +2142,34 @@ impl<'a> Compiler<'a> {
                                 name: f.name,
                                 src_ty: f.ty,
                                 ty: Ty::Scalar(ScalarTy::Bool),
+                                var_id,
+                                is_position: false,
+                            });
+                        } else if sem_upper.as_deref() == Some("SV_RENDERTARGETARRAYINDEX") {
+                            self.spv.caps.insert(CAP_SHADER_LAYER);
+                            let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                            self.interface_vars.insert(var_id);
+                            self.mesh_prim_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty,
+                                ty: Ty::Scalar(ScalarTy::Int),
+                                var_id,
+                                is_position: false,
+                            });
+                        } else if sem_upper.as_deref() == Some("SV_VIEWPORTARRAYINDEX") {
+                            self.spv.caps.insert(CAP_SHADER_VIEWPORT_INDEX);
+                            let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
+                            let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                            self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                            self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                            self.interface_vars.insert(var_id);
+                            self.mesh_prim_fields.push(MeshFieldOut {
+                                name: f.name,
+                                src_ty: f.ty,
+                                ty: Ty::Scalar(ScalarTy::Int),
                                 var_id,
                                 is_position: false,
                             });
@@ -3296,15 +3358,28 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index(base, idx_expr) => {
                 if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(ResourceBindingInfo::RwTexture2D { var_id, elem_ty }) =
-                        self.resources.get(rname).cloned()
+                    if let Some(ResourceBindingInfo::RwTexture {
+                        var_id,
+                        elem_ty,
+                        dim,
+                        arrayed,
+                        coord_comps,
+                    }) = self.resources.get(rname).cloned()
                     {
-                        let c2 = self.emit_expr(idx_expr)?;
-                        let c2i = self.coerce_val(c2, &Ty::Vec(ScalarTy::Int, 2), idx_expr.span)?;
+                        let cv = self.emit_expr(idx_expr)?;
+                        let coord_ty = if coord_comps == 1 {
+                            Ty::Scalar(ScalarTy::Int)
+                        } else {
+                            Ty::Vec(ScalarTy::Int, coord_comps)
+                        };
+                        let ci = self.coerce_val(cv, &coord_ty, idx_expr.span)?;
                         return Ok(LValue::ImageElem {
                             img_var: var_id,
                             elem_ty,
-                            coord_id: c2i.id,
+                            dim,
+                            arrayed,
+                            coord_id: ci.id,
+                            mask: None,
                         });
                     }
                 }
@@ -3471,6 +3546,44 @@ impl<'a> Compiler<'a> {
                             })
                         }
                     }
+                    LValue::ImageElem {
+                        img_var,
+                        elem_ty,
+                        dim,
+                        arrayed,
+                        coord_id,
+                        mask: None,
+                    } => {
+                        let (s, n) = match elem_ty {
+                            Ty::Vec(s, n) => (s, n),
+                            Ty::Scalar(s) => (s, 1),
+                            other => {
+                                return Err(err(
+                                    self.source_name,
+                                    e.span,
+                                    "X3018",
+                                    format!("cannot swizzle image element type `{other:?}`"),
+                                ));
+                            }
+                        };
+                        let comps = parse_swizzle(field, n).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("invalid write swizzle `.{field}` on image element"),
+                            )
+                        })?;
+                        let _ = s;
+                        Ok(LValue::ImageElem {
+                            img_var,
+                            elem_ty,
+                            dim,
+                            arrayed,
+                            coord_id,
+                            mask: Some(comps),
+                        })
+                    }
                     LValue::Ptr { id, ty, sc } => match ty {
                         Ty::Struct(sname) => {
                             let fields = self
@@ -3610,7 +3723,10 @@ impl<'a> Compiler<'a> {
             LValue::ImageElem {
                 img_var,
                 elem_ty,
+                dim,
+                arrayed,
                 coord_id,
+                mask,
             } => {
                 let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                 let v4_ty = Ty::Vec(sk, 4);
@@ -3618,7 +3734,8 @@ impl<'a> Compiler<'a> {
                 let st = self.scalar_spv(sk);
                 let img_spv = self.spv.t_image(
                     st,
-                    DIM_2D,
+                    *dim,
+                    *arrayed,
                     2,
                     match sk {
                         ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
@@ -3634,7 +3751,13 @@ impl<'a> Compiler<'a> {
                     OP_IMAGE_READ,
                     &[v4_spv, out, img_val, *coord_id],
                 );
-                self.coerce_val(Val { id: out, ty: v4_ty }, elem_ty, Span::new(1, 1))
+                let base_val =
+                    self.coerce_val(Val { id: out, ty: v4_ty }, elem_ty, Span::new(1, 1))?;
+                if let Some(comps) = mask {
+                    self.apply_swizzle(base_val, sk, comps)
+                } else {
+                    Ok(base_val)
+                }
             }
             _ => Err(err(
                 self.source_name,
@@ -3858,15 +3981,19 @@ impl<'a> Compiler<'a> {
             LValue::ImageElem {
                 img_var,
                 elem_ty,
+                dim,
+                arrayed,
                 coord_id,
+                mask,
             } => {
                 let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                 let v4_ty = Ty::Vec(sk, 4);
-                let rhs = self.coerce_val(val, &v4_ty, span)?;
+                let v4_spv = self.spv_type(&v4_ty, false)?;
                 let st = self.scalar_spv(sk);
                 let img_spv = self.spv.t_image(
                     st,
-                    DIM_2D,
+                    *dim,
+                    *arrayed,
                     2,
                     match sk {
                         ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
@@ -3876,10 +4003,48 @@ impl<'a> Compiler<'a> {
                 );
                 let img_val = self.spv.alloc();
                 push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
+                let write_id = if let Some(comps) = mask {
+                    let cur = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_IMAGE_READ,
+                        &[v4_spv, cur, img_val, *coord_id],
+                    );
+                    let sub_ty = if comps.len() == 1 {
+                        Ty::Scalar(sk)
+                    } else {
+                        Ty::Vec(sk, comps.len() as u8)
+                    };
+                    let rhs = self.coerce_val(val, &sub_ty, span)?;
+                    let mut acc = cur;
+                    for (si, &dl) in comps.iter().enumerate() {
+                        let c_id = if comps.len() == 1 {
+                            rhs.id
+                        } else {
+                            let ex = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[st, ex, rhs.id, si as u32],
+                            );
+                            ex
+                        };
+                        let next = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_INSERT,
+                            &[v4_spv, next, c_id, acc, dl as u32],
+                        );
+                        acc = next;
+                    }
+                    acc
+                } else {
+                    self.coerce_val(val, &v4_ty, span)?.id
+                };
                 push_inst(
                     &mut self.fn_body,
                     OP_IMAGE_WRITE,
-                    &[img_val, *coord_id, rhs.id],
+                    &[img_val, *coord_id, write_id],
                 );
                 Ok(())
             }
@@ -5767,7 +5932,7 @@ impl<'a> Compiler<'a> {
                     ResourceBindingInfo::Texture2D { var_id, elem_ty } => {
                         let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                         let st = self.scalar_spv(sk);
-                        let img_spv = self.spv.t_image(st, DIM_2D, 1, IMAGE_FORMAT_UNKNOWN);
+                        let img_spv = self.spv.t_image(st, DIM_2D, 0, 1, IMAGE_FORMAT_UNKNOWN);
                         let v4_ty = Ty::Vec(sk, 4);
                         let v4_spv = self.spv_type(&v4_ty, false)?;
                         match method {
@@ -5936,14 +6101,22 @@ impl<'a> Compiler<'a> {
                             _ => {}
                         }
                     }
-                    ResourceBindingInfo::RwTexture2D { var_id, elem_ty } => {
-                        if method == "GetDimensions" && args.len() >= 2 {
+                    ResourceBindingInfo::RwTexture {
+                        var_id,
+                        elem_ty,
+                        dim,
+                        arrayed,
+                        coord_comps,
+                    } => {
+                        let cc = coord_comps as usize;
+                        if method == "GetDimensions" && args.len() >= cc {
                             self.spv.caps.insert(CAP_IMAGE_QUERY);
                             let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                             let st = self.scalar_spv(sk);
                             let img_spv = self.spv.t_image(
                                 st,
-                                DIM_2D,
+                                dim,
+                                arrayed,
                                 2,
                                 match sk {
                                     ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
@@ -5953,43 +6126,42 @@ impl<'a> Compiler<'a> {
                             );
                             let img_v = self.spv.alloc();
                             push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
-                            let v2u_spv = self.spv.t_vec(self.spv.t_u32, 2);
+                            let sz_ty = if coord_comps == 1 {
+                                self.spv.t_u32
+                            } else {
+                                self.spv.t_vec(self.spv.t_u32, coord_comps)
+                            };
                             let sz = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_IMAGE_QUERY_SIZE,
-                                &[v2u_spv, sz, img_v],
-                            );
-                            let wx = self.spv.alloc();
-                            let wy = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_COMPOSITE_EXTRACT,
-                                &[self.spv.t_u32, wx, sz, 0],
-                            );
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_COMPOSITE_EXTRACT,
-                                &[self.spv.t_u32, wy, sz, 1],
-                            );
-                            let wl = self.emit_lvalue(&args[0])?;
-                            self.store_lvalue(
-                                &wl,
-                                Val {
-                                    id: wx,
-                                    ty: Ty::Scalar(ScalarTy::Uint),
-                                },
-                                args[0].span,
-                            )?;
-                            let hl = self.emit_lvalue(&args[1])?;
-                            self.store_lvalue(
-                                &hl,
-                                Val {
-                                    id: wy,
-                                    ty: Ty::Scalar(ScalarTy::Uint),
-                                },
-                                args[1].span,
-                            )?;
+                            push_inst(&mut self.fn_body, OP_IMAGE_QUERY_SIZE, &[sz_ty, sz, img_v]);
+                            if coord_comps == 1 {
+                                let wl = self.emit_lvalue(&args[0])?;
+                                self.store_lvalue(
+                                    &wl,
+                                    Val {
+                                        id: sz,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    },
+                                    args[0].span,
+                                )?;
+                            } else {
+                                for (ci, arg) in args.iter().enumerate().take(cc) {
+                                    let comp = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.spv.t_u32, comp, sz, ci as u32],
+                                    );
+                                    let lv = self.emit_lvalue(arg)?;
+                                    self.store_lvalue(
+                                        &lv,
+                                        Val {
+                                            id: comp,
+                                            ty: Ty::Scalar(ScalarTy::Uint),
+                                        },
+                                        arg.span,
+                                    )?;
+                                }
+                            }
                             return Ok(void_val);
                         }
                     }

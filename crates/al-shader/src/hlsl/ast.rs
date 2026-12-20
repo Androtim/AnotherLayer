@@ -45,6 +45,7 @@ pub(crate) enum Ty {
     Struct(String),
     Array(Box<Ty>, usize),
     Texture1D(Box<Ty>),
+    Texture1DArray(Box<Ty>),
     Texture2D(Box<Ty>),
     Texture2DArray(Box<Ty>),
     Texture3D(Box<Ty>),
@@ -52,7 +53,11 @@ pub(crate) enum Ty {
     TextureCubeArray(Box<Ty>),
     Texture2DMS(Box<Ty>),
     Texture2DMSArray(Box<Ty>),
+    RwTexture1D(Box<Ty>),
+    RwTexture1DArray(Box<Ty>),
     RwTexture2D(Box<Ty>),
+    RwTexture2DArray(Box<Ty>),
+    RwTexture3D(Box<Ty>),
     Buffer(Box<Ty>),
     RwBuffer(Box<Ty>),
     SamplerState {
@@ -106,6 +111,7 @@ impl Ty {
         matches!(
             self,
             Self::Texture1D(_)
+                | Self::Texture1DArray(_)
                 | Self::Texture2D(_)
                 | Self::Texture2DArray(_)
                 | Self::Texture3D(_)
@@ -113,7 +119,11 @@ impl Ty {
                 | Self::TextureCubeArray(_)
                 | Self::Texture2DMS(_)
                 | Self::Texture2DMSArray(_)
+                | Self::RwTexture1D(_)
+                | Self::RwTexture1DArray(_)
                 | Self::RwTexture2D(_)
+                | Self::RwTexture2DArray(_)
+                | Self::RwTexture3D(_)
                 | Self::Buffer(_)
                 | Self::RwBuffer(_)
                 | Self::SamplerState { .. }

@@ -547,6 +547,7 @@ impl<'a> Parser<'a> {
             || matches!(
                 name,
                 "Texture1D"
+                    | "Texture1DArray"
                     | "Texture2D"
                     | "Texture2DArray"
                     | "Texture3D"
@@ -554,7 +555,11 @@ impl<'a> Parser<'a> {
                     | "TextureCubeArray"
                     | "Texture2DMS"
                     | "Texture2DMSArray"
+                    | "RWTexture1D"
+                    | "RWTexture1DArray"
                     | "RWTexture2D"
+                    | "RWTexture2DArray"
+                    | "RWTexture3D"
                     | "Buffer"
                     | "RWBuffer"
                     | "StructuredBuffer"
@@ -755,9 +760,10 @@ impl<'a> Parser<'a> {
             return Ok((ty.with_row_major(row_major), norm));
         }
         match name.as_str() {
-            "Texture1D" | "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube"
-            | "TextureCubeArray" | "Texture2DMS" | "Texture2DMSArray" | "RWTexture2D"
-            | "Buffer" | "RWBuffer" => {
+            "Texture1D" | "Texture1DArray" | "Texture2D" | "Texture2DArray" | "Texture3D"
+            | "TextureCube" | "TextureCubeArray" | "Texture2DMS" | "Texture2DMSArray"
+            | "RWTexture1D" | "RWTexture1DArray" | "RWTexture2D" | "RWTexture2DArray"
+            | "RWTexture3D" | "Buffer" | "RWBuffer" => {
                 let (elem, elem_norm) = if self.eat(&TokKind::Lt) {
                     let (t, en) = self.parse_type_with_norm()?;
                     if self.eat(&TokKind::Comma) {
@@ -781,6 +787,7 @@ impl<'a> Parser<'a> {
                 };
                 let res_ty = match name.as_str() {
                     "Texture1D" => Ty::Texture1D(Box::new(elem)),
+                    "Texture1DArray" => Ty::Texture1DArray(Box::new(elem)),
                     "Texture2D" => Ty::Texture2D(Box::new(elem)),
                     "Texture2DArray" => Ty::Texture2DArray(Box::new(elem)),
                     "Texture3D" => Ty::Texture3D(Box::new(elem)),
@@ -788,7 +795,11 @@ impl<'a> Parser<'a> {
                     "TextureCubeArray" => Ty::TextureCubeArray(Box::new(elem)),
                     "Texture2DMS" => Ty::Texture2DMS(Box::new(elem)),
                     "Texture2DMSArray" => Ty::Texture2DMSArray(Box::new(elem)),
+                    "RWTexture1D" => Ty::RwTexture1D(Box::new(elem)),
+                    "RWTexture1DArray" => Ty::RwTexture1DArray(Box::new(elem)),
                     "RWTexture2D" => Ty::RwTexture2D(Box::new(elem)),
+                    "RWTexture2DArray" => Ty::RwTexture2DArray(Box::new(elem)),
+                    "RWTexture3D" => Ty::RwTexture3D(Box::new(elem)),
                     "RWBuffer" => Ty::RwBuffer(Box::new(elem)),
                     _ => Ty::Buffer(Box::new(elem)),
                 };
@@ -1194,6 +1205,7 @@ impl<'a> Parser<'a> {
                         && matches!(
                             ty,
                             Ty::Texture1D(_)
+                                | Ty::Texture1DArray(_)
                                 | Ty::Texture2D(_)
                                 | Ty::Texture2DArray(_)
                                 | Ty::Texture3D(_)
@@ -1201,7 +1213,11 @@ impl<'a> Parser<'a> {
                                 | Ty::TextureCubeArray(_)
                                 | Ty::Texture2DMS(_)
                                 | Ty::Texture2DMSArray(_)
+                                | Ty::RwTexture1D(_)
+                                | Ty::RwTexture1DArray(_)
                                 | Ty::RwTexture2D(_)
+                                | Ty::RwTexture2DArray(_)
+                                | Ty::RwTexture3D(_)
                                 | Ty::Buffer(_)
                                 | Ty::RwBuffer(_)
                                 | Ty::SamplerState { .. }

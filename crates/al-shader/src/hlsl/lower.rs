@@ -131,9 +131,30 @@ pub(crate) enum LValue {
         slot: u32,
         rel_reg: Option<u32>,
         coord_reg: u32,
+        coord_comps: u8,
         elem_ty: Ty,
         mask: Option<Vec<u8>>,
     },
+}
+
+fn rw_tex_info(ty: &Ty) -> Option<(&Ty, u8, u32, u32)> {
+    // Returns (elem_ty, coord_comps, sm5_dim_code, rdef_dim_code)
+    match ty {
+        Ty::RwTexture1D(elem) => Some((elem, 1, 2, 2)),
+        Ty::RwTexture1DArray(elem) => Some((elem, 2, 7, 3)),
+        Ty::RwTexture2D(elem) => Some((elem, 2, 3, 4)),
+        Ty::RwTexture2DArray(elem) => Some((elem, 3, 8, 5)),
+        Ty::RwTexture3D(elem) => Some((elem, 3, 5, 8)),
+        _ => None,
+    }
+}
+
+const fn uav_coord_swz(coord_comps: u8) -> [u8; 4] {
+    match coord_comps {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 0],
+        _ => [0, 1, 2, 0],
+    }
 }
 
 pub(crate) fn sm5_res_ret_info(elem_ty: &Ty, norm: NormKind) -> (u32, u32) {
@@ -321,6 +342,7 @@ fn bindless_ty_suffix(ty: &Ty) -> String {
 fn bindless_type_key(ty: &Ty) -> Option<String> {
     match ty {
         Ty::Texture1D(e) => Some(format!("t_tex1d_{}", bindless_ty_suffix(e))),
+        Ty::Texture1DArray(e) => Some(format!("t_tex1darr_{}", bindless_ty_suffix(e))),
         Ty::Texture2D(e) => Some(format!("t_tex2d_{}", bindless_ty_suffix(e))),
         Ty::Texture2DArray(e) => Some(format!("t_tex2darr_{}", bindless_ty_suffix(e))),
         Ty::Texture3D(e) => Some(format!("t_tex3d_{}", bindless_ty_suffix(e))),
@@ -328,7 +350,11 @@ fn bindless_type_key(ty: &Ty) -> Option<String> {
         Ty::TextureCubeArray(e) => Some(format!("t_texcubearr_{}", bindless_ty_suffix(e))),
         Ty::Texture2DMS(e) => Some(format!("t_tex2dms_{}", bindless_ty_suffix(e))),
         Ty::Texture2DMSArray(e) => Some(format!("t_tex2dmsarr_{}", bindless_ty_suffix(e))),
+        Ty::RwTexture1D(e) => Some(format!("u_rwtex1d_{}", bindless_ty_suffix(e))),
+        Ty::RwTexture1DArray(e) => Some(format!("u_rwtex1darr_{}", bindless_ty_suffix(e))),
         Ty::RwTexture2D(e) => Some(format!("u_rwtex2d_{}", bindless_ty_suffix(e))),
+        Ty::RwTexture2DArray(e) => Some(format!("u_rwtex2darr_{}", bindless_ty_suffix(e))),
+        Ty::RwTexture3D(e) => Some(format!("u_rwtex3d_{}", bindless_ty_suffix(e))),
         Ty::Buffer(e) => Some(format!("t_buf_{}", bindless_ty_suffix(e))),
         Ty::RwBuffer(e) => Some(format!("u_rwbuf_{}", bindless_ty_suffix(e))),
         Ty::StructuredBuffer(e) => Some(format!("t_sbuf_{}", bindless_ty_suffix(e))),
@@ -987,6 +1013,7 @@ impl<'a> Lowerer<'a> {
                 (_, Some(reg)) => (reg.slot, reg.space),
                 (
                     Ty::Texture1D(_)
+                    | Ty::Texture1DArray(_)
                     | Ty::Texture2D(_)
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
@@ -1024,7 +1051,11 @@ impl<'a> Lowerer<'a> {
                     (base, 0)
                 }
                 (
-                    Ty::RwTexture2D(_)
+                    Ty::RwTexture1D(_)
+                    | Ty::RwTexture1DArray(_)
+                    | Ty::RwTexture2D(_)
+                    | Ty::RwTexture2DArray(_)
+                    | Ty::RwTexture3D(_)
                     | Ty::RwBuffer(_)
                     | Ty::RwStructuredBuffer(_)
                     | Ty::AppendStructuredBuffer(_)
@@ -1950,6 +1981,7 @@ impl<'a> Lowerer<'a> {
                 }
                 match &res.ty {
                     Ty::Texture1D(_)
+                    | Ty::Texture1DArray(_)
                     | Ty::Texture2D(_)
                     | Ty::Texture2DArray(_)
                     | Ty::Texture3D(_)
@@ -1968,7 +2000,11 @@ impl<'a> Lowerer<'a> {
                         res.sym_id = next_s;
                         next_s += 1;
                     }
-                    Ty::RwTexture2D(_)
+                    Ty::RwTexture1D(_)
+                    | Ty::RwTexture1DArray(_)
+                    | Ty::RwTexture2D(_)
+                    | Ty::RwTexture2DArray(_)
+                    | Ty::RwTexture3D(_)
                     | Ty::RwBuffer(_)
                     | Ty::RwStructuredBuffer(_)
                     | Ty::AppendStructuredBuffer(_)
@@ -2024,6 +2060,7 @@ impl<'a> Lowerer<'a> {
             };
             match &res.ty {
                 Ty::Texture1D(elem)
+                | Ty::Texture1DArray(elem)
                 | Ty::Texture2D(elem)
                 | Ty::Texture2DArray(elem)
                 | Ty::Texture3D(elem)
@@ -2039,6 +2076,7 @@ impl<'a> Lowerer<'a> {
                         Ty::Texture2DMS(_) => 4,
                         Ty::Texture3D(_) => 5,
                         Ty::TextureCube(_) => 6,
+                        Ty::Texture1DArray(_) => 7,
                         Ty::Texture2DArray(_) => 8,
                         Ty::Texture2DMSArray(_) => 9,
                         Ty::TextureCubeArray(_) => 10,
@@ -2075,12 +2113,13 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
-                Ty::RwTexture2D(elem) | Ty::RwBuffer(elem) => {
-                    let dim_code = if matches!(&res.ty, Ty::RwBuffer(_)) {
-                        1u32
-                    } else {
-                        3u32
-                    };
+                Ty::RwTexture1D(elem)
+                | Ty::RwTexture1DArray(elem)
+                | Ty::RwTexture2D(elem)
+                | Ty::RwTexture2DArray(elem)
+                | Ty::RwTexture3D(elem)
+                | Ty::RwBuffer(elem) => {
+                    let dim_code = rw_tex_info(&res.ty).map(|(_, _, d, _)| d).unwrap_or(1);
                     let (_, ret_word) = sm5_res_ret_info(elem, res.elem_norm);
                     // D3D11_SB_GLOBALLY_COHERENT_ACCESS = (1 << 16)
                     let coh_flag = if res.globally_coherent { 1u32 << 16 } else { 0 };
@@ -6016,9 +6055,14 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Val, HlslCompileError> {
         if let Some(res) = self.try_resolve_resource_array_elem(base)? {
-            if let Ty::RwTexture2D(elem) = &res.ty {
+            if let Some((elem, coord_comps, _, _)) = rw_tex_info(&res.ty) {
                 let cv = self.eval_expr(idx_expr)?;
-                let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), span)?;
+                let coord_ty = if coord_comps == 1 {
+                    Ty::Scalar(ScalarTy::Int)
+                } else {
+                    Ty::Vec(ScalarTy::Int, coord_comps)
+                };
+                let ci = self.cast_val(&cv, &coord_ty, span)?;
                 self.free_val(&cv);
                 let dst = self.alloc_temp();
                 self.sm5.emit_body(
@@ -6027,16 +6071,16 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[
                         Op::dst_r(dst, 0xF),
-                        Op::src_r(ci2.regs[0], [0, 1, 0, 0]),
+                        Op::src_r(ci.regs[0], uav_coord_swz(coord_comps)),
                         self.op_u_src_rel(res.sym_id, res.slot, [0, 1, 2, 3], res.rel_reg),
                     ],
                 );
-                self.free_val(&ci2);
+                self.free_val(&ci);
                 if let Some(tv) = &res.tmp_val {
                     self.free_val(tv);
                 }
                 return Ok(Val {
-                    ty: (**elem).clone(),
+                    ty: elem.clone(),
                     regs: vec![dst],
                 });
             }
@@ -6560,6 +6604,7 @@ impl<'a> Lowerer<'a> {
                         slot,
                         rel_reg,
                         coord_reg,
+                        coord_comps,
                         elem_ty,
                         mask: None,
                     } => match &elem_ty {
@@ -6576,6 +6621,7 @@ impl<'a> Lowerer<'a> {
                                 slot,
                                 rel_reg,
                                 coord_reg,
+                                coord_comps,
                                 elem_ty,
                                 mask: Some(lanes),
                             })
@@ -6604,16 +6650,22 @@ impl<'a> Lowerer<'a> {
                             mask: None,
                         });
                     }
-                    if let Ty::RwTexture2D(elem) = &res.ty {
+                    if let Some((elem, coord_comps, _, _)) = rw_tex_info(&res.ty) {
                         let cv = self.eval_expr(idx_expr)?;
-                        let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), expr.span)?;
+                        let coord_ty = if coord_comps == 1 {
+                            Ty::Scalar(ScalarTy::Int)
+                        } else {
+                            Ty::Vec(ScalarTy::Int, coord_comps)
+                        };
+                        let ci = self.cast_val(&cv, &coord_ty, expr.span)?;
                         self.free_val(&cv);
                         return Ok(LValue::UavTyped {
                             sym_id: res.sym_id,
                             slot: res.slot,
                             rel_reg: res.rel_reg,
-                            coord_reg: ci2.regs[0],
-                            elem_ty: (**elem).clone(),
+                            coord_reg: ci.regs[0],
+                            coord_comps,
+                            elem_ty: elem.clone(),
                             mask: None,
                         });
                     }
@@ -6626,6 +6678,7 @@ impl<'a> Lowerer<'a> {
                             slot: res.slot,
                             rel_reg: res.rel_reg,
                             coord_reg: ii.regs[0],
+                            coord_comps: 1,
                             elem_ty: (**elem).clone(),
                             mask: None,
                         });
@@ -6932,6 +6985,7 @@ impl<'a> Lowerer<'a> {
                 slot,
                 rel_reg,
                 coord_reg,
+                coord_comps,
                 elem_ty,
                 mask,
             } => {
@@ -6942,7 +6996,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[
                         Op::dst_r(full, 0xF),
-                        Op::src_r(*coord_reg, [0, 1, 0, 0]),
+                        Op::src_r(*coord_reg, uav_coord_swz(*coord_comps)),
                         self.op_u_src_rel(*sym_id, *slot, [0, 1, 2, 3], *rel_reg),
                     ],
                 );
@@ -7122,9 +7176,11 @@ impl<'a> Lowerer<'a> {
                 slot,
                 rel_reg,
                 coord_reg,
+                coord_comps,
                 elem_ty,
                 mask,
             } => {
+                let cswz = uav_coord_swz(coord_comps);
                 let cv = if let Some(lanes) = mask {
                     let s = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                     let sub_ty = if lanes.len() == 1 {
@@ -7139,7 +7195,7 @@ impl<'a> Lowerer<'a> {
                         false,
                         &[
                             Op::dst_r(full, 0xF),
-                            Op::src_r(coord_reg, [0, 1, 0, 0]),
+                            Op::src_r(coord_reg, cswz),
                             self.op_u_src_rel(sym_id, slot, [0, 1, 2, 3], rel_reg),
                         ],
                     );
@@ -7169,7 +7225,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[
                         self.op_u_dst_rel(sym_id, slot, 0xF, rel_reg),
-                        Op::src_r(coord_reg, [0, 1, 0, 0]),
+                        Op::src_r(coord_reg, cswz),
                         Op::src_r(cv.regs[0], [0, 1, 2, 3]),
                     ],
                 );
@@ -7369,7 +7425,11 @@ impl<'a> Lowerer<'a> {
                     | Ty::RwStructuredBuffer(elem)
                     | Ty::Buffer(elem)
                     | Ty::RwBuffer(elem)
-                    | Ty::RwTexture2D(elem) => Some(*elem),
+                    | Ty::RwTexture1D(elem)
+                    | Ty::RwTexture1DArray(elem)
+                    | Ty::RwTexture2D(elem)
+                    | Ty::RwTexture2DArray(elem)
+                    | Ty::RwTexture3D(elem) => Some(*elem),
                     Ty::Mat { elem, cols, .. } => Some(Ty::Vec(elem, cols)),
                     Ty::Vec(elem, _) => Some(Ty::Scalar(elem)),
                     Ty::SamplerState { comparison } => Some(Ty::SamplerState { comparison }),
@@ -7637,6 +7697,7 @@ impl<'a> Lowerer<'a> {
                     }
                     (
                         Ty::Texture1D(e)
+                        | Ty::Texture1DArray(e)
                         | Ty::Texture2D(e)
                         | Ty::Texture2DArray(e)
                         | Ty::Texture3D(e)
@@ -7661,6 +7722,7 @@ impl<'a> Lowerer<'a> {
                     ) => Some(Ty::Vec(ScalarTy::Float, 4)),
                     (
                         Ty::Texture1D(_)
+                        | Ty::Texture1DArray(_)
                         | Ty::Texture2D(_)
                         | Ty::Texture2DArray(_)
                         | Ty::Texture3D(_)
@@ -7674,7 +7736,11 @@ impl<'a> Lowerer<'a> {
                     (
                         Ty::Buffer(e)
                         | Ty::RwBuffer(e)
+                        | Ty::RwTexture1D(e)
+                        | Ty::RwTexture1DArray(e)
                         | Ty::RwTexture2D(e)
+                        | Ty::RwTexture2DArray(e)
+                        | Ty::RwTexture3D(e)
                         | Ty::StructuredBuffer(e)
                         | Ty::RwStructuredBuffer(e),
                         "Load",
@@ -11053,6 +11119,7 @@ impl<'a> Lowerer<'a> {
             let (sit, ret, dim) = match &res.ty {
                 Ty::Buffer(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 1),
                 Ty::Texture1D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 2),
+                Ty::Texture1DArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 3),
                 Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 4),
                 Ty::Texture2DMS(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 6),
                 Ty::Texture2DMSArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 7),
@@ -11060,7 +11127,11 @@ impl<'a> Lowerer<'a> {
                 Ty::Texture3D(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 8),
                 Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 9),
                 Ty::TextureCubeArray(elem) => (2, sm5_res_ret_info(elem, res.elem_norm).0, 10),
+                Ty::RwTexture1D(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 2),
+                Ty::RwTexture1DArray(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 3),
                 Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 4),
+                Ty::RwTexture2DArray(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 5),
+                Ty::RwTexture3D(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 8),
                 Ty::RwBuffer(elem) => (4, sm5_res_ret_info(elem, res.elem_norm).0, 1),
                 Ty::SamplerState { .. } => (3, 0, 0),
                 // Spec: d3dcommon.h D3D_SRV_DIMENSION_BUFFER = 1 (9 is TEXTURECUBE).

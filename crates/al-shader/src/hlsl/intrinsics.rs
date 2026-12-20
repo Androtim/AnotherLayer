@@ -4943,6 +4943,7 @@ fn emit_interlocked(
             slot,
             rel_reg,
             coord_reg,
+            coord_comps: _,
             elem_ty,
             mask,
         } => {
@@ -4974,7 +4975,7 @@ fn emit_interlocked(
             return Err(l.err(
                 args[0].span,
                 "X3025",
-                format!("`{name}` destination must be a RWStructuredBuffer, groupshared array, RWBuffer, or RWTexture2D element"),
+                format!("`{name}` destination must be a RWStructuredBuffer, groupshared array, RWBuffer, or RWTexture element"),
             ));
         }
     };
@@ -5251,6 +5252,7 @@ fn emit_texture_sample(
         ));
     }
     let off_comps = match res_label {
+        "Texture1D" | "Texture1DArray" => 1usize,
         "Texture2D" | "Texture2DArray" => 2usize,
         "Texture3D" => 3usize,
         _ => 0usize,
@@ -5372,18 +5374,24 @@ fn emit_texture_sample(
                     format!("`{res_label}.SampleGrad` requires 4 args"),
                 ));
             }
-            let grad_comps = if res_label == "Texture2DArray" {
+            let grad_comps = if res_label == "Texture1DArray" {
+                1
+            } else if res_label == "Texture2DArray" {
                 2
             } else if res_label == "TextureCubeArray" {
                 3
             } else {
                 coord_comps
             };
-            let grad_ty = Ty::Vec(ScalarTy::Float, grad_comps);
-            let grad_swz = if grad_comps == 2 {
-                [0, 1, 0, 0]
+            let grad_ty = if grad_comps == 1 {
+                Ty::Scalar(ScalarTy::Float)
             } else {
-                [0, 1, 2, 3]
+                Ty::Vec(ScalarTy::Float, grad_comps)
+            };
+            let grad_swz = match grad_comps {
+                1 => [0, 0, 0, 0],
+                2 => [0, 1, 0, 0],
+                _ => [0, 1, 2, 3],
             };
             let ddx_v = l.eval_expr(&args[2])?;
             let ddx_f = l.cast_val(&ddx_v, &grad_ty, span)?;
@@ -5774,6 +5782,7 @@ fn emit_texture_lod(
     let res_label = tgt.label;
     // Per HLSL/SPIR-V spec, OpImageQueryLod coordinates exclude the array layer component.
     let coord_comps: u8 = match res_label {
+        "Texture1D" | "Texture1DArray" => 1,
         "Texture2D" | "Texture2DArray" => 2,
         "Texture3D" | "TextureCube" | "TextureCubeArray" => 3,
         _ => tgt.coord_comps,
@@ -6079,6 +6088,95 @@ pub(crate) fn eval_method_call(
                     span,
                     "X3020",
                     format!("unsupported Texture1D method `{method}`"),
+                )),
+            }
+        }
+        Ty::Texture1DArray(elem) => {
+            let tgt = ResTarget {
+                label: "Texture1DArray",
+                sym_id: t_sym_id,
+                slot: t_slot,
+                rel_reg: t_rel,
+                coord_comps: 2,
+                is_uav: false,
+            };
+            match method {
+                "Sample" | "SampleLevel" | "SampleBias" | "SampleGrad" | "SampleCmp"
+                | "SampleCmpLevelZero" => emit_texture_sample(l, &tgt, method, true, args, span),
+                "CalculateLevelOfDetail" | "CalculateLevelOfDetailUnclamped" => {
+                    emit_texture_lod(l, &tgt, method, args, span)
+                }
+                "GetDimensions" => emit_resinfo_get_dimensions(l, &tgt, args, &[0, 1], true, span),
+                "Load" => {
+                    let (args, status_expr) = try_split_status_arg(l, args, 2, Some(3));
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(l.err(
+                            span,
+                            "X3013",
+                            format!(
+                                "`Texture1DArray.Load` expects 1..=3 argument(s), got {}",
+                                args.len() + usize::from(status_expr.is_some())
+                            ),
+                        ));
+                    }
+                    validate_tex_elem_ty(l, &elem, "Texture1DArray.Load", span)?;
+                    let loc_v = l.eval_expr(&args[0])?;
+                    let loc = l.cast_val(&loc_v, &Ty::Vec(ScalarTy::Int, 3), args[0].span)?;
+                    l.free_val(&loc_v);
+                    let aoffimmi = if let Some(off_expr) = args.get(1) {
+                        Some(try_const_ivec_offset(off_expr, 1).ok_or_else(|| {
+                            l.err(
+                                off_expr.span,
+                                "X3017",
+                                "Texture1DArray.Load offset must be a constant int",
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    let dst = l.alloc_temp();
+                    let mask = ty_mask(&elem);
+                    if let Some(se) = status_expr {
+                        let sr = l.alloc_temp();
+                        l.sm5.emit_body_ext(
+                            OP_SPARSE_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, mask),
+                                Op::dst_r(sr, 0x1),
+                                Op::src_r(loc.regs[0], [0, 1, 2, 2]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                        write_u32_out_arg(l, se, sr, 0, se.span)?;
+                        l.free_regs(&[sr]);
+                    } else {
+                        l.sm5.emit_body_ext(
+                            crate::dxbc::SM5_OP_LD,
+                            0,
+                            false,
+                            false,
+                            aoffimmi,
+                            &[
+                                Op::dst_r(dst, mask),
+                                Op::src_r(loc.regs[0], [0, 1, 2, 2]),
+                                l.op_t_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                            ],
+                        );
+                    }
+                    l.free_val(&loc);
+                    Ok(Val {
+                        ty: *elem,
+                        regs: vec![dst],
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported Texture1DArray method `{method}`"),
                 )),
             }
         }
@@ -6645,51 +6743,74 @@ pub(crate) fn eval_method_call(
                 format!("unsupported Texture2DMSArray method `{method}`"),
             )),
         },
-        Ty::RwTexture2D(elem) => match method {
-            "Load" => {
-                expect_arg_count(l, "RWTexture2D.Load", args, 1, span)?;
-                validate_tex_elem_ty(l, &elem, "RWTexture2D.Load", span)?;
-                let cv = l.eval_expr(&args[0])?;
-                let coord = l.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), args[0].span)?;
-                l.free_val(&cv);
-                let dst = l.alloc_temp();
-                l.sm5.emit_body(
-                    OP_LD_UAV_TYPED,
+        Ty::RwTexture1D(ref elem)
+        | Ty::RwTexture1DArray(ref elem)
+        | Ty::RwTexture2D(ref elem)
+        | Ty::RwTexture2DArray(ref elem)
+        | Ty::RwTexture3D(ref elem) => {
+            let (label, coord_comps, out_lanes): (&'static str, u8, &[u8]) = match &res_ty {
+                Ty::RwTexture1D(_) => ("RWTexture1D", 1, &[0]),
+                Ty::RwTexture1DArray(_) => ("RWTexture1DArray", 2, &[0, 1]),
+                Ty::RwTexture2D(_) => ("RWTexture2D", 2, &[0, 1]),
+                Ty::RwTexture2DArray(_) => ("RWTexture2DArray", 3, &[0, 1, 2]),
+                _ => ("RWTexture3D", 3, &[0, 1, 2]),
+            };
+            let coord_swz = match coord_comps {
+                1 => [0, 0, 0, 0],
+                2 => [0, 1, 0, 0],
+                _ => [0, 1, 2, 0],
+            };
+            let coord_ty = if coord_comps == 1 {
+                Ty::Scalar(ScalarTy::Int)
+            } else {
+                Ty::Vec(ScalarTy::Int, coord_comps)
+            };
+            match method {
+                "Load" => {
+                    expect_arg_count(l, &format!("{label}.Load"), args, 1, span)?;
+                    validate_tex_elem_ty(l, elem, &format!("{label}.Load"), span)?;
+                    let cv = l.eval_expr(&args[0])?;
+                    let coord = l.cast_val(&cv, &coord_ty, args[0].span)?;
+                    l.free_val(&cv);
+                    let dst = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_LD_UAV_TYPED,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, ty_mask(elem)),
+                            Op::src_r(coord.regs[0], coord_swz),
+                            l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
+                        ],
+                    );
+                    l.free_val(&coord);
+                    Ok(Val {
+                        ty: (**elem).clone(),
+                        regs: vec![dst],
+                    })
+                }
+                "GetDimensions" => emit_resinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label,
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        rel_reg: t_rel,
+                        coord_comps,
+                        is_uav: true,
+                    },
+                    args,
+                    out_lanes,
                     false,
-                    false,
-                    &[
-                        Op::dst_r(dst, ty_mask(&elem)),
-                        Op::src_r(coord.regs[0], [0, 1, 0, 0]),
-                        l.op_u_src_rel(t_sym_id, t_slot, [0, 1, 2, 3], t_rel),
-                    ],
-                );
-                l.free_val(&coord);
-                Ok(Val {
-                    ty: *elem,
-                    regs: vec![dst],
-                })
+                    span,
+                ),
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported {label} method `{method}`"),
+                )),
             }
-            "GetDimensions" => emit_resinfo_get_dimensions(
-                l,
-                &ResTarget {
-                    label: "RWTexture2D",
-                    sym_id: t_sym_id,
-                    slot: t_slot,
-                    rel_reg: t_rel,
-                    coord_comps: 2,
-                    is_uav: true,
-                },
-                args,
-                &[0, 1],
-                false,
-                span,
-            ),
-            _ => Err(l.err(
-                span,
-                "X3020",
-                format!("unsupported RWTexture2D method `{method}`"),
-            )),
-        },
+        }
         Ty::Buffer(elem) => match method {
             "Load" => {
                 expect_arg_count(l, "Buffer.Load", args, 1, span)?;
