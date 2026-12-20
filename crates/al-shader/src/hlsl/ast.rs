@@ -19,6 +19,7 @@ pub(crate) enum ScalarTy {
     Int,
     Uint,
     Float,
+    Double,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -228,6 +228,34 @@ const SM5_OP_EVAL_SNAPPED: u16 = 0xCB;
 const SM5_OP_EVAL_SAMPLE_INDEX: u16 = 0xCC;
 const SM5_OP_EVAL_CENTROID: u16 = 0xCD;
 const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0xCE;
+// Internal SM5.1/6.x extension opcodes for Wave & Quad intrinsics (11-bit opcode space 0x300..=0x31A).
+pub(crate) const SM5_OP_WAVE_GET_LANE_COUNT: u16 = 0x300;
+pub(crate) const SM5_OP_WAVE_GET_LANE_INDEX: u16 = 0x301;
+pub(crate) const SM5_OP_WAVE_IS_FIRST_LANE: u16 = 0x302;
+pub(crate) const SM5_OP_WAVE_ACTIVE_ALL_TRUE: u16 = 0x303;
+pub(crate) const SM5_OP_WAVE_ACTIVE_ANY_TRUE: u16 = 0x304;
+pub(crate) const SM5_OP_WAVE_ACTIVE_BALLOT: u16 = 0x305;
+pub(crate) const SM5_OP_WAVE_ACTIVE_ISUM: u16 = 0x306;
+pub(crate) const SM5_OP_WAVE_ACTIVE_FSUM: u16 = 0x307;
+pub(crate) const SM5_OP_WAVE_ACTIVE_IMUL: u16 = 0x308;
+pub(crate) const SM5_OP_WAVE_ACTIVE_FMUL: u16 = 0x309;
+pub(crate) const SM5_OP_WAVE_ACTIVE_SMIN: u16 = 0x30A;
+pub(crate) const SM5_OP_WAVE_ACTIVE_UMIN: u16 = 0x30B;
+pub(crate) const SM5_OP_WAVE_ACTIVE_FMIN: u16 = 0x30C;
+pub(crate) const SM5_OP_WAVE_ACTIVE_SMAX: u16 = 0x30D;
+pub(crate) const SM5_OP_WAVE_ACTIVE_UMAX: u16 = 0x30E;
+pub(crate) const SM5_OP_WAVE_ACTIVE_FMAX: u16 = 0x30F;
+pub(crate) const SM5_OP_WAVE_ACTIVE_AND: u16 = 0x310;
+pub(crate) const SM5_OP_WAVE_ACTIVE_OR: u16 = 0x311;
+pub(crate) const SM5_OP_WAVE_ACTIVE_XOR: u16 = 0x312;
+pub(crate) const SM5_OP_WAVE_PREFIX_ISUM: u16 = 0x313;
+pub(crate) const SM5_OP_WAVE_PREFIX_FSUM: u16 = 0x314;
+pub(crate) const SM5_OP_WAVE_PREFIX_COUNT_BITS: u16 = 0x315;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT: u16 = 0x316;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST: u16 = 0x317;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X: u16 = 0x318;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y: u16 = 0x319;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG: u16 = 0x31A;
 
 // SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE` / `D3D11_SB_OPERAND_TYPE`).
 const REG_TEMP: u8 = 0;
@@ -698,6 +726,33 @@ pub enum Sm5Opcode {
     ImmAtomicImin,
     ImmAtomicUmax,
     ImmAtomicUmin,
+    WaveGetLaneCount,
+    WaveGetLaneIndex,
+    WaveIsFirstLane,
+    WaveActiveAllTrue,
+    WaveActiveAnyTrue,
+    WaveActiveBallot,
+    WaveActiveIsum,
+    WaveActiveFsum,
+    WaveActiveImul,
+    WaveActiveFmul,
+    WaveActiveSmin,
+    WaveActiveUmin,
+    WaveActiveFmin,
+    WaveActiveSmax,
+    WaveActiveUmax,
+    WaveActiveFmax,
+    WaveActiveAnd,
+    WaveActiveOr,
+    WaveActiveXor,
+    WavePrefixIsum,
+    WavePrefixFsum,
+    WavePrefixCountBits,
+    WaveReadLaneAt,
+    WaveReadLaneFirst,
+    QuadReadAcrossX,
+    QuadReadAcrossY,
+    QuadReadAcrossDiag,
     Ret,
     Retc,
     Unknown(u16),
@@ -1598,6 +1653,33 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_IMM_ATOMIC_UMAX => Sm5Opcode::ImmAtomicUmax,
         SM5_OP_IMM_ATOMIC_UMIN => Sm5Opcode::ImmAtomicUmin,
         SM5_OP_SYNC => Sm5Opcode::Sync,
+        SM5_OP_WAVE_GET_LANE_COUNT => Sm5Opcode::WaveGetLaneCount,
+        SM5_OP_WAVE_GET_LANE_INDEX => Sm5Opcode::WaveGetLaneIndex,
+        SM5_OP_WAVE_IS_FIRST_LANE => Sm5Opcode::WaveIsFirstLane,
+        SM5_OP_WAVE_ACTIVE_ALL_TRUE => Sm5Opcode::WaveActiveAllTrue,
+        SM5_OP_WAVE_ACTIVE_ANY_TRUE => Sm5Opcode::WaveActiveAnyTrue,
+        SM5_OP_WAVE_ACTIVE_BALLOT => Sm5Opcode::WaveActiveBallot,
+        SM5_OP_WAVE_ACTIVE_ISUM => Sm5Opcode::WaveActiveIsum,
+        SM5_OP_WAVE_ACTIVE_FSUM => Sm5Opcode::WaveActiveFsum,
+        SM5_OP_WAVE_ACTIVE_IMUL => Sm5Opcode::WaveActiveImul,
+        SM5_OP_WAVE_ACTIVE_FMUL => Sm5Opcode::WaveActiveFmul,
+        SM5_OP_WAVE_ACTIVE_SMIN => Sm5Opcode::WaveActiveSmin,
+        SM5_OP_WAVE_ACTIVE_UMIN => Sm5Opcode::WaveActiveUmin,
+        SM5_OP_WAVE_ACTIVE_FMIN => Sm5Opcode::WaveActiveFmin,
+        SM5_OP_WAVE_ACTIVE_SMAX => Sm5Opcode::WaveActiveSmax,
+        SM5_OP_WAVE_ACTIVE_UMAX => Sm5Opcode::WaveActiveUmax,
+        SM5_OP_WAVE_ACTIVE_FMAX => Sm5Opcode::WaveActiveFmax,
+        SM5_OP_WAVE_ACTIVE_AND => Sm5Opcode::WaveActiveAnd,
+        SM5_OP_WAVE_ACTIVE_OR => Sm5Opcode::WaveActiveOr,
+        SM5_OP_WAVE_ACTIVE_XOR => Sm5Opcode::WaveActiveXor,
+        SM5_OP_WAVE_PREFIX_ISUM => Sm5Opcode::WavePrefixIsum,
+        SM5_OP_WAVE_PREFIX_FSUM => Sm5Opcode::WavePrefixFsum,
+        SM5_OP_WAVE_PREFIX_COUNT_BITS => Sm5Opcode::WavePrefixCountBits,
+        SM5_OP_WAVE_READ_LANE_AT => Sm5Opcode::WaveReadLaneAt,
+        SM5_OP_WAVE_READ_LANE_FIRST => Sm5Opcode::WaveReadLaneFirst,
+        SM5_OP_QUAD_READ_ACROSS_X => Sm5Opcode::QuadReadAcrossX,
+        SM5_OP_QUAD_READ_ACROSS_Y => Sm5Opcode::QuadReadAcrossY,
+        SM5_OP_QUAD_READ_ACROSS_DIAG => Sm5Opcode::QuadReadAcrossDiag,
         other => Sm5Opcode::Unknown(other),
     }
 }

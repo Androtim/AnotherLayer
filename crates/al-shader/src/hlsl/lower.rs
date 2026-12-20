@@ -107,6 +107,7 @@ pub(crate) enum LValue {
         rel_reg: Option<u32>,
         idx_reg: u32,
         byte_off: u32,
+        dyn_byte_off: Option<u32>,
         ty: Ty,
         mask: Option<Vec<u8>>,
     },
@@ -206,7 +207,7 @@ pub(crate) struct Lowerer<'a> {
 
 pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
     match s {
-        ScalarTy::Uint | ScalarTy::Bool => 1,
+        ScalarTy::Uint | ScalarTy::Bool | ScalarTy::Double => 1,
         ScalarTy::Int => 2,
         ScalarTy::Float | ScalarTy::Void => 3,
     }
@@ -214,6 +215,7 @@ pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
 
 pub(crate) fn ty_mask(ty: &Ty) -> u8 {
     match ty {
+        Ty::Scalar(ScalarTy::Double) => 0x3,
         Ty::Scalar(_) => 0x1,
         Ty::Vec(_, n) => ((1u32 << (*n as u32)) - 1) as u8,
         _ => 0xF,
@@ -223,6 +225,7 @@ pub(crate) fn ty_mask(ty: &Ty) -> u8 {
 pub(crate) fn ty_lanes(ty: &Ty) -> u8 {
     match ty {
         Ty::Scalar(ScalarTy::Void) => 0,
+        Ty::Scalar(ScalarTy::Double) => 2,
         Ty::Scalar(_) => 1,
         Ty::Vec(_, n) => *n,
         _ => 4,
@@ -413,7 +416,9 @@ impl<'a> Lowerer<'a> {
     pub fn byte_size_for(&self, ty: &Ty) -> u32 {
         match ty {
             Ty::Scalar(ScalarTy::Void) => 0,
+            Ty::Scalar(ScalarTy::Double) => 8,
             Ty::Scalar(_) => 4,
+            Ty::Vec(ScalarTy::Double, n) => u32::from(*n) * 8,
             Ty::Vec(_, n) => u32::from(*n) * 4,
             Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
             Ty::Struct(name) => self.struct_layouts.get(name).map_or(4, |l| l.stride_bytes),
@@ -2882,6 +2887,48 @@ impl<'a> Lowerer<'a> {
         ty: &Ty,
         span: Span,
     ) -> Result<Val, HlslCompileError> {
+        self.load_from_structured_rel_dyn(
+            is_uav, is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, None, ty, span,
+        )
+    }
+
+    fn structured_off_op(&mut self, dyn_off: Option<u32>, byte_off: u32) -> (Op, Option<u32>) {
+        if let Some(dreg) = dyn_off {
+            if byte_off == 0 {
+                (Op::src_r(dreg, [0, 0, 0, 0]), None)
+            } else {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_IADD,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, 0x1),
+                        Op::src_r(dreg, [0, 0, 0, 0]),
+                        Op::imm1(byte_off),
+                    ],
+                );
+                (Op::src_r(tmp, [0, 0, 0, 0]), Some(tmp))
+            }
+        } else {
+            (Op::imm1(byte_off), None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_structured_rel_dyn(
+        &mut self,
+        is_uav: bool,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        idx_reg: u32,
+        byte_off: u32,
+        dyn_off: Option<u32>,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
         let src_op = if is_tgsm {
             Op::res_g_src(slot, [0, 1, 2, 3])
         } else if is_uav {
@@ -2893,6 +2940,7 @@ impl<'a> Lowerer<'a> {
             Ty::Scalar(_) | Ty::Vec(_, _) => {
                 let r = self.alloc_temp();
                 let mask = ty_mask(ty);
+                let (off_op, tmp_off) = self.structured_off_op(dyn_off, byte_off);
                 self.sm5.emit_body(
                     OP_LD_STRUCTURED,
                     false,
@@ -2900,10 +2948,13 @@ impl<'a> Lowerer<'a> {
                     &[
                         Op::dst_r(r, mask),
                         Op::src_r(idx_reg, [0, 0, 0, 0]),
-                        Op::imm1(byte_off),
+                        off_op,
                         src_op,
                     ],
                 );
+                if let Some(t) = tmp_off {
+                    self.free_regs(&[t]);
+                }
                 Ok(Val {
                     ty: ty.clone(),
                     regs: vec![r],
@@ -2920,6 +2971,8 @@ impl<'a> Lowerer<'a> {
                 if *row_major {
                     for r_i in 0..u32::from(*rows) {
                         let r = self.alloc_temp();
+                        let (off_op, tmp_off) =
+                            self.structured_off_op(dyn_off, byte_off + r_i * u32::from(*cols) * 4);
                         self.sm5.emit_body(
                             OP_LD_STRUCTURED,
                             false,
@@ -2927,10 +2980,13 @@ impl<'a> Lowerer<'a> {
                             &[
                                 Op::dst_r(r, row_mask),
                                 Op::src_r(idx_reg, [0, 0, 0, 0]),
-                                Op::imm1(byte_off + r_i * u32::from(*cols) * 4),
+                                off_op,
                                 src_op,
                             ],
                         );
+                        if let Some(t) = tmp_off {
+                            self.free_regs(&[t]);
+                        }
                         regs.push(r);
                     }
                 } else {
@@ -2938,6 +2994,8 @@ impl<'a> Lowerer<'a> {
                     let col_mask = ((1u32 << u32::from(*rows)) - 1) as u8;
                     for c_i in 0..u32::from(*cols) {
                         let tc = self.alloc_temp();
+                        let (off_op, tmp_off) =
+                            self.structured_off_op(dyn_off, byte_off + c_i * u32::from(*rows) * 4);
                         self.sm5.emit_body(
                             OP_LD_STRUCTURED,
                             false,
@@ -2945,10 +3003,13 @@ impl<'a> Lowerer<'a> {
                             &[
                                 Op::dst_r(tc, col_mask),
                                 Op::src_r(idx_reg, [0, 0, 0, 0]),
-                                Op::imm1(byte_off + c_i * u32::from(*rows) * 4),
+                                off_op,
                                 src_op,
                             ],
                         );
+                        if let Some(t) = tmp_off {
+                            self.free_regs(&[t]);
+                        }
                         tmp_cols.push(tc);
                     }
                     for r_i in 0..*rows {
@@ -2987,7 +3048,7 @@ impl<'a> Lowerer<'a> {
                 let mut regs = Vec::new();
                 for fname in &layout.field_order {
                     let fl = &layout.fields[fname];
-                    let fv = self.load_from_structured_rel(
+                    let fv = self.load_from_structured_rel_dyn(
                         is_uav,
                         is_tgsm,
                         sym_id,
@@ -2995,6 +3056,7 @@ impl<'a> Lowerer<'a> {
                         rel_reg,
                         idx_reg,
                         byte_off + fl.byte_offset,
+                        dyn_off,
                         &fl.ty,
                         span,
                     )?;
@@ -3009,7 +3071,7 @@ impl<'a> Lowerer<'a> {
                 let elem_stride = self.byte_size_for(elem_ty);
                 let mut regs = Vec::new();
                 for i in 0..*len {
-                    let ev = self.load_from_structured_rel(
+                    let ev = self.load_from_structured_rel_dyn(
                         is_uav,
                         is_tgsm,
                         sym_id,
@@ -3017,6 +3079,7 @@ impl<'a> Lowerer<'a> {
                         rel_reg,
                         idx_reg,
                         byte_off + (i as u32) * elem_stride,
+                        dyn_off,
                         elem_ty,
                         span,
                     )?;
@@ -3075,6 +3138,25 @@ impl<'a> Lowerer<'a> {
         dst_ty: &Ty,
         span: Span,
     ) -> Result<(), HlslCompileError> {
+        self.store_to_structured_typed_rel_dyn(
+            is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, None, val, dst_ty, span,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_to_structured_typed_rel_dyn(
+        &mut self,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        idx_reg: u32,
+        byte_off: u32,
+        dyn_off: Option<u32>,
+        val: &Val,
+        dst_ty: &Ty,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
         match dst_ty {
             Ty::Scalar(_) | Ty::Vec(_, _) => {
                 let mask = ty_mask(dst_ty);
@@ -3083,6 +3165,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.op_u_dst_rel(sym_id, slot, mask, rel_reg)
                 };
+                let (off_op, tmp_off) = self.structured_off_op(dyn_off, byte_off);
                 self.sm5.emit_body(
                     OP_STORE_STRUCTURED,
                     false,
@@ -3090,10 +3173,13 @@ impl<'a> Lowerer<'a> {
                     &[
                         dst_op,
                         Op::src_r(idx_reg, [0, 0, 0, 0]),
-                        Op::imm1(byte_off),
+                        off_op,
                         Op::src_r(val.regs[0], [0, 1, 2, 3]),
                     ],
                 );
+                if let Some(t) = tmp_off {
+                    self.free_regs(&[t]);
+                }
                 Ok(())
             }
             Ty::Mat {
@@ -3111,6 +3197,8 @@ impl<'a> Lowerer<'a> {
                         } else {
                             self.op_u_dst_rel(sym_id, slot, row_mask, rel_reg)
                         };
+                        let (off_op, tmp_off) =
+                            self.structured_off_op(dyn_off, byte_off + r_i * u32::from(*cols) * 4);
                         self.sm5.emit_body(
                             OP_STORE_STRUCTURED,
                             false,
@@ -3118,10 +3206,13 @@ impl<'a> Lowerer<'a> {
                             &[
                                 dst_op,
                                 Op::src_r(idx_reg, [0, 0, 0, 0]),
-                                Op::imm1(byte_off + r_i * u32::from(*cols) * 4),
+                                off_op,
                                 Op::src_r(val.regs[r_i as usize], [0, 1, 2, 3]),
                             ],
                         );
+                        if let Some(t) = tmp_off {
+                            self.free_regs(&[t]);
+                        }
                     }
                 } else {
                     for c_i in 0..*cols {
@@ -3142,6 +3233,10 @@ impl<'a> Lowerer<'a> {
                         } else {
                             self.op_u_dst_rel(sym_id, slot, col_mask, rel_reg)
                         };
+                        let (off_op, tmp_off) = self.structured_off_op(
+                            dyn_off,
+                            byte_off + u32::from(c_i) * u32::from(*rows) * 4,
+                        );
                         self.sm5.emit_body(
                             OP_STORE_STRUCTURED,
                             false,
@@ -3149,10 +3244,13 @@ impl<'a> Lowerer<'a> {
                             &[
                                 dst_op,
                                 Op::src_r(idx_reg, [0, 0, 0, 0]),
-                                Op::imm1(byte_off + u32::from(c_i) * u32::from(*rows) * 4),
+                                off_op,
                                 Op::src_r(tc, [0, 1, 2, 3]),
                             ],
                         );
+                        if let Some(t) = tmp_off {
+                            self.free_regs(&[t]);
+                        }
                         self.free_regs(&[tc]);
                     }
                 }
@@ -3172,13 +3270,14 @@ impl<'a> Lowerer<'a> {
                         ty: f_ty.clone(),
                         regs: val.regs[*sr..*er].to_vec(),
                     };
-                    self.store_to_structured_typed_rel(
+                    self.store_to_structured_typed_rel_dyn(
                         is_tgsm,
                         sym_id,
                         slot,
                         rel_reg,
                         idx_reg,
                         byte_off + fl.byte_offset,
+                        dyn_off,
                         &sub,
                         &fl.ty,
                         span,
@@ -3194,13 +3293,14 @@ impl<'a> Lowerer<'a> {
                         ty: (**elem_ty).clone(),
                         regs: val.regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
                     };
-                    self.store_to_structured_typed_rel(
+                    self.store_to_structured_typed_rel_dyn(
                         is_tgsm,
                         sym_id,
                         slot,
                         rel_reg,
                         idx_reg,
                         byte_off + (i as u32) * elem_stride,
+                        dyn_off,
                         &sub,
                         elem_ty,
                         span,
@@ -3964,6 +4064,7 @@ impl<'a> Lowerer<'a> {
                         rel_reg: None,
                         idx_reg: z,
                         byte_off: 0,
+                        dyn_byte_off: None,
                         ty: tg.elem_ty,
                         mask: None,
                     });
@@ -3997,6 +4098,7 @@ impl<'a> Lowerer<'a> {
                                         rel_reg: res.rel_reg,
                                         idx_reg: iu.regs[0],
                                         byte_off: fl.byte_offset,
+                                        dyn_byte_off: None,
                                         ty: fl.ty,
                                         mask: None,
                                     });
@@ -4054,6 +4156,7 @@ impl<'a> Lowerer<'a> {
                         rel_reg,
                         idx_reg,
                         byte_off,
+                        dyn_byte_off,
                         ty,
                         mask: None,
                     } => match &ty {
@@ -4074,6 +4177,7 @@ impl<'a> Lowerer<'a> {
                                 rel_reg,
                                 idx_reg,
                                 byte_off: byte_off + fl.byte_offset,
+                                dyn_byte_off,
                                 ty: fl.ty,
                                 mask: None,
                             })
@@ -4094,6 +4198,7 @@ impl<'a> Lowerer<'a> {
                                 rel_reg,
                                 idx_reg,
                                 byte_off,
+                                dyn_byte_off,
                                 ty,
                                 mask: Some(lanes),
                             })
@@ -4144,6 +4249,7 @@ impl<'a> Lowerer<'a> {
                             rel_reg: res.rel_reg,
                             idx_reg: iu.regs[0],
                             byte_off: 0,
+                            dyn_byte_off: None,
                             ty: (**elem).clone(),
                             mask: None,
                         });
@@ -4191,6 +4297,7 @@ impl<'a> Lowerer<'a> {
                             rel_reg: None,
                             idx_reg: iu.regs[0],
                             byte_off: 0,
+                            dyn_byte_off: None,
                             ty: tg.elem_ty,
                             mask: None,
                         });
@@ -4247,29 +4354,83 @@ impl<'a> Lowerer<'a> {
                         rel_reg,
                         idx_reg,
                         byte_off,
+                        dyn_byte_off,
                         ty: Ty::Array(elem_ty, len),
                         mask: None,
                     } => {
-                        let ci = eval_const_i64(idx_expr).ok_or_else(|| {
-                            self.err(
-                                expr.span,
-                                "X3000",
-                                "dynamic index into structured array field unsupported",
-                            )
-                        })?;
-                        let i = ci.clamp(0, (len as i64) - 1) as u32;
                         let elem_stride = self.byte_size_for(&elem_ty);
-                        Ok(LValue::StructBuf {
-                            is_uav,
-                            is_tgsm,
-                            sym_id,
-                            slot,
-                            rel_reg,
-                            idx_reg,
-                            byte_off: byte_off + i * elem_stride,
-                            ty: (*elem_ty).clone(),
-                            mask: None,
-                        })
+                        if let Some(ci) = eval_const_i64(idx_expr) {
+                            let i = ci.clamp(0, (len as i64) - 1) as u32;
+                            Ok(LValue::StructBuf {
+                                is_uav,
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                rel_reg,
+                                idx_reg,
+                                byte_off: byte_off + i * elem_stride,
+                                dyn_byte_off,
+                                ty: (*elem_ty).clone(),
+                                mask: None,
+                            })
+                        } else {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            let clamped = self.alloc_temp();
+                            self.sm5.emit_body(
+                                OP_UMIN,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(clamped, 0x1),
+                                    Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                                    Op::imm1((len.saturating_sub(1)) as u32),
+                                ],
+                            );
+                            self.free_val(&iu);
+                            let scaled = self.alloc_temp();
+                            self.sm5.emit_body(
+                                OP_UMUL,
+                                false,
+                                false,
+                                &[
+                                    Op::null(),
+                                    Op::dst_r(scaled, 0x1),
+                                    Op::src_r(clamped, [0, 0, 0, 0]),
+                                    Op::imm1(elem_stride),
+                                ],
+                            );
+                            self.free_regs(&[clamped]);
+                            let new_dyn = if let Some(prev) = dyn_byte_off {
+                                self.sm5.emit_body(
+                                    OP_IADD,
+                                    false,
+                                    false,
+                                    &[
+                                        Op::dst_r(scaled, 0x1),
+                                        Op::src_r(prev, [0, 0, 0, 0]),
+                                        Op::src_r(scaled, [0, 0, 0, 0]),
+                                    ],
+                                );
+                                self.free_regs(&[prev]);
+                                scaled
+                            } else {
+                                scaled
+                            };
+                            Ok(LValue::StructBuf {
+                                is_uav,
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                rel_reg,
+                                idx_reg,
+                                byte_off,
+                                dyn_byte_off: Some(new_dyn),
+                                ty: (*elem_ty).clone(),
+                                mask: None,
+                            })
+                        }
                     }
                     _ => Err(self.err(expr.span, "X3025", "invalid indexed lvalue")),
                 }
@@ -4316,11 +4477,21 @@ impl<'a> Lowerer<'a> {
                 rel_reg,
                 idx_reg,
                 byte_off,
+                dyn_byte_off,
                 ty,
                 mask,
             } => {
-                let full = self.load_from_structured_rel(
-                    *is_uav, *is_tgsm, *sym_id, *slot, *rel_reg, *idx_reg, *byte_off, ty, span,
+                let full = self.load_from_structured_rel_dyn(
+                    *is_uav,
+                    *is_tgsm,
+                    *sym_id,
+                    *slot,
+                    *rel_reg,
+                    *idx_reg,
+                    *byte_off,
+                    *dyn_byte_off,
+                    ty,
+                    span,
                 )?;
                 if let Some(lanes) = mask {
                     let s = ty.scalar_kind().unwrap_or(ScalarTy::Float);
@@ -4511,6 +4682,7 @@ impl<'a> Lowerer<'a> {
                 rel_reg,
                 idx_reg,
                 byte_off,
+                dyn_byte_off,
                 ty,
                 mask,
             } => {
@@ -4521,8 +4693,17 @@ impl<'a> Lowerer<'a> {
                     } else {
                         Ty::Vec(s, lanes.len() as u8)
                     };
-                    let merged = self.load_from_structured_rel(
-                        is_uav, is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, &ty, span,
+                    let merged = self.load_from_structured_rel_dyn(
+                        is_uav,
+                        is_tgsm,
+                        sym_id,
+                        slot,
+                        rel_reg,
+                        idx_reg,
+                        byte_off,
+                        dyn_byte_off,
+                        &ty,
+                        span,
                     )?;
                     let sv = self.cast_val(val, &sub_ty, span)?;
                     for (src_lane, &dst_lane) in lanes.iter().enumerate() {
@@ -4541,11 +4722,23 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.cast_val(val, &ty, span)?
                 };
-                self.store_to_structured_typed_rel(
-                    is_tgsm, sym_id, slot, rel_reg, idx_reg, byte_off, &cv, &ty, span,
+                self.store_to_structured_typed_rel_dyn(
+                    is_tgsm,
+                    sym_id,
+                    slot,
+                    rel_reg,
+                    idx_reg,
+                    byte_off,
+                    dyn_byte_off,
+                    &cv,
+                    &ty,
+                    span,
                 )?;
                 self.free_val(&cv);
                 self.free_regs(&[idx_reg]);
+                if let Some(dreg) = dyn_byte_off {
+                    self.free_regs(&[dreg]);
+                }
                 if let Some(rr) = rel_reg {
                     self.free_regs(&[rr]);
                 }
@@ -4932,6 +5125,27 @@ impl<'a> Lowerer<'a> {
                             _ => Ty::Scalar(ScalarTy::Uint),
                         })
                     }),
+                    "asdouble" => Some(Ty::Scalar(ScalarTy::Double)),
+                    "WaveGetLaneCount" | "WaveGetLaneIndex" | "WavePrefixCountBits" => {
+                        Some(Ty::Scalar(ScalarTy::Uint))
+                    }
+                    "WaveIsFirstLane" | "WaveActiveAllTrue" | "WaveActiveAnyTrue" => {
+                        Some(Ty::Scalar(ScalarTy::Bool))
+                    }
+                    "WaveActiveBallot" => Some(Ty::Vec(ScalarTy::Uint, 4)),
+                    "WaveActiveSum"
+                    | "WaveActiveProduct"
+                    | "WaveActiveMin"
+                    | "WaveActiveMax"
+                    | "WaveActiveBitAnd"
+                    | "WaveActiveBitOr"
+                    | "WaveActiveBitXor"
+                    | "WavePrefixSum"
+                    | "WaveReadLaneAt"
+                    | "WaveReadLaneFirst"
+                    | "QuadReadAcrossX"
+                    | "QuadReadAcrossY"
+                    | "QuadReadAcrossDiagonal" => args.first().and_then(|a| self.infer_expr_ty(a)),
                     "abs" | "min" | "max" | "clamp" | "lerp" | "saturate" | "normalize"
                     | "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "exp" | "exp2" | "log"
                     | "log2" | "pow" | "floor" | "ceil" | "round" | "trunc" | "frac" | "rcp"
@@ -7338,7 +7552,9 @@ impl Op {
 fn compute_byte_size(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
     match ty {
         Ty::Scalar(ScalarTy::Void) => 0,
+        Ty::Scalar(ScalarTy::Double) => 8,
         Ty::Scalar(_) => 4,
+        Ty::Vec(ScalarTy::Double, n) => u32::from(*n) * 8,
         Ty::Vec(_, n) => u32::from(*n) * 4,
         Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
         Ty::Struct(s) => layouts.get(s).map_or(4, |l| l.stride_bytes),
@@ -7390,6 +7606,13 @@ fn pack_cbuffer_ty(
     mut c: u8,
 ) -> (u32, u8, u32, u8) {
     match ty {
+        Ty::Scalar(ScalarTy::Double) => {
+            if c + 2 > 4 {
+                v += 1;
+                c = 0;
+            }
+            (v, c, v, c + 2)
+        }
         Ty::Scalar(_) => {
             if c > 3 {
                 v += 1;

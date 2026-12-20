@@ -148,6 +148,27 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_GROUP_NON_UNIFORM_ELECT: u16 = 333;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
+const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
+const OP_GROUP_NON_UNIFORM_F_ADD: u16 = 350;
+const OP_GROUP_NON_UNIFORM_I_MUL: u16 = 351;
+const OP_GROUP_NON_UNIFORM_F_MUL: u16 = 352;
+const OP_GROUP_NON_UNIFORM_S_MIN: u16 = 353;
+const OP_GROUP_NON_UNIFORM_U_MIN: u16 = 354;
+const OP_GROUP_NON_UNIFORM_F_MIN: u16 = 355;
+const OP_GROUP_NON_UNIFORM_S_MAX: u16 = 356;
+const OP_GROUP_NON_UNIFORM_U_MAX: u16 = 357;
+const OP_GROUP_NON_UNIFORM_F_MAX: u16 = 358;
+const OP_GROUP_NON_UNIFORM_BITWISE_AND: u16 = 359;
+const OP_GROUP_NON_UNIFORM_BITWISE_OR: u16 = 360;
+const OP_GROUP_NON_UNIFORM_BITWISE_XOR: u16 = 361;
+const OP_GROUP_NON_UNIFORM_QUAD_SWAP: u16 = 366;
 
 // GLSL.std.450 opcodes
 const GLSL_ROUND_EVEN: u32 = 2;
@@ -204,6 +225,12 @@ const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 const CAP_MULTI_VIEWPORT: u32 = 57;
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -283,6 +310,8 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BUILTIN_SUBGROUP_SIZE: u32 = 36;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
@@ -290,6 +319,9 @@ const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
+const SCOPE_SUBGROUP: u32 = 3;
+const GROUP_OP_REDUCE: u32 = 0;
+const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_RELAXED: u32 = 0;
 const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x0008;
 const SEMANTICS_UNIFORM_MEMORY: u32 = 0x0040;
@@ -486,6 +518,14 @@ struct ProgramDecls {
     uses_group_id: bool,
     uses_local_id: bool,
     uses_local_index: bool,
+    uses_subgroup: bool,
+    uses_subgroup_vote: bool,
+    uses_subgroup_arithmetic: bool,
+    uses_subgroup_ballot: bool,
+    uses_subgroup_shuffle: bool,
+    uses_subgroup_quad: bool,
+    uses_subgroup_size: bool,
+    uses_subgroup_lane_id: bool,
     gs_input_primitive: u32,
     gs_output_topology: u32,
     gs_max_vertex_count: u32,
@@ -596,6 +636,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_group_id = false;
     let mut uses_local_id = false;
     let mut uses_local_index = false;
+    let mut uses_subgroup = false;
+    let mut uses_subgroup_vote = false;
+    let mut uses_subgroup_arithmetic = false;
+    let mut uses_subgroup_ballot = false;
+    let mut uses_subgroup_shuffle = false;
+    let mut uses_subgroup_quad = false;
+    let mut uses_subgroup_size = false;
+    let mut uses_subgroup_lane_id = false;
     let mut gs_input_primitive = 1u32;
     let mut gs_output_topology = 5u32;
     let mut gs_max_vertex_count = 4u32;
@@ -1363,6 +1411,58 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     }
 
     for insn in &prog.instructions {
+        match insn.opcode {
+            Sm5Opcode::WaveGetLaneCount => {
+                uses_subgroup = true;
+                uses_subgroup_size = true;
+            }
+            Sm5Opcode::WaveGetLaneIndex => {
+                uses_subgroup = true;
+                uses_subgroup_lane_id = true;
+            }
+            Sm5Opcode::WaveIsFirstLane => {
+                uses_subgroup = true;
+            }
+            Sm5Opcode::WaveActiveAllTrue | Sm5Opcode::WaveActiveAnyTrue => {
+                uses_subgroup = true;
+                uses_subgroup_vote = true;
+            }
+            Sm5Opcode::WaveActiveBallot
+            | Sm5Opcode::WavePrefixCountBits
+            | Sm5Opcode::WaveReadLaneFirst => {
+                uses_subgroup = true;
+                uses_subgroup_ballot = true;
+            }
+            Sm5Opcode::WaveActiveIsum
+            | Sm5Opcode::WaveActiveFsum
+            | Sm5Opcode::WaveActiveImul
+            | Sm5Opcode::WaveActiveFmul
+            | Sm5Opcode::WaveActiveSmin
+            | Sm5Opcode::WaveActiveUmin
+            | Sm5Opcode::WaveActiveFmin
+            | Sm5Opcode::WaveActiveSmax
+            | Sm5Opcode::WaveActiveUmax
+            | Sm5Opcode::WaveActiveFmax
+            | Sm5Opcode::WaveActiveAnd
+            | Sm5Opcode::WaveActiveOr
+            | Sm5Opcode::WaveActiveXor
+            | Sm5Opcode::WavePrefixIsum
+            | Sm5Opcode::WavePrefixFsum => {
+                uses_subgroup = true;
+                uses_subgroup_arithmetic = true;
+            }
+            Sm5Opcode::WaveReadLaneAt => {
+                uses_subgroup = true;
+                uses_subgroup_shuffle = true;
+            }
+            Sm5Opcode::QuadReadAcrossX
+            | Sm5Opcode::QuadReadAcrossY
+            | Sm5Opcode::QuadReadAcrossDiag => {
+                uses_subgroup = true;
+                uses_subgroup_quad = true;
+            }
+            _ => {}
+        }
         if matches!(
             insn.opcode,
             Sm5Opcode::ImmAtomicAlloc | Sm5Opcode::ImmAtomicConsume
@@ -1525,6 +1625,14 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_group_id,
         uses_local_id,
         uses_local_index,
+        uses_subgroup,
+        uses_subgroup_vote,
+        uses_subgroup_arithmetic,
+        uses_subgroup_ballot,
+        uses_subgroup_shuffle,
+        uses_subgroup_quad,
+        uses_subgroup_size,
+        uses_subgroup_lane_id,
         gs_input_primitive,
         gs_output_topology,
         gs_max_vertex_count,
@@ -2186,6 +2294,8 @@ struct LowerCtx<'a> {
     in_group_id: Option<u32>,
     in_local_id: Option<u32>,
     in_local_index: Option<u32>,
+    in_subgroup_size: Option<u32>,
+    in_subgroup_local_id: Option<u32>,
     in_tess_coord: Option<u32>,
     in_prim_id: Option<u32>,
     in_invocation_id: Option<u32>,
@@ -2248,6 +2358,24 @@ impl<'a> LowerCtx<'a> {
         }
         if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
             b.cap(CAP_TESSELLATION);
+        }
+        if decls.uses_subgroup {
+            b.cap(CAP_GROUP_NON_UNIFORM);
+        }
+        if decls.uses_subgroup_vote {
+            b.cap(CAP_GROUP_NON_UNIFORM_VOTE);
+        }
+        if decls.uses_subgroup_arithmetic {
+            b.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
+        }
+        if decls.uses_subgroup_ballot {
+            b.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
+        }
+        if decls.uses_subgroup_shuffle {
+            b.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+        }
+        if decls.uses_subgroup_quad {
+            b.cap(CAP_GROUP_NON_UNIFORM_QUAD);
         }
         if stage == ShaderStage::Fragment {
             if decls.uses_sample_rate_shading || decls.uses_eval_ops {
@@ -2377,6 +2505,8 @@ impl<'a> LowerCtx<'a> {
             in_group_id: None,
             in_local_id: None,
             in_local_index: None,
+            in_subgroup_size: None,
+            in_subgroup_local_id: None,
             in_tess_coord: None,
             in_prim_id: None,
             in_invocation_id: None,
@@ -3082,6 +3212,29 @@ impl<'a> LowerCtx<'a> {
             self.b
                 .dec(v, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_INDEX]);
             self.in_local_index = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_subgroup_size {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_SUBGROUP_SIZE]);
+            self.in_subgroup_size = Some(v);
+            iface_vars.push(v);
+        }
+        if self.decls.uses_subgroup_lane_id {
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.b
+                .dec(v, DEC_BUILTIN, &[BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
+            self.in_subgroup_local_id = Some(v);
             iface_vars.push(v);
         }
         if self.decls.uses_vertex_id.is_some() {
@@ -8467,17 +8620,26 @@ impl<'a> LowerCtx<'a> {
                 // atomic_<op> u#/g#, dstAddress, src0 [, src1]
                 let is_cmp = insn.opcode == Sm5Opcode::AtomicCmpStore;
                 let (s_res, s_addr, s_val) = ops3(insn)?;
-                let (ptr_id, scope_id) = self.resolve_atomic_ptr(s_res, s_addr)?;
+                let (ptr_id, scope_id, is_signed_ptr) = self.resolve_atomic_ptr(s_res, s_addr)?;
                 let sem_id = self.const_u32(SEMANTICS_RELAXED);
-                let v0 = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x1)?[0];
+                let mut v0 = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x1)?[0];
+                let atom_ty = if is_signed_ptr {
+                    v0 = self.bitcast(self.t_i32, v0);
+                    self.t_i32
+                } else {
+                    self.t_u32
+                };
                 if is_cmp {
                     let s_new = insn.operands.get(3).ok_or_else(|| {
                         AlError::parse("shader::dxbc", "atomic_cmp_store missing value operand")
                     })?;
-                    let v_new = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x1)?[0];
+                    let mut v_new = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x1)?[0];
+                    if is_signed_ptr {
+                        v_new = self.bitcast(self.t_i32, v_new);
+                    }
                     self.emit(
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        self.t_u32,
+                        atom_ty,
                         &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
                     );
                 } else {
@@ -8492,7 +8654,7 @@ impl<'a> LowerCtx<'a> {
                         Sm5Opcode::AtomicUmin => OP_ATOMIC_U_MIN,
                         _ => unreachable!(),
                     };
-                    self.emit(spv_op, self.t_u32, &[ptr_id, scope_id, sem_id, v0]);
+                    self.emit(spv_op, atom_ty, &[ptr_id, scope_id, sem_id, v0]);
                 }
             }
 
@@ -8549,17 +8711,26 @@ impl<'a> LowerCtx<'a> {
                 // imm_atomic_<op> dst, u#/g#, dstAddress, src0 [, src1]
                 let is_cmp = insn.opcode == Sm5Opcode::ImmAtomicCmpExch;
                 let (dst, s_res, s_addr, s_val) = ops4(insn)?;
-                let (ptr_id, scope_id) = self.resolve_atomic_ptr(s_res, s_addr)?;
+                let (ptr_id, scope_id, is_signed_ptr) = self.resolve_atomic_ptr(s_res, s_addr)?;
                 let sem_id = self.const_u32(SEMANTICS_RELAXED);
-                let v0 = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x1)?[0];
-                let old_val = if is_cmp {
+                let mut v0 = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x1)?[0];
+                let atom_ty = if is_signed_ptr {
+                    v0 = self.bitcast(self.t_i32, v0);
+                    self.t_i32
+                } else {
+                    self.t_u32
+                };
+                let old_raw = if is_cmp {
                     let s_new = insn.operands.get(4).ok_or_else(|| {
                         AlError::parse("shader::dxbc", "imm_atomic_cmp_exch missing value operand")
                     })?;
-                    let v_new = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x1)?[0];
+                    let mut v_new = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x1)?[0];
+                    if is_signed_ptr {
+                        v_new = self.bitcast(self.t_i32, v_new);
+                    }
                     self.emit(
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        self.t_u32,
+                        atom_ty,
                         &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
                     )
                 } else {
@@ -8575,9 +8746,290 @@ impl<'a> LowerCtx<'a> {
                         Sm5Opcode::ImmAtomicUmin => OP_ATOMIC_U_MIN,
                         _ => unreachable!(),
                     };
-                    self.emit(spv_op, self.t_u32, &[ptr_id, scope_id, sem_id, v0])
+                    self.emit(spv_op, atom_ty, &[ptr_id, scope_id, sem_id, v0])
+                };
+                let old_val = if is_signed_ptr {
+                    self.bitcast(self.t_u32, old_raw)
+                } else {
+                    old_raw
                 };
                 self.write_dst(dst, [old_val; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveGetLaneCount => {
+                let (dst,) = ops1(insn)?;
+                let var = self.in_subgroup_size.ok_or_else(|| {
+                    AlError::parse("shader::dxbc", "missing SubgroupSize builtin variable")
+                })?;
+                let v = self.load(self.t_u32, var);
+                self.write_dst(dst, [v; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveGetLaneIndex => {
+                let (dst,) = ops1(insn)?;
+                let var = self.in_subgroup_local_id.ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxbc",
+                        "missing SubgroupLocalInvocationId builtin variable",
+                    )
+                })?;
+                let v = self.load(self.t_u32, var);
+                self.write_dst(dst, [v; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveIsFirstLane => {
+                let (dst,) = ops1(insn)?;
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let b = self.emit(OP_GROUP_NON_UNIFORM_ELECT, self.t_bool, &[scope]);
+                let ct = self.const_u32(u32::MAX);
+                let cf = self.const_u32(0);
+                let m = self.emit(OP_SELECT, self.t_u32, &[b, ct, cf]);
+                self.write_dst(dst, [m; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveActiveAllTrue | Sm5Opcode::WaveActiveAnyTrue => {
+                let (dst, s_src) = ops2(insn)?;
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let c0 = self.const_u32(0);
+                let ct = self.const_u32(u32::MAX);
+                let x = self.eval_src_masked(s_src, RegValKind::U32Raw, 0x1)?[0];
+                let cond = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[x, c0]);
+                let op = if insn.opcode == Sm5Opcode::WaveActiveAllTrue {
+                    OP_GROUP_NON_UNIFORM_ALL
+                } else {
+                    OP_GROUP_NON_UNIFORM_ANY
+                };
+                let b = self.emit(op, self.t_bool, &[scope, cond]);
+                let m = self.emit(OP_SELECT, self.t_u32, &[b, ct, c0]);
+                self.write_dst(dst, [m; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveActiveBallot => {
+                let (dst, s_src) = ops2(insn)?;
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let c0 = self.const_u32(0);
+                let x = self.eval_src_masked(s_src, RegValKind::U32Raw, 0x1)?[0];
+                let cond = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[x, c0]);
+                let ballot = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, cond]);
+                let mut out = [0u32; 4];
+                for (lane, slot) in out.iter_mut().enumerate() {
+                    if (dst.write_mask & (1 << lane)) != 0 {
+                        *slot = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[ballot, lane as u32]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WavePrefixCountBits => {
+                let (dst, s_src) = ops2(insn)?;
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let c0 = self.const_u32(0);
+                let x = self.eval_src_masked(s_src, RegValKind::U32Raw, 0x1)?[0];
+                let cond = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[x, c0]);
+                let ballot = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, cond]);
+                let cnt = self.emit(
+                    OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                    self.t_u32,
+                    &[scope, GROUP_OP_EXCLUSIVE_SCAN, ballot],
+                );
+                self.write_dst(dst, [cnt; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveActiveIsum
+            | Sm5Opcode::WaveActiveFsum
+            | Sm5Opcode::WaveActiveImul
+            | Sm5Opcode::WaveActiveFmul
+            | Sm5Opcode::WaveActiveSmin
+            | Sm5Opcode::WaveActiveUmin
+            | Sm5Opcode::WaveActiveFmin
+            | Sm5Opcode::WaveActiveSmax
+            | Sm5Opcode::WaveActiveUmax
+            | Sm5Opcode::WaveActiveFmax
+            | Sm5Opcode::WaveActiveAnd
+            | Sm5Opcode::WaveActiveOr
+            | Sm5Opcode::WaveActiveXor
+            | Sm5Opcode::WavePrefixIsum
+            | Sm5Opcode::WavePrefixFsum => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (spv_op, group_op, kind, spv_ty) = match insn.opcode {
+                    Sm5Opcode::WaveActiveIsum => (
+                        OP_GROUP_NON_UNIFORM_I_ADD,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveFsum => (
+                        OP_GROUP_NON_UNIFORM_F_ADD,
+                        GROUP_OP_REDUCE,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveActiveImul => (
+                        OP_GROUP_NON_UNIFORM_I_MUL,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveFmul => (
+                        OP_GROUP_NON_UNIFORM_F_MUL,
+                        GROUP_OP_REDUCE,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveActiveSmin => (
+                        OP_GROUP_NON_UNIFORM_S_MIN,
+                        GROUP_OP_REDUCE,
+                        RegValKind::S32,
+                        self.t_i32,
+                    ),
+                    Sm5Opcode::WaveActiveUmin => (
+                        OP_GROUP_NON_UNIFORM_U_MIN,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveFmin => (
+                        OP_GROUP_NON_UNIFORM_F_MIN,
+                        GROUP_OP_REDUCE,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveActiveSmax => (
+                        OP_GROUP_NON_UNIFORM_S_MAX,
+                        GROUP_OP_REDUCE,
+                        RegValKind::S32,
+                        self.t_i32,
+                    ),
+                    Sm5Opcode::WaveActiveUmax => (
+                        OP_GROUP_NON_UNIFORM_U_MAX,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveFmax => (
+                        OP_GROUP_NON_UNIFORM_F_MAX,
+                        GROUP_OP_REDUCE,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveActiveAnd => (
+                        OP_GROUP_NON_UNIFORM_BITWISE_AND,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveOr => (
+                        OP_GROUP_NON_UNIFORM_BITWISE_OR,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WaveActiveXor => (
+                        OP_GROUP_NON_UNIFORM_BITWISE_XOR,
+                        GROUP_OP_REDUCE,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WavePrefixIsum => (
+                        OP_GROUP_NON_UNIFORM_I_ADD,
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                        RegValKind::U32Raw,
+                        self.t_u32,
+                    ),
+                    Sm5Opcode::WavePrefixFsum => (
+                        OP_GROUP_NON_UNIFORM_F_ADD,
+                        GROUP_OP_EXCLUSIVE_SCAN,
+                        RegValKind::F32,
+                        self.t_f32,
+                    ),
+                    _ => unreachable!(),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, kind, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        out[lane] = self.emit(spv_op, spv_ty, &[scope, group_op, srcs[lane]]);
+                    }
+                }
+                self.write_dst(dst, out, kind, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneAt => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        out[lane] = self.emit(
+                            OP_GROUP_NON_UNIFORM_SHUFFLE,
+                            self.t_u32,
+                            &[scope, srcs[lane], lane_id],
+                        );
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneFirst => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        out[lane] = self.emit(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            self.t_u32,
+                            &[scope, srcs[lane]],
+                        );
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::QuadReadAcrossX
+            | Sm5Opcode::QuadReadAcrossY
+            | Sm5Opcode::QuadReadAcrossDiag => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let dir_val = match insn.opcode {
+                    Sm5Opcode::QuadReadAcrossX => 0u32,
+                    Sm5Opcode::QuadReadAcrossY => 1u32,
+                    Sm5Opcode::QuadReadAcrossDiag => 2u32,
+                    _ => unreachable!(),
+                };
+                let dir = self.const_u32(dir_val);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        out[lane] = self.emit(
+                            OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                            self.t_u32,
+                            &[scope, srcs[lane], dir],
+                        );
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
             other => {
@@ -8878,7 +9330,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         s_res: &Sm5Operand,
         s_addr: &Sm5Operand,
-    ) -> Result<(u32, u32), AlError> {
+    ) -> Result<(u32, u32, bool), AlError> {
         let c0 = self.const_u32(0);
         let c2 = self.const_u32(2);
         match s_res.reg_type {
@@ -8908,7 +9360,7 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         self.emit(OP_ACCESS_CHAIN, ptr_u32, &[b.var_id, c0, word_idx])
                     };
-                    Ok((ptr, self.const_u32(SCOPE_DEVICE)))
+                    Ok((ptr, self.const_u32(SCOPE_DEVICE), false))
                 } else {
                     let key =
                         Self::resolve_res_key(self.decls.is_sm51, &self.decls.uav_id_space, s_res);
@@ -8943,7 +9395,8 @@ impl<'a> LowerCtx<'a> {
                         ptr_img_texel,
                         &[img_ptr_var, coord, c0],
                     );
-                    Ok((ptr, self.const_u32(SCOPE_DEVICE)))
+                    let is_signed_ptr = decl.ret == Sm5RetKind::S32;
+                    Ok((ptr, self.const_u32(SCOPE_DEVICE), is_signed_ptr))
                 }
             }
             Sm5RegType::ThreadGroupSharedMemory => {
@@ -8971,7 +9424,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let ptr_u32 = self.ptr_type(SC_WORKGROUP, self.t_u32);
                 let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u32, &[var_id, word_idx]);
-                Ok((ptr, self.const_u32(SCOPE_WORKGROUP)))
+                Ok((ptr, self.const_u32(SCOPE_WORKGROUP), false))
             }
             other => Err(AlError::parse(
                 "shader::dxbc",
@@ -9023,6 +9476,14 @@ impl<'a> LowerCtx<'a> {
         }
         None
     }
+}
+
+fn ops1(insn: &Sm5Instruction) -> Result<(&Sm5Operand,), AlError> {
+    let a = insn
+        .operands
+        .first()
+        .ok_or_else(|| AlError::parse("shader::dxbc", "missing operand 0"))?;
+    Ok((a,))
 }
 
 fn ops2(insn: &Sm5Instruction) -> Result<(&Sm5Operand, &Sm5Operand), AlError> {

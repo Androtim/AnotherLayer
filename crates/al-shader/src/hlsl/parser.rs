@@ -338,6 +338,7 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
         "int" | "min16int" | "min12int" => Some(Ty::Scalar(ScalarTy::Int)),
         "uint" | "dword" | "min16uint" => Some(Ty::Scalar(ScalarTy::Uint)),
         "float" | "half" | "min16float" | "min10float" => Some(Ty::Scalar(ScalarTy::Float)),
+        "double" => Some(Ty::Scalar(ScalarTy::Double)),
         "SamplerState" => Some(Ty::SamplerState { comparison: false }),
         "SamplerComparisonState" => Some(Ty::SamplerState { comparison: true }),
         "ByteAddressBuffer" => Some(Ty::ByteAddressBuffer { rw: false }),
@@ -354,9 +355,13 @@ fn parse_builtin_type_name(name: &str) -> Option<Ty> {
                 ("half", ScalarTy::Float),
                 ("min16float", ScalarTy::Float),
                 ("min10float", ScalarTy::Float),
+                ("double", ScalarTy::Double),
             ] {
                 if let Some(rest) = name.strip_prefix(prefix) {
                     if let Ok(n) = rest.parse::<u8>() {
+                        if n == 1 {
+                            return Some(Ty::Scalar(scalar));
+                        }
                         if (2..=4).contains(&n) {
                             return Some(Ty::Vec(scalar, n));
                         }
@@ -1230,7 +1235,7 @@ impl<'a> Parser<'a> {
                         sample = true;
                         self.pos += 1;
                     }
-                    "linear" => {
+                    "linear" | "precise" => {
                         self.pos += 1;
                     }
                     _ => break,
@@ -1335,7 +1340,7 @@ impl<'a> Parser<'a> {
                             sample = true;
                             self.pos += 1;
                         }
-                        "linear" | "uniform" => {
+                        "linear" | "uniform" | "precise" => {
                             self.pos += 1;
                         }
                         _ => break,

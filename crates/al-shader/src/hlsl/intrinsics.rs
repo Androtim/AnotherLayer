@@ -1450,6 +1450,26 @@ pub(crate) fn eval_builtin_call(
         | "InterlockedExchange"
         | "InterlockedCompareStore"
         | "InterlockedCompareExchange" => emit_interlocked(l, name, args, span),
+        "WaveGetLaneCount"
+        | "WaveGetLaneIndex"
+        | "WaveIsFirstLane"
+        | "WaveActiveAllTrue"
+        | "WaveActiveAnyTrue"
+        | "WaveActiveBallot"
+        | "WaveActiveSum"
+        | "WaveActiveProduct"
+        | "WaveActiveMin"
+        | "WaveActiveMax"
+        | "WaveActiveBitAnd"
+        | "WaveActiveBitOr"
+        | "WaveActiveBitXor"
+        | "WavePrefixSum"
+        | "WavePrefixCountBits"
+        | "WaveReadLaneAt"
+        | "WaveReadLaneFirst"
+        | "QuadReadAcrossX"
+        | "QuadReadAcrossY"
+        | "QuadReadAcrossDiagonal" => emit_wave_intrinsic(l, name, args, span),
         "abs" => {
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
@@ -2012,7 +2032,7 @@ pub(crate) fn eval_builtin_call(
                     l.sm5
                         .emit_body(OP_MOV, false, false, &[Op::dst_r(neg_c, mask), Op::imm1(0)]);
                 }
-                ScalarTy::Void => {}
+                ScalarTy::Void | ScalarTy::Double => {}
             }
             l.sm5.emit_body(
                 OP_MOVC,
@@ -3073,8 +3093,60 @@ pub(crate) fn eval_builtin_call(
             }
         }
         "asfloat" | "asint" | "asuint" => {
+            if name == "asuint" && args.len() == 3 {
+                let v = l.eval_expr(&args[0])?;
+                if v.ty != Ty::Scalar(ScalarTy::Double) {
+                    l.free_val(&v);
+                    return Err(l.err(
+                        args[0].span,
+                        "X3017",
+                        "3-argument `asuint(value, out lowbits, out highbits)` requires `double`",
+                    ));
+                }
+                let lo_reg = l.alloc_temp();
+                let hi_reg = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(lo_reg, 0x1), Op::src_r(v.regs[0], [0, 0, 0, 0])],
+                );
+                l.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(hi_reg, 0x1), Op::src_r(v.regs[0], [1, 1, 1, 1])],
+                );
+                l.free_val(&v);
+                let lo_lv = l.resolve_lvalue(&args[1])?;
+                let lo_val = Val {
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                    regs: vec![lo_reg],
+                };
+                l.write_lvalue(lo_lv, &lo_val, args[1].span)?;
+                l.free_val(&lo_val);
+                let hi_lv = l.resolve_lvalue(&args[2])?;
+                let hi_val = Val {
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                    regs: vec![hi_reg],
+                };
+                l.write_lvalue(hi_lv, &hi_val, args[2].span)?;
+                l.free_val(&hi_val);
+                return Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Void),
+                    regs: Vec::new(),
+                });
+            }
             expect_arg_count(l, name, args, 1, span)?;
             let v = l.eval_expr(&args[0])?;
+            if v.ty.scalar_kind() == Some(ScalarTy::Double) {
+                l.free_val(&v);
+                return Err(l.err(
+                    span,
+                    "X3013",
+                    "cannot 1-argument bitcast `double`; use `asuint(d, out lo, out hi)`",
+                ));
+            }
             let target_s = match name {
                 "asfloat" => ScalarTy::Float,
                 "asint" => ScalarTy::Int,
@@ -3084,6 +3156,41 @@ pub(crate) fn eval_builtin_call(
             Ok(Val {
                 ty: out_ty,
                 regs: v.regs,
+            })
+        }
+        "asdouble" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let lo = l.eval_expr(&args[0])?;
+            let hi = l.eval_expr(&args[1])?;
+            if lo.ty.scalar_kind() == Some(ScalarTy::Double)
+                || hi.ty.scalar_kind() == Some(ScalarTy::Double)
+            {
+                l.free_val(&lo);
+                l.free_val(&hi);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    "`asdouble(lowbits, highbits)` expects 32-bit scalar operands",
+                ));
+            }
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(lo.regs[0], [0, 0, 0, 0])],
+            );
+            l.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x2), Op::src_r(hi.regs[0], [0, 0, 0, 0])],
+            );
+            l.free_val(&lo);
+            l.free_val(&hi);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Double),
+                regs: vec![dst],
             })
         }
         "isnan" => {
@@ -3997,6 +4104,198 @@ fn write_u32_out_arg(
     Ok(())
 }
 
+fn emit_wave_intrinsic(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    args: &[Expr],
+    span: Span,
+) -> Result<Val, HlslCompileError> {
+    match name {
+        "WaveGetLaneCount" | "WaveGetLaneIndex" | "WaveIsFirstLane" => {
+            expect_arg_count(l, name, args, 0, span)?;
+            let (op, ty) = match name {
+                "WaveGetLaneCount" => (OP_WAVE_GET_LANE_COUNT, Ty::Scalar(ScalarTy::Uint)),
+                "WaveGetLaneIndex" => (OP_WAVE_GET_LANE_INDEX, Ty::Scalar(ScalarTy::Uint)),
+                _ => (OP_WAVE_IS_FIRST_LANE, Ty::Scalar(ScalarTy::Bool)),
+            };
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(op, false, false, &[Op::dst_r(dst, 0x1)]);
+            Ok(Val {
+                ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveActiveAllTrue" | "WaveActiveAnyTrue" | "WavePrefixCountBits" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let raw = l.eval_expr(&args[0])?;
+            let b = l.cast_val(&raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+            l.free_val(&raw);
+            let (op, ty) = match name {
+                "WaveActiveAllTrue" => (OP_WAVE_ACTIVE_ALL_TRUE, Ty::Scalar(ScalarTy::Bool)),
+                "WaveActiveAnyTrue" => (OP_WAVE_ACTIVE_ANY_TRUE, Ty::Scalar(ScalarTy::Bool)),
+                _ => (OP_WAVE_PREFIX_COUNT_BITS, Ty::Scalar(ScalarTy::Uint)),
+            };
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[Op::dst_r(dst, 0x1), Op::src_r(b.regs[0], [0, 0, 0, 0])],
+            );
+            l.free_val(&b);
+            Ok(Val {
+                ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveActiveBallot" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let raw = l.eval_expr(&args[0])?;
+            let b = l.cast_val(&raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+            l.free_val(&raw);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_WAVE_ACTIVE_BALLOT,
+                false,
+                false,
+                &[Op::dst_r(dst, 0xF), Op::src_r(b.regs[0], [0, 0, 0, 0])],
+            );
+            l.free_val(&b);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Uint, 4),
+                regs: vec![dst],
+            })
+        }
+        "WaveReadLaneAt" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let val = l.eval_expr(&args[0])?;
+            let lane_raw = l.eval_expr(&args[1])?;
+            let lane = l.cast_val(&lane_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
+            l.free_val(&lane_raw);
+            let mask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_WAVE_READ_LANE_AT,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, mask),
+                    Op::src_r(val.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(lane.regs[0], [0, 0, 0, 0]),
+                ],
+            );
+            let out_ty = val.ty.clone();
+            l.free_val(&val);
+            l.free_val(&lane);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveReadLaneFirst" | "QuadReadAcrossX" | "QuadReadAcrossY" | "QuadReadAcrossDiagonal" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let val = l.eval_expr(&args[0])?;
+            let op = match name {
+                "WaveReadLaneFirst" => OP_WAVE_READ_LANE_FIRST,
+                "QuadReadAcrossX" => OP_QUAD_READ_ACROSS_X,
+                "QuadReadAcrossY" => OP_QUAD_READ_ACROSS_Y,
+                _ => OP_QUAD_READ_ACROSS_DIAG,
+            };
+            let mask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(val.regs[0], [0, 1, 2, 3])],
+            );
+            let out_ty = val.ty.clone();
+            l.free_val(&val);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveActiveSum" | "WaveActiveProduct" | "WaveActiveMin" | "WaveActiveMax"
+        | "WavePrefixSum" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let val = l.eval_expr(&args[0])?;
+            let sk = match val.ty.scalar_kind() {
+                Some(s @ (ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint)) => s,
+                _ => {
+                    l.free_val(&val);
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        format!("`{name}` expects float, int, or uint scalar/vector"),
+                    ));
+                }
+            };
+            let op = match (name, sk) {
+                ("WaveActiveSum", ScalarTy::Float) => OP_WAVE_ACTIVE_FSUM,
+                ("WaveActiveSum", _) => OP_WAVE_ACTIVE_ISUM,
+                ("WaveActiveProduct", ScalarTy::Float) => OP_WAVE_ACTIVE_FMUL,
+                ("WaveActiveProduct", _) => OP_WAVE_ACTIVE_IMUL,
+                ("WaveActiveMin", ScalarTy::Float) => OP_WAVE_ACTIVE_FMIN,
+                ("WaveActiveMin", ScalarTy::Int) => OP_WAVE_ACTIVE_SMIN,
+                ("WaveActiveMin", _) => OP_WAVE_ACTIVE_UMIN,
+                ("WaveActiveMax", ScalarTy::Float) => OP_WAVE_ACTIVE_FMAX,
+                ("WaveActiveMax", ScalarTy::Int) => OP_WAVE_ACTIVE_SMAX,
+                ("WaveActiveMax", _) => OP_WAVE_ACTIVE_UMAX,
+                ("WavePrefixSum", ScalarTy::Float) => OP_WAVE_PREFIX_FSUM,
+                ("WavePrefixSum", _) => OP_WAVE_PREFIX_ISUM,
+                _ => unreachable!(),
+            };
+            let mask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(val.regs[0], [0, 1, 2, 3])],
+            );
+            let out_ty = val.ty.clone();
+            l.free_val(&val);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveActiveBitAnd" | "WaveActiveBitOr" | "WaveActiveBitXor" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let val = l.eval_expr(&args[0])?;
+            if !matches!(val.ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Uint)) {
+                l.free_val(&val);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    format!("`{name}` expects int or uint scalar/vector"),
+                ));
+            }
+            let op = match name {
+                "WaveActiveBitAnd" => OP_WAVE_ACTIVE_AND,
+                "WaveActiveBitOr" => OP_WAVE_ACTIVE_OR,
+                _ => OP_WAVE_ACTIVE_XOR,
+            };
+            let mask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[Op::dst_r(dst, mask), Op::src_r(val.regs[0], [0, 1, 2, 3])],
+            );
+            let out_ty = val.ty.clone();
+            l.free_val(&val);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn emit_interlocked(
     l: &mut Lowerer<'_>,
     name: &str,
@@ -4020,9 +4319,26 @@ fn emit_interlocked(
             rel_reg,
             idx_reg,
             byte_off,
+            dyn_byte_off,
             ty,
-            mask: None,
+            mask,
         } => {
+            let (eff_byte_off, eff_ty) = match mask {
+                None => (byte_off, ty),
+                Some(ref lanes) if lanes.len() == 1 => {
+                    let s = ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+                    (byte_off + u32::from(lanes[0]) * 4, Ty::Scalar(s))
+                }
+                Some(_) => {
+                    return Err(l.err(
+                        args[0].span,
+                        "X3025",
+                        format!(
+                            "`{name}` destination swizzle must select a single scalar component"
+                        ),
+                    ));
+                }
+            };
             let addr = l.alloc_temp();
             l.sm5.emit_body(
                 OP_MOV,
@@ -4030,19 +4346,42 @@ fn emit_interlocked(
                 false,
                 &[Op::dst_r(addr, 0x1), Op::src_r(idx_reg, [0, 0, 0, 0])],
             );
-            l.sm5.emit_body(
-                OP_MOV,
-                false,
-                false,
-                &[Op::dst_r(addr, 0x2), Op::imm1(byte_off)],
-            );
+            if let Some(dreg) = dyn_byte_off {
+                if eff_byte_off == 0 {
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(addr, 0x2), Op::src_r(dreg, [0, 0, 0, 0])],
+                    );
+                } else {
+                    l.sm5.emit_body(
+                        OP_IADD,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(addr, 0x2),
+                            Op::src_r(dreg, [0, 0, 0, 0]),
+                            Op::imm1(eff_byte_off),
+                        ],
+                    );
+                }
+                l.free_regs(&[dreg]);
+            } else {
+                l.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(addr, 0x2), Op::imm1(eff_byte_off)],
+                );
+            }
             l.free_regs(&[idx_reg]);
             let op = if is_tgsm {
                 Op::res_g_dst(slot, 0x1)
             } else {
                 l.op_u_dst_rel(sym_id, slot, 0x1, rel_reg)
             };
-            (op, rel_reg, addr, true, ty)
+            (op, rel_reg, addr, true, eff_ty)
         }
         super::lower::LValue::UavTyped {
             sym_id,

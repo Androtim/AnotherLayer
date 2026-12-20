@@ -1,0 +1,86 @@
+{
+  "entry": 366,
+  "milestone": "M12",
+  "title": "Audit and harden pure-Rust HLSL -> DXBC -> SPIR-V compiler for groupshared structs and multi-element/2D arrays with dynamic indexing, all 9 Interlocked* operations across groupshared/RWStructuredBuffer/RWByteAddressBuffer/RWTexture2D (including signed RWTexture2D<int> atomics and single-lane vector swizzles), all 20 SM 6.x Wave and Quad intrinsics, min16/half/double types with asdouble/asuint bitcasts, precise and interpolation field/parameter modifiers, and 2,600 deterministic fuzz cases",
+  "branch": "entry366-shader-hlsl-wave-interlocked-half-fuzz",
+  "base_commit": "6f6d519",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry366_shader_hlsl_wave_interlocked_half_fuzz.json"
+  ],
+  "changes_and_audit_findings": [
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs",
+      "area": "Signed RWTexture2D<int> and typed UAV OpAtomic* type matching",
+      "issue": "resolve_atomic_ptr emitted OpImageTexelPointer with the image component type (%int for RWTexture2D<int>), but Atomic* and ImmAtomic* always emitted OpAtomic* with result type %uint and unsigned raw operands, causing a SPIR-V pointer/result/operand type mismatch on signed storage images.",
+      "fix": "Extended resolve_atomic_ptr to report whether the target is a signed typed UAV pointer (Sm5RetKind::S32). When signed, Atomic* and ImmAtomic* bitcast operands to %int, emit OpAtomic* with %int result type, and bitcast the returned previous value back to %uint for register storage. Verified both pre- and post-spv_opt."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "Dynamic indexing into groupshared/RWStructuredBuffer array fields, 2D groupshared arrays, and single-lane vector swizzle atomics",
+      "issue": "LValue::StructBuf only stored a constant byte_off, rejecting dynamic indices into struct array fields and 2D groupshared arrays with X3000. emit_interlocked also only matched mask: None, rejecting Interlocked* calls on single vector components such as g_buckets[i].flags.y or rwBuf[i].v.z.",
+      "fix": "Added dyn_byte_off: Option<u32> to LValue::StructBuf with load_from_structured_rel_dyn and store_to_structured_typed_rel_dyn (clamping dynamic indices via OP_UMIN and emitting register byte offsets only when dynamic). Updated emit_interlocked to fold dyn_byte_off and single-component swizzle byte offsets (lane * 4), and to reject multi-component atomic swizzles with X3025."
+    },
+    {
+      "file": "crates/al-shader/src/dxbc.rs, crates/al-shader/src/hlsl/sm5_emit.rs, crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/sm5_spirv.rs",
+      "area": "HLSL SM 6.x Wave and Quad intrinsics (all 20 requested ops)",
+      "issue": "The pure-Rust HLSL -> DXBC -> SPIR-V pipeline had no frontend parsing/lowering or SM5 extension opcodes for SM 6.x Wave and Quad intrinsics (only the DXIL path lowered them).",
+      "fix": "Allocated 27 unused 11-bit SM5 extension opcodes (0x300..=0x31A) covering WaveGetLaneCount, WaveGetLaneIndex, WaveIsFirstLane, WaveActiveAllTrue, WaveActiveAnyTrue, WaveActiveBallot, WaveActiveSum, WaveActiveProduct, WaveActiveMin, WaveActiveMax, WaveActiveBitAnd, WaveActiveBitOr, WaveActiveBitXor, WavePrefixSum, WavePrefixCountBits, WaveReadLaneAt, WaveReadLaneFirst, QuadReadAcrossX, QuadReadAcrossY, and QuadReadAcrossDiagonal (split by float/signed/unsigned where needed). Updated Lowerer::infer_expr_ty, ProgramDecls capability/builtin pre-scan, SubgroupSize/SubgroupLocalInvocationId Input builtins, and per-lane scalar OpGroupNonUniform* lowering with matching GroupNonUniform* capabilities."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, crates/al-shader/src/hlsl/parser.rs, crates/al-shader/src/hlsl/lower.rs, crates/al-shader/src/hlsl/intrinsics.rs",
+      "area": "Scalar/vector types (min16*/half/1-component vectors/double) and asdouble/asuint bitcasts",
+      "issue": "Single-component vector names (float1, half1, min16float1, min16int1, min16uint1, int1, uint1, bool1, double1) were not accepted in parse_builtin_type_name, and double / asdouble(lo, hi) / 3-arg asuint(double, out lo, out hi) were missing.",
+      "fix": "Added 1-component vector names (mapping to Scalar) and double/double2..4 parsing with ScalarTy::Double represented losslessly as a 64-bit (lo, hi) u32 pair (8-byte stride, 0x3 write mask, 2-component cbuffer packing). Implemented 2-arg asdouble(lo, hi) and 3-arg asuint(double, out lo, out hi), with X3013 diagnostic on unsupported 1-arg bitcast of double."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/parser.rs",
+      "area": "precise combined with interpolation modifiers on struct fields and parameters",
+      "issue": "parse_field_list and parse_param_list only looped over nointerpolation/noperspective/centroid/sample/linear before calling parse_type, so placing precise before an interpolation modifier (for example `precise nointerpolation float4`) failed to parse.",
+      "fix": "Accepted `precise` in the modifier loop alongside interpolation qualifiers in both parse_field_list and parse_param_list so any ordering parses cleanly and emits the expected Flat/NoPerspective/Centroid/Sample SPIR-V decorations."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, crates/al-shader/src/spv_opt.rs",
+      "area": "Pre- and post-spv_opt validation audit",
+      "issue": "Confirmed all emitted OpAtomic* and OpGroupNonUniform* instructions and interpolation decorations validate cleanly before and after spv_opt::optimize_spirv_with_stats. spirv-val is not installed in WSL or VULKAN_SDK in this environment, so verification used internal validate_spirv pre- and post-spv_opt plus explicit SPIR-V opcode, capability, builtin, decoration, and pointer/result type-matching assertions.",
+      "fix": "No spv_opt regressions found; all 21 OpGroupNonUniform* opcodes, all 10 OpAtomic* opcodes, Subgroup builtins, signed/unsigned image texel pointer types, and interpolation decorations survive optimization."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "spirv_val_available": false,
+    "targeted_new_tests": [
+      "entry366_groupshared_structs_arrays_and_dynamic_indexing",
+      "entry366_all_interlocked_ops_groupshared_and_structured_buf",
+      "entry366_interlocked_rw_byte_address_buffer_and_rw_texture2d",
+      "entry366_wave_and_quad_intrinsics_all_20_cs_and_ps",
+      "entry366_min16_half_types_asdouble_bitcasts_and_modifiers",
+      "entry366_deterministic_fuzz_2600_wave_interlocked_half_modifiers"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "al_shader_entry354_integration": 7,
+      "al_shader_entry356_integration": 6,
+      "al_shader_entry359_integration": 6,
+      "al_shader_entry362_integration": 7,
+      "al_shader_entry366_integration": 6,
+      "total_passed": 366,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-shader --all-targets -- -D warnings",
+      "cargo test -p al-shader"
+    ],
+    "toolchain": "1.98.1-x86_64-pc-windows-gnu",
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry366_shader_hlsl_wave_interlocked_half_fuzz.json modified."
+  }
+}
