@@ -3094,8 +3094,8 @@ fn resolve_resource_by_expr(
     span: Span,
 ) -> Result<(Ty, u32, u32), HlslCompileError> {
     if let ExprKind::Ident(name) = &expr.kind {
-        if let Some(res) = l.resources.get(name).cloned() {
-            l.used_resources.insert(name.clone());
+        if let Some(res) = l.lookup_resource(name) {
+            l.used_resources.insert(res.name);
             return Ok((res.ty, res.slot, res.sym_id));
         }
     }
@@ -3112,12 +3112,6 @@ fn resolve_sampler_by_expr(
     span: Span,
 ) -> Result<(u32, u32, Option<u32>, Option<Val>), HlslCompileError> {
     if let ExprKind::Ident(name) = &expr.kind {
-        if let Some(res) = l.resources.get(name).cloned() {
-            if matches!(res.ty, Ty::SamplerState { .. }) {
-                l.used_resources.insert(name.clone());
-                return Ok((res.slot, res.sym_id, None, None));
-            }
-        }
         if let Some(v) = l.lookup_var(name).cloned() {
             if matches!(v.ty, Ty::SamplerState { .. }) {
                 if let Some(&r0) = v.regs.first() {
@@ -3128,11 +3122,17 @@ fn resolve_sampler_by_expr(
                 }
             }
         }
+        if let Some(res) = l.lookup_resource(name) {
+            if matches!(res.ty, Ty::SamplerState { .. }) {
+                l.used_resources.insert(res.name);
+                return Ok((res.slot, res.sym_id, None, None));
+            }
+        }
     } else if let ExprKind::Index(base, idx_expr) = &expr.kind {
         if let ExprKind::Ident(name) = &base.kind {
-            if let Some(res) = l.resources.get(name).cloned() {
+            if let Some(res) = l.lookup_resource(name) {
                 if matches!(res.ty, Ty::SamplerState { .. }) {
-                    l.used_resources.insert(name.clone());
+                    l.used_resources.insert(res.name);
                     let iv = l.eval_expr(idx_expr)?;
                     let iu = l.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                     l.free_val(&iv);

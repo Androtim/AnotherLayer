@@ -5941,17 +5941,34 @@ impl<'a> DxilSpirvCtx<'a> {
         id
     }
 
-    fn const_f16_global(&mut self, bits: u16) -> u32 {
-        if let Some(&id) = self.f16_consts.get(&bits) {
-            return id;
-        }
-        let ty = self.t_f16.unwrap_or_else(|| {
+    fn ensure_f16_type(&mut self) -> u32 {
+        self.t_f16.unwrap_or_else(|| {
             self.spv.cap(CAP_FLOAT16);
             let id = self.spv.alloc();
             SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_FLOAT, &[id, 16]);
             self.t_f16 = Some(id);
             id
-        });
+        })
+    }
+
+    fn ensure_u16_type(&mut self) -> u32 {
+        self.t_u16.unwrap_or_else(|| {
+            self.spv.cap(CAP_INT16);
+            let ti = self.spv.alloc();
+            let tu = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[ti, 16, 1]);
+            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[tu, 16, 0]);
+            self.t_i16 = Some(ti);
+            self.t_u16 = Some(tu);
+            tu
+        })
+    }
+
+    fn const_f16_global(&mut self, bits: u16) -> u32 {
+        if let Some(&id) = self.f16_consts.get(&bits) {
+            return id;
+        }
+        let ty = self.ensure_f16_type();
         let id = self.spv.alloc();
         SpvEmitter::inst(
             &mut self.spv.types_globals,
@@ -5990,16 +6007,7 @@ impl<'a> DxilSpirvCtx<'a> {
         if let Some(&id) = self.u16_consts.get(&bits) {
             return id;
         }
-        let ty = self.t_u16.unwrap_or_else(|| {
-            self.spv.cap(CAP_INT16);
-            let ti = self.spv.alloc();
-            let tu = self.spv.alloc();
-            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[ti, 16, 1]);
-            SpvEmitter::inst(&mut self.spv.types_globals, OP_TYPE_INT, &[tu, 16, 0]);
-            self.t_i16 = Some(ti);
-            self.t_u16 = Some(tu);
-            tu
-        });
+        let ty = self.ensure_u16_type();
         let id = self.spv.alloc();
         SpvEmitter::inst(
             &mut self.spv.types_globals,
@@ -6050,7 +6058,7 @@ impl<'a> DxilSpirvCtx<'a> {
         }
         if dst_ty == self.t_bool {
             let as_u = if self.type_bit_width(cur_ty) == 16 {
-                let u16_ty = self.t_u16.unwrap_or(self.t_u32);
+                let u16_ty = self.ensure_u16_type();
                 let raw_u16 = self.bitcast_to(u16_ty, id, cur_ty);
                 let z16 = self.const_u16_global(0);
                 let b = self.spv.alloc();
@@ -6106,7 +6114,7 @@ impl<'a> DxilSpirvCtx<'a> {
             // Cross-kind AND cross-width: convert width first in matching kind, then bitcast.
             if cur_is_f {
                 let same_w_int = if cur_w == 16 {
-                    self.t_u16.unwrap_or(self.t_u32)
+                    self.ensure_u16_type()
                 } else {
                     self.t_u32
                 };
@@ -6115,7 +6123,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 return self.bitcast_to(dst_ty, as_int, same_w_int);
             } else {
                 let same_w_f = if cur_w == 16 {
-                    self.t_f16.unwrap_or(self.t_f32)
+                    self.ensure_f16_type()
                 } else {
                     self.t_f32
                 };
@@ -14671,7 +14679,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         .get(6)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
-                    let is_float = spv_ty == self.t_f32;
+                    let is_float = spv_ty == self.t_f32 || Some(spv_ty) == self.t_f16;
                     let op_ty = if is_float && matches!(op_kind, 0 | 4) {
                         self.t_f32
                     } else {

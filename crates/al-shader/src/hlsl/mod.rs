@@ -1444,4 +1444,210 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn entry300_wgpu30_egui_naga_hlsl_resource_params_and_aliases_compile() {
+        let egui_hlsl = r#"
+            struct Locals {
+                float2 screen_size_in_points;
+                uint dithering;
+                uint predictable_texture_filtering;
+            };
+            cbuffer r_locals : register(b0) {
+                Locals r_locals;
+            };
+            Texture2D<float4> r_tex_color : register(t0, space1);
+            SamplerState r_tex_sampler : register(s0, space1);
+            static const Texture2D<float4> r_tex_alias = r_tex_color;
+
+            struct VertexOutput {
+                float4 position : SV_Position;
+                float4 color : LOC0;
+                float2 tex_coord : LOC1;
+            };
+
+            uint2 NagaDimensions2D(Texture2D<float4> tex) {
+                uint4 ret;
+                tex.GetDimensions(0, ret.x, ret.y, ret.z);
+                return ret.xy;
+            }
+
+            float4 sample_level_forwarded(Texture2D<float4> inner_tex, SamplerState inner_samp, float2 uv) {
+                return inner_tex.SampleLevel(inner_samp, uv, 0.0f);
+            }
+
+            float4 sample_predictable(Texture2D<float4> tex, SamplerState samp, float2 uv) {
+                float2 dims = float2(NagaDimensions2D(tex));
+                float2 texel = uv * dims - 0.5f;
+                int2 base = int2(floor(texel));
+                float2 frac_uv = frac(texel);
+                float4 c00 = tex.Load(int3(base, 0));
+                float4 c10 = tex.Load(int3(base + int2(1, 0), 0));
+                float4 c_hw = sample_level_forwarded(tex, samp, uv);
+                return lerp(lerp(c00, c10, frac_uv.x), c_hw, 0.5f);
+            }
+
+            float3 gamma_from_linear_rgb(float3 rgb) {
+                float3 cutoff = step(float3(0.0031308f, 0.0031308f, 0.0031308f), rgb);
+                float3 lower = rgb * 12.92f;
+                float3 higher = 1.055f * pow(max(rgb, float3(0.0f, 0.0f, 0.0f)), 1.0f / 2.4f) - 0.055f;
+                return lerp(lower, higher, cutoff);
+            }
+
+            float4 gamma_from_linear_rgba(float4 linear_rgba) {
+                return float4(gamma_from_linear_rgb(linear_rgba.rgb), linear_rgba.a);
+            }
+
+            float3 linear_from_gamma_rgb(float3 srgb) {
+                float3 cutoff = step(float3(0.04045f, 0.04045f, 0.04045f), srgb);
+                float3 lower = srgb / 12.92f;
+                float3 higher = pow(max((srgb + 0.055f) / 1.055f, float3(0.0f, 0.0f, 0.0f)), 2.4f);
+                return lerp(lower, higher, cutoff);
+            }
+
+            float interleaved_gradient_noise(float2 n) {
+                float f = 0.06711056f * n.x + 0.00583715f * n.y;
+                return frac(52.9829189f * frac(f));
+            }
+
+            VertexOutput vs_main(
+                float2 a_pos : LOC0,
+                float2 a_tc : LOC1,
+                uint a_srgba : LOC2
+            ) {
+                VertexOutput out_ = (VertexOutput)0;
+                out_.tex_coord = a_tc;
+                float r = float(a_srgba & 255u) / 255.0f;
+                float g = float((a_srgba >> 8u) & 255u) / 255.0f;
+                float b = float((a_srgba >> 16u) & 255u) / 255.0f;
+                float a = float((a_srgba >> 24u) & 255u) / 255.0f;
+                out_.color = float4(r, g, b, a);
+                out_.position = float4(
+                    2.0f * a_pos.x / r_locals.screen_size_in_points.x - 1.0f,
+                    1.0f - 2.0f * a_pos.y / r_locals.screen_size_in_points.y,
+                    0.0f,
+                    1.0f
+                );
+                return out_;
+            }
+
+            float4 fs_main_gamma_framebuffer(VertexOutput in_) : SV_Target0 {
+                float4 tex_linear = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (r_locals.predictable_texture_filtering != 0u) {
+                    tex_linear = sample_predictable(r_tex_color, r_tex_sampler, in_.tex_coord);
+                } else {
+                    float2 _sz = float2(NagaDimensions2D(r_tex_alias));
+                    Texture2D<float4> local_tex = r_tex_color;
+                    tex_linear = local_tex.Sample(r_tex_sampler, in_.tex_coord + float2(0.0f, 0.0f) / max(_sz, float2(1.0f, 1.0f)));
+                }
+                float4 out_color = in_.color * gamma_from_linear_rgba(tex_linear);
+                if (r_locals.dithering != 0u) {
+                    float n = interleaved_gradient_noise(in_.position.xy) - 0.5f;
+                    out_color.rgb += float3(n, n, n) / 255.0f;
+                }
+                return out_color;
+            }
+
+            float4 fs_main_linear_framebuffer(VertexOutput in_) : SV_Target0 {
+                float4 tex_linear = r_tex_color.Sample(r_tex_sampler, in_.tex_coord);
+                float3 c_lin = linear_from_gamma_rgb(in_.color.rgb);
+                return float4(c_lin, in_.color.a) * tex_linear;
+            }
+        "#;
+
+        let _vs = compile_and_validate_spirv(egui_hlsl, "vs_main", "vs_5_1", &[]);
+        let fs_gamma =
+            compile_and_validate_spirv(egui_hlsl, "fs_main_gamma_framebuffer", "ps_5_1", &[]);
+        let _fs_linear =
+            compile_and_validate_spirv(egui_hlsl, "fs_main_linear_framebuffer", "ps_5_1", &[]);
+
+        assert!(
+            fs_gamma
+                .bindings
+                .iter()
+                .any(|b| b.kind == crate::dxbc::DxbcBindingKind::TextureSrv
+                    && b.space == 1
+                    && b.register == 0),
+            "expected canonical r_tex_color binding t0, space1 in {:?}",
+            fs_gamma.bindings
+        );
+        assert!(
+            fs_gamma
+                .bindings
+                .iter()
+                .any(|b| b.kind == crate::dxbc::DxbcBindingKind::Sampler
+                    && b.space == 1
+                    && b.register == 0),
+            "expected canonical r_tex_sampler binding s0, space1 in {:?}",
+            fs_gamma.bindings
+        );
+
+        // SM 5.1 bindless sampler heap variant passed into helper alongside r_tex_color.
+        let bindless_egui = r#"
+            Texture2D<float4> r_tex_color : register(t0, space1);
+            SamplerState nagaSamplerHeap[2048] : register(s0, space0);
+            StructuredBuffer<uint> nagaGroup1SamplerIndexArray : register(t1, space0);
+            static const SamplerState r_tex_sampler = nagaSamplerHeap[nagaGroup1SamplerIndexArray[0]];
+
+            struct PSIn {
+                float4 pos : SV_Position;
+                float4 color : LOC0;
+                float2 uv : LOC1;
+            };
+
+            uint2 NagaDimensions2D(Texture2D<float4> tex) {
+                uint4 ret;
+                tex.GetDimensions(0, ret.x, ret.y, ret.z);
+                return ret.xy;
+            }
+
+            float4 sample_with_heap(Texture2D<float4> tex, SamplerState samp, float2 uv) {
+                float2 sz = float2(NagaDimensions2D(tex));
+                return tex.Sample(samp, uv) * (sz.x > 0.0f ? 1.0f : 0.0f);
+            }
+
+            float4 fs_main(PSIn p) : SV_Target0 {
+                return p.color * sample_with_heap(r_tex_color, r_tex_sampler, p.uv);
+            }
+        "#;
+        let bindless = compile_and_validate_spirv(bindless_egui, "fs_main", "ps_5_1", &[]);
+        assert!(bindless
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::dxbc::DxbcBindingKind::TextureSrv
+                && b.space == 1
+                && b.register == 0));
+        assert!(bindless
+            .bindings
+            .iter()
+            .any(|b| b.kind == crate::dxbc::DxbcBindingKind::BindlessSamplerArray));
+
+        // Non-resource passed to a Texture2D parameter must emit X3000, not X3004.
+        let bad_arg = r#"
+            uint2 NagaDimensions2D(Texture2D<float4> tex) {
+                uint4 ret;
+                tex.GetDimensions(0, ret.x, ret.y, ret.z);
+                return ret.xy;
+            }
+            float4 fs_main(float4 pos : SV_Position) : SV_Target0 {
+                uint2 d = NagaDimensions2D(pos);
+                return float4(float2(d), 0.0f, 1.0f);
+            }
+        "#;
+        let err = compile_hlsl_to_dxbc(
+            bad_arg,
+            &HlslCompileOptions {
+                source_name: "bad_res_arg.hlsl",
+                entry_point: "fs_main",
+                target: "ps_5_1",
+                defines: &[],
+                flags: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("X3000"),
+            "expected X3000 for non-resource arg, got: {err}"
+        );
+    }
 }

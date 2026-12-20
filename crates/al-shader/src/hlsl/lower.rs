@@ -159,6 +159,7 @@ pub(crate) struct Lowerer<'a> {
 
     // Scoped variables
     scopes: Vec<BTreeMap<String, Val>>,
+    resource_scopes: Vec<BTreeMap<String, String>>,
     pub entry_outputs: Vec<SigField>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
     pub sampler_dyn_sources: BTreeMap<u32, (String, u32, u32)>,
@@ -611,6 +612,7 @@ impl<'a> Lowerer<'a> {
             next_temp: 0,
             free_temps: Vec::new(),
             scopes: vec![BTreeMap::new()],
+            resource_scopes: vec![BTreeMap::new()],
             entry_outputs: Vec::new(),
             compute_sys_regs: BTreeMap::new(),
             sampler_dyn_sources: BTreeMap::new(),
@@ -1045,11 +1047,28 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    pub fn lookup_resource(&self, name: &str) -> Option<ResourceInfo> {
+        for sc in self.resource_scopes.iter().rev() {
+            if let Some(canon) = sc.get(name) {
+                return self.resources.get(canon).cloned();
+            }
+        }
+        self.resources.get(name).cloned()
+    }
+
+    pub fn insert_resource_alias(&mut self, name: String, canonical_name: String) {
+        if let Some(top) = self.resource_scopes.last_mut() {
+            top.insert(name, canonical_name);
+        }
+    }
+
     pub fn push_scope(&mut self) {
         self.scopes.push(BTreeMap::new());
+        self.resource_scopes.push(BTreeMap::new());
     }
 
     pub fn pop_scope(&mut self) {
+        self.resource_scopes.pop();
         if let Some(top) = self.scopes.pop() {
             for (_, v) in top {
                 self.free_val(&v);
@@ -1412,6 +1431,21 @@ impl<'a> Lowerer<'a> {
                     } else {
                         ty.clone()
                     };
+                    if full_ty.is_handle_resource() {
+                        if let Some(init_expr) = &item.init {
+                            if let ExprKind::Ident(rname) = &init_expr.kind {
+                                let is_dyn_samp = matches!(full_ty, Ty::SamplerState { .. })
+                                    && self.lookup_var(rname).is_some();
+                                if !is_dyn_samp {
+                                    if let Some(res) = self.lookup_resource(rname) {
+                                        self.used_resources.insert(res.name.clone());
+                                        self.insert_resource_alias(item.name.clone(), res.name);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let val = if let Some(init_expr) = &item.init {
                         self.eval_init(&full_ty, init_expr)?
                     } else {
@@ -2483,7 +2517,7 @@ impl<'a> Lowerer<'a> {
         // Fast path: `buf[idx].field` avoids loading unused fields of `Struct`
         if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
             if let ExprKind::Ident(rname) = &arr_expr.kind {
-                if let Some(res) = self.resources.get(rname).cloned() {
+                if let Some(res) = self.lookup_resource(rname) {
                     if let Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) = &res.ty {
                         if let Ty::Struct(sname) = elem.as_ref() {
                             if let Some(fl) = self
@@ -2492,6 +2526,7 @@ impl<'a> Lowerer<'a> {
                                 .and_then(|l| l.fields.get(field))
                                 .cloned()
                             {
+                                self.used_resources.insert(res.name.clone());
                                 let iv = self.eval_expr(idx_expr)?;
                                 let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                                 self.free_val(&iv);
@@ -2585,9 +2620,9 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Val, HlslCompileError> {
         if let ExprKind::Ident(name) = &base.kind {
-            if let Some(res) = self.resources.get(name).cloned() {
+            if let Some(res) = self.lookup_resource(name) {
                 if let Ty::RwTexture2D(elem) = &res.ty {
-                    self.used_resources.insert(name.clone());
+                    self.used_resources.insert(res.name.clone());
                     let cv = self.eval_expr(idx_expr)?;
                     let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), span)?;
                     self.free_val(&cv);
@@ -2612,14 +2647,20 @@ impl<'a> Lowerer<'a> {
                 let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), span)?;
                 self.free_val(&iv);
                 let out = match &res.ty {
-                    Ty::StructuredBuffer(elem) => self.load_from_structured(
-                        false, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
-                    )?,
-                    Ty::RwStructuredBuffer(elem) => self.load_from_structured(
-                        true, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
-                    )?,
+                    Ty::StructuredBuffer(elem) => {
+                        self.used_resources.insert(res.name.clone());
+                        self.load_from_structured(
+                            false, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
+                        )?
+                    }
+                    Ty::RwStructuredBuffer(elem) => {
+                        self.used_resources.insert(res.name.clone());
+                        self.load_from_structured(
+                            true, false, res.sym_id, res.slot, iu.regs[0], 0, elem, span,
+                        )?
+                    }
                     Ty::Buffer(elem) => {
-                        self.used_resources.insert(name.clone());
+                        self.used_resources.insert(res.name.clone());
                         let dst = self.alloc_temp();
                         self.sm5.emit_body(
                             crate::dxbc::SM5_OP_LD,
@@ -2759,7 +2800,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Member(base, field) => {
                 if let ExprKind::Index(arr_expr, idx_expr) = &base.kind {
                     if let ExprKind::Ident(rname) = &arr_expr.kind {
-                        if let Some(res) = self.resources.get(rname).cloned() {
+                        if let Some(res) = self.lookup_resource(rname) {
                             if let Ty::RwStructuredBuffer(elem) = &res.ty {
                                 if let Ty::Struct(sname) = elem.as_ref() {
                                     if let Some(fl) = self
@@ -2768,6 +2809,7 @@ impl<'a> Lowerer<'a> {
                                         .and_then(|l| l.fields.get(field))
                                         .cloned()
                                     {
+                                        self.used_resources.insert(res.name.clone());
                                         let iv = self.eval_expr(idx_expr)?;
                                         let iu = self.cast_val(
                                             &iv,
@@ -2833,8 +2875,9 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Index(base, idx_expr) => {
                 if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(res) = self.resources.get(rname).cloned() {
+                    if let Some(res) = self.lookup_resource(rname) {
                         if let Ty::RwStructuredBuffer(elem) = &res.ty {
+                            self.used_resources.insert(res.name.clone());
                             let iv = self.eval_expr(idx_expr)?;
                             let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
                             self.free_val(&iv);
@@ -2849,7 +2892,7 @@ impl<'a> Lowerer<'a> {
                             });
                         }
                         if let Ty::RwTexture2D(elem) = &res.ty {
-                            self.used_resources.insert(rname.clone());
+                            self.used_resources.insert(res.name.clone());
                             let cv = self.eval_expr(idx_expr)?;
                             let ci2 = self.cast_val(&cv, &Ty::Vec(ScalarTy::Int, 2), expr.span)?;
                             self.free_val(&cv);
@@ -3175,8 +3218,44 @@ impl<'a> Lowerer<'a> {
         }
 
         let mut arg_vals = Vec::with_capacity(args.len());
+        let mut res_bindings: Vec<(String, String)> = Vec::new();
         let mut out_bindings: Vec<(LValue, String)> = Vec::new();
         for (p, a) in func.params.iter().zip(args.iter()) {
+            if p.ty.is_handle_resource() {
+                if !matches!(p.dir, ParamDir::In) {
+                    return Err(self.err(
+                        a.span,
+                        "X3000",
+                        format!("resource parameter `{}` must be passed by `in`", p.name),
+                    ));
+                }
+                if let ExprKind::Ident(arg_name) = &a.kind {
+                    let is_dyn_samp = matches!(p.ty, Ty::SamplerState { .. })
+                        && self.lookup_var(arg_name).is_some();
+                    if !is_dyn_samp {
+                        if let Some(res) = self.lookup_resource(arg_name) {
+                            self.used_resources.insert(res.name.clone());
+                            res_bindings.push((p.name.clone(), res.name));
+                            continue;
+                        }
+                    }
+                }
+                if matches!(p.ty, Ty::SamplerState { .. }) {
+                    let av = self.eval_expr(a)?;
+                    let cv = self.cast_val(&av, &p.ty, a.span)?;
+                    self.free_val(&av);
+                    arg_vals.push((p.name.clone(), cv));
+                    continue;
+                }
+                return Err(self.err(
+                    a.span,
+                    "X3000",
+                    format!(
+                        "resource argument for `{}` must be a declared resource",
+                        p.name
+                    ),
+                ));
+            }
             match p.dir {
                 ParamDir::In => {
                     let av = self.eval_expr(a)?;
@@ -3217,6 +3296,9 @@ impl<'a> Lowerer<'a> {
         };
 
         self.push_scope();
+        for (pname, canon_res) in res_bindings {
+            self.insert_resource_alias(pname, canon_res);
+        }
         for (name, val) in arg_vals {
             self.insert_var(name, val);
         }
@@ -4115,6 +4197,21 @@ impl<'a> Lowerer<'a> {
             } else {
                 g.ty.clone()
             };
+            if full_ty.is_handle_resource() {
+                if let Some(init_e) = &g.init {
+                    if let ExprKind::Ident(rname) = &init_e.kind {
+                        let is_dyn_samp = matches!(full_ty, Ty::SamplerState { .. })
+                            && l.lookup_var(rname).is_some();
+                        if !is_dyn_samp {
+                            if let Some(res) = l.lookup_resource(rname) {
+                                l.used_resources.insert(res.name.clone());
+                                l.insert_resource_alias(g.name, res.name);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             let val = if let Some(init_e) = &g.init {
                 l.eval_init(&full_ty, init_e)?
             } else {

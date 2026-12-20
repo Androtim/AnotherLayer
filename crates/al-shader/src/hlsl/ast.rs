@@ -76,6 +76,23 @@ impl Ty {
             _ => None,
         }
     }
+
+    pub const fn is_handle_resource(&self) -> bool {
+        matches!(
+            self,
+            Self::Texture2D(_)
+                | Self::Texture2DArray(_)
+                | Self::Texture3D(_)
+                | Self::TextureCube(_)
+                | Self::Texture2DMS(_)
+                | Self::RwTexture2D(_)
+                | Self::Buffer(_)
+                | Self::SamplerState { .. }
+                | Self::StructuredBuffer(_)
+                | Self::RwStructuredBuffer(_)
+                | Self::ByteAddressBuffer { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

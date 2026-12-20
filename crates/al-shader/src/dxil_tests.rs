@@ -9525,5 +9525,486 @@ fn entry296_dxil_sm62_native_f16_and_i16_types_casts_and_math() {
     validate_spirv(&opt_words).expect("optimized SM 6.2 f16/i16 SPIR-V must validate");
 }
 
+#[test]
+fn entry300_dxil_quad_wave_match_and_multi_prefix_f16_sum_product() {
+    let mut values = Vec::new();
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c2 = push_c_u32(&mut values, 2);
+    let c4 = push_c_u32(&mut values, 4);
+    let c_mask = push_c_u32(&mut values, 0xFFFF_FFFF);
+    let cf_val = push_c_f32(&mut values, 2.5);
+    let cb_true = push_c_i1(&mut values, true);
+    let cb_false = push_c_i1(&mut values, false);
+
+    // Extra type index 10 = half (f16)
+    let ty_f16 = 10usize;
+    let c_h1 = values.len();
+    values.push(LlvmValue {
+        ty: ty_f16,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: ty_f16,
+            val: LlvmConstant::HalfBits(0x3C00), // 1.0h
+        },
+    });
+
+    let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+    let op_tid = push_c_u32(&mut values, DXOP_THREAD_ID);
+    let op_all_eq = push_c_u32(&mut values, DXOP_WAVE_ACTIVE_ALL_EQUAL);
+    let op_match = push_c_u32(&mut values, DXOP_WAVE_MATCH);
+    let op_mp_op = push_c_u32(&mut values, DXOP_WAVE_MULTI_PREFIX_OP);
+    let op_mp_cnt = push_c_u32(&mut values, DXOP_WAVE_MULTI_PREFIX_BIT_COUNT);
+    let op_quad_at = push_c_u32(&mut values, DXOP_QUAD_READ_LANE_AT);
+    let op_quad_op = push_c_u32(&mut values, DXOP_QUAD_OP);
+    let op_buf_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+    let h_uav = push_inst_val(&mut values, 4);
+    let tid = push_inst_val(&mut values, 1);
+    let eq_f = push_inst_val(&mut values, 2);
+    let m_u32 = push_inst_val(&mut values, 8);
+    let m_f16 = push_inst_val(&mut values, 8);
+    let m_u32_x = push_inst_val(&mut values, 1);
+    let mp_sum_f32 = push_inst_val(&mut values, 3);
+    let mp_prod_f32 = push_inst_val(&mut values, 3);
+    let mp_sum_f16 = push_inst_val(&mut values, ty_f16);
+    let mp_prod_f16 = push_inst_val(&mut values, ty_f16);
+    let mp_sum_u32 = push_inst_val(&mut values, 1);
+    let mp_cnt = push_inst_val(&mut values, 1);
+    let q_bcast = push_inst_val(&mut values, 1);
+    let q_x = push_inst_val(&mut values, 1);
+    let q_y = push_inst_val(&mut values, 1);
+    let q_d = push_inst_val(&mut values, 1);
+
+    let resources = vec![DxilResDesc {
+        range_id: 0,
+        class: DxilResClass::Uav,
+        space: 0,
+        reg: 0,
+        range_size: 1,
+        shape: 11,
+        elem_type: 5,
+        stride_bytes: 0,
+        global_val_id: None,
+    }];
+
+    let blk = vec![
+        mk_call(
+            Some(h_uav),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c1, c0, c0, cb_false],
+        ),
+        mk_call(Some(tid), 1, "dx.op.threadId.i32", vec![op_tid, c0]),
+        mk_call(
+            Some(eq_f),
+            2,
+            "dx.op.waveActiveAllEqual.f32",
+            vec![op_all_eq, cf_val],
+        ),
+        mk_call(Some(m_u32), 8, "dx.op.waveMatch.i32", vec![op_match, tid]),
+        mk_call(Some(m_f16), 8, "dx.op.waveMatch.f16", vec![op_match, c_h1]),
+        IrInstruction::ExtractVal {
+            res_id: m_u32_x,
+            ty: 1,
+            agg: m_u32,
+            indices: vec![0],
+        },
+        mk_call(
+            Some(mp_sum_f32),
+            3,
+            "dx.op.waveMultiPrefixOp.f32",
+            vec![op_mp_op, cf_val, c_mask, c0, c0, c0, c0],
+        ),
+        mk_call(
+            Some(mp_prod_f32),
+            3,
+            "dx.op.waveMultiPrefixOp.f32",
+            vec![op_mp_op, cf_val, c_mask, c0, c0, c0, c4],
+        ),
+        mk_call(
+            Some(mp_sum_f16),
+            ty_f16,
+            "dx.op.waveMultiPrefixOp.f16",
+            vec![op_mp_op, c_h1, c_mask, c0, c0, c0, c0],
+        ),
+        mk_call(
+            Some(mp_prod_f16),
+            ty_f16,
+            "dx.op.waveMultiPrefixOp.f16",
+            vec![op_mp_op, c_h1, c_mask, c0, c0, c0, c4],
+        ),
+        mk_call(
+            Some(mp_sum_u32),
+            1,
+            "dx.op.waveMultiPrefixOp.i32",
+            vec![op_mp_op, tid, c_mask, c0, c0, c0, c0],
+        ),
+        mk_call(
+            Some(mp_cnt),
+            1,
+            "dx.op.waveMultiPrefixBitCount",
+            vec![op_mp_cnt, cb_true, c_mask, c0, c0, c0],
+        ),
+        mk_call(
+            Some(q_bcast),
+            1,
+            "dx.op.quadReadLaneAt.i32",
+            vec![op_quad_at, tid, c2],
+        ),
+        mk_call(Some(q_x), 1, "dx.op.quadOp.i32", vec![op_quad_op, tid, c0]),
+        mk_call(Some(q_y), 1, "dx.op.quadOp.i32", vec![op_quad_op, tid, c1]),
+        mk_call(Some(q_d), 1, "dx.op.quadOp.i32", vec![op_quad_op, tid, c2]),
+        mk_call(
+            None,
+            0,
+            "dx.op.rawBufferStore.i32",
+            vec![
+                op_buf_store,
+                h_uav,
+                c0,
+                c0,
+                m_u32_x,
+                mp_sum_u32,
+                mp_cnt,
+                q_bcast,
+                push_c_u32(&mut values, 0xF),
+                c4,
+            ],
+        ),
+        mk_call(
+            None,
+            0,
+            "dx.op.rawBufferStore.i32",
+            vec![
+                op_buf_store,
+                h_uav,
+                c4,
+                c0,
+                q_x,
+                q_y,
+                q_d,
+                mp_sum_f32,
+                push_c_u32(&mut values, 0xF),
+                c4,
+            ],
+        ),
+        IrInstruction::Ret { val: None },
+    ];
+
+    let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+    module.types.push(LlvmType::Half); // index 10
+    let func = module.entry_function.take().unwrap();
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(&func)
+        .expect("lower SM 6.5/6.6 quad + waveMatch + waveMultiPrefix(f16/f32/u32)");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("valid SPIR-V for SM 6.5/6.6 wave/quad shader");
+
+    let insts = decode_spv_insts(&words);
+    let caps = spv_caps(&insts);
+    assert!(caps.contains(&CAP_GROUP_NON_UNIFORM));
+    assert!(caps.contains(&CAP_GROUP_NON_UNIFORM_VOTE));
+    assert!(caps.contains(&CAP_GROUP_NON_UNIFORM_BALLOT));
+    assert!(caps.contains(&CAP_GROUP_NON_UNIFORM_SHUFFLE));
+    assert!(caps.contains(&CAP_GROUP_NON_UNIFORM_QUAD));
+    assert!(caps.contains(&CAP_FLOAT16));
+
+    assert!(insts
+        .iter()
+        .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_ALL_EQUAL));
+    assert!(insts
+        .iter()
+        .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_BROADCAST_FIRST));
+    assert!(insts
+        .iter()
+        .any(|(op, _)| *op == OP_GROUP_NON_UNIFORM_QUAD_BROADCAST));
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|(op, _)| *op == OP_GROUP_NON_UNIFORM_QUAD_SWAP)
+            .count(),
+        3
+    );
+    // f16 WaveMultiPrefixSum/Product must promote via OpFConvert and run float add/mul.
+    assert!(insts.iter().filter(|(op, _)| *op == OP_F_CONVERT).count() >= 4);
+    assert!(insts.iter().filter(|(op, _)| *op == OP_F_ADD).count() >= 2);
+    assert!(insts.iter().filter(|(op, _)| *op == OP_F_MUL).count() >= 2);
+}
+
+#[test]
+fn entry300_dxil_gather_cmp_and_sample_cmp_lz_const_offsets() {
+    let mut values = Vec::new();
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c2 = push_c_u32(&mut values, 2);
+    let c_neg1 = push_c_u32(&mut values, (-1i32) as u32);
+    let c3 = push_c_u32(&mut values, 3);
+    let c_neg4 = push_c_u32(&mut values, (-4i32) as u32);
+    let c4 = push_c_u32(&mut values, 4);
+    let cf_half = push_c_f32(&mut values, 0.5);
+    let cf_ref = push_c_f32(&mut values, 0.75);
+    let undef_f = push_undef(&mut values, 3);
+    let undef_i = push_undef(&mut values, 1);
+    let cb_false = push_c_i1(&mut values, false);
+
+    let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+    let op_gather_cmp = push_c_u32(&mut values, DXOP_TEXTURE_GATHER_CMP);
+    let op_sample_cmp_lz = push_c_u32(&mut values, DXOP_SAMPLE_CMP_LZ);
+    let op_buf_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+    let h_tex2d = push_inst_val(&mut values, 4);
+    let h_tex2d_arr = push_inst_val(&mut values, 4);
+    let h_smp = push_inst_val(&mut values, 4);
+    let h_uav = push_inst_val(&mut values, 4);
+    let gc_2d = push_inst_val(&mut values, 5);
+    let gc_arr = push_inst_val(&mut values, 5);
+    let sc_2d = push_inst_val(&mut values, 5);
+    let sc_arr = push_inst_val(&mut values, 5);
+    let g0 = push_inst_val(&mut values, 3);
+    let s0 = push_inst_val(&mut values, 3);
+
+    let resources = vec![
+        DxilResDesc {
+            range_id: 0,
+            class: DxilResClass::Srv,
+            space: 0,
+            reg: 0,
+            range_size: 1,
+            shape: 2, // Texture2D
+            elem_type: 9,
+            stride_bytes: 0,
+            global_val_id: None,
+        },
+        DxilResDesc {
+            range_id: 1,
+            class: DxilResClass::Srv,
+            space: 0,
+            reg: 1,
+            range_size: 1,
+            shape: 7, // Texture2DArray
+            elem_type: 9,
+            stride_bytes: 0,
+            global_val_id: None,
+        },
+        DxilResDesc {
+            range_id: 0,
+            class: DxilResClass::Sampler,
+            space: 0,
+            reg: 0,
+            range_size: 1,
+            shape: 14,
+            elem_type: 0,
+            stride_bytes: 0,
+            global_val_id: None,
+        },
+        DxilResDesc {
+            range_id: 0,
+            class: DxilResClass::Uav,
+            space: 0,
+            reg: 0,
+            range_size: 1,
+            shape: 11,
+            elem_type: 5,
+            stride_bytes: 0,
+            global_val_id: None,
+        },
+    ];
+
+    let blk = vec![
+        mk_call(
+            Some(h_tex2d),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c0, c0, c0, cb_false],
+        ),
+        mk_call(
+            Some(h_tex2d_arr),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c0, c1, c1, cb_false],
+        ),
+        mk_call(
+            Some(h_smp),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c3, c0, c0, cb_false],
+        ),
+        mk_call(
+            Some(h_uav),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c1, c0, c0, cb_false],
+        ),
+        // Texture2D.GatherCmp with signed ConstOffset (-1, 2)
+        mk_call(
+            Some(gc_2d),
+            5,
+            "dx.op.textureGatherCmp.f32",
+            vec![
+                op_gather_cmp,
+                h_tex2d,
+                h_smp,
+                cf_half,
+                cf_half,
+                undef_f,
+                undef_f,
+                c_neg1,
+                c2,
+                c0,
+                cf_ref,
+            ],
+        ),
+        // Texture2DArray.GatherCmp with signed ConstOffset (3, -4)
+        mk_call(
+            Some(gc_arr),
+            5,
+            "dx.op.textureGatherCmp.f32",
+            vec![
+                op_gather_cmp,
+                h_tex2d_arr,
+                h_smp,
+                cf_half,
+                cf_half,
+                cf_half,
+                undef_f,
+                c3,
+                c_neg4,
+                c0,
+                cf_ref,
+            ],
+        ),
+        // Texture2D.SampleCmpLevelZero with signed ConstOffset (-1, 2)
+        mk_call(
+            Some(sc_2d),
+            5,
+            "dx.op.sampleCmpLevelZero.f32",
+            vec![
+                op_sample_cmp_lz,
+                h_tex2d,
+                h_smp,
+                cf_half,
+                cf_half,
+                undef_f,
+                undef_f,
+                c_neg1,
+                c2,
+                undef_i,
+                cf_ref,
+            ],
+        ),
+        // Texture2DArray.SampleCmpLevelZero with signed ConstOffset (3, -4)
+        mk_call(
+            Some(sc_arr),
+            5,
+            "dx.op.sampleCmpLevelZero.f32",
+            vec![
+                op_sample_cmp_lz,
+                h_tex2d_arr,
+                h_smp,
+                cf_half,
+                cf_half,
+                cf_half,
+                undef_f,
+                c3,
+                c_neg4,
+                undef_i,
+                cf_ref,
+            ],
+        ),
+        IrInstruction::ExtractVal {
+            res_id: g0,
+            ty: 3,
+            agg: gc_2d,
+            indices: vec![0],
+        },
+        IrInstruction::ExtractVal {
+            res_id: s0,
+            ty: 3,
+            agg: sc_2d,
+            indices: vec![0],
+        },
+        mk_call(
+            None,
+            0,
+            "dx.op.rawBufferStore.f32",
+            vec![
+                op_buf_store,
+                h_uav,
+                c0,
+                c0,
+                g0,
+                s0,
+                g0,
+                s0,
+                push_c_u32(&mut values, 0xF),
+                c4,
+            ],
+        ),
+        IrInstruction::Ret { val: None },
+    ];
+
+    let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+    let func = module.entry_function.take().unwrap();
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(&func)
+        .expect("lower GatherCmp and SampleCmpLevelZero with ConstOffset");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("valid SPIR-V for GatherCmp/SampleCmpLevelZero ConstOffset");
+
+    let insts = decode_spv_insts(&words);
+    let dref_gather_const_offs: Vec<u32> = insts
+        .iter()
+        .filter(|(op, ops)| {
+            *op == OP_IMAGE_DREF_GATHER && ops.get(5) == Some(&IMAGE_OPERAND_CONST_OFFSET)
+        })
+        .map(|(_, ops)| ops[6])
+        .collect();
+    assert_eq!(
+        dref_gather_const_offs.len(),
+        2,
+        "expected 2 OpImageDrefGather with ConstOffset"
+    );
+
+    let dref_sample_const_offs: Vec<u32> = insts
+        .iter()
+        .filter(|(op, ops)| {
+            *op == OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                && ops.get(5) == Some(&(IMAGE_OPERAND_LOD | IMAGE_OPERAND_CONST_OFFSET))
+        })
+        .map(|(_, ops)| ops[7])
+        .collect();
+    assert_eq!(
+        dref_sample_const_offs.len(),
+        2,
+        "expected 2 OpImageSampleDrefExplicitLod with Lod|ConstOffset"
+    );
+
+    // Verify signed integer constant composite values (-1, 2) and (3, -4).
+    let const_i32_by_id: BTreeMap<u32, i32> = insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 3)
+        .map(|(_, ops)| (ops[1], ops[2] as i32))
+        .collect();
+    let decode_off_pairs = |ids: &[u32]| -> Vec<(i32, i32)> {
+        ids.iter()
+            .filter_map(|&cid| {
+                insts.iter().find_map(|(op, ops)| {
+                    (*op == OP_CONSTANT_COMPOSITE && ops.len() == 4 && ops[1] == cid)
+                        .then(|| (const_i32_by_id[&ops[2]], const_i32_by_id[&ops[3]]))
+                })
+            })
+            .collect()
+    };
+    assert_eq!(
+        decode_off_pairs(&dref_gather_const_offs),
+        vec![(-1, 2), (3, -4)]
+    );
+    assert_eq!(
+        decode_off_pairs(&dref_sample_const_offs),
+        vec![(-1, 2), (3, -4)]
+    );
+}
+
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");

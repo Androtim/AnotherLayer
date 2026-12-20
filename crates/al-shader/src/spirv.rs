@@ -3045,6 +3045,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_store_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_convert_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
+    let mut const_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3533,15 +3535,43 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_subgroup_ops = true;
                 uses_sg_elect = true;
             }
+            OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_NULL
+            | OP_SPEC_CONSTANT
+            | 51 // OpSpecConstantComposite
+            => {
+                if ops.len() >= 2 {
+                    const_ids.insert(ops[1]);
+                }
+            }
             OP_GROUP_NON_UNIFORM_ALL
             | OP_GROUP_NON_UNIFORM_ANY
             | OP_GROUP_NON_UNIFORM_ALL_EQUAL => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform vote opcode {op} requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
                 uses_subgroup_ops = true;
                 uses_sg_vote = true;
             }
             OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform ballot opcode {op} requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
                 uses_subgroup_ops = true;
                 uses_sg_ballot = true;
             }
@@ -3566,6 +3596,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_sg_arithmetic = true;
             }
             OP_GROUP_NON_UNIFORM_QUAD_BROADCAST | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
+                if ops.len() < 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform quad opcode {op} requires at least 5 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
                 uses_subgroup_ops = true;
                 uses_sg_quad = true;
             }
@@ -3584,6 +3623,52 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 107 // OpImageQuerySamples
             => {
                 uses_image_sampling = true;
+                let mask_idx = match op {
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD => Some(4),
+                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                    | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                    | OP_IMAGE_GATHER
+                    | 97 => Some(5),
+                    _ => None,
+                };
+                if let Some(mi) = mask_idx {
+                    if let Some(&mask) = ops.get(mi) {
+                        let mut cur = mi + 1;
+                        if (mask & 0x01) != 0 {
+                            cur += 1; // Bias
+                        }
+                        if (mask & 0x02) != 0 {
+                            cur += 1; // Lod
+                        }
+                        if (mask & 0x04) != 0 {
+                            cur += 2; // Grad (dx, dy)
+                        }
+                        if cur > ops.len() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image opcode {op} truncated image operands for mask 0x{mask:x}"
+                                ),
+                            ));
+                        }
+                        if (mask & 0x08) != 0 {
+                            let Some(&co_id) = ops.get(cur) else {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!("image opcode {op} missing ConstOffset operand"),
+                                ));
+                            };
+                            pending_const_offset_checks.push((op, co_id));
+                            cur += 1;
+                        }
+                        if (mask & 0x10) != 0 && cur >= ops.len() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("image opcode {op} missing Offset operand"),
+                            ));
+                        }
+                    }
+                }
             }
             OP_SELECTION_MERGE => {
                 if !in_block || ops.len() < 2 {
@@ -4074,6 +4159,27 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 "shader::spirv",
                 format!("OpBitcast bit-width mismatch ({src_c}x{src_w} -> {dst_c}x{dst_w} bits)"),
             ));
+        }
+    }
+    for (img_op, co_id) in pending_const_offset_checks {
+        if !const_ids.contains(&co_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("image opcode {img_op} ConstOffset id %{co_id} must be a constant"),
+            ));
+        }
+        if let Some(&co_ty) = id_types.get(&co_id) {
+            match numeric_shape(co_ty) {
+                Some((false, _, c)) if (1..=3).contains(&c) => {}
+                other => {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image opcode {img_op} ConstOffset must be integer scalar or ivec2/ivec3 (got {other:?})"
+                        ),
+                    ));
+                }
+            }
         }
     }
     if uses_ray_query && (!has_ray_query_cap || !has_ray_query_ext) {
@@ -9680,5 +9786,147 @@ mod tests {
         .unwrap_err()
         .message()
         .contains("distinct integer widths"));
+    }
+
+    #[test]
+    fn entry300_validate_spirv_checks_const_offset_and_subgroup_arity() {
+        let build_gather = |mode: &str| -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_f32 = sw.alloc_id();
+            let t_i32 = sw.alloc_id();
+            let t_v2f32 = sw.alloc_id();
+            let t_v2i32 = sw.alloc_id();
+            let t_v4f32 = sw.alloc_id();
+            let t_img = sw.alloc_id();
+            let t_smp = sw.alloc_id();
+            let t_si = sw.alloc_id();
+            let t_ptr_img = sw.alloc_id();
+            let t_ptr_smp = sw.alloc_id();
+            let v_img = sw.alloc_id();
+            let v_smp = sw.alloc_id();
+            let c_neg1 = sw.alloc_id();
+            let c_2 = sw.alloc_id();
+            let c_f = sw.alloc_id();
+            let c_off_i = sw.alloc_id();
+            let c_off_f = sw.alloc_id();
+            let c_uv = sw.alloc_id();
+            let fn_id = sw.alloc_id();
+            let lbl = sw.alloc_id();
+            let img_val = sw.alloc_id();
+            let smp_val = sw.alloc_id();
+            let si_val = sw.alloc_id();
+            let dyn_off = sw.alloc_id();
+            let res_val = sw.alloc_id();
+
+            let mut ep = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ep.extend_from_slice(&encode_spirv_string("main"));
+            sw.emit(OP_ENTRY_POINT, &ep);
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+            sw.emit(OP_DECORATE, &[v_img, DEC_DESCRIPTOR_SET, 0]);
+            sw.emit(OP_DECORATE, &[v_img, DEC_BINDING, 0]);
+            sw.emit(OP_DECORATE, &[v_smp, DEC_DESCRIPTOR_SET, 0]);
+            sw.emit(OP_DECORATE, &[v_smp, DEC_BINDING, 1]);
+
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+            sw.emit(OP_TYPE_INT, &[t_i32, 32, 1]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
+            sw.emit(OP_TYPE_IMAGE, &[t_img, t_f32, 1, 1, 0, 0, 1, 0]);
+            sw.emit(OP_TYPE_SAMPLER, &[t_smp]);
+            sw.emit(OP_TYPE_SAMPLED_IMAGE, &[t_si, t_img]);
+            sw.emit(OP_TYPE_POINTER, &[t_ptr_img, 0, t_img]);
+            sw.emit(OP_TYPE_POINTER, &[t_ptr_smp, 0, t_smp]);
+            sw.emit(OP_CONSTANT, &[t_i32, c_neg1, (-1i32) as u32]);
+            sw.emit(OP_CONSTANT, &[t_i32, c_2, 2]);
+            sw.emit(OP_CONSTANT, &[t_f32, c_f, 0.5f32.to_bits()]);
+            sw.emit(OP_CONSTANT_COMPOSITE, &[t_v2i32, c_off_i, c_neg1, c_2]);
+            sw.emit(OP_CONSTANT_COMPOSITE, &[t_v2f32, c_off_f, c_f, c_f]);
+            sw.emit(OP_CONSTANT_COMPOSITE, &[t_v2f32, c_uv, c_f, c_f]);
+            sw.emit(OP_VARIABLE, &[t_ptr_img, v_img, 0]);
+            sw.emit(OP_VARIABLE, &[t_ptr_smp, v_smp, 0]);
+            sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[lbl]);
+            sw.emit(OP_LOAD, &[t_img, img_val, v_img]);
+            sw.emit(OP_LOAD, &[t_smp, smp_val, v_smp]);
+            sw.emit(OP_SAMPLED_IMAGE, &[t_si, si_val, img_val, smp_val]);
+            match mode {
+                "ok" => {
+                    sw.emit(97, &[t_v4f32, res_val, si_val, c_uv, c_f, 0x8, c_off_i]);
+                }
+                "non_const" => {
+                    sw.emit(OP_COMPOSITE_CONSTRUCT, &[t_v2i32, dyn_off, c_neg1, c_2]);
+                    sw.emit(97, &[t_v4f32, res_val, si_val, c_uv, c_f, 0x8, dyn_off]);
+                }
+                "float_off" => {
+                    sw.emit(97, &[t_v4f32, res_val, si_val, c_uv, c_f, 0x8, c_off_f]);
+                }
+                "truncated" => {
+                    sw.emit(97, &[t_v4f32, res_val, si_val, c_uv, c_f, 0x8]);
+                }
+                _ => unreachable!(),
+            }
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut out = vec![SPIRV_MAGIC, 0x0001_0600, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+
+        validate_spirv(&build_gather("ok"))
+            .expect("valid OpImageDrefGather with ivec2 ConstOffset");
+        assert!(validate_spirv(&build_gather("non_const"))
+            .unwrap_err()
+            .message()
+            .contains("must be a constant"));
+        assert!(validate_spirv(&build_gather("float_off"))
+            .unwrap_err()
+            .message()
+            .contains("integer scalar or ivec2/ivec3"));
+        assert!(validate_spirv(&build_gather("truncated"))
+            .unwrap_err()
+            .message()
+            .contains("missing ConstOffset"));
+
+        // Truncated GroupNonUniformQuadSwap must fail cleanly.
+        let mut sw = SpirvWriter::new();
+        sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+        sw.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+        sw.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
+        sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+        let t_void = sw.alloc_id();
+        let t_fn = sw.alloc_id();
+        let t_u32 = sw.alloc_id();
+        let c_scope = sw.alloc_id();
+        let c_v = sw.alloc_id();
+        let fn_id = sw.alloc_id();
+        let lbl = sw.alloc_id();
+        let res = sw.alloc_id();
+        let mut ep = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+        ep.extend_from_slice(&encode_spirv_string("main"));
+        sw.emit(OP_ENTRY_POINT, &ep);
+        sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+        sw.emit(OP_TYPE_VOID, &[t_void]);
+        sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        sw.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+        sw.emit(OP_CONSTANT, &[t_u32, c_scope, 3]);
+        sw.emit(OP_CONSTANT, &[t_u32, c_v, 1]);
+        sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        sw.emit(OP_LABEL, &[lbl]);
+        sw.emit(OP_GROUP_NON_UNIFORM_QUAD_SWAP, &[t_u32, res, c_scope, c_v]);
+        sw.emit(OP_RETURN, &[]);
+        sw.emit(OP_FUNCTION_END, &[]);
+        let mut out = vec![SPIRV_MAGIC, 0x0001_0600, 0, sw.next_id, 0];
+        out.extend_from_slice(&sw.words);
+        assert!(validate_spirv(&out)
+            .unwrap_err()
+            .message()
+            .contains("requires at least 5 operands"));
     }
 }

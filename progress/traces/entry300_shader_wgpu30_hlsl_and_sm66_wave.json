@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "entry": 300,
+  "title": "Fix wgpu 30 / egui HLSL X3004 r_tex_color resource parameter/alias lowering, harden DXIL SM 6.5/6.6 quad/wave f16 and ConstOffset lowering, and tighten SPIR-V validator",
+  "branch": "entry300-shader-wgpu30-hlsl-and-sm66-wave",
+  "base_commit": "206a870",
+  "scope": "crates/al-shader and progress/traces/entry300_shader_wgpu30_hlsl_and_sm66_wave.json only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "hlsl_wgpu30_egui_resource_params_and_aliases": {
+      "files": [
+        "crates/al-shader/src/hlsl/ast.rs",
+        "crates/al-shader/src/hlsl/lower.rs",
+        "crates/al-shader/src/hlsl/intrinsics.rs",
+        "crates/al-shader/src/hlsl/mod.rs"
+      ],
+      "details": [
+        "Added Ty::is_handle_resource for texture, sampler, and buffer resource handle types",
+        "Added lexical resource_scopes tracking in Lowerer (lookup_resource and insert_resource_alias) kept in lockstep with push_scope/pop_scope",
+        "Updated eval_user_call to bind resource arguments (such as Texture2D<float4> r_tex_color and SamplerState r_tex_sampler passed to NagaDimensions2D or texture helper functions) as canonical resource aliases instead of falling into eval_expr and failing with X3004",
+        "Preserved existing dynamic sampler local/heap behavior (SamplerState nagaSamplerHeap[...] and static const SamplerState) by checking lookup_var before lookup_resource",
+        "Updated local Stmt::VarDecl and reachable static_globals lowering to support direct handle-resource aliases (such as static const Texture2D<float4> r_tex_alias = r_tex_color)",
+        "Updated eval_member, eval_index, resolve_lvalue, resolve_resource_by_expr, and resolve_sampler_by_expr to resolve via lookup_resource and insert only canonical resource names into used_resources",
+        "Returned X3000 instead of X3004 when a non-resource expression is passed to a non-sampler resource parameter"
+      ]
+    },
+    "dxil_sm66_quad_wave_and_const_offsets": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/dxil_tests.rs"
+      ],
+      "details": [
+        "Audited SM 6.0-6.6 QuadReadLaneAt (OpGroupNonUniformQuadBroadcast), QuadOp Horizontal/Vertical/Diagonal (OpGroupNonUniformQuadSwap), WaveActiveAllEqual (OpGroupNonUniformAllEqual), WaveMatch (OpGroupNonUniformBroadcastFirst + Ballot loop), WaveMultiPrefixBitCount, WaveMultiPrefixSum/Product, TextureGatherCmp, and SampleCmpLevelZero with signed ConstOffset",
+        "Fixed DXOP_WAVE_MULTI_PREFIX_OP to treat f16 (Half) as floating-point so WaveMultiPrefixSum/Product on half values promote via OpFConvert to f32 and accumulate with OpFAdd/OpFMul instead of integer ops",
+        "Added ensure_f16_type and ensure_u16_type helpers and updated bitcast_to to lazily emit native 16-bit integer/float types instead of falling back to 32-bit t_u32/t_f32 and emitting illegal cross-width OpBitcast (caught when WaveMatch lowered f16 in a module without Integer(16))",
+        "Confirmed TextureGatherCmp and SampleCmpLevelZero preserve signed negative/positive constant integer texel offsets (ConstOffset) in exact SPIR-V image operand bit order"
+      ]
+    },
+    "spirv_validator_hardening": {
+      "file": "crates/al-shader/src/spirv.rs",
+      "details": [
+        "Tracked constant result IDs across OpConstant, OpConstantComposite, OpConstantNull, OpSpecConstant, and OpSpecConstantComposite",
+        "Validated ImageOperands word counts in bit order (Bias, Lod, Grad, ConstOffset, Offset) on OpImageSampleImplicitLod, OpImageSampleExplicitLod, OpImageSampleDrefImplicitLod, OpImageSampleDrefExplicitLod, OpImageGather, and OpImageDrefGather, enforcing that ConstOffset is a constant integer scalar or ivec2/ivec3",
+        "Validated minimum operand counts for GroupNonUniform vote, ballot, and quad instructions"
+      ]
+    }
+  },
+  "bugs_found_and_fixed": [
+    "hlsl/lower.rs and hlsl/intrinsics.rs: passing Texture2D/SamplerState/buffer handles (such as Naga-generated NagaDimensions2D(r_tex_color) in wgpu 30 / egui fragment shaders) into helper functions or static/local aliases hit ExprKind::Ident and failed with X3004 undeclared identifier",
+    "dxil.rs: DXOP_WAVE_MULTI_PREFIX_OP only checked spv_ty == t_f32, treating f16 Sum/Product values as raw integers",
+    "dxil.rs: bitcast_to fell back to t_u32/t_f32 when t_u16/t_f16 was not yet declared, emitting illegal cross-width OpBitcast (1x16 -> 1x32 bits) on f16 WaveMatch",
+    "spirv.rs: validate_spirv did not enforce ImageOperands ConstOffset constant/integer checks or minimum operand counts on GroupNonUniform vote/ballot/quad opcodes"
+  ],
+  "new_tests": [
+    "hlsl::tests::entry300_wgpu30_egui_naga_hlsl_resource_params_and_aliases_compile",
+    "dxil::tests::entry300_dxil_quad_wave_match_and_multi_prefix_f16_sum_product",
+    "dxil::tests::entry300_dxil_gather_cmp_and_sample_cmp_lz_const_offsets",
+    "spirv::tests::entry300_validate_spirv_checks_const_offset_and_subgroup_arity"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "fmt_check": "PASS",
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 240,
+      "fuzz_integration_tests_passed": 10,
+      "unit_wall_seconds": 0.03,
+      "fuzz_wall_seconds": 0.89,
+      "spirv_val": "not installed in WSL environment; validated with hardened validate_spirv"
+    },
+    "xtask_policy": "PASS (670 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}
