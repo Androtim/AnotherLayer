@@ -284,6 +284,7 @@ const GLSL_F_MAX: u32 = 40;
 const GLSL_U_MAX: u32 = 41;
 const GLSL_S_MAX: u32 = 42;
 const GLSL_F_CLAMP: u32 = 43;
+const GLSL_F_MIX: u32 = 46;
 const GLSL_FMA: u32 = 50;
 const GLSL_PACK_HALF_2X16: u32 = 58;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
@@ -2321,23 +2322,29 @@ fn prune_unreachable_blocks(f: &mut SpvFunction) {
         }
     }
 
-    let reachable_labels: BTreeSet<u32> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| reachable[*i])
-        .map(|(_, b)| b.label_id)
-        .collect();
+    // Build exact incoming predecessor sets from reachable blocks so stale OpPhi edges
+    // left behind by folded OpBranchConditional terminators are removed even when the
+    // untaken target remains reachable through another path.
+    let mut actual_preds: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+    for (i, b) in f.blocks.iter().enumerate() {
+        if !reachable[i] {
+            continue;
+        }
+        for s_lbl in b.successors() {
+            actual_preds.entry(s_lbl).or_default().insert(b.label_id);
+        }
+    }
 
     let mut kept = Vec::with_capacity(f.blocks.len());
     for (i, mut b) in f.blocks.drain(..).enumerate() {
         if reachable[i] {
-            // Filter OpPhi incoming edges to reachable predecessors only.
+            // Filter OpPhi incoming edges to actual reachable CFG predecessors only.
+            let preds = actual_preds.get(&b.label_id);
             for phi in &mut b.phis {
                 let mut new_ops = vec![phi.ops[0], phi.ops[1]];
                 let mut k = 2usize;
                 while k + 1 < phi.ops.len() {
-                    if reachable_labels.contains(&phi.ops[k + 1]) {
+                    if preds.is_some_and(|p| p.contains(&phi.ops[k + 1])) {
                         new_ops.push(phi.ops[k]);
                         new_ops.push(phi.ops[k + 1]);
                     }
@@ -3326,6 +3333,7 @@ fn canonicalize_gvn_key(op: u16, ty: u32, ops: &[u32], glsl_ext_id: Option<u32>)
                     | GLSL_U_MAX
                     | GLSL_S_MAX
                     | GLSL_F_CLAMP
+                    | GLSL_F_MIX
                     | GLSL_FMA
                     | GLSL_PACK_HALF_2X16
                     | GLSL_UNPACK_HALF_2X16
@@ -3718,6 +3726,282 @@ fn peephole_and_gvn_pass(
                         *changed = true;
                     } else if let Some(DefPattern::FAbs) = defs.get(&src) {
                         replaced_with = Some(src);
+                    } else if tbl.is_32bit_float_scalar(res_ty) {
+                        if let Some(ConstVal::Scalar32 { bits, .. }) = tbl.consts.get(&src) {
+                            if !f32::from_bits(*bits).is_nan() {
+                                replaced_with = Some(tbl.get_or_create_const_32(
+                                    m,
+                                    res_ty,
+                                    *bits & 0x7FFF_FFFF,
+                                ));
+                            }
+                        }
+                    }
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 6
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && matches!(
+                            inst.ops[3],
+                            GLSL_F_MIN
+                                | GLSL_F_MAX
+                                | GLSL_N_MIN
+                                | GLSL_N_MAX
+                                | GLSL_U_MIN
+                                | GLSL_U_MAX
+                                | GLSL_S_MIN
+                                | GLSL_S_MAX
+                        ) =>
+                {
+                    let gop = inst.ops[3];
+                    let a = inst.ops[4];
+                    let b = inst.ops[5];
+                    if a == b {
+                        // Idempotent for all values (including +-0, +-inf, NaN per GLSL.std.450).
+                        replaced_with = Some(a);
+                    } else if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                    ) = (tbl.consts.get(&a).copied(), tbl.consts.get(&b).copied())
+                    {
+                        match gop {
+                            GLSL_F_MIN | GLSL_N_MIN if tbl.is_32bit_float_scalar(res_ty) => {
+                                let fa = f32::from_bits(ba);
+                                let fb = f32::from_bits(bb);
+                                if !fa.is_nan() && !fb.is_nan() {
+                                    if fa < fb {
+                                        replaced_with = Some(a);
+                                    } else if fb < fa {
+                                        replaced_with = Some(b);
+                                    } else if ba == bb {
+                                        replaced_with = Some(a);
+                                    }
+                                }
+                            }
+                            GLSL_F_MAX | GLSL_N_MAX if tbl.is_32bit_float_scalar(res_ty) => {
+                                let fa = f32::from_bits(ba);
+                                let fb = f32::from_bits(bb);
+                                if !fa.is_nan() && !fb.is_nan() {
+                                    if fa > fb {
+                                        replaced_with = Some(a);
+                                    } else if fb > fa {
+                                        replaced_with = Some(b);
+                                    } else if ba == bb {
+                                        replaced_with = Some(a);
+                                    }
+                                }
+                            }
+                            GLSL_U_MIN if tbl.is_32bit_int_scalar(res_ty) => {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, ba.min(bb)));
+                            }
+                            GLSL_U_MAX if tbl.is_32bit_int_scalar(res_ty) => {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, ba.max(bb)));
+                            }
+                            GLSL_S_MIN if tbl.is_32bit_int_scalar(res_ty) => {
+                                let r = (ba as i32).min(bb as i32) as u32;
+                                replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, r));
+                            }
+                            GLSL_S_MAX if tbl.is_32bit_int_scalar(res_ty) => {
+                                let r = (ba as i32).max(bb as i32) as u32;
+                                replaced_with = Some(tbl.get_or_create_const_32(m, res_ty, r));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 7
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && matches!(inst.ops[3], GLSL_F_CLAMP | GLSL_N_CLAMP) =>
+                {
+                    let x = inst.ops[4];
+                    let lo = inst.ops[5];
+                    let hi = inst.ops[6];
+                    if x == lo && x == hi {
+                        replaced_with = Some(x);
+                    } else if tbl.is_32bit_float_scalar(res_ty) {
+                        if let (
+                            Some(ConstVal::Scalar32 { bits: bx, .. }),
+                            Some(ConstVal::Scalar32 { bits: blo, .. }),
+                            Some(ConstVal::Scalar32 { bits: bhi, .. }),
+                        ) = (
+                            tbl.consts.get(&x).copied(),
+                            tbl.consts.get(&lo).copied(),
+                            tbl.consts.get(&hi).copied(),
+                        ) {
+                            let fx = f32::from_bits(bx);
+                            let flo = f32::from_bits(blo);
+                            let fhi = f32::from_bits(bhi);
+                            let zero_ambig = (flo == 0.0 && fhi == 0.0 && blo != bhi)
+                                || (fx == 0.0 && flo == 0.0 && bx != blo)
+                                || (fx == 0.0 && fhi == 0.0 && bx != bhi);
+                            if !fx.is_nan()
+                                && !flo.is_nan()
+                                && !fhi.is_nan()
+                                && flo <= fhi
+                                && !zero_ambig
+                            {
+                                let out_bits = if fx < flo {
+                                    blo
+                                } else if fx > fhi {
+                                    bhi
+                                } else {
+                                    bx
+                                };
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, out_bits));
+                            }
+                        }
+                    }
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 7
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && inst.ops[3] == GLSL_F_MIX
+                        && tbl.is_32bit_float_scalar(res_ty) =>
+                {
+                    let x = inst.ops[4];
+                    let y = inst.ops[5];
+                    let a = inst.ops[6];
+                    let non_neg_zero =
+                        |id: u32, tbl: &ModuleTables, defs: &HashMap<u32, DefPattern>| -> bool {
+                            matches!(
+                                tbl.consts.get(&id),
+                                Some(ConstVal::Scalar32 { bits, .. }) if *bits != 0x8000_0000
+                            ) || matches!(defs.get(&id), Some(DefPattern::FAbs))
+                        };
+                    if let Some(ConstVal::Scalar32 { bits: ba, .. }) = tbl.consts.get(&a).copied() {
+                        let (a_pos_z, a_neg_z) = is_f32_zero_bits(ba);
+                        if a_pos_z || a_neg_z {
+                            if let Some(ConstVal::Scalar32 { bits: by, .. }) =
+                                tbl.consts.get(&y).copied()
+                            {
+                                if let Some(fy) = is_finite_non_nan_f32(by) {
+                                    let prod_is_neg_z = ((by ^ ba) & 0x8000_0000) != 0;
+                                    if let Some(ConstVal::Scalar32 { bits: bx, .. }) =
+                                        tbl.consts.get(&x).copied()
+                                    {
+                                        if let Some(fx) = is_finite_non_nan_f32(bx) {
+                                            let r = fx * (1.0_f32 - f32::from_bits(ba))
+                                                + fy * f32::from_bits(ba);
+                                            if r.is_finite() {
+                                                replaced_with = Some(tbl.get_or_create_const_32(
+                                                    m,
+                                                    res_ty,
+                                                    r.to_bits(),
+                                                ));
+                                            }
+                                        }
+                                    } else if prod_is_neg_z || non_neg_zero(x, tbl, defs) {
+                                        // x * 1.0 + (-0.0) == x bit-for-bit for all IEEE-754 x.
+                                        replaced_with = Some(x);
+                                    }
+                                }
+                            }
+                        } else if ba == 0x3F80_0000 {
+                            if let Some(ConstVal::Scalar32 { bits: bx, .. }) =
+                                tbl.consts.get(&x).copied()
+                            {
+                                if let Some(fx) = is_finite_non_nan_f32(bx) {
+                                    let prod_is_neg_z = (bx & 0x8000_0000) != 0;
+                                    if let Some(ConstVal::Scalar32 { bits: by, .. }) =
+                                        tbl.consts.get(&y).copied()
+                                    {
+                                        if let Some(fy) = is_finite_non_nan_f32(by) {
+                                            let r = fx * 0.0_f32 + fy * 1.0_f32;
+                                            if r.is_finite() {
+                                                replaced_with = Some(tbl.get_or_create_const_32(
+                                                    m,
+                                                    res_ty,
+                                                    r.to_bits(),
+                                                ));
+                                            }
+                                        }
+                                    } else if prod_is_neg_z || non_neg_zero(y, tbl, defs) {
+                                        // (-0.0) + y * 1.0 == y bit-for-bit for all IEEE-754 y.
+                                        replaced_with = Some(y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OP_EXT_INST
+                    if inst.ops.len() == 7
+                        && Some(inst.ops[2]) == tbl.glsl_ext_id
+                        && inst.ops[3] == GLSL_FMA
+                        && tbl.is_32bit_float_scalar(res_ty) =>
+                {
+                    let a = inst.ops[4];
+                    let b = inst.ops[5];
+                    let c = inst.ops[6];
+                    let ca = tbl.consts.get(&a).copied();
+                    let cb = tbl.consts.get(&b).copied();
+                    let cc = tbl.consts.get(&c).copied();
+                    let non_neg_zero =
+                        |id: u32, tbl: &ModuleTables, defs: &HashMap<u32, DefPattern>| -> bool {
+                            matches!(
+                                tbl.consts.get(&id),
+                                Some(ConstVal::Scalar32 { bits, .. }) if *bits != 0x8000_0000
+                            ) || matches!(defs.get(&id), Some(DefPattern::FAbs))
+                        };
+                    if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                        Some(ConstVal::Scalar32 { bits: bc, .. }),
+                    ) = (ca, cb, cc)
+                    {
+                        if let (Some(fa), Some(fb), Some(fc)) = (
+                            is_finite_non_nan_f32(ba),
+                            is_finite_non_nan_f32(bb),
+                            is_finite_non_nan_f32(bc),
+                        ) {
+                            let r = fa.mul_add(fb, fc);
+                            if r.is_finite() {
+                                replaced_with =
+                                    Some(tbl.get_or_create_const_32(m, res_ty, r.to_bits()));
+                            }
+                        }
+                    } else if let (
+                        Some(ConstVal::Scalar32 { bits: ba, .. }),
+                        Some(ConstVal::Scalar32 { bits: bb, .. }),
+                    ) = (ca, cb)
+                    {
+                        let (az_p, az_n) = is_f32_zero_bits(ba);
+                        let (bz_p, bz_n) = is_f32_zero_bits(bb);
+                        if (az_p || az_n || bz_p || bz_n)
+                            && is_finite_non_nan_f32(ba).is_some()
+                            && is_finite_non_nan_f32(bb).is_some()
+                        {
+                            let prod_is_neg_z = ((ba ^ bb) & 0x8000_0000) != 0;
+                            if prod_is_neg_z || non_neg_zero(c, tbl, defs) {
+                                replaced_with = Some(c);
+                            }
+                        }
+                    } else if matches!(
+                        cb,
+                        Some(ConstVal::Scalar32 {
+                            bits: 0x3F80_0000,
+                            ..
+                        })
+                    ) {
+                        // fma(x, 1.0, z) is bit-exact with x + z for all IEEE-754 inputs.
+                        inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, a, c]);
+                        *changed = true;
+                        stats.strength_reductions += 1;
+                    } else if matches!(
+                        ca,
+                        Some(ConstVal::Scalar32 {
+                            bits: 0x3F80_0000,
+                            ..
+                        })
+                    ) {
+                        // fma(1.0, y, z) is bit-exact with y + z for all IEEE-754 inputs.
+                        inst = SpvInst::new(OP_F_ADD, vec![res_ty, res_id, b, c]);
+                        *changed = true;
+                        stats.strength_reductions += 1;
                     }
                 }
                 OP_COMPOSITE_EXTRACT if inst.ops.len() == 4 => {
@@ -4740,15 +5024,28 @@ fn peephole_and_gvn_pass(
         }
         b.term.visit_used_ids_mut(|id| *id = resolve(*id, remap));
 
-        // Fold constant OpBranchConditional.
+        // Fold constant-condition or identical-target OpBranchConditional.
         if b.term.op == OP_BRANCH_CONDITIONAL && b.term.ops.len() >= 3 {
-            if let Some(ConstVal::Bool(cond_val)) = tbl.consts.get(&b.term.ops[0]) {
-                let target = if *cond_val {
-                    b.term.ops[1]
-                } else {
-                    b.term.ops[2]
+            let t_lbl = b.term.ops[1];
+            let f_lbl = b.term.ops[2];
+            let folded_target = if t_lbl == f_lbl {
+                Some(t_lbl)
+            } else if let Some(ConstVal::Bool(cond_val)) = tbl.consts.get(&b.term.ops[0]) {
+                Some(if *cond_val { t_lbl } else { f_lbl })
+            } else {
+                None
+            };
+            if let Some(target) = folded_target {
+                let drop_merge = match &b.merge {
+                    Some(m_inst) if m_inst.op == OP_SELECTION_MERGE => true,
+                    Some(m_inst) if m_inst.op == OP_LOOP_MERGE => {
+                        m_inst.ops.first().copied() == Some(target)
+                    }
+                    _ => false,
                 };
-                b.merge = None;
+                if drop_merge {
+                    b.merge = None;
+                }
                 b.term = SpvInst::new(OP_BRANCH, vec![target]);
                 *changed = true;
             }
@@ -7603,6 +7900,461 @@ mod tests {
             "expected net reduction across 40 fuzz DAGs: {total_before} -> {total_after}"
         );
     }
+
+    #[test]
+    fn entry327_glsl_idempotent_const_fmix_fma_ieee754_safe() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        let glsl = spv.alloc();
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[glsl, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let main_fn = spv.alloc();
+        let in_f = spv.alloc();
+        let in_i = spv.alloc();
+        let in_u = spv.alloc();
+        let in_f2 = spv.alloc();
+        let out_f = spv.alloc();
+        let out_i = spv.alloc();
+        let out_u = spv.alloc();
+        let out_dyn = spv.alloc();
+        spv.push(
+            OP_ENTRY_POINT,
+            &[
+                4,
+                main_fn,
+                0x6E69_616D,
+                0,
+                in_f,
+                in_i,
+                in_u,
+                in_f2,
+                out_f,
+                out_i,
+                out_u,
+                out_dyn,
+            ],
+        );
+        spv.push(OP_EXECUTION_MODE, &[main_fn, 7]);
+        spv.push(OP_DECORATE, &[in_f, 30, 0]);
+        spv.push(OP_DECORATE, &[in_i, 30, 1]);
+        spv.push(OP_DECORATE, &[in_u, 30, 2]);
+        spv.push(OP_DECORATE, &[in_f2, 30, 3]);
+        spv.push(OP_DECORATE, &[out_f, 30, 0]);
+        spv.push(OP_DECORATE, &[out_i, 30, 1]);
+        spv.push(OP_DECORATE, &[out_u, 30, 2]);
+        spv.push(OP_DECORATE, &[out_dyn, 30, 3]);
+
+        let t_void = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_i32 = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_fn = spv.alloc();
+        let p_in_f = spv.alloc();
+        let p_in_i = spv.alloc();
+        let p_in_u = spv.alloc();
+        let p_out_f = spv.alloc();
+        let p_out_i = spv.alloc();
+        let p_out_u = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_INT, &[t_i32, 32, 1]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[p_in_f, 1, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[p_in_i, 1, t_i32]);
+        spv.push(OP_TYPE_POINTER, &[p_in_u, 1, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[p_out_f, 3, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[p_out_i, 3, t_i32]);
+        spv.push(OP_TYPE_POINTER, &[p_out_u, 3, t_u32]);
+
+        let c_p0 = spv.alloc();
+        let c_p1 = spv.alloc();
+        let c_m1 = spv.alloc();
+        let c_m2 = spv.alloc();
+        let c_2 = spv.alloc();
+        let c_3 = spv.alloc();
+        let c_4 = spv.alloc();
+        let c_m35 = spv.alloc();
+        let c_nan = spv.alloc();
+        spv.push(OP_CONSTANT, &[t_f32, c_p0, 0.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_p1, 1.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_m1, (-1.0f32).to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_m2, (-2.0f32).to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_2, 2.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_3, 3.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_4, 4.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_m35, (-3.5f32).to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_nan, 0x7FC0_0000]);
+
+        spv.push(OP_VARIABLE, &[p_in_f, in_f, 1]);
+        spv.push(OP_VARIABLE, &[p_in_i, in_i, 1]);
+        spv.push(OP_VARIABLE, &[p_in_u, in_u, 1]);
+        spv.push(OP_VARIABLE, &[p_in_f, in_f2, 1]);
+        spv.push(OP_VARIABLE, &[p_out_f, out_f, 3]);
+        spv.push(OP_VARIABLE, &[p_out_i, out_i, 3]);
+        spv.push(OP_VARIABLE, &[p_out_u, out_u, 3]);
+        spv.push(OP_VARIABLE, &[p_out_f, out_dyn, 3]);
+
+        spv.push(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
+        let l0 = spv.alloc();
+        spv.push(OP_LABEL, &[l0]);
+        let x = spv.alloc();
+        let y = spv.alloc();
+        let si = spv.alloc();
+        let ui = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, x, in_f]);
+        spv.push(OP_LOAD, &[t_f32, y, in_f2]);
+        spv.push(OP_LOAD, &[t_i32, si, in_i]);
+        spv.push(OP_LOAD, &[t_u32, ui, in_u]);
+
+        // Idempotent GLSL folds: all must vanish completely.
+        let r_fmin = spv.alloc();
+        let r_fmax = spv.alloc();
+        let r_abs1 = spv.alloc();
+        let r_abs2 = spv.alloc();
+        let r_cl = spv.alloc();
+        let r_smin = spv.alloc();
+        let r_smax = spv.alloc();
+        let r_umin = spv.alloc();
+        let r_umax = spv.alloc();
+        spv.push(OP_EXT_INST, &[t_f32, r_fmin, glsl, GLSL_F_MIN, x, x]);
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, r_fmax, glsl, GLSL_F_MAX, r_fmin, r_fmin],
+        );
+        spv.push(OP_EXT_INST, &[t_f32, r_abs1, glsl, GLSL_F_ABS, r_fmax]);
+        spv.push(OP_EXT_INST, &[t_f32, r_abs2, glsl, GLSL_F_ABS, r_abs1]);
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, r_cl, glsl, GLSL_F_CLAMP, r_abs2, r_abs2, r_abs2],
+        );
+        spv.push(OP_EXT_INST, &[t_i32, r_smin, glsl, GLSL_S_MIN, si, si]);
+        spv.push(
+            OP_EXT_INST,
+            &[t_i32, r_smax, glsl, GLSL_S_MAX, r_smin, r_smin],
+        );
+        spv.push(OP_EXT_INST, &[t_u32, r_umin, glsl, GLSL_U_MIN, ui, ui]);
+        spv.push(
+            OP_EXT_INST,
+            &[t_u32, r_umax, glsl, GLSL_U_MAX, r_umin, r_umin],
+        );
+
+        // Constant folds: FAbs(-3.5), FClamp(4.0, 1.0, 3.0), Fma(2.0, 3.0, 4.0)
+        let c_abs = spv.alloc();
+        let c_cl = spv.alloc();
+        let c_fma = spv.alloc();
+        spv.push(OP_EXT_INST, &[t_f32, c_abs, glsl, GLSL_F_ABS, c_m35]);
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, c_cl, glsl, GLSL_F_CLAMP, c_4, c_p1, c_3],
+        );
+        spv.push(OP_EXT_INST, &[t_f32, c_fma, glsl, GLSL_FMA, c_2, c_3, c_4]);
+
+        // Safe FMix folds (MUST fold):
+        //   FMix(x, -1.0, +0.0) -> x
+        //   FMix(FAbs(x), +1.0, +0.0) -> FAbs(x)
+        //   FMix(-1.0, y, 1.0) -> y
+        let m_safe1 = spv.alloc();
+        let m_safe2 = spv.alloc();
+        let m_safe3 = spv.alloc();
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, m_safe1, glsl, GLSL_F_MIX, x, c_m1, c_p0],
+        );
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, m_safe2, glsl, GLSL_F_MIX, r_abs2, c_p1, c_p0],
+        );
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, m_safe3, glsl, GLSL_F_MIX, c_m1, y, c_p1],
+        );
+
+        // Safe Fma folds (MUST fold / lower to OpFAdd):
+        //   Fma(0.0, -2.0, x) -> x
+        //   Fma(x, 1.0, y) -> OpFAdd(x, y)
+        let f_safe0 = spv.alloc();
+        let f_safe1 = spv.alloc();
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, f_safe0, glsl, GLSL_FMA, c_p0, c_m2, x],
+        );
+        spv.push(OP_EXT_INST, &[t_f32, f_safe1, glsl, GLSL_FMA, x, c_p1, y]);
+
+        // Unsafe FMix & Fma cases (MUST NOT fold!):
+        //   FMix(x, +1.0, +0.0) - could flip -0.0 to +0.0
+        //   FMix(x, NaN, +0.0) - NaN * 0.0 is NaN
+        //   Fma(0.0, y_dyn, x) - y_dyn could be Inf/NaN
+        let m_unsafe1 = spv.alloc();
+        let m_unsafe2 = spv.alloc();
+        let f_unsafe = spv.alloc();
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, m_unsafe1, glsl, GLSL_F_MIX, x, c_p1, c_p0],
+        );
+        spv.push(
+            OP_EXT_INST,
+            &[t_f32, m_unsafe2, glsl, GLSL_F_MIX, x, c_nan, c_p0],
+        );
+        spv.push(OP_EXT_INST, &[t_f32, f_unsafe, glsl, GLSL_FMA, c_p0, y, x]);
+
+        let s1 = spv.alloc();
+        let s2 = spv.alloc();
+        let s3 = spv.alloc();
+        let s4 = spv.alloc();
+        let s5 = spv.alloc();
+        let s6 = spv.alloc();
+        let s7 = spv.alloc();
+        let s8 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, s1, r_cl, c_abs]);
+        spv.push(OP_F_ADD, &[t_f32, s2, s1, c_cl]);
+        spv.push(OP_F_ADD, &[t_f32, s3, s2, c_fma]);
+        spv.push(OP_F_ADD, &[t_f32, s4, s3, m_safe1]);
+        spv.push(OP_F_ADD, &[t_f32, s5, s4, m_safe2]);
+        spv.push(OP_F_ADD, &[t_f32, s6, s5, m_safe3]);
+        spv.push(OP_F_ADD, &[t_f32, s7, s6, f_safe0]);
+        spv.push(OP_F_ADD, &[t_f32, s8, s7, f_safe1]);
+        spv.push(OP_STORE, &[out_f, s8]);
+        spv.push(OP_STORE, &[out_i, r_smax]);
+        spv.push(OP_STORE, &[out_u, r_umax]);
+
+        let u1 = spv.alloc();
+        let u2 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, u1, m_unsafe1, m_unsafe2]);
+        spv.push(OP_F_ADD, &[t_f32, u2, u1, f_unsafe]);
+        spv.push(OP_STORE, &[out_dyn, u2]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let raw = spv.finish();
+        let (opt, stats) = optimize_spirv_with_stats(raw).expect("optimize entry327 GLSL");
+        validate_spirv(&opt).expect("validate entry327 GLSL SPIR-V");
+        let parsed = SpvModule::parse(&opt).expect("parse optimized module");
+        let glsl_id = parsed.ext_imports[0].ops[0];
+        let mut ext_counts: HashMap<u32, usize> = HashMap::new();
+        for inst in &parsed.functions[0].blocks[0].insts {
+            if inst.op == OP_EXT_INST && inst.ops[2] == glsl_id {
+                *ext_counts.entry(inst.ops[3]).or_default() += 1;
+            }
+        }
+        assert_eq!(
+            ext_counts.get(&GLSL_F_ABS).copied().unwrap_or(0),
+            1,
+            "only single FAbs(x) must remain"
+        );
+        assert_eq!(ext_counts.get(&GLSL_F_MIN).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_F_MAX).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_S_MIN).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_S_MAX).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_U_MIN).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_U_MAX).copied().unwrap_or(0), 0);
+        assert_eq!(ext_counts.get(&GLSL_F_CLAMP).copied().unwrap_or(0), 0);
+        assert_eq!(
+            ext_counts.get(&GLSL_F_MIX).copied().unwrap_or(0),
+            2,
+            "only the 2 IEEE-unsafe FMix ops remain"
+        );
+        assert_eq!(
+            ext_counts.get(&GLSL_FMA).copied().unwrap_or(0),
+            1,
+            "only the 1 IEEE-unsafe Fma remains"
+        );
+        assert!(stats.peephole_folds >= 15);
+        assert!(stats.strength_reductions >= 1);
+    }
+
+    #[test]
+    fn entry327_cfg_const_branch_phi_cleanup_and_loop_header_safety() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let main_fn = spv.alloc();
+        let in_b = spv.alloc();
+        let out_f = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[4, main_fn, 0x6E69_616D, 0, in_b, out_f]);
+        spv.push(OP_EXECUTION_MODE, &[main_fn, 7]);
+        spv.push(OP_DECORATE, &[in_b, 30, 0]);
+        spv.push(OP_DECORATE, &[out_f, 30, 0]);
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_fn = spv.alloc();
+        let p_in_u = spv.alloc();
+        let p_out_f = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[p_in_u, 1, t_u32]);
+        spv.push(OP_TYPE_POINTER, &[p_out_f, 3, t_f32]);
+
+        let c_true = spv.alloc();
+        let c_false = spv.alloc();
+        let c_0u = spv.alloc();
+        let c_1f = spv.alloc();
+        let c_2f = spv.alloc();
+        let c_3f = spv.alloc();
+        spv.push(OP_CONSTANT_TRUE, &[t_bool, c_true]);
+        spv.push(OP_CONSTANT_FALSE, &[t_bool, c_false]);
+        spv.push(OP_CONSTANT, &[t_u32, c_0u, 0]);
+        spv.push(OP_CONSTANT, &[t_f32, c_1f, 1.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_2f, 2.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_3f, 3.0f32.to_bits()]);
+        spv.push(OP_VARIABLE, &[p_in_u, in_b, 1]);
+        spv.push(OP_VARIABLE, &[p_out_f, out_f, 3]);
+
+        spv.push(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
+        let l_entry = spv.alloc();
+        let l_const = spv.alloc();
+        let l_taken = spv.alloc();
+        let l_shared = spv.alloc();
+        let l_merge = spv.alloc();
+        let l_dead = spv.alloc();
+
+        spv.push(OP_LABEL, &[l_entry]);
+        let iv = spv.alloc();
+        let cond = spv.alloc();
+        spv.push(OP_LOAD, &[t_u32, iv, in_b]);
+        spv.push(OP_I_NOT_EQUAL, &[t_bool, cond, iv, c_0u]);
+        spv.push(OP_SELECTION_MERGE, &[l_merge, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_const, l_shared]);
+
+        spv.push(OP_LABEL, &[l_const]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[c_true, l_taken, l_shared]);
+
+        spv.push(OP_LABEL, &[l_taken]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[cond, l_merge, l_merge]);
+
+        spv.push(OP_LABEL, &[l_shared]);
+        let phi_shared = spv.alloc();
+        spv.push(OP_PHI, &[t_f32, phi_shared, c_1f, l_entry, c_2f, l_const]);
+        spv.push(OP_BRANCH, &[l_merge]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        let phi_m = spv.alloc();
+        spv.push(OP_PHI, &[t_f32, phi_m, c_3f, l_taken, phi_shared, l_shared]);
+        spv.push(OP_STORE, &[out_f, phi_m]);
+        spv.push(OP_RETURN, &[]);
+
+        spv.push(OP_LABEL, &[l_dead]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let raw = spv.finish();
+        let (opt, _) = optimize_spirv_with_stats(raw).expect("optimize CFG shared target");
+        validate_spirv(&opt).expect("validate CFG shared target SPIR-V");
+        let parsed = SpvModule::parse(&opt).expect("parse CFG module");
+        let f = &parsed.functions[0];
+        assert_eq!(
+            f.blocks.len(),
+            5,
+            "dead block must be pruned (entry, const, taken, shared, merge)"
+        );
+        let b_const = &f.blocks[1];
+        let b_taken = &f.blocks[2];
+        let b_shared = &f.blocks[3];
+        let b_merge = &f.blocks[4];
+        assert_eq!(
+            b_const.term.op, OP_BRANCH,
+            "const branch must fold to OpBranch"
+        );
+        assert_eq!(
+            b_const.term.ops[0], b_taken.label_id,
+            "const true must target b_taken"
+        );
+        assert_eq!(
+            b_taken.term.op, OP_BRANCH,
+            "identical-target branch must fold to OpBranch"
+        );
+        assert_eq!(
+            b_taken.term.ops[0], b_merge.label_id,
+            "identical-target must target b_merge"
+        );
+        assert!(
+            b_shared.phis.is_empty(),
+            "stale OpPhi edge from b_const must be stripped and single-edge phi simplified"
+        );
+        assert_eq!(
+            b_merge.phis.len(),
+            1,
+            "merge phi from b_taken and b_shared must stay valid"
+        );
+    }
+
+    #[test]
+    fn entry327_cfg_constant_false_loop_header_drops_merge_and_prunes_body() {
+        let mut spv = TestSpv::new();
+        spv.push(OP_CAPABILITY, &[1]); // Shader
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        let main_fn = spv.alloc();
+        let out_f = spv.alloc();
+        spv.push(OP_ENTRY_POINT, &[4, main_fn, 0x6E69_616D, 0, out_f]);
+        spv.push(OP_EXECUTION_MODE, &[main_fn, 7]);
+        spv.push(OP_DECORATE, &[out_f, 30, 0]);
+
+        let t_void = spv.alloc();
+        let t_bool = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_fn = spv.alloc();
+        let p_out_f = spv.alloc();
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_BOOL, &[t_bool]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_POINTER, &[p_out_f, 3, t_f32]);
+
+        let c_false = spv.alloc();
+        let c_1f = spv.alloc();
+        spv.push(OP_CONSTANT_FALSE, &[t_bool, c_false]);
+        spv.push(OP_CONSTANT, &[t_f32, c_1f, 1.0f32.to_bits()]);
+        spv.push(OP_VARIABLE, &[p_out_f, out_f, 3]);
+
+        spv.push(OP_FUNCTION, &[t_void, main_fn, 0, t_fn]);
+        let l_entry = spv.alloc();
+        let l_hdr = spv.alloc();
+        let l_body = spv.alloc();
+        let l_cont = spv.alloc();
+        let l_merge = spv.alloc();
+
+        spv.push(OP_LABEL, &[l_entry]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_hdr]);
+        spv.push(OP_LOOP_MERGE, &[l_merge, l_cont, 0]);
+        spv.push(OP_BRANCH_CONDITIONAL, &[c_false, l_body, l_merge]);
+
+        spv.push(OP_LABEL, &[l_body]);
+        spv.push(OP_BRANCH, &[l_cont]);
+
+        spv.push(OP_LABEL, &[l_cont]);
+        spv.push(OP_BRANCH, &[l_hdr]);
+
+        spv.push(OP_LABEL, &[l_merge]);
+        spv.push(OP_STORE, &[out_f, c_1f]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let raw = spv.finish();
+        let (opt, _) = optimize_spirv_with_stats(raw).expect("optimize dead loop");
+        validate_spirv(&opt).expect("validate dead loop SPIR-V");
+        let parsed = SpvModule::parse(&opt).expect("parse dead loop module");
+        let f = &parsed.functions[0];
+        assert_eq!(
+            f.blocks.len(),
+            3,
+            "dead loop body and continue block must be pruned"
+        );
+        assert!(
+            f.blocks.iter().all(|b| b.merge.is_none()),
+            "dead OpLoopMerge must be dropped"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8073,6 +8825,7 @@ mod spv16_spec_audit_tests {
         assert_eq!(GLSL_U_MAX, 41, "GLSL.std.450::UMax");
         assert_eq!(GLSL_S_MAX, 42, "GLSL.std.450::SMax");
         assert_eq!(GLSL_F_CLAMP, 43, "GLSL.std.450::FClamp");
+        assert_eq!(GLSL_F_MIX, 46, "GLSL.std.450::FMix");
         assert_eq!(GLSL_FMA, 50, "GLSL.std.450::Fma");
         assert_eq!(GLSL_PACK_HALF_2X16, 58, "GLSL.std.450::PackHalf2x16");
         assert_eq!(GLSL_UNPACK_HALF_2X16, 62, "GLSL.std.450::UnpackHalf2x16");

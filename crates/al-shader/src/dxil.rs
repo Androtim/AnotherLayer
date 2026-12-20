@@ -6270,6 +6270,19 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
+    /// Maps an LLVM type to SPIR-V while lazily declaring 16-bit and 64-bit scalar types.
+    fn ensure_llvm_ty_to_spv(&mut self, llvm_ty: usize) -> u32 {
+        match self.module.types.get(llvm_ty) {
+            Some(LlvmType::Half) => self.ensure_f16_type(),
+            Some(LlvmType::Integer(16)) => {
+                let _ = self.ensure_u16_type();
+                self.t_i16.unwrap()
+            }
+            Some(LlvmType::Integer(64)) => self.ensure_i64_type(),
+            _ => self.llvm_ty_to_spv(llvm_ty),
+        }
+    }
+
     fn bitcast_to(&mut self, dst_ty: u32, id: u32, cur_ty: u32) -> u32 {
         if dst_ty == cur_ty {
             return id;
@@ -10428,6 +10441,51 @@ impl<'a> DxilSpirvCtx<'a> {
         }
     }
 
+    fn buffer_byte_offset(&mut self, is_raw: bool, stride_words: u32, idx: u32, off: u32) -> u32 {
+        if is_raw {
+            idx
+        } else {
+            let stride_bytes = self.const_u32(stride_words.max(1).saturating_mul(4));
+            let mul = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_I_MUL,
+                &[self.t_u32, mul, idx, stride_bytes],
+            );
+            let sum = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_I_ADD, &[self.t_u32, sum, mul, off]);
+            sum
+        }
+    }
+
+    fn emit_buf_ptr_u32(
+        &mut self,
+        ptr_u32: u32,
+        buf_var: u32,
+        heap_idx: Option<(u32, bool)>,
+        c0: u32,
+        word_idx: u32,
+    ) -> u32 {
+        let ptr = self.spv.alloc();
+        if let Some((h_u, non_uniform)) = heap_idx {
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
+            );
+            if non_uniform {
+                self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+            }
+        } else {
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_u32, ptr, buf_var, c0, word_idx],
+            );
+        }
+        ptr
+    }
+
     fn buffer_base_word_idx(&mut self, is_raw: bool, stride_words: u32, idx: u32, off: u32) -> u32 {
         let c2 = self.const_u32(2);
         if is_raw {
@@ -13079,19 +13137,14 @@ impl<'a> DxilSpirvCtx<'a> {
                     let elem_spv_ty = match self.module.types.get(ret_ty) {
                         Some(LlvmType::Struct { fields, .. }) => fields
                             .first()
-                            .map_or(self.t_f32, |&ft| self.llvm_ty_to_spv(ft)),
+                            .map_or(self.t_f32, |&ft| self.ensure_llvm_ty_to_spv(ft)),
                         _ => self.t_f32,
                     };
-                    let (idx, _) = self.resolve_val_scalar(
-                        args.get(2).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
-                    let (off, _) = self.resolve_val_scalar(
-                        args.get(3).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let elem_bits = self.type_bit_width(elem_spv_ty);
+                    let idx_arg = args.get(2).copied().unwrap_or(0);
+                    let off_arg = args.get(3).copied().unwrap_or(0);
+                    let (idx, _) = self.resolve_val_scalar(idx_arg, func_values, Some(self.t_u32));
+                    let (off, _) = self.resolve_val_scalar(off_arg, func_values, Some(self.t_u32));
                     let target = match self.lookup_val(handle_val, func_values) {
                         Some(DxilLoweredVal::BindlessHandle {
                             is_sampler_heap: false,
@@ -13124,70 +13177,282 @@ impl<'a> DxilSpirvCtx<'a> {
                         args.get(4)
                             .and_then(|&a| self.resolve_const_u32(a, func_values))
                             .unwrap_or(0xF)
+                            & 0xF
                     } else {
                         0xF
+                    };
+                    let align_bytes = if opcode == DXOP_RAW_BUFFER_LOAD {
+                        args.get(5)
+                            .and_then(|&a| self.resolve_const_u32(a, func_values))
+                            .unwrap_or(0)
+                    } else {
+                        0
                     };
                     let mut comps = Vec::with_capacity(4);
                     if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
-                        let base_word = self.buffer_base_word_idx(is_raw, stride_words, idx, off);
                         let heap_idx = bindless_idx.map(|(id, nu)| {
                             (
                                 self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
                                 nu,
                             )
                         });
-                        for c in 0..4u32 {
-                            if (load_mask & (1u32 << c)) == 0 {
-                                let cu = self.const_u32(0);
-                                let sc = self.bitcast_to(elem_spv_ty, cu, self.t_u32);
+                        if elem_bits == 16 {
+                            let u16_ty = self.ensure_u16_type();
+                            let c2 = self.const_u32(2);
+                            let c3 = self.const_u32(3);
+                            let c16 = self.const_u32(16);
+                            let known_sub = if is_raw {
+                                self.resolve_const_u32(idx_arg, func_values)
+                                    .map(|v| v & 3)
+                                    .or_else(|| (align_bytes >= 4).then_some(0))
+                            } else {
+                                self.resolve_const_u32(off_arg, func_values).map(|v| v & 3)
+                            };
+                            let base_word = known_sub
+                                .map(|_| self.buffer_base_word_idx(is_raw, stride_words, idx, off));
+                            let base_byte = known_sub
+                                .is_none()
+                                .then(|| self.buffer_byte_offset(is_raw, stride_words, idx, off));
+                            let mut cached_word: Option<(u32, u32)> = None;
+                            for c in 0..4u32 {
+                                if (load_mask & (1u32 << c)) == 0 {
+                                    let z16 = self.const_u16_global(0);
+                                    let sc = self.bitcast_to(elem_spv_ty, z16, u16_ty);
+                                    comps.push(DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: elem_spv_ty,
+                                    });
+                                    continue;
+                                }
+                                let shifted = if let (Some(sub), Some(bw)) = (known_sub, base_word)
+                                {
+                                    let comp_sub = sub + c * 2;
+                                    let word_delta = comp_sub >> 2;
+                                    let raw_u = match cached_word {
+                                        Some((d, id)) if d == word_delta => id,
+                                        _ => {
+                                            let word_idx = if word_delta == 0 {
+                                                bw
+                                            } else {
+                                                let cc = self.const_u32(word_delta);
+                                                let wi = self.spv.alloc();
+                                                SpvEmitter::inst(
+                                                    &mut self.spv.body,
+                                                    OP_I_ADD,
+                                                    &[self.t_u32, wi, bw, cc],
+                                                );
+                                                wi
+                                            };
+                                            let ptr = self.emit_buf_ptr_u32(
+                                                ptr_u32, buf_var, heap_idx, c0, word_idx,
+                                            );
+                                            let v = self.spv.alloc();
+                                            SpvEmitter::inst(
+                                                &mut self.spv.body,
+                                                OP_LOAD,
+                                                &[self.t_u32, v, ptr],
+                                            );
+                                            cached_word = Some((word_delta, v));
+                                            v
+                                        }
+                                    };
+                                    if (comp_sub & 2) != 0 {
+                                        let sh = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_SHIFT_RIGHT_LOGICAL,
+                                            &[self.t_u32, sh, raw_u, c16],
+                                        );
+                                        sh
+                                    } else {
+                                        raw_u
+                                    }
+                                } else {
+                                    let bb = base_byte.unwrap();
+                                    let comp_byte = if c == 0 {
+                                        bb
+                                    } else {
+                                        let co = self.const_u32(c * 2);
+                                        let cb = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_I_ADD,
+                                            &[self.t_u32, cb, bb, co],
+                                        );
+                                        cb
+                                    };
+                                    let word_idx = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_RIGHT_LOGICAL,
+                                        &[self.t_u32, word_idx, comp_byte, c2],
+                                    );
+                                    let ptr = self
+                                        .emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, word_idx);
+                                    let raw_u = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_u32, raw_u, ptr],
+                                    );
+                                    let byte_in_w = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_AND,
+                                        &[self.t_u32, byte_in_w, comp_byte, c2],
+                                    );
+                                    let shift_bits = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_LEFT_LOGICAL,
+                                        &[self.t_u32, shift_bits, byte_in_w, c3],
+                                    );
+                                    let sh = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_RIGHT_LOGICAL,
+                                        &[self.t_u32, sh, raw_u, shift_bits],
+                                    );
+                                    sh
+                                };
+                                let low16 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[u16_ty, low16, shifted],
+                                );
+                                let sc = self.bitcast_to(elem_spv_ty, low16, u16_ty);
                                 comps.push(DxilLoweredVal::Scalar {
                                     spv_id: sc,
                                     spv_ty: elem_spv_ty,
                                 });
-                                continue;
                             }
-                            let cc = self.const_u32(c);
-                            let word_idx = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_I_ADD,
-                                &[self.t_u32, word_idx, base_word, cc],
-                            );
-                            let ptr = self.spv.alloc();
-                            if let Some((h_u, non_uniform)) = heap_idx {
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
-                                );
-                                if non_uniform {
-                                    self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                        } else if elem_bits == 64 {
+                            let base_word =
+                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                            let t_u64 = self.ensure_u64_type();
+                            let c32 = self.const_u32(32);
+                            for c in 0..4u32 {
+                                if (load_mask & (1u32 << c)) == 0 {
+                                    let z64 = self.const_u64_global(0);
+                                    let sc = self.bitcast_to(elem_spv_ty, z64, t_u64);
+                                    comps.push(DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: elem_spv_ty,
+                                    });
+                                    continue;
                                 }
-                            } else {
+                                let lo_off = self.const_u32(c * 2);
+                                let hi_off = self.const_u32(c * 2 + 1);
+                                let lo_idx = self.spv.alloc();
                                 SpvEmitter::inst(
                                     &mut self.spv.body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_u32, ptr, buf_var, c0, word_idx],
+                                    OP_I_ADD,
+                                    &[self.t_u32, lo_idx, base_word, lo_off],
                                 );
+                                let hi_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, hi_idx, base_word, hi_off],
+                                );
+                                let lo_ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, lo_idx);
+                                let hi_ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, hi_idx);
+                                let lo_u32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOAD,
+                                    &[self.t_u32, lo_u32, lo_ptr],
+                                );
+                                let hi_u32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOAD,
+                                    &[self.t_u32, hi_u32, hi_ptr],
+                                );
+                                let lo64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[t_u64, lo64, lo_u32],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[t_u64, hi64, hi_u32],
+                                );
+                                let hi_sh = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_LEFT_LOGICAL,
+                                    &[t_u64, hi_sh, hi64, c32],
+                                );
+                                let combined = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BITWISE_OR,
+                                    &[t_u64, combined, lo64, hi_sh],
+                                );
+                                let sc = self.bitcast_to(elem_spv_ty, combined, t_u64);
+                                comps.push(DxilLoweredVal::Scalar {
+                                    spv_id: sc,
+                                    spv_ty: elem_spv_ty,
+                                });
                             }
-                            let raw_u = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_LOAD,
-                                &[self.t_u32, raw_u, ptr],
-                            );
-                            let sc = self.bitcast_to(elem_spv_ty, raw_u, self.t_u32);
-                            comps.push(DxilLoweredVal::Scalar {
-                                spv_id: sc,
-                                spv_ty: elem_spv_ty,
-                            });
+                        } else {
+                            let base_word =
+                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                            for c in 0..4u32 {
+                                if (load_mask & (1u32 << c)) == 0 {
+                                    let cu = self.const_u32(0);
+                                    let sc = self.bitcast_to(elem_spv_ty, cu, self.t_u32);
+                                    comps.push(DxilLoweredVal::Scalar {
+                                        spv_id: sc,
+                                        spv_ty: elem_spv_ty,
+                                    });
+                                    continue;
+                                }
+                                let cc = self.const_u32(c);
+                                let word_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, word_idx, base_word, cc],
+                                );
+                                let ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, word_idx);
+                                let raw_u = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_LOAD,
+                                    &[self.t_u32, raw_u, ptr],
+                                );
+                                let sc = self.bitcast_to(elem_spv_ty, raw_u, self.t_u32);
+                                comps.push(DxilLoweredVal::Scalar {
+                                    spv_id: sc,
+                                    spv_ty: elem_spv_ty,
+                                });
+                            }
                         }
                     } else {
                         for _ in 0..4 {
-                            let cu = self.const_u32(0);
-                            let sc = self.bitcast_to(elem_spv_ty, cu, self.t_u32);
+                            let sc = if elem_bits == 64 {
+                                let z64 = self.const_u64_global(0);
+                                let t_u64 = self.ensure_u64_type();
+                                self.bitcast_to(elem_spv_ty, z64, t_u64)
+                            } else if elem_bits == 16 {
+                                let z16 = self.const_u16_global(0);
+                                let u16_ty = self.ensure_u16_type();
+                                self.bitcast_to(elem_spv_ty, z16, u16_ty)
+                            } else {
+                                let cu = self.const_u32(0);
+                                self.bitcast_to(elem_spv_ty, cu, self.t_u32)
+                            };
                             comps.push(DxilLoweredVal::Scalar {
                                 spv_id: sc,
                                 spv_ty: elem_spv_ty,
@@ -13226,65 +13491,319 @@ impl<'a> DxilSpirvCtx<'a> {
                     _ => None,
                 };
                 if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
-                    let (idx, _) = self.resolve_val_scalar(
-                        args.get(2).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
-                    let (off, _) = self.resolve_val_scalar(
-                        args.get(3).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let idx_arg = args.get(2).copied().unwrap_or(0);
+                    let off_arg = args.get(3).copied().unwrap_or(0);
+                    let (idx, _) = self.resolve_val_scalar(idx_arg, func_values, Some(self.t_u32));
+                    let (off, _) = self.resolve_val_scalar(off_arg, func_values, Some(self.t_u32));
                     let mask = args
                         .get(8)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
-                        .unwrap_or(0xF);
-                    let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
-                    let c0 = self.const_u32(0);
-                    let base_word = self.buffer_base_word_idx(is_raw, stride_words, idx, off);
-                    let heap_idx = bindless_idx.map(|(id, nu)| {
-                        (
-                            self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
-                            nu,
-                        )
-                    });
-                    for c in 0..4u32 {
-                        if (mask & (1 << c)) == 0 {
-                            continue;
-                        }
-                        let (val_u, _) = self.resolve_val_scalar(
-                            args.get(4 + c as usize).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let cc = self.const_u32(c);
-                        let word_idx = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_I_ADD,
-                            &[self.t_u32, word_idx, base_word, cc],
-                        );
-                        let ptr = self.spv.alloc();
-                        if let Some((h_u, non_uniform)) = heap_idx {
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_u32, ptr, buf_var, h_u, c0, word_idx],
-                            );
-                            if non_uniform {
-                                self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                        .unwrap_or(0xF)
+                        & 0xF;
+                    let align_bytes = if opcode == DXOP_RAW_BUFFER_STORE {
+                        args.get(9)
+                            .and_then(|&a| self.resolve_const_u32(a, func_values))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if mask != 0 {
+                        let elem_bits = (0..4usize)
+                            .filter(|&c| (mask & (1u32 << c)) != 0)
+                            .find_map(|c| {
+                                let val_id = args.get(4 + c).copied()?;
+                                let ty_id = func_values.get(val_id)?.ty;
+                                match self.module.types.get(ty_id) {
+                                    Some(LlvmType::Half | LlvmType::Integer(16)) => Some(16u32),
+                                    Some(LlvmType::Integer(64)) => Some(64u32),
+                                    _ => Some(32u32),
+                                }
+                            })
+                            .unwrap_or(32);
+                        let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
+                        let c0 = self.const_u32(0);
+                        let heap_idx = bindless_idx.map(|(id, nu)| {
+                            (
+                                self.resolve_val_scalar(id, func_values, Some(self.t_u32)).0,
+                                nu,
+                            )
+                        });
+                        if elem_bits == 16 {
+                            let u16_ty = self.ensure_u16_type();
+                            let c2 = self.const_u32(2);
+                            let c3 = self.const_u32(3);
+                            let c16 = self.const_u32(16);
+                            let known_sub = if is_raw {
+                                self.resolve_const_u32(idx_arg, func_values)
+                                    .map(|v| v & 3)
+                                    .or_else(|| (align_bytes >= 4).then_some(0))
+                            } else {
+                                self.resolve_const_u32(off_arg, func_values).map(|v| v & 3)
+                            };
+                            let base_word = known_sub
+                                .map(|_| self.buffer_base_word_idx(is_raw, stride_words, idx, off));
+                            let base_byte = known_sub
+                                .is_none()
+                                .then(|| self.buffer_byte_offset(is_raw, stride_words, idx, off));
+                            let mut c = 0u32;
+                            while c < 4 {
+                                if (mask & (1u32 << c)) == 0 {
+                                    c += 1;
+                                    continue;
+                                }
+                                let (val_lo16, _) = self.resolve_val_scalar(
+                                    args.get(4 + c as usize).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(u16_ty),
+                                );
+                                let lo_zext = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo_zext, val_lo16],
+                                );
+                                if let (Some(sub), Some(bw)) = (known_sub, base_word) {
+                                    let comp_sub = sub + c * 2;
+                                    let word_delta = comp_sub >> 2;
+                                    let is_hi = (comp_sub & 2) != 0;
+                                    let word_idx = if word_delta == 0 {
+                                        bw
+                                    } else {
+                                        let cc = self.const_u32(word_delta);
+                                        let wi = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_I_ADD,
+                                            &[self.t_u32, wi, bw, cc],
+                                        );
+                                        wi
+                                    };
+                                    let ptr = self
+                                        .emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, word_idx);
+                                    if !is_hi && c + 1 < 4 && (mask & (1u32 << (c + 1))) != 0 {
+                                        // Pack aligned 16-bit pair into a single 32-bit store.
+                                        let (val_hi16, _) = self.resolve_val_scalar(
+                                            args.get(5 + c as usize).copied().unwrap_or(0),
+                                            func_values,
+                                            Some(u16_ty),
+                                        );
+                                        let hi_zext = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_U_CONVERT,
+                                            &[self.t_u32, hi_zext, val_hi16],
+                                        );
+                                        let hi_sh = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[self.t_u32, hi_sh, hi_zext, c16],
+                                        );
+                                        let packed = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_BITWISE_OR,
+                                            &[self.t_u32, packed, lo_zext, hi_sh],
+                                        );
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_STORE,
+                                            &[ptr, packed],
+                                        );
+                                        c += 2;
+                                        continue;
+                                    }
+                                    // Unpaired 16-bit store: RMW preserving adjacent half-word.
+                                    let clear_mask = if is_hi {
+                                        self.const_u32(0x0000_FFFF)
+                                    } else {
+                                        self.const_u32(0xFFFF_0000)
+                                    };
+                                    let ins_bits = if is_hi {
+                                        let sh = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_SHIFT_LEFT_LOGICAL,
+                                            &[self.t_u32, sh, lo_zext, c16],
+                                        );
+                                        sh
+                                    } else {
+                                        lo_zext
+                                    };
+                                    let old_w = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_u32, old_w, ptr],
+                                    );
+                                    let cleared = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_AND,
+                                        &[self.t_u32, cleared, old_w, clear_mask],
+                                    );
+                                    let merged = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_OR,
+                                        &[self.t_u32, merged, cleared, ins_bits],
+                                    );
+                                    SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ptr, merged]);
+                                } else {
+                                    let bb = base_byte.unwrap();
+                                    let comp_byte = if c == 0 {
+                                        bb
+                                    } else {
+                                        let co = self.const_u32(c * 2);
+                                        let cb = self.spv.alloc();
+                                        SpvEmitter::inst(
+                                            &mut self.spv.body,
+                                            OP_I_ADD,
+                                            &[self.t_u32, cb, bb, co],
+                                        );
+                                        cb
+                                    };
+                                    let word_idx = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_RIGHT_LOGICAL,
+                                        &[self.t_u32, word_idx, comp_byte, c2],
+                                    );
+                                    let ptr = self
+                                        .emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, word_idx);
+                                    let byte_in_w = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_AND,
+                                        &[self.t_u32, byte_in_w, comp_byte, c2],
+                                    );
+                                    let is_hi = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_I_NOT_EQUAL,
+                                        &[self.t_bool, is_hi, byte_in_w, c0],
+                                    );
+                                    let m_hi = self.const_u32(0x0000_FFFF);
+                                    let m_lo = self.const_u32(0xFFFF_0000);
+                                    let clear_mask = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SELECT,
+                                        &[self.t_u32, clear_mask, is_hi, m_hi, m_lo],
+                                    );
+                                    let shift_bits = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_LEFT_LOGICAL,
+                                        &[self.t_u32, shift_bits, byte_in_w, c3],
+                                    );
+                                    let ins_bits = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SHIFT_LEFT_LOGICAL,
+                                        &[self.t_u32, ins_bits, lo_zext, shift_bits],
+                                    );
+                                    let old_w = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_u32, old_w, ptr],
+                                    );
+                                    let cleared = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_AND,
+                                        &[self.t_u32, cleared, old_w, clear_mask],
+                                    );
+                                    let merged = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_BITWISE_OR,
+                                        &[self.t_u32, merged, cleared, ins_bits],
+                                    );
+                                    SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ptr, merged]);
+                                }
+                                c += 1;
+                            }
+                        } else if elem_bits == 64 {
+                            let base_word =
+                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                            let t_u64 = self.ensure_u64_type();
+                            let c32 = self.const_u32(32);
+                            for c in 0..4u32 {
+                                if (mask & (1u32 << c)) == 0 {
+                                    continue;
+                                }
+                                let (val_u64, _) = self.resolve_val_scalar(
+                                    args.get(4 + c as usize).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(t_u64),
+                                );
+                                let lo_u32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, lo_u32, val_u64],
+                                );
+                                let hi64 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SHIFT_RIGHT_LOGICAL,
+                                    &[t_u64, hi64, val_u64, c32],
+                                );
+                                let hi_u32 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_U_CONVERT,
+                                    &[self.t_u32, hi_u32, hi64],
+                                );
+                                let lo_off = self.const_u32(c * 2);
+                                let hi_off = self.const_u32(c * 2 + 1);
+                                let lo_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, lo_idx, base_word, lo_off],
+                                );
+                                let hi_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, hi_idx, base_word, hi_off],
+                                );
+                                let lo_ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, lo_idx);
+                                let hi_ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, hi_idx);
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[lo_ptr, lo_u32]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[hi_ptr, hi_u32]);
                             }
                         } else {
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_u32, ptr, buf_var, c0, word_idx],
-                            );
+                            let base_word =
+                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                            for c in 0..4u32 {
+                                if (mask & (1u32 << c)) == 0 {
+                                    continue;
+                                }
+                                let (val_u, _) = self.resolve_val_scalar(
+                                    args.get(4 + c as usize).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_u32),
+                                );
+                                let cc = self.const_u32(c);
+                                let word_idx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_ADD,
+                                    &[self.t_u32, word_idx, base_word, cc],
+                                );
+                                let ptr =
+                                    self.emit_buf_ptr_u32(ptr_u32, buf_var, heap_idx, c0, word_idx);
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ptr, val_u]);
+                            }
                         }
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ptr, val_u]);
+                        self.body_ops += 1;
                     }
-                    self.body_ops += 1;
                 }
             }
             DXOP_BUFFER_UPDATE_COUNTER => {
@@ -13507,20 +14026,18 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_WAVE_READ_LANE_AT => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("waveReadLaneAt requires 3 args (got {})", args.len()),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_SHUFFLE);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
-                    let (expr, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(spv_ty),
-                    );
-                    let (lane, _) = self.resolve_val_scalar(
-                        args.get(2).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
+                    let (expr, _) = self.resolve_val_scalar(args[1], func_values, Some(spv_ty));
+                    let (lane, _) = self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let out = self.spv.alloc();
                     SpvEmitter::inst(
@@ -13539,15 +14056,17 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_WAVE_READ_LANE_FIRST => {
+                if args.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("waveReadLaneFirst requires 2 args (got {})", args.len()),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_BALLOT);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
-                    let (expr, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(spv_ty),
-                    );
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
+                    let (expr, _) = self.resolve_val_scalar(args[1], func_values, Some(spv_ty));
                     let scope = self.const_u32(SCOPE_SUBGROUP);
                     let out = self.spv.alloc();
                     SpvEmitter::inst(
@@ -13639,31 +14158,44 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_WAVE_ACTIVE_BIT => {
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("waveActiveBit requires 3 args (got {})", args.len()),
+                    ));
+                }
                 if let Some(rid) = res_id {
                     self.spv.cap(CAP_GROUP_NON_UNIFORM);
                     self.spv.cap(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
-                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
-                    let (expr, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(spv_ty),
-                    );
-                    let bit_op = args
-                        .get(2)
-                        .and_then(|&a| self.resolve_const_u32(a, func_values))
-                        .unwrap_or(0);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
+                    let (expr, _) = self.resolve_val_scalar(args[1], func_values, Some(spv_ty));
+                    let bit_op = self.resolve_const_u32(args[2], func_values).unwrap_or(0);
                     let spv_op = match bit_op {
+                        0 => OP_GROUP_NON_UNIFORM_BITWISE_AND,
                         1 => OP_GROUP_NON_UNIFORM_BITWISE_OR,
                         2 => OP_GROUP_NON_UNIFORM_BITWISE_XOR,
-                        _ => OP_GROUP_NON_UNIFORM_BITWISE_AND,
+                        _ => {
+                            return Err(AlError::parse(
+                                "shader::dxil",
+                                format!("unsupported waveActiveBit op kind {bit_op}"),
+                            ));
+                        }
                     };
+                    // OpGroupNonUniformBitwise* requires an integer result/value type.
+                    let (emit_ty, emit_expr) =
+                        if spv_ty == self.t_bool || self.is_float_scalar_ty(spv_ty) {
+                            (self.t_u32, self.bitcast_to(self.t_u32, expr, spv_ty))
+                        } else {
+                            (spv_ty, expr)
+                        };
                     let scope = self.const_u32(SCOPE_SUBGROUP);
-                    let out = self.spv.alloc();
+                    let raw_out = self.spv.alloc();
                     SpvEmitter::inst(
                         &mut self.spv.body,
                         spv_op,
-                        &[spv_ty, out, scope, GROUP_OP_REDUCE, expr],
+                        &[emit_ty, raw_out, scope, GROUP_OP_REDUCE, emit_expr],
                     );
+                    let out = self.bitcast_to(spv_ty, raw_out, emit_ty);
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,

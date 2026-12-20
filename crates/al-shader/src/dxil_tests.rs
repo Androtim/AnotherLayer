@@ -10879,3 +10879,4 @@ fn entry306_dxil_sm66_compute_mesh_amp_shader_derivatives() {
 
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");
+include!("dxil_wave_rawbuf_tests.rs");

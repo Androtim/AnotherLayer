@@ -1,0 +1,41 @@
+{
+  "entry": 327,
+  "milestone": "M14",
+  "title": "DXIL wave multi-width/rawbuf alignment hardening and IEEE-754-safe GLSL/CFG SPIR-V optimizations",
+  "branch": "entry327-shader-wave-rawbuf-and-cfg-opt",
+  "base_commit": "999b1ed",
+  "dxil_hardening": [
+    "Added ensure_llvm_ty_to_spv helper in crates/al-shader/src/dxil.rs so lazy i64 (as well as f16/i16) types are declared instead of collapsing to i32 in wave and raw buffer lowering.",
+    "Hardened DXOP_WAVE_ACTIVE_BIT (And=0, Or=1, Xor=2), DXOP_WAVE_READ_LANE_FIRST, and DXOP_WAVE_READ_LANE_AT with argument arity checks, explicit invalid waveActiveBit op kind errors, lazy multi-width type preservation, and integer bitcast safety for OpGroupNonUniformBitwise*.",
+    "Hardened DXOP_RAW_BUFFER_LOAD and DXOP_RAW_BUFFER_STORE for 16-bit (half/i16/u16), 32-bit, and 64-bit element widths, 2-byte/4-byte sub-dword alignment (static and dynamic byte offsets), cached dword loads for 16-bit multi-component reads, packed single-word stores for aligned 16-bit pairs, RMW half-word stores for unpaired 16-bit elements, two-word lo/hi split-and-combine for 64-bit elements, and strict 4-bit component masks (0x0..=0xF)."
+  ],
+  "spv_opt_improvements": [
+    "Added GLSL_F_MIX (46) constant, GVN registration, and Khronos spec assertion in crates/al-shader/src/spv_opt.rs.",
+    "Added IEEE-754-safe GLSL.std.450 folds: idempotent FMin/FMax/NMin/NMax/SMin/SMax/UMin/UMax and FClamp/NClamp(x,x,x); non-NaN FAbs constant fold; signed-zero-safe FMin/FMax/NMin/NMax/SMin/SMax/UMin/UMax/FClamp/NClamp constant folds; FMix(x,y,0.0) and FMix(x,y,1.0) folds only when provably safe against NaN/Inf/signed-zero flips; Fma constant fold via f32::mul_add; Fma zero-product identity when exact; and Fma(x,1.0,z) / Fma(1.0,y,z) lowering to OpFAdd.",
+    "Fixed OpBranchConditional folding to handle both constant conditions and identical true/false targets while preserving OpLoopMerge when entering a loop body and dropping it when exiting directly to the merge block.",
+    "Fixed prune_unreachable_blocks to filter OpPhi incoming edges using exact incoming predecessors from reachable blocks, stripping stale edges even when an untaken branch target remains reachable through another path."
+  ],
+  "new_tests": [
+    "dxil::tests::entry327_wave_rawbuf_tests::entry327_wave_i64_i16_f16_bitwise_broadcast_shuffle_elect",
+    "dxil::tests::entry327_wave_rawbuf_tests::entry327_wave_intrinsics_reject_invalid_op_and_short_args",
+    "dxil::tests::entry327_wave_rawbuf_tests::entry327_rawbuf_16bit_alignment_packing_and_masks",
+    "dxil::tests::entry327_wave_rawbuf_tests::entry327_rawbuf_64bit_two_word_packing_and_masks",
+    "dxil::tests::entry327_wave_rawbuf_tests::entry327_rawbuf_32bit_all_component_masks_1_to_f",
+    "spv_opt::tests::entry327_glsl_idempotent_const_fmix_fma_ieee754_safe",
+    "spv_opt::tests::entry327_cfg_const_branch_phi_cleanup_and_loop_header_safety",
+    "spv_opt::tests::entry327_cfg_constant_false_loop_header_drops_merge_and_prunes_body"
+  ],
+  "verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_al_shader_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_shader": {
+      "passed": 292,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 281,
+      "integration_and_fuzz_tests": 11
+    },
+    "xtask_policy": "PASS",
+    "xtask_devlog_check": "PASS"
+  }
+}
