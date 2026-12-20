@@ -1,0 +1,93 @@
+{
+  "entry": 367,
+  "milestone": "M12 / RHI Hardware Verification",
+  "title": "Fix automatic dual-source SV_Target0/SV_Target1 SPIR-V patching and D3D12 IBStripCutValue primitive restart, and add live Vulkan GPU E2E tests for dual-source blending, indexed R16/R32 offsets, strip-cut restarts, dynamic topology, dynamic blend factor, dynamic stencil ref, and multi-viewport scissor clipping across RTX 4060 Ti and Mesa Lavapipe",
+  "branch": "entry367-rhi-dualsrc-blend-primrestart-topology-gpu-e2e",
+  "base_commit": "6f6d519",
+  "ownership": [
+    "crates/al-rhi/**",
+    "progress/traces/entry367_rhi_dualsrc_blend_primrestart_topology_gpu_e2e.json"
+  ],
+  "rhi_bugs_fixed": [
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+      "summary": "Automatic dual-source fragment output decoration patching for HLSL SV_Target0 + SV_Target1",
+      "detail": "When a graphics PSO enables RT0 blending with any D3D12_BLEND_SRC1_* factor (16..=19) and num_rts == 1 on a Vulkan device with dualSrcBlend support, al-rhi now automatically rewrites fragment SPIR-V outputs declared at (Location 0) and (Location 1) without Decoration::Index into (Location 0, Index 0) and (Location 0, Index 1) via patch_spirv_dual_source_outputs. Existing modules that already carry Decoration::Index (or non-dual-source MRT modules) are left untouched."
+    },
+    {
+      "area": "crates/al-rhi/src/d3d12_vk_exec/{types.rs,mod.rs,pipelines.rs,submit.rs}",
+      "summary": "Wire D3D12 IBStripCutValue into Vulkan primitiveRestartEnable for strip topologies",
+      "detail": "primitive_restart_enable was previously hardcoded to 0 in VkPipelineInputAssemblyStateCreateInfo. Added ABI-safe D3d12ExecStripCutValue (Disabled, Cut0xFFFF, Cut0xFFFFFFFF) on D3d12ExecGraphicsPsoExt plus set_graphics_pso_strip_cut_value on D3d12VkExecutor. Added primitive_restart_enable to GfxPipelineKey and gfx_pipeline_prewarm_key, enabling it strictly for LINESTRIP/TRIANGLESTRIP when the bound index buffer width matches the cut value (R16_UINT for 0xFFFF, R32_UINT for 0xFFFFFFFF) in both primary and secondary command buffer recording."
+    }
+  ],
+  "live_gpu_e2e_tests": {
+    "file": "crates/al-rhi/tests/entry367_dualsrc_blend_primrestart_topology_gpu_e2e.rs",
+    "shader_pipeline": "Pure-Rust HLSL (vs_5_0/gs_5_0/ps_5_0/vs_5_1/ps_5_1/vs_6_0/ps_6_0) -> compile_hlsl_to_dxbc -> compile_dxbc_to_spirv -> validate_spirv -> spv_opt::optimize_spirv_with_stats -> validate_spirv -> D3d12VkExecutor live draw + exact RGBA readback",
+    "coverage": [
+      "Dual-source color blending compiled from standard HLSL SV_Target0 + SV_Target1 (ps_5_1 and ps_6_0) without setting dual_source_blending manually in al-shader, testing ONE/INV_SRC1_COLOR (ClearType subpixel text blend), SRC1_COLOR/INV_SRC1_COLOR, and SRC1_ALPHA/INV_SRC1_ALPHA with exact RGBA readback (tolerance <= 2 LSB).",
+      "Indexed drawing with both 16-bit (R16_UINT) and 32-bit (R32_UINT) index buffers exercising positive BaseVertexLocation (+4), negative BaseVertexLocation (-2), and non-zero StartIndexLocation (6 and 12) across 4 quadrants plus untouched center background.",
+      "IBStripCutValue primitive restart with 0xFFFF (R16_UINT) and 0xFFFFFFFF (R32_UINT) on both TRIANGLESTRIP and LINESTRIP in single DrawIndexedInstanced calls, verifying disconnected segments/quads render cleanly and interior restart gaps remain strictly zeroed, plus switching the same strip-cut PSO back to TRIANGLELIST mid-command-list.",
+      "Dynamic topology switching mid-command-list on a single PSO across TRIANGLELIST, TRIANGLESTRIP, LINELIST, LINESTRIP, and POINTLIST in 5 non-overlapping bands verified by pixel readback.",
+      "Dynamic OMSetBlendFactor (BLEND_FACTOR / INV_BLEND_FACTOR / ALPHA_FACTOR / INV_ALPHA_FACTOR) across 3 blend constants in one render pass and dynamic OMSetStencilRef (0x12, 0x34, 0x56, and unmatched 0x99) on D24_UNORM_S8_UINT verified by exact RGBA readback.",
+      "RSSetScissorRects clipping across 2 side-by-side viewports both sequentially mid-command-list and simultaneously via Geometry Shader SV_ViewportArrayIndex with tighter scissor rects inside each viewport."
+    ],
+    "rtx_4060_ti_windows": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "vendor_id": "0x10de",
+      "capabilities": {
+        "dual_src_blend": true,
+        "geometry_shader": true,
+        "multi_viewport": true
+      },
+      "results": {
+        "entry367_strip_cut_ext_helpers_cpu": "PASS",
+        "entry367_dualsrc_cleartype_hlsl_sm5_and_sm6_gpu_e2e": "PASS",
+        "entry367_indexed_r16_r32_basevertex_startindex_gpu_e2e": "PASS",
+        "entry367_ib_strip_cut_primitive_restart_r16_r32_gpu_e2e": "PASS",
+        "entry367_dynamic_topology_mid_cmdlist_gpu_e2e": "PASS",
+        "entry367_dynamic_blend_factor_and_stencil_ref_gpu_e2e": "PASS",
+        "entry367_multi_viewport_scissor_clipping_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.92
+    },
+    "mesa_lavapipe_wsl": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "vendor_id": "0x10005",
+      "capabilities": {
+        "dual_src_blend": true,
+        "geometry_shader": true,
+        "multi_viewport": true
+      },
+      "results": {
+        "entry367_strip_cut_ext_helpers_cpu": "PASS",
+        "entry367_dualsrc_cleartype_hlsl_sm5_and_sm6_gpu_e2e": "PASS",
+        "entry367_indexed_r16_r32_basevertex_startindex_gpu_e2e": "PASS",
+        "entry367_ib_strip_cut_primitive_restart_r16_r32_gpu_e2e": "PASS",
+        "entry367_dynamic_topology_mid_cmdlist_gpu_e2e": "PASS",
+        "entry367_dynamic_blend_factor_and_stencil_ref_gpu_e2e": "PASS",
+        "entry367_multi_viewport_scissor_clipping_gpu_e2e": "PASS"
+      },
+      "duration_seconds": 0.27
+    }
+  },
+  "verification": {
+    "windows_full_al_rhi_test": {
+      "suites": 35,
+      "passed": 437,
+      "failed": 0,
+      "ignored": 0
+    },
+    "wsl_lavapipe_entry367_test": {
+      "passed": 7,
+      "failed": 0,
+      "ignored": 0
+    },
+    "commands": [
+      "cargo fmt --check",
+      "cargo clippy -p al-rhi --all-targets -- -D warnings",
+      "cargo test -p al-rhi --no-fail-fast",
+      "wsl bash -lc 'cd /mnt/d/AnotherLayer-wt-367 && CARGO_TARGET_DIR=\"$HOME/.cache/al-wsl-rhi\" cargo test -p al-rhi --test entry367_dualsrc_blend_primrestart_topology_gpu_e2e -- --nocapture'"
+    ],
+    "notes": "Zero external crates added and zero Cargo.lock changes. Strict ownership respected (crates/al-rhi/** and progress/traces/entry367_rhi_dualsrc_blend_primrestart_topology_gpu_e2e.json only)."
+  }
+}

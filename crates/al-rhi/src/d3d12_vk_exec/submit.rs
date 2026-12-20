@@ -4735,6 +4735,11 @@ impl D3d12VkExecutor {
                     for (&slot, &(_, _, stride)) in &cur_vbs {
                         stride_scratch.push((slot, stride));
                     }
+                    let cur_ib_fmt = match command {
+                        D3d12ExecCommand::DrawIndexedInstanced { .. }
+                        | D3d12ExecCommand::DrawIndexedIndirect { .. } => cur_ib.map(|(_, _, f)| f),
+                        _ => None,
+                    };
                     let (pipe, pipe_layout, set_layout, binding_defs, uses_push_descriptor) = self
                         .get_or_create_graphics_pipeline_sorted(
                             *pso_id,
@@ -4743,6 +4748,7 @@ impl D3d12VkExecutor {
                             &rt_formats_scratch,
                             depth_format,
                             att_sample_count.max(1),
+                            cur_ib_fmt,
                         )?;
                     if let (Some(t), Some(prof)) = (t_pso0, self.profiler.as_mut()) {
                         prof.counters.cpu_pso_lookup_ns += t.elapsed().as_nanos() as u64;
@@ -5844,6 +5850,13 @@ impl D3d12VkExecutor {
                         for (&slot, &(_, _, stride)) in cur_vbs.iter() {
                             stride_scratch.push((slot, stride));
                         }
+                        let cur_ib_fmt = match b_cmd {
+                            D3d12ExecCommand::DrawIndexedInstanced { .. }
+                            | D3d12ExecCommand::DrawIndexedIndirect { .. } => {
+                                cur_ib.map(|(_, _, f)| f)
+                            }
+                            _ => None,
+                        };
                         let (pipe, pipe_layout, set_layout, binding_defs, uses_push_descriptor) =
                             self.get_or_create_graphics_pipeline_sorted(
                                 *pso_id,
@@ -5852,6 +5865,7 @@ impl D3d12VkExecutor {
                                 &rt_formats,
                                 depth_format,
                                 samples,
+                                cur_ib_fmt,
                             )?;
                         let with_count_fns = self
                             .fns

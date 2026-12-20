@@ -556,9 +556,32 @@ impl D3d12ExecLogicOp {
     }
 }
 
+/// Index-buffer strip-cut primitive restart mode mapped from `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`.
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_index_buffer_strip_cut_value
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum D3d12ExecStripCutValue {
+    #[default]
+    Disabled = 0,
+    Cut0xFFFF = 1,
+    Cut0xFFFFFFFF = 2,
+}
+
+impl D3d12ExecStripCutValue {
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            1 => Self::Cut0xFFFF,
+            2 => Self::Cut0xFFFFFFFF,
+            _ => Self::Disabled,
+        }
+    }
+}
+
 /// Optional modern graphics PSO extensions (`VK_KHR` / core tessellation, conservative raster,
-/// sample shading, and output-merger logic ops) attached to a `pso_id` on [`super::D3d12VkExecutor`]
-/// without altering the base [`D3d12ExecGraphicsPsoSpec`] ABI.
+/// sample shading, output-merger logic ops, and strip-cut primitive restart) attached to a
+/// `pso_id` on [`super::D3d12VkExecutor`] without altering the base [`D3d12ExecGraphicsPsoSpec`]
+/// ABI.
 #[derive(Debug, Clone, Default)]
 pub struct D3d12ExecGraphicsPsoExt {
     pub hull_spirv: Option<Vec<u32>>,
@@ -575,6 +598,8 @@ pub struct D3d12ExecGraphicsPsoExt {
     pub logic_op_enable: bool,
     /// Output-merger logic operation mapped from `D3D12_LOGIC_OP` (`VkLogicOp`).
     pub logic_op: D3d12ExecLogicOp,
+    /// Strip-cut primitive restart index value mapped from `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`.
+    pub ib_strip_cut_value: D3d12ExecStripCutValue,
 }
 
 /// Depth/stencil and color MSAA resolve mode mapped from `D3D12_RESOLVE_MODE`.
@@ -620,6 +645,12 @@ impl D3d12ExecGraphicsPsoExt {
     pub const fn with_logic_op(mut self, enable: bool, logic_op: D3d12ExecLogicOp) -> Self {
         self.logic_op_enable = enable;
         self.logic_op = logic_op;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_strip_cut_value(mut self, value: D3d12ExecStripCutValue) -> Self {
+        self.ib_strip_cut_value = value;
         self
     }
 }

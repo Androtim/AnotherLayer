@@ -1034,6 +1034,7 @@ mod tests {
             rt_formats: vec![28],
             depth_format: 0,
             sample_count: 1,
+            primitive_restart_enable: false,
         };
         let key_4x = GfxPipelineKey {
             sample_count: 4,

@@ -63,10 +63,10 @@ pub use types::{
     D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtGeomSpec,
     D3d12ExecRtHitGroupSpec, D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec,
     D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
-    D3d12ExecStencilOpDesc, D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate,
-    D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape,
-    D3d12PackedMipInfo, D3d12ShaderContainerKind, ExecMemoryTrimStats, ExecRingRetirementStats,
-    SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX,
+    D3d12ExecStencilOpDesc, D3d12ExecStripCutValue, D3d12ExecSubresourceTiling,
+    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
+    D3d12ExecTileShape, D3d12PackedMipInfo, D3d12ShaderContainerKind, ExecMemoryTrimStats,
+    ExecRingRetirementStats, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX,
     D3D12_STANDARD_TILE_SIZE_BYTES, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP, DS_SPIRV_BINDING_OFFSET,
     GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
@@ -841,6 +841,13 @@ impl D3d12VkExecutor {
         let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
         ext.logic_op_enable = enable;
         ext.logic_op = logic_op;
+        self.set_graphics_pso_ext(pso_id, ext);
+    }
+
+    /// Configures `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE` primitive restart for `pso_id`.
+    pub fn set_graphics_pso_strip_cut_value(&mut self, pso_id: u64, value: D3d12ExecStripCutValue) {
+        let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
+        ext.ib_strip_cut_value = value;
         self.set_graphics_pso_ext(pso_id, ext);
     }
 
@@ -4667,6 +4674,7 @@ float4 PSMain() : SV_TARGET { return tint; }
                         rt_formats: vec![37],
                         depth_format: 0,
                         sample_count: 1,
+                        primitive_restart_enable: false,
                     },
                     &pso_spec,
                     &D3d12ExecGraphicsPsoExt::default(),

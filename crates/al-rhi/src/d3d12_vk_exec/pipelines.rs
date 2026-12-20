@@ -20,6 +20,7 @@ use super::mesh;
 use super::types::{
     D3d12ExecComputePsoSpec, D3d12ExecConservativeRasterMode, D3d12ExecGraphicsPsoExt,
     D3d12ExecGraphicsPsoSpec, D3d12ExecInputElement, D3d12ExecStencilOpDesc,
+    D3d12ExecStripCutValue,
 };
 use super::D3d12VkExecutor;
 use crate::pso_prewarm::{PipelineKey, PrewarmPriority, PsoCompiler};
@@ -74,6 +75,7 @@ pub(super) struct GfxPipelineKey {
     pub rt_formats: Vec<u32>,
     pub depth_format: u32,
     pub sample_count: u32,
+    pub primitive_restart_enable: bool,
 }
 
 pub(super) struct CachedComputePipe {
@@ -120,6 +122,7 @@ pub(super) struct ExecGfxPrewarmDesc {
     pub rt_formats: Vec<u32>,
     pub depth_format: u32,
     pub eff_samples: u32,
+    pub primitive_restart_enable: bool,
 }
 
 // SAFETY: Shader modules and pipeline layouts referenced inside `ExecGfxPrewarmDesc` belong to
@@ -187,8 +190,170 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             &desc.rt_formats,
             desc.depth_format,
             desc.eff_samples,
+            desc.primitive_restart_enable,
         )
     }
+}
+
+/// Returns `true` when `spec` enables blending on RT0 with any D3D12 dual-source factor
+/// (`SRC1_COLOR`, `INV_SRC1_COLOR`, `SRC1_ALPHA`, `INV_SRC1_ALPHA`).
+#[inline]
+#[must_use]
+pub(super) const fn spec_uses_dual_src_blend(spec: &D3d12ExecGraphicsPsoSpec) -> bool {
+    if !spec.blend_enable[0] {
+        return false;
+    }
+    matches!(spec.src_blend[0], 16..=19)
+        || matches!(spec.dst_blend[0], 16..=19)
+        || matches!(spec.src_blend_alpha[0], 16..=19)
+        || matches!(spec.dst_blend_alpha[0], 16..=19)
+}
+
+/// Resolves whether Vulkan `primitiveRestartEnable` should be active for a draw given
+/// `D3D12_INDEX_BUFFER_STRIP_CUT_VALUE`, D3D12 topology, bound index buffer DXGI format
+/// (`57` = `R16_UINT`, `42` = `R32_UINT`), and whether tessellation is active.
+///
+/// Vulkan core requires `primitiveRestartEnable == VK_FALSE` on list/patch topologies, and
+/// D3D12 only cuts when the bound index buffer width matches `IBStripCutValue`.
+#[inline]
+#[must_use]
+pub(super) const fn resolve_primitive_restart_enable(
+    strip_cut: D3d12ExecStripCutValue,
+    d3d_topology: u32,
+    ib_dxgi_format: Option<u32>,
+    is_tess: bool,
+) -> bool {
+    if is_tess || !matches!(d3d_topology, 3 | 5) {
+        return false;
+    }
+    match strip_cut {
+        D3d12ExecStripCutValue::Disabled => false,
+        D3d12ExecStripCutValue::Cut0xFFFF => matches!(ib_dxgi_format, Some(57)),
+        D3d12ExecStripCutValue::Cut0xFFFFFFFF => matches!(ib_dxgi_format, Some(42)),
+    }
+}
+
+/// Rewrites fragment shader SPIR-V outputs declared as `(Location 0)` and `(Location 1)`
+/// without `Decoration::Index` into Vulkan dual-source blending outputs
+/// `(Location 0, Index 0)` and `(Location 0, Index 1)`.
+///
+/// Returns `Cow::Borrowed(words)` unchanged if the module is not a fragment shader, already
+/// carries `Decoration::Index` on a color output, or does not have exactly two color outputs
+/// at locations 0 and 1.
+pub(super) fn patch_spirv_dual_source_outputs(words: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    let mut is_fragment = false;
+    let mut output_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut builtin_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut loc_by_var: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut has_index_dec = false;
+
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > words.len() - idx {
+            return std::borrow::Cow::Borrowed(words);
+        }
+        match op {
+            15 if wc >= 2 && words[idx + 1] == 4 => {
+                // OpEntryPoint Fragment
+                is_fragment = true;
+            }
+            59 if wc >= 4 && words[idx + 3] == 3 => {
+                // OpVariable <ty> <id> Output
+                output_vars.insert(words[idx + 2]);
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    if !is_fragment || output_vars.len() < 2 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    idx = 5;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if op == 71 && wc >= 3 {
+            let target = words[idx + 1];
+            let dec = words[idx + 2];
+            if output_vars.contains(&target) {
+                match dec {
+                    11 => {
+                        // BuiltIn
+                        builtin_vars.insert(target);
+                    }
+                    32 => {
+                        // Index
+                        has_index_dec = true;
+                    }
+                    30 if wc >= 4 => {
+                        // Location
+                        loc_by_var.insert(target, words[idx + 3]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        idx += wc;
+    }
+    if has_index_dec {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    let mut loc0_id: Option<u32> = None;
+    let mut loc1_id: Option<u32> = None;
+    for (&var_id, &loc) in &loc_by_var {
+        if builtin_vars.contains(&var_id) {
+            continue;
+        }
+        match loc {
+            0 if loc0_id.is_none() => loc0_id = Some(var_id),
+            1 if loc1_id.is_none() => loc1_id = Some(var_id),
+            _ => return std::borrow::Cow::Borrowed(words),
+        }
+    }
+    let (Some(loc0), Some(loc1)) = (loc0_id, loc1_id) else {
+        return std::borrow::Cow::Borrowed(words);
+    };
+
+    let mut out = Vec::with_capacity(words.len() + 8);
+    out.extend_from_slice(&words[..5]);
+    let mut added_idx0 = false;
+    let mut added_idx1 = false;
+    idx = 5;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if op == 71 && wc == 4 && words[idx + 2] == 30 {
+            let target = words[idx + 1];
+            let loc = words[idx + 3];
+            if target == loc0 && loc == 0 && !added_idx0 {
+                out.extend_from_slice(&words[idx..idx + wc]);
+                out.extend_from_slice(&[(4u32 << 16) | 71, loc0, 32, 0]);
+                added_idx0 = true;
+                idx += wc;
+                continue;
+            }
+            if target == loc1 && loc == 1 && !added_idx1 {
+                out.extend_from_slice(&[word0, loc1, 30, 0]);
+                out.extend_from_slice(&[(4u32 << 16) | 71, loc1, 32, 1]);
+                added_idx1 = true;
+                idx += wc;
+                continue;
+            }
+        }
+        out.extend_from_slice(&words[idx..idx + wc]);
+        idx += wc;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// SPIR-V `SpecId` used by `al-shader` for `RenderTargetGetSampleCount` and
@@ -409,6 +574,8 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(&ext.min_sample_shading.to_bits().to_le_bytes());
     data.push(u8::from(ext.logic_op_enable));
     data.extend_from_slice(&(ext.logic_op as u32).to_le_bytes());
+    data.extend_from_slice(&(ext.ib_strip_cut_value as u32).to_le_bytes());
+    data.push(u8::from(key.primitive_restart_enable));
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -474,6 +641,7 @@ fn compile_graphics_pipeline_raw(
     rt_formats: &[u32],
     depth_format: u32,
     eff_samples: u32,
+    primitive_restart_enable: bool,
 ) -> Result<VkPipeline, AlError> {
     let raster_samples = normalize_raster_samples(eff_samples);
     let msaa_spec = MsaaSpecConstant::for_shader(spec.ps_spirv.as_deref(), raster_samples);
@@ -524,7 +692,7 @@ fn compile_graphics_pipeline_raw(
         } else {
             d3d12_topology_to_vk(d3d_topology)
         },
-        primitive_restart_enable: 0,
+        primitive_restart_enable: u32::from(primitive_restart_enable && !has_tess),
     };
     let tess_ci = has_tess.then(|| VkPipelineTessellationStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
@@ -1209,7 +1377,15 @@ impl D3d12VkExecutor {
             };
         let ps_mod = match &spec.ps_spirv {
             Some(words) => {
-                let ps_words = layout.remap_spirv(words);
+                let dual_src_patched = if self.vk_dev.supports_dual_src_blend()
+                    && spec.num_rts == 1
+                    && spec_uses_dual_src_blend(spec)
+                {
+                    patch_spirv_dual_source_outputs(words)
+                } else {
+                    std::borrow::Cow::Borrowed(words.as_slice())
+                };
+                let ps_words = layout.remap_spirv(&dual_src_patched);
                 match self.create_shader_module(&ps_words) {
                     Ok(m) => Some(m),
                     Err(err) => {
@@ -1287,6 +1463,7 @@ impl D3d12VkExecutor {
                 rt_formats: rt_formats.clone(),
                 depth_format,
                 sample_count: eff_samples,
+                primitive_restart_enable: false,
             };
             let pkey = gfx_pipeline_prewarm_key(&gkey, spec, &ext);
             if self.prewarm_submitted.insert(pkey) {
@@ -1306,6 +1483,7 @@ impl D3d12VkExecutor {
                     rt_formats,
                     depth_format,
                     eff_samples,
+                    primitive_restart_enable: false,
                 };
                 let priority = if self.prewarm_manifest_keys.contains(&pkey) {
                     PrewarmPriority::Normal
@@ -1358,6 +1536,7 @@ impl D3d12VkExecutor {
             rt_formats: rt_formats.to_vec(),
             depth_format,
             sample_count: eff_samples,
+            primitive_restart_enable: false,
         };
         if self.gfx_pipelines.contains_key(&key) {
             return Ok(false);
@@ -1382,6 +1561,7 @@ impl D3d12VkExecutor {
             rt_formats: key.rt_formats,
             depth_format,
             eff_samples,
+            primitive_restart_enable: false,
         };
         let _ = self
             .prewarmer
@@ -1390,6 +1570,7 @@ impl D3d12VkExecutor {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn get_or_create_graphics_pipeline_sorted(
         &mut self,
         pso_id: u64,
@@ -1398,6 +1579,7 @@ impl D3d12VkExecutor {
         rt_formats: &[u32],
         depth_format: u32,
         sample_count: u32,
+        ib_dxgi_format: Option<u32>,
     ) -> Result<ResolvedGfxPipeline, AlError> {
         let pso_data = self.gfx_pso_data.get(&pso_id).ok_or_else(|| {
             AlError::invalid_input(
@@ -1406,6 +1588,7 @@ impl D3d12VkExecutor {
             )
         })?;
         let is_mesh = pso_data.ms_mod.is_some();
+        let is_tess = !is_mesh && (pso_data.hs_mod.is_some() || pso_data.ds_mod.is_some());
         let eff_samples = match sample_count {
             2 | 4 | 8 | 16 => sample_count,
             _ => match pso_data.spec.sample_count {
@@ -1415,6 +1598,16 @@ impl D3d12VkExecutor {
         };
         let eff_topo = if is_mesh { 0 } else { d3d_topology };
         let eff_strides: &[(u32, u32)] = if is_mesh { &[] } else { sorted_strides };
+        let primitive_restart_enable = if is_mesh {
+            false
+        } else {
+            resolve_primitive_restart_enable(
+                pso_data.ext.ib_strip_cut_value,
+                eff_topo,
+                ib_dxgi_format,
+                is_tess,
+            )
+        };
         let key = GfxPipelineKey {
             pso_id,
             strides: eff_strides.to_vec(),
@@ -1422,6 +1615,7 @@ impl D3d12VkExecutor {
             rt_formats: rt_formats.to_vec(),
             depth_format,
             sample_count: eff_samples,
+            primitive_restart_enable,
         };
         let pipe_layout = pso_data.layout.pipe_layout;
         let set_layout = pso_data.layout.set_layout;
@@ -1484,6 +1678,7 @@ impl D3d12VkExecutor {
                     rt_formats,
                     depth_format,
                     eff_samples,
+                    primitive_restart_enable,
                 )?,
             }
         } else {
@@ -1519,6 +1714,7 @@ impl D3d12VkExecutor {
                 rt_formats,
                 depth_format,
                 eff_samples,
+                primitive_restart_enable,
             )?
         };
         self.pipelines_compiled_since_flush += 1;
@@ -1552,6 +1748,7 @@ impl D3d12VkExecutor {
             rt_formats,
             depth_format,
             sample_count,
+            None,
         )
     }
 }
