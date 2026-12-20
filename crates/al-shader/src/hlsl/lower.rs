@@ -182,6 +182,8 @@ pub(crate) struct Lowerer<'a> {
     resource_scopes: Vec<BTreeMap<String, String>>,
     pub entry_outputs: Vec<SigField>,
     pub entry_ret_ty: Ty,
+    /// Maps `(param_name, field_path)` of entry-point PS inputs to `(v_reg, mask, ty)` for `EvaluateAttribute*`.
+    pub entry_input_regs: BTreeMap<(String, Vec<String>), (u32, u8, Ty)>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
     pub sampler_dyn_sources: BTreeMap<u32, (String, u32, u32)>,
     inline_stack: Vec<InlineFnCtx>,
@@ -252,10 +254,29 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
         "SV_POSITION" => (1, "SV_Position"),
         "SV_VERTEXID" if is_vs_in => (6, "SV_VertexID"),
         "SV_INSTANCEID" if is_vs_in => (8, "SV_InstanceID"),
-        // Spec: d3dcommon.h D3D_NAME_TARGET = 64 (68 is DEPTH_LESS_EQUAL), D3D_NAME_DEPTH = 65 (17 is invalid).
+        "SV_ISFRONTFACE" if !is_vs_in => (9, "SV_IsFrontFace"),
+        "SV_SAMPLEINDEX" if !is_vs_in => (10, "SV_SampleIndex"),
+        "SV_BARYCENTRICS" if !is_vs_in => (23, "SV_Barycentrics"),
+        // Spec: d3dcommon.h D3D_NAME_TARGET = 64, DEPTH = 65, COVERAGE = 66,
+        // DEPTH_GREATER_EQUAL = 67, DEPTH_LESS_EQUAL = 68, STENCIL_REF = 69.
         "SV_TARGET" => (64, "SV_Target"),
         "SV_DEPTH" => (65, "SV_Depth"),
+        "SV_COVERAGE" if !is_vs_in => (66, "SV_Coverage"),
+        "SV_DEPTHGREATEREQUAL" if !is_vs_in => (67, "SV_DepthGreaterEqual"),
+        "SV_DEPTHLESSEQUAL" if !is_vs_in => (68, "SV_DepthLessEqual"),
+        "SV_STENCILREF" if !is_vs_in => (69, "SV_StencilRef"),
         _ => (0, ""),
+    }
+}
+
+fn ps_output_dst_op(sysval: u32, reg: u32, mask: u8) -> Op {
+    match sysval {
+        65 => Op::dst_o_depth(),
+        66 => Op::dst_o_mask(),
+        67 => Op::dst_o_depth_ge(),
+        68 => Op::dst_o_depth_le(),
+        69 => Op::dst_o_stencil_ref(),
+        _ => Op::dst_o(reg, mask),
     }
 }
 
@@ -638,6 +659,7 @@ impl<'a> Lowerer<'a> {
             resource_scopes: vec![BTreeMap::new()],
             entry_outputs: Vec::new(),
             entry_ret_ty: Ty::Scalar(ScalarTy::Void),
+            entry_input_regs: BTreeMap::new(),
             compute_sys_regs: BTreeMap::new(),
             sampler_dyn_sources: BTreeMap::new(),
             inline_stack: Vec::new(),
@@ -741,8 +763,8 @@ impl<'a> Lowerer<'a> {
                     )
                 })?;
                 let (sysval, _) = sysval_from_semantic(sem, is_vs_in);
-                let is_depth = sysval == 17;
-                let reg = if is_depth {
+                let is_regless_sv = matches!(sysval, 65..=69);
+                let reg = if is_regless_sv {
                     u32::MAX
                 } else {
                     let r = *next_reg;
@@ -754,7 +776,7 @@ impl<'a> Lowerer<'a> {
                     semantic: sem.clone(),
                     interp,
                     reg,
-                    mask: if sysval == 1 || sysval == 68 {
+                    mask: if sysval == 1 || sysval == 64 {
                         0xF
                     } else {
                         ty_mask(ty)
@@ -1799,11 +1821,7 @@ impl<'a> Lowerer<'a> {
                     if outputs.len() == 1 && outputs[0].path.is_empty() {
                         let out_f = &outputs[0];
                         let cv = self.cast_val(&ev, &out_f.ty, *span)?;
-                        let dst = if out_f.sysval == 17 {
-                            Op::dst_o_depth()
-                        } else {
-                            Op::dst_o(out_f.reg, out_f.mask)
-                        };
+                        let dst = ps_output_dst_op(out_f.sysval, out_f.reg, out_f.mask);
                         self.sm5.emit_body(
                             OP_MOV,
                             false,
@@ -1822,11 +1840,7 @@ impl<'a> Lowerer<'a> {
                                     regs: vec![ev.regs[*start_r]],
                                 };
                                 let cv = self.cast_val(&fval, &out_f.ty, *span)?;
-                                let dst = if out_f.sysval == 17 {
-                                    Op::dst_o_depth()
-                                } else {
-                                    Op::dst_o(out_f.reg, out_f.mask)
-                                };
+                                let dst = ps_output_dst_op(out_f.sysval, out_f.reg, out_f.mask);
                                 self.sm5.emit_body(
                                     OP_MOV,
                                     false,
@@ -5151,17 +5165,29 @@ impl<'a> Lowerer<'a> {
                             );
                         }
                     } else {
-                        let interp = if f.interp == InterpMode::NoInterpolation || f.comp_type != 3
-                        {
-                            1u32 << 11
+                        let interp_tok = if f.comp_type != 3 {
+                            InterpMode::NoInterpolation.to_sm5_interp_token()
                         } else {
-                            2u32 << 11
+                            f.interp.to_sm5_interp_token()
                         };
-                        if f.sysval == 1 {
+                        let interp = interp_tok << 11;
+                        if f.sysval == 66 {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT),
+                                &[Op::src_v_coverage()],
+                                &[],
+                            );
+                        } else if f.sysval == 9 || f.sysval == 10 {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_PS_SGV),
+                                &[Op::dcl_v(f.reg, f.mask)],
+                                &[f.sysval],
+                            );
+                        } else if f.sysval == 1 || f.sysval == 23 {
                             l.sm5.emit_decl_words(
                                 u32::from(OP_DCL_INPUT_PS_SIV) | interp,
                                 &[Op::dcl_v(f.reg, f.mask)],
-                                &[1],
+                                &[f.sysval],
                             );
                         } else {
                             l.sm5.emit_decl_words(
@@ -5173,9 +5199,12 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 for f in &osgn_elems {
-                    if f.sysval == 17 {
-                        l.sm5
-                            .emit_decl_words(u32::from(OP_DCL_OUTPUT), &[Op::dst_o_depth()], &[]);
+                    if matches!(f.sysval, 65..=69) {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT),
+                            &[ps_output_dst_op(f.sysval, f.reg, f.mask)],
+                            &[],
+                        );
                     } else if f.sysval == 1 {
                         l.sm5.emit_decl_words(
                             u32::from(OP_DCL_OUTPUT_SIV),
@@ -5195,13 +5224,20 @@ impl<'a> Lowerer<'a> {
                     let regs: Vec<u32> = fields
                         .iter()
                         .map(|f| {
+                            if !is_vs {
+                                l.entry_input_regs.insert(
+                                    (p.name.clone(), f.path.clone()),
+                                    (f.reg, f.mask, f.ty.clone()),
+                                );
+                            }
                             let r = l.alloc_temp();
-                            l.sm5.emit_body(
-                                OP_MOV,
-                                false,
-                                false,
-                                &[Op::dst_r(r, f.mask), Op::src_v(f.reg, [0, 1, 2, 3])],
-                            );
+                            let src = if !is_vs && f.sysval == 66 {
+                                Op::src_v_coverage()
+                            } else {
+                                Op::src_v(f.reg, [0, 1, 2, 3])
+                            };
+                            l.sm5
+                                .emit_body(OP_MOV, false, false, &[Op::dst_r(r, f.mask), src]);
                             r
                         })
                         .collect();

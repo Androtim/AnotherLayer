@@ -178,6 +178,9 @@ const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
+const GLSL_INTERPOLATE_AT_CENTROID: u32 = 76;
+const GLSL_INTERPOLATE_AT_SAMPLE: u32 = 77;
+const GLSL_INTERPOLATE_AT_OFFSET: u32 = 78;
 const GLSL_N_MIN: u32 = 79;
 const GLSL_N_MAX: u32 = 80;
 const GLSL_N_CLAMP: u32 = 81;
@@ -186,6 +189,7 @@ const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
+const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
@@ -193,9 +197,12 @@ const CAP_SAMPLED_BUFFER: u32 = 46;
 const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_IMAGE_QUERY: u32 = 50;
+const CAP_INTERPOLATION_FUNCTION: u32 = 52;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
@@ -214,6 +221,8 @@ const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
+const EXEC_MODE_DEPTH_GREATER: u32 = 14;
+const EXEC_MODE_DEPTH_LESS: u32 = 15;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_INPUT_POINTS: u32 = 19;
 const EXEC_MODE_INPUT_LINES: u32 = 20;
@@ -226,6 +235,7 @@ const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
 const EXEC_MODE_OUTPUT_POINTS: u32 = 27;
 const EXEC_MODE_OUTPUT_LINE_STRIP: u32 = 28;
 const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
+const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_INPUT: u32 = 1;
@@ -238,7 +248,10 @@ const SC_STORAGE_BUFFER: u32 = 12;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
 const DEC_FLAT: u32 = 14;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
 const DEC_LOCATION: u32 = 30;
 const DEC_INDEX: u32 = 32;
 const DEC_PATCH: u32 = 15;
@@ -255,6 +268,9 @@ const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
 const BUILTIN_FRAG_COORD: u32 = 15;
+const BUILTIN_FRONT_FACING: u32 = 17;
+const BUILTIN_SAMPLE_ID: u32 = 18;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
@@ -262,6 +278,8 @@ const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
 const BUILTIN_VERTEX_INDEX: u32 = 42;
 const BUILTIN_INSTANCE_INDEX: u32 = 43;
+const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
+const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
@@ -444,6 +462,13 @@ struct ProgramDecls {
     input_regs: BTreeMap<u32, InRegInfo>,
     output_regs: BTreeMap<u32, OutRegInfo>,
     uses_depth_out: bool,
+    depth_out_mode: u8, // 0=none, 1=replace, 2=greater, 3=less
+    uses_coverage_in: bool,
+    uses_coverage_out: bool,
+    uses_stencil_ref_out: bool,
+    uses_sample_rate_shading: bool,
+    uses_eval_ops: bool,
+    uses_barycentrics: bool,
     uses_vertex_id: Option<(u32, u8)>,
     uses_instance_id: Option<(u32, u8)>,
     uses_global_id: bool,
@@ -468,7 +493,10 @@ struct InRegInfo {
     is_sys_pos: bool,
     is_vertex_id: bool,
     is_instance_id: bool,
-    flat: bool,
+    is_front_face: bool,
+    is_sample_index: bool,
+    is_barycentrics: bool,
+    interp_mode: u8, // D3D10_SB_INTERPOLATION_MODE: 1=const, 2=lin, 3=lin_centroid, 4=nopersp, 5=nopersp_centroid, 6=lin_sample, 7=nopersp_sample
     mask: u8,
     component_type: u32,
     tess_factor_outer_idx: Option<u32>,
@@ -481,7 +509,10 @@ impl Default for InRegInfo {
             is_sys_pos: false,
             is_vertex_id: false,
             is_instance_id: false,
-            flat: false,
+            is_front_face: false,
+            is_sample_index: false,
+            is_barycentrics: false,
+            interp_mode: 0,
             mask: 0,
             component_type: 3,
             tess_factor_outer_idx: None,
@@ -532,6 +563,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut input_regs: BTreeMap<u32, InRegInfo> = BTreeMap::new();
     let mut output_regs: BTreeMap<u32, OutRegInfo> = BTreeMap::new();
     let mut uses_depth_out = false;
+    let mut depth_out_mode = 0u8;
+    let mut uses_coverage_in = false;
+    let mut uses_coverage_out = false;
+    let mut uses_stencil_ref_out = false;
+    let mut uses_sample_rate_shading = false;
+    let mut uses_eval_ops = false;
+    let mut uses_barycentrics = false;
     let mut uses_vertex_id = None;
     let mut uses_instance_id = None;
     let mut uses_global_id = false;
@@ -566,6 +604,10 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut next_out_inner = 0u32;
 
     for sig in &container.input_signature {
+        if sig.system_value_type == 66 || sig.semantic_name.eq_ignore_ascii_case("SV_Coverage") {
+            uses_coverage_in = true;
+            continue;
+        }
         let e = input_regs.entry(sig.register).or_default();
         e.mask |= sig.mask;
         if matches!(sig.component_type, 1..=3) {
@@ -577,15 +619,55 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             e.is_vertex_id = true;
         } else if sig.system_value_type == 8 {
             e.is_instance_id = true;
+        } else if sig.system_value_type == 9
+            || sig.semantic_name.eq_ignore_ascii_case("SV_IsFrontFace")
+        {
+            e.is_front_face = true;
+        } else if sig.system_value_type == 10
+            || sig.semantic_name.eq_ignore_ascii_case("SV_SampleIndex")
+        {
+            e.is_sample_index = true;
+            uses_sample_rate_shading = true;
+        } else if sig.system_value_type == 23
+            || sig.semantic_name.eq_ignore_ascii_case("SV_Barycentrics")
+        {
+            e.is_barycentrics = true;
+            uses_barycentrics = true;
         }
     }
     for sig in &container.output_signature {
-        // Spec: d3dcommon.h D3D_NAME_DEPTH = 65, D3D_NAME_DEPTH_GREATER_EQUAL = 67,
-        // D3D_NAME_DEPTH_LESS_EQUAL = 68 (17 is not a valid D3D_NAME value).
-        if matches!(sig.system_value_type, 65 | 67 | 68)
-            || sig.semantic_name.eq_ignore_ascii_case("SV_Depth")
+        // Spec: d3dcommon.h D3D_NAME_DEPTH = 65, D3D_NAME_COVERAGE = 66,
+        // D3D_NAME_DEPTH_GREATER_EQUAL = 67, D3D_NAME_DEPTH_LESS_EQUAL = 68,
+        // D3D_NAME_STENCIL_REF = 69.
+        if sig.system_value_type == 65 || sig.semantic_name.eq_ignore_ascii_case("SV_Depth") {
+            uses_depth_out = true;
+            if depth_out_mode == 0 {
+                depth_out_mode = 1;
+            }
+            continue;
+        }
+        if sig.system_value_type == 67
+            || sig
+                .semantic_name
+                .eq_ignore_ascii_case("SV_DepthGreaterEqual")
         {
             uses_depth_out = true;
+            depth_out_mode = 2;
+            continue;
+        }
+        if sig.system_value_type == 68
+            || sig.semantic_name.eq_ignore_ascii_case("SV_DepthLessEqual")
+        {
+            uses_depth_out = true;
+            depth_out_mode = 3;
+            continue;
+        }
+        if sig.system_value_type == 66 || sig.semantic_name.eq_ignore_ascii_case("SV_Coverage") {
+            uses_coverage_out = true;
+            continue;
+        }
+        if sig.system_value_type == 69 || sig.semantic_name.eq_ignore_ascii_case("SV_StencilRef") {
+            uses_stencil_ref_out = true;
             continue;
         }
         let e = output_regs.entry(sig.register).or_default();
@@ -924,6 +1006,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             }
                             declares_gs_instance_id = true;
                         }
+                        Sm5RegType::InputCoverageMask => {
+                            uses_coverage_in = true;
+                        }
                         Sm5RegType::Input => {
                             let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
                                 op.indices[1]
@@ -933,10 +1018,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             let e = input_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
                             if insn.opcode == Sm5Opcode::DclInputPs {
-                                let interp =
-                                    (insn.raw_words.first().copied().unwrap_or(0) >> 11) & 0xF;
-                                if interp == 1 {
-                                    e.flat = true;
+                                let interp = ((insn.raw_words.first().copied().unwrap_or(0) >> 11)
+                                    & 0xF) as u8;
+                                if interp != 0 {
+                                    e.interp_mode = interp;
+                                    if matches!(interp, 6 | 7) {
+                                        uses_sample_rate_shading = true;
+                                    }
                                 }
                             }
                         }
@@ -961,6 +1049,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         } else if sv == 8 {
                             e.is_instance_id = true;
                             uses_instance_id = Some((reg, op.write_mask.max(1)));
+                        } else if sv == 9 && stage == ShaderStage::Fragment {
+                            e.is_front_face = true;
+                        } else if sv == 10 && stage == ShaderStage::Fragment {
+                            e.is_sample_index = true;
+                            uses_sample_rate_shading = true;
                         }
                     }
                 }
@@ -985,6 +1078,21 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             e.mask |= op.write_mask.max(1);
                             if sv == 1 {
                                 e.is_sys_pos = true;
+                            } else if sv == 23 && stage == ShaderStage::Fragment {
+                                e.is_barycentrics = true;
+                                uses_barycentrics = true;
+                                if insn.opcode == Sm5Opcode::DclInputPsSiv {
+                                    let interp = ((insn.raw_words.first().copied().unwrap_or(0)
+                                        >> 11)
+                                        & 0xF)
+                                        as u8;
+                                    if interp != 0 {
+                                        e.interp_mode = interp;
+                                        if matches!(interp, 6 | 7) {
+                                            uses_sample_rate_shading = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         Sm5RegType::InputControlPoint => {
@@ -1018,10 +1126,29 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     }
                 }
             }
+            Sm5Opcode::EvalCentroid | Sm5Opcode::EvalSampleIndex | Sm5Opcode::EvalSnapped => {
+                uses_eval_ops = true;
+                uses_sample_rate_shading = true;
+            }
             Sm5Opcode::DclOutput => {
                 if let Some(op) = insn.operands.first() {
                     match op.reg_type {
-                        Sm5RegType::OutputDepth => uses_depth_out = true,
+                        Sm5RegType::OutputDepth => {
+                            uses_depth_out = true;
+                            if depth_out_mode == 0 {
+                                depth_out_mode = 1;
+                            }
+                        }
+                        Sm5RegType::OutputDepthGreaterEqual => {
+                            uses_depth_out = true;
+                            depth_out_mode = 2;
+                        }
+                        Sm5RegType::OutputDepthLessEqual => {
+                            uses_depth_out = true;
+                            depth_out_mode = 3;
+                        }
+                        Sm5RegType::OutputCoverageMask => uses_coverage_out = true,
+                        Sm5RegType::OutputStencilRef => uses_stencil_ref_out = true,
                         Sm5RegType::Output => {
                             let reg = op.indices.first().copied().unwrap_or(0);
                             if stage == ShaderStage::Hull && hs_in_patch_phase {
@@ -1122,7 +1249,23 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     }
                     uses_gs_instance_id = true;
                 }
-                Sm5RegType::OutputDepth => uses_depth_out = true,
+                Sm5RegType::OutputDepth => {
+                    uses_depth_out = true;
+                    if depth_out_mode == 0 {
+                        depth_out_mode = 1;
+                    }
+                }
+                Sm5RegType::OutputDepthGreaterEqual => {
+                    uses_depth_out = true;
+                    depth_out_mode = 2;
+                }
+                Sm5RegType::OutputDepthLessEqual => {
+                    uses_depth_out = true;
+                    depth_out_mode = 3;
+                }
+                Sm5RegType::InputCoverageMask => uses_coverage_in = true,
+                Sm5RegType::OutputCoverageMask => uses_coverage_out = true,
+                Sm5RegType::OutputStencilRef => uses_stencil_ref_out = true,
                 _ => {}
             }
         }
@@ -1254,6 +1397,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         input_regs,
         output_regs,
         uses_depth_out,
+        depth_out_mode,
+        uses_coverage_in,
+        uses_coverage_out,
+        uses_stencil_ref_out,
+        uses_sample_rate_shading,
+        uses_eval_ops,
+        uses_barycentrics,
         uses_vertex_id,
         uses_instance_id,
         uses_global_id,
@@ -1678,7 +1828,11 @@ struct CachedCb {
 fn dst_mask(dst: &Sm5Operand) -> u8 {
     match dst.reg_type {
         Sm5RegType::Null => 0,
-        Sm5RegType::OutputDepth => 0x1,
+        Sm5RegType::OutputDepth
+        | Sm5RegType::OutputDepthGreaterEqual
+        | Sm5RegType::OutputDepthLessEqual
+        | Sm5RegType::OutputCoverageMask
+        | Sm5RegType::OutputStencilRef => 0x1,
         _ => dst.write_mask & 0xF,
     }
 }
@@ -1833,8 +1987,14 @@ struct LowerCtx<'a> {
     in_loc_vars: BTreeMap<u32, (u32, u32)>,
     out_loc_vars: BTreeMap<u32, u32>,
     in_pos_var: Option<u32>,
+    in_front_facing_var: Option<u32>,
+    in_sample_id_var: Option<u32>,
+    in_sample_mask_var: Option<u32>,
+    in_bary_var: Option<u32>,
     out_pos_var: Option<u32>,
     out_depth_var: Option<u32>,
+    out_sample_mask_var: Option<u32>,
+    out_stencil_ref_var: Option<u32>,
     in_vertex_id: Option<u32>,
     in_instance_id: Option<u32>,
     in_gs_instance_id: Option<u32>,
@@ -1864,6 +2024,8 @@ struct LowerCtx<'a> {
     o_vars: BTreeMap<u32, u32>,
     o_patch_vars: BTreeMap<u32, u32>,
     o_depth_shadow: Option<u32>,
+    o_mask_shadow: Option<u32>,
+    o_stencil_ref_shadow: Option<u32>,
     // Basic-block-local register / read-only load caches (flushed & cleared on every CF boundary)
     r_cache: Vec<CachedReg>,
     o_cache: BTreeMap<u32, CachedReg>,
@@ -1902,6 +2064,22 @@ impl<'a> LowerCtx<'a> {
         }
         if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
             b.cap(CAP_TESSELLATION);
+        }
+        if stage == ShaderStage::Fragment {
+            if decls.uses_sample_rate_shading || decls.uses_eval_ops {
+                b.cap(CAP_SAMPLE_RATE_SHADING);
+            }
+            if decls.uses_eval_ops {
+                b.cap(CAP_INTERPOLATION_FUNCTION);
+            }
+            if decls.uses_stencil_ref_out {
+                b.ext("SPV_EXT_shader_stencil_export");
+                b.cap(CAP_STENCIL_EXPORT_EXT);
+            }
+            if decls.uses_barycentrics {
+                b.ext("SPV_KHR_fragment_shader_barycentric");
+                b.cap(CAP_FRAGMENT_BARYCENTRIC_KHR);
+            }
         }
         let glsl_id = b.alloc();
         let mut ext_ops = vec![glsl_id];
@@ -1995,8 +2173,14 @@ impl<'a> LowerCtx<'a> {
             in_loc_vars: BTreeMap::new(),
             out_loc_vars: BTreeMap::new(),
             in_pos_var: None,
+            in_front_facing_var: None,
+            in_sample_id_var: None,
+            in_sample_mask_var: None,
+            in_bary_var: None,
             out_pos_var: None,
             out_depth_var: None,
+            out_sample_mask_var: None,
+            out_stencil_ref_var: None,
             in_vertex_id: None,
             in_instance_id: None,
             in_gs_instance_id: None,
@@ -2024,6 +2208,8 @@ impl<'a> LowerCtx<'a> {
             o_vars: BTreeMap::new(),
             o_patch_vars: BTreeMap::new(),
             o_depth_shadow: None,
+            o_mask_shadow: None,
+            o_stencil_ref_shadow: None,
             r_cache: Vec::new(),
             o_cache: BTreeMap::new(),
             cb_cache: BTreeMap::new(),
@@ -2803,6 +2989,59 @@ impl<'a> LowerCtx<'a> {
             if info.is_vertex_id || info.is_instance_id {
                 continue;
             }
+            if self.stage == ShaderStage::Fragment && info.is_front_face {
+                if self.in_front_facing_var.is_none() {
+                    let ptr_in_bool = self.ptr_type(SC_INPUT, self.t_bool);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_bool, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRONT_FACING]);
+                    self.in_front_facing_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            if self.stage == ShaderStage::Fragment && info.is_sample_index {
+                if self.in_sample_id_var.is_none() {
+                    let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_u32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_ID]);
+                    self.in_sample_id_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
+            if self.stage == ShaderStage::Fragment && info.is_barycentrics {
+                if self.in_bary_var.is_none() {
+                    let ptr_in_v3f32 = self.ptr_type(SC_INPUT, self.t_v3f32);
+                    let v = self.b.alloc();
+                    SpvBuilder::push_inst(
+                        &mut self.b.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_v3f32, v, SC_INPUT],
+                    );
+                    self.b.dec(v, DEC_BUILTIN, &[BUILTIN_BARY_COORD_KHR]);
+                    if matches!(info.interp_mode, 4 | 5 | 7) {
+                        self.b.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                    }
+                    if matches!(info.interp_mode, 3 | 5) {
+                        self.b.dec(v, DEC_CENTROID, &[]);
+                    } else if matches!(info.interp_mode, 6 | 7) {
+                        self.b.dec(v, DEC_SAMPLE, &[]);
+                    }
+                    self.in_bary_var = Some(v);
+                    iface_vars.push(v);
+                }
+                continue;
+            }
             if info.is_sys_pos {
                 if self.stage == ShaderStage::Fragment {
                     let v = self.b.alloc();
@@ -2876,8 +3115,22 @@ impl<'a> LowerCtx<'a> {
                 &[ptr_in_ty, v, SC_INPUT],
             );
             self.b.dec(v, DEC_LOCATION, &[reg]);
-            if info.flat && self.stage == ShaderStage::Fragment {
-                self.b.dec(v, DEC_FLAT, &[]);
+            if self.stage == ShaderStage::Fragment {
+                match info.interp_mode {
+                    1 => self.b.dec(v, DEC_FLAT, &[]),
+                    3 => self.b.dec(v, DEC_CENTROID, &[]),
+                    4 => self.b.dec(v, DEC_NO_PERSPECTIVE, &[]),
+                    5 => {
+                        self.b.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                        self.b.dec(v, DEC_CENTROID, &[]);
+                    }
+                    6 => self.b.dec(v, DEC_SAMPLE, &[]),
+                    7 => {
+                        self.b.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                        self.b.dec(v, DEC_SAMPLE, &[]);
+                    }
+                    _ => {}
+                }
             }
             self.in_loc_vars.insert(reg, (v, comp_ty));
             iface_vars.push(v);
@@ -3005,6 +3258,26 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
+        if self.decls.uses_coverage_in && self.stage == ShaderStage::Fragment {
+            let c1 = self.const_u32(1);
+            let arr_u32_1 = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_u32_1, self.t_u32, c1],
+            );
+            let ptr_in_mask = self.ptr_type(SC_INPUT, arr_u32_1);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_mask, v, SC_INPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_MASK]);
+            self.in_sample_mask_var = Some(v);
+            iface_vars.push(v);
+        }
+
         if self.decls.uses_depth_out && self.stage == ShaderStage::Fragment {
             let v = self.b.alloc();
             SpvBuilder::push_inst(
@@ -3014,6 +3287,39 @@ impl<'a> LowerCtx<'a> {
             );
             self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_DEPTH]);
             self.out_depth_var = Some(v);
+            iface_vars.push(v);
+        }
+
+        if self.decls.uses_coverage_out && self.stage == ShaderStage::Fragment {
+            let c1 = self.const_u32(1);
+            let arr_u32_1 = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_TYPE_ARRAY,
+                &[arr_u32_1, self.t_u32, c1],
+            );
+            let ptr_out_mask = self.ptr_type(SC_OUTPUT, arr_u32_1);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_mask, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_MASK]);
+            self.out_sample_mask_var = Some(v);
+            iface_vars.push(v);
+        }
+
+        if self.decls.uses_stencil_ref_out && self.stage == ShaderStage::Fragment {
+            let ptr_out_u32 = self.ptr_type(SC_OUTPUT, self.t_u32);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_u32, v, SC_OUTPUT],
+            );
+            self.b.dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_STENCIL_REF_EXT]);
+            self.out_stencil_ref_var = Some(v);
             iface_vars.push(v);
         }
 
@@ -3167,6 +3473,26 @@ impl<'a> LowerCtx<'a> {
                         OP_EXECUTION_MODE,
                         &[main_id, EXEC_MODE_DEPTH_REPLACING],
                     );
+                    if self.decls.depth_out_mode == 2 {
+                        SpvBuilder::push_inst(
+                            &mut self.b.exec_modes,
+                            OP_EXECUTION_MODE,
+                            &[main_id, EXEC_MODE_DEPTH_GREATER],
+                        );
+                    } else if self.decls.depth_out_mode == 3 {
+                        SpvBuilder::push_inst(
+                            &mut self.b.exec_modes,
+                            OP_EXECUTION_MODE,
+                            &[main_id, EXEC_MODE_DEPTH_LESS],
+                        );
+                    }
+                }
+                if self.decls.uses_stencil_ref_out {
+                    SpvBuilder::push_inst(
+                        &mut self.b.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_STENCIL_REF_REPLACING_EXT],
+                    );
                 }
             }
             _ => {}
@@ -3317,6 +3643,24 @@ impl<'a> LowerCtx<'a> {
             );
             self.o_depth_shadow = Some(dv);
         }
+        if self.decls.uses_coverage_out && self.stage == ShaderStage::Fragment {
+            let mv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_u32, mv, SC_FUNCTION],
+            );
+            self.o_mask_shadow = Some(mv);
+        }
+        if self.decls.uses_stencil_ref_out && self.stage == ShaderStage::Fragment {
+            let sv = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_u32, sv, SC_FUNCTION],
+            );
+            self.o_stencil_ref_shadow = Some(sv);
+        }
 
         let zero_v4 = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &[c0, c0, c0, c0]);
         for &rv in &self.r_vars {
@@ -3333,6 +3677,12 @@ impl<'a> LowerCtx<'a> {
         }
         if let Some(dv) = self.o_depth_shadow {
             SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[dv, c0]);
+        }
+        if let Some(mv) = self.o_mask_shadow {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[mv, c0]);
+        }
+        if let Some(sv) = self.o_stencil_ref_shadow {
+            SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[sv, c0]);
         }
         for (xv, init_id) in x_inits {
             SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[xv, init_id]);
@@ -3665,6 +4015,90 @@ impl<'a> LowerCtx<'a> {
                 },
             );
             return Ok(());
+        }
+
+        if self.stage == ShaderStage::Fragment {
+            if let Some(info) = self.decls.input_regs.get(&reg) {
+                if info.is_front_face {
+                    if let Some(ff_var) = self.in_front_facing_var {
+                        let b = self.load(self.t_bool, ff_var);
+                        let c_all1 = self.const_u32(0xFFFF_FFFF);
+                        let c0 = self.const_u32(0);
+                        let u = self.emit(OP_SELECT, self.t_u32, &[b, c_all1, c0]);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes: [
+                                    CachedLane::from_u32(u),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_sample_index {
+                    if let Some(si_var) = self.in_sample_id_var {
+                        let u = self.load(self.t_u32, si_var);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::U32Raw,
+                                native_comp_ty: self.t_u32,
+                                lanes: [
+                                    CachedLane::from_u32(u),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                    CachedLane::from_const_bits(0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_barycentrics {
+                    if let Some(b_var) = self.in_bary_var {
+                        let v3 = self.load(self.t_v3f32, b_var);
+                        let x = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[v3, 0]);
+                        let y = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[v3, 1]);
+                        let z = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[v3, 2]);
+                        let f0 = self.const_f32_bits(0);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: 0,
+                                native_kind: RegValKind::F32,
+                                native_comp_ty: self.t_f32,
+                                lanes: [
+                                    CachedLane::from_f32(x),
+                                    CachedLane::from_f32(y),
+                                    CachedLane::from_f32(z),
+                                    CachedLane::from_f32(f0),
+                                ],
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if info.is_sys_pos {
+                    if let Some(pos_var) = self.in_pos_var {
+                        let fv = self.load(self.t_v4f32, pos_var);
+                        self.in_cache.insert(
+                            (vtx, reg),
+                            CachedInput {
+                                loaded_vec_id: fv,
+                                native_kind: RegValKind::F32,
+                                native_comp_ty: self.t_f32,
+                                lanes: [CachedLane::default(); 4],
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         if let Some(&(loc_var, comp_ty)) = self.in_loc_vars.get(&reg) {
@@ -4059,6 +4493,16 @@ impl<'a> LowerCtx<'a> {
                     self.load_cached_resource(self.t_u32, var),
                 ))
             }
+            Sm5RegType::InputCoverageMask => {
+                if let Some(var) = self.in_sample_mask_var {
+                    let c0 = self.const_u32(0);
+                    let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+                    let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_u32, &[var, c0]);
+                    Ok(CachedLane::from_u32(self.load(self.t_u32, elem)))
+                } else {
+                    Ok(CachedLane::from_const_bits(1))
+                }
+            }
             Sm5RegType::GsInstanceId => {
                 let var = self
                     .in_gs_instance_id
@@ -4247,11 +4691,32 @@ impl<'a> LowerCtx<'a> {
         if mask == 0 {
             return Ok(());
         }
-        if dst.reg_type == Sm5RegType::OutputDepth {
+        if matches!(
+            dst.reg_type,
+            Sm5RegType::OutputDepth
+                | Sm5RegType::OutputDepthGreaterEqual
+                | Sm5RegType::OutputDepthLessEqual
+        ) {
             if let Some(dv) = self.o_depth_shadow {
                 let mut l0 = lanes[0];
                 let u0 = self.resolve_lane_id(&mut l0, RegValKind::U32Raw);
                 self.emit_void(OP_STORE, &[dv, u0]);
+            }
+            return Ok(());
+        }
+        if dst.reg_type == Sm5RegType::OutputCoverageMask {
+            if let Some(mv) = self.o_mask_shadow {
+                let mut l0 = lanes[0];
+                let u0 = self.resolve_lane_id(&mut l0, RegValKind::U32Raw);
+                self.emit_void(OP_STORE, &[mv, u0]);
+            }
+            return Ok(());
+        }
+        if dst.reg_type == Sm5RegType::OutputStencilRef {
+            if let Some(sv) = self.o_stencil_ref_shadow {
+                let mut l0 = lanes[0];
+                let u0 = self.resolve_lane_id(&mut l0, RegValKind::U32Raw);
+                self.emit_void(OP_STORE, &[sv, u0]);
             }
             return Ok(());
         }
@@ -5756,6 +6221,78 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 self.write_dst(dst, out, RegValKind::F32, sat)?;
+            }
+
+            Sm5Opcode::EvalCentroid | Sm5Opcode::EvalSampleIndex | Sm5Opcode::EvalSnapped => {
+                let (dst, s_attr) = match insn.opcode {
+                    Sm5Opcode::EvalCentroid => ops2(insn)?,
+                    _ => {
+                        let (d, a, _) = ops3(insn)?;
+                        (d, a)
+                    }
+                };
+                let mask = dst_mask(dst);
+                if mask == 0 {
+                    return Ok(());
+                }
+                let attr_reg = s_attr.indices.first().copied().unwrap_or(0);
+                let vec_res = if self.stage == ShaderStage::Fragment
+                    && s_attr.reg_type == Sm5RegType::Input
+                {
+                    if let Some(&(loc_var, 3)) = self.in_loc_vars.get(&attr_reg) {
+                        match insn.opcode {
+                            Sm5Opcode::EvalCentroid => Some(self.glsl(
+                                GLSL_INTERPOLATE_AT_CENTROID,
+                                self.t_v4f32,
+                                &[loc_var],
+                            )),
+                            Sm5Opcode::EvalSampleIndex => {
+                                let (_, _, s_sample) = ops3(insn)?;
+                                let sample_i =
+                                    self.eval_src_masked(s_sample, RegValKind::S32, 0x1)?[0];
+                                Some(self.glsl(
+                                    GLSL_INTERPOLATE_AT_SAMPLE,
+                                    self.t_v4f32,
+                                    &[loc_var, sample_i],
+                                ))
+                            }
+                            Sm5Opcode::EvalSnapped => {
+                                let (_, _, s_off) = ops3(insn)?;
+                                let off_xy = self.eval_src_masked(s_off, RegValKind::S32, 0x3)?;
+                                let ox_f = self.emit(OP_CONVERT_S_TO_F, self.t_f32, &[off_xy[0]]);
+                                let oy_f = self.emit(OP_CONVERT_S_TO_F, self.t_f32, &[off_xy[1]]);
+                                let inv16 = self.const_f32_bits((1.0f32 / 16.0f32).to_bits());
+                                let dx = self.emit(OP_F_MUL, self.t_f32, &[ox_f, inv16]);
+                                let dy = self.emit(OP_F_MUL, self.t_f32, &[oy_f, inv16]);
+                                let off_v2 =
+                                    self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v2f32, &[dx, dy]);
+                                Some(self.glsl(
+                                    GLSL_INTERPOLATE_AT_OFFSET,
+                                    self.t_v4f32,
+                                    &[loc_var, off_v2],
+                                ))
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(v4) = vec_res {
+                    let mut out = [0u32; 4];
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        if (mask & (1 << i)) != 0 {
+                            let comp = u32::from(s_attr.swizzle[i].min(3));
+                            *slot = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[v4, comp]);
+                        }
+                    }
+                    self.write_dst(dst, out, RegValKind::F32, sat)?;
+                } else {
+                    let a = self.eval_src_masked(s_attr, RegValKind::F32, mask)?;
+                    self.write_dst(dst, a, RegValKind::F32, sat)?;
+                }
             }
 
             Sm5Opcode::Sincos => {
@@ -7897,6 +8434,19 @@ impl<'a> LowerCtx<'a> {
             let du = self.load(self.t_u32, dv_shadow);
             let df = self.bitcast(self.t_f32, du);
             self.emit_void(OP_STORE, &[dv_out, df]);
+        }
+        if let (Some(mv_shadow), Some(mv_out)) = (self.o_mask_shadow, self.out_sample_mask_var) {
+            let mu = self.load(self.t_u32, mv_shadow);
+            let c0 = self.const_u32(0);
+            let ptr_out_u32 = self.ptr_type(SC_OUTPUT, self.t_u32);
+            let elem = self.emit(OP_ACCESS_CHAIN, ptr_out_u32, &[mv_out, c0]);
+            self.emit_void(OP_STORE, &[elem, mu]);
+        }
+        if let (Some(sv_shadow), Some(sv_out)) =
+            (self.o_stencil_ref_shadow, self.out_stencil_ref_var)
+        {
+            let su = self.load(self.t_u32, sv_shadow);
+            self.emit_void(OP_STORE, &[sv_out, su]);
         }
         Ok(())
     }

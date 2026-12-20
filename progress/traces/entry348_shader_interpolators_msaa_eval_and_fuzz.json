@@ -1,0 +1,71 @@
+{
+  "entry": 348,
+  "milestone": "Phase 2",
+  "title": "Audit and harden fragment interpolation qualifiers, MSAA/depth/stencil/barycentric system values, EvaluateAttribute* intrinsics, SPIR-V validator checks, and add 2,600 deterministic fuzz cases",
+  "branch": "entry348-shader-interpolators-msaa-eval-and-fuzz",
+  "base_commit": "fb31162",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry348_shader_interpolators_msaa_eval_and_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, parser.rs, sm5_emit.rs, lower.rs, intrinsics.rs",
+      "area": "HLSL interpolation qualifiers, fragment system values, and EvaluateAttribute* intrinsics",
+      "issue": "InterpMode only supported Linear and NoInterpolation while parser.rs discarded centroid/noperspective/sample on struct fields and omitted sample on function parameters. lower.rs still checked stale sysval 17 (SV_Depth) and 68 (SV_Target) after sysval_from_semantic was updated to 65 and 64, breaking SV_Depth emission and SV_Target write masks; SV_IsFrontFace, SV_SampleIndex, SV_Coverage, SV_DepthGreaterEqual, SV_DepthLessEqual, SV_StencilRef, SV_Barycentrics, and EvaluateAttributeAtCentroid/EvaluateAttributeAtSample/EvaluateAttributeSnapped were unimplemented.",
+      "fix": "Extended InterpMode with all seven D3D interpolation modes (1..=7) and preserved arbitrary modifier ordering in both parse_field_list and parse_function_tail. Added SM5 register types/opcodes in sm5_emit.rs (oMask, vCoverage, oDepthGE, oDepthLE, oStencilRef, dcl_input_ps_sgv, eval_snapped/eval_sample_index/eval_centroid). Fixed stale sysval 17/68 checks in lower.rs, wired all fragment system values, tracked entry_input_regs for PS inputs, and implemented EvaluateAttribute* lowering in intrinsics.rs."
+    },
+    {
+      "file": "crates/al-shader/src/dxbc.rs, sm5_spirv.rs",
+      "area": "SM5 decoding and SPIR-V fragment interpolation / MSAA / eval emission",
+      "issue": "dxbc.rs did not decode eval_snapped (0xCB), eval_sample_index (0xCC), eval_centroid (0xCD), oMask (15), vCoverage (35), oDepthGE (38), oDepthLE (39), or oStencilRef (41). sm5_spirv.rs only emitted Flat (ignoring Centroid, NoPerspective, Sample, and SampleRateShading), assumed SV_Position lived in v0, and lacked FrontFacing, SampleId, u32[1] SampleMask array, conservative depth modes, FragStencilRefEXT, BaryCoordKHR, and GLSL.std.450 InterpolateAt* lowering.",
+      "fix": "Added full opcode and register decoding in dxbc.rs. Updated sm5_spirv.rs to preserve full interp_mode, emit Flat/NoPerspective/Centroid/Sample decorations and SampleRateShading/InterpolationFunction/StencilExportEXT/FragmentBarycentricKHR capabilities and extensions, check info.is_sys_pos for any v# slot, emit SampleMask as u32[1] arrays for both input and output coverage, emit DepthReplacing with DepthGreater/DepthLess, emit StencilRefReplacingEXT, and lower eval_centroid/eval_sample_index/eval_snapped to GLSL.std.450 76/77/78 (scaling snapped integer offsets by 1/16)."
+    },
+    {
+      "file": "crates/al-shader/src/dxil.rs, dxil_tests.rs, dxil_mesh_sm66_tests.rs",
+      "area": "DXIL interpolation mode metadata, fragment system values, and dx.op.eval* / dx.op.sampleIndex",
+      "issue": "parse_dxil_sig_elem ignored metadata field 5 (InterpolationMode), so float fragment inputs never received NoPerspective/Centroid/Sample/Flat decorations. is_depth checked raw SemanticKind 17 after normalization to D3D_NAME (65/67/68), missing DepthGreaterEqual and DepthLessEqual. dx.op.sampleIndex, dx.op.evalCentroid, dx.op.evalSampleIndex, dx.op.evalSnapped, SV_SampleIndex, SV_Coverage output, SV_StencilRef, and SV_Barycentrics were missing, and dx.op.sampleIndex had to precede dx.op.sample prefix matching.",
+      "fix": "Added interp_mode to DxilSigElem parsed from metadata field 5, emitted all interpolation decorations and required capabilities/extensions/execution modes, fixed is_depth checks to use normalized D3D_NAME 65/67/68, implemented SV_SampleIndex, SV_Coverage input/output as u32[1] arrays, SV_StencilRef, SV_Barycentrics, dx.op.sampleIndex (matched before dx.op.sample), and dx.op.evalCentroid/evalSampleIndex/evalSnapped."
+    },
+    {
+      "file": "crates/al-shader/src/spirv.rs",
+      "area": "SPIR-V validator hardening",
+      "issue": "validate_spirv did not enforce SampleMask array typing, SampleRateShading for Sample/SampleId, InterpolationFunction for GLSL.std.450 InterpolateAt*, DepthReplacing for FragDepth, mutual exclusion of DepthGreater and DepthLess, StencilExportEXT/SPV_EXT_shader_stencil_export/StencilRefReplacingEXT for FragStencilRefEXT, FragmentBarycentricKHR/SPV_KHR_fragment_shader_barycentric and vec3<f32> typing for BaryCoordKHR, bool typing for FrontFacing, or zero extra operands on interpolation decorations.",
+      "fix": "Added strict validation rules for all of the above in validate_spirv, backed by targeted negative tests."
+    }
+  ],
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "breakdown": {
+      "interpolators_msaa_depth_stencil_bary_and_eval": 2600
+    },
+    "targeted_new_tests": [
+      "dxil::tests::entry348_dxil_interp_msaa_sv_and_eval_intrinsics",
+      "dxil::tests::entry348_dxil_depth_less_equal_emits_depth_less",
+      "hlsl_all_interpolation_qualifiers_struct_and_params",
+      "hlsl_all_msaa_depth_stencil_and_barycentric_system_values",
+      "hlsl_evaluate_attribute_intrinsics_end_to_end",
+      "validate_spirv_rejects_bad_msaa_interp_and_sv_modules",
+      "fuzz_2600_interpolators_msaa_sv_and_eval_cases"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "total_passed": 329,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

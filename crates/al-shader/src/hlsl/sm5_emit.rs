@@ -13,12 +13,17 @@ pub(crate) enum Reg {
     ConstantBuffer = 8,
     OutputDepth = 12,
     Null = 13,
+    OutputCoverageMask = 15,
     Uav = 30,
     Tgsm = 31,
     ThreadId = 32,
     ThreadGroupId = 33,
     ThreadIdInGroup = 34,
+    InputCoverageMask = 35,
     ThreadIdInGroupFlattened = 36,
+    OutputDepthGE = 38,
+    OutputDepthLE = 39,
+    OutputStencilRef = 41,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +93,86 @@ impl Op {
     pub const fn dst_o_depth() -> Self {
         Self {
             reg: Reg::OutputDepth,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dst_o_depth_ge() -> Self {
+        Self {
+            reg: Reg::OutputDepthGE,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dst_o_depth_le() -> Self {
+        Self {
+            reg: Reg::OutputDepthLE,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dst_o_mask() -> Self {
+        Self {
+            reg: Reg::OutputCoverageMask,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dst_o_stencil_ref() -> Self {
+        Self {
+            reg: Reg::OutputStencilRef,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn src_v_coverage() -> Self {
+        Self {
+            reg: Reg::InputCoverageMask,
             num_components: 1,
             sel_mode: 0,
             mask: 0x1,
@@ -682,6 +767,7 @@ pub(crate) const OP_DCL_SAMPLER: u16 = 0x5A;
 pub(crate) const OP_DCL_INPUT: u16 = 0x5F;
 pub(crate) const OP_DCL_INPUT_SGV: u16 = 0x60;
 pub(crate) const OP_DCL_INPUT_PS: u16 = 0x62;
+pub(crate) const OP_DCL_INPUT_PS_SGV: u16 = 0x63;
 pub(crate) const OP_DCL_INPUT_PS_SIV: u16 = 0x64;
 pub(crate) const OP_DCL_OUTPUT: u16 = 0x65;
 pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
@@ -739,3 +825,6 @@ pub(crate) const OP_IMM_ATOMIC_IMAX: u16 = 0xBA;
 pub(crate) const OP_IMM_ATOMIC_IMIN: u16 = 0xBB;
 pub(crate) const OP_IMM_ATOMIC_UMAX: u16 = 0xBC;
 pub(crate) const OP_IMM_ATOMIC_UMIN: u16 = 0xBD;
+pub(crate) const OP_EVAL_SNAPPED: u16 = 0xCB;
+pub(crate) const OP_EVAL_SAMPLE_INDEX: u16 = 0xCC;
+pub(crate) const OP_EVAL_CENTROID: u16 = 0xCD;

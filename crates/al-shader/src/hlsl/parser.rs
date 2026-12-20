@@ -1042,25 +1042,59 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn resolve_interp_mode(flat: bool, nopersp: bool, centroid: bool, sample: bool) -> InterpMode {
+        if flat {
+            InterpMode::NoInterpolation
+        } else if nopersp && sample {
+            InterpMode::LinearNoPerspectiveSample
+        } else if nopersp && centroid {
+            InterpMode::LinearNoPerspectiveCentroid
+        } else if nopersp {
+            InterpMode::LinearNoPerspective
+        } else if sample {
+            InterpMode::LinearSample
+        } else if centroid {
+            InterpMode::LinearCentroid
+        } else {
+            InterpMode::Linear
+        }
+    }
+
     fn parse_field_list(&mut self) -> Result<Vec<FieldDecl>, HlslCompileError> {
         let mut fields = Vec::new();
         while !matches!(self.cur().kind, TokKind::RBrace | TokKind::Eof) {
             if self.eat(&TokKind::Semi) {
                 continue;
             }
-            let mut interp = InterpMode::Linear;
+            let mut flat = false;
+            let mut nopersp = false;
+            let mut centroid = false;
+            let mut sample = false;
             while let TokKind::Ident(s) = &self.cur().kind {
                 match s.as_str() {
                     "nointerpolation" => {
-                        interp = InterpMode::NoInterpolation;
+                        flat = true;
                         self.pos += 1;
                     }
-                    "linear" | "centroid" | "noperspective" | "sample" => {
+                    "noperspective" => {
+                        nopersp = true;
+                        self.pos += 1;
+                    }
+                    "centroid" => {
+                        centroid = true;
+                        self.pos += 1;
+                    }
+                    "sample" => {
+                        sample = true;
+                        self.pos += 1;
+                    }
+                    "linear" => {
                         self.pos += 1;
                     }
                     _ => break,
                 }
             }
+            let interp = Self::resolve_interp_mode(flat, nopersp, centroid, sample);
             let base_ty = self.parse_type()?;
             loop {
                 let (name, span) = self.expect_ident("field name")?;
@@ -1104,7 +1138,10 @@ impl<'a> Parser<'a> {
         if !matches!(self.cur().kind, TokKind::RParen) {
             loop {
                 let mut dir = ParamDir::In;
-                let mut interp = InterpMode::Linear;
+                let mut flat = false;
+                let mut nopersp = false;
+                let mut centroid = false;
+                let mut sample = false;
                 while let TokKind::Ident(s) = &self.cur().kind {
                     match s.as_str() {
                         "in" => {
@@ -1120,15 +1157,28 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                         }
                         "nointerpolation" => {
-                            interp = InterpMode::NoInterpolation;
+                            flat = true;
                             self.pos += 1;
                         }
-                        "linear" | "centroid" | "noperspective" | "uniform" => {
+                        "noperspective" => {
+                            nopersp = true;
+                            self.pos += 1;
+                        }
+                        "centroid" => {
+                            centroid = true;
+                            self.pos += 1;
+                        }
+                        "sample" => {
+                            sample = true;
+                            self.pos += 1;
+                        }
+                        "linear" | "uniform" => {
                             self.pos += 1;
                         }
                         _ => break,
                     }
                 }
+                let interp = Self::resolve_interp_mode(flat, nopersp, centroid, sample);
                 let p_ty = self.parse_type()?;
                 if p_ty.is_void() && params.is_empty() && matches!(self.cur().kind, TokKind::RParen)
                 {

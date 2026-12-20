@@ -250,7 +250,9 @@ const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_MIN_LOD: u32 = 42;
+const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_DERIVATIVE_CONTROL: u32 = 51;
+const CAP_INTERPOLATION_FUNCTION: u32 = 52;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -265,6 +267,8 @@ const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5350;
 const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
+const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
@@ -301,6 +305,9 @@ const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_POINT_MODE: u32 = 10;
+const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
+const EXEC_MODE_DEPTH_GREATER: u32 = 14;
+const EXEC_MODE_DEPTH_LESS: u32 = 15;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_TRIANGLES: u32 = 22;
 const EXEC_MODE_QUADS: u32 = 24;
@@ -311,11 +318,16 @@ const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
 const EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5290;
+const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
+const DEC_FLAT: u32 = 14;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
 const DEC_NON_WRITABLE: u32 = 24;
 const DEC_LOCATION: u32 = 30;
 const DEC_INDEX: u32 = 32;
@@ -330,10 +342,16 @@ const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
 const BUILTIN_PATCH_VERTICES: u32 = 14;
+const BUILTIN_FRONT_FACING: u32 = 17;
+const BUILTIN_SAMPLE_ID: u32 = 18;
+const BUILTIN_SAMPLE_MASK: u32 = 20;
+const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_HELPER_INVOCATION: u32 = 23;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
+const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
 
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html (Sqrt = 31, InverseSqrt = 32)
@@ -344,6 +362,9 @@ const GLSL_STD_450_FMAX: u32 = 40;
 const GLSL_STD_450_FMA: u32 = 50;
 const GLSL_STD_450_FREXP_STRUCT: u32 = 52;
 const GLSL_STD_450_LDEXP: u32 = 53;
+const GLSL_STD_450_INTERPOLATE_AT_CENTROID: u32 = 76;
+const GLSL_STD_450_INTERPOLATE_AT_SAMPLE: u32 = 77;
+const GLSL_STD_450_INTERPOLATE_AT_OFFSET: u32 = 78;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_SUBGROUP: u32 = 3;
@@ -3014,6 +3035,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_sparse_residency_cap = false;
     let mut has_demote_cap = false;
     let mut has_demote_ext = false;
+    let mut has_sample_rate_shading_cap = false;
+    let mut has_interpolation_fn_cap = false;
+    let mut has_stencil_export_cap = false;
+    let mut has_stencil_export_ext = false;
+    let mut has_frag_bary_cap = false;
+    let mut has_frag_bary_ext = false;
+    let mut has_depth_replacing = false;
+    let mut has_depth_greater = false;
+    let mut has_depth_less = false;
+    let mut has_stencil_ref_replacing = false;
+    let mut uses_sample_dec = false;
+    let mut uses_interp_fn_ops = false;
+    let mut front_facing_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut sample_id_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut sample_mask_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut frag_depth_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut frag_stencil_ref_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut bary_coord_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut var_ptr_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut glsl_ext_ids: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sparse_image_ops = false;
     let mut uses_demote_ops = false;
     let mut uses_is_helper_invocation_ext = false;
@@ -3135,6 +3176,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             expect_merge_terminator = false;
         }
 
+        if op == OP_EXT_INST_IMPORT && ops.len() >= 2 {
+            if &ops[1..] == encode_spirv_string("GLSL.std.450").as_slice() {
+                glsl_ext_ids.insert(ops[0]);
+            }
+        } else if op == OP_EXT_INST
+            && ops.len() >= 4
+            && glsl_ext_ids.contains(&ops[2])
+            && matches!(
+                ops[3],
+                GLSL_STD_450_INTERPOLATE_AT_CENTROID
+                    | GLSL_STD_450_INTERPOLATE_AT_SAMPLE
+                    | GLSL_STD_450_INTERPOLATE_AT_OFFSET
+            )
+        {
+            uses_interp_fn_ops = true;
+        }
+
         match op {
             OP_CAPABILITY => {
                 if let Some(&cap) = ops.first() {
@@ -3160,6 +3218,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_demote_cap = true;
                     } else if cap == CAP_MIN_LOD {
                         has_min_lod_cap = true;
+                    } else if cap == CAP_SAMPLE_RATE_SHADING {
+                        has_sample_rate_shading_cap = true;
+                    } else if cap == CAP_INTERPOLATION_FUNCTION {
+                        has_interpolation_fn_cap = true;
+                    } else if cap == CAP_STENCIL_EXPORT_EXT {
+                        has_stencil_export_cap = true;
+                    } else if cap == CAP_FRAGMENT_BARYCENTRIC_KHR {
+                        has_frag_bary_cap = true;
                     } else if cap == CAP_DERIVATIVE_CONTROL {
                         has_derivative_control_cap = true;
                     } else if cap == CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR {
@@ -3238,6 +3304,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops == encode_spirv_string("SPV_EXT_demote_to_helper_invocation").as_slice()
                 {
                     has_demote_ext = true;
+                } else if ops == encode_spirv_string("SPV_EXT_shader_stencil_export").as_slice() {
+                    has_stencil_export_ext = true;
+                } else if ops == encode_spirv_string("SPV_KHR_fragment_shader_barycentric").as_slice()
+                {
+                    has_frag_bary_ext = true;
                 }
             }
             OP_DECORATE => {
@@ -3261,6 +3332,58 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 {
                     if let Some(&target_id) = ops.first() {
                         cull_prim_vars.insert(target_id);
+                    }
+                } else if matches!(
+                    ops.get(1).copied(),
+                    Some(DEC_NO_PERSPECTIVE | DEC_FLAT | DEC_CENTROID | DEC_SAMPLE)
+                ) {
+                    if ops.len() != 2 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "Interpolation decoration takes no extra operands (got {} operands)",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    if ops[1] == DEC_SAMPLE {
+                        uses_sample_dec = true;
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_FRONT_FACING)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        front_facing_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_SAMPLE_ID)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        sample_id_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_SAMPLE_MASK)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        sample_mask_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_FRAG_DEPTH)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        frag_depth_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_FRAG_STENCIL_REF_EXT)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        frag_stencil_ref_vars.insert(target_id);
+                    }
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_BARY_COORD_KHR)
+                {
+                    if let Some(&target_id) = ops.first() {
+                        bary_coord_vars.insert(target_id);
                     }
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && ops.get(2).copied() == Some(BUILTIN_HELPER_INVOCATION)
@@ -3379,6 +3502,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_VARIABLE => {
+                if ops.len() >= 3 {
+                    var_ptr_types.insert(ops[1], (ops[0], ops[2]));
+                }
                 if let Some(&sc) = ops.get(2) {
                     if sc == SC_UNIFORM {
                         uses_uniform_buffers = true;
@@ -3399,6 +3525,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_EXECUTION_MODE => {
                 if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
                     has_origin_upper_left = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_REPLACING) {
+                    has_depth_replacing = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_GREATER) {
+                    has_depth_greater = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_LESS) {
+                    has_depth_less = true;
+                } else if ops.get(1).copied() == Some(EXEC_MODE_STENCIL_REF_REPLACING_EXT) {
+                    has_stencil_ref_replacing = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE) {
                     has_local_size = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_VERTICES) {
@@ -4951,6 +5085,175 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "CullPrimitiveEXT variable %{vid} in MeshEXT must also be decorated with PerPrimitiveEXT (VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038)"
                     ),
                 ));
+            }
+        }
+    }
+    if (uses_sample_dec || !sample_id_vars.is_empty()) && !has_sample_rate_shading_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Sample interpolation qualifier or BuiltIn SampleId requires OpCapability SampleRateShading",
+        ));
+    }
+    if uses_interp_fn_ops && (!has_interpolation_fn_cap || !has_sample_rate_shading_cap) {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GLSL.std.450 InterpolateAt* requires OpCapability InterpolationFunction and SampleRateShading",
+        ));
+    }
+    if has_depth_greater && has_depth_less {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpExecutionMode DepthGreater and DepthLess cannot both be specified on an entry point",
+        ));
+    }
+    for &vid in &front_facing_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if sc != SC_INPUT {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("BuiltIn FrontFacing variable %{vid} must use Input storage class"),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                if !bool_types.contains(&pointee) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FrontFacing variable %{vid} must be bool"),
+                    ));
+                }
+            }
+        }
+    }
+    for &vid in &sample_id_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if sc != SC_INPUT {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("BuiltIn SampleId variable %{vid} must use Input storage class"),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                if int_types.get(&pointee).copied() != Some(32) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn SampleId variable %{vid} must be a 32-bit integer scalar"),
+                    ));
+                }
+            }
+        }
+    }
+    for &vid in &sample_mask_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if !matches!(sc, SC_INPUT | SC_OUTPUT) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "BuiltIn SampleMask variable %{vid} must use Input or Output storage class"
+                    ),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                let elem_ty = array_elem_types.get(&pointee).copied();
+                let is_u32_arr = elem_ty.is_some_and(|e| int_types.get(&e).copied() == Some(32));
+                if !is_u32_arr {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn SampleMask variable %{vid} must be an OpTypeArray of 32-bit integers (not a scalar)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if !frag_depth_vars.is_empty() && has_entry_point && !has_depth_replacing {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "BuiltIn FragDepth requires OpExecutionMode DepthReplacing",
+        ));
+    }
+    for &vid in &frag_depth_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if sc != SC_OUTPUT {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("BuiltIn FragDepth variable %{vid} must use Output storage class"),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                if float_types.get(&pointee).copied() != Some(32) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FragDepth variable %{vid} must be f32"),
+                    ));
+                }
+            }
+        }
+    }
+    if !frag_stencil_ref_vars.is_empty() {
+        if !has_stencil_export_cap || !has_stencil_export_ext {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "BuiltIn FragStencilRefEXT requires OpCapability StencilExportEXT and SPV_EXT_shader_stencil_export",
+            ));
+        }
+        if has_entry_point && !has_stencil_ref_replacing {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "BuiltIn FragStencilRefEXT requires OpExecutionMode StencilRefReplacingEXT",
+            ));
+        }
+        for &vid in &frag_stencil_ref_vars {
+            if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+                if sc != SC_OUTPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn FragStencilRefEXT variable %{vid} must use Output storage class"
+                        ),
+                    ));
+                }
+                if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                    if int_types.get(&pointee).copied() != Some(32) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "BuiltIn FragStencilRefEXT variable %{vid} must be a 32-bit integer scalar"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !bary_coord_vars.is_empty() {
+        if !has_frag_bary_cap || !has_frag_bary_ext {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "BuiltIn BaryCoordKHR requires OpCapability FragmentBarycentricKHR and SPV_KHR_fragment_shader_barycentric",
+            ));
+        }
+        for &vid in &bary_coord_vars {
+            if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn BaryCoordKHR variable %{vid} must use Input storage class"
+                        ),
+                    ));
+                }
+                if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                    let is_v3f32 = vec_types.get(&pointee).is_some_and(|&(comp, len)| {
+                        len == 3 && float_types.get(&comp).copied() == Some(32)
+                    });
+                    if !is_v3f32 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("BuiltIn BaryCoordKHR variable %{vid} must be vec3<f32>"),
+                        ));
+                    }
+                }
             }
         }
     }

@@ -218,6 +218,10 @@ const DXOP_DERIV_COARSE_X: u32 = 83;
 const DXOP_DERIV_COARSE_Y: u32 = 84;
 const DXOP_DERIV_FINE_X: u32 = 85;
 const DXOP_DERIV_FINE_Y: u32 = 86;
+const DXOP_EVAL_SNAPPED: u32 = 87;
+const DXOP_EVAL_SAMPLE_INDEX: u32 = 88;
+const DXOP_EVAL_CENTROID: u32 = 89;
+const DXOP_SAMPLE_INDEX: u32 = 90;
 const DXOP_COVERAGE: u32 = 91;
 const DXOP_THREAD_ID: u32 = 93;
 const DXOP_GROUP_ID: u32 = 94;
@@ -578,6 +582,9 @@ const GLSL_UNPACK_HALF_2X16: u32 = 62;
 const GLSL_FIND_I_LSB: u32 = 73;
 const GLSL_FIND_S_MSB: u32 = 74;
 const GLSL_FIND_U_MSB: u32 = 75;
+const GLSL_INTERPOLATE_AT_CENTROID: u32 = 76;
+const GLSL_INTERPOLATE_AT_SAMPLE: u32 = 77;
+const GLSL_INTERPOLATE_AT_OFFSET: u32 = 78;
 const GLSL_N_MIN: u32 = 79;
 const GLSL_N_MAX: u32 = 80;
 const GLSL_N_CLAMP: u32 = 81;
@@ -624,6 +631,10 @@ const CAP_UNIFORM_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5306;
 const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
 const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
 const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
+const CAP_SAMPLE_RATE_SHADING: u32 = 35;
+const CAP_INTERPOLATION_FUNCTION: u32 = 52;
+const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
+const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5379;
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
@@ -648,6 +659,8 @@ const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
+const EXEC_MODE_DEPTH_GREATER: u32 = 14;
+const EXEC_MODE_DEPTH_LESS: u32 = 15;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_INPUT_POINTS: u32 = 19;
 const EXEC_MODE_INPUT_LINES: u32 = 20;
@@ -663,6 +676,7 @@ const EXEC_MODE_OUTPUT_TRIANGLE_STRIP: u32 = 29;
 const EXEC_MODE_OUTPUT_LINES_EXT: u32 = 5269;
 const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 const EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5289;
+const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -686,8 +700,11 @@ const DEC_SPEC_ID: u32 = 1;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
+const DEC_NO_PERSPECTIVE: u32 = 13;
 const DEC_FLAT: u32 = 14;
 const DEC_PATCH: u32 = 15;
+const DEC_CENTROID: u32 = 16;
+const DEC_SAMPLE: u32 = 17;
 const DEC_LOCATION: u32 = 30;
 const DEC_INDEX: u32 = 32;
 const DEC_BINDING: u32 = 33;
@@ -706,8 +723,11 @@ const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
 const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRONT_FACING: u32 = 17;
+const BUILTIN_SAMPLE_ID: u32 = 18;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
+const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
+const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -1532,6 +1552,9 @@ struct DxilSigElem {
     cols: u32,
     start_row: u32,
     start_col: u32,
+    /// DXIL InterpolationMode (metadata field 5): 1=const, 2=linear, 3=centroid,
+    /// 4=nopersp, 5=nopersp centroid, 6=sample, 7=nopersp sample.
+    interp_mode: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2439,6 +2462,7 @@ fn extract_dxil_metadata(
                 cols: 4,
                 start_row: s.register,
                 start_col: 0,
+                interp_mode: 0,
             });
         }
     }
@@ -2454,6 +2478,7 @@ fn extract_dxil_metadata(
                 cols: 4,
                 start_row: s.register,
                 start_col: 0,
+                interp_mode: 0,
             });
         }
     }
@@ -2541,6 +2566,8 @@ fn parse_dxil_sig_elem(
     let semantic_index = md_as_node(metadata, fields.get(4).copied().flatten())
         .and_then(|n| md_as_int(metadata, values, n.first().copied().flatten()))
         .unwrap_or(0) as u32;
+    let interp_mode =
+        md_as_int(metadata, values, fields.get(5).copied().flatten()).unwrap_or(0) as u32;
     let rows = md_as_int(metadata, values, fields.get(6).copied().flatten()).unwrap_or(1) as u32;
     let cols = md_as_int(metadata, values, fields.get(7).copied().flatten()).unwrap_or(4) as u32;
     let start_row = md_as_int(metadata, values, fields.get(8).copied().flatten())
@@ -2557,6 +2584,7 @@ fn parse_dxil_sig_elem(
         cols,
         start_row,
         start_col,
+        interp_mode,
     })
 }
 
@@ -5389,6 +5417,11 @@ struct DxilSpirvCtx<'a> {
     out_prim_loc_vars: BTreeMap<u32, u32>,
     in_pos_var: Option<u32>,
     in_front_facing: Option<u32>,
+    in_sample_id: Option<u32>,
+    in_barycentrics: Option<u32>,
+    out_sample_mask: Option<u32>,
+    out_stencil_ref: Option<u32>,
+    depth_out_mode: u8, // 0=none, 1=replace, 2=greater, 3=less
     in_tess_coord: Option<u32>,
     in_prim_id: Option<u32>,
     in_invocation_id: Option<u32>,
@@ -5623,6 +5656,11 @@ impl<'a> DxilSpirvCtx<'a> {
             out_prim_loc_vars: BTreeMap::new(),
             in_pos_var: None,
             in_front_facing: None,
+            in_sample_id: None,
+            in_barycentrics: None,
+            out_sample_mask: None,
+            out_stencil_ref: None,
+            depth_out_mode: 0,
             in_tess_coord: None,
             in_prim_id: None,
             in_invocation_id: None,
@@ -6694,6 +6732,44 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut uses_wave_lane_idx = false;
         let mut uses_wave_lane_count = false;
         let mut uses_sample_mask = false;
+        let mut uses_sample_id = false;
+        let mut uses_eval_ops = false;
+        let mut uses_sample_rate_shading = false;
+        let mut uses_out_sample_mask = false;
+        let mut uses_out_stencil_ref = false;
+        let mut uses_barycentrics = false;
+        if self.module.stage == ShaderStage::Fragment {
+            for inp in &self.module.inputs {
+                if inp.sys_val_kind == 10
+                    || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX")
+                {
+                    uses_sample_id = true;
+                    uses_sample_rate_shading = true;
+                }
+                if inp.sys_val_kind == 66 || inp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE") {
+                    uses_sample_mask = true;
+                }
+                if inp.sys_val_kind == 23
+                    || inp.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS")
+                {
+                    uses_barycentrics = true;
+                }
+                if matches!(inp.interp_mode, 6 | 7) {
+                    uses_sample_rate_shading = true;
+                }
+            }
+            for outp in &self.module.outputs {
+                if outp.sys_val_kind == 66 || outp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE")
+                {
+                    uses_out_sample_mask = true;
+                }
+                if outp.sys_val_kind == 69
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_STENCILREF")
+                {
+                    uses_out_stencil_ref = true;
+                }
+            }
+        }
         let mut uses_launch_id = false;
         let mut uses_launch_size = false;
         let mut uses_world_origin = false;
@@ -6815,6 +6891,15 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_wave_lane_count = true;
                     } else if op_scan == DXOP_COVERAGE {
                         uses_sample_mask = true;
+                    } else if op_scan == DXOP_SAMPLE_INDEX {
+                        uses_sample_id = true;
+                        uses_sample_rate_shading = true;
+                    } else if matches!(
+                        op_scan,
+                        DXOP_EVAL_SNAPPED | DXOP_EVAL_SAMPLE_INDEX | DXOP_EVAL_CENTROID
+                    ) {
+                        uses_eval_ops = true;
+                        uses_sample_rate_shading = true;
                     } else if op_scan == DXOP_DISPATCH_RAYS_INDEX {
                         uses_launch_id = true;
                     } else if op_scan == DXOP_DISPATCH_RAYS_DIMENSIONS {
@@ -7007,6 +7092,22 @@ impl<'a> DxilSpirvCtx<'a> {
             self.uses_compute_derivs = true;
             self.spv.ext("SPV_KHR_compute_shader_derivatives");
             self.spv.cap(CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR);
+        }
+        if self.module.stage == ShaderStage::Fragment {
+            if uses_sample_rate_shading || uses_sample_id || uses_eval_ops {
+                self.spv.cap(CAP_SAMPLE_RATE_SHADING);
+            }
+            if uses_eval_ops {
+                self.spv.cap(CAP_INTERPOLATION_FUNCTION);
+            }
+            if uses_out_stencil_ref {
+                self.spv.ext("SPV_EXT_shader_stencil_export");
+                self.spv.cap(CAP_STENCIL_EXPORT_EXT);
+            }
+            if uses_barycentrics {
+                self.spv.ext("SPV_KHR_fragment_shader_barycentric");
+                self.spv.cap(CAP_FRAGMENT_BARYCENTRIC_KHR);
+            }
         }
 
         // Local Root Signature CBVs mapped to ShaderRecordBufferKHR
@@ -7709,6 +7810,44 @@ impl<'a> DxilSpirvCtx<'a> {
             self.in_sample_mask = Some(v);
             iface_vars.push(v);
         }
+        if uses_sample_id && self.module.stage == ShaderStage::Fragment {
+            let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_in_u32, v, SC_INPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_ID]);
+            self.in_sample_id = Some(v);
+            iface_vars.push(v);
+        }
+        if uses_out_sample_mask && self.module.stage == ShaderStage::Fragment {
+            let arr_u32_1 = self.array_type(self.t_u32, 1);
+            let ptr_out_mask = self.ptr_type(SC_OUTPUT, arr_u32_1);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_mask, v, SC_OUTPUT],
+            );
+            self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_SAMPLE_MASK]);
+            self.out_sample_mask = Some(v);
+            iface_vars.push(v);
+        }
+        if uses_out_stencil_ref && self.module.stage == ShaderStage::Fragment {
+            let ptr_out_u32 = self.ptr_type(SC_OUTPUT, self.t_u32);
+            let v = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.types_globals,
+                OP_VARIABLE,
+                &[ptr_out_u32, v, SC_OUTPUT],
+            );
+            self.spv
+                .dec(v, DEC_BUILTIN, &[BUILTIN_FRAG_STENCIL_REF_EXT]);
+            self.out_stencil_ref = Some(v);
+            iface_vars.push(v);
+        }
 
         // Global variables (`addrspace(3)` workgroup shared memory & initialized constant arrays)
         let mut promoted_task_payload_global = false;
@@ -7986,6 +8125,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 inp.sys_val_kind == 8 || inp.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID");
             let is_front_face =
                 inp.sys_val_kind == 9 || inp.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE");
+            let is_sample_index =
+                inp.sys_val_kind == 10 || inp.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX");
+            let is_coverage =
+                inp.sys_val_kind == 66 || inp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE");
+            let is_bary =
+                inp.sys_val_kind == 23 || inp.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS");
             if self.module.stage == ShaderStage::Vertex && is_vid {
                 if self.in_vertex_id.is_none() {
                     let v = self.spv.alloc();
@@ -8034,6 +8179,37 @@ impl<'a> DxilSpirvCtx<'a> {
                     self.in_front_facing = Some(v);
                     iface_vars.push(v);
                 }
+            } else if self.module.stage == ShaderStage::Fragment && is_sample_index {
+                // Already declared as `self.in_sample_id` above.
+            } else if self.module.stage == ShaderStage::Fragment && is_coverage {
+                // Already declared as `self.in_sample_mask` (u32[1] array) above.
+            } else if self.module.stage == ShaderStage::Fragment && is_bary {
+                if self.in_barycentrics.is_none() {
+                    let ptr_in_v3f32 = self.ptr_type(SC_INPUT, self.t_v3f32);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_v3f32, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_BARY_COORD_KHR]);
+                    match inp.interp_mode {
+                        4 => self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]),
+                        3 => self.spv.dec(v, DEC_CENTROID, &[]),
+                        5 => {
+                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                            self.spv.dec(v, DEC_CENTROID, &[]);
+                        }
+                        6 => self.spv.dec(v, DEC_SAMPLE, &[]),
+                        7 => {
+                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                            self.spv.dec(v, DEC_SAMPLE, &[]);
+                        }
+                        _ => {}
+                    }
+                    self.in_barycentrics = Some(v);
+                    iface_vars.push(v);
+                }
             } else if (is_gs || is_tess) && is_pos {
                 if self.in_pos_var.is_none() {
                     // Spec: Vulkan requires arrayed Input BuiltIn Position to be a member of a
@@ -8067,8 +8243,25 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_ty, v, SC_INPUT],
                 );
                 self.spv.dec(v, DEC_LOCATION, &[inp.start_row]);
-                if self.module.stage == ShaderStage::Fragment && matches!(inp.comp_type, 1 | 2) {
-                    self.spv.dec(v, DEC_FLAT, &[]);
+                if self.module.stage == ShaderStage::Fragment {
+                    match inp.interp_mode {
+                        1 => self.spv.dec(v, DEC_FLAT, &[]),
+                        3 => self.spv.dec(v, DEC_CENTROID, &[]),
+                        4 => self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]),
+                        5 => {
+                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                            self.spv.dec(v, DEC_CENTROID, &[]);
+                        }
+                        6 => self.spv.dec(v, DEC_SAMPLE, &[]),
+                        7 => {
+                            self.spv.dec(v, DEC_NO_PERSPECTIVE, &[]);
+                            self.spv.dec(v, DEC_SAMPLE, &[]);
+                        }
+                        _ if matches!(inp.comp_type, 1 | 2) => {
+                            self.spv.dec(v, DEC_FLAT, &[]);
+                        }
+                        _ => {}
+                    }
                 }
                 self.in_loc_vars.insert(inp.start_row, v);
                 iface_vars.push(v);
@@ -8200,9 +8393,19 @@ impl<'a> DxilSpirvCtx<'a> {
             for outp in &self.module.outputs {
                 let is_pos = outp.sys_val_kind == 1
                     || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
-                let is_depth = outp.sys_val_kind == 65
-                    || outp.sys_val_kind == 17
-                    || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
+                let is_depth_eq =
+                    outp.sys_val_kind == 65 || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTH");
+                let is_depth_ge = outp.sys_val_kind == 67
+                    || outp
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_DEPTHGREATEREQUAL");
+                let is_depth_le = outp.sys_val_kind == 68
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_DEPTHLESSEQUAL");
+                let is_depth = is_depth_eq || is_depth_ge || is_depth_le;
+                let is_coverage_out = outp.sys_val_kind == 66
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE");
+                let is_stencil_out = outp.sys_val_kind == 69
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_STENCILREF");
                 if is_hs && is_pos {
                     if self.hs_out_pos_arr_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -8255,6 +8458,13 @@ impl<'a> DxilSpirvCtx<'a> {
                         iface_vars.push(v);
                     }
                 } else if self.module.stage == ShaderStage::Fragment && is_depth {
+                    if is_depth_ge {
+                        self.depth_out_mode = 2;
+                    } else if is_depth_le {
+                        self.depth_out_mode = 3;
+                    } else if self.depth_out_mode == 0 {
+                        self.depth_out_mode = 1;
+                    }
                     if self.out_depth_var.is_none() {
                         let v = self.spv.alloc();
                         SpvEmitter::inst(
@@ -8266,6 +8476,10 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_depth_var = Some(v);
                         iface_vars.push(v);
                     }
+                } else if self.module.stage == ShaderStage::Fragment
+                    && (is_coverage_out || is_stencil_out)
+                {
+                    // Declared as `out_sample_mask` / `out_stencil_ref` above.
                 } else if created_out_locs.insert(outp.start_row) {
                     let v = self.spv.alloc();
                     SpvEmitter::inst(
@@ -8619,6 +8833,26 @@ impl<'a> DxilSpirvCtx<'a> {
                         &mut self.spv.exec_modes,
                         OP_EXECUTION_MODE,
                         &[main_id, EXEC_MODE_DEPTH_REPLACING],
+                    );
+                    if self.depth_out_mode == 2 {
+                        SpvEmitter::inst(
+                            &mut self.spv.exec_modes,
+                            OP_EXECUTION_MODE,
+                            &[main_id, EXEC_MODE_DEPTH_GREATER],
+                        );
+                    } else if self.depth_out_mode == 3 {
+                        SpvEmitter::inst(
+                            &mut self.spv.exec_modes,
+                            OP_EXECUTION_MODE,
+                            &[main_id, EXEC_MODE_DEPTH_LESS],
+                        );
+                    }
+                }
+                if self.out_stencil_ref.is_some() {
+                    SpvEmitter::inst(
+                        &mut self.spv.exec_modes,
+                        OP_EXECUTION_MODE,
+                        &[main_id, EXEC_MODE_STENCIL_REF_REPLACING_EXT],
                     );
                 }
             }
@@ -11077,6 +11311,17 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 9
                             || s.semantic_name.eq_ignore_ascii_case("SV_ISFRONTFACE")
                     });
+                    let is_sample_index = sig.is_some_and(|s| {
+                        s.sys_val_kind == 10
+                            || s.semantic_name.eq_ignore_ascii_case("SV_SAMPLEINDEX")
+                    });
+                    let is_coverage = sig.is_some_and(|s| {
+                        s.sys_val_kind == 66 || s.semantic_name.eq_ignore_ascii_case("SV_COVERAGE")
+                    });
+                    let is_bary = sig.is_some_and(|s| {
+                        s.sys_val_kind == 23
+                            || s.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS")
+                    });
                     let loc = sig.map_or(sig_id, |s| s.start_row);
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
 
@@ -11175,6 +11420,54 @@ impl<'a> DxilSpirvCtx<'a> {
                             let cu = self.const_u32(1);
                             self.bitcast_to(spv_ty, cu, self.t_u32)
                         }
+                    } else if self.module.stage == ShaderStage::Fragment && is_sample_index {
+                        if let Some(var_id) = self.in_sample_id {
+                            let u = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
+                            self.bitcast_to(spv_ty, u, self.t_u32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_coverage {
+                        if let Some(var_id) = self.in_sample_mask {
+                            let ptr_in_u32 = self.ptr_type(SC_INPUT, self.t_u32);
+                            let c0 = self.const_u32(0);
+                            let ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_in_u32, ptr, var_id, c0],
+                            );
+                            let loaded = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_u32, loaded, ptr],
+                            );
+                            self.bitcast_to(spv_ty, loaded, self.t_u32)
+                        } else {
+                            let cu = self.const_u32(1);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_bary {
+                        if let Some(var_id) = self.in_barycentrics {
+                            let v3 = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_v3f32, v3, var_id],
+                            );
+                            let sc = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[self.t_f32, sc, v3, col_eff.min(2)],
+                            );
+                            self.bitcast_to(spv_ty, sc, self.t_f32)
+                        } else {
+                            self.const_f32(0.0)
+                        }
                     } else if let Some(&var_id) = self.in_loc_vars.get(&loc) {
                         let v4 = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v4, var_id]);
@@ -11215,9 +11508,16 @@ impl<'a> DxilSpirvCtx<'a> {
                     s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
                 });
                 let is_depth = sig.is_some_and(|s| {
-                    s.sys_val_kind == 65
-                        || s.sys_val_kind == 17
+                    matches!(s.sys_val_kind, 65 | 67 | 68)
                         || s.semantic_name.eq_ignore_ascii_case("SV_DEPTH")
+                        || s.semantic_name.eq_ignore_ascii_case("SV_DEPTHGREATEREQUAL")
+                        || s.semantic_name.eq_ignore_ascii_case("SV_DEPTHLESSEQUAL")
+                });
+                let is_coverage_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 66 || s.semantic_name.eq_ignore_ascii_case("SV_COVERAGE")
+                });
+                let is_stencil_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 69 || s.semantic_name.eq_ignore_ascii_case("SV_STENCILREF")
                 });
                 let loc = sig.map_or(sig_id, |s| s.start_row);
                 let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
@@ -11226,6 +11526,26 @@ impl<'a> DxilSpirvCtx<'a> {
                 if self.module.stage == ShaderStage::Fragment && is_depth {
                     if let Some(dv) = self.out_depth_var {
                         SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[dv, v_f]);
+                    }
+                } else if self.module.stage == ShaderStage::Fragment && is_coverage_out {
+                    if let Some(mv) = self.out_sample_mask {
+                        let (v_u, _) =
+                            self.resolve_val_scalar(val_arg, func_values, Some(self.t_u32));
+                        let ptr_out_u32 = self.ptr_type(SC_OUTPUT, self.t_u32);
+                        let c0 = self.const_u32(0);
+                        let elem = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_out_u32, elem, mv, c0],
+                        );
+                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem, v_u]);
+                    }
+                } else if self.module.stage == ShaderStage::Fragment && is_stencil_out {
+                    if let Some(sv) = self.out_stencil_ref {
+                        let (v_u, _) =
+                            self.resolve_val_scalar(val_arg, func_values, Some(self.t_u32));
+                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[sv, v_u]);
                     }
                 } else if self.module.stage == ShaderStage::Hull {
                     let inv_u = if let Some(v_inv) = self.in_invocation_id {
@@ -13491,6 +13811,161 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bitcast_to(spv_ty, cu, self.t_u32)
                         }
                     };
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_SAMPLE_INDEX => {
+                if let Some(rid) = res_id {
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let id_u32 = if let Some(var_id) = self.in_sample_id {
+                        let loaded = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_LOAD,
+                            &[self.t_u32, loaded, var_id],
+                        );
+                        loaded
+                    } else {
+                        self.const_u32(0)
+                    };
+                    let out = self.bitcast_to(spv_ty, id_u32, self.t_u32);
+                    self.body_ops += 1;
+                    self.val_map.insert(
+                        rid,
+                        DxilLoweredVal::Scalar {
+                            spv_id: out,
+                            spv_ty,
+                        },
+                    );
+                }
+            }
+            DXOP_EVAL_CENTROID | DXOP_EVAL_SAMPLE_INDEX | DXOP_EVAL_SNAPPED => {
+                if let Some(rid) = res_id {
+                    let sig_id = args
+                        .get(1)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0);
+                    let col = args
+                        .get(3)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values))
+                        .unwrap_or(0)
+                        .min(3);
+                    let spv_ty = self.llvm_ty_to_spv(ret_ty);
+                    let sig = self.module.inputs.iter().find(|s| s.sig_id == sig_id);
+                    let loc = sig.map_or(sig_id, |s| s.start_row);
+                    let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
+                    let out_f32 = if let Some(&var_id) = self.in_loc_vars.get(&loc) {
+                        let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                        let col_c = self.const_u32(col_eff);
+                        let elem_ptr = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_in_f32, elem_ptr, var_id, col_c],
+                        );
+                        let res_f = self.spv.alloc();
+                        match opcode {
+                            DXOP_EVAL_CENTROID => {
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_EXT_INST,
+                                    &[
+                                        self.t_f32,
+                                        res_f,
+                                        self.glsl_id,
+                                        GLSL_INTERPOLATE_AT_CENTROID,
+                                        elem_ptr,
+                                    ],
+                                );
+                            }
+                            DXOP_EVAL_SAMPLE_INDEX => {
+                                let (sample_i, _) = self.resolve_val_scalar(
+                                    args.get(4).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_i32),
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_EXT_INST,
+                                    &[
+                                        self.t_f32,
+                                        res_f,
+                                        self.glsl_id,
+                                        GLSL_INTERPOLATE_AT_SAMPLE,
+                                        elem_ptr,
+                                        sample_i,
+                                    ],
+                                );
+                            }
+                            DXOP_EVAL_SNAPPED => {
+                                let (ox_i, _) = self.resolve_val_scalar(
+                                    args.get(4).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_i32),
+                                );
+                                let (oy_i, _) = self.resolve_val_scalar(
+                                    args.get(5).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_i32),
+                                );
+                                let ox_f = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_CONVERT_S_TO_F,
+                                    &[self.t_f32, ox_f, ox_i],
+                                );
+                                let oy_f = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_CONVERT_S_TO_F,
+                                    &[self.t_f32, oy_f, oy_i],
+                                );
+                                let inv16 = self.const_f32(1.0 / 16.0);
+                                let dx = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_F_MUL,
+                                    &[self.t_f32, dx, ox_f, inv16],
+                                );
+                                let dy = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_F_MUL,
+                                    &[self.t_f32, dy, oy_f, inv16],
+                                );
+                                let off_v2 = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_CONSTRUCT,
+                                    &[self.t_v2f32, off_v2, dx, dy],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_EXT_INST,
+                                    &[
+                                        self.t_f32,
+                                        res_f,
+                                        self.glsl_id,
+                                        GLSL_INTERPOLATE_AT_OFFSET,
+                                        elem_ptr,
+                                        off_v2,
+                                    ],
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                        res_f
+                    } else {
+                        self.const_f32(0.0)
+                    };
+                    let out = self.bitcast_to(spv_ty, out_f32, self.t_f32);
+                    self.body_ops += 1;
                     self.val_map.insert(
                         rid,
                         DxilLoweredVal::Scalar {
@@ -17493,6 +17968,14 @@ fn infer_dxop_from_name(name: &str) -> u32 {
         DXOP_LEGACY_F32_TO_F16
     } else if name.starts_with("dx.op.legacyF16ToF32") {
         DXOP_LEGACY_F16_TO_F32
+    } else if name.starts_with("dx.op.evalSnapped") {
+        DXOP_EVAL_SNAPPED
+    } else if name.starts_with("dx.op.evalSampleIndex") {
+        DXOP_EVAL_SAMPLE_INDEX
+    } else if name.starts_with("dx.op.evalCentroid") {
+        DXOP_EVAL_CENTROID
+    } else if name.starts_with("dx.op.sampleIndex") {
+        DXOP_SAMPLE_INDEX
     } else if name.starts_with("dx.op.sampleLevel") {
         DXOP_SAMPLE_LEVEL
     } else if name.starts_with("dx.op.sampleBias") {
@@ -19607,6 +20090,10 @@ pub(crate) fn spec_audit_dxop_table() -> Vec<(&'static str, u32)> {
         ("DXOP_DERIV_COARSE_Y", DXOP_DERIV_COARSE_Y),
         ("DXOP_DERIV_FINE_X", DXOP_DERIV_FINE_X),
         ("DXOP_DERIV_FINE_Y", DXOP_DERIV_FINE_Y),
+        ("DXOP_EVAL_SNAPPED", DXOP_EVAL_SNAPPED),
+        ("DXOP_EVAL_SAMPLE_INDEX", DXOP_EVAL_SAMPLE_INDEX),
+        ("DXOP_EVAL_CENTROID", DXOP_EVAL_CENTROID),
+        ("DXOP_SAMPLE_INDEX", DXOP_SAMPLE_INDEX),
         ("DXOP_COVERAGE", DXOP_COVERAGE),
         ("DXOP_THREAD_ID", DXOP_THREAD_ID),
         ("DXOP_GROUP_ID", DXOP_GROUP_ID),

@@ -101,6 +101,26 @@ impl Ty {
 pub(crate) enum InterpMode {
     Linear,
     NoInterpolation,
+    LinearCentroid,
+    LinearNoPerspective,
+    LinearNoPerspectiveCentroid,
+    LinearSample,
+    LinearNoPerspectiveSample,
+}
+
+impl InterpMode {
+    /// Converts to the D3D10/D3D11 SM5 `D3D10_SB_INTERPOLATION_MODE` token (bits 14:11).
+    pub(crate) const fn to_sm5_interp_token(self) -> u32 {
+        match self {
+            Self::NoInterpolation => 1,
+            Self::Linear => 2,
+            Self::LinearCentroid => 3,
+            Self::LinearNoPerspective => 4,
+            Self::LinearNoPerspectiveCentroid => 5,
+            Self::LinearSample => 6,
+            Self::LinearNoPerspectiveSample => 7,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

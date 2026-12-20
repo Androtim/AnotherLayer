@@ -5279,6 +5279,7 @@ fn dxil_high_reg_and_nonzero_space_bindings_map_distinctly() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -5588,6 +5589,7 @@ fn dxil_non2d_textures_sample_grad_load_dims_atomics_and_viewid_validate() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -5862,6 +5864,7 @@ fn dxil_bool_bitwise_emits_logical_ops() {
             cols: 2,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -5873,6 +5876,7 @@ fn dxil_bool_bitwise_emits_logical_ops() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6003,6 +6007,7 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
             cols: 2,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6014,6 +6019,7 @@ fn dxil_fmin_fmax_saturate_use_nmin_nmax_nclamp_and_log_zero_neg_inf() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6220,6 +6226,7 @@ fn dxil_depth_sample_and_sample_cmp_share_depth2_image_and_validate() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -6452,6 +6459,7 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
             cols: 1,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6463,6 +6471,7 @@ fn dxil_sample_cmp_inside_non_uniform_selection_uses_explicit_lod() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: vec![
@@ -6618,6 +6627,7 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
             cols: 1,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6629,6 +6639,7 @@ fn dxil_firstbit_hi_and_shi_invert_msb_to_leading_zero_count() {
             cols: 1,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -6752,6 +6763,7 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
             cols: 1,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![DxilSigElem {
             sig_id: 0,
@@ -6763,6 +6775,7 @@ fn dxil_fragment_is_front_face_lowers_to_builtin_front_facing() {
             cols: 1,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -8930,6 +8943,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         outputs: vec![
             DxilSigElem {
@@ -8942,6 +8956,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
                 cols: 4,
                 start_row: 0,
                 start_col: 0,
+                interp_mode: 0,
             },
             DxilSigElem {
                 sig_id: 1,
@@ -8953,6 +8968,7 @@ fn entry293_dxil_hull_skips_output_shadows_and_never_emits_whole_array_opstore()
                 cols: 4,
                 start_row: 1,
                 start_col: 0,
+                interp_mode: 0,
             },
         ],
         prim_outputs: Vec::new(),
@@ -9079,6 +9095,7 @@ fn entry293_dxil_gs_multistream_instanced_and_primitive_id_validate() {
             cols: 4,
             start_row: 0,
             start_col: 0,
+            interp_mode: 0,
         }],
         prim_outputs: Vec::new(),
         resources: Vec::new(),
@@ -10993,6 +11010,360 @@ fn entry338_dxil_typed_buffer_and_tex2d_array_offset_hardening() {
     );
     // Must have OpImageFetch (95) emitted cleanly for the Texture2DArray load.
     assert!(insts.iter().any(|(op, _)| *op == 95));
+}
+
+#[test]
+fn entry348_dxil_interp_msaa_sv_and_eval_intrinsics() {
+    use crate::spv_opt::optimize_spirv_with_stats;
+
+    let types = vec![
+        LlvmType::Void,        // 0
+        LlvmType::Integer(1),  // 1
+        LlvmType::Integer(8),  // 2
+        LlvmType::Integer(32), // 3
+        LlvmType::Float,       // 4
+    ];
+    let mk_c_i32 = |v: i32| LlvmValue {
+        ty: 3,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: 3,
+            val: LlvmConstant::Int(v as u32 as u64),
+        },
+    };
+    let mk_inst = |ty: usize| LlvmValue {
+        ty,
+        name: None,
+        kind: LlvmValueKind::Inst { ty },
+    };
+    let values = vec![
+        mk_c_i32(0),                             // 0: 0
+        mk_c_i32(1),                             // 1: 1
+        mk_c_i32(2),                             // 2: 2
+        mk_c_i32(3),                             // 3: 3
+        mk_c_i32(-4),                            // 4: -4
+        mk_c_i32(5),                             // 5: 5
+        mk_c_i32(DXOP_LOAD_INPUT as i32),        // 6
+        mk_c_i32(DXOP_STORE_OUTPUT as i32),      // 7
+        mk_c_i32(DXOP_SAMPLE_INDEX as i32),      // 8
+        mk_c_i32(DXOP_COVERAGE as i32),          // 9
+        mk_c_i32(DXOP_EVAL_CENTROID as i32),     // 10
+        mk_c_i32(DXOP_EVAL_SAMPLE_INDEX as i32), // 11
+        mk_c_i32(DXOP_EVAL_SNAPPED as i32),      // 12
+        mk_inst(4),                              // 13: eval_c
+        mk_inst(4),                              // 14: eval_s
+        mk_inst(4),                              // 15: eval_o
+        mk_inst(3),                              // 16: sid
+        mk_inst(3),                              // 17: cov
+        mk_inst(4),                              // 18: bary_x
+        mk_inst(1),                              // 19: ff
+        mk_inst(3),                              // 20: unused
+        mk_inst(4),                              // 21: ld_uv
+        mk_inst(3),                              // 22: ld_flat_u
+    ];
+    let call = |res_id: Option<usize>, ret_ty: usize, callee_name: &str, args: Vec<usize>| {
+        IrInstruction::Call {
+            res_id,
+            ret_ty,
+            callee_id: 0,
+            callee_name: callee_name.to_owned(),
+            args,
+        }
+    };
+    let blk = vec![
+        call(Some(13), 4, "dx.op.evalCentroid.f32", vec![10, 0, 0, 0]),
+        call(
+            Some(14),
+            4,
+            "dx.op.evalSampleIndex.f32",
+            vec![11, 1, 0, 0, 1],
+        ),
+        call(
+            Some(15),
+            4,
+            "dx.op.evalSnapped.f32",
+            vec![12, 2, 0, 0, 4, 3],
+        ),
+        call(Some(16), 3, "dx.op.sampleIndex.i32", vec![8]),
+        call(Some(17), 3, "dx.op.coverage.i32", vec![9]),
+        call(Some(18), 4, "dx.op.loadInput.f32", vec![6, 7, 0, 0, 0]),
+        call(Some(19), 1, "dx.op.loadInput.i1", vec![6, 8, 0, 0, 0]),
+        call(Some(21), 4, "dx.op.loadInput.f32", vec![6, 3, 0, 0, 0]),
+        call(Some(22), 3, "dx.op.loadInput.i32", vec![6, 4, 0, 0, 0]),
+        call(None, 0, "dx.op.storeOutput.f32", vec![7, 0, 0, 0, 13]),
+        call(None, 0, "dx.op.storeOutput.f32", vec![7, 0, 0, 1, 14]),
+        call(None, 0, "dx.op.storeOutput.f32", vec![7, 0, 0, 2, 15]),
+        call(None, 0, "dx.op.storeOutput.f32", vec![7, 0, 0, 3, 18]),
+        call(None, 0, "dx.op.storeOutput.f32", vec![7, 1, 0, 0, 21]), // SV_DepthGreaterEqual
+        call(None, 0, "dx.op.storeOutput.i32", vec![7, 2, 0, 0, 17]), // SV_Coverage
+        call(None, 0, "dx.op.storeOutput.i32", vec![7, 3, 0, 0, 16]), // SV_StencilRef
+        IrInstruction::Ret { val: None },
+    ];
+    let mk_in = |sig_id, sem: &str, sv_dxil, comp, row, interp| DxilSigElem {
+        sig_id,
+        semantic_name: sem.to_owned(),
+        semantic_index: sig_id,
+        sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(sv_dxil),
+        comp_type: comp,
+        rows: 1,
+        cols: 4,
+        start_row: row,
+        start_col: 0,
+        interp_mode: interp,
+    };
+    let mut module = ParsedDxilModule {
+        stage: ShaderStage::Fragment,
+        sm_major: 6,
+        sm_minor: 5,
+        workgroup_size: [1, 1, 1],
+        types,
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        gs_state: None,
+        hs_state: None,
+        ds_state: None,
+        ms_state: None,
+        as_state: None,
+        inputs: vec![
+            mk_in(0, "TEXCOORD", 0, 3, 0, 3), // linear centroid
+            mk_in(1, "TEXCOORD", 0, 3, 1, 4), // noperspective
+            mk_in(2, "TEXCOORD", 0, 3, 2, 5), // noperspective centroid
+            mk_in(3, "TEXCOORD", 0, 3, 3, 6), // sample
+            mk_in(4, "TEXCOORD", 0, 1, 4, 1), // constant (flat) uint
+            mk_in(5, "TEXCOORD", 0, 3, 5, 7), // noperspective sample
+            mk_in(6, "SV_SampleIndex", 12, 1, 6, 1),
+            mk_in(7, "SV_Barycentrics", 28, 3, 7, 4), // noperspective bary
+            mk_in(8, "SV_IsFrontFace", 13, 1, 8, 1),
+            mk_in(9, "SV_Coverage", 14, 1, 9, 1),
+        ],
+        outputs: vec![
+            DxilSigElem {
+                sig_id: 0,
+                semantic_name: "SV_TARGET".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: 64,
+                comp_type: 3,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+                interp_mode: 0,
+            },
+            DxilSigElem {
+                sig_id: 1,
+                semantic_name: "SV_DepthGreaterEqual".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(19),
+                comp_type: 3,
+                rows: 1,
+                cols: 1,
+                start_row: 1,
+                start_col: 0,
+                interp_mode: 0,
+            },
+            DxilSigElem {
+                sig_id: 2,
+                semantic_name: "SV_Coverage".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(14),
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 2,
+                start_col: 0,
+                interp_mode: 0,
+            },
+            DxilSigElem {
+                sig_id: 3,
+                semantic_name: "SV_StencilRef".to_owned(),
+                semantic_index: 0,
+                sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(20),
+                comp_type: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 3,
+                start_col: 0,
+                interp_mode: 0,
+            },
+        ],
+        prim_outputs: Vec::new(),
+        resources: Vec::new(),
+        patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
+            fn_val_id: 0,
+            name: "main".to_owned(),
+            fn_ty: 0,
+            values,
+            blocks: vec![blk],
+        }),
+    };
+    let func = module.entry_function.take().unwrap();
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(&func).expect("lower entry348 DXIL PS");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("valid SPIR-V for entry348 DXIL PS");
+    let (opt, _) = optimize_spirv_with_stats(words.clone()).expect("spv_opt entry348 DXIL PS");
+    validate_spirv(&opt).expect("valid optimized SPIR-V for entry348 DXIL PS");
+
+    let insts = decode_spv_insts(&opt);
+    // Capabilities
+    for cap in [
+        CAP_SAMPLE_RATE_SHADING,
+        CAP_INTERPOLATION_FUNCTION,
+        CAP_STENCIL_EXPORT_EXT,
+        CAP_FRAGMENT_BARYCENTRIC_KHR,
+    ] {
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == 17 && a.first() == Some(&cap)),
+            "missing OpCapability {cap}"
+        );
+    }
+    // Execution modes
+    for mode in [
+        EXEC_MODE_DEPTH_REPLACING,
+        EXEC_MODE_DEPTH_GREATER,
+        EXEC_MODE_STENCIL_REF_REPLACING_EXT,
+    ] {
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == 16 && a.get(1) == Some(&mode)),
+            "missing OpExecutionMode {mode}"
+        );
+    }
+    // Decorations: Flat(14), NoPerspective(13), Centroid(16), Sample(17)
+    for dec in [DEC_FLAT, DEC_NO_PERSPECTIVE, DEC_CENTROID, DEC_SAMPLE] {
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == 71 && a.get(1) == Some(&dec)),
+            "missing OpDecorate {dec}"
+        );
+    }
+    // BuiltIns: FrontFacing(17), SampleId(18), SampleMask(20), FragDepth(22), FragStencilRefEXT(5014), BaryCoordKHR(5286)
+    for bi in [
+        BUILTIN_FRONT_FACING,
+        BUILTIN_SAMPLE_ID,
+        BUILTIN_SAMPLE_MASK,
+        BUILTIN_FRAG_DEPTH,
+        BUILTIN_FRAG_STENCIL_REF_EXT,
+        BUILTIN_BARY_COORD_KHR,
+    ] {
+        assert!(
+            insts.iter().any(|(op, a)| *op == 71
+                && a.get(1) == Some(&DEC_BUILTIN)
+                && a.get(2) == Some(&bi)),
+            "missing BuiltIn {bi}"
+        );
+    }
+    // GLSL.std.450 InterpolateAtCentroid(76), InterpolateAtSample(77), InterpolateAtOffset(78)
+    for glsl_op in [
+        GLSL_INTERPOLATE_AT_CENTROID,
+        GLSL_INTERPOLATE_AT_SAMPLE,
+        GLSL_INTERPOLATE_AT_OFFSET,
+    ] {
+        assert!(
+            insts
+                .iter()
+                .any(|(op, a)| *op == 12 && a.get(3) == Some(&glsl_op)),
+            "missing GLSL.std.450 InterpolateAt opcode {glsl_op}"
+        );
+    }
+}
+
+#[test]
+fn entry348_dxil_depth_less_equal_emits_depth_less() {
+    let types = vec![LlvmType::Void, LlvmType::Integer(32), LlvmType::Float];
+    let values = vec![
+        LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(0),
+            },
+        },
+        LlvmValue {
+            ty: 1,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 1,
+                val: LlvmConstant::Int(u64::from(DXOP_STORE_OUTPUT)),
+            },
+        },
+        LlvmValue {
+            ty: 2,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: 2,
+                val: LlvmConstant::FloatBits(0.25f32.to_bits()),
+            },
+        },
+    ];
+    let blk = vec![
+        IrInstruction::Call {
+            res_id: None,
+            ret_ty: 0,
+            callee_id: 0,
+            callee_name: "dx.op.storeOutput.f32".to_owned(),
+            args: vec![1, 0, 0, 0, 2],
+        },
+        IrInstruction::Ret { val: None },
+    ];
+    let mut module = ParsedDxilModule {
+        stage: ShaderStage::Fragment,
+        sm_major: 6,
+        sm_minor: 0,
+        workgroup_size: [1, 1, 1],
+        types,
+        module_values: Vec::new(),
+        metadata: Vec::new(),
+        named_metadata: BTreeMap::new(),
+        gs_state: None,
+        hs_state: None,
+        ds_state: None,
+        ms_state: None,
+        as_state: None,
+        inputs: Vec::new(),
+        outputs: vec![DxilSigElem {
+            sig_id: 0,
+            semantic_name: "SV_DepthLessEqual".to_owned(),
+            semantic_index: 0,
+            sys_val_kind: normalize_dxil_semantic_kind_to_d3d_name(18),
+            comp_type: 3,
+            rows: 1,
+            cols: 1,
+            start_row: 0,
+            start_col: 0,
+            interp_mode: 0,
+        }],
+        prim_outputs: Vec::new(),
+        resources: Vec::new(),
+        patch_constant_function: None,
+        entry_function: Some(ParsedFunction {
+            fn_val_id: 0,
+            name: "main".to_owned(),
+            fn_ty: 0,
+            values,
+            blocks: vec![blk],
+        }),
+    };
+    let func = module.entry_function.take().unwrap();
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(&func)
+        .expect("lower SV_DepthLessEqual DXIL PS");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("valid SPIR-V for SV_DepthLessEqual");
+    let insts = decode_spv_insts(&words);
+    assert!(insts
+        .iter()
+        .any(|(op, a)| *op == 16 && a.get(1) == Some(&EXEC_MODE_DEPTH_REPLACING)));
+    assert!(insts
+        .iter()
+        .any(|(op, a)| *op == 16 && a.get(1) == Some(&EXEC_MODE_DEPTH_LESS)));
 }
 
 include!("dxil_mesh_sm66_tests.rs");

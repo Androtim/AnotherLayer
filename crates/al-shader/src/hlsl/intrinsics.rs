@@ -1,7 +1,7 @@
 //! Built-in HLSL intrinsics and texture/buffer object methods -> SM5 lowering.
 
 use super::ast::*;
-use super::lower::{ty_lanes, ty_mask, Lowerer, Val};
+use super::lower::{parse_swizzle_str, ty_lanes, ty_mask, Lowerer, Val};
 use super::sm5_emit::*;
 use super::HlslCompileError;
 
@@ -1283,6 +1283,138 @@ pub(crate) fn eval_builtin_call(
     span: Span,
 ) -> Result<Val, HlslCompileError> {
     match name {
+        "EvaluateAttributeAtCentroid"
+        | "EvaluateAttributeAtSample"
+        | "EvaluateAttributeSnapped" => {
+            let expected_args = if name == "EvaluateAttributeAtCentroid" {
+                1
+            } else {
+                2
+            };
+            expect_arg_count(l, name, args, expected_args, span)?;
+            // Peel member chain and optional trailing swizzle to find the PS input `v#` register.
+            let mut chain = Vec::new();
+            let mut cur = &args[0];
+            while let ExprKind::Member(base, field) = &cur.kind {
+                chain.push(field.clone());
+                cur = base;
+            }
+            let ExprKind::Ident(root) = &cur.kind else {
+                return Err(l.err(
+                    span,
+                    "X3086",
+                    format!("`{name}` first argument must be a pixel shader input attribute"),
+                ));
+            };
+            chain.reverse();
+            let (entry, swizzle, out_ty) = if let Some(info) = l
+                .entry_input_regs
+                .get(&(root.clone(), chain.clone()))
+                .cloned()
+            {
+                (info, [0u8, 1, 2, 3], None)
+            } else if let Some(last) = chain.last().cloned() {
+                if let Some(swz) = parse_swizzle_str(&last) {
+                    let base_path = chain[..chain.len() - 1].to_vec();
+                    let Some(info) = l.entry_input_regs.get(&(root.clone(), base_path)).cloned()
+                    else {
+                        return Err(l.err(
+                            span,
+                            "X3086",
+                            format!(
+                                "`{name}` argument `{root}` does not refer to a pixel shader input register"
+                            ),
+                        ));
+                    };
+                    let scalar = info.2.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let out_ty = if swz.len() == 1 {
+                        Ty::Scalar(scalar)
+                    } else {
+                        Ty::Vec(scalar, swz.len() as u8)
+                    };
+                    let mut swz4 = [0u8; 4];
+                    for (i, &c) in swz.iter().enumerate().take(4) {
+                        swz4[i] = c;
+                    }
+                    (info, swz4, Some(out_ty))
+                } else {
+                    return Err(l.err(
+                        span,
+                        "X3086",
+                        format!(
+                            "`{name}` argument `{root}` does not refer to a pixel shader input register"
+                        ),
+                    ));
+                }
+            } else {
+                return Err(l.err(
+                    span,
+                    "X3086",
+                    format!(
+                        "`{name}` argument `{root}` does not refer to a pixel shader input register"
+                    ),
+                ));
+            };
+            let (v_reg, _v_mask, base_ty) = entry;
+            if v_reg == u32::MAX {
+                return Err(l.err(
+                    span,
+                    "X3086",
+                    format!("`{name}` cannot evaluate a register-less system value"),
+                ));
+            }
+            let ret_ty = out_ty.unwrap_or(base_ty);
+            let dst_mask = ty_mask(&ret_ty);
+            let dst = l.alloc_temp();
+            let v_src = Op::src_v(v_reg, swizzle);
+            match name {
+                "EvaluateAttributeAtCentroid" => {
+                    l.sm5.emit_body(
+                        OP_EVAL_CENTROID,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, dst_mask), v_src],
+                    );
+                }
+                "EvaluateAttributeAtSample" => {
+                    let s_raw = l.eval_expr(&args[1])?;
+                    let s_u = l.cast_val(&s_raw, &Ty::Scalar(ScalarTy::Uint), span)?;
+                    l.free_val(&s_raw);
+                    l.sm5.emit_body(
+                        OP_EVAL_SAMPLE_INDEX,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, dst_mask),
+                            v_src,
+                            Op::src_r(s_u.regs[0], [0, 0, 0, 0]),
+                        ],
+                    );
+                    l.free_val(&s_u);
+                }
+                "EvaluateAttributeSnapped" => {
+                    let o_raw = l.eval_expr(&args[1])?;
+                    let o_i2 = l.cast_val(&o_raw, &Ty::Vec(ScalarTy::Int, 2), span)?;
+                    l.free_val(&o_raw);
+                    l.sm5.emit_body(
+                        OP_EVAL_SNAPPED,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, dst_mask),
+                            v_src,
+                            Op::src_r(o_i2.regs[0], [0, 1, 0, 0]),
+                        ],
+                    );
+                    l.free_val(&o_i2);
+                }
+                _ => unreachable!(),
+            }
+            Ok(Val {
+                ty: ret_ty,
+                regs: vec![dst],
+            })
+        }
         "GroupMemoryBarrierWithGroupSync"
         | "AllMemoryBarrierWithGroupSync"
         | "DeviceMemoryBarrierWithGroupSync"

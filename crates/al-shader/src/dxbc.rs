@@ -224,6 +224,9 @@ pub(crate) const SM5_OP_IMM_ATOMIC_UMIN: u16 = 0xBD;
 const SM5_OP_SYNC: u16 = 0xBE;
 // Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L300-L368
 // 0x90 is reserved for DCL_FUNCTION_BODY.
+const SM5_OP_EVAL_SNAPPED: u16 = 0xCB;
+const SM5_OP_EVAL_SAMPLE_INDEX: u16 = 0xCC;
+const SM5_OP_EVAL_CENTROID: u16 = 0xCD;
 const SM5_OP_DCL_GS_INSTANCE_COUNT: u16 = 0xCE;
 
 // SM4/SM5 operand register file types (`D3D10_SB_OPERAND_TYPE` / `D3D11_SB_OPERAND_TYPE`).
@@ -239,6 +242,7 @@ const REG_IMMEDIATE_CONSTANT_BUFFER: u8 = 9;
 const REG_INPUT_PRIMITIVE_ID: u8 = 11;
 const REG_OUTPUT_DEPTH: u8 = 12;
 const REG_NULL: u8 = 13;
+const REG_OUTPUT_COVERAGE_MASK: u8 = 15;
 const REG_OUTPUT_CONTROL_POINT_ID: u8 = 22;
 const REG_INPUT_FORK_INSTANCE_ID: u8 = 23;
 const REG_INPUT_JOIN_INSTANCE_ID: u8 = 24;
@@ -251,9 +255,13 @@ const REG_TGSM: u8 = 31;
 const REG_THREAD_ID: u8 = 32;
 const REG_THREAD_GROUP_ID: u8 = 33;
 const REG_THREAD_ID_IN_GROUP: u8 = 34;
+const REG_INPUT_COVERAGE_MASK: u8 = 35;
 const REG_THREAD_ID_IN_GROUP_FLATTENED: u8 = 36;
 // Spec: https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/D3D12TokenizedProgramFormat.hpp#L955
 const REG_INPUT_GS_INSTANCE_ID: u8 = 37;
+const REG_OUTPUT_DEPTH_GE: u8 = 38;
+const REG_OUTPUT_DEPTH_LE: u8 = 39;
+const REG_OUTPUT_STENCIL_REF: u8 = 41;
 
 /// DXBC shader program stage encoded in `SHEX`/`SHDR`/`DXIL` version headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,6 +438,11 @@ pub enum Sm5RegType {
     ImmediateConstantBuffer,
     InputPrimitiveId,
     OutputDepth,
+    OutputDepthGreaterEqual,
+    OutputDepthLessEqual,
+    OutputCoverageMask,
+    InputCoverageMask,
+    OutputStencilRef,
     Null,
     OutputControlPointId,
     InputForkInstanceId,
@@ -462,6 +475,11 @@ impl Sm5RegType {
             REG_IMMEDIATE_CONSTANT_BUFFER => Self::ImmediateConstantBuffer,
             REG_INPUT_PRIMITIVE_ID => Self::InputPrimitiveId,
             REG_OUTPUT_DEPTH => Self::OutputDepth,
+            REG_OUTPUT_DEPTH_GE => Self::OutputDepthGreaterEqual,
+            REG_OUTPUT_DEPTH_LE => Self::OutputDepthLessEqual,
+            REG_OUTPUT_COVERAGE_MASK => Self::OutputCoverageMask,
+            REG_INPUT_COVERAGE_MASK => Self::InputCoverageMask,
+            REG_OUTPUT_STENCIL_REF => Self::OutputStencilRef,
             REG_NULL => Self::Null,
             REG_OUTPUT_CONTROL_POINT_ID => Self::OutputControlPointId,
             REG_INPUT_FORK_INSTANCE_ID => Self::InputForkInstanceId,
@@ -654,6 +672,9 @@ pub enum Sm5Opcode {
     DerivRtxFine,
     DerivRtyCoarse,
     DerivRtyFine,
+    EvalSnapped,
+    EvalSampleIndex,
+    EvalCentroid,
     LdStructured,
     StoreStructured,
     AtomicAnd,
@@ -1494,6 +1515,9 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_DERIV_RTX_FINE => Sm5Opcode::DerivRtxFine,
         SM5_OP_DERIV_RTY_COARSE => Sm5Opcode::DerivRtyCoarse,
         SM5_OP_DERIV_RTY_FINE => Sm5Opcode::DerivRtyFine,
+        SM5_OP_EVAL_SNAPPED => Sm5Opcode::EvalSnapped,
+        SM5_OP_EVAL_SAMPLE_INDEX => Sm5Opcode::EvalSampleIndex,
+        SM5_OP_EVAL_CENTROID => Sm5Opcode::EvalCentroid,
         SM5_OP_DCL_INPUT => Sm5Opcode::DclInput,
         SM5_OP_DCL_INPUT_SGV => Sm5Opcode::DclInputSgv,
         SM5_OP_DCL_INPUT_SIV => Sm5Opcode::DclInputSiv,
