@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
+const WEBSOCKET_TLS_CLOSE_GRACE: Duration = Duration::from_millis(100);
 const MAX_PENDING_CONTROL_WRITES: usize = 16;
 const MAX_PENDING_CONTROL_BYTES: usize = 16 * 1024;
 
@@ -339,7 +340,7 @@ impl Transport {
     }
 
     pub(super) fn read(&self, dst: &mut [u8]) -> io::Result<usize> {
-        self.read_data(dst, None, None)
+        self.read_data(Some(dst), None, None)
     }
 
     pub(super) fn poll_websocket_read(
@@ -348,23 +349,28 @@ impl Transport {
         poll: Instant,
         operation: Option<Instant>,
     ) -> io::Result<usize> {
-        self.read_data(dst, Some(poll), operation)
+        self.read_data(Some(dst), Some(poll), operation)
     }
 
     fn read_data(
         &self,
-        dst: &mut [u8],
+        mut dst: Option<&mut [u8]>,
         poll_deadline: Option<Instant>,
         reply_deadline: Option<Instant>,
     ) -> io::Result<usize> {
-        if dst.is_empty() {
+        if dst.as_ref().is_some_and(|dst| dst.is_empty()) {
             return Ok(0);
         }
         let mut reader = lock_until(&self.reader, poll_deadline)?;
         loop {
-            let n = reader.pending.read(dst)?;
-            if n > 0 || reader.tls_end.is_some() {
-                return Ok(n);
+            if let Some(dst) = dst.as_deref_mut() {
+                let n = reader.pending.read(dst)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+            }
+            if reader.tls_end.is_some() {
+                return Ok(0);
             }
             if let Some(deadline) = poll_deadline {
                 remaining(deadline)?;
@@ -372,7 +378,8 @@ impl Transport {
             if reader.encrypted.is_empty() {
                 // The socket read holds neither the TLS nor the writer lock.
                 if !self.secure {
-                    return self.read_socket(dst, poll_deadline);
+                    return self
+                        .read_socket(dst.expect("plain read needs a buffer"), poll_deadline);
                 }
                 let mut buf = [0; 8192];
                 let n = self.read_socket(&mut buf, poll_deadline)?;
@@ -417,7 +424,10 @@ impl Transport {
             if out.close_notify_received {
                 reader.tls_end = Some(TlsReadEnd::CloseNotify);
             }
-            reader.pending = Cursor::new(out.app_data);
+            // A close-only drain leaves previously buffered plaintext in place.
+            if dst.is_some() {
+                reader.pending = Cursor::new(out.app_data);
+            }
         }
     }
 
@@ -604,6 +614,32 @@ impl Transport {
         self.finish_tls_until(None)
     }
 
+    pub(super) fn finish_websocket_tls(&self) -> io::Result<()> {
+        if !self.secure {
+            return Ok(());
+        }
+        // Decode the peer's alert while the TLS client can still accept records.
+        // Peers can omit the alert after the WebSocket close handshake.
+        let deadline = Some(Instant::now() + WEBSOCKET_TLS_CLOSE_GRACE);
+        loop {
+            match self.read_data(None, deadline, deadline) {
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && !self.is_shutdown() => {
+                    continue;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && error.raw_os_error().is_none()
+                        && !self.is_shutdown() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.finish_tls_until(Some(self.bounded_send_deadline()))
+    }
+
     pub(super) fn finish_tls_until(&self, deadline: Option<Instant>) -> io::Result<()> {
         let mut tls_state = lock_until(&self.tls, deadline)?;
         if let Some(tls) = tls_state.as_mut() {
@@ -613,6 +649,12 @@ impl Transport {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn tls_close_notify_received_for_test(&self) -> bool {
+        let reader = lock_until(&self.reader, None).expect("no reader deadline");
+        matches!(reader.tls_end, Some(TlsReadEnd::CloseNotify))
     }
 
     #[cfg(test)]

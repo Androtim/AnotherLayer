@@ -556,7 +556,8 @@ fn winhttp_round3_f5_failed_write_releases_pending_reader_and_leaves_other_trans
         let (healthy, mut peer, mut tls) = round3_loopback_transport(secure, timeout);
         let deadline = Instant::now() + timeout;
         std::thread::scope(|scope| {
-            let read = scope.spawn(|| broken.read_data(&mut [0], Some(deadline), Some(deadline)));
+            let read =
+                scope.spawn(|| broken.poll_websocket_read(&mut [0], deadline, Some(deadline)));
             while !broken.is_read_pending() {
                 assert!(
                     Instant::now() < deadline,
@@ -699,7 +700,7 @@ fn winhttp_pending_read_respects_receive_timeout_and_explicit_deadline() {
                 scope.spawn(move || {
                     let start = Instant::now();
                     let deadline = explicit.then_some(start + limit);
-                    let result = transport.read_data(&mut [0], deadline, deadline);
+                    let result = transport.read_data(Some(&mut [0]), deadline, deadline);
                     let _ = send.send((result, start.elapsed()));
                 });
                 let (result, elapsed) = receive.recv_timeout(timeout).expect("read did not expire");

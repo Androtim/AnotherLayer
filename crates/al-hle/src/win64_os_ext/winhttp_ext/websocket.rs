@@ -202,6 +202,11 @@ impl WebSocket {
     }
 
     #[cfg(test)]
+    pub(super) fn tls_close_notify_received_for_test(&self) -> bool {
+        self.transport.tls_close_notify_received_for_test()
+    }
+
+    #[cfg(test)]
     pub(super) fn buffer_tls_records_for_test(
         &self,
         count: usize,
@@ -579,7 +584,7 @@ impl WebSocket {
                 }
                 self.check_phase(CLOSING, true)?;
                 self.transport
-                    .finish_tls_until(Some(self.transport.bounded_send_deadline()))
+                    .finish_websocket_tls()
                     .map_err(|error| io_code(&error))
                     .inspect_err(|&code| {
                         CallFailure::note_close_timeout(failure, code, "tls_finish")

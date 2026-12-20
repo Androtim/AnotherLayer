@@ -978,7 +978,7 @@ fn aeg_f4_local_invalid_shutdown_length_allows_immediate_retry() {
     }
 }
 
-fn shutdown_drains_tls_alert(coalesced: bool) {
+fn shutdown_drains_tls_alert(staged_alert_bytes: Option<usize>) {
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
     let (sent_records, records_ready) = mpsc::channel();
@@ -989,16 +989,15 @@ fn shutdown_drains_tls_alert(coalesced: bool) {
         let (mut frames, alert) = wire
             .io
             .encode_tls_shutdown(b"\x89\x01p\x81\x02Hi\x88\x02\x03\xE8");
-        if coalesced {
-            frames.extend_from_slice(&alert);
-        }
+        let (staged, rest) = alert.split_at(staged_alert_bytes.unwrap_or(alert.len()));
+        frames.extend_from_slice(staged);
         wire.io.send_wire(&frames);
         sent_records.send(frames.len()).unwrap();
 
         wire.expect_frame(0x8A, b"p");
-        if !coalesced {
-            // Gate the second record on the actual Pong so the first batch was decoded alone.
-            wire.io.send_wire(&alert);
+        if !rest.is_empty() {
+            // Gate the rest of the alert on the actual Pong so the first batch is decoded alone.
+            wire.io.send_wire(rest);
         }
         sent_alert.send(()).unwrap();
         assert!(
@@ -1015,19 +1014,24 @@ fn shutdown_drains_tls_alert(coalesced: bool) {
     assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
     let encrypted_len = records_ready.recv_timeout(SERVER_TIMEOUT).unwrap();
     // TCP read boundaries are unspecified. Stage the exact encrypted batch from the actual
-    // loopback socket so this exercises one TLS decoder input with or without the trailing alert.
-    state()
-        .websocket(socket)
-        .unwrap()
+    // loopback socket to control how much of the alert the first TLS decoder input contains.
+    let client = state().websocket(socket).unwrap();
+    client
         .buffer_tls_records_for_test(encrypted_len, SERVER_TIMEOUT)
         .unwrap();
 
     ws.expect(socket, 2, TEXT, b"Hi");
     ws.expect(socket, 2, CLOSE, b"");
     alert_ready.recv_timeout(SERVER_TIMEOUT).unwrap();
+    assert_eq!(
+        client.tls_close_notify_received_for_test(),
+        staged_alert_bytes.is_none()
+    );
     assert_eq!(ws.query_reason(socket, &mut []), (0, NORMAL_CLOSURE, 0));
     assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+    assert!(client.tls_close_notify_received_for_test());
     assert_eq!(ws.query_reason(socket, &mut []), (0, NORMAL_CLOSURE, 0));
+    drop(client);
     http.release(socket);
     server.finish();
     assert_eq!(state().open_handle_count(), 0);
@@ -1035,12 +1039,51 @@ fn shutdown_drains_tls_alert(coalesced: bool) {
 
 #[test]
 fn wss_shutdown_drains_coalesced_tls_alert() {
-    shutdown_drains_tls_alert(true);
+    shutdown_drains_tls_alert(None);
 }
 
 #[test]
 fn wss_shutdown_drains_split_tls_alert() {
-    shutdown_drains_tls_alert(false);
+    shutdown_drains_tls_alert(Some(0));
+}
+
+#[test]
+fn wss_shutdown_drains_fragmented_tls_alert() {
+    // Stage the five-byte TLS record header and one byte of ciphertext.
+    shutdown_drains_tls_alert(Some(6));
+}
+
+#[test]
+fn wss_shutdown_drains_without_peer_tls_alert() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let server = peer(true, b"", |mut wire| {
+        wire.expect_frame(0x88, b"\x03\xE8");
+        wire.send(b"\x88\x02\x03\xE8");
+        wire.io.expect_eof();
+        assert!(wire.io.tls_close_notify_received());
+    });
+    let request = http.request(server.address.port(), true);
+    // SAFETY: The request handle is live and no guest pointers are passed.
+    assert_eq!(
+        unsafe { (http.set_timeouts)(request.request, 0, 0, 0, 0) },
+        1
+    );
+    http.exchange(request.request);
+    let socket = ws.upgrade(request.request);
+    http.release_parent_handles(request);
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", true), 0);
+    ws.expect(socket, 2, CLOSE, b"");
+    configure_close_timeout(http, socket, Some(0));
+    let started = Instant::now();
+    assert_eq!(ws.end(socket, NORMAL_CLOSURE, b"", false), 0);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!state()
+        .websocket(socket)
+        .unwrap()
+        .tls_close_notify_received_for_test());
+    http.release(socket);
+    server.finish();
 }
 
 #[test]
