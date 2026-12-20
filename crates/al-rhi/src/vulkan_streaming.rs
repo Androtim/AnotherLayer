@@ -710,15 +710,20 @@ impl<'dev> VulkanStreamingEngine<'dev> {
         budget: &MemoryBudgetSnapshot,
         recorder: Option<&FlightRecorder>,
     ) -> Result<u64, AlError> {
-        let headroom_ratio = if budget.budget_bytes == 0 {
+        if !budget.is_valid() {
+            // Spurious zero-budget snapshot: leave current reuse cap untouched.
+            return Ok(0);
+        }
+        let combined = if budget.is_oversubscribed() {
             0.0
         } else {
-            (budget.headroom_bytes() as f64 / budget.budget_bytes as f64).clamp(0.0, 1.0)
+            let headroom_ratio = f64::from(budget.headroom_ratio());
+            let headroom_scale = smoothstep(0.05, 0.25, headroom_ratio);
+            let pressure_scale =
+                (1.0 - f64::from(actuators.throttle_factor) * 0.85).clamp(0.10, 1.0);
+            let clamp_scale = f64::from(actuators.reported_budget_clamp_ratio).clamp(0.10, 1.0);
+            (headroom_scale * pressure_scale * clamp_scale).clamp(0.0, 1.0)
         };
-        let headroom_scale = smoothstep(0.05, 0.25, headroom_ratio);
-        let pressure_scale = (1.0 - f64::from(actuators.throttle_factor) * 0.85).clamp(0.10, 1.0);
-        let clamp_scale = f64::from(actuators.reported_budget_clamp_ratio).clamp(0.10, 1.0);
-        let combined = (headroom_scale * pressure_scale * clamp_scale).clamp(0.0, 1.0);
 
         self.effective_reuse_cap_bytes =
             ((self.config.reuse_pool_base_cap_bytes as f64) * combined).round() as u64;
@@ -1901,7 +1906,14 @@ impl ExternalVulkanPressure {
         min_headroom_bytes: u64,
         budget_probe: &dyn Fn() -> Result<MemoryBudgetSnapshot, AlError>,
     ) -> Result<u64, AlError> {
-        let safe_max_util = max_total_util.min(0.89);
+        let safe_max_util = if max_total_util.is_finite() {
+            max_total_util.clamp(0.0, 0.89)
+        } else {
+            0.0
+        };
+        if safe_max_util <= 0.0 {
+            return Ok(self.allocated_bytes);
+        }
         if self.allocated_bytes < target_bytes {
             let snap = budget_probe()?;
             if snap.budget_bytes == 0 {

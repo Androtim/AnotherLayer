@@ -28,7 +28,33 @@ use std::ffi::{c_void, CStr, CString};
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+
+/// Returns a strictly monotonic non-zero nanosecond timestamp for memory-budget snapshots.
+fn monotonic_budget_timestamp_ns() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    let elapsed = origin.elapsed().as_nanos();
+    let clamped = elapsed.min(u128::from(u64::MAX - 1)) as u64;
+    clamped.saturating_add(1)
+}
+
+/// Aggregates `(heap_budget, heap_usage)` pairs from `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` heaps.
+/// Skips heaps with `budget == 0` so malformed driver entries never corrupt total usage, and
+/// uses saturating arithmetic so extreme values never overflow.
+#[must_use]
+fn aggregate_device_local_heaps(heaps: &[(u64, u64)]) -> (u64, u64) {
+    let mut budget_bytes = 0u64;
+    let mut used_bytes = 0u64;
+    for &(budget, usage) in heaps {
+        if budget == 0 {
+            continue;
+        }
+        budget_bytes = budget_bytes.saturating_add(budget);
+        used_bytes = used_bytes.saturating_add(usage);
+    }
+    (budget_bytes, used_bytes)
+}
 
 pub(crate) type VkBool32 = u32;
 pub(crate) type VkFlags = u32;
@@ -5290,19 +5316,20 @@ impl GraphicsDevice for VulkanDevice {
 
         let heap_count =
             (mem_props2.memory_properties.memory_heap_count as usize).min(VK_MAX_MEMORY_HEAPS);
-        let mut budget_bytes = 0u64;
-        let mut used_bytes = 0u64;
+        let mut device_local_heaps = [(0u64, 0u64); VK_MAX_MEMORY_HEAPS];
+        let mut device_local_count = 0usize;
         for i in 0..heap_count {
             let heap = &mem_props2.memory_properties.memory_heaps[i];
             if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
-                budget_bytes = budget_bytes.saturating_add(budget_props.heap_budget[i]);
-                used_bytes = used_bytes.saturating_add(budget_props.heap_usage[i]);
+                device_local_heaps[device_local_count] =
+                    (budget_props.heap_budget[i], budget_props.heap_usage[i]);
+                device_local_count += 1;
             }
         }
+        let (budget_bytes, used_bytes) =
+            aggregate_device_local_heaps(&device_local_heaps[..device_local_count]);
 
-        let timestamp_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
+        let timestamp_ns = monotonic_budget_timestamp_ns();
 
         Ok(MemoryBudgetSnapshot {
             used_bytes,
@@ -6556,6 +6583,19 @@ mod vk14_abi_audit_tests {
             offset_of!(VkPhysicalDeviceMemoryBudgetPropertiesEXT, heap_usage),
             144
         );
+        // Zero-budget heaps are skipped so malformed usage never skews the sum,
+        // and extreme values saturate cleanly without overflow.
+        assert_eq!(
+            aggregate_device_local_heaps(&[(0, 999_999), (8_000, 9_500), (2_000, 500)]),
+            (10_000, 10_000)
+        );
+        assert_eq!(
+            aggregate_device_local_heaps(&[(u64::MAX, u64::MAX), (1_024, 2_048)]),
+            (u64::MAX, u64::MAX)
+        );
+        let t0 = monotonic_budget_timestamp_ns();
+        let t1 = monotonic_budget_timestamp_ns();
+        assert!(t0 >= 1 && t1 >= t0);
         assert_eq!(size_of::<VkPhysicalDeviceVulkan11Features>(), 64);
         assert_eq!(offset_of!(VkPhysicalDeviceVulkan11Features, s_type), 0);
         assert_eq!(offset_of!(VkPhysicalDeviceVulkan11Features, p_next), 8);

@@ -91,13 +91,13 @@ pub use d3d12_vk_exec::{
     D3d12ExecRtAsInputs, D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec,
     D3d12ExecRtPrebuildInfo, D3d12ExecRtPsoSpec, D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage,
     D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc,
-    D3d12ShaderContainerKind, D3d12VkExecutor, ExecCacheStats, SwapchainEventTuple,
-    D3D12_PIPELINE_STATISTICS_FIELD_COUNT, D3D12_PIPELINE_STATISTICS_STRIDE_BYTES,
-    D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_OCCLUSION,
-    D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-    D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
-    D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_TIMESTAMP, GS_SPIRV_BINDING_OFFSET,
-    PS_SPIRV_BINDING_OFFSET,
+    D3d12ShaderContainerKind, D3d12VkExecutor, ExecCacheStats, ExecMemoryTrimStats,
+    SwapchainEventTuple, D3D12_PIPELINE_STATISTICS_FIELD_COUNT,
+    D3D12_PIPELINE_STATISTICS_STRIDE_BYTES, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS, D3D12_QUERY_TYPE_TIMESTAMP,
+    DEFAULT_INLINE_UBO_FREE_CHUNK_CAP, GS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 pub use deferred_mrt::{
     build_m6_deferred_scene_frame, build_m6_mipmapped_albedo_rgba8, deferred_lighting_ubo_vec4s,
@@ -530,6 +530,32 @@ impl MemoryBudgetSnapshot {
         self.budget_bytes.saturating_sub(self.used_bytes)
     }
 
+    /// Returns bytes used beyond the reported budget (`0` if within budget).
+    #[must_use]
+    pub const fn oversubscribed_bytes(&self) -> u64 {
+        self.used_bytes.saturating_sub(self.budget_bytes)
+    }
+
+    /// Returns `true` when reported usage exceeds a valid non-zero budget.
+    #[must_use]
+    pub const fn is_oversubscribed(&self) -> bool {
+        self.budget_bytes > 0 && self.used_bytes > self.budget_bytes
+    }
+
+    /// Returns normalized available headroom in `[0.0, 1.0]` (`0.0` if invalid or over budget).
+    #[must_use]
+    pub fn headroom_ratio(&self) -> f32 {
+        if self.budget_bytes == 0 {
+            return 0.0;
+        }
+        let ratio = (self.headroom_bytes() as f64 / self.budget_bytes as f64) as f32;
+        if ratio.is_finite() {
+            ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
     /// Returns normalized utilization `used_bytes / budget_bytes` (clamped at `2.0`).
     #[must_use]
     pub fn utilization_ratio(&self) -> f32 {
@@ -537,7 +563,11 @@ impl MemoryBudgetSnapshot {
             return 0.0;
         }
         let ratio = (self.used_bytes as f64 / self.budget_bytes as f64) as f32;
-        ratio.clamp(0.0, 2.0)
+        if ratio.is_finite() {
+            ratio.clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -631,7 +661,7 @@ pub struct BudgetActuators {
 }
 
 /// Closed-loop adaptive VRAM controller driven solely by live memory-budget utilization.
-/// Responds smoothly in both directions (pressure escalation and full recovery).
+/// Responds smoothly in both directions (fast-attack pressure escalation and damped recovery).
 #[derive(Debug, Clone)]
 pub struct AdaptiveVramController {
     config: AdaptiveBudgetConfig,
@@ -639,7 +669,16 @@ pub struct AdaptiveVramController {
     smoothed_utilization: f32,
     pressure_level: PressureLevel,
     below_exit_dwell: u32,
+    last_throttle_factor: f32,
+    last_timestamp_ns: Option<u64>,
+    timestamp_stalls: u64,
+    monotonic_regressions: u64,
+    emergency_trims: u64,
 }
+
+/// Maximum downward throttle release step per frame so recovery stays smooth
+/// without snapping instantly from throttled to full allocation caps.
+const MAX_THROTTLE_RELEASE_PER_FRAME: f32 = 0.25;
 
 impl AdaptiveVramController {
     /// Constructs a validated controller with the given normalized thresholds.
@@ -651,6 +690,11 @@ impl AdaptiveVramController {
             smoothed_utilization: 0.0,
             pressure_level: PressureLevel::Nominal,
             below_exit_dwell: 0,
+            last_throttle_factor: 0.0,
+            last_timestamp_ns: None,
+            timestamp_stalls: 0,
+            monotonic_regressions: 0,
+            emergency_trims: 0,
         })
     }
 
@@ -658,6 +702,37 @@ impl AdaptiveVramController {
     #[must_use]
     pub const fn pressure_level(&self) -> PressureLevel {
         self.pressure_level
+    }
+
+    /// Returns the current smoothed utilization ratio.
+    #[must_use]
+    pub const fn smoothed_utilization(&self) -> f32 {
+        self.smoothed_utilization
+    }
+
+    /// Returns the number of consecutive frames below the current band exit ratio.
+    #[must_use]
+    pub const fn below_exit_dwell(&self) -> u32 {
+        self.below_exit_dwell
+    }
+
+    /// Returns the count of immediate emergency escalations triggered by oversubscription
+    /// or critical spikes.
+    #[must_use]
+    pub const fn emergency_trims(&self) -> u64 {
+        self.emergency_trims
+    }
+
+    /// Returns the count of identical consecutive timestamps observed.
+    #[must_use]
+    pub const fn timestamp_stalls(&self) -> u64 {
+        self.timestamp_stalls
+    }
+
+    /// Returns the count of non-monotonic (backwards) timestamp samples observed.
+    #[must_use]
+    pub const fn monotonic_regressions(&self) -> u64 {
+        self.monotonic_regressions
     }
 
     /// Ingests a live `MemoryBudgetSnapshot` and computes smooth bidirectional actuators.
@@ -670,27 +745,59 @@ impl AdaptiveVramController {
             ));
         }
 
+        if let Some(prev_ts) = self.last_timestamp_ns {
+            if snapshot.timestamp_ns < prev_ts {
+                self.monotonic_regressions = self.monotonic_regressions.saturating_add(1);
+            } else if snapshot.timestamp_ns == prev_ts {
+                self.timestamp_stalls = self.timestamp_stalls.saturating_add(1);
+            }
+        }
+        self.last_timestamp_ns = Some(snapshot.timestamp_ns);
+
         let raw_util = snapshot.utilization_ratio();
+        let oversubscribed = snapshot.is_oversubscribed();
+        let critical_spike = oversubscribed || raw_util >= self.config.enter_critical_ratio;
+
         if !self.initialized {
             self.smoothed_utilization = raw_util;
             self.initialized = true;
+            if oversubscribed {
+                self.emergency_trims = self.emergency_trims.saturating_add(1);
+            }
+        } else if oversubscribed && self.smoothed_utilization < raw_util {
+            // Fast-attack on real oversubscription (heapUsage > heapBudget) so idle caches
+            // return VRAM to the OS on frame 1 instead of waiting multiple EMA cycles.
+            self.smoothed_utilization = raw_util;
+            self.emergency_trims = self.emergency_trims.saturating_add(1);
         } else {
-            let a = self.config.ema_alpha;
-            self.smoothed_utilization = a * raw_util + (1.0 - a) * self.smoothed_utilization;
+            let base_alpha = self.config.ema_alpha;
+            // Faster upward response during critical spikes; normal EMA for minor noise
+            // and downward recovery.
+            let a = if critical_spike && raw_util > self.smoothed_utilization {
+                base_alpha.max(0.65)
+            } else {
+                base_alpha
+            };
+            let next = a * raw_util + (1.0 - a) * self.smoothed_utilization;
+            self.smoothed_utilization = if next.is_finite() {
+                next.clamp(0.0, 2.0)
+            } else {
+                raw_util
+            };
         }
 
         let u = self.smoothed_utilization;
         match self.pressure_level {
             PressureLevel::Nominal => {
                 self.below_exit_dwell = 0;
-                if u >= self.config.enter_critical_ratio {
+                if oversubscribed || u >= self.config.enter_critical_ratio {
                     self.pressure_level = PressureLevel::Critical;
                 } else if u >= self.config.enter_elevated_ratio {
                     self.pressure_level = PressureLevel::Elevated;
                 }
             }
             PressureLevel::Elevated => {
-                if u >= self.config.enter_critical_ratio {
+                if oversubscribed || u >= self.config.enter_critical_ratio {
                     self.pressure_level = PressureLevel::Critical;
                     self.below_exit_dwell = 0;
                 } else if u <= self.config.exit_elevated_ratio {
@@ -704,7 +811,7 @@ impl AdaptiveVramController {
                 }
             }
             PressureLevel::Critical => {
-                if u <= self.config.exit_critical_ratio {
+                if !oversubscribed && u <= self.config.exit_critical_ratio {
                     self.below_exit_dwell = self.below_exit_dwell.saturating_add(1);
                     if self.below_exit_dwell >= self.config.hysteresis_dwell_frames {
                         self.pressure_level = if u <= self.config.exit_elevated_ratio {
@@ -720,19 +827,33 @@ impl AdaptiveVramController {
             }
         }
 
-        let throttle_factor = match self.pressure_level {
-            PressureLevel::Nominal => 0.0,
-            PressureLevel::Elevated | PressureLevel::Critical => {
-                let span =
-                    (self.config.enter_critical_ratio - self.config.exit_elevated_ratio).max(1e-4);
-                let t = ((u - self.config.exit_elevated_ratio) / span).clamp(0.0, 1.0);
-                // Smoothstep avoids hard slope discontinuities at band boundaries.
-                t * t * (3.0 - 2.0 * t)
+        let target_throttle = if oversubscribed {
+            1.0
+        } else {
+            match self.pressure_level {
+                PressureLevel::Nominal => 0.0,
+                PressureLevel::Elevated | PressureLevel::Critical => {
+                    let span = (self.config.enter_critical_ratio - self.config.exit_elevated_ratio)
+                        .max(1e-4);
+                    let t = ((u - self.config.exit_elevated_ratio) / span).clamp(0.0, 1.0);
+                    // Smoothstep avoids hard slope discontinuities at band boundaries.
+                    t * t * (3.0 - 2.0 * t)
+                }
             }
         };
 
+        // Allow immediate upward escalation for safety, while rate-limiting downward release
+        // so pool caps and caches glide back smoothly without snapping in a single frame.
+        let throttle_factor = if target_throttle >= self.last_throttle_factor {
+            target_throttle
+        } else {
+            (self.last_throttle_factor - MAX_THROTTLE_RELEASE_PER_FRAME).max(target_throttle)
+        }
+        .clamp(0.0, 1.0);
+        self.last_throttle_factor = throttle_factor;
+
         let clamp_drop = 1.0 - self.config.min_reported_budget_scale;
-        let reported_budget_clamp_ratio = 1.0 - throttle_factor * clamp_drop;
+        let reported_budget_clamp_ratio = (1.0 - throttle_factor * clamp_drop).clamp(0.0, 1.0);
 
         Ok(BudgetActuators {
             pressure_level: self.pressure_level,
@@ -958,6 +1079,163 @@ mod tests {
             timestamp_ns: 1,
         };
         assert!(ctrl.update(&bad).is_err());
+        assert_eq!(bad.headroom_bytes(), 0);
+        assert_eq!(bad.headroom_ratio(), 0.0);
+        assert_eq!(bad.oversubscribed_bytes(), 100);
+        assert!(!bad.is_oversubscribed());
+        assert_eq!(bad.utilization_ratio(), 0.0);
+    }
+
+    #[test]
+    fn adaptive_controller_handles_sudden_oversubscription_spike_on_frame_one() {
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let nominal = MemoryBudgetSnapshot {
+            used_bytes: 4 * 1024 * 1024 * 1024,
+            budget_bytes: 8 * 1024 * 1024 * 1024,
+            external_process_bytes: 0,
+            timestamp_ns: 100,
+        };
+        let a0 = ctrl.update(&nominal).unwrap();
+        assert_eq!(a0.pressure_level, PressureLevel::Nominal);
+        assert_eq!(a0.throttle_factor, 0.0);
+
+        // External 4K video / recording app pushes heapUsage > heapBudget immediately.
+        let oversub = MemoryBudgetSnapshot {
+            used_bytes: 9_600 * 1024 * 1024,
+            budget_bytes: 8 * 1024 * 1024 * 1024,
+            external_process_bytes: 4_800 * 1024 * 1024,
+            timestamp_ns: 200,
+        };
+        assert!(oversub.is_oversubscribed());
+        assert_eq!(oversub.headroom_bytes(), 0);
+        assert_eq!(oversub.headroom_ratio(), 0.0);
+        assert_eq!(oversub.oversubscribed_bytes(), 1_408 * 1024 * 1024);
+
+        let a1 = ctrl.update(&oversub).unwrap();
+        assert_eq!(a1.pressure_level, PressureLevel::Critical);
+        assert_eq!(a1.throttle_factor, 1.0);
+        assert_eq!(ctrl.emergency_trims(), 1);
+        assert!((a1.reported_budget_clamp_ratio - 0.65).abs() < 1e-5);
+
+        // External app exits: recovery must be dwell-guarded and smoothly rate-limited.
+        let mut ts = 300u64;
+        let mut prev_throttle = a1.throttle_factor;
+        let mut max_drop = 0.0f32;
+        let mut final_act = a1;
+        for _ in 0..40 {
+            ts += 100;
+            let freed = MemoryBudgetSnapshot {
+                used_bytes: 4 * 1024 * 1024 * 1024,
+                budget_bytes: 8 * 1024 * 1024 * 1024,
+                external_process_bytes: 0,
+                timestamp_ns: ts,
+            };
+            final_act = ctrl.update(&freed).unwrap();
+            let drop = prev_throttle - final_act.throttle_factor;
+            if drop > max_drop {
+                max_drop = drop;
+            }
+            prev_throttle = final_act.throttle_factor;
+        }
+        assert!(max_drop <= MAX_THROTTLE_RELEASE_PER_FRAME + 1e-5);
+        assert_eq!(final_act.pressure_level, PressureLevel::Nominal);
+        assert_eq!(final_act.throttle_factor, 0.0);
+        assert_eq!(final_act.reported_budget_clamp_ratio, 1.0);
+    }
+
+    #[test]
+    fn adaptive_controller_resists_sustained_oscillation_without_thrashing() {
+        let cfg = AdaptiveBudgetConfig {
+            ema_alpha: 0.4,
+            enter_elevated_ratio: 0.82,
+            exit_elevated_ratio: 0.74,
+            enter_critical_ratio: 0.92,
+            exit_critical_ratio: 0.85,
+            hysteresis_dwell_frames: 6,
+            min_reported_budget_scale: 0.65,
+        };
+        let mut ctrl = AdaptiveVramController::new(cfg).unwrap();
+        let mut ts = 10u64;
+        // Enter Elevated cleanly.
+        for _ in 0..8 {
+            ts += 16_000_000;
+            let mut s = snap(0.86, 12);
+            s.timestamp_ns = ts;
+            let _ = ctrl.update(&s).unwrap();
+        }
+        assert_eq!(ctrl.pressure_level(), PressureLevel::Elevated);
+
+        // Oscillate tightly across the nominal/elevated band boundary for 120 frames.
+        let mut transitions = 0u32;
+        let mut prev_level = ctrl.pressure_level();
+        for i in 0..120 {
+            ts += 16_000_000;
+            let ratio = if i % 2 == 0 { 0.75 } else { 0.815 };
+            let mut s = snap(ratio, 12);
+            s.timestamp_ns = ts;
+            let act = ctrl.update(&s).unwrap();
+            if act.pressure_level != prev_level {
+                transitions += 1;
+                prev_level = act.pressure_level;
+            }
+        }
+        assert_eq!(
+            transitions, 0,
+            "sustained borderline oscillation must never thrash pressure bands"
+        );
+        assert_eq!(ctrl.pressure_level(), PressureLevel::Elevated);
+    }
+
+    #[test]
+    fn adaptive_controller_handles_timestamp_stalls_backwards_clocks_and_u64_max() {
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let s1 = MemoryBudgetSnapshot {
+            used_bytes: u64::MAX,
+            budget_bytes: u64::MAX,
+            external_process_bytes: u64::MAX,
+            timestamp_ns: 1_000,
+        };
+        let a1 = ctrl.update(&s1).unwrap();
+        assert_eq!(s1.headroom_bytes(), 0);
+        assert_eq!(s1.oversubscribed_bytes(), 0);
+        assert!((s1.utilization_ratio() - 1.0).abs() < 1e-5);
+        assert_eq!(a1.pressure_level, PressureLevel::Critical);
+        assert!(a1.smoothed_utilization.is_finite());
+
+        // Identical timestamp (stalled monotonic clock).
+        let s_stall = MemoryBudgetSnapshot {
+            used_bytes: u64::MAX,
+            budget_bytes: 100,
+            external_process_bytes: 0,
+            timestamp_ns: 1_000,
+        };
+        assert_eq!(s_stall.oversubscribed_bytes(), u64::MAX - 100);
+        assert_eq!(s_stall.utilization_ratio(), 2.0);
+        let a2 = ctrl.update(&s_stall).unwrap();
+        assert_eq!(a2.pressure_level, PressureLevel::Critical);
+        assert_eq!(a2.throttle_factor, 1.0);
+        assert_eq!(ctrl.timestamp_stalls(), 1);
+
+        // Backwards timestamp (driver wall-clock glitch).
+        let s_back = MemoryBudgetSnapshot {
+            used_bytes: 50,
+            budget_bytes: 100,
+            external_process_bytes: 0,
+            timestamp_ns: 500,
+        };
+        let a3 = ctrl.update(&s_back).unwrap();
+        assert!(a3.smoothed_utilization.is_finite());
+        assert_eq!(ctrl.monotonic_regressions(), 1);
+
+        // Spurious zero budget leaves controller state intact (no panic, no reset).
+        let s_zero = MemoryBudgetSnapshot {
+            used_bytes: u64::MAX,
+            budget_bytes: 0,
+            external_process_bytes: 0,
+            timestamp_ns: 0,
+        };
+        assert!(ctrl.update(&s_zero).is_err());
+        assert_eq!(ctrl.pressure_level(), PressureLevel::Critical);
     }
 
     #[test]

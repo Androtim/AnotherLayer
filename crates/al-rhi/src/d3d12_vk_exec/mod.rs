@@ -63,10 +63,10 @@ pub use types::{
     D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc,
     D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
     D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
-    D3d12ShaderContainerKind, ExecRingRetirementStats, SwapchainEventTuple,
+    D3d12ShaderContainerKind, ExecMemoryTrimStats, ExecRingRetirementStats, SwapchainEventTuple,
     AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES,
-    DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET,
-    PS_SPIRV_BINDING_OFFSET,
+    DEFAULT_INLINE_UBO_FREE_CHUNK_CAP, DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET,
+    HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -147,6 +147,7 @@ pub struct D3d12VkExecutor {
     inline_ubo_bufs: Vec<GpuBufferRes>,
     inline_ubo_active_chunks: Vec<InlineUboChunk>,
     inline_ubo_free_chunks: Vec<InlineUboChunk>,
+    inline_ubo_free_chunk_cap: usize,
     dummy_buf: Option<GpuBufferRes>,
     dummy_tex: Option<GpuImageRes>,
     dummy_storage_tex: Option<GpuImageRes>,
@@ -312,6 +313,7 @@ impl D3d12VkExecutor {
             inline_ubo_bufs: Vec::new(),
             inline_ubo_active_chunks: Vec::new(),
             inline_ubo_free_chunks: Vec::new(),
+            inline_ubo_free_chunk_cap: DEFAULT_INLINE_UBO_FREE_CHUNK_CAP,
             dummy_buf: None,
             dummy_tex: None,
             dummy_storage_tex: None,
@@ -352,6 +354,90 @@ impl D3d12VkExecutor {
     #[must_use]
     pub fn cache_stats(&self) -> ExecCacheStats {
         *self.lock_cache_stats()
+    }
+
+    /// Returns the current adaptive ceiling for idle inline-UBO / staging chunks.
+    #[must_use]
+    pub const fn inline_ubo_free_chunk_cap(&self) -> usize {
+        self.inline_ubo_free_chunk_cap
+    }
+
+    /// Computes a smooth, scale-invariant idle inline-UBO / staging chunk cap in
+    /// `[0, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP]` from live VRAM budget actuators.
+    #[must_use]
+    pub fn adaptive_inline_ubo_free_cap(
+        actuators: &crate::BudgetActuators,
+        snapshot: &crate::MemoryBudgetSnapshot,
+    ) -> usize {
+        if snapshot.is_oversubscribed() {
+            return 0;
+        }
+        let hr = f64::from(snapshot.headroom_ratio());
+        let edge0 = 0.05;
+        let edge1 = 0.30;
+        let t = ((hr - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        let headroom_scale = t * t * (3.0 - 2.0 * t);
+        let pressure_scale =
+            (1.0 - f64::from(actuators.idle_pool_retire_aggressiveness)).clamp(0.0, 1.0);
+        let retention = (headroom_scale * pressure_scale).clamp(0.0, 1.0);
+        ((DEFAULT_INLINE_UBO_FREE_CHUNK_CAP as f64) * retention)
+            .round()
+            .clamp(0.0, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP as f64) as usize
+    }
+
+    /// Non-stalling closed-loop memory trim driven by live `VK_EXT_memory_budget` headroom.
+    ///
+    /// Flushes timeline-fence-completed deferred destructions and reclaimable slabs immediately
+    /// without calling `vkDeviceWaitIdle`, smoothly adjusts `inline_ubo_free_chunk_cap`, and
+    /// releases excess idle inline-UBO / staging chunks back to the OS.
+    pub fn trim_pools_under_pressure(
+        &mut self,
+        actuators: &crate::BudgetActuators,
+        snapshot: &crate::MemoryBudgetSnapshot,
+    ) -> ExecMemoryTrimStats {
+        let pending_before = self.pending_res_destroys.len();
+        let slabs_before = self.slab_pool.active_slab_count();
+        let slab_bytes_before = self.slab_pool.resident_slab_bytes();
+
+        // Always retire already-completed GPU work first (non-stalling).
+        self.retire_completed_submissions();
+
+        let destroyed_pending_resources =
+            pending_before.saturating_sub(self.pending_res_destroys.len());
+        let reclaimed_slab_count = slabs_before.saturating_sub(self.slab_pool.active_slab_count());
+        let reclaimed_slab_bytes =
+            slab_bytes_before.saturating_sub(self.slab_pool.resident_slab_bytes());
+
+        if snapshot.is_valid() {
+            self.inline_ubo_free_chunk_cap =
+                Self::adaptive_inline_ubo_free_cap(actuators, snapshot);
+        }
+
+        let mut trimmed_inline_ubo_chunks = 0usize;
+        let mut trimmed_inline_ubo_bytes = 0u64;
+        if self.inline_ubo_free_chunks.len() > self.inline_ubo_free_chunk_cap {
+            let excess: Vec<InlineUboChunk> = self
+                .inline_ubo_free_chunks
+                .drain(self.inline_ubo_free_chunk_cap..)
+                .collect();
+            for chunk in excess {
+                trimmed_inline_ubo_chunks = trimmed_inline_ubo_chunks.saturating_add(1);
+                trimmed_inline_ubo_bytes =
+                    trimmed_inline_ubo_bytes.saturating_add(chunk.size_bytes);
+                self.destroy_inline_ubo_chunk(chunk);
+            }
+        }
+
+        ExecMemoryTrimStats {
+            destroyed_pending_resources,
+            reclaimed_slab_count,
+            reclaimed_slab_bytes,
+            trimmed_inline_ubo_chunks,
+            trimmed_inline_ubo_bytes,
+            new_inline_ubo_free_chunk_cap: self.inline_ubo_free_chunk_cap,
+            remaining_pending_destroys: self.pending_res_destroys.len(),
+            remaining_inline_ubo_free_chunks: self.inline_ubo_free_chunks.len(),
+        }
     }
 
     /// Returns a read-only snapshot of multi-frame-in-flight command, descriptor,

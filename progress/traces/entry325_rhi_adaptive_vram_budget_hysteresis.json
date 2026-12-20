@@ -1,0 +1,83 @@
+{
+  "entry": 325,
+  "milestone": "M14",
+  "title": "Closed-loop bidirectional adaptive VRAM budget hardening, oversubscription emergency trim, monotonic timestamps, and non-stalling pool trimming",
+  "branch": "entry325-rhi-adaptive-vram-budget-hysteresis",
+  "base_commit": "e6bd9f6",
+  "spec_reference": {
+    "source": "Vulkan 1.3/1.4 VK_EXT_memory_budget specification and AnotherLayer closed-loop adaptive VRAM control design",
+    "covered_features": [
+      "MemoryBudgetSnapshot oversubscription, headroom_ratio, and non-finite / u64::MAX safety helpers",
+      "AdaptiveVramController fast-attack oversubscription escalation, hysteresis dwell stability, downward release rate-limiting, and monotonic timestamp stall/regression tracking",
+      "VulkanDevice::query_memory_budget monotonic clock timestamps and malformed zero-budget heap filtering",
+      "GpuResourceAllocator and VulkanStreamingEngine immediate oversubscription flush and spurious zero-budget preservation",
+      "MipStreamManager Critical-to-Elevated partial recovery without Elevated-band oscillation and overflow-safe signed byte deltas",
+      "AdaptivePipelinePlan normalized headroom ratios replacing static 128 MiB / 384 MiB byte cliffs",
+      "D3d12VkExecutor non-stalling trim_pools_under_pressure with adaptive inline-UBO / staging free chunk ceiling"
+    ]
+  },
+  "bugs_and_gaps_fixed": [
+    {
+      "file": "crates/al-rhi/src/lib.rs",
+      "summary": "Added MemoryBudgetSnapshot::{oversubscribed_bytes, is_oversubscribed, headroom_ratio} with finite/clamp guards. Hardened AdaptiveVramController with fast-attack escalation when heapUsage > heapBudget (frame-1 Critical emergency trim instead of multi-frame EMA lag), downward throttle release rate-limiting (MAX_THROTTLE_RELEASE_PER_FRAME = 0.25) to avoid sudden snap-backs, and read-only counters for emergency trims, timestamp stalls, and non-monotonic clock regressions. Kept AdaptiveBudgetConfig and BudgetActuators public fields unchanged."
+    },
+    {
+      "file": "crates/al-rhi/src/vulkan.rs",
+      "summary": "Replaced wall-clock SystemTime::now() with a strictly monotonic OnceLock<Instant> clock in VulkanDevice::query_memory_budget() so NTP adjustments cannot make budget timestamps jump backwards. Added aggregate_device_local_heaps() to skip malformed zero-budget device-local heaps and aggregate valid heaps with saturating_add."
+    },
+    {
+      "file": "crates/al-rhi/src/allocator.rs",
+      "summary": "Updated GpuResourceAllocator::update_adaptive_budget() to use MemoryBudgetSnapshot::headroom_ratio() and drop effective_reuse_cap_bytes immediately to 0 during active oversubscription so fence-completed idle reuse allocations return promptly."
+    },
+    {
+      "file": "crates/al-rhi/src/vulkan_streaming.rs",
+      "summary": "Hardened VulkanStreamingEngine::apply_adaptive_actuators() to preserve the current reuse cap on spurious zero-budget snapshots and flush all completed idle VkDeviceMemory reuse slabs immediately when oversubscribed. Guarded ExternalVulkanPressure::step_toward_safe() against non-finite or non-positive max_total_util."
+    },
+    {
+      "file": "crates/al-rhi/src/mip_streamer.rs",
+      "summary": "Removed dead-code duplication by calling desired_min_mip() directly in MipStreamManager::step(). Added overflow-safe signed_byte_delta(), faster Critical demotion step cap, and dwell-guarded partial recovery from Critical (mip3+) back to Elevated (mip2) without introducing mip1 <-> mip2 ping-pong inside the Elevated hysteresis band."
+    },
+    {
+      "file": "crates/al-rhi/src/device_tuner.rs",
+      "summary": "Replaced static 128 MiB / 384 MiB headroom byte cliffs in AdaptivePipelinePlan::derive() with scale-invariant normalized headroom ratios (RELAXED_HEADROOM_RATIO = 0.12, LOW_RING_HEADROOM_RATIO = 0.10)."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/types.rs",
+      "summary": "Added DEFAULT_INLINE_UBO_FREE_CHUNK_CAP (16) and ExecMemoryTrimStats."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+      "summary": "Replaced the hardcoded 16-chunk inline-UBO free-pool limit inside retire_completed_submissions() with the adaptive self.inline_ubo_free_chunk_cap."
+    },
+    {
+      "file": "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+      "summary": "Added inline_ubo_free_chunk_cap, adaptive_inline_ubo_free_cap(), and non-stalling trim_pools_under_pressure() to flush timeline-fence-completed deferred destructions and reclaimable slabs while smoothly scaling and trimming excess idle inline-UBO / staging chunks without calling vkDeviceWaitIdle."
+    },
+    {
+      "file": "crates/al-rhi/tests/adaptive_vram_budget_lavapipe_e2e.rs",
+      "summary": "Added 2 headless-CI-safe live Mesa Lavapipe E2E tests (gracefully skipping without a Vulkan ICD or VK_EXT_memory_budget) verifying live monotonic VK_EXT_memory_budget queries, real VkDeviceMemory reuse slab freeing on oversubscription, non-stalling executor pool trimming, zero-budget/u64::MAX safety, and full bidirectional recovery."
+    }
+  ],
+  "new_tests": [
+    "lib::tests::adaptive_controller_handles_sudden_oversubscription_spike_on_frame_one",
+    "lib::tests::adaptive_controller_resists_sustained_oscillation_without_thrashing",
+    "lib::tests::adaptive_controller_handles_timestamp_stalls_backwards_clocks_and_u64_max",
+    "allocator::tests::adaptive_oversubscription_flushes_idle_reuse_immediately_and_survives_zero_budget",
+    "mip_streamer::tests::mip_stream_manager_partially_recovers_from_critical_to_elevated",
+    "adaptive_vram_budget_lavapipe_e2e::lavapipe_adaptive_vram_budget_streaming_pool_trim_and_recovery",
+    "adaptive_vram_budget_lavapipe_e2e::lavapipe_adaptive_vram_budget_executor_non_stalling_trim_and_recovery"
+  ],
+  "verification": {
+    "cargo_fmt_check": "pass",
+    "cargo_clippy_al_rhi": "pass (-D warnings, 0 warnings)",
+    "cargo_test_al_rhi": {
+      "passed": 412,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 322,
+      "bin_unit_tests": 18,
+      "integration_tests": 72,
+      "doc_tests": 0
+    }
+  }
+}

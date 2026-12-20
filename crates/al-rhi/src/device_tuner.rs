@@ -14,9 +14,8 @@ use al_shader::WaveTarget;
 use std::collections::BTreeMap;
 
 const MIB: u64 = 1024 * 1024;
-const CRITICAL_RT_HEADROOM_BYTES: u64 = 128 * MIB;
-const LOW_RING_HEADROOM_BYTES: u64 = 384 * MIB;
 const RELAXED_HEADROOM_RATIO: f64 = 0.12;
+const LOW_RING_HEADROOM_RATIO: f64 = 0.10;
 
 /// Pure-signal inputs describing a physical GPU's measured Vulkan capabilities and live VRAM state.
 #[derive(Debug, Clone, PartialEq)]
@@ -442,8 +441,8 @@ impl AdaptivePipelinePlan {
             SmallTexturePoolMode::Standard64KiB
         };
 
-        let has_relaxed_headroom = profile.vram_headroom_bytes >= CRITICAL_RT_HEADROOM_BYTES
-            || profile.vram_headroom_ratio >= RELAXED_HEADROOM_RATIO;
+        // Scale-invariant headroom ratio checks (no static MiB capacity cliffs).
+        let has_relaxed_headroom = profile.vram_headroom_ratio >= RELAXED_HEADROOM_RATIO;
 
         let subgroup_size_aligned_for_rq =
             profile.subgroup_size == 0 || profile.is_subgroup_size_aligned(preferred_subgroup_size);
@@ -458,7 +457,7 @@ impl AdaptivePipelinePlan {
         };
 
         let (frames_in_flight, drs_floor_scale) = if profile.vram_budget_bytes > 0
-            && profile.vram_headroom_bytes < LOW_RING_HEADROOM_BYTES
+            && profile.vram_headroom_ratio < LOW_RING_HEADROOM_RATIO
         {
             (2, 0.50)
         } else {
@@ -788,6 +787,32 @@ mod tests {
             RtExecutionMode::HardwareRayQuery
         );
         assert_eq!(plan_recovered.frames_in_flight, 3);
+
+        // Scale invariance: 2 GiB and 24 GiB behave identically at the same 5% headroom ratio.
+        let low_2g = base.with_updated_budget(MemoryBudgetSnapshot {
+            budget_bytes: 2_048 * MIB,
+            used_bytes: 1_945 * MIB,
+            external_process_bytes: 0,
+            timestamp_ns: 3,
+        });
+        let low_24g = base.with_updated_budget(MemoryBudgetSnapshot {
+            budget_bytes: 24_576 * MIB,
+            used_bytes: 23_347 * MIB,
+            external_process_bytes: 0,
+            timestamp_ns: 3,
+        });
+        let p2 = AdaptivePipelinePlan::derive(&low_2g);
+        let p24 = AdaptivePipelinePlan::derive(&low_24g);
+        assert_eq!(
+            p2.rt_execution_mode,
+            RtExecutionMode::BudgetThrottledFallback
+        );
+        assert_eq!(
+            p24.rt_execution_mode,
+            RtExecutionMode::BudgetThrottledFallback
+        );
+        assert_eq!(p2.frames_in_flight, 2);
+        assert_eq!(p24.frames_in_flight, 2);
     }
 
     #[test]

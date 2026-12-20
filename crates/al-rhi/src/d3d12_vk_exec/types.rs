@@ -1365,6 +1365,9 @@ pub struct D3d12ExecBatchResult {
     pub exec_time_us: u64,
 }
 
+/// Default ceiling of idle inline-UBO / staging chunks retained when VRAM headroom is healthy.
+pub const DEFAULT_INLINE_UBO_FREE_CHUNK_CAP: usize = 16;
+
 /// Snapshot of multi-frame-in-flight retirement queues and staging/inline-UBO pools.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecRingRetirementStats {
@@ -1378,4 +1381,17 @@ pub struct ExecRingRetirementStats {
     pub active_slab_count: usize,
     pub resident_slab_bytes: u64,
     pub exec_tracker_seqs: [u64; 3],
+}
+
+/// Summary returned by [`crate::D3d12VkExecutor::trim_pools_under_pressure`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecMemoryTrimStats {
+    pub destroyed_pending_resources: usize,
+    pub reclaimed_slab_count: usize,
+    pub reclaimed_slab_bytes: u64,
+    pub trimmed_inline_ubo_chunks: usize,
+    pub trimmed_inline_ubo_bytes: u64,
+    pub new_inline_ubo_free_chunk_cap: usize,
+    pub remaining_pending_destroys: usize,
+    pub remaining_inline_ubo_free_chunks: usize,
 }

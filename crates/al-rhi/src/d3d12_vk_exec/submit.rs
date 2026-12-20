@@ -269,7 +269,7 @@ impl D3d12VkExecutor {
                     }
                 }
                 for mut chunk in sub.inline_ubo_chunks {
-                    if self.inline_ubo_free_chunks.len() < 16 {
+                    if self.inline_ubo_free_chunks.len() < self.inline_ubo_free_chunk_cap {
                         chunk.used_bytes = 0;
                         self.inline_ubo_free_chunks.push(chunk);
                     } else {

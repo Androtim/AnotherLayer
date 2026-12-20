@@ -147,6 +147,16 @@ pub struct MipStreamStats {
     pub full_recovery_cycles_completed: u64,
 }
 
+/// Computes signed resident byte delta without risking `i64` overflow.
+#[inline]
+fn signed_byte_delta(old_bytes: u64, new_bytes: u64) -> i64 {
+    if new_bytes >= old_bytes {
+        (new_bytes - old_bytes).min(i64::MAX as u64) as i64
+    } else {
+        -((old_bytes - new_bytes).min(i64::MAX as u64) as i64)
+    }
+}
+
 /// Closed-loop bidirectional mip-chain streaming controller driven by [`BudgetActuators`].
 #[derive(Debug, Clone)]
 pub struct MipStreamManager {
@@ -233,28 +243,13 @@ impl MipStreamManager {
     /// Evaluates live VRAM pressure actuators and emits smooth, hysteresis-guarded
     /// mip evictions (demotions) or restorations (promotions).
     pub fn step(&mut self, actuators: &BudgetActuators, frame_idx: u64) -> MipStreamStep {
-        for slot in &mut self.slots {
-            slot.target_min_mip = match actuators.pressure_level {
-                PressureLevel::Nominal => 0,
-                PressureLevel::Elevated => {
-                    let desired = if actuators.throttle_factor >= 0.55 && slot.priority <= 1 {
-                        2
-                    } else {
-                        1
-                    };
-                    desired.min(self.config.mip_levels.saturating_sub(1))
-                }
-                PressureLevel::Critical => {
-                    let desired = if actuators.throttle_factor >= 0.90 {
-                        3
-                    } else {
-                        2
-                    };
-                    desired.min(self.config.mip_levels.saturating_sub(1))
-                }
-            };
+        let mut desired_targets = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            desired_targets.push(self.desired_min_mip(actuators, slot));
         }
-        let _ = Self::desired_min_mip;
+        for (slot, target) in self.slots.iter_mut().zip(desired_targets) {
+            slot.target_min_mip = target;
+        }
 
         let mut transitions = Vec::new();
 
@@ -269,10 +264,17 @@ impl MipStreamManager {
                 .collect();
             demote_candidates.sort_by_key(|&i| (self.slots[i].priority, self.slots[i].id));
 
-            for idx in demote_candidates
-                .into_iter()
-                .take(self.config.max_demotions_per_step)
-            {
+            let demote_cap = if actuators.pressure_level == PressureLevel::Critical {
+                // Emergency pressure allows faster demotion so VRAM frees promptly.
+                self.config
+                    .max_demotions_per_step
+                    .saturating_mul(2)
+                    .max(self.config.max_demotions_per_step)
+            } else {
+                self.config.max_demotions_per_step
+            };
+
+            for idx in demote_candidates.into_iter().take(demote_cap) {
                 let slot = &mut self.slots[idx];
                 let old_mip = slot.current_min_mip;
                 let new_mip = slot.target_min_mip;
@@ -288,17 +290,77 @@ impl MipStreamManager {
                     self.config.mip_levels,
                     new_mip,
                 );
-                let delta = (new_bytes as i64) - (old_bytes as i64);
+                let delta = signed_byte_delta(old_bytes, new_bytes);
                 slot.current_min_mip = new_mip;
                 slot.last_change_frame = frame_idx;
                 self.demotions_total += 1;
-                self.evicted_bytes_cumulative += old_bytes.saturating_sub(new_bytes);
+                self.evicted_bytes_cumulative = self
+                    .evicted_bytes_cumulative
+                    .saturating_add(old_bytes.saturating_sub(new_bytes));
                 transitions.push(MipTransition {
                     texture_id: slot.id,
                     old_min_mip: old_mip,
                     new_min_mip: new_mip,
                     bytes_delta: delta,
                 });
+            }
+
+            // Smooth partial recovery when pressure drops from Critical back into Elevated:
+            // only promote slots deeper than Elevated's ceiling (`mip3+ -> mip2`) after dwell
+            // so we recover headroom without causing mip1 <-> mip2 ping-pong.
+            if actuators.pressure_level == PressureLevel::Elevated {
+                let elevated_ceiling = 2u8.min(self.config.mip_levels.saturating_sub(1));
+                let mut partial_promote: Vec<usize> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        s.current_min_mip > elevated_ceiling
+                            && s.target_min_mip <= elevated_ceiling
+                            && frame_idx.saturating_sub(s.last_change_frame)
+                                >= self.config.promotion_dwell_frames
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                partial_promote.sort_by(|&a, &b| {
+                    self.slots[b]
+                        .priority
+                        .cmp(&self.slots[a].priority)
+                        .then_with(|| self.slots[a].id.cmp(&self.slots[b].id))
+                });
+                for idx in partial_promote
+                    .into_iter()
+                    .take(self.config.max_promotions_per_step)
+                {
+                    let slot = &mut self.slots[idx];
+                    let old_mip = slot.current_min_mip;
+                    let new_mip = elevated_ceiling;
+                    let old_bytes = mip_chain_resident_bytes(
+                        self.config.base_width,
+                        self.config.base_height,
+                        self.config.mip_levels,
+                        old_mip,
+                    );
+                    let new_bytes = mip_chain_resident_bytes(
+                        self.config.base_width,
+                        self.config.base_height,
+                        self.config.mip_levels,
+                        new_mip,
+                    );
+                    let delta = signed_byte_delta(old_bytes, new_bytes);
+                    slot.current_min_mip = new_mip;
+                    slot.last_change_frame = frame_idx;
+                    self.promotions_total += 1;
+                    self.promoted_bytes_cumulative = self
+                        .promoted_bytes_cumulative
+                        .saturating_add(new_bytes.saturating_sub(old_bytes));
+                    transitions.push(MipTransition {
+                        texture_id: slot.id,
+                        old_min_mip: old_mip,
+                        new_min_mip: new_mip,
+                        bytes_delta: delta,
+                    });
+                }
             }
         } else {
             // 2. Promotions strictly under Nominal pressure + dwell guard (prevents oscillation):
@@ -340,11 +402,13 @@ impl MipStreamManager {
                     self.config.mip_levels,
                     new_mip,
                 );
-                let delta = (new_bytes as i64) - (old_bytes as i64);
+                let delta = signed_byte_delta(old_bytes, new_bytes);
                 slot.current_min_mip = new_mip;
                 slot.last_change_frame = frame_idx;
                 self.promotions_total += 1;
-                self.promoted_bytes_cumulative += new_bytes.saturating_sub(old_bytes);
+                self.promoted_bytes_cumulative = self
+                    .promoted_bytes_cumulative
+                    .saturating_add(new_bytes.saturating_sub(old_bytes));
                 transitions.push(MipTransition {
                     texture_id: slot.id,
                     old_min_mip: old_mip,
@@ -801,5 +865,43 @@ mod tests {
             .transitions
             .iter()
             .all(|t| mgr.slots()[t.texture_id as usize].priority == 3));
+    }
+
+    #[test]
+    fn mip_stream_manager_partially_recovers_from_critical_to_elevated() {
+        let mut mgr = MipStreamManager::new(MipStreamConfig::default()).unwrap();
+        let critical = BudgetActuators {
+            pressure_level: PressureLevel::Critical,
+            smoothed_utilization: 1.05,
+            throttle_factor: 1.0,
+            transient_aliasing_bias: 1.0,
+            idle_pool_retire_aggressiveness: 1.0,
+            reported_budget_clamp_ratio: 0.65,
+        };
+        for f in 0..4 {
+            let _ = mgr.step(&critical, f);
+        }
+        assert_eq!(mgr.stats().max_active_min_mip, 3);
+
+        // Ease from Critical to Elevated: after dwell, slots smoothly step up from mip3 -> mip2.
+        let elevated = BudgetActuators {
+            pressure_level: PressureLevel::Elevated,
+            smoothed_utilization: 0.84,
+            throttle_factor: 0.6,
+            transient_aliasing_bias: 0.6,
+            idle_pool_retire_aggressiveness: 0.6,
+            reported_budget_clamp_ratio: 0.79,
+        };
+        let pre_dwell = mgr.step(&elevated, 5);
+        assert!(pre_dwell.transitions.is_empty());
+
+        for f in 12..30 {
+            let _ = mgr.step(&elevated, f);
+        }
+        assert_eq!(mgr.stats().max_active_min_mip, 2);
+        assert!(mgr.stats().promotions_total > 0);
+        assert_eq!(signed_byte_delta(100, 40), -60);
+        assert_eq!(signed_byte_delta(40, 100), 60);
+        assert_eq!(signed_byte_delta(0, u64::MAX), i64::MAX);
     }
 }

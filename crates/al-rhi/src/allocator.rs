@@ -505,15 +505,17 @@ impl GpuResourceAllocator {
         recorder: Option<&FlightRecorder>,
     ) -> Result<BudgetActuators, AlError> {
         let actuators = controller.update(snapshot)?;
-        let headroom_ratio = if snapshot.budget_bytes == 0 {
+        let retention_scale = if snapshot.is_oversubscribed() {
+            // Return all fence-completed idle reuse allocations to the OS immediately
+            // when live usage exceeds the reported budget.
             0.0
         } else {
-            (snapshot.headroom_bytes() as f64 / snapshot.budget_bytes as f64).clamp(0.0, 1.0)
+            let headroom_ratio = f64::from(snapshot.headroom_ratio());
+            let headroom_scale = smoothstep(0.05, 0.30, headroom_ratio);
+            let pressure_scale =
+                (1.0 - f64::from(actuators.idle_pool_retire_aggressiveness)).clamp(0.0, 1.0);
+            (headroom_scale * pressure_scale).clamp(0.0, 1.0)
         };
-        let headroom_scale = smoothstep(0.05, 0.30, headroom_ratio);
-        let pressure_scale =
-            (1.0 - f64::from(actuators.idle_pool_retire_aggressiveness)).clamp(0.0, 1.0);
-        let retention_scale = (headroom_scale * pressure_scale).clamp(0.0, 1.0);
 
         self.effective_reuse_cap_bytes =
             ((self.config.reuse_cache_ceiling_bytes as f64) * retention_scale).round() as u64;
@@ -1205,6 +1207,61 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(alloc.effective_reuse_cap_bytes(), 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn adaptive_oversubscription_flushes_idle_reuse_immediately_and_survives_zero_budget() {
+        let rec = test_recorder();
+        let mut ctrl = AdaptiveVramController::new(AdaptiveBudgetConfig::default()).unwrap();
+        let mut alloc = GpuResourceAllocator::new(AllocatorConfig {
+            reuse_cache_ceiling_bytes: 8 * 1024 * 1024,
+            ..AllocatorConfig::default()
+        });
+
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let h = alloc
+                .alloc_placed(
+                    TelemetryMemoryClass::TransientAliased,
+                    2 * 1024 * 1024,
+                    64 * 1024,
+                    Some(&rec),
+                )
+                .unwrap();
+            ids.push(h.id);
+        }
+        for id in ids {
+            alloc.release_placed(id, 1, Some(&rec)).unwrap();
+        }
+        alloc.advance_fence_epoch(1, Some(&rec));
+        assert_eq!(alloc.cached_reuse_bytes(), 8 * 1024 * 1024);
+
+        // Single-frame oversubscription spike (used > budget) must flush all completed entries.
+        let oversub = MemoryBudgetSnapshot {
+            used_bytes: 9 * 1024 * 1024 * 1024,
+            budget_bytes: 8 * 1024 * 1024 * 1024,
+            external_process_bytes: 4 * 1024 * 1024 * 1024,
+            timestamp_ns: 100,
+        };
+        let act = alloc
+            .update_adaptive_budget(&mut ctrl, &oversub, Some(&rec))
+            .unwrap();
+        assert_eq!(act.throttle_factor, 1.0);
+        assert_eq!(alloc.effective_reuse_cap_bytes(), 0);
+        assert_eq!(alloc.cached_reuse_bytes(), 0);
+        assert_eq!(alloc.placed_evictions(), 4);
+
+        // Zero-budget snapshot returns Err without panicking or corrupting cap.
+        let zero = MemoryBudgetSnapshot {
+            used_bytes: 1234,
+            budget_bytes: 0,
+            external_process_bytes: 0,
+            timestamp_ns: 200,
+        };
+        assert!(alloc
+            .update_adaptive_budget(&mut ctrl, &zero, Some(&rec))
+            .is_err());
+        assert_eq!(alloc.effective_reuse_cap_bytes(), 0);
     }
 
     #[test]
