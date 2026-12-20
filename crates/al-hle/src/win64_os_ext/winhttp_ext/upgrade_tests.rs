@@ -726,6 +726,91 @@ fn oversized_upgrade_headers_via_add_before_or_after_option_never_connect() {
 }
 
 #[test]
+fn winhttp_round2_f1_incomplete_add_if_new_leaves_original_offer_usable() {
+    let padding = "a".repeat(MAX_WSTRING_UNITS - "X-Pad: \r\n".len());
+    let headers = wide(&format!(
+        "X-Pad: {padding}\r\nsec-websocket-protocol: two\r\n"
+    ));
+    let mut observations = Vec::new();
+    for option_first in [false, true] {
+        for length in [(headers.len() - 1) as u32, u32::MAX] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = WinHttpState::new();
+            let (session, connection, request) =
+                client_request(&state, listener.local_addr().unwrap().port(), false);
+            if option_first {
+                set_upgrade(&state, request);
+            }
+            assert_eq!(
+                add_fields(
+                    &state,
+                    request,
+                    "Sec-WebSocket-Protocol: one\r\n",
+                    WINHTTP_ADDREQ_FLAG_ADD
+                ),
+                1
+            );
+            let original = state.request_headers(request);
+            // SAFETY: The buffer is readable for the supplied length and NUL-terminated.
+            let add = unsafe {
+                state.add_request_headers(
+                    request,
+                    headers.as_ptr(),
+                    length,
+                    WINHTTP_ADDREQ_FLAG_ADD_IF_NEW,
+                )
+            };
+            let add_error = state.last_error();
+            let unchanged = state.request_headers(request) == original;
+            if !option_first {
+                set_upgrade(&state, request);
+            }
+            let (send, send_error, clean_get) = thread::scope(|scope| {
+                let peer = scope.spawn(|| {
+                    let Some(mut io) = accept_retry_connection(&listener) else {
+                        return false;
+                    };
+                    let head = io.read_request();
+                    let accept = request_accept(&head);
+                    assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+                    assert_eq!(header_values(&head, "Sec-WebSocket-Protocol"), ["one"]);
+                    assert!(header_values(&head, "X-Pad").is_empty());
+                    io.send(
+                        format!(
+                            "{}Sec-WebSocket-Protocol: one\r\n\r\n",
+                            switching_protocols(&accept)
+                        )
+                        .as_bytes(),
+                    );
+                    io.expect_eof();
+                    true
+                });
+                let send = send_request(&state, request, "");
+                let send_error = state.last_error();
+                if send == 1 {
+                    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+                    drop(state.take_upgrade(request).unwrap());
+                }
+                for handle in [request, connection, session] {
+                    assert_eq!(state.close_handle(handle), 1);
+                }
+                (send, send_error, peer.join().unwrap())
+            });
+            observations.push((
+                option_first,
+                length,
+                (add, add_error, unchanged, send, send_error, clean_get),
+            ));
+        }
+    }
+    assert!(
+        observations.iter().all(|(_, _, result)| *result == (0, ERROR_INVALID_PARAMETER, true, 1, ERROR_SUCCESS, true)),
+        "option before adds, length, and (add result/error, unchanged fields, send result/error, clean GET): {observations:?}"
+    );
+}
+
+#[test]
 fn upgrade_with_whitespace_in_authority_never_connects() {
     assert_invalid_generated_host_never_connects("127.0.0.1 ");
 }
@@ -1757,6 +1842,108 @@ fn winhttp_round1_f5_reports_original_implicit_length_after_partial_read() {
 }
 
 #[test]
+fn winhttp_round2_f2_enumerates_content_lengths_to_exhaustion() {
+    let mut mismatches = Vec::new();
+    for (status, declared, body) in [
+        ("403 Forbidden", 1, "no!"),
+        ("403 Forbidden", 2, "no!"),
+        ("403 Forbidden", 0, "no!"),
+        ("101 Switching Protocols", 0, ""),
+        ("101 Switching Protocols", 1, ""),
+    ] {
+        let peer = Peer::start(None, move |mut io| {
+            let accept = request_accept(&io.read_request());
+            let mut response = if body.is_empty() {
+                switching_protocols(&accept)
+            } else {
+                format!("HTTP/1.1 {status}\r\n")
+            };
+            for _ in 0..declared {
+                response.push_str(&format!("Content-Length: {}\r\n", body.len()));
+            }
+            response.push_str("\r\n");
+            response.push_str(body);
+            io.send(response.as_bytes());
+            if !body.is_empty() && declared == 0 {
+                io.socket.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            io.expect_eof();
+        });
+        let state = WinHttpState::new();
+        let (session, connection, request) = client_request(&state, peer.address.port(), false);
+        set_upgrade(&state, request);
+        assert_eq!(send_request(&state, request, ""), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(
+            query_status(&state, request),
+            if body.is_empty() { 101 } else { 403 }
+        );
+        // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpqueryheaders
+        // WinHTTP advances the index on each match. Treat a synthesized length as one match.
+        let count = if body.is_empty() {
+            declared
+        } else {
+            declared.max(1)
+        };
+        let mut index = 0u32;
+        for expected_start in 0..=count + 1 {
+            let start = index;
+            let mut value = u32::MAX;
+            let mut size = size_of_val(&value) as u32;
+            // SAFETY: Each output points to a writable DWORD.
+            let result = unsafe {
+                state.query_headers(
+                    request,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&raw mut value).cast(),
+                    &mut size,
+                    &mut index,
+                )
+            };
+            let observed = (start, result, state.last_error(), index, value);
+            let expected = if expected_start < count {
+                (
+                    expected_start,
+                    1,
+                    ERROR_SUCCESS,
+                    expected_start + 1,
+                    body.len() as u32,
+                )
+            } else {
+                (
+                    expected_start,
+                    0,
+                    ERROR_WINHTTP_HEADER_NOT_FOUND,
+                    expected_start,
+                    u32::MAX,
+                )
+            };
+            if observed != expected {
+                mismatches.push((status, declared, observed, expected));
+            }
+            // Keep the probe bounded even if a success returns the same index forever.
+            if expected_start >= count {
+                index = expected_start + 1;
+            }
+        }
+        if !body.is_empty() {
+            let mut output = [0; 3];
+            assert_eq!(read_http_body(&state, request, &mut output), 3);
+            assert_eq!(&output, body.as_bytes());
+        }
+        for handle in [request, connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+        peer.finish();
+    }
+    assert!(
+        mismatches.is_empty(),
+        "status, declared count, observed and expected (start, result, error, next, value): {mismatches:?}"
+    );
+}
+
+#[test]
 fn upgrade_target_limit_preserves_exact_target_and_rejects_longer() {
     let suffix = "?room=2%23local";
     let target = format!(
@@ -1857,6 +2044,93 @@ fn recording_state() -> (WinHttpState, Arc<FlightRecorder>) {
     )));
     state.attach_recorder(Arc::clone(&recorder));
     (state, recorder)
+}
+
+#[test]
+fn winhttp_round2_f3_reports_distinct_private_retry_reasons() {
+    const REQUEST_MARKER: &str = "synthetic-r2-private-request";
+    const RESPONSE_MARKER: &str = "synthetic-r2-private-response";
+    let (state, recorder) = recording_state();
+    let (seen, first_get) = mpsc::channel();
+    let (release, reply_allowed) = mpsc::channel();
+    let refused = Peer::start(None, move |mut io| {
+        let head = io.read_request();
+        request_accept(&head);
+        assert_eq!(header_values(&head, "X-Private"), [REQUEST_MARKER]);
+        seen.send(()).unwrap();
+        reply_allowed.recv_timeout(SERVER_TIMEOUT).unwrap();
+        io.send(
+            format!("HTTP/1.1 403 {RESPONSE_MARKER}\r\nContent-Length: 3\r\n\r\nno!").as_bytes(),
+        );
+        io.expect_eof();
+    });
+    let (session, connection, request) = client_request(&state, refused.address.port(), false);
+    set_upgrade(&state, request);
+    let incorrect_state = ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    thread::scope(|scope| {
+        let send = scope
+            .spawn(|| send_request(&state, request, &format!("X-Private: {REQUEST_MARKER}\r\n")));
+        first_get.recv_timeout(SERVER_TIMEOUT).unwrap();
+        assert_retry_rejected(&state, request, incorrect_state, "active exchange");
+        release.send(()).unwrap();
+        assert_eq!(send.join().unwrap(), 1);
+    });
+    assert_retry_rejected(&state, request, incorrect_state, "awaiting response");
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, request), 403);
+    assert_eq!(read_http_body(&state, request, &mut [0]), 1);
+    assert_retry_rejected(&state, request, incorrect_state, "unread body");
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    refused.finish();
+
+    let switched = Peer::start(None, |mut io| {
+        let accept = request_accept(&io.read_request());
+        io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+        io.expect_eof();
+    });
+    let (session, connection, switched_request) =
+        client_request(&state, switched.address.port(), false);
+    set_upgrade(&state, switched_request);
+    assert_eq!(send_request(&state, switched_request, ""), 1);
+    assert_eq!(state.receive_response(switched_request, ptr::null_mut()), 1);
+    assert_eq!(query_status(&state, switched_request), 101);
+    assert_retry_rejected(&state, switched_request, incorrect_state, "after 101");
+    drop(state.take_upgrade(switched_request).unwrap());
+    for handle in [switched_request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    switched.finish();
+
+    let events = recorder.events();
+    for event in &events {
+        let line = event.to_json_line();
+        for marker in [REQUEST_MARKER, RESPONSE_MARKER, "X-Attempt"] {
+            assert!(!line.contains(marker), "recorder exposed {marker}");
+        }
+    }
+    let messages: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "hle.winhttp"
+                && matches!(event.fields.get("symbol"), Some(TelemetryValue::Str(symbol)) if symbol == "WinHttpSendRequest")
+                && event.fields.get("error_code") == Some(&TelemetryValue::U64(u64::from(incorrect_state)))
+        })
+        .map(|event| event.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (request, "request exchange in progress"),
+            (request, "receive response before retrying"),
+            (request, "read remaining response body before retrying"),
+            (switched_request, "request already switched protocols"),
+        ]
+        .map(|(handle, detail)| format!(
+            "WinHttpSendRequest(0x{handle:x}) -> {incorrect_state} ({detail})"
+        ))
+    );
 }
 
 #[test]
