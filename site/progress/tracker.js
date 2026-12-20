@@ -2880,7 +2880,7 @@
     heroTitle.textContent = `${brand} - Public Alpha`;
 
     document.getElementById("hero-week-note").textContent =
-      "Build 3 & Launcher v0.1.6 are live while Build 4 prep advances on main (debbf06, Entries #260-#362)! 332 live pixel-verified Win64 desktop GUI apps (up from 21 in Rev 3.8) and 1,090 CLI tools now run natively on Linux Wayland, backed by 2,474 unique PRE_EMIT_HLE_CATALOG exports (0 duplicates). On Entry #331 RTX 4060 Ti LayerBench v0.4.1 (102/102, 0.9996 PBR SSIM), AnotherLayer beats Native DX12 at 4K in every preset: Standard Off 708.75 FPS (175.1%), Standard Full 438.86 (122.2%), Heavy Off 104.29 (129.3%), Heavy Full 75.68 / 12.22 ms (105.0%), and Extreme Full 19.67 / 48.02 ms (111.2%). Extreme 4K VRAM headroom fixed (5,071 -> 6,735 MiB, 0 MiB leaked), 95,499+ deterministic fuzz cases pass (0 panics, 0 external crates), 68 community PRs are merged, and 18 GPUs across NVIDIA, AMD, and Intel Arc are verified.";
+      "Build 3 and Launcher v0.1.6 are live while Build 4 is in progress. Recent work brings smoother 4K memory handling, better shader support, and many more Windows desktop apps running natively on Linux.";
 
     document.getElementById("roadmap-title").textContent = "Project Roadmap";
     applyLegalMetadata();
@@ -2999,45 +2999,68 @@
   const PHASE2_MILESTONES = [
     {
       id: "M10",
-      title: "DirectX 12 & DX12 Ultimate",
+      title: "DirectX 12 & Ray Tracing",
       status: "pass",
       badgeText: "Done",
-      desc: "All 26 official Microsoft DirectX 12 samples (including ray tracing, mesh shaders, and HDR) run cleanly, and LayerBench v0.4.1 passes all 102 checks while matching native Windows visuals.",
+      bullets: [
+        "Runs official Microsoft DirectX 12 samples cleanly",
+        "Ray tracing, mesh shaders, and HDR match Windows",
+        "LayerBench passes every check",
+      ],
     },
     {
       id: "M11",
       title: "Open-Source 3D Engines",
       status: "pass",
       badgeText: "Done",
-      desc: "Full 3D engines run and match native rendering, including Godot 4.8 (editor, shadows, reflections, fog, and glass), 26 bgfx demos, and textured 3D scenes in SDL3 and wgpu-native.",
+      bullets: [
+        "Godot 4.8 editor and 3D scenes match Windows",
+        "bgfx, SDL3, and wgpu-native demos render accurately",
+      ],
     },
     {
       id: "M12",
       title: "Windows Apps on Linux",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "332 live pixel-verified unmodified Win64 desktop GUI apps on Linux Wayland (up from 21 in Rev 3.8; Entry #355) plus 1,090 CLI tools and 2,474 unique PRE_EMIT_HLE_CATALOG exports (0 duplicates). Includes PaintFE, Koma, Alacritty, Lite-XL, Neovide, WezTerm, Lapce, Rio, Oculante, Ferrite, Envelist, Hikasa, Patina, and RingScan. Fixed ConnectNamedPipe spin (208,427 -> 1 call, #346), added WndProc non-reentrancy guard (#341), and audited 235 Win64 C ABI structs (2 real bugs fixed, #332).",
+      bullets: [
+        "Hundreds of Windows apps run natively on Linux Wayland",
+        "Includes terminals, editors, and image viewers",
+        "Broader desktop app support is actively growing",
+      ],
     },
     {
       id: "M13",
-      title: "Everyday Windows Features",
+      title: "Media, Fonts & Audio",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "Built-from-scratch pure-Rust stack (zero external crates): bit-exact 8-bit & 10-bit P010 decoding across all four major video codecs (H.264 High10, HEVC Main10, VP9 Profile 2, AV1 10-bit), HDR10 (PQ ST.2084) / HLG BT.2020-to-BT.709 tone-mapping and VK_EXT_hdr_metadata/scRGB luminance sanitization (#258, #339), IMFDXGIDeviceManager/IMFDXGIBuffer, Opus RFC 6716 precision (+0.98 Hybrid/SILK, +0.91 CELT), bcrypt.dll asymmetric crypto, Direct2D, and DirectWrite.",
+      bullets: [
+        "Built-in video playback including 10-bit and HDR",
+        "Audio, encryption, 2D drawing, and system fonts",
+        "Rare video formats and older DX11 paths remain",
+      ],
     },
     {
       id: "M14",
-      title: "Heavy Apps & Smoothness",
+      title: "Speed & Heavy Workloads",
       status: "pass",
       badgeText: "Done",
-      desc: "Render-graph barrier coalescing (#329), Extreme 4K VRAM headroom fix (5,071 -> 6,735 MiB, 0 MiB leaked, #334/#339), and Entry #331 RTX 4060 Ti LayerBench v0.4.1 (102/102, 0.9996 PBR SSIM, exact Native DX12 visual match): Standard 4K RT Off 708.75 FPS (175.1%), Standard 4K RT Full 438.86 (122.2%), Heavy 4K RT Off 104.29 (129.3%), Heavy 4K RT Full 75.68 / 12.22 ms (105.0%), and Extreme 4K RT Full 19.67 / 48.02 ms (111.2%).",
+      bullets: [
+        "Faster than native DirectX 12 at 4K in all presets",
+        "Adapts smoothly under tight GPU memory pressure",
+        "Zero memory leaks in 30-minute stress tests",
+      ],
     },
     {
       id: "M15",
-      title: "Security & First Public Beta",
+      title: "Stability & Public Beta",
       status: "in_progress",
       badgeText: "In Progress",
-      desc: "95,499+ deterministic fuzz cases across all 6+ workspace crates (0 panics, 0 external crates in Cargo.lock). Backed by AnotherLayer Launcher v0.1.6-alpha.1 (zero GitHub API 403 limits, 1-click self-update, selectable ZIP reports), version-gated remote catalog (/launcher/catalog.json), Engineering Handbook Rev 3.9 (/handbook/), and 18 verified GPUs across NVIDIA (incl. dual RTX 5080 & RTX 5070 Ti), AMD (RX 6800, RX 9070 XT, RX 6600), and Intel Arc (B580 & B390).",
+      bullets: [
+        "Heavy automated stress testing with zero crashes",
+        "One-click Launcher updates and simple bug reports",
+        "Tested on NVIDIA, AMD, and Intel Arc hardware",
+      ],
     },
   ];
 
@@ -3059,7 +3082,11 @@
       top.appendChild(el("span", `pill ${pillClass}`, item.badgeText));
       card.appendChild(top);
       card.appendChild(el("h3", "phase2-card-title", `${item.id} - ${item.title}`));
-      card.appendChild(el("p", "phase2-card-desc", item.desc));
+      const ul = el("ul", "phase2-card-list");
+      for (const bullet of item.bullets) {
+        ul.appendChild(el("li", "", bullet));
+      }
+      card.appendChild(ul);
       grid.appendChild(card);
     }
   }

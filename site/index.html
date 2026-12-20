@@ -107,24 +107,23 @@
       <div class="container hero-grid">
         <div class="hero-copy">
           <p class="hero-eyebrow">Public Alpha &middot; Build 3</p>
-          <h1>Run 64-bit apps across Windows &amp; Linux.</h1>
+          <h1>Run 64-bit Windows apps on Windows &amp; Linux.</h1>
           <p class="hero-subtitle">
-            Windows and Linux compatibility layer for 64-bit software, written in Rust with no external dependencies (LICENSE v1.0).
+            A fast, standalone compatibility layer written in Rust using Vulkan 1.4.
           </p>
           <p class="hero-honest-note">
-            Most everyday Windows apps do not run yet. Expect crashes on missing Windows system or media features while Phase 2 is in progress.
+            Early alpha: many everyday Windows apps do not run yet while Phase 2 is in progress.
           </p>
 
           <div class="hero-cta">
             <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-3" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 3</a>
-            <a href="./progress/" class="btn btn-secondary">Progress Tracker</a>
+            <a href="./progress/" class="btn btn-secondary">View Progress</a>
           </div>
 
           <ul class="hero-facts">
-            <li>0 external crates &middot; 68 merged community PRs</li>
-            <li>332 Linux GUI apps &middot; 1,090 CLI tools</li>
-            <li>2,474 HLE exports &middot; 18 verified GPUs</li>
-            <li>95,000+ fuzz cases &middot; 4K 175.1% vs DX12</li>
+            <li>Pure Rust</li>
+            <li>Windows &amp; Linux</li>
+            <li>Source-Available</li>
           </ul>
         </div>
 
@@ -142,13 +141,13 @@
               <img
                 id="hero-showcase-img"
                 src="./assets/layerbench-v04-heavy.jpg"
-                alt="LayerBench v0.4.0 Heavy Citadel scene at 1080p with 2.28M triangles, 32 point lights, ray-traced shadows and reflections, SSAO, SSR, volumetric fog, and TAA"
+                alt="LayerBench v0.4.0 Heavy Citadel scene running inside AnotherLayer with ray-traced shadows and reflections"
                 width="1920"
                 height="1080"
               />
             </div>
             <div class="showcase-caption">
-              <span id="hero-showcase-caption">Heavy Citadel 3D stress scene inside AnotherLayer with 2.28M triangles, 32 point lights, ray-traced shadows, reflections, fog, and adaptive video memory.</span>
+              <span id="hero-showcase-caption">Heavy Citadel 3D stress scene running inside AnotherLayer with ray-traced shadows, reflections, and fog.</span>
             </div>
           </div>
         </div>
@@ -159,8 +158,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Current Status</p>
-          <h2 id="status-heading">What works today and what does not yet</h2>
-          <p>Phase 1 core graphics and loading work on test suites and samples. Everyday Windows apps are the focus of Phase 2.</p>
+          <h2 id="status-heading">What works today</h2>
+          <p>Core graphics and loading work reliably on real hardware. Broader desktop app support is actively in progress.</p>
         </div>
 
         <div class="status-grid">
@@ -170,39 +169,39 @@
               <span class="status-pill status-pill-works">Verified</span>
             </div>
             <ul class="status-list">
-              <li><strong>Build 4 Prep RTX 4060 Ti check (Entry #331):</strong> LayerBench v0.4.1 passes <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match), beating Native DX12 at 4K in every preset: <strong>Standard Off 708.75 FPS (175.1%)</strong>, <strong>Standard Full 438.86 (122.2%)</strong>, <strong>Heavy Off 104.29 (129.3%)</strong>, <strong>Heavy Full 75.68 / 12.22 ms (105.0%)</strong>, and <strong>Extreme Full 19.67 / 48.02 ms (111.2%)</strong>.</li>
-              <li><strong>332 live pixel-verified Linux desktop GUI apps (Entry #355)</strong> plus <strong>1,090 unmodified CLI tools</strong> and <strong>2,474 unique <code>PRE_EMIT_HLE_CATALOG</code> Win64 exports (0 duplicates)</strong>, including <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code>, and <code>RingScan</code>.</li>
-              <li><strong>18 verified real GPUs</strong> across NVIDIA (incl. dual RTX 5080 &amp; RTX 5070 Ti), AMD (RX 6800, RX 9070 XT, RX 6600), and Intel Arc (B580 desktop &amp; B390 handheld), alongside 26 MS DX12 samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native, plus <strong>68 merged community PRs</strong>.</li>
-              <li><strong>Reliability, HLSL/Vulkan &amp; fuzzing (Entries #261-#362):</strong> Extreme 4K VRAM headroom fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked, #334/#339), render-graph barrier coalescing (#329), 235 Win64 C ABI struct audit (#332), <code>ConnectNamedPipe</code> spin fix (<code>208,427 -&gt; 1</code> call, #346), <code>WndProc</code> non-reentrancy guard (#341), HLSL indexed resource arrays + <code>NonUniformResourceIndex</code> (#359/#361), <code>f16tof32</code>/<code>f32tof16</code> (#356/#360), <code>ConstantBuffer&lt;T&gt;</code> + register spaces + switch/overloads/LUTs (#362), and <strong>95,499+ deterministic fuzz cases</strong> with zero panics and zero external crates.</li>
+              <li><strong>Fast 4K DirectX 12 graphics:</strong> Matches native Windows visuals and runs faster than native DirectX 12 at 4K across all five LayerBench presets on our RTX 4060 Ti test PC.</li>
+              <li><strong>Real 3D engines &amp; samples:</strong> Runs Microsoft DirectX 12 samples, Godot 4.8, bgfx demos, SDL3, and wgpu-native without Wine or Proton.</li>
+              <li><strong>Growing Linux app support:</strong> Runs hundreds of unmodified Windows desktop and command-line apps directly on Linux Wayland, including terminals, editors, and image viewers.</li>
+              <li><strong>All three GPU vendors:</strong> Tested by the community across NVIDIA, AMD, and Intel Arc cards on both Windows and Linux.</li>
             </ul>
           </article>
 
           <article class="status-card status-gaps">
             <div class="status-card-head">
-              <h3>Does not work yet</h3>
-              <span class="status-pill status-pill-gaps">Phase 2 Gaps</span>
+              <h3>Still in progress</h3>
+              <span class="status-pill status-pill-gaps">Early Alpha</span>
             </div>
             <ul class="status-list">
-              <li>Build 4 is still in prep on <code>main</code> (<code>debbf06</code>); <strong>Build 3</strong> remains the latest published public alpha download until Build 4 ships.</li>
-              <li>In Entry #331 Heavy RT Off (720p-1440p) and Heavy RT Full (720p), lower-resolution sub-runs dipped when the RTX 4060 Ti stayed in P5 power state during the 5-second VRAM texture upload ramp (Entry #334). Once boosted to P0 at 4K, AnotherLayer leads Native DX12 in every preset.</li>
-              <li>Most everyday Windows desktop apps still do not run yet. 332 unmodified permissive GUI apps render live on Linux Wayland today, while broader desktop software still hits missing system or shader paths.</li>
-              <li>Broader multi-vendor Linux 3D hardware driver sweeps, additional D3D11/media edge cases, and 12-bit/4:2:2/4:4:4/interlaced video profiles remain ahead.</li>
+              <li><strong>Everyday desktop apps:</strong> Most large Windows apps still hit missing system or media features and may crash.</li>
+              <li><strong>Build 4 in preparation:</strong> Build 3 is the current public download while the next batch of fixes is being wrapped up.</li>
+              <li><strong>Linux GPU variety:</strong> More testing across AMD and Intel Linux drivers is still ahead.</li>
+              <li><strong>Video &amp; DirectX 11 edges:</strong> Some rare video color formats and older DirectX 11 features are not finished yet.</li>
             </ul>
           </article>
         </div>
 
         <aside id="built-transparently" class="transparency-note" aria-label="Development transparency">
-          <p><strong>Built transparently:</strong> Human-directed, AI-assisted development paired with human review, 68 merged community pull requests, zero third-party Rust crates, and repeatable hardware verification on 18 NVIDIA, AMD, and Intel Arc GPUs.</p>
+          <p><strong>Built transparently:</strong> Human-directed, AI-assisted development with human code review and open community hardware testing.</p>
         </aside>
 
         <details class="tech-details status-tech-details">
-          <summary>See full list &amp; numbers</summary>
+          <summary>Technical details for developers</summary>
           <div class="tech-details-body">
             <ul>
-              <li><strong>Build 4 Prep RTX 4060 Ti Benchmark (Entry #331 on <code>main</code>):</strong> <code>LayerBench v0.4.1</code> passes <code>9/9</code> suites and <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match including Extreme 4K <code>0.2097</code> vs <code>0.2097</code> SSIM). Standard 4K RT Off: <code>708.75</code> vs <code>404.73 FPS</code> (<code>175.1%</code>); Standard 4K RT Full: <code>438.86</code> vs <code>359.28 FPS</code> (<code>122.2%</code>); Heavy 4K RT Off: <code>104.29</code> vs <code>80.69 FPS</code> (<code>129.3%</code>); Heavy 4K RT Full: <code>75.68</code> vs <code>72.10 FPS</code> (<code>105.0%</code>, <code>12.22</code> vs <code>13.18 ms</code> GPU); Extreme 4K RT Full: <code>19.67</code> vs <code>17.69 FPS</code> (<code>111.2%</code>, <code>48.02</code> vs <code>54.34 ms</code> GPU).</li>
-              <li><strong>332 Live Linux GUI Apps, 1,090 CLI Tools &amp; 2,474 HLE Exports (Entries #243-#355):</strong> Reached <code>332</code> pixel-verified unmodified Win64 desktop GUI apps on Linux Wayland (up from <code>21</code> in Rev 3.8), backed by <code>1,090</code> CLI tools and <code>2,474</code> unique <code>PRE_EMIT_HLE_CATALOG</code> exports with <code>0</code> duplicates. Real DX12/DXGI and OpenGL apps include <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code>, and <code>RingScan</code>.</li>
-              <li><strong>Reliability &amp; HLSL/Vulkan Parity (Entries #261-#362):</strong> Extreme 4K VRAM headroom fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked, post-teardown <code>7,181 MiB</code>, #334/#339); render-graph barrier coalescing (#329/#329b, 7 barriers -&gt; 3 <code>vkCmdPipelineBarrier2</code> calls); 235 Win64 C ABI struct audit (2 real bugs fixed, #332); <code>ConnectNamedPipe</code> busy-spin fix (<code>208,427 -&gt; 1</code> call on <code>PaintFE.exe</code>, #346); <code>WndProc</code> non-reentrancy guard (#341); HLSL indexed resource arrays + <code>NonUniformResourceIndex</code> (#359/#361); <code>f16tof32</code>/<code>f32tof16</code> for <code>iced_wgpu</code> (#356/#360); <code>ConstantBuffer&lt;T&gt;</code> + register spaces + switch/overloads/LUTs (#362); GS, tessellation, logicOp, barycentrics, coverage, stencil export, and <code>SamplerComparisonState</code> live on RTX 4060 Ti + Lavapipe.</li>
-              <li><strong>95,499+ Fuzz Cases, 68 PRs &amp; 18 Verified GPUs:</strong> Zero-panic deterministic fuzzing across all 6+ workspace crates (<code>37,724</code> baseline in #250/#253/#255 + <code>57,775</code> new randomized cases in #290-#362) with <code>0</code> external crates in <code>Cargo.lock</code>. Verified on 18 GPUs across NVIDIA (incl. <code>@ElBiggus</code> &amp; <code>stricttimerjl</code> RTX 5080, <code>Dude01</code> RTX 5070 Ti), AMD (incl. <code>vl4d</code> RX 6800 &amp; <code>@groknt</code> RX 9070 XT), and Intel Arc (dual B580 &amp; handheld B390).</li>
+              <li><strong>Benchmark baseline (RTX 4060 Ti, LayerBench v0.4.1):</strong> Passes <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 match including Extreme 4K <code>0.2097</code>). 4K vs Native DX12: Std Off <code>708.75</code> vs <code>404.73 FPS</code> (175.1%), Std Full <code>438.86</code> vs <code>359.28</code> (122.2%), Heavy Off <code>104.29</code> vs <code>80.69</code> (129.3%), Heavy Full <code>75.68</code> vs <code>72.10</code> (105.0%), Extreme Full <code>19.67</code> vs <code>17.69</code> (111.2%).</li>
+              <li><strong>Compatibility &amp; export surface:</strong> Runs 332 verified permissive Win64 desktop GUI apps on Linux Wayland plus 1,090 CLI tools, backed by 2,474 unique Windows API exports with zero duplicates.</li>
+              <li><strong>Recent engineering fixes:</strong> Restored Extreme 4K VRAM headroom (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked), coalesced render-graph barriers, audited 235 Win64 C ABI structs, eliminated a <code>ConnectNamedPipe</code> spin loop, added a <code>WndProc</code> non-reentrancy guard, and expanded HLSL support (indexed resource arrays, <code>f16tof32</code>, register spaces, overloads, and LUTs).</li>
+              <li><strong>Verification &amp; history:</strong> 95,499+ deterministic fuzz cases with zero panics, zero third-party Rust crates, 18 verified GPUs, and 68 merged community PRs. Full logs are on <a href="https://github.com/Androtim/AnotherLayer" target="_blank" rel="noopener noreferrer">GitHub</a>.</li>
             </ul>
           </div>
         </details>
@@ -212,29 +211,29 @@
     <section class="section section-alt" aria-labelledby="why-heading">
       <div class="container">
         <div class="section-head">
-          <h2 id="why-heading">How it is built</h2>
-          <p>Four core parts keep the runtime small and self-contained.</p>
+          <h2 id="why-heading">How it works</h2>
+          <p>Four simple building blocks power the whole runtime.</p>
         </div>
 
         <div class="features-grid">
           <article class="feature-block accent-cobalt">
-            <h3>Zero External Dependencies</h3>
-            <p>Written entirely in standard Rust with zero third-party packages (0 crates in <code>Cargo.lock</code>). Hardened by 95,000+ deterministic mutation fuzz cases across all 6+ workspace crates with zero panics.</p>
+            <h3>Pure Rust, Zero Bloat</h3>
+            <p>Built from scratch using only the Rust standard library. That keeps builds fast, small, and easy for anyone to read.</p>
           </article>
 
           <article class="feature-block accent-cyan">
             <h3>DirectX 12 to Vulkan 1.4</h3>
-            <p>Translates DirectX 12 graphics, shaders, ray tracing, and mesh shaders to Vulkan 1.4 with an optimizer built from scratch. Adjusts memory priorities automatically based on live GPU headroom.</p>
+            <p>Translates modern Windows graphics, ray tracing, and shaders to Vulkan 1.4 while adapting automatically to available GPU memory.</p>
           </article>
 
           <article class="feature-block accent-emerald">
-            <h3>Built-in App Loader &amp; Linux Support</h3>
-            <p>Loads 64-bit Windows apps directly on Windows and Linux without Wine or Proton. Handles <code>MSVCP140.dll</code>, <code>bcrypt.dll</code> crypto, 10-bit P010 video &amp; HDR10, live Linux <code>IXAudio2</code> playback (PR #78), and full XKB keyboard &amp; mouse input.</p>
+            <h3>Direct Windows &amp; Linux Loader</h3>
+            <p>Runs 64-bit Windows executables straight on Windows and Linux without Wine or Proton, with native audio, keyboard, and mouse support.</p>
           </article>
 
           <article class="feature-block accent-amber">
-            <h3>Tested on Real Engines &amp; Suites</h3>
-            <p>Verified with <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, 26 Microsoft samples, 26 bgfx demos, Godot 4.8, SDL3, and wgpu-native. Also runs 1,090 Windows CLI tools and 332 desktop GUI apps live on Linux.</p>
+            <h3>Open Testing</h3>
+            <p>Checked against <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer">LayerBench</a>, Microsoft samples, Godot 4.8, and community PCs across NVIDIA, AMD, and Intel Arc.</p>
           </article>
         </div>
       </div>
@@ -245,8 +244,8 @@
         <div class="section-head section-head-split">
           <div>
             <p class="section-kicker">Benchmarks</p>
-            <h2 id="layerbench-heading">LayerBench v0.4.1 &amp; v0.3.0</h2>
-            <p>Click any preset below to compare exact verified RTX 4060 Ti numbers from <strong>Entry #331</strong> on <code>main</code> (102/102 checks, 0.9996 PBR SSIM, exact Native DX12 visual match). At 4K, AnotherLayer beats Native DX12 in every single preset: Standard Off <strong>175.1%</strong>, Standard Full <strong>122.2%</strong>, Heavy Off <strong>129.3%</strong>, Heavy Full <strong>105.0%</strong>, and Extreme Full <strong>111.2%</strong>.</p>
+            <h2 id="layerbench-heading">LayerBench performance</h2>
+            <p>Comparing AnotherLayer (Vulkan 1.4) against native Windows DirectX 12 on an RTX 4060 Ti. Pick any preset to compare 1080p, 1440p, and 4K.</p>
           </div>
           <div class="view-tabs view-tabs-lg" role="tablist" aria-label="LayerBench render mode">
             <button type="button" class="view-tab is-active" role="tab" aria-selected="true" data-showcase-target="bench" data-view="std-off-331">Std RT Off</button>
@@ -262,22 +261,22 @@
             <img
               id="bench-showcase-img"
               src="./assets/layerbench-4k.png"
-              alt="LayerBench v0.4.1 Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti (0.9996 PBR SSIM)"
+              alt="LayerBench Standard 4K scene rendered inside AnotherLayer on RTX 4060 Ti"
               width="1920"
               height="1080"
               loading="lazy"
             />
             <p id="bench-showcase-caption" class="bench-viewer-note">
-              Build 4 Prep RTX 4060 Ti Standard RT Off run (Entry #331, 102/102 checks, 0.9996 PBR SSIM). 4K hits 708.75 FPS vs 404.73 FPS native DX12 (175.1%).
+              Standard scene without ray tracing. Visual output matches native Windows DirectX 12.
             </p>
           </div>
 
           <div class="bench-panel">
             <div class="bench-panel-header">
-              <h3 id="bench-chart-title">RTX 4060 Ti Standard RT Off (Entry #331)</h3>
-              <span id="bench-chart-badge" class="bench-badge bench-badge-emerald">175.1% at 4K &middot; 102/102 PASS</span>
+              <h3 id="bench-chart-title">Standard (RT Off)</h3>
+              <span id="bench-chart-badge" class="bench-badge bench-badge-emerald">175.1% at 4K</span>
             </div>
-            <p id="bench-chart-sub" class="bench-panel-sub">Build 4 prep benchmark on main (Entry #331, commit 8f76d78) running LayerBench Standard preset (RT Off) with zero external crates.</p>
+            <p id="bench-chart-sub" class="bench-panel-sub">Higher FPS is faster. Measured on RTX 4060 Ti at 1080p, 1440p, and 4K.</p>
 
             <div id="bench-chart-legend" class="bench-legend" aria-label="Chart legend">
               <span class="bench-legend-item"><span class="legend-swatch swatch-cobalt"></span>AnotherLayer (Vulkan 1.4)</span>
@@ -287,38 +286,18 @@
             <div id="bench-chart-bars" class="fps-bars" role="table" aria-label="RTX 4060 Ti Native DX12 vs AnotherLayer Vulkan 1.4 FPS comparison">
               <div class="fps-row" role="row">
                 <div class="fps-res" role="rowheader">
-                  <strong>720p</strong>
-                  <span>1280 x 720</span>
-                </div>
-                <div class="fps-tracks">
-                  <div class="fps-track">
-                    <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 90.8%;"></div></div>
-                    <strong class="fps-val">2,500.2 FPS</strong>
-                  </div>
-                  <div class="fps-track">
-                    <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 100.0%;"></div></div>
-                    <strong class="fps-val">2,754.0 FPS</strong>
-                  </div>
-                  <div class="fps-meta">vs Native DX12<span class="fps-pct fps-pct-neutral">90.8% of native</span></div>
-                </div>
-              </div>
-
-              <div class="fps-row" role="row">
-                <div class="fps-res" role="rowheader">
                   <strong>1080p</strong>
                   <span>1920 x 1080</span>
                 </div>
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 63.8%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 100.0%;"></div></div>
                     <strong class="fps-val">1,756.4 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 53.2%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 83.4%;"></div></div>
                     <strong class="fps-val">1,465.2 FPS</strong>
                   </div>
                   <div class="fps-meta">vs Native DX12<span class="fps-pct">119.9% of native</span></div>
@@ -333,12 +312,12 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 47.8%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 75.0%;"></div></div>
                     <strong class="fps-val">1,317.6 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 31.2%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 49.0%;"></div></div>
                     <strong class="fps-val">859.9 FPS</strong>
                   </div>
                   <div class="fps-meta">vs Native DX12<span class="fps-pct">153.2% of native</span></div>
@@ -353,12 +332,12 @@
                 <div class="fps-tracks">
                   <div class="fps-track">
                     <span class="fps-tag">AL</span>
-                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 25.7%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-cobalt" style="--w: 40.4%;"></div></div>
                     <strong class="fps-val">708.75 FPS</strong>
                   </div>
                   <div class="fps-track">
                     <span class="fps-tag">DX12</span>
-                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 14.7%;"></div></div>
+                    <div class="bar-bg"><div class="bar-fill bar-slate" style="--w: 23.0%;"></div></div>
                     <strong class="fps-val">404.73 FPS</strong>
                   </div>
                   <div class="fps-meta">1% low 667.1 FPS &middot; 1.12 ms GPU<span class="fps-pct">175.1% of native</span></div>
@@ -366,17 +345,30 @@
               </div>
             </div>
 
-            <p id="bench-chart-note" class="bench-panel-note">4K 1% low: 667.1 FPS (vs 379.5 native) | 4K GPU time: 1.12 ms (vs 2.33 ms native, -52.0%). Source: Entry #331 trace (0.9996 PBR SSIM, 0 HLE errors, 0 COM leaks).</p>
+            <p id="bench-chart-note" class="bench-panel-note">4K GPU time: 1.12 ms vs 2.33 ms native DirectX 12.</p>
 
             <details class="tech-details">
-              <summary>About Entry #331, VRAM headroom fix (#334/#339) &amp; hardware notes</summary>
-              <div class="tech-details-body">
-                <ul>
-                  <li><strong>Entry #331 Build 4 Prep RTX 4060 Ti (<code>main</code>):</strong> All 5 presets pass <code>9/9</code> suites and <code>102/102</code> checks with <code>0.9996</code> PBR SSIM, <code>0</code> HLE errors, <code>0</code> W^X violations, <code>0</code> COM leaks, and exact Native DX12 visual match (Extreme 4K SSIM <code>0.2097</code> vs <code>0.2097</code> native).</li>
-                  <li><strong>Power-state note on Heavy 720p-1440p (Entry #334):</strong> Paired 150 ms <code>nvidia-smi</code> telemetry confirmed that NVIDIA dynamic power management downclocks the RTX 4060 Ti from P0 to P5 during LayerBench's 5-second VRAM texture upload ramp on lower-resolution presets, affecting both Native DX12 and AnotherLayer. Once boosted to P0 at 4K, AnotherLayer leads Native DX12 in every single preset.</li>
-                  <li><strong>Extreme 4K VRAM headroom fix (Entries #334/#339):</strong> Reported <code>budget_mb</code> restored from <code>5,071 -&gt; 6,735 MiB</code> during Extreme 4K (<code>7,181 MiB</code> post-teardown) with <code>0 MiB</code> leaked.</li>
-                  <li><strong>All 3 GPU Vendors (18 Verified GPUs):</strong> Includes dual RTX 5080 (<code>@ElBiggus</code> &amp; <code>stricttimerjl</code>), RTX 5070 Ti (<code>Dude01</code>), <code>vl4d</code>'s RX 6800 16 GB, RDNA4 RX 9070 XT, dual Intel Arc B580 passes, and the Intel Arc B390 handheld pass (<code>@krogoth2k</code> OneXPlayer 3).</li>
-                </ul>
+              <summary>Full resolution table &amp; methodology</summary>
+              <div id="bench-method-body" class="tech-details-body">
+                <div class="res-table-wrap">
+                  <table class="res-table">
+                    <thead>
+                      <tr>
+                        <th>Res</th>
+                        <th>AnotherLayer</th>
+                        <th>Native DX12</th>
+                        <th>Share</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr><td>720p</td><td class="num">2,500.2 FPS</td><td class="num">2,754.0 FPS</td><td class="num">90.8%</td></tr>
+                      <tr><td>1080p</td><td class="num">1,756.4 FPS</td><td class="num">1,465.2 FPS</td><td class="num">119.9%</td></tr>
+                      <tr><td>1440p</td><td class="num">1,317.6 FPS</td><td class="num">859.9 FPS</td><td class="num">153.2%</td></tr>
+                      <tr><td>4K</td><td class="num">708.75 FPS</td><td class="num">404.73 FPS</td><td class="num">175.1%</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p class="bench-method-note">Measured on Windows 11 with an NVIDIA RTX 4060 Ti (8 GB) and LayerBench v0.4.1 (102/102 checks, 0.9996 visual match). 720p is tucked here because very short low-resolution warmups can catch the GPU before it boosts to full clock speed (especially on Heavy RT presets). Full JSON traces are on <a href="https://github.com/Androtim/AnotherLayer" target="_blank" rel="noopener noreferrer">GitHub</a>.</p>
               </div>
             </details>
           </div>
@@ -388,8 +380,8 @@
       <div class="container">
         <div class="section-head">
           <p class="section-kicker">Verified Rigs</p>
-          <h2 id="hardware-heading">Community Hardware (18 Verified GPUs &middot; All 3 Vendors)</h2>
-          <p>Test runs across 18 GPUs on Windows and Linux covering NVIDIA (including dual RTX 5080 and RTX 5070 Ti), AMD (RDNA4 RX 9070 XT and RX 6800 16 GB), and Intel Arc (B580 desktop and B390 handheld). Full JSON traces are in the <a href="./progress/">Progress Tracker</a>.</p>
+          <h2 id="hardware-heading">Community hardware</h2>
+          <p>Tested on 18 real GPUs across NVIDIA, AMD, and Intel Arc on Windows and Linux. Full reports are in the <a href="./progress/">Progress Tracker</a>.</p>
         </div>
 
         <div class="table-container">
@@ -404,112 +396,112 @@
             </thead>
             <tbody>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
+                <td class="hw-os">Windows 11</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4060 Ti 8 GB</strong><span class="hw-sub">Intel i7-13700F</span></td>
                 <td class="hw-tester">Androtim</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Build 4 Prep (Entry #331): 102/102, 4K Std Off 175.1%, Std Full 122.2%, Hvy Off 129.3%, Hvy Full 105.0%, Ext Full 111.2%; 26 MS, 26 bgfx, Godot 4.8</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, faster than DX12 at 4K across all presets</td>
               </tr>
               <tr>
-                <td class="hw-os">Linux Wayland (RADV)</td>
-                <td class="hw-gpu"><strong>AMD Radeon RX 6600 8 GB</strong><span class="hw-sub">Vulkan 1.4.363</span></td>
+                <td class="hw-os">Linux Wayland</td>
+                <td class="hw-gpu"><strong>AMD Radeon RX 6600 8 GB</strong><span class="hw-sub">Mesa RADV</span></td>
                 <td class="hw-tester">@arthurvanl</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, 4K ray tracing parity, Wayland mouse, ALSA audio &amp; live Linux IXAudio2 playback (PRs #57-#59, #78)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, 4K ray tracing, mouse &amp; Linux audio</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 Pro 25H2</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 3070 8 GB</strong><span class="hw-sub">AMD Ryzen 5 3600</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3070 8 GB</strong><span class="hw-sub">Ryzen 5 3600</span></td>
                 <td class="hw-tester">NERO</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>60.00 FPS live window, 30-min soak, Build 2 Heavy (204/204 checks)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>60 FPS window, 30-min stability test &amp; Heavy suite</td>
               </tr>
               <tr>
                 <td class="hw-os">CachyOS Linux</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 3060 12 GB</strong><span class="hw-sub">Vulkan 1.4.357</span></td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3060 12 GB</strong><span class="hw-sub">Vulkan 1.4</span></td>
                 <td class="hw-tester">@chemoc</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min zero-leak soak, Linux startup fallback fix</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min stability test &amp; Linux startup fix</td>
               </tr>
               <tr>
                 <td class="hw-os">Nobara Linux 44</td>
                 <td class="hw-gpu"><strong>NVIDIA RTX 4070 12 GB</strong><span class="hw-sub">Vulkan</span></td>
                 <td class="hw-tester">@Duty188</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min soak (6/6), PRs #19, #26, #60-#77, #79-#81 (Wayland input, XKB keyboard, DXIL raw buffers, SM5 Texture2D.Load, SEH lock)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min stability test, Wayland input &amp; shader fixes</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 3060 Ti 8 GB</strong><span class="hw-sub">AMD Ryzen 5 5600XT</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3060 Ti 8 GB</strong><span class="hw-sub">Ryzen 5 5600XT</span></td>
                 <td class="hw-tester">@PEVsufferer</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Shader decoding PRs #24-#25, 10/10 GPU probes</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Shader decoding fixes &amp; GPU probes</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 x64</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 5090 32 GB</strong><span class="hw-sub">Driver 621.47</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5090 32 GB</strong><span class="hw-sub">Blackwell</span></td>
                 <td class="hw-tester">Community Tester</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min soak (6/6 recoveries, zero leak)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>30-min stability test (zero leaks)</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 5090 FE 32 GB</strong><span class="hw-sub">AMD Ryzen 9 9950X3D</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5090 FE 32 GB</strong><span class="hw-sub">Ryzen 9 9950X3D</span></td>
                 <td class="hw-tester">smkog</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>60.00 FPS live window, 30-min soak (6/6 recoveries)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>60 FPS window &amp; 30-min stability test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows x64</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell &middot; Vulkan 1.4.357</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell</span></td>
                 <td class="hw-tester">@ElBiggus</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 1,398.0 FPS, Hvy 4K 175.9 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, 4K 1,398 FPS &amp; 30-min test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows x64</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell &middot; Vulkan 1.4.341</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5080 16 GB</strong><span class="hw-sub">Blackwell</span></td>
                 <td class="hw-tester">stricttimerjl</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 1,057.2 FPS, Ext 4K 48.6 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, 4K 1,057 FPS &amp; 30-min test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows x64</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 5070 Ti 16 GB</strong><span class="hw-sub">Blackwell &middot; Ryzen 9800X3D</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 5070 Ti 16 GB</strong><span class="hw-sub">Ryzen 9800X3D</span></td>
                 <td class="hw-tester">Dude01</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 (Std 4K 843.0 FPS, Ext 4K 35.7 FPS), 60.00 FPS window, 30-min soak (6/6, 0 leak)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, 4K 843 FPS &amp; 30-min test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>AMD Radeon RX 6800 16 GB</strong><span class="hw-sub">AMD Ryzen 9 7900X</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>AMD Radeon RX 6800 16 GB</strong><span class="hw-sub">Ryzen 9 7900X</span></td>
                 <td class="hw-tester">vl4d</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>279.67 FPS live swapchain, native 64-lane shader path, 30-min soak PASS (6/6 recoveries)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>279 FPS live window &amp; 30-min stability test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 3070 Laptop 8 GB</strong><span class="hw-sub">Ryzen 7 6800H, 16 GB RAM</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3070 Laptop 8 GB</strong><span class="hw-sub">Ryzen 7 6800H</span></td>
                 <td class="hw-tester">@Praisser</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>System readiness, 30-min soak (6/6), 13 PRs (#33-#35, #37, #48-#56)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>System readiness, 30-min test &amp; core fixes</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (64-bit)</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 2060 Laptop 6 GB</strong><span class="hw-sub">Turing &middot; 5.19 GB VRAM budget</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 2060 Laptop 6 GB</strong><span class="hw-sub">Turing</span></td>
                 <td class="hw-tester">RogueAnubis (@ftgwgames)</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102, Heavy 40.8 FPS, 60.00 FPS live window</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 &amp; 60 FPS live window</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 25H2</td>
-                <td class="hw-gpu"><strong>AMD Radeon RX 9070 XT</strong><span class="hw-sub">RDNA4 &middot; Adrenalin 26.12.1 (15,419 MiB budget)</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>AMD Radeon RX 9070 XT</strong><span class="hw-sub">RDNA4</span></td>
                 <td class="hw-tester">@groknt</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First RDNA4 pass, 30-min soak (6/6 recoveries, zero leak)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First RDNA4 pass &amp; 30-min stability test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows x86_64</td>
-                <td class="hw-gpu"><strong>NVIDIA RTX 3080 Ti</strong><span class="hw-sub">Driver 621.47</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>NVIDIA RTX 3080 Ti</strong><span class="hw-sub">Ampere</span></td>
                 <td class="hw-tester">RogueAnubis (@ftgwgames)</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 9/9 suites 102/102 checks (12.27s) + 30-min soak report</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>LayerBench 102/102 &amp; 30-min stability test</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (25H2 &amp; 26H2)</td>
-                <td class="hw-gpu"><strong>Intel Arc B580 12 GB</strong><span class="hw-sub">Battlemage &middot; Dual Community Pass</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>Intel Arc B580 12 GB</strong><span class="hw-sub">Battlemage</span></td>
                 <td class="hw-tester">@rafal52 &amp; @OneRadRedDad</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>102/102 first try (SSIM 0.9999, 4K 296.6 FPS, 1080p Heavy 212.5 FPS) &amp; 60.63 FPS live window + 102/102 (4K 443.4 FPS, Issue #73)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>Dual pass: LayerBench 102/102 &amp; 60 FPS window</td>
               </tr>
               <tr>
-                <td class="hw-os">Windows 11 (Handheld)</td>
-                <td class="hw-gpu"><strong>Intel Arc B390</strong><span class="hw-sub">OneXPlayer 3 &middot; Intel G3 Extreme &middot; Driver 9175</span></td>
+                <td class="hw-os">Windows 11</td>
+                <td class="hw-gpu"><strong>Intel Arc B390</strong><span class="hw-sub">OneXPlayer 3 Handheld</span></td>
                 <td class="hw-tester">@krogoth2k</td>
-                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First handheld Arc pass: 102/102 in 20.11s (SSIM 0.9999, 4K 192.4 FPS, 1080p Heavy 68.7 FPS), 300f window 144.95 FPS (Issue #29)</td>
+                <td class="hw-result"><span class="status-tag status-pass">PASS</span>First handheld Arc pass: 102/102 &amp; 145 FPS window</td>
               </tr>
             </tbody>
           </table>
@@ -517,8 +509,8 @@
 
         <div class="hw-callout">
           <div>
-            <h3>Running Linux Intel/AMD or want to add your GPU?</h3>
-            <p>All 3 GPU vendors are now verified on Windows and Linux! Follow our beginner-friendly Hardware Testing Guide (no coding needed) and share your report on GitHub or Fluxer.</p>
+            <h3>Want to test your PC?</h3>
+            <p>No coding needed. Follow the short guide and share your report on GitHub or Fluxer.</p>
           </div>
           <div class="hw-callout-actions">
             <a href="https://github.com/Androtim/AnotherLayer/blob/main/docs/HARDWARE_TESTING.md" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Testing Guide</a>
@@ -534,7 +526,7 @@
         <div class="section-head">
           <p class="section-kicker">No Rust Required</p>
           <h2 id="download-heading">Download Build 3</h2>
-          <p>Pre-built Windows and Linux archives with checksums, or grab the Launcher for 1-click SHA-256 installs.</p>
+          <p>Pre-built archives for Windows and Linux, or use the Launcher for 1-click setup.</p>
         </div>
 
         <div class="download-grid">
@@ -542,12 +534,12 @@
             <div class="download-card-top">
               <span class="release-tag tag-amber">Public Alpha &middot; Build 3</span>
               <h3>AnotherLayer Build 3</h3>
-              <p>Pre-built Windows and Linux archives with SHA-256 verification checksums.</p>
+              <p>Standalone Windows and Linux builds with checksums.</p>
             </div>
 
             <ol class="quickstart-steps">
-              <li>Download AnotherLayer Build 3 and LayerBench v0.4.1 (or v0.3.0 for the lighter baseline), then unzip both.</li>
-              <li>Run a system check or launch LayerBench:</li>
+              <li>Download and unzip Build 3 and LayerBench.</li>
+              <li>Run a quick check or open the benchmark:</li>
             </ol>
 
             <div class="cli-box" aria-label="Quickstart commands">
@@ -562,7 +554,7 @@
             <details class="tech-details">
               <summary>Build from source with Cargo</summary>
               <div class="tech-details-body">
-                <p>Requires Rust 1.98+ with zero external crates:</p>
+                <p>Requires Rust 1.98+ (no external crates):</p>
                 <pre><code>cargo run --release -p al-runtime --bin al-run -- --quick-test
 cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe --guest-args "--interactive"</code></pre>
               </div>
@@ -570,40 +562,40 @@ cargo run --release -p al-runtime --bin al-run -- --exec path\to\LayerBench.exe 
 
             <div class="download-actions">
               <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-3" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Build 3</a>
-              <a href="./progress/" class="btn btn-secondary">Progress Tracker</a>
+              <a href="./progress/" class="btn btn-secondary">View Progress</a>
             </div>
           </article>
 
           <article class="download-card card-emerald">
             <div class="download-card-top">
-              <span class="release-tag tag-emerald">MIT / Apache-2.0, v0.4.1 &amp; v0.3.0</span>
+              <span class="release-tag tag-emerald">MIT / Apache-2.0</span>
               <h3>LayerBench v0.4.1</h3>
-              <p>Heavy Citadel stress lab (2.28M triangles, adaptive memory pressure, 102 checks) plus the lighter v0.3.0 baseline used for older 4K comparisons.</p>
+              <p>Our open 3D stress test and benchmark suite.</p>
             </div>
 
             <ul class="suite-highlights">
-              <li><strong>v0.4.1 Heavy Citadel:</strong> 32 point lights, RT shadows and reflections, SSAO, SSR, volumetric fog, and 102 checks</li>
-              <li><strong>v0.3.0 Baseline:</strong> lighter 86-check suite used for early multi-GPU 4K parity numbers</li>
-              <li>Pre-compiled Win64 zip, Stress Lab HUD (Tab to toggle), and automated JSON reports</li>
+              <li><strong>Heavy 3D stress test:</strong> Ray-traced shadows, reflections, fog, and memory pressure checks.</li>
+              <li><strong>Interactive HUD:</strong> Press Tab to watch live frame times and GPU memory.</li>
+              <li><strong>Lighter baseline:</strong> v0.3.0 stays available for older comparisons.</li>
             </ul>
 
             <div class="download-actions">
-              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.4.1" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download LayerBench v0.4.1</a>
+              <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.4.1" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">Download v0.4.1</a>
               <a href="https://github.com/Androtim/LayerBench/releases/tag/v0.3.0" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">v0.3.0 Baseline</a>
-              <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">Source on GitHub</a>
+              <a href="https://github.com/Androtim/LayerBench" target="_blank" rel="noopener noreferrer" class="btn btn-ghost">GitHub</a>
             </div>
           </article>
         </div>
 
         <div class="download-companion">
           <div>
-            <span class="release-tag tag-emerald">Companion App &middot; v0.1.6 Alpha &middot; MIT OR Apache-2.0</span>
-            <h3>AnotherLayer Launcher v0.1.6</h3>
-            <p>Direct CDN installs (zero GitHub API 403 rate limits), 1-click self-updates with auto-install, selectable ZIP report bundles, version-gated announcements from <code>anotherlayer.dev</code>, Release Channels, and quick hardware checks.</p>
+            <span class="release-tag tag-emerald">Companion App &middot; v0.1.6 Alpha</span>
+            <h3>AnotherLayer Launcher</h3>
+            <p>Easy 1-click installs, automatic updates, quick hardware checks, and simple ZIP bug reports.</p>
           </div>
           <div class="download-actions">
-            <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Launcher v0.1.6</a>
-            <a href="https://github.com/Androtim/AnotherLayer-Launcher" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">Source on GitHub</a>
+            <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1" target="_blank" rel="noopener noreferrer" class="btn btn-primary">Download Launcher</a>
+            <a href="https://github.com/Androtim/AnotherLayer-Launcher" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">GitHub</a>
           </div>
         </div>
       </div>

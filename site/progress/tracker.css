@@ -483,11 +483,46 @@ html[data-theme="dark"] .icon-moon {
   color: #e0e7ff;
 }
 
+.hero-actions-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+}
+
 .hero-actions {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.hero-sublinks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.hero-sublinks a {
+  color: #ffffff;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.45);
+  padding-bottom: 1px;
+  transition: border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.hero-sublinks a:hover {
+  border-bottom-color: #ffffff;
+  opacity: 0.95;
+}
+
+.hero-sublinks-sep {
+  opacity: 0.55;
+  user-select: none;
 }
 
 .hero-cta {
@@ -741,6 +776,21 @@ html[data-theme="dark"] .icon-moon {
   font-size: 14.5px;
   color: var(--text-secondary);
   line-height: 1.58;
+}
+
+.phase2-card-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.phase2-card-list li {
+  padding-left: 2px;
 }
 
 .phase2-tech-disclosure {
@@ -2428,14 +2478,32 @@ body.modal-open {
     font-size: 26px;
   }
 
+  .hero-actions-wrap {
+    width: 100%;
+    align-items: stretch;
+  }
+
   .hero-actions {
     width: 100%;
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .hero-cta {
     width: 100%;
     justify-content: center;
+    padding: 11px 10px;
+    font-size: 13.5px;
+    line-height: 1.25;
+    white-space: normal;
+    text-align: center;
+  }
+
+  .hero-sublinks {
+    justify-content: center;
+    gap: 6px 10px;
+    font-size: 13.5px;
   }
 
   .progress-rail {

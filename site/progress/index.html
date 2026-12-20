@@ -74,14 +74,20 @@
             <div>
               <div class="eyebrow" id="hero-eyebrow">Public Alpha &middot; Build 3</div>
               <h1 class="hero-title" id="hero-title">AnotherLayer - Public Alpha</h1>
-              <p class="hero-subtitle">Phase 1 core foundation is complete (10/10). Phase 2 (M10-M15) is at 3 Done &middot; 3 In Progress on <code>main debbf06</code>: 332 live pixel-verified Linux desktop GUI apps (plus 1,090 CLI tools and 2,474 unique HLE exports), Entry #331 beating Native DX12 at 4K across all 5 presets, 95,000+ zero-panic fuzz cases, 68 merged community PRs, and 18 verified GPUs across NVIDIA, AMD, and Intel Arc.</p>
+              <p class="hero-subtitle">Core graphics and loading are complete. We are now focused on everyday Windows app compatibility and stability ahead of Public Beta.</p>
             </div>
-            <div class="hero-actions">
-              <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-3" class="hero-cta hero-cta-primary" target="_blank" rel="noopener noreferrer">Download Build 3</a>
-              <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1" class="hero-cta" target="_blank" rel="noopener noreferrer">Launcher v0.1.6</a>
-              <a href="../handbook/" class="hero-cta">Engineering Handbook</a>
-              <a href="https://fluxer.gg/MMCYhEF7" class="hero-cta" target="_blank" rel="noopener noreferrer">Join Community (Fluxer)</a>
-              <a href="#roadmap" class="hero-cta">View full roadmap &rarr;</a>
+            <div class="hero-actions-wrap">
+              <div class="hero-actions">
+                <a href="https://github.com/Androtim/AnotherLayer/releases/tag/build-3" class="hero-cta hero-cta-primary" target="_blank" rel="noopener noreferrer">Download Build 3</a>
+                <a href="https://github.com/Androtim/AnotherLayer-Launcher/releases/tag/v0.1.6-alpha.1" class="hero-cta" target="_blank" rel="noopener noreferrer">Download Launcher</a>
+              </div>
+              <div class="hero-sublinks" aria-label="Additional links">
+                <a href="../handbook/">Engineering Handbook</a>
+                <span class="hero-sublinks-sep" aria-hidden="true">|</span>
+                <a href="https://fluxer.gg/MMCYhEF7" target="_blank" rel="noopener noreferrer">Join Fluxer</a>
+                <span class="hero-sublinks-sep" aria-hidden="true">|</span>
+                <a href="#roadmap">Roadmap</a>
+              </div>
             </div>
           </div>
         </div>
@@ -89,8 +95,8 @@
         <div class="summary-body">
           <div class="phase-header">
             <div>
-              <h2 class="phase-title">Phase 2: Real-World App Compatibility (M10-M15)</h2>
-              <p class="phase-subtitle">Build 3 is a public alpha release. Everyday desktop apps still crash on missing Windows features while the remaining stages are built out.</p>
+              <h2 class="phase-title">Phase 2: Everyday App Compatibility</h2>
+              <p class="phase-subtitle">Build 3 is an early alpha. Some desktop apps still crash while we finish the remaining stages.</p>
             </div>
             <span class="pill pill-pass mono">3 Done &middot; 3 In Progress</span>
           </div>
@@ -134,23 +140,23 @@
             <span class="pill pill-pass">Verified</span>
           </div>
           <ul class="status-box-list">
-            <li><strong>Build 4 Prep RTX 4060 Ti (Entry #331):</strong> <code>LayerBench v0.4.1</code> passes <code>102/102</code> (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match): Std 4K Off <strong>708.75 FPS (175.1%)</strong>, Std 4K Full <strong>438.86 (122.2%)</strong>, Heavy 4K Off <strong>104.29 (129.3%)</strong>, Heavy 4K Full <strong>75.68 / 12.22 ms (105.0%)</strong>, Extreme 4K Full <strong>19.67 / 48.02 ms (111.2%)</strong>.</li>
-            <li><strong>332 live Linux desktop GUI apps</strong> (Entry #355) plus <strong>1,090 CLI tools</strong> and <strong>2,474 unique HLE exports (0 duplicates)</strong>, including <code>PaintFE</code>, <code>Koma</code>, <code>Alacritty</code>, <code>Lite-XL</code>, <code>Neovide</code>, <code>WezTerm</code>, <code>Lapce</code>, <code>Rio</code>, <code>Oculante</code>, <code>Ferrite</code>, <code>Envelist</code>, <code>Hikasa</code>, <code>Patina</code>, and <code>RingScan</code>.</li>
-            <li><strong>18 verified real GPUs</strong> across NVIDIA (incl. dual RTX 5080 &amp; RTX 5070 Ti), AMD (RX 6800, RX 9070 XT, RX 6600), and Intel Arc (B580 &amp; B390 handheld), plus <strong>68 merged community PRs</strong>.</li>
-            <li><strong>Reliability, HLSL/Vulkan &amp; fuzzing:</strong> Extreme 4K VRAM fix (<code>5,071 -&gt; 6,735 MiB</code>, <code>0 MiB</code> leaked), barrier coalescing (#329), 235 C ABI audit (#332), <code>ConnectNamedPipe</code> fix (#346), <code>WndProc</code> guard (#341), indexed resource arrays (#359/#361), <code>f16tof32</code> (#356/#360), spaces/overloads/LUTs (#362), and <strong>95,000+ fuzz cases</strong> (0 panics, 0 external crates).</li>
+            <li><strong>Fast 4K DirectX 12 graphics:</strong> Matches native Windows visuals and leads native DX12 at 4K across all five LayerBench presets.</li>
+            <li><strong>Real 3D engines &amp; samples:</strong> Runs Microsoft DX12 samples, Godot 4.8, bgfx demos, SDL3, and wgpu-native without Wine or Proton.</li>
+            <li><strong>Growing Linux app support:</strong> Runs hundreds of unmodified Windows desktop and command-line apps directly on Linux Wayland.</li>
+            <li><strong>All three GPU vendors:</strong> Verified by community testers on NVIDIA, AMD, and Intel Arc across Windows and Linux.</li>
           </ul>
         </article>
 
         <article class="card status-box status-box-gaps">
           <div class="status-box-head">
-            <h2 class="status-box-title">Does not work yet</h2>
-            <span class="pill pill-amber">Phase 2 Gaps</span>
+            <h2 class="status-box-title">Still in progress</h2>
+            <span class="pill pill-amber">Early Alpha</span>
           </div>
           <ul class="status-box-list">
-            <li>Build 4 is still in prep on <code>main</code> (<code>debbf06</code>); Build 3 stays the latest published public alpha download until Build 4 releases.</li>
-            <li>In Entry #331 Heavy RT Off (720p-1440p) and Heavy RT Full (720p), lower-resolution sub-runs dipped when the RTX 4060 Ti stayed in P5 power state during the 5s VRAM texture ramp (Entry #334). At 4K, AnotherLayer leads Native DX12 in every preset.</li>
-            <li>Most everyday Windows desktop apps still do not run yet; 332 unmodified permissive GUI apps render live on Linux Wayland today while broader desktop software hits missing APIs or shader paths.</li>
-            <li>Broader multi-vendor Linux 3D driver sweeps, extra D3D11/media edge cases, and 12-bit/4:2:2/4:4:4/interlaced video profiles remain ahead.</li>
+            <li><strong>Everyday desktop apps:</strong> Most large Windows apps still hit missing system or media features and may crash.</li>
+            <li><strong>Build 4 in preparation:</strong> Build 3 stays the public download until the next batch of fixes is ready to ship.</li>
+            <li><strong>Linux GPU variety:</strong> More testing across AMD and Intel Linux drivers is still ahead.</li>
+            <li><strong>Video &amp; DirectX 11 edges:</strong> Rare video color formats and older DirectX 11 paths are not finished yet.</li>
           </ul>
         </article>
       </section>
@@ -170,19 +176,19 @@
         </div>
       </details>
 
-      <article class="card engine-gallery-card" aria-label="Entries #260-#362 Build 4 prep, 332 Linux GUI apps, Entry #331 4K results, 2,474 HLE exports, and 95,000+ fuzz cases">
+      <article class="card engine-gallery-card" aria-label="Latest Build 4 preparation highlights">
         <div class="status-box-head">
-          <h2 class="status-box-title">Entries #260-#362: 332 Linux GUI Apps, Entry #331 4K Wins, VRAM Fix &amp; 95,000+ Fuzz Cases</h2>
-          <span class="pill pill-pass">68 PRs &middot; 18 GPUs &middot; Rev 3.9</span>
+          <h2 class="status-box-title">Latest highlights: Build 4 in progress</h2>
+          <span class="pill pill-pass">Build 4 Prep</span>
         </div>
 
         <div class="engine-capture-copy">
           <p class="engine-capture-desc">
-            Build 4 prep on <code>main</code> (<code>debbf06</code>) jumped from 21 to <strong>332 live pixel-verified Win64 desktop GUI apps on Linux Wayland</strong> (Entry #355, backed by <strong>1,090 CLI tools</strong> and <strong>2,474 unique <code>PRE_EMIT_HLE_CATALOG</code> exports</strong> with 0 duplicates). In Entry #331, RTX 4060 Ti <code>LayerBench v0.4.1</code> passed <code>102/102</code> checks (<code>0.9996</code> PBR SSIM, exact Native DX12 visual match) and beat Native DX12 at 4K in every preset (Std Off <strong>708.75 FPS / 175.1%</strong>, Std Full <strong>438.86 / 122.2%</strong>, Heavy Off <strong>104.29 / 129.3%</strong>, Heavy Full <strong>75.68 / 105.0%</strong>, Extreme Full <strong>19.67 / 111.2%</strong>). Added the Extreme 4K VRAM headroom fix, barrier coalescing, 235 C ABI struct audit, <code>ConnectNamedPipe</code> spin fix, <code>WndProc</code> non-reentrancy guard, HLSL indexed resource arrays + <code>f16tof32</code> + register spaces/overloads/LUTs, live RTX 4060 Ti + Lavapipe E2E verification, <strong>95,499+ deterministic fuzz cases</strong>, <strong>Launcher v0.1.6-alpha.1</strong>, and <strong>18 verified GPUs</strong>.
+            We are wrapping up a big round of stability, graphics, and Linux desktop improvements before shipping Build 4. Highlights include smoother 4K GPU memory handling, broader shader support, and many more unmodified Windows desktop apps running natively on Linux Wayland.
           </p>
           <details class="tech-disclosure gallery-tech-disclosure">
             <summary>
-              <span>Technical details</span>
+              <span>Technical details for developers</span>
               <span class="disclosure-meta mono">Entries #260-#362 &middot; Rev 3.9</span>
             </summary>
             <div class="disclosure-body">

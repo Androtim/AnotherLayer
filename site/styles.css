@@ -447,9 +447,9 @@ pre code {
 
 .hero h1 {
   margin: 0 0 16px;
-  font-size: clamp(2rem, 3.6vw, 3.1rem);
+  font-size: clamp(2rem, 3.15vw, 2.75rem);
   font-weight: 800;
-  line-height: 1.1;
+  line-height: 1.12;
   letter-spacing: -0.03em;
 }
 
@@ -485,14 +485,26 @@ pre code {
 .hero-facts {
   list-style: none;
   margin: 0;
-  padding: 20px 0 0;
+  padding: 18px 0 0;
   border-top: 1px solid var(--border);
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 20px;
-  font-size: 0.88rem;
+  align-items: center;
+  gap: 8px 18px;
+  font-size: 0.92rem;
   font-weight: 600;
   color: var(--ink-muted);
+}
+
+.hero-facts li + li::before {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  margin-right: 18px;
+  vertical-align: middle;
 }
 
 /* Showcase Frame */
@@ -1050,6 +1062,48 @@ pre code {
   line-height: 1.5;
 }
 
+.res-table-wrap {
+  overflow-x: auto;
+  margin: 6px 0 10px;
+}
+
+.res-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.res-table th,
+.res-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.res-table th {
+  font-weight: 700;
+  color: var(--ink);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.res-table tr:last-child td {
+  border-bottom: none;
+}
+
+.res-table .num {
+  font-family: "JetBrains Mono", monospace;
+}
+
+.bench-method-note {
+  margin: 8px 0 0;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--ink-muted);
+}
+
 /* Hardware Table */
 .table-container {
   background: var(--surface);
@@ -1501,10 +1555,15 @@ pre code {
   }
 
   .hero-facts {
-    flex-direction: column;
-    gap: 8px;
-    padding-top: 18px;
-    font-size: 0.9rem;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    padding-top: 16px;
+    font-size: 0.88rem;
+  }
+
+  .hero-facts li + li::before {
+    margin-right: 14px;
   }
 
   .showcase-frame {
