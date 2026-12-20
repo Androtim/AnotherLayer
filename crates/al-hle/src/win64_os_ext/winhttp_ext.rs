@@ -1433,8 +1433,17 @@ impl WinHttpState {
                 let Some(HandleEntry::Request(req)) = table.entries.get(&h_request) else {
                     return Err((ERROR_INVALID_HANDLE, "request was closed".into()));
                 };
+                // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsendrequest#remarks
+                let upgrade_ready = match &req.state {
+                    RequestState::Open => true,
+                    RequestState::Received(exchange) => {
+                        let response = &exchange.response;
+                        response.status_code != 101 && response.read_pos == response.body.len()
+                    }
+                    _ => false,
+                };
                 if matches!(req.state, RequestState::Exchanging(_))
-                    || (req.metadata.upgrade && !matches!(req.state, RequestState::Open))
+                    || (req.metadata.upgrade && !upgrade_ready)
                 {
                     return Err((
                         ERROR_WINHTTP_INCORRECT_HANDLE_STATE,

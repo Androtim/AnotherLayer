@@ -486,10 +486,11 @@ fn response_limit_error() -> io::Error {
 
 fn parse_http11_response<R: BufRead>(
     reader: &mut R,
-    https_budget: Option<u64>,
+    response_budget: Option<u64>,
     head_request: bool,
 ) -> io::Result<HttpResponseData> {
-    let head_budget = https_budget.map_or(MAX_HEADER_BYTES, |budget| budget.min(MAX_HEADER_BYTES));
+    let head_budget =
+        response_budget.map_or(MAX_HEADER_BYTES, |budget| budget.min(MAX_HEADER_BYTES));
     let mut heads = reader.by_ref().take(head_budget);
     let mut response = loop {
         let head = parse_http11_head(&mut heads)?;
@@ -503,7 +504,7 @@ fn parse_http11_response<R: BufRead>(
         return Ok(response);
     }
 
-    let remaining = https_budget.map(|budget| budget - (head_budget - heads.limit()));
+    let remaining = response_budget.map(|budget| budget - (head_budget - heads.limit()));
     let chunked = response.headers.iter().any(|(name, val)| {
         name.eq_ignore_ascii_case("transfer-encoding")
             && val.to_ascii_lowercase().contains("chunked")
@@ -1068,7 +1069,10 @@ pub(super) fn exchange(
     trust: Option<Tls13TrustStore>,
     cancellation: Option<&UpgradeCancellation>,
 ) -> Result<HttpExchange, (u32, String)> {
-    let https_budget = trust.as_ref().map(|_| MAX_BODY_BYTES as u64);
+    // A refused upgrade can be retried after its entire body has been read.
+    // Reject oversized or incomplete bodies so a truncated buffer cannot permit a retry.
+    let response_budget =
+        (trust.is_some() || request.metadata.upgrade).then_some(MAX_BODY_BYTES as u64);
     let default_port = if trust.is_some() {
         INTERNET_DEFAULT_HTTPS_PORT
     } else {
@@ -1096,9 +1100,12 @@ pub(super) fn exchange(
     transport.write_all(&wire).map_err(map_error)?;
 
     let mut reader = BufReader::new(&transport);
-    let response =
-        parse_http11_response(&mut reader, https_budget, request.metadata.verb == "HEAD")
-            .map_err(map_error)?;
+    let response = parse_http11_response(
+        &mut reader,
+        response_budget,
+        request.metadata.verb == "HEAD",
+    )
+    .map_err(map_error)?;
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
     let switching_framing = response.headers.iter().any(|(name, _)| {

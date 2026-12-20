@@ -1188,14 +1188,52 @@ fn accept_retry_connection(listener: &TcpListener) -> Option<PeerIo> {
     }
 }
 
-#[test]
-fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
+#[derive(Clone, Copy)]
+enum RetryRead {
+    UntilZero,
+    Exact,
+    Empty204,
+}
+
+fn read_http_body(state: &WinHttpState, request: usize, body: &mut [u8]) -> u32 {
+    let mut count = u32::MAX;
+    // SAFETY: Each read has a writable body slice and DWORD output.
+    assert_eq!(
+        unsafe {
+            state.read_data(
+                request,
+                body.as_mut_ptr().cast(),
+                body.len() as u32,
+                &mut count,
+            )
+        },
+        1
+    );
+    count
+}
+
+fn assert_retry_rejected(state: &WinHttpState, request: usize, expected: u32, stage: &str) {
+    let result = send_request(state, request, "X-Attempt: forbidden\r\n");
+    assert_eq!((result, state.last_error()), (0, expected), "{stage}");
+}
+
+fn retry_upgrade_after_response(read: RetryRead) {
+    let empty = matches!(read, RetryRead::Empty204);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let state = WinHttpState::new();
     let (session, connection, request) = client_request(&state, port, false);
     set_upgrade(&state, request);
+    assert_eq!(
+        add_fields(
+            &state,
+            request,
+            "X-Persistent: stays\r\n",
+            WINHTTP_ADDREQ_FLAG_ADD
+        ),
+        1
+    );
     thread::scope(|scope| {
         let server = scope.spawn(|| {
             let mut first =
@@ -1203,11 +1241,16 @@ fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
             let head = first.read_request();
             assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
             assert_eq!(header_values(&head, "X-Attempt"), ["first"]);
+            assert_eq!(header_values(&head, "X-Persistent"), ["stays"]);
+            assert_eq!(header_values(&head, "Sec-WebSocket-Protocol"), ["first"]);
             request_accept(&head);
             let first_key = header_values(&head, "Sec-WebSocket-Key")[0];
-            first.send(
-                b"HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\nConnection: close\r\nContent-Length: 3\r\n\r\nno!",
-            );
+            // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+            first.send(if empty {
+                b"HTTP/1.1 204 No Content\r\nX-Refusal: first\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 403 Forbidden\r\nX-Refusal: first\r\nConnection: close\r\nContent-Length: 3\r\n\r\nno!"
+            });
             first.expect_eof();
             let Some(mut second) = accept_retry_connection(&listener) else {
                 return false;
@@ -1215,40 +1258,70 @@ fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
             let head = second.read_request();
             assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
             assert_eq!(header_values(&head, "X-Attempt"), ["second"]);
+            assert_eq!(header_values(&head, "X-Persistent"), ["stays"]);
+            assert!(header_values(&head, "X-First-Only").is_empty());
+            assert_eq!(header_values(&head, "Sec-WebSocket-Protocol"), ["second"]);
             let accept = request_accept(&head);
             assert_ne!(header_values(&head, "Sec-WebSocket-Key"), [first_key]);
-            let mut response =
-                format!("{}X-Retry: second\r\n\r\n", switching_protocols(&accept)).into_bytes();
+            let mut response = format!(
+                "{}X-Retry: second\r\nSec-WebSocket-Protocol: second\r\n\r\n",
+                switching_protocols(&accept)
+            ).into_bytes();
             response.extend_from_slice(HI);
             second.send(&response);
             second.expect_eof();
             true
         });
 
-        assert_eq!(send_request(&state, request, "X-Attempt: first\r\n"), 1);
+        assert_eq!(
+            send_request(
+                &state,
+                request,
+                "X-Attempt: first\r\nX-First-Only: once\r\nSec-WebSocket-Protocol: first\r\n",
+            ),
+            1
+        );
+        assert_retry_rejected(
+            &state,
+            request,
+            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+            "before ReceiveResponse",
+        );
         assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
-        assert_eq!(query_status(&state, request), 403);
+        assert_eq!(query_status(&state, request), if empty { 204 } else { 403 });
         assert_query_header(&state, request, "X-Refusal", "first");
-        let mut bytes_read = u32::MAX;
         let mut body = [0; 3];
-        // SAFETY: Each read has a writable body buffer and DWORD output.
-        unsafe {
-            assert_eq!(
-                state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes_read),
-                1
-            );
-            assert_eq!(bytes_read, 3);
-            assert_eq!(&body, b"no!");
-            assert_eq!(
-                state.read_data(request, body.as_mut_ptr().cast(), 3, &mut bytes_read),
-                1
-            );
-            assert_eq!(bytes_read, 0);
+        match read {
+            RetryRead::UntilZero => {
+                assert_eq!(read_http_body(&state, request, &mut body), 3);
+                assert_eq!(&body, b"no!");
+                assert_eq!(read_http_body(&state, request, &mut body), 0);
+            }
+            RetryRead::Exact => {
+                assert_eq!(read_http_body(&state, request, &mut body[..1]), 1);
+                assert_retry_rejected(
+                    &state,
+                    request,
+                    ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                    "partial body",
+                );
+                assert_eq!(read_http_body(&state, request, &mut body[1..]), 2);
+                assert_eq!(&body, b"no!");
+            }
+            RetryRead::Empty204 => {}
         }
 
-        let retry = send_request(&state, request, "X-Attempt: second\r\n");
+        let retry = send_request(
+            &state,
+            request,
+            "X-Attempt: second\r\nSec-WebSocket-Protocol: second\r\n",
+        );
         let retry_error = state.last_error();
         if retry == 1 {
+            assert_eq!(
+                query_header(&state, request, WINHTTP_QUERY_STATUS_CODE, None),
+                None
+            );
             assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
             assert_eq!(query_status(&state, request), 101);
             assert_query_header(&state, request, "X-Retry", "second");
@@ -1276,6 +1349,141 @@ fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
             "retry results are (SendRequest, LastError, second request seen by peer)"
         );
     });
+}
+
+#[test]
+fn winhttp_aeg_f2_retries_same_request_after_draining_403() {
+    retry_upgrade_after_response(RetryRead::UntilZero);
+}
+
+#[test]
+fn winhttp_aeg_f2_retries_after_exact_read_or_bodyless_204() {
+    for read in [RetryRead::Exact, RetryRead::Empty204] {
+        retry_upgrade_after_response(read);
+    }
+}
+
+#[test]
+fn winhttp_aeg_f2_rejects_retry_while_exchange_is_active() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let state = WinHttpState::new();
+    let (session, connection, request) =
+        client_request(&state, listener.local_addr().unwrap().port(), false);
+    set_upgrade(&state, request);
+    let (observed, get_seen) = mpsc::channel();
+    let (resume, wait_for_client) = mpsc::channel();
+    thread::scope(|scope| {
+        let listener = &listener;
+        let peer = scope.spawn(move || {
+            let mut io = accept_retry_connection(listener).unwrap();
+            let head = io.read_request();
+            assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+            request_accept(&head);
+            observed.send(()).unwrap();
+            wait_for_client.recv_timeout(SERVER_TIMEOUT).unwrap();
+            io.send(b"HTTP/1.1 204 No Content\r\n\r\n");
+            io.expect_eof();
+        });
+        let send = scope.spawn(|| send_request(&state, request, ""));
+        get_seen.recv_timeout(SERVER_TIMEOUT).unwrap();
+        assert_retry_rejected(
+            &state,
+            request,
+            ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+            "while exchanging",
+        );
+        resume.send(()).unwrap();
+        assert_eq!(send.join().unwrap(), 1);
+        assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+        assert_eq!(query_status(&state, request), 204);
+        peer.join().unwrap();
+    });
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+}
+
+#[test]
+fn winhttp_aeg_f2_rejects_retry_after_any_101_or_close() {
+    for valid in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = WinHttpState::new();
+        let (session, connection, request) =
+            client_request(&state, listener.local_addr().unwrap().port(), false);
+        set_upgrade(&state, request);
+        thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let mut io = accept_retry_connection(&listener).unwrap();
+                let head = io.read_request();
+                assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+                let accept = request_accept(&head);
+                let accept = if valid { &accept } else { "wrong-accept" };
+                io.send(format!("{}\r\n", switching_protocols(accept)).as_bytes());
+                io.expect_eof();
+            });
+            assert_eq!(send_request(&state, request, ""), 1);
+            assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+            assert_eq!(query_status(&state, request), 101);
+            assert_retry_rejected(
+                &state,
+                request,
+                ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                "after 101",
+            );
+            let upgrade = state.take_upgrade(request);
+            if valid {
+                let transport = upgrade.unwrap();
+                assert_eq!(
+                    state.take_upgrade(request).err(),
+                    Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+                );
+                assert_retry_rejected(
+                    &state,
+                    request,
+                    ERROR_WINHTTP_INCORRECT_HANDLE_STATE,
+                    "after taking upgrade",
+                );
+                drop(transport);
+            } else {
+                assert_eq!(upgrade.err(), Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE));
+            }
+            assert_eq!(state.close_handle(request), 1);
+            assert_retry_rejected(&state, request, ERROR_INVALID_HANDLE, "after close");
+            peer.join().unwrap();
+        });
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        for handle in [connection, session] {
+            assert_eq!(state.close_handle(handle), 1);
+        }
+    }
+}
+
+#[test]
+fn winhttp_aeg_f2_refused_ws_upgrade_requires_a_complete_bounded_body() {
+    let peer = Peer::start(None, |mut io| {
+        let head = io.read_request();
+        assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+        request_accept(&head);
+        // Declare one byte above the 64 MiB response cap and wait for rejection.
+        io.send(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 67108865\r\n\r\n");
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    set_upgrade(&state, request);
+    let send = send_request(&state, request, "");
+    let error = state.last_error();
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 0);
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
+    assert_eq!((send, error), (0, ERROR_WINHTTP_CANNOT_CONNECT));
 }
 
 #[test]
