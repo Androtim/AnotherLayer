@@ -253,6 +253,9 @@ impl D3d12VkExecutor {
             pipeline_cache,
             depth_bounds_supported: vk_dev.supports_depth_bounds(),
             dual_src_blend_supported: vk_dev.supports_dual_src_blend(),
+            independent_blend_supported: vk_dev.supports_independent_blend(),
+            dynamic_viewport_count_supported: fns.cmd_set_viewport_with_count.is_some()
+                && fns.cmd_set_scissor_with_count.is_some(),
             fragment_shading_rate_supported: vk_dev.supports_fragment_shading_rate(),
             max_tessellation_patch_size: vk_dev.max_tessellation_patch_size(),
             conservative_raster_supported: vk_dev.supports_conservative_rasterization(),

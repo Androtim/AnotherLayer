@@ -1209,8 +1209,17 @@ impl D3d12VkExecutor {
 
         let mut last_gfx_pipe: VkPipeline = VK_NULL_HANDLE;
         let mut last_cmp_pipe: VkPipeline = VK_NULL_HANDLE;
-        let mut last_vp: Option<[u32; 6]> = None;
-        let mut last_sc: Option<[i32; 4]> = None;
+        let mut last_vps: Vec<[u32; 6]> = Vec::with_capacity(16);
+        let mut last_scs: Vec<[i32; 4]> = Vec::with_capacity(16);
+        let mut vk_vps_scratch: Vec<VkViewport> = Vec::with_capacity(16);
+        let mut vk_scs_scratch: Vec<VkRect2D> = Vec::with_capacity(16);
+        let mut vp_keys_scratch: Vec<[u32; 6]> = Vec::with_capacity(16);
+        let mut sc_keys_scratch: Vec<[i32; 4]> = Vec::with_capacity(16);
+        let max_active_viewports: usize = if self.vk_dev.supports_multi_viewport() {
+            (self.vk_dev.max_viewports() as usize).clamp(1, 16)
+        } else {
+            1
+        };
         let mut last_blend: Option<[u32; 4]> = None;
         let mut last_stencil_ref: Option<u32> = None;
         let mut last_fsr: Option<(u32, u32, [u32; 2])> = None;
@@ -3994,37 +4003,23 @@ impl D3d12VkExecutor {
                         prof.counters.cpu_pso_lookup_ns += t.elapsed().as_nanos() as u64;
                     }
 
-                    let vp = cur_viewports.first().copied().unwrap_or([
-                        0.0,
-                        0.0,
-                        area_w as f32,
-                        area_h as f32,
-                        0.0,
-                        1.0,
-                    ]);
-                    // Negative viewport height aligns Vulkan screen Y (+Y down) with D3D12 clip-space (+Y up).
-                    let vk_vp = VkViewport {
-                        x: vp[0],
-                        y: vp[1] + vp[3].max(1.0),
-                        width: vp[2].max(1.0),
-                        height: -vp[3].max(1.0),
-                        min_depth: vp[4],
-                        max_depth: vp[5],
-                    };
-                    let sc = cur_scissors.first().copied().unwrap_or([
-                        0,
-                        0,
-                        area_w as i32,
-                        area_h as i32,
-                    ]);
-                    let sx = sc[0].clamp(0, area_w as i32);
-                    let sy = sc[1].clamp(0, area_h as i32);
-                    let sw = (sc[2].saturating_sub(sx)).clamp(0, (area_w as i32) - sx) as u32;
-                    let sh = (sc[3].saturating_sub(sy)).clamp(0, (area_h as i32) - sy) as u32;
-                    let vk_sc = VkRect2D {
-                        offset: [sx, sy],
-                        extent: [sw, sh],
-                    };
+                    let with_count_fns = self
+                        .fns
+                        .cmd_set_viewport_with_count
+                        .zip(self.fns.cmd_set_scissor_with_count);
+                    let use_with_count = with_count_fns.is_some();
+                    fill_multi_viewports_and_scissors(
+                        &cur_viewports,
+                        &cur_scissors,
+                        area_w,
+                        area_h,
+                        max_active_viewports,
+                        use_with_count,
+                        &mut vk_vps_scratch,
+                        &mut vk_scs_scratch,
+                        &mut vp_keys_scratch,
+                        &mut sc_keys_scratch,
+                    );
 
                     unsafe {
                         let d = self.vk_dev.device_fns();
@@ -4038,39 +4033,43 @@ impl D3d12VkExecutor {
                             last_gfx_pipe = pipe;
                             (d.cmd_bind_pipeline)(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
                         }
-                        let vp_key = [
-                            vk_vp.x.to_bits(),
-                            vk_vp.y.to_bits(),
-                            vk_vp.width.to_bits(),
-                            vk_vp.height.to_bits(),
-                            vk_vp.min_depth.to_bits(),
-                            vk_vp.max_depth.to_bits(),
-                        ];
                         if let Some(prof) = self.profiler.as_mut() {
                             prof.counters.bind_viewport += 1;
-                            if last_vp == Some(vp_key) {
+                            if last_vps == vp_keys_scratch {
                                 prof.counters.bind_viewport_skipped += 1;
                             }
                         }
-                        if last_vp != Some(vp_key) {
-                            last_vp = Some(vp_key);
-                            (d.cmd_set_viewport)(vk_cmd, 0, 1, &vk_vp);
+                        if last_vps != vp_keys_scratch {
+                            last_vps.clear();
+                            last_vps.extend_from_slice(&vp_keys_scratch);
+                            if let Some((set_vp_wc, _)) = with_count_fns {
+                                (set_vp_wc)(
+                                    vk_cmd,
+                                    vk_vps_scratch.len() as u32,
+                                    vk_vps_scratch.as_ptr(),
+                                );
+                            } else {
+                                (d.cmd_set_viewport)(vk_cmd, 0, 1, vk_vps_scratch.as_ptr());
+                            }
                         }
-                        let sc_key = [
-                            vk_sc.offset[0],
-                            vk_sc.offset[1],
-                            vk_sc.extent[0] as i32,
-                            vk_sc.extent[1] as i32,
-                        ];
                         if let Some(prof) = self.profiler.as_mut() {
                             prof.counters.bind_scissor += 1;
-                            if last_sc == Some(sc_key) {
+                            if last_scs == sc_keys_scratch {
                                 prof.counters.bind_scissor_skipped += 1;
                             }
                         }
-                        if last_sc != Some(sc_key) {
-                            last_sc = Some(sc_key);
-                            (d.cmd_set_scissor)(vk_cmd, 0, 1, &vk_sc);
+                        if last_scs != sc_keys_scratch {
+                            last_scs.clear();
+                            last_scs.extend_from_slice(&sc_keys_scratch);
+                            if let Some((_, set_sc_wc)) = with_count_fns {
+                                (set_sc_wc)(
+                                    vk_cmd,
+                                    vk_scs_scratch.len() as u32,
+                                    vk_scs_scratch.as_ptr(),
+                                );
+                            } else {
+                                (d.cmd_set_scissor)(vk_cmd, 0, 1, vk_scs_scratch.as_ptr());
+                            }
                         }
                         let blend_key = cur_blend_factor.map(f32::to_bits);
                         if last_blend != Some(blend_key) {
@@ -5551,9 +5550,181 @@ pub(super) fn attachmentless_render_area(
     (w.max(1), h.max(1))
 }
 
+/// Converts D3D12 dynamic viewport and scissor arrays into Vulkan equivalents, enforcing
+/// `viewportCount == scissorCount` for `VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT` /
+/// `SCISSOR_WITH_COUNT` (up to `max_viewports`, clamped to `1..=16`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fill_multi_viewports_and_scissors(
+    cur_viewports: &[[f32; 6]],
+    cur_scissors: &[[i32; 4]],
+    area_w: u32,
+    area_h: u32,
+    max_viewports: usize,
+    use_with_count: bool,
+    out_vps: &mut Vec<VkViewport>,
+    out_scs: &mut Vec<VkRect2D>,
+    out_vp_keys: &mut Vec<[u32; 6]>,
+    out_sc_keys: &mut Vec<[i32; 4]>,
+) {
+    out_vps.clear();
+    out_scs.clear();
+    out_vp_keys.clear();
+    out_sc_keys.clear();
+
+    let cap = if use_with_count {
+        max_viewports.clamp(1, 16)
+    } else {
+        1
+    };
+
+    if cur_viewports.is_empty() {
+        out_vps.push(VkViewport {
+            x: 0.0,
+            // Negative viewport height aligns Vulkan screen Y (+Y down) with D3D12 clip-space (+Y up).
+            y: (area_h as f32).max(1.0),
+            width: (area_w as f32).max(1.0),
+            height: -(area_h as f32).max(1.0),
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+    } else {
+        for &vp in cur_viewports.iter().take(cap) {
+            let h = vp[3].max(1.0);
+            out_vps.push(VkViewport {
+                x: vp[0],
+                y: vp[1] + h,
+                width: vp[2].max(1.0),
+                height: -h,
+                min_depth: vp[4],
+                max_depth: vp[5],
+            });
+        }
+    }
+
+    let max_x = area_w as i32;
+    let max_y = area_h as i32;
+    if cur_scissors.is_empty() {
+        out_scs.push(VkRect2D {
+            offset: [0, 0],
+            extent: [area_w, area_h],
+        });
+    } else {
+        for &sc in cur_scissors.iter().take(cap) {
+            let sx = sc[0].clamp(0, max_x);
+            let sy = sc[1].clamp(0, max_y);
+            let sw = sc[2].saturating_sub(sx).clamp(0, max_x - sx) as u32;
+            let sh = sc[3].saturating_sub(sy).clamp(0, max_y - sy) as u32;
+            out_scs.push(VkRect2D {
+                offset: [sx, sy],
+                extent: [sw, sh],
+            });
+        }
+    }
+
+    if use_with_count {
+        let target_count = out_vps.len().max(out_scs.len()).clamp(1, cap);
+        if let Some(&last_vp) = out_vps.last() {
+            while out_vps.len() < target_count {
+                out_vps.push(last_vp);
+            }
+        }
+        if let Some(&last_sc) = out_scs.last() {
+            while out_scs.len() < target_count {
+                out_scs.push(last_sc);
+            }
+        }
+    }
+
+    for vk_vp in out_vps.iter() {
+        out_vp_keys.push([
+            vk_vp.x.to_bits(),
+            vk_vp.y.to_bits(),
+            vk_vp.width.to_bits(),
+            vk_vp.height.to_bits(),
+            vk_vp.min_depth.to_bits(),
+            vk_vp.max_depth.to_bits(),
+        ]);
+    }
+    for vk_sc in out_scs.iter() {
+        out_sc_keys.push([
+            vk_sc.offset[0],
+            vk_sc.offset[1],
+            vk_sc.extent[0] as i32,
+            vk_sc.extent[1] as i32,
+        ]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_multi_viewports_and_scissors_preserves_and_matches_counts() {
+        let mut vps = Vec::new();
+        let mut scs = Vec::new();
+        let mut vp_keys = Vec::new();
+        let mut sc_keys = Vec::new();
+        fill_multi_viewports_and_scissors(
+            &[
+                [0.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+                [8.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+            ],
+            &[[0, 0, 8, 4]],
+            16,
+            8,
+            16,
+            true,
+            &mut vps,
+            &mut scs,
+            &mut vp_keys,
+            &mut sc_keys,
+        );
+        assert_eq!(vps.len(), 2);
+        assert_eq!(scs.len(), 2);
+        assert_eq!(vps[1].x, 8.0);
+        assert_eq!(vps[1].height, -8.0);
+        assert_eq!(scs[0].extent, [8, 4]);
+        assert_eq!(scs[1].extent, [8, 4]);
+
+        // Fallback mode clamps to 1.
+        fill_multi_viewports_and_scissors(
+            &[
+                [0.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+                [8.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+            ],
+            &[[0, 0, 8, 4], [8, 4, 16, 8]],
+            16,
+            8,
+            16,
+            false,
+            &mut vps,
+            &mut scs,
+            &mut vp_keys,
+            &mut sc_keys,
+        );
+        assert_eq!(vps.len(), 1);
+        assert_eq!(scs.len(), 1);
+
+        // Caps at 16 viewports even when device reports more.
+        let twenty: Vec<[f32; 6]> = (0..20)
+            .map(|i| [i as f32, 0.0, 4.0, 4.0, 0.0, 1.0])
+            .collect();
+        fill_multi_viewports_and_scissors(
+            &twenty,
+            &[],
+            64,
+            16,
+            32,
+            true,
+            &mut vps,
+            &mut scs,
+            &mut vp_keys,
+            &mut sc_keys,
+        );
+        assert_eq!(vps.len(), 16);
+        assert_eq!(scs.len(), 16);
+    }
 
     #[test]
     fn attachmentless_render_area_uses_viewport_and_scissor_bounds() {

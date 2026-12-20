@@ -5,9 +5,9 @@ use crate::vulkan::{
     device_proc, VkBuffer, VkClearValue, VkCommandBuffer, VkDevice, VkDeviceMemory, VkDeviceSize,
     VkExtent2D, VkFence, VkFlags, VkImage, VkImageSubresourceLayers, VkImageSubresourceRange,
     VkImageView, VkPipeline, VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkQueue, VkRect2D,
-    VkResult, VkSemaphore, VulkanDevice, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
-    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
-    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    VkResult, VkSemaphore, VkViewport, VulkanDevice, VK_FORMAT_D32_SFLOAT,
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
+    VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 };
 use al_core::AlError;
 use std::ffi::c_void;
@@ -630,6 +630,10 @@ pub(super) type FnCmdSetFragmentShadingRateKHR =
 pub(super) type FnCmdSetBlendConstants = unsafe extern "system" fn(VkCommandBuffer, *const f32);
 pub(super) type FnCmdSetDepthBounds = unsafe extern "system" fn(VkCommandBuffer, f32, f32);
 pub(super) type FnCmdSetStencilReference = unsafe extern "system" fn(VkCommandBuffer, u32, u32);
+pub(super) type FnCmdSetViewportWithCount =
+    unsafe extern "system" fn(VkCommandBuffer, u32, *const VkViewport);
+pub(super) type FnCmdSetScissorWithCount =
+    unsafe extern "system" fn(VkCommandBuffer, u32, *const VkRect2D);
 pub(super) type FnGetImageSparseMemoryRequirements =
     unsafe extern "system" fn(VkDevice, VkImage, *mut u32, *mut VkSparseImageMemoryRequirements);
 pub(super) type FnQueueBindSparse =
@@ -693,6 +697,8 @@ pub(super) struct D3d12VkFns {
     pub cmd_set_blend_constants: FnCmdSetBlendConstants,
     pub cmd_set_depth_bounds: Option<FnCmdSetDepthBounds>,
     pub cmd_set_stencil_reference: FnCmdSetStencilReference,
+    pub cmd_set_viewport_with_count: Option<FnCmdSetViewportWithCount>,
+    pub cmd_set_scissor_with_count: Option<FnCmdSetScissorWithCount>,
     pub get_image_sparse_memory_requirements: Option<FnGetImageSparseMemoryRequirements>,
     pub queue_bind_sparse: Option<FnQueueBindSparse>,
 }
@@ -799,6 +805,26 @@ impl D3d12VkFns {
                 None
             },
             cmd_set_stencil_reference: device_proc(gdpa, dev, b"vkCmdSetStencilReference\0")?,
+            cmd_set_viewport_with_count: {
+                let info = vk_dev.adapter_info();
+                if info.api_version_major > 1
+                    || (info.api_version_major == 1 && info.api_version_minor >= 3)
+                {
+                    device_proc(gdpa, dev, b"vkCmdSetViewportWithCount\0").ok()
+                } else {
+                    None
+                }
+            },
+            cmd_set_scissor_with_count: {
+                let info = vk_dev.adapter_info();
+                if info.api_version_major > 1
+                    || (info.api_version_major == 1 && info.api_version_minor >= 3)
+                {
+                    device_proc(gdpa, dev, b"vkCmdSetScissorWithCount\0").ok()
+                } else {
+                    None
+                }
+            },
             get_image_sparse_memory_requirements: if vk_dev.supports_sparse_binding() {
                 device_proc(gdpa, dev, b"vkGetImageSparseMemoryRequirements\0").ok()
             } else {

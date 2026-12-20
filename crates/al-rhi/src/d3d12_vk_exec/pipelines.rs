@@ -35,9 +35,10 @@ use crate::vulkan::{
     VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
     VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
     VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR,
-    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
-    VK_NULL_HANDLE, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, VK_SAMPLE_COUNT_1_BIT,
-    VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+    VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+    VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
+    VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_NULL_HANDLE, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
+    VK_SAMPLE_COUNT_1_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
     VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, VK_SHADER_STAGE_VERTEX_BIT,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO_VAL,
@@ -128,6 +129,8 @@ pub(super) struct ExecGfxPsoCompiler {
     pub pipeline_cache: VkPipelineCache,
     pub depth_bounds_supported: bool,
     pub dual_src_blend_supported: bool,
+    pub independent_blend_supported: bool,
+    pub dynamic_viewport_count_supported: bool,
     pub fragment_shading_rate_supported: bool,
     pub max_tessellation_patch_size: u32,
     pub conservative_raster_supported: bool,
@@ -150,6 +153,8 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.pipeline_cache,
             self.depth_bounds_supported,
             self.dual_src_blend_supported,
+            self.independent_blend_supported,
+            self.dynamic_viewport_count_supported,
             self.fragment_shading_rate_supported,
             self.max_tessellation_patch_size,
             self.conservative_raster_supported,
@@ -426,6 +431,8 @@ fn compile_graphics_pipeline_raw(
     pipeline_cache: VkPipelineCache,
     depth_bounds_supported: bool,
     dual_src_blend_supported: bool,
+    independent_blend_supported: bool,
+    dynamic_viewport_count_supported: bool,
     fragment_shading_rate_supported: bool,
     max_tessellation_patch_size: u32,
     conservative_raster_supported: bool,
@@ -510,9 +517,9 @@ fn compile_graphics_pipeline_raw(
         s_type: VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
         flags: 0,
-        viewport_count: 1,
+        viewport_count: u32::from(!dynamic_viewport_count_supported),
         p_viewports: ptr::null(),
-        scissor_count: 1,
+        scissor_count: u32::from(!dynamic_viewport_count_supported),
         p_scissors: ptr::null(),
     };
     let cons_ci = (conservative_raster_supported
@@ -594,7 +601,11 @@ fn compile_graphics_pipeline_raw(
 
     let mut blend_atts = Vec::with_capacity(rt_formats.len());
     for i in 0..rt_formats.len() {
-        let slot = i.min(7);
+        let slot = if independent_blend_supported {
+            i.min(7)
+        } else {
+            0
+        };
         let wm = u32::from(spec.write_mask[slot] & 0xF);
         blend_atts.push(VkPipelineColorBlendAttachmentState {
             blend_enable: u32::from(spec.blend_enable[slot]),
@@ -634,8 +645,13 @@ fn compile_graphics_pipeline_raw(
         blend_constants: [0.0; 4],
     };
     let mut dyn_states = Vec::with_capacity(6);
-    dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
-    dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
+    if dynamic_viewport_count_supported {
+        dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT);
+        dyn_states.push(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT);
+    } else {
+        dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT);
+        dyn_states.push(VK_DYNAMIC_STATE_SCISSOR);
+    }
     dyn_states.push(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
     dyn_states.push(VK_DYNAMIC_STATE_STENCIL_REFERENCE);
     if fragment_shading_rate_supported {
@@ -1354,6 +1370,9 @@ impl D3d12VkExecutor {
                     self.pipeline_cache,
                     self.vk_dev.supports_depth_bounds(),
                     self.vk_dev.supports_dual_src_blend(),
+                    self.vk_dev.supports_independent_blend(),
+                    self.fns.cmd_set_viewport_with_count.is_some()
+                        && self.fns.cmd_set_scissor_with_count.is_some(),
                     self.vk_dev.supports_fragment_shading_rate(),
                     self.vk_dev.max_tessellation_patch_size(),
                     self.vk_dev.supports_conservative_rasterization(),
@@ -1381,6 +1400,9 @@ impl D3d12VkExecutor {
                 self.pipeline_cache,
                 self.vk_dev.supports_depth_bounds(),
                 self.vk_dev.supports_dual_src_blend(),
+                self.vk_dev.supports_independent_blend(),
+                self.fns.cmd_set_viewport_with_count.is_some()
+                    && self.fns.cmd_set_scissor_with_count.is_some(),
                 self.vk_dev.supports_fragment_shading_rate(),
                 self.vk_dev.max_tessellation_patch_size(),
                 self.vk_dev.supports_conservative_rasterization(),

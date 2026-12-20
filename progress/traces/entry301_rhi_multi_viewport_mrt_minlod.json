@@ -1,0 +1,76 @@
+{
+  "entry": 301,
+  "milestone": "M11",
+  "branch": "entry301-rhi-multi-viewport-mrt-minlod",
+  "base_commit": "206a870",
+  "scope": [
+    "crates/al-rhi/src/vulkan.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/ffi.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/pipelines.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/mod.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/submit.rs",
+    "crates/al-rhi/src/d3d12_vk_exec/descriptors.rs",
+    "crates/al-rhi/tests/multi_viewport_mrt_minlod_lavapipe_e2e.rs",
+    "progress/traces/entry301_rhi_multi_viewport_mrt_minlod.json"
+  ],
+  "changes": {
+    "multi_viewport_multi_scissor": {
+      "vulkan_feature": "multiViewport (index 18)",
+      "dynamic_states": [
+        "VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT",
+        "VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT"
+      ],
+      "details": "Enabled multiViewport in CORE_D3D12_FEATURE_INDICES and extracted maxViewports from VkPhysicalDevicePropertiesHeader with compile-time offset verification. Loaded vkCmdSetViewportWithCount and vkCmdSetScissorWithCount on Vulkan 1.3+ devices, switched graphics PSO creation to viewport/scissor dynamic count mode with clean fallback, and updated submit.rs with fill_multi_viewports_and_scissors to emit all active viewports and scissors (up to min(maxViewports, 16)), enforcing matching counts and caching full arrays in reusable scratch buffers."
+    },
+    "independent_mrt_blend": {
+      "vulkan_feature": "independentBlend (index 3)",
+      "details": "Tracked independent_blend_enabled on VulkanDevice and passed it into compile_graphics_pipeline_raw and ExecGfxPsoCompiler so per-RT blendEnable, blend factors, blend ops, and colorWriteMask are preserved across all active color targets when supported (and safely mirrored from slot 0 if unsupported)."
+    },
+    "srv_mip_range_and_sampler_lod_aniso": {
+      "vulkan_feature": "samplerAnisotropy (index 19)",
+      "details": "Extracted maxSamplerAnisotropy and maxSamplerLodBias from VkPhysicalDevicePropertiesHeader and tracked sampler_anisotropy_enabled on VulkanDevice. Added sanitize_sampler_lod_and_aniso in descriptors.rs to clamp minLod, maxLod, mipLodBias, and maxAnisotropy against device limits, sanitize NaN/Inf/negative values and -0.0, disable anisotropy if unsupported, and normalize SamplerKey so equivalent clamped descriptors reuse the same VkSampler handle."
+    }
+  },
+  "lavapipe_e2e": {
+    "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+    "headless_ci_safe": true,
+    "runtime_limits": {
+      "max_viewports": 16,
+      "sampler_anisotropy": true,
+      "max_sampler_anisotropy": 16.0,
+      "max_sampler_lod_bias": 16.0
+    },
+    "tests": [
+      {
+        "suite": "multi_viewport_mrt_minlod_lavapipe_e2e",
+        "name": "multi_viewport_multi_scissor_gs_renders_distinct_colors_on_lavapipe",
+        "result": "pass"
+      },
+      {
+        "suite": "multi_viewport_mrt_minlod_lavapipe_e2e",
+        "name": "mrt_independent_blend_and_write_masks_4_targets_on_lavapipe",
+        "result": "pass",
+        "readback": {
+          "rt0_opaque": [51, 102, 153, 204],
+          "rt1_alpha_blend": [128, 127, 0, 128],
+          "rt2_additive_rb_mask": [192, 51, 192, 204],
+          "rt3_rev_sub_factor_rgb_mask": [26, 90, 128, 153]
+        }
+      },
+      {
+        "suite": "multi_viewport_mrt_minlod_lavapipe_e2e",
+        "name": "srv_mip_range_and_sampler_minlod_bias_aniso_on_lavapipe",
+        "result": "pass",
+        "cases_verified": 8
+      }
+    ]
+  },
+  "verification": {
+    "rustfmt_check": "pass",
+    "wsl_clippy_all_targets_deny_warnings": "pass",
+    "wsl_al_rhi_tests_total_passed": 368,
+    "wsl_al_rhi_tests_failed": 0,
+    "wsl_entry301_e2e_passed": 3,
+    "wsl_entry301_unit_tests_added": 2
+  }
+}

@@ -273,6 +273,8 @@ pub(crate) const VK_DYNAMIC_STATE_DEPTH_BOUNDS: u32 = 5;
 pub(crate) const VK_DYNAMIC_STATE_STENCIL_REFERENCE: u32 = 8;
 pub(crate) const VK_STENCIL_FACE_FRONT_AND_BACK: u32 = 0x0000_0003;
 pub(crate) const VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR: u32 = 1_000_226_000;
+pub(crate) const VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: u32 = 1_000_267_000;
+pub(crate) const VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: u32 = 1_000_267_001;
 pub(crate) const VK_STRUCTURE_TYPE_BIND_SPARSE_INFO: u32 = 7;
 pub(crate) const VK_BUFFER_CREATE_SPARSE_BINDING_BIT: VkFlags = 0x0000_0001;
 pub(crate) const VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT: VkFlags = 0x0000_0002;
@@ -369,9 +371,13 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
     max_compute_work_group_count: [u32; 3],
     max_compute_work_group_invocations: u32,
     max_compute_work_group_size: [u32; 3],
-    // Offset 248..304 inside VkPhysicalDeviceLimits:
-    // 13x u32/f32 (52 B) + 4-byte align pad before size_t (56 B total = 14 u32s).
-    _limits_after_wg: [u32; 14],
+    // Offset 248..268 inside VkPhysicalDeviceLimits: 5x u32 (20 B).
+    _limits_after_wg_before_sampler: [u32; 5],
+    max_sampler_lod_bias: f32,
+    max_sampler_anisotropy: f32,
+    max_viewports: u32,
+    // Offset 280..304 inside VkPhysicalDeviceLimits: 5x u32/f32 + 4-byte align pad (24 B).
+    _limits_after_viewports: [u32; 6],
     min_memory_map_alignment: usize,
     min_texel_buffer_offset_alignment: u64,
     min_uniform_buffer_offset_alignment: u64,
@@ -403,6 +409,11 @@ const _: () = assert!(
         max_compute_work_group_count
     ) == 516
 );
+const _: () =
+    assert!(std::mem::offset_of!(VkPhysicalDevicePropertiesHeader, max_sampler_lod_bias) == 564);
+const _: () =
+    assert!(std::mem::offset_of!(VkPhysicalDevicePropertiesHeader, max_sampler_anisotropy) == 568);
+const _: () = assert!(std::mem::offset_of!(VkPhysicalDevicePropertiesHeader, max_viewports) == 572);
 const _: () = assert!(
     std::mem::offset_of!(
         VkPhysicalDevicePropertiesHeader,
@@ -1074,6 +1085,7 @@ pub(crate) struct VkPipelineInputAssemblyStateCreateInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct VkViewport {
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -1084,6 +1096,7 @@ pub(crate) struct VkViewport {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct VkRect2D {
     pub(crate) offset: [i32; 2],
     pub(crate) extent: [u32; 2],
@@ -1694,6 +1707,9 @@ pub struct VulkanAdapterInfo {
     pub conditional_rendering: bool,
     pub tessellation_shader: bool,
     pub max_tessellation_patch_size: u32,
+    pub max_viewports: u32,
+    pub max_sampler_anisotropy_bits: u32,
+    pub max_sampler_lod_bias_bits: u32,
     pub fragment_shading_rate_primitive: bool,
     pub fragment_shading_rate_attachment: bool,
     pub fragment_shading_rate_non_trivial_combiner_ops: bool,
@@ -2086,6 +2102,9 @@ pub(crate) fn inspect_physical_device(
     } else {
         0
     };
+    let max_viewports = props2.properties.max_viewports.max(1);
+    let max_sampler_anisotropy_bits = props2.properties.max_sampler_anisotropy.to_bits();
+    let max_sampler_lod_bias_bits = props2.properties.max_sampler_lod_bias.to_bits();
     let fragment_shading_rate = has_ext("VK_KHR_fragment_shading_rate")
         && fsr_feats.pipeline_fragment_shading_rate == VK_TRUE;
     let fragment_shading_rate_primitive =
@@ -2310,6 +2329,9 @@ pub(crate) fn inspect_physical_device(
         conditional_rendering,
         tessellation_shader,
         max_tessellation_patch_size,
+        max_viewports,
+        max_sampler_anisotropy_bits,
+        max_sampler_lod_bias_bits,
         fragment_shading_rate_primitive,
         fragment_shading_rate_attachment,
         fragment_shading_rate_non_trivial_combiner_ops,
@@ -2519,8 +2541,11 @@ pub struct VulkanDevice {
     adapter_info: VulkanAdapterInfo,
     caps: RhiCapabilities,
     dynamic_rendering_enabled: bool,
+    independent_blend_enabled: bool,
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
+    multi_viewport_enabled: bool,
+    sampler_anisotropy_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
@@ -2611,8 +2636,11 @@ struct InitializedDevice {
     command_pool: VkCommandPool,
     compute_command_pool: VkCommandPool,
     swapchain_extension_enabled: bool,
+    independent_blend_enabled: bool,
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
+    multi_viewport_enabled: bool,
+    sampler_anisotropy_enabled: bool,
     occlusion_query_precise_enabled: bool,
     pipeline_statistics_query_enabled: bool,
     storage_buffer_update_after_bind_enabled: bool,
@@ -2769,8 +2797,11 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            independent_blend_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
+            multi_viewport_enabled,
+            sampler_anisotropy_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -2848,8 +2879,11 @@ impl VulkanDevice {
             adapter_info,
             caps,
             dynamic_rendering_enabled: dynamic_rendering,
+            independent_blend_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
+            multi_viewport_enabled,
+            sampler_anisotropy_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -3140,6 +3174,7 @@ impl VulkanDevice {
             12, // depthBiasClamp
             13, // fillModeNonSolid
             14, // depthBounds
+            18, // multiViewport
             19, // samplerAnisotropy
             22, // textureCompressionBC
             23, // occlusionQueryPrecise (VUID-vkCmdBeginQuery-queryType-00800)
@@ -3164,8 +3199,11 @@ impl VulkanDevice {
         for &idx in CORE_D3D12_FEATURE_INDICES {
             feats2_enable.features.features[idx] = feats2_avail.features.features[idx];
         }
+        let independent_blend_enabled = feats2_enable.features.features[3] != 0;
         let geometry_shader_enabled = feats2_enable.features.features[4] != 0;
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
+        let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
+        let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
         let occlusion_query_precise_enabled = feats2_enable.features.features[23] != 0;
         let pipeline_statistics_query_enabled = feats2_enable.features.features[24] != 0;
         let storage_buffer_update_after_bind_enabled =
@@ -3292,8 +3330,11 @@ impl VulkanDevice {
             command_pool,
             compute_command_pool,
             swapchain_extension_enabled,
+            independent_blend_enabled,
             geometry_shader_enabled,
             dual_src_blend_enabled,
+            multi_viewport_enabled,
+            sampler_anisotropy_enabled,
             occlusion_query_precise_enabled,
             pipeline_statistics_query_enabled,
             storage_buffer_update_after_bind_enabled,
@@ -3530,6 +3571,11 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_independent_blend(&self) -> bool {
+        self.independent_blend_enabled
+    }
+
+    #[must_use]
     pub const fn supports_geometry_shader(&self) -> bool {
         self.geometry_shader_enabled
     }
@@ -3537,6 +3583,31 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_dual_src_blend(&self) -> bool {
         self.dual_src_blend_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_multi_viewport(&self) -> bool {
+        self.multi_viewport_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_sampler_anisotropy(&self) -> bool {
+        self.sampler_anisotropy_enabled
+    }
+
+    #[must_use]
+    pub const fn max_viewports(&self) -> u32 {
+        self.adapter_info.max_viewports
+    }
+
+    #[must_use]
+    pub fn max_sampler_anisotropy(&self) -> f32 {
+        f32::from_bits(self.adapter_info.max_sampler_anisotropy_bits)
+    }
+
+    #[must_use]
+    pub fn max_sampler_lod_bias(&self) -> f32 {
+        f32::from_bits(self.adapter_info.max_sampler_lod_bias_bits)
     }
 
     #[must_use]

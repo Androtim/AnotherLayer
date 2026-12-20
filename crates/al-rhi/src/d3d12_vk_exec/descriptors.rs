@@ -798,6 +798,62 @@ pub(super) fn for_each_srv_and_uav_buffer_ids(
     }
 }
 
+/// Normalizes sampler LOD bias, anisotropy enable/factor, and min/max LOD clamps against
+/// Vulkan physical device limits so non-finite or out-of-range D3D12 values never trigger
+/// `vkCreateSampler` validation failures or duplicate sampler cache entries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sanitize_sampler_lod_and_aniso(
+    filter: u32,
+    mip_lod_bias: f32,
+    max_anisotropy: u32,
+    min_lod: f32,
+    max_lod: f32,
+    sampler_anisotropy_supported: bool,
+    max_sampler_anisotropy: f32,
+    max_sampler_lod_bias: f32,
+) -> (f32, u32, f32, f32, f32) {
+    let norm_zero = |v: f32| if v == 0.0 { 0.0 } else { v };
+    let bias_limit = if max_sampler_lod_bias.is_finite() && max_sampler_lod_bias >= 0.0 {
+        max_sampler_lod_bias
+    } else {
+        0.0
+    };
+    let eff_bias = if mip_lod_bias.is_finite() {
+        norm_zero(mip_lod_bias.clamp(-bias_limit, bias_limit))
+    } else {
+        0.0
+    };
+    let eff_aniso_enable =
+        u32::from(sampler_anisotropy_supported && (filter & 0x40) != 0 && max_anisotropy > 1);
+    let aniso_limit = if max_sampler_anisotropy.is_finite() && max_sampler_anisotropy >= 1.0 {
+        max_sampler_anisotropy.min(16.0)
+    } else {
+        1.0
+    };
+    let eff_max_aniso = if eff_aniso_enable != 0 {
+        (max_anisotropy as f32).clamp(1.0, aniso_limit)
+    } else {
+        1.0
+    };
+    let eff_min_lod = if min_lod.is_nan() {
+        0.0
+    } else {
+        norm_zero(min_lod.clamp(0.0, 1000.0))
+    };
+    let eff_max_lod = if max_lod.is_nan() {
+        1000.0
+    } else {
+        norm_zero(max_lod.clamp(eff_min_lod, 1000.0))
+    };
+    (
+        eff_bias,
+        eff_aniso_enable,
+        eff_max_aniso,
+        eff_min_lod,
+        eff_max_lod,
+    )
+}
+
 impl D3d12VkExecutor {
     pub(super) fn init_fallbacks(&mut self) -> Result<(), AlError> {
         let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
@@ -921,18 +977,33 @@ impl D3d12VkExecutor {
         let (eff_border_color, norm_custom_bits) =
             resolve_sampler_border(uses_border, border_color, custom_border_rgba);
         let can_custom = self.vk_dev.adapter_info().custom_border_color;
+        let (eff_bias, aniso_enable, eff_max_aniso, eff_min_lod, eff_max_lod) =
+            sanitize_sampler_lod_and_aniso(
+                filter,
+                mip_lod_bias,
+                max_anisotropy,
+                min_lod,
+                max_lod,
+                self.vk_dev.supports_sampler_anisotropy(),
+                self.vk_dev.max_sampler_anisotropy(),
+                self.vk_dev.max_sampler_lod_bias(),
+            );
         let mut key = SamplerKey {
             filter,
             address_u,
             address_v,
             address_w,
-            mip_lod_bias_bits: mip_lod_bias.to_bits(),
-            max_anisotropy,
+            mip_lod_bias_bits: eff_bias.to_bits(),
+            max_anisotropy: if aniso_enable != 0 {
+                eff_max_aniso as u32
+            } else {
+                1
+            },
             comparison_func,
             border_color: eff_border_color,
             custom_border_bits: if can_custom { norm_custom_bits } else { None },
-            min_lod_bits: min_lod.to_bits(),
-            max_lod_bits: max_lod.to_bits(),
+            min_lod_bits: eff_min_lod.to_bits(),
+            max_lod_bits: eff_max_lod.to_bits(),
         };
         if let Some(&s) = self.samplers.get(&key) {
             return Ok(s);
@@ -950,7 +1021,6 @@ impl D3d12VkExecutor {
         let mag_filter = u32::from(((filter >> 2) & 0x3) != 0);
         let min_filter = u32::from(((filter >> 4) & 0x3) != 0);
         let compare_enable = u32::from((filter & 0x80) != 0 && comparison_func != 0);
-        let aniso_enable = u32::from((filter & 0x40) != 0 && max_anisotropy > 1);
         let custom_info = key.custom_border_bits.map(|bits| {
             VkSamplerCustomBorderColorCreateInfoEXT {
                 s_type: VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
@@ -976,13 +1046,13 @@ impl D3d12VkExecutor {
             address_mode_u: d3d12_address_to_vk(address_u),
             address_mode_v: d3d12_address_to_vk(address_v),
             address_mode_w: d3d12_address_to_vk(address_w),
-            mip_lod_bias,
+            mip_lod_bias: eff_bias,
             anisotropy_enable: aniso_enable,
-            max_anisotropy: (max_anisotropy as f32).clamp(1.0, 16.0),
+            max_anisotropy: eff_max_aniso,
             compare_enable,
             compare_op: d3d12_cmp_to_vk(comparison_func),
-            min_lod: min_lod.clamp(0.0, 1000.0),
-            max_lod: max_lod.clamp(min_lod.clamp(0.0, 1000.0), 1000.0),
+            min_lod: eff_min_lod,
+            max_lod: eff_max_lod,
             border_color: vk_border_color,
             unnormalized_coordinates: 0,
         };
@@ -2443,5 +2513,37 @@ mod tests {
             storage_image_vk_format_override(39, false, Some(StorageImageScalarKind::Uint)),
             None
         );
+    }
+
+    #[test]
+    fn sanitize_sampler_lod_and_aniso_clamps_limits_and_non_finite_values() {
+        use super::sanitize_sampler_lod_and_aniso;
+        // Non-finite inputs and negative min_lod (as used by D3D11 defaults).
+        assert_eq!(
+            sanitize_sampler_lod_and_aniso(
+                0x55,
+                f32::NAN,
+                32,
+                -f32::MAX,
+                f32::NAN,
+                true,
+                8.0,
+                15.0,
+            ),
+            (0.0, 1, 8.0, 0.0, 1000.0)
+        );
+        // Device without samplerAnisotropy disables anisotropy cleanly.
+        assert_eq!(
+            sanitize_sampler_lod_and_aniso(0x55, 25.0, 16, 2.0, 1.0, false, 16.0, 16.0),
+            (16.0, 0, 1.0, 2.0, 2.0)
+        );
+        // Negative zero normalizes to +0.0 so SamplerKey dedups cleanly.
+        let (bias, en, aniso, mn, mx) =
+            sanitize_sampler_lod_and_aniso(0x15, -0.0, 1, -0.0, 3.0, true, 16.0, 16.0);
+        assert_eq!(bias.to_bits(), 0.0f32.to_bits());
+        assert_eq!(en, 0);
+        assert_eq!(aniso, 1.0);
+        assert_eq!(mn.to_bits(), 0.0f32.to_bits());
+        assert_eq!(mx, 3.0);
     }
 }
