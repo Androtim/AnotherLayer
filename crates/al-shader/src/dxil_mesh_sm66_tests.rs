@@ -1696,4 +1696,608 @@ fn dxil_hs_6_0_and_ds_6_0_triangle_and_quad_lower_to_valid_tessellation_spirv() 
             "validate_spirv must reject CullPrimitiveEXT without PerPrimitiveEXT"
         );
     }
+
+    #[test]
+    fn entry414_binary_dxil_ms_6_5_container_collision_free_and_opt() {
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Types:
+        // 0: void, 1: f32, 2: i32, 3: i1
+        // 4: Payload { i32, f32 }, 5: Payload* (addr_space 0)
+        // 6: ()->void, 7: ()->Payload*
+        // 8: (i32, i32, i32)->void (setMeshOutputCounts)
+        // 9: (i32, i32, i32, i32, f32, i32)->void (store*Output.f32)
+        // 10: (i32, i32, i32, i32, i1, i32)->void (storePrimitiveOutput.i1)
+        // 11: (i32, i32, i32, i32, i32, i32)->void (storePrimitiveOutput.i32)
+        // 12: (i32, i32, i32, i32, i32)->void (emitIndices)
+        // 13: i32* (addr_space 3, groupshared)
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[14]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[1]); // 3
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "struct.Payload");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2, 1]); // 4
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[4, 0]); // 5
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 6
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 5, 2]); // 7: (i32)->Payload*
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2]); // 8
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 1, 2]); // 9
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 3, 2]); // 10
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 2, 2]); // 11
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 2]); // 12
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 3]); // 13: i32 addrspace(3)*
+        w.end_subblock(4, tb);
+
+        // Global 0: groupshared i32 (addr_space 3)
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[13, 0, 0]);
+        // Functions (values 1..=7):
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 0, 0]); // 1: main
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[7, 0, 1, 0]); // 2: getMeshPayload
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[8, 0, 1, 0]); // 3: setMeshOutputCounts
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 4: storeVertexOutput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[9, 0, 1, 0]); // 5: storePrimitiveOutput.f32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[10, 0, 1, 0]); // 6: storePrimitiveOutput.i1
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[11, 0, 1, 0]); // 7: storePrimitiveOutput.i32
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[12, 0, 1, 0]); // 8: emitIndices
+
+        // Global constants (values 9..=16):
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(0)]); // 9: 0
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 10: 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 11: 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(3)]); // 12: 3
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 13: 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 14: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(8)]); // 15: 8
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(9)]); // 16: 9 (SemanticKind/Tag)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(10)]); // 17: 10
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(32)]); // 18: 32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(29)]); // 19: 29 (CullPrimitive)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(7)]); // 20: 7 (PrimitiveID)
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [
+            (1u64, "main"),
+            (2, "dx.op.getMeshPayload.struct.Payload"),
+            (3, "dx.op.setMeshOutputCounts"),
+            (4, "dx.op.storeVertexOutput.f32"),
+            (5, "dx.op.storePrimitiveOutput.f32"),
+            (6, "dx.op.storePrimitiveOutput.i1"),
+            (7, "dx.op.storePrimitiveOutput.i32"),
+            (8, "dx.op.emitIndices"),
+        ] {
+            let mut ops = vec![vid];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        // 0: "ms", 1: i32 6, 2: i32 5, 3: ("ms", 6, 5)
+        write_str_rec(&mut w, 4, METADATA_STRING, "ms"); // 0
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 14]); // 1: i32 6
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // 2: i32 5
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // 3: !{!"ms", i32 6, i32 5}
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+
+        // Scalar metadata helpers
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // 4: i32 0
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // 5: i32 1
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 11]); // 6: i32 2
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 7: i32 3
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 15]); // 8: i32 8
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 16]); // 9: i32 9 (compType f32 / kDxilMSStateTag)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 18]); // 10: i32 32
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 19]); // 11: i32 29 (CullPrimitive)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 20]); // 12: i32 7 (PrimitiveID)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 17]); // 13: i32 10 (kDxilASStateTag)
+        w.write_unabbrev(4, METADATA_NODE, &[5]); // 14: !{i32 0}
+        let _ = 13;
+
+        // Strings for semantics
+        write_str_rec(&mut w, 4, METADATA_STRING, "SV_Position"); // 15
+        write_str_rec(&mut w, 4, METADATA_STRING, "COLOR"); // 16
+        write_str_rec(&mut w, 4, METADATA_STRING, "PRIMCOLOR"); // 17
+        write_str_rec(&mut w, 4, METADATA_STRING, "SV_CullPrimitive"); // 18
+        write_str_rec(&mut w, 4, METADATA_STRING, "SV_PrimitiveID"); // 19
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 20: i32 3 (SemanticKind Position = 3)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 13]); // 21: i32 5 (compType u32 = 5)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // 22: i32 1 (compType i1 = 1)
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 23: i32 3
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 24: i32 3
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 12]); // 25: i32 3
+        // Note: metadata indices are 1-based in METADATA_NODE operands.
+        // sig elem: {id, name, compType, semKind, !{semIdx}, interp, rows, cols, startRow, startCol, !{}}
+        // vert 0: SV_Position (sig 0, row 0, cols 4, semKind=3)
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[5, 16, 10, 21, 15, 5, 6, 8, 5, 5, 0],
+        ); // 26
+        // vert 1: COLOR (sig 1, row 0, cols 4, semKind=0) -> collides with PRIMCOLOR row 0!
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[6, 17, 10, 5, 15, 5, 6, 8, 5, 5, 0],
+        ); // 27
+        // prim 0: PRIMCOLOR (sig 0, row 0, cols 4, semKind=0)
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[5, 18, 10, 5, 15, 5, 6, 8, 5, 5, 0],
+        ); // 28
+        // prim 1: SV_CullPrimitive (sig 1, row 1, cols 1, semKind=29)
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[6, 19, 23, 12, 15, 5, 6, 6, 6, 5, 0],
+        ); // 29
+        // prim 2: SV_PrimitiveID (sig 2, row 2, cols 1, semKind=7)
+        w.write_unabbrev(
+            4,
+            METADATA_NODE,
+            &[7, 20, 22, 13, 15, 5, 6, 6, 7, 5, 0],
+        ); // 30
+        w.write_unabbrev(4, METADATA_NODE, &[27, 28]); // 31: vert outputs
+        w.write_unabbrev(4, METADATA_NODE, &[29, 30, 31]); // 32: prim outputs
+        w.write_unabbrev(4, METADATA_NODE, &[0, 32, 33]); // 33: signatures {null, outs, primOuts}
+        // MS state: { !{32, 1, 1}, maxVerts=3, maxPrims=1, outTopo=2, payloadBytes=8 }
+        w.write_unabbrev(4, METADATA_NODE, &[11, 6, 6]); // 34: !{32, 1, 1}
+        w.write_unabbrev(4, METADATA_NODE, &[35, 8, 6, 7, 9]); // 35: ms state
+        w.write_unabbrev(4, METADATA_NODE, &[10, 36]); // 36: props !{9, ms_state}
+        w.write_unabbrev(4, METADATA_VALUE, &[6, 1]); // 37: fn main (value 1)
+        write_str_rec(&mut w, 4, METADATA_STRING, "main"); // 38
+        w.write_unabbrev(4, METADATA_NODE, &[38, 39, 34, 0, 37]); // 39: entryPoint
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[39]);
+        w.end_subblock(4, mdb);
+
+        // Function body (values start at 21):
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_GET_MESH_PAYLOAD))]); // 21
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_SET_MESH_OUTPUT_COUNTS))]); // 22
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_VERTEX_OUTPUT))]); // 23
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_STORE_PRIMITIVE_OUTPUT))]); // 24
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_EMIT_INDICES))]); // 25
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[1]); // f32
+        w.write_unabbrev(4, CST_CODE_FLOAT, &[u64::from(1.0f32.to_bits())]); // 26
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[3]); // i1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[0]); // 27: false
+        w.end_subblock(4, fcb);
+
+        // 28: p = getMeshPayload(170)
+        w.write_unabbrev(4, FUNC_CODE_INST_CALL, &[0, 0, rel(28, 2), rel(28, 21)]);
+        // 29: store groupshared i32 1, @gs
+        w.write_unabbrev(4, FUNC_CODE_INST_STORE, &[rel(29, 0), rel(29, 10), 0, 0]);
+        // setMeshOutputCounts(168, 3, 1)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[0, 0, rel(29, 3), rel(29, 22), rel(29, 12), rel(29, 10)],
+        );
+        // storeVertexOutput.f32(171, sig=0, row=0, col=0, 1.0, idx=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 4),
+                rel(29, 23),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 26),
+                rel(29, 9),
+            ],
+        );
+        // storeVertexOutput.f32(171, sig=1, row=0, col=0, 1.0, idx=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 4),
+                rel(29, 23),
+                rel(29, 10),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 26),
+                rel(29, 9),
+            ],
+        );
+        // storePrimitiveOutput.f32(172, sig=0, row=0, col=0, 1.0, idx=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 5),
+                rel(29, 24),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 26),
+                rel(29, 9),
+            ],
+        );
+        // storePrimitiveOutput.i1(172, sig=1, row=0, col=0, false, idx=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 6),
+                rel(29, 24),
+                rel(29, 10),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 27),
+                rel(29, 9),
+            ],
+        );
+        // storePrimitiveOutput.i32(172, sig=2, row=0, col=0, 3, idx=0)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 7),
+                rel(29, 24),
+                rel(29, 11),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 12),
+                rel(29, 9),
+            ],
+        );
+        // emitIndices(169, primIdx=0, 0, 1, 2)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(29, 8),
+                rel(29, 25),
+                rel(29, 9),
+                rel(29, 9),
+                rel(29, 10),
+                rel(29, 11),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+        let bitcode = w.finish();
+
+        // Pre-opt direct parse + lower
+        let parsed =
+            parse_dxil_module(&bitcode, None, &[], &[]).expect("parse binary ms_6_5 bitcode");
+        assert_eq!(parsed.stage, ShaderStage::Mesh);
+        assert_eq!(parsed.sm_major, 6);
+        assert_eq!(parsed.sm_minor, 5);
+        assert_eq!(parsed.outputs.len(), 2);
+        assert_eq!(parsed.prim_outputs.len(), 3);
+        let entry = parsed.entry_function.as_ref().expect("entry fn");
+        let mut ctx = DxilSpirvCtx::new(&parsed);
+        ctx.lower_function(entry).expect("lower binary ms_6_5");
+        let pre_opt = ctx.spv.finish();
+        validate_spirv(&pre_opt).expect("pre-opt ms_6_5 valid");
+        let post_opt = crate::spv_opt::optimize_spirv(pre_opt.clone()).expect("post-opt ms_6_5");
+        validate_spirv(&post_opt).expect("post-opt ms_6_5 valid");
+        let double_opt =
+            crate::spv_opt::optimize_spirv(post_opt.clone()).expect("double-opt ms_6_5");
+        validate_spirv(&double_opt).expect("double-opt ms_6_5 valid");
+
+        // Also exercise full compile_dxil_to_spirv entry point.
+        let (compiled, _) = compile_dxil_to_spirv(
+            &bitcode,
+            "entry414_ms_6_5",
+            WaveTarget::Wave32,
+            None,
+            (0x1002, 0x73DF, 1),
+            None,
+        )
+        .expect("compile_dxil_to_spirv ms_6_5");
+        validate_spirv(&compiled.spirv.words).expect("compiled ms_6_5 valid");
+
+        let insts = decode_spv_insts(&pre_opt);
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_ENTRY_POINT && ops.first() == Some(&EXEC_MODEL_MESH_EXT)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_MESH_SHADING_EXT)));
+        assert!(insts.iter().any(|(op, _)| *op == OP_SET_MESH_OUTPUTS_EXT));
+        assert!(insts.iter().any(|(op, ops)| *op == OP_VARIABLE
+            && ops.get(2) == Some(&SC_TASK_PAYLOAD_WORKGROUP_EXT)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_VARIABLE && ops.get(2) == Some(&SC_WORKGROUP)));
+        assert!(insts.iter().any(|(op, ops)| *op == OP_DECORATE
+            && ops.get(1) == Some(&DEC_BUILTIN)
+            && ops.get(2) == Some(&BUILTIN_CULL_PRIMITIVE_EXT)));
+        let pid_var = insts
+            .iter()
+            .find_map(|(op, ops)| {
+                (*op == OP_DECORATE
+                    && ops.get(1) == Some(&DEC_BUILTIN)
+                    && ops.get(2) == Some(&BUILTIN_PRIMITIVE_ID))
+                .then(|| ops[0])
+            })
+            .expect("PrimitiveId builtin on mesh primitive output");
+        assert!(insts.iter().any(|(op, ops)| *op == OP_DECORATE
+            && ops.first() == Some(&pid_var)
+            && ops.get(1) == Some(&DEC_PER_PRIMITIVE_EXT)));
+
+        // Non-builtin vertex and primitive Locations must be strictly disjoint!
+        let mut vert_locs = BTreeSet::new();
+        let mut prim_locs = BTreeSet::new();
+        let per_prim_vars: BTreeSet<u32> = insts
+            .iter()
+            .filter(|(op, ops)| *op == OP_DECORATE && ops.get(1) == Some(&DEC_PER_PRIMITIVE_EXT))
+            .map(|(_, ops)| ops[0])
+            .collect();
+        for (op, ops) in &insts {
+            if *op == OP_DECORATE && ops.get(1) == Some(&DEC_LOCATION) {
+                let vid = ops[0];
+                let loc = ops[2];
+                if per_prim_vars.contains(&vid) {
+                    prim_locs.insert(loc);
+                } else {
+                    vert_locs.insert(loc);
+                }
+            }
+        }
+        assert!(!vert_locs.is_empty() && !prim_locs.is_empty());
+        assert!(
+            vert_locs.is_disjoint(&prim_locs),
+            "DXIL mesh vertex locs {vert_locs:?} must not collide with prim locs {prim_locs:?}"
+        );
+    }
+
+    #[test]
+    fn entry414_binary_dxil_as_6_5_container_dispatch_mesh_and_opt() {
+        let rel = |cur: usize, target: usize| -> u64 { (cur - target) as u64 };
+        // Types:
+        // 0: void, 1: f32, 2: i32
+        // 3: Payload { i32, f32 }, 4: Payload addrspace(3)*
+        // 5: ()->void, 6: (i32, i32, i32, i32, Payload*)->void (dispatchMesh)
+        // 7: i32 addrspace(3)* (separate groupshared scratch)
+        let mut w = BitcodeWriter::new();
+        let bi = w.enter_subblock(2, BLOCKINFO_BLOCK_ID, 3);
+        w.write_unabbrev(3, BLOCKINFO_CODE_SETBID, &[u64::from(METADATA_BLOCK_ID)]);
+        w.end_subblock(2, bi);
+
+        let mb = w.enter_subblock(2, MODULE_BLOCK_ID, 4);
+        w.write_unabbrev(4, MODULE_CODE_VERSION, &[1]);
+
+        let tb = w.enter_subblock(4, TYPE_BLOCK_ID_NEW, 4);
+        w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[8]);
+        w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
+        w.write_unabbrev(4, TYPE_CODE_FLOAT, &[]); // 1
+        w.write_unabbrev(4, TYPE_CODE_INTEGER, &[32]); // 2
+        write_str_rec(&mut w, 4, TYPE_CODE_STRUCT_NAME, "struct.Payload");
+        w.write_unabbrev(4, TYPE_CODE_STRUCT_NAMED, &[0, 2, 1]); // 3
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[3, 3]); // 4: Payload addrspace(3)*
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0]); // 5
+        w.write_unabbrev(4, TYPE_CODE_FUNCTION, &[0, 0, 2, 2, 2, 2, 4]); // 6
+        w.write_unabbrev(4, TYPE_CODE_POINTER, &[2, 3]); // 7: i32 addrspace(3)*
+        w.end_subblock(4, tb);
+
+        // Global 0: payload (addr_space 3), Global 1: scratch groupshared (addr_space 3)
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[4, 0, 0]); // 0
+        w.write_unabbrev(4, MODULE_CODE_GLOBALVAR, &[7, 0, 0]); // 1
+        // Functions: 2 = main, 3 = dx.op.dispatchMesh.struct.Payload
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[5, 0, 0, 0]); // 2
+        w.write_unabbrev(4, MODULE_CODE_FUNCTION, &[6, 0, 1, 0]); // 3
+
+        // Constants (values 4..=9):
+        let mcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(1)]); // 4: 1
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(2)]); // 5: 2
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(5)]); // 6: 5
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(6)]); // 7: 6
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(8)]); // 8: 8
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(10)]); // 9: 10 (kDxilASStateTag)
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(32)]); // 10: 32
+        w.end_subblock(4, mcb);
+
+        let st = w.enter_subblock(4, VALUE_SYMTAB_BLOCK_ID, 4);
+        for (vid, name) in [(2u64, "main"), (3, "dx.op.dispatchMesh.struct.Payload")] {
+            let mut ops = vec![vid];
+            ops.extend(name.as_bytes().iter().map(|&b| u64::from(b)));
+            w.write_unabbrev(4, VST_CODE_ENTRY, &ops);
+        }
+        w.end_subblock(4, st);
+
+        let mdb = w.enter_subblock(4, METADATA_BLOCK_ID, 4);
+        write_str_rec(&mut w, 4, METADATA_STRING, "as"); // 0
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 7]); // 1: i32 6
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 6]); // 2: i32 5
+        w.write_unabbrev(4, METADATA_NODE, &[1, 2, 3]); // 3: !{!"as", 6, 5}
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.shaderModel");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[3]);
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 4]); // 4: i32 1
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 8]); // 5: i32 8
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 9]); // 6: i32 10
+        w.write_unabbrev(4, METADATA_VALUE, &[2, 10]); // 7: i32 32
+        w.write_unabbrev(4, METADATA_NODE, &[8, 5, 5]); // 8: !{32, 1, 1}
+        w.write_unabbrev(4, METADATA_NODE, &[9, 6]); // 9: !{!{32,1,1}, 8}
+        w.write_unabbrev(4, METADATA_NODE, &[7, 10]); // 10: !{10, as_state}
+        w.write_unabbrev(4, METADATA_VALUE, &[5, 2]); // 11: fn main (value 2)
+        write_str_rec(&mut w, 4, METADATA_STRING, "main"); // 12
+        w.write_unabbrev(4, METADATA_NODE, &[12, 13, 0, 0, 11]); // 13: ep
+        write_str_rec(&mut w, 4, METADATA_NAME, "dx.entryPoints");
+        w.write_unabbrev(4, METADATA_NAMED_NODE, &[13]);
+        w.end_subblock(4, mdb);
+
+        let fb = w.enter_subblock(4, FUNCTION_BLOCK_ID, 4);
+        w.write_unabbrev(4, FUNC_CODE_DECLAREBLOCKS, &[1]);
+        let fcb = w.enter_subblock(4, CONSTANTS_BLOCK_ID, 4);
+        w.write_unabbrev(4, CST_CODE_SETTYPE, &[2]); // i32
+        w.write_unabbrev(4, CST_CODE_INTEGER, &[encode_signed_vbr(i64::from(DXOP_DISPATCH_MESH))]); // 11
+        w.end_subblock(4, fcb);
+
+        // store i32 2, @scratch
+        w.write_unabbrev(4, FUNC_CODE_INST_STORE, &[rel(12, 1), rel(12, 5), 0, 0]);
+        // dispatchMesh(173, 2, 1, 1, @payload)
+        w.write_unabbrev(
+            4,
+            FUNC_CODE_INST_CALL,
+            &[
+                0,
+                0,
+                rel(12, 3),
+                rel(12, 11),
+                rel(12, 5),
+                rel(12, 4),
+                rel(12, 4),
+                rel(12, 0),
+            ],
+        );
+        w.write_unabbrev(4, FUNC_CODE_INST_RET, &[]);
+        w.end_subblock(4, fb);
+        w.end_subblock(2, mb);
+        let bitcode = w.finish();
+
+        let parsed =
+            parse_dxil_module(&bitcode, None, &[], &[]).expect("parse binary as_6_5 bitcode");
+        assert_eq!(parsed.stage, ShaderStage::Amplification);
+        assert_eq!(parsed.sm_major, 6);
+        assert_eq!(parsed.sm_minor, 5);
+        assert_eq!(parsed.workgroup_size, [32, 1, 1]);
+        let entry = parsed.entry_function.as_ref().expect("entry fn");
+        let mut ctx = DxilSpirvCtx::new(&parsed);
+        ctx.lower_function(entry).expect("lower binary as_6_5");
+        let pre_opt = ctx.spv.finish();
+        validate_spirv(&pre_opt).expect("pre-opt as_6_5 valid");
+        let post_opt = crate::spv_opt::optimize_spirv(pre_opt.clone()).expect("post-opt as_6_5");
+        validate_spirv(&post_opt).expect("post-opt as_6_5 valid");
+        let double_opt =
+            crate::spv_opt::optimize_spirv(post_opt.clone()).expect("double-opt as_6_5");
+        validate_spirv(&double_opt).expect("double-opt as_6_5 valid");
+
+        let (compiled, _) = compile_dxil_to_spirv(
+            &bitcode,
+            "entry414_as_6_5",
+            WaveTarget::Wave32,
+            None,
+            (0x1002, 0x73DF, 1),
+            None,
+        )
+        .expect("compile_dxil_to_spirv as_6_5");
+        validate_spirv(&compiled.spirv.words).expect("compiled as_6_5 valid");
+
+        let insts = decode_spv_insts(&pre_opt);
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_ENTRY_POINT && ops.first() == Some(&EXEC_MODEL_TASK_EXT)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_MESH_SHADING_EXT)));
+        assert!(insts
+            .iter()
+            .any(|(op, ops)| *op == OP_EMIT_MESH_TASKS_EXT && ops.len() == 4));
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, ops)| *op == OP_VARIABLE
+                    && ops.get(2) == Some(&SC_TASK_PAYLOAD_WORKGROUP_EXT))
+                .count(),
+            1,
+            "exactly 1 TaskPayloadWorkgroupEXT variable must be declared"
+        );
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|(op, ops)| *op == OP_VARIABLE && ops.get(2) == Some(&SC_WORKGROUP))
+                .count(),
+            1,
+            "separate groupshared variable must stay Workgroup storage class"
+        );
+    }
+
+    #[test]
+    fn entry414_dxil_mesh_stage_guards_reject_wrong_stage() {
+        for (op_name, op_code) in [
+            ("dx.op.setMeshOutputCounts", DXOP_SET_MESH_OUTPUT_COUNTS),
+            ("dx.op.emitIndices", DXOP_EMIT_INDICES),
+            ("dx.op.getMeshPayload", DXOP_GET_MESH_PAYLOAD),
+            ("dx.op.storeVertexOutput.f32", DXOP_STORE_VERTEX_OUTPUT),
+            ("dx.op.storePrimitiveOutput.f32", DXOP_STORE_PRIMITIVE_OUTPUT),
+            ("dx.op.dispatchMesh", DXOP_DISPATCH_MESH),
+        ] {
+            let cs_mod = ParsedDxilModule {
+                stage: ShaderStage::Compute,
+                sm_major: 6,
+                sm_minor: 5,
+                workgroup_size: [1, 1, 1],
+                gs_state: None,
+                hs_state: None,
+                ds_state: None,
+                ms_state: None,
+                as_state: None,
+                types: vec![LlvmType::Void, LlvmType::Integer(32)],
+                module_values: Vec::new(),
+                metadata: Vec::new(),
+                named_metadata: BTreeMap::new(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prim_outputs: Vec::new(),
+                resources: Vec::new(),
+                patch_constant_function: None,
+                entry_function: Some(ParsedFunction {
+                    fn_val_id: 0,
+                    name: "main".to_owned(),
+                    fn_ty: 0,
+                    values: vec![LlvmValue {
+                        ty: 1,
+                        name: None,
+                        kind: LlvmValueKind::Constant {
+                            ty: 1,
+                            val: LlvmConstant::Int(u64::from(op_code)),
+                        },
+                    }],
+                    blocks: vec![vec![
+                        IrInstruction::Call {
+                            res_id: None,
+                            ret_ty: 0,
+                            callee_id: 0,
+                            callee_name: op_name.to_owned(),
+                            args: vec![0, 0, 0, 0, 0, 0],
+                        },
+                        IrInstruction::Ret { val: None },
+                    ]],
+                }),
+            };
+            let mut ctx = DxilSpirvCtx::new(&cs_mod);
+            assert!(
+                ctx.lower_function(cs_mod.entry_function.as_ref().unwrap())
+                    .is_err(),
+                "{op_name} must be rejected in Compute stage"
+            );
+        }
+    }
 }

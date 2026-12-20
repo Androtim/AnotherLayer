@@ -4721,8 +4721,8 @@ impl<'a> Compiler<'a> {
             ExprKind::MethodCall(recv, method, args) => {
                 self.emit_method_call(recv, method, args, e.span)
             }
-            ExprKind::TemplatedMethodCall(recv, method, _, args) => {
-                self.emit_method_call(recv, method, args, e.span)
+            ExprKind::TemplatedMethodCall(recv, method, ty_arg, args) => {
+                self.emit_templated_method_call(recv, method, ty_arg, args, e.span)
             }
         }
     }
@@ -5796,6 +5796,150 @@ impl<'a> Compiler<'a> {
                 );
                 Ok(Val { id, ty: val.ty })
             }
+            "WaveMultiPrefixCountBits" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveMultiPrefixCountBits expects 2 arguments (expr, mask)",
+                    ));
+                }
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                let raw = self.emit_expr(&args[0])?;
+                let cond = self.coerce_val(raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+                let mask_raw = self.emit_expr(&args[1])?;
+                let mask = self.coerce_val(mask_raw, &Ty::Vec(ScalarTy::Uint, 4), args[1].span)?;
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+                let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+                let ballot = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT,
+                    &[v4u, ballot, scope, cond.id],
+                );
+                let masked = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BITWISE_AND,
+                    &[v4u, masked, ballot, mask.id],
+                );
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                    &[self.spv.t_u32, id, scope, GROUP_OP_EXCLUSIVE_SCAN, masked],
+                );
+                Ok(Val {
+                    id,
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                })
+            }
+            "WaveMultiPrefixSum"
+            | "WaveMultiPrefixProduct"
+            | "WaveMultiPrefixBitAnd"
+            | "WaveMultiPrefixBitOr"
+            | "WaveMultiPrefixBitXor" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 2 arguments (expr, mask)"),
+                    ));
+                }
+                let is_bit_op = matches!(
+                    name,
+                    "WaveMultiPrefixBitAnd" | "WaveMultiPrefixBitOr" | "WaveMultiPrefixBitXor"
+                );
+                let val = self.emit_expr(&args[0])?;
+                let sk = val.ty.scalar_kind().ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects numeric scalar or vector"),
+                    )
+                })?;
+                if is_bit_op && matches!(sk, ScalarTy::Float | ScalarTy::Double) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects integer scalar or vector"),
+                    ));
+                }
+                let mask_raw = self.emit_expr(&args[1])?;
+                let mask = self.coerce_val(mask_raw, &Ty::Vec(ScalarTy::Uint, 4), args[1].span)?;
+                // op_kind: 0=Sum, 1=And, 2=Or, 3=Xor, 4=Product
+                let op_kind = match name {
+                    "WaveMultiPrefixSum" => 0u32,
+                    "WaveMultiPrefixBitAnd" => 1,
+                    "WaveMultiPrefixBitOr" => 2,
+                    "WaveMultiPrefixBitXor" => 3,
+                    _ => 4,
+                };
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_VOTE);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_SHUFFLE);
+                let lane_val = self.load_builtin(
+                    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
+                    Ty::Scalar(ScalarTy::Uint),
+                )?;
+                let res_ty = val.ty.clone();
+                match res_ty {
+                    Ty::Vec(elem_sk, n) => {
+                        let comp_spv = self.scalar_spv(elem_sk);
+                        let out_spv = self.spv_type(&res_ty, false)?;
+                        let mut parts = Vec::with_capacity(usize::from(n) + 2);
+                        let out_id = self.spv.alloc();
+                        parts.push(out_spv);
+                        parts.push(out_id);
+                        for ci in 0..u32::from(n) {
+                            let c = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[comp_spv, c, val.id, ci],
+                            );
+                            let rc = self.emit_wave_multi_prefix_scalar(
+                                c,
+                                elem_sk,
+                                mask.id,
+                                lane_val.id,
+                                op_kind,
+                            )?;
+                            parts.push(rc);
+                        }
+                        push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &parts);
+                        Ok(Val {
+                            id: out_id,
+                            ty: res_ty,
+                        })
+                    }
+                    Ty::Scalar(elem_sk) => {
+                        let out_id = self.emit_wave_multi_prefix_scalar(
+                            val.id,
+                            elem_sk,
+                            mask.id,
+                            lane_val.id,
+                            op_kind,
+                        )?;
+                        Ok(Val {
+                            id: out_id,
+                            ty: res_ty,
+                        })
+                    }
+                    _ => Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects scalar or vector"),
+                    )),
+                }
+            }
             "WaveReadLaneFirst" => {
                 if args.len() != 1 {
                     return Err(err(
@@ -6550,6 +6694,836 @@ impl<'a> Compiler<'a> {
                 ty: Ty::Scalar(ScalarTy::Void),
             })
         }
+    }
+
+    fn emit_wave_multi_prefix_scalar(
+        &mut self,
+        val_id: u32,
+        sk: ScalarTy,
+        mask_vec_id: u32,
+        lane_id: u32,
+        op_kind: u32,
+    ) -> Result<u32, HlslCompileError> {
+        let is_float = matches!(sk, ScalarTy::Float | ScalarTy::Double);
+        let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
+        let elem_ty = Ty::Scalar(sk);
+        let spv_ty = self.scalar_spv(sk);
+        let init_id = match (sk, op_kind) {
+            (ScalarTy::Float, 4) => self.spv.const_f32(1.0),
+            (ScalarTy::Float, _) => self.spv.const_f32(0.0),
+            (ScalarTy::Double, 4) => {
+                let id = self.spv.alloc();
+                let bits = 1.0f64.to_bits();
+                push_inst(
+                    &mut self.spv.types_globals,
+                    OP_CONSTANT,
+                    &[spv_ty, id, bits as u32, (bits >> 32) as u32],
+                );
+                id
+            }
+            (ScalarTy::Double, _) => {
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.spv.types_globals,
+                    OP_CONSTANT,
+                    &[spv_ty, id, 0, 0],
+                );
+                id
+            }
+            (ScalarTy::Int64, 4) => self.spv.const_i64(1),
+            (ScalarTy::Int64, 1) => self.spv.const_i64(-1),
+            (ScalarTy::Int64, _) => self.spv.const_i64(0),
+            (ScalarTy::Uint64, 4) => self.spv.const_u64(1),
+            (ScalarTy::Uint64, 1) => self.spv.const_u64(u64::MAX),
+            (ScalarTy::Uint64, _) => self.spv.const_u64(0),
+            (ScalarTy::Int, 4) => self.spv.const_i32(1),
+            (ScalarTy::Int, 1) => self.spv.const_i32(-1),
+            (ScalarTy::Int, _) => self.spv.const_i32(0),
+            (_, 4) => self.spv.const_u32(1),
+            (_, 1) => self.spv.const_u32(u32::MAX),
+            _ => self.spv.const_u32(0),
+        };
+        let acc_var = self.alloc_local_var(&elem_ty)?;
+        let rem_var = self.alloc_local_var(&Ty::Scalar(ScalarTy::Uint))?;
+        push_inst(&mut self.fn_body, OP_STORE, &[acc_var, init_id]);
+
+        let c0 = self.spv.const_u32(0);
+        let c1 = self.spv.const_u32(1);
+        let c_all = self.spv.const_u32(u32::MAX);
+        let c_true = self.spv.const_bool(true);
+        let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+        let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+        let active_bal = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_GROUP_NON_UNIFORM_BALLOT,
+            &[v4u, active_bal, scope, c_true],
+        );
+
+        let combine_op = match (op_kind, is_float) {
+            (0, true) => OP_F_ADD,
+            (0, false) => OP_I_ADD,
+            (1, false) => OP_BITWISE_AND,
+            (2, false) => OP_BITWISE_OR,
+            (3, false) => OP_BITWISE_XOR,
+            (4, true) => OP_F_MUL,
+            (4, false) => OP_I_MUL,
+            (_, true) => OP_F_ADD,
+            _ => OP_I_ADD,
+        };
+        let _ = is_64;
+
+        for word_idx in 0u32..4u32 {
+            let word_base = self.spv.const_u32(word_idx * 32);
+            let word_next = self.spv.const_u32((word_idx + 1) * 32);
+            let mask_word = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.spv.t_u32, mask_word, mask_vec_id, word_idx],
+            );
+            let active_word = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.spv.t_u32, active_word, active_bal, word_idx],
+            );
+            let ge_next = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_U_GREATER_THAN_EQUAL,
+                &[self.spv.t_bool, ge_next, lane_id, word_next],
+            );
+            let lt_base = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_U_LESS_THAN,
+                &[self.spv.t_bool, lt_base, lane_id, word_base],
+            );
+            let rel_raw = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_SUB,
+                &[self.spv.t_u32, rel_raw, lane_id, word_base],
+            );
+            let rel_lo = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, rel_lo, lt_base, c0, rel_raw],
+            );
+            let safe_rel = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, safe_rel, ge_next, c0, rel_lo],
+            );
+            let bit = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SHIFT_LEFT_LOGICAL,
+                &[self.spv.t_u32, bit, c1, safe_rel],
+            );
+            let lt_mid = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_SUB,
+                &[self.spv.t_u32, lt_mid, bit, c1],
+            );
+            let lt_a = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, lt_a, lt_base, c0, lt_mid],
+            );
+            let lt_mask = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, lt_mask, ge_next, c_all, lt_a],
+            );
+            let ma = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_BITWISE_AND,
+                &[self.spv.t_u32, ma, mask_word, active_word],
+            );
+            let init_rem = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_BITWISE_AND,
+                &[self.spv.t_u32, init_rem, ma, lt_mask],
+            );
+            push_inst(&mut self.fn_body, OP_STORE, &[rem_var, init_rem]);
+
+            let header_lbl = self.spv.alloc();
+            let body_lbl = self.spv.alloc();
+            let cont_lbl = self.spv.alloc();
+            let merge_lbl = self.spv.alloc();
+
+            push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+            push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
+            let rem = self.spv.alloc();
+            push_inst(&mut self.fn_body, OP_LOAD, &[self.spv.t_u32, rem, rem_var]);
+            let has_bit = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_NOT_EQUAL,
+                &[self.spv.t_bool, has_bit, rem, c0],
+            );
+            let any_rem = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_GROUP_NON_UNIFORM_ANY,
+                &[self.spv.t_bool, any_rem, scope, has_bit],
+            );
+            push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+            push_inst(
+                &mut self.fn_body,
+                OP_BRANCH_CONDITIONAL,
+                &[any_rem, body_lbl, merge_lbl],
+            );
+
+            push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
+            let lsb = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_EXT_INST,
+                &[self.spv.t_i32, lsb, self.spv.ext_glsl, GLSL_FIND_I_LSB, rem],
+            );
+            let lsb_u = self.spv.alloc();
+            push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_u32, lsb_u, lsb]);
+            let abs_lane = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_ADD,
+                &[self.spv.t_u32, abs_lane, lsb_u, word_base],
+            );
+            let src_lane = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, src_lane, has_bit, abs_lane, lane_id],
+            );
+            let shuffled = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_GROUP_NON_UNIFORM_SHUFFLE,
+                &[spv_ty, shuffled, scope, val_id, src_lane],
+            );
+            let cur_acc = self.spv.alloc();
+            push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, cur_acc, acc_var]);
+            let combined = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                combine_op,
+                &[spv_ty, combined, cur_acc, shuffled],
+            );
+            let next_acc = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[spv_ty, next_acc, has_bit, combined, cur_acc],
+            );
+            push_inst(&mut self.fn_body, OP_STORE, &[acc_var, next_acc]);
+            let rem_m1 = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_SUB,
+                &[self.spv.t_u32, rem_m1, rem, c1],
+            );
+            let cleared = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_BITWISE_AND,
+                &[self.spv.t_u32, cleared, rem, rem_m1],
+            );
+            let next_rem = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_SELECT,
+                &[self.spv.t_u32, next_rem, has_bit, cleared, rem],
+            );
+            push_inst(&mut self.fn_body, OP_STORE, &[rem_var, next_rem]);
+            push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+
+            push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+            push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+
+            push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+        }
+
+        let out = self.spv.alloc();
+        push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, out, acc_var]);
+        Ok(out)
+    }
+
+    fn raw_ty_byte_size_align(&self, ty: &Ty) -> (u32, u32) {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => (0, 4),
+            Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => (8, 8),
+            Ty::Scalar(_) => (4, 4),
+            Ty::Vec(s, n) => {
+                let (es, ea) = self.raw_ty_byte_size_align(&Ty::Scalar(*s));
+                (es * u32::from(*n), ea)
+            }
+            Ty::Mat {
+                elem, rows, cols, ..
+            } => {
+                let (es, ea) = self.raw_ty_byte_size_align(&Ty::Scalar(*elem));
+                (es * u32::from(*rows) * u32::from(*cols), ea)
+            }
+            Ty::Array(elem, len) => {
+                let (es, ea) = self.raw_ty_byte_size_align(elem);
+                let stride = align_up(es, ea);
+                (stride * (*len as u32), ea)
+            }
+            Ty::Struct(sname) => {
+                let mut off = 0u32;
+                let mut max_a = 4u32;
+                if let Some(info) = self.structs.get(sname) {
+                    for f in &info.fields {
+                        let (fs, fa) = self.raw_ty_byte_size_align(&f.ty);
+                        max_a = max_a.max(fa);
+                        off = align_up(off, fa) + fs;
+                    }
+                }
+                (align_up(off, max_a), max_a)
+            }
+            _ => (4, 4),
+        }
+    }
+
+    fn load_raw_word(&mut self, var_id: u32, base_word_idx: u32, extra_words: u32) -> u32 {
+        let c0 = self.spv.const_u32(0);
+        let pt = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+        let idx = if extra_words == 0 {
+            base_word_idx
+        } else {
+            let eo = self.spv.const_u32(extra_words);
+            let sum = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_ADD,
+                &[self.spv.t_u32, sum, base_word_idx, eo],
+            );
+            sum
+        };
+        let ac = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[pt, ac, var_id, c0, idx],
+        );
+        let out = self.spv.alloc();
+        push_inst(&mut self.fn_body, OP_LOAD, &[self.spv.t_u32, out, ac]);
+        out
+    }
+
+    fn store_raw_word(&mut self, var_id: u32, base_word_idx: u32, extra_words: u32, val_u32: u32) {
+        let c0 = self.spv.const_u32(0);
+        let pt = self.spv.t_ptr(SC_STORAGE_BUFFER, self.spv.t_u32);
+        let idx = if extra_words == 0 {
+            base_word_idx
+        } else {
+            let eo = self.spv.const_u32(extra_words);
+            let sum = self.spv.alloc();
+            push_inst(
+                &mut self.fn_body,
+                OP_I_ADD,
+                &[self.spv.t_u32, sum, base_word_idx, eo],
+            );
+            sum
+        };
+        let ac = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[pt, ac, var_id, c0, idx],
+        );
+        push_inst(&mut self.fn_body, OP_STORE, &[ac, val_u32]);
+    }
+
+    fn load_from_raw_typed(
+        &mut self,
+        var_id: u32,
+        base_word_idx: u32,
+        byte_off: u32,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<u32, HlslCompileError> {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => Err(err(
+                self.source_name,
+                span,
+                "X3017",
+                "ByteAddressBuffer.Load<void> is invalid",
+            )),
+            Ty::Scalar(
+                sk @ (ScalarTy::Uint | ScalarTy::Int | ScalarTy::Float | ScalarTy::Bool),
+            ) => {
+                let w = self.load_raw_word(var_id, base_word_idx, byte_off / 4);
+                match sk {
+                    ScalarTy::Uint => Ok(w),
+                    ScalarTy::Int => {
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_i32, out, w]);
+                        Ok(out)
+                    }
+                    ScalarTy::Float => {
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[self.spv.t_f32, out, w]);
+                        Ok(out)
+                    }
+                    ScalarTy::Bool => {
+                        let c0 = self.spv.const_u32(0);
+                        let out = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_I_NOT_EQUAL,
+                            &[self.spv.t_bool, out, w, c0],
+                        );
+                        Ok(out)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ty::Scalar(sk @ (ScalarTy::Uint64 | ScalarTy::Int64 | ScalarTy::Double)) => {
+                let lo = self.load_raw_word(var_id, base_word_idx, byte_off / 4);
+                let hi = self.load_raw_word(var_id, base_word_idx, byte_off / 4 + 1);
+                let t_u64 = self.spv.ensure_u64();
+                let lo64 = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_U_CONVERT, &[t_u64, lo64, lo]);
+                let hi64 = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_U_CONVERT, &[t_u64, hi64, hi]);
+                let c32 = self.spv.const_u32(32);
+                let hi_sh = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_LEFT_LOGICAL,
+                    &[t_u64, hi_sh, hi64, c32],
+                );
+                let v64 = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITWISE_OR, &[t_u64, v64, lo64, hi_sh]);
+                match sk {
+                    ScalarTy::Uint64 => Ok(v64),
+                    ScalarTy::Int64 => {
+                        let t_i64 = self.spv.ensure_i64();
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[t_i64, out, v64]);
+                        Ok(out)
+                    }
+                    ScalarTy::Double => {
+                        let t_f64 = self.spv.ensure_f64();
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[t_f64, out, v64]);
+                        Ok(out)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ty::Vec(sk, n) => {
+                let elem_ty = Ty::Scalar(*sk);
+                let (elem_sz, _) = self.raw_ty_byte_size_align(&elem_ty);
+                let out_spv = self.spv_type(ty, false)?;
+                let out_id = self.spv.alloc();
+                let mut ops = Vec::with_capacity(usize::from(*n) + 2);
+                ops.push(out_spv);
+                ops.push(out_id);
+                for k in 0..u32::from(*n) {
+                    ops.push(self.load_from_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + k * elem_sz,
+                        &elem_ty,
+                        span,
+                    )?);
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out_id)
+            }
+            Ty::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            } => {
+                let elem_ty = Ty::Scalar(*elem);
+                let (elem_sz, _) = self.raw_ty_byte_size_align(&elem_ty);
+                let col_ty = Ty::Vec(*elem, *rows);
+                let col_spv = self.spv_type(&col_ty, false)?;
+                let mat_spv = self.spv_type(ty, false)?;
+                let mut mat_ops = Vec::with_capacity(usize::from(*cols) + 2);
+                let mat_id = self.spv.alloc();
+                mat_ops.push(mat_spv);
+                mat_ops.push(mat_id);
+                for c in 0..u32::from(*cols) {
+                    let col_id = self.spv.alloc();
+                    let mut col_ops = Vec::with_capacity(usize::from(*rows) + 2);
+                    col_ops.push(col_spv);
+                    col_ops.push(col_id);
+                    for r in 0..u32::from(*rows) {
+                        let off = if *row_major {
+                            byte_off + (r * u32::from(*cols) + c) * elem_sz
+                        } else {
+                            byte_off + (c * u32::from(*rows) + r) * elem_sz
+                        };
+                        col_ops.push(self.load_from_raw_typed(
+                            var_id,
+                            base_word_idx,
+                            off,
+                            &elem_ty,
+                            span,
+                        )?);
+                    }
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &col_ops);
+                    mat_ops.push(col_id);
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &mat_ops);
+                Ok(mat_id)
+            }
+            Ty::Struct(sname) => {
+                let info = self.structs.get(sname).cloned().ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        span,
+                        "X3000",
+                        format!("unknown struct `{sname}`"),
+                    )
+                })?;
+                let st_spv = self.spv_type(ty, false)?;
+                let out_id = self.spv.alloc();
+                let mut ops = Vec::with_capacity(info.fields.len() + 2);
+                ops.push(st_spv);
+                ops.push(out_id);
+                let mut cur_off = 0u32;
+                for f in &info.fields {
+                    let (fs, fa) = self.raw_ty_byte_size_align(&f.ty);
+                    cur_off = align_up(cur_off, fa);
+                    ops.push(self.load_from_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + cur_off,
+                        &f.ty,
+                        span,
+                    )?);
+                    cur_off += fs;
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out_id)
+            }
+            Ty::Array(elem_ty, len) => {
+                let (es, ea) = self.raw_ty_byte_size_align(elem_ty);
+                let stride = align_up(es, ea);
+                let arr_spv = self.spv_type(ty, false)?;
+                let out_id = self.spv.alloc();
+                let mut ops = Vec::with_capacity(*len + 2);
+                ops.push(arr_spv);
+                ops.push(out_id);
+                for i in 0..*len {
+                    ops.push(self.load_from_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + (i as u32) * stride,
+                        elem_ty,
+                        span,
+                    )?);
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                Ok(out_id)
+            }
+            _ => Err(err(
+                self.source_name,
+                span,
+                "X3017",
+                format!("unsupported ByteAddressBuffer.Load<T> type `{ty:?}`"),
+            )),
+        }
+    }
+
+    fn store_to_raw_typed(
+        &mut self,
+        var_id: u32,
+        base_word_idx: u32,
+        byte_off: u32,
+        val_id: u32,
+        ty: &Ty,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        match ty {
+            Ty::Scalar(ScalarTy::Void) => Err(err(
+                self.source_name,
+                span,
+                "X3017",
+                "RWByteAddressBuffer.Store<void> is invalid",
+            )),
+            Ty::Scalar(
+                sk @ (ScalarTy::Uint | ScalarTy::Int | ScalarTy::Float | ScalarTy::Bool),
+            ) => {
+                let w = match sk {
+                    ScalarTy::Uint => val_id,
+                    ScalarTy::Int | ScalarTy::Float => {
+                        let out = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITCAST,
+                            &[self.spv.t_u32, out, val_id],
+                        );
+                        out
+                    }
+                    ScalarTy::Bool => {
+                        let c0 = self.spv.const_u32(0);
+                        let c1 = self.spv.const_u32(1);
+                        let out = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SELECT,
+                            &[self.spv.t_u32, out, val_id, c1, c0],
+                        );
+                        out
+                    }
+                    _ => unreachable!(),
+                };
+                self.store_raw_word(var_id, base_word_idx, byte_off / 4, w);
+                Ok(())
+            }
+            Ty::Scalar(sk @ (ScalarTy::Uint64 | ScalarTy::Int64 | ScalarTy::Double)) => {
+                let t_u64 = self.spv.ensure_u64();
+                let v64 = match sk {
+                    ScalarTy::Uint64 => val_id,
+                    ScalarTy::Int64 | ScalarTy::Double => {
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[t_u64, out, val_id]);
+                        out
+                    }
+                    _ => unreachable!(),
+                };
+                let lo = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_U_CONVERT, &[self.spv.t_u32, lo, v64]);
+                let c32 = self.spv.const_u32(32);
+                let hi64 = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SHIFT_RIGHT_LOGICAL,
+                    &[t_u64, hi64, v64, c32],
+                );
+                let hi = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_U_CONVERT, &[self.spv.t_u32, hi, hi64]);
+                self.store_raw_word(var_id, base_word_idx, byte_off / 4, lo);
+                self.store_raw_word(var_id, base_word_idx, byte_off / 4 + 1, hi);
+                Ok(())
+            }
+            Ty::Vec(sk, n) => {
+                let elem_ty = Ty::Scalar(*sk);
+                let elem_spv = self.scalar_spv(*sk);
+                let (elem_sz, _) = self.raw_ty_byte_size_align(&elem_ty);
+                for k in 0..u32::from(*n) {
+                    let c = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, c, val_id, k],
+                    );
+                    self.store_to_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + k * elem_sz,
+                        c,
+                        &elem_ty,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            Ty::Mat {
+                elem,
+                rows,
+                cols,
+                row_major,
+            } => {
+                let elem_ty = Ty::Scalar(*elem);
+                let elem_spv = self.scalar_spv(*elem);
+                let (elem_sz, _) = self.raw_ty_byte_size_align(&elem_ty);
+                let col_spv = self.spv_type(&Ty::Vec(*elem, *rows), false)?;
+                for c in 0..u32::from(*cols) {
+                    let col_id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[col_spv, col_id, val_id, c],
+                    );
+                    for r in 0..u32::from(*rows) {
+                        let e_id = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[elem_spv, e_id, col_id, r],
+                        );
+                        let off = if *row_major {
+                            byte_off + (r * u32::from(*cols) + c) * elem_sz
+                        } else {
+                            byte_off + (c * u32::from(*rows) + r) * elem_sz
+                        };
+                        self.store_to_raw_typed(var_id, base_word_idx, off, e_id, &elem_ty, span)?;
+                    }
+                }
+                Ok(())
+            }
+            Ty::Struct(sname) => {
+                let info = self.structs.get(sname).cloned().ok_or_else(|| {
+                    err(
+                        self.source_name,
+                        span,
+                        "X3000",
+                        format!("unknown struct `{sname}`"),
+                    )
+                })?;
+                let mut cur_off = 0u32;
+                for (idx, f) in info.fields.iter().enumerate() {
+                    let (fs, fa) = self.raw_ty_byte_size_align(&f.ty);
+                    cur_off = align_up(cur_off, fa);
+                    let f_spv = self.spv_type(&f.ty, false)?;
+                    let f_id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[f_spv, f_id, val_id, idx as u32],
+                    );
+                    self.store_to_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + cur_off,
+                        f_id,
+                        &f.ty,
+                        span,
+                    )?;
+                    cur_off += fs;
+                }
+                Ok(())
+            }
+            Ty::Array(elem_ty, len) => {
+                let (es, ea) = self.raw_ty_byte_size_align(elem_ty);
+                let stride = align_up(es, ea);
+                let elem_spv = self.spv_type(elem_ty, false)?;
+                for i in 0..*len {
+                    let e_id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[elem_spv, e_id, val_id, i as u32],
+                    );
+                    self.store_to_raw_typed(
+                        var_id,
+                        base_word_idx,
+                        byte_off + (i as u32) * stride,
+                        e_id,
+                        elem_ty,
+                        span,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(err(
+                self.source_name,
+                span,
+                "X3017",
+                format!("unsupported RWByteAddressBuffer.Store<T> type `{ty:?}`"),
+            )),
+        }
+    }
+
+    fn emit_templated_method_call(
+        &mut self,
+        recv: &Expr,
+        method: &str,
+        ty_arg: &Ty,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        let void_val = Val {
+            id: 0,
+            ty: Ty::Scalar(ScalarTy::Void),
+        };
+        if let ExprKind::Ident(rname) = &recv.kind {
+            if let Some(ResourceBindingInfo::ByteAddressBuf { var_id, rw, .. }) =
+                self.resources.get(rname).cloned()
+            {
+                let c4 = self.spv.const_u32(4);
+                return match method {
+                    "Load" => {
+                        if args.len() != 1 {
+                            return Err(err(
+                                self.source_name,
+                                span,
+                                "X3013",
+                                "ByteAddressBuffer.Load<T> expects 1 argument (byteOffset)",
+                            ));
+                        }
+                        let bo = self.emit_expr(&args[0])?;
+                        let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                        let base_word_idx = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_U_DIV,
+                            &[self.spv.t_u32, base_word_idx, bou.id, c4],
+                        );
+                        let id =
+                            self.load_from_raw_typed(var_id, base_word_idx, 0, ty_arg, span)?;
+                        Ok(Val {
+                            id,
+                            ty: ty_arg.clone(),
+                        })
+                    }
+                    "Store" if rw => {
+                        if args.len() != 2 {
+                            return Err(err(
+                                self.source_name,
+                                span,
+                                "X3013",
+                                "RWByteAddressBuffer.Store<T> expects 2 arguments (byteOffset, value)",
+                            ));
+                        }
+                        let bo = self.emit_expr(&args[0])?;
+                        let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                        let val = self.emit_expr(&args[1])?;
+                        let coerced = self.coerce_val(val, ty_arg, args[1].span)?;
+                        let base_word_idx = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_U_DIV,
+                            &[self.spv.t_u32, base_word_idx, bou.id, c4],
+                        );
+                        self.store_to_raw_typed(
+                            var_id,
+                            base_word_idx,
+                            0,
+                            coerced.id,
+                            ty_arg,
+                            span,
+                        )?;
+                        Ok(void_val)
+                    }
+                    "Store" => Err(err(
+                        self.source_name,
+                        span,
+                        "X3020",
+                        "cannot call Store<T> on read-only ByteAddressBuffer",
+                    )),
+                    _ => Err(err(
+                        self.source_name,
+                        span,
+                        "X3020",
+                        format!("unsupported templated ByteAddressBuffer method `{method}<T>`"),
+                    )),
+                };
+            }
+        }
+        Err(err(
+            self.source_name,
+            span,
+            "X3020",
+            format!("unsupported templated method `{method}<T>`"),
+        ))
     }
 
     fn emit_method_call(

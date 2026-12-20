@@ -5444,6 +5444,8 @@ struct DxilSpirvCtx<'a> {
     out_pos_var: Option<u32>,
     out_prim_indices_var: Option<u32>,
     out_cull_prim_var: Option<u32>,
+    out_prim_id_var: Option<u32>,
+    prim_loc_map: BTreeMap<u32, u32>,
     mesh_payload_var: Option<(u32, u32)>,
     out_depth_var: Option<u32>,
     in_vertex_id: Option<u32>,
@@ -5679,6 +5681,8 @@ impl<'a> DxilSpirvCtx<'a> {
             out_pos_var: None,
             out_prim_indices_var: None,
             out_cull_prim_var: None,
+            out_prim_id_var: None,
+            prim_loc_map: BTreeMap::new(),
             mesh_payload_var: None,
             out_depth_var: None,
             in_vertex_id: None,
@@ -8491,10 +8495,37 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             let mut created_prim_locs = BTreeSet::new();
+            let mut used_vert_locs = BTreeSet::new();
+            let mut max_vert_end = 0u32;
+            for outp in &self.module.outputs {
+                let is_pos = outp.sys_val_kind == 1
+                    || outp.semantic_name.eq_ignore_ascii_case("SV_POSITION");
+                if !is_pos {
+                    for r in 0..outp.rows.max(1) {
+                        let l = outp.start_row.saturating_add(r);
+                        used_vert_locs.insert(l);
+                        max_vert_end = max_vert_end.max(l.saturating_add(1));
+                    }
+                }
+            }
+            let prim_collides = self.module.prim_outputs.iter().any(|po| {
+                let is_cull = po.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE");
+                let is_pid =
+                    po.sys_val_kind == 7 || po.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
+                !is_cull
+                    && !is_pid
+                    && (0..po.rows.max(1))
+                        .any(|r| used_vert_locs.contains(&po.start_row.saturating_add(r)))
+            });
+            let mut next_prim_loc = max_vert_end;
             for prim_out in &self.module.prim_outputs {
                 let is_cull = prim_out
                     .semantic_name
                     .eq_ignore_ascii_case("SV_CULLPRIMITIVE");
+                let is_pid = prim_out.sys_val_kind == 7
+                    || prim_out
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_PRIMITIVEID");
                 if is_cull {
                     if self.out_cull_prim_var.is_none() {
                         let arr_ty = self.array_type(self.t_bool, max_prims);
@@ -8511,22 +8542,47 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_cull_prim_var = Some(v);
                         iface_vars.push(v);
                     }
-                } else if created_prim_locs.insert(prim_out.start_row) {
-                    let arr_ty = self.array_type(self.t_v4f32, max_prims);
-                    let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_ty, v, SC_OUTPUT],
-                    );
-                    self.spv.dec(v, DEC_LOCATION, &[prim_out.start_row]);
-                    self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
-                    if matches!(prim_out.comp_type, 1 | 2) {
-                        self.spv.dec(v, DEC_FLAT, &[]);
+                } else if is_pid {
+                    if self.out_prim_id_var.is_none() {
+                        let arr_ty = self.array_type(self.t_u32, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.out_prim_id_var = Some(v);
+                        iface_vars.push(v);
                     }
-                    self.out_prim_loc_vars.insert(prim_out.start_row, v);
-                    iface_vars.push(v);
+                } else {
+                    let loc = if prim_collides {
+                        let assigned = next_prim_loc;
+                        next_prim_loc = next_prim_loc.saturating_add(prim_out.rows.max(1));
+                        assigned
+                    } else {
+                        prim_out.start_row
+                    };
+                    self.prim_loc_map.insert(prim_out.sig_id, loc);
+                    if created_prim_locs.insert(loc) {
+                        let arr_ty = self.array_type(self.t_v4f32, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_LOCATION, &[loc]);
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                        if matches!(prim_out.comp_type, 1 | 2) {
+                            self.spv.dec(v, DEC_FLAT, &[]);
+                        }
+                        self.out_prim_loc_vars.insert(loc, v);
+                        iface_vars.push(v);
+                    }
                 }
             }
             let (idx_elem_ty, idx_builtin) = match ms.output_topology {
@@ -17390,6 +17446,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.body_ops += 1;
             }
             DXOP_EMIT_INDICES => {
+                if self.module.stage != ShaderStage::Mesh {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("emitIndices is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 if let Some(idx_var) = self.out_prim_indices_var {
                     let (prim_idx, _) = self.resolve_val_scalar(
                         args.get(1).copied().unwrap_or(0),
@@ -17443,6 +17505,12 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_GET_MESH_PAYLOAD => {
+                if self.module.stage != ShaderStage::Mesh {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("getMeshPayload is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 if let (Some(rid), Some((var_id, elem_spv_ty))) = (res_id, self.mesh_payload_var) {
                     self.val_map.insert(
                         rid,
@@ -17456,6 +17524,17 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_STORE_VERTEX_OUTPUT | DXOP_STORE_PRIMITIVE_OUTPUT => {
+                if self.module.stage != ShaderStage::Mesh {
+                    let op_name = if opcode == DXOP_STORE_PRIMITIVE_OUTPUT {
+                        "storePrimitiveOutput"
+                    } else {
+                        "storeVertexOutput"
+                    };
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("{op_name} is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
                 let sig_id = args
                     .get(1)
                     .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -18116,9 +18195,25 @@ impl<'a> DxilSpirvCtx<'a> {
             });
         let is_cull = is_primitive
             && sig.is_some_and(|s| s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE"));
-        let loc = sig.map_or(sig_id.saturating_add(row), |s| {
-            s.start_row.saturating_add(row)
-        });
+        let is_prim_id = is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
+            });
+        let loc = if is_primitive {
+            self.prim_loc_map
+                .get(&sig_id)
+                .copied()
+                .map(|base| base.saturating_add(row))
+                .unwrap_or_else(|| {
+                    sig.map_or(sig_id.saturating_add(row), |s| {
+                        s.start_row.saturating_add(row)
+                    })
+                })
+        } else {
+            sig.map_or(sig_id.saturating_add(row), |s| {
+                s.start_row.saturating_add(row)
+            })
+        };
         let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
         let (elem_idx, _) = self.resolve_val_scalar(elem_idx_arg, func_values, Some(self.t_u32));
 
@@ -18133,6 +18228,20 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_out_bool, elem_ptr, cull_var, elem_idx],
                 );
                 SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_b]);
+            }
+            return;
+        }
+        if is_prim_id {
+            if let Some(pid_var) = self.out_prim_id_var {
+                let (v_u, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_u32));
+                let ptr_out_u32 = self.ptr_type(SC_OUTPUT, self.t_u32);
+                let elem_ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_u32, elem_ptr, pid_var, elem_idx],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_u]);
             }
             return;
         }

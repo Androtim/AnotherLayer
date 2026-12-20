@@ -238,6 +238,7 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
@@ -596,6 +597,10 @@ struct ProgramDecls {
     uses_subgroup_ballot: bool,
     uses_subgroup_shuffle: bool,
     uses_subgroup_quad: bool,
+    uses_wmp_u32: bool,
+    uses_wmp_f32: bool,
+    uses_wmp_u64: bool,
+    uses_wmp_f64: bool,
     uses_int64_atomics: bool,
     uav_buf_u64_keys: BTreeSet<(u32, u32)>,
     tgsm_u64_slots: BTreeSet<u32>,
@@ -746,6 +751,10 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_subgroup_ballot = false;
     let mut uses_subgroup_shuffle = false;
     let mut uses_subgroup_quad = false;
+    let mut uses_wmp_u32 = false;
+    let mut uses_wmp_f32 = false;
+    let mut uses_wmp_u64 = false;
+    let mut uses_wmp_f64 = false;
     let mut uses_int64_atomics = false;
     let mut uav_buf_u64_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut tgsm_u64_slots: BTreeSet<u32> = BTreeSet::new();
@@ -1686,6 +1695,50 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 uses_subgroup = true;
                 uses_subgroup_quad = true;
             }
+            Sm5Opcode::WaveMultiPrefixCountBits => {
+                uses_subgroup = true;
+                uses_subgroup_ballot = true;
+            }
+            Sm5Opcode::WaveMultiPrefixIsum
+            | Sm5Opcode::WaveMultiPrefixImul
+            | Sm5Opcode::WaveMultiPrefixAnd
+            | Sm5Opcode::WaveMultiPrefixOr
+            | Sm5Opcode::WaveMultiPrefixXor => {
+                uses_subgroup = true;
+                uses_subgroup_vote = true;
+                uses_subgroup_ballot = true;
+                uses_subgroup_shuffle = true;
+                uses_subgroup_lane_id = true;
+                uses_wmp_u32 = true;
+            }
+            Sm5Opcode::WaveMultiPrefixFsum | Sm5Opcode::WaveMultiPrefixFmul => {
+                uses_subgroup = true;
+                uses_subgroup_vote = true;
+                uses_subgroup_ballot = true;
+                uses_subgroup_shuffle = true;
+                uses_subgroup_lane_id = true;
+                uses_wmp_f32 = true;
+            }
+            Sm5Opcode::WaveMultiPrefixI64sum
+            | Sm5Opcode::WaveMultiPrefixI64mul
+            | Sm5Opcode::WaveMultiPrefixI64and
+            | Sm5Opcode::WaveMultiPrefixI64or
+            | Sm5Opcode::WaveMultiPrefixI64xor => {
+                uses_subgroup = true;
+                uses_subgroup_vote = true;
+                uses_subgroup_ballot = true;
+                uses_subgroup_shuffle = true;
+                uses_subgroup_lane_id = true;
+                uses_wmp_u64 = true;
+            }
+            Sm5Opcode::WaveMultiPrefixDsum | Sm5Opcode::WaveMultiPrefixDmul => {
+                uses_subgroup = true;
+                uses_subgroup_vote = true;
+                uses_subgroup_ballot = true;
+                uses_subgroup_shuffle = true;
+                uses_subgroup_lane_id = true;
+                uses_wmp_f64 = true;
+            }
             Sm5Opcode::Atomic64Iadd
             | Sm5Opcode::Atomic64And
             | Sm5Opcode::Atomic64Or
@@ -2090,6 +2143,10 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_subgroup_ballot,
         uses_subgroup_shuffle,
         uses_subgroup_quad,
+        uses_wmp_u32,
+        uses_wmp_f32,
+        uses_wmp_u64,
+        uses_wmp_f64,
         uses_int64_atomics,
         uav_buf_u64_keys,
         tgsm_u64_slots,
@@ -2781,6 +2838,13 @@ struct LowerCtx<'a> {
     tgsm_u64_vars: BTreeMap<u32, (u32, u32)>, // slot -> (var_id, stride_words)
     t_u64: u32,
     const_u64_cache: BTreeMap<u64, u32>,
+    t_f64: u32,
+    const_f64_cache: BTreeMap<u64, u32>,
+    wmp_rem_var: u32,
+    wmp_acc_u32: u32,
+    wmp_acc_f32: u32,
+    wmp_acc_u64: u32,
+    wmp_acc_f64: u32,
     t_accel_struct: Option<u32>,
     t_ray_query: Option<u32>,
     accel_vars: BTreeMap<(u32, u32), u32>,
@@ -3023,6 +3087,13 @@ impl<'a> LowerCtx<'a> {
             tgsm_u64_vars: BTreeMap::new(),
             t_u64: 0,
             const_u64_cache: BTreeMap::new(),
+            t_f64: 0,
+            const_f64_cache: BTreeMap::new(),
+            wmp_rem_var: 0,
+            wmp_acc_u32: 0,
+            wmp_acc_f32: 0,
+            wmp_acc_u64: 0,
+            wmp_acc_f64: 0,
             t_accel_struct: None,
             t_ray_query: None,
             accel_vars: BTreeMap::new(),
@@ -5105,6 +5176,45 @@ impl<'a> LowerCtx<'a> {
                 let rv = self.b.alloc();
                 SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_rq, rv, SC_FUNCTION]);
                 self.ray_query_vars.insert(rq_id, rv);
+            }
+        }
+        if self.decls.uses_wmp_u32
+            || self.decls.uses_wmp_f32
+            || self.decls.uses_wmp_u64
+            || self.decls.uses_wmp_f64
+        {
+            let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
+            let rem_v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_u32, rem_v, SC_FUNCTION],
+            );
+            self.wmp_rem_var = rem_v;
+            if self.decls.uses_wmp_u32 {
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_u32, v, SC_FUNCTION]);
+                self.wmp_acc_u32 = v;
+            }
+            if self.decls.uses_wmp_f32 {
+                let ptr_fn_f32 = self.ptr_type(SC_FUNCTION, self.t_f32);
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_f32, v, SC_FUNCTION]);
+                self.wmp_acc_f32 = v;
+            }
+            if self.decls.uses_wmp_u64 {
+                let t_u64 = self.ensure_u64_type();
+                let ptr_fn_u64 = self.ptr_type(SC_FUNCTION, t_u64);
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_u64, v, SC_FUNCTION]);
+                self.wmp_acc_u64 = v;
+            }
+            if self.decls.uses_wmp_f64 {
+                let t_f64 = self.ensure_f64_type();
+                let ptr_fn_f64 = self.ptr_type(SC_FUNCTION, t_f64);
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_f64, v, SC_FUNCTION]);
+                self.wmp_acc_f64 = v;
             }
         }
         self.r_cache = vec![CachedReg::default(); self.r_vars.len()];
@@ -10872,6 +10982,114 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, [cnt; 4], RegValKind::U32Raw, false)?;
             }
 
+            Sm5Opcode::WaveMultiPrefixCountBits => {
+                let (dst, s_pred, s_mask) = ops3(insn)?;
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let c0 = self.const_u32(0);
+                let x = self.eval_src_masked(s_pred, RegValKind::U32Raw, 0x1)?[0];
+                let mask_words = self.eval_src_masked(s_mask, RegValKind::U32Raw, 0xF)?;
+                let cond = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[x, c0]);
+                let ballot = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, cond]);
+                let mask_vec = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &mask_words);
+                let masked = self.emit(OP_BITWISE_AND, self.t_v4u32, &[ballot, mask_vec]);
+                let cnt = self.emit(
+                    OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+                    self.t_u32,
+                    &[scope, GROUP_OP_EXCLUSIVE_SCAN, masked],
+                );
+                self.write_dst(dst, [cnt; 4], RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveMultiPrefixIsum
+            | Sm5Opcode::WaveMultiPrefixFsum
+            | Sm5Opcode::WaveMultiPrefixImul
+            | Sm5Opcode::WaveMultiPrefixFmul
+            | Sm5Opcode::WaveMultiPrefixAnd
+            | Sm5Opcode::WaveMultiPrefixOr
+            | Sm5Opcode::WaveMultiPrefixXor
+            | Sm5Opcode::WaveMultiPrefixI64sum
+            | Sm5Opcode::WaveMultiPrefixDsum
+            | Sm5Opcode::WaveMultiPrefixI64mul
+            | Sm5Opcode::WaveMultiPrefixDmul
+            | Sm5Opcode::WaveMultiPrefixI64and
+            | Sm5Opcode::WaveMultiPrefixI64or
+            | Sm5Opcode::WaveMultiPrefixI64xor => {
+                let (dst, s_src, s_mask) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let mask_words = self.eval_src_masked(s_mask, RegValKind::U32Raw, 0xF)?;
+                // op_kind: 0=Sum, 1=And, 2=Or, 3=Xor, 4=Product
+                let (op_kind, is_64, is_float) = match insn.opcode {
+                    Sm5Opcode::WaveMultiPrefixIsum => (0u32, false, false),
+                    Sm5Opcode::WaveMultiPrefixFsum => (0, false, true),
+                    Sm5Opcode::WaveMultiPrefixImul => (4, false, false),
+                    Sm5Opcode::WaveMultiPrefixFmul => (4, false, true),
+                    Sm5Opcode::WaveMultiPrefixAnd => (1, false, false),
+                    Sm5Opcode::WaveMultiPrefixOr => (2, false, false),
+                    Sm5Opcode::WaveMultiPrefixXor => (3, false, false),
+                    Sm5Opcode::WaveMultiPrefixI64sum => (0, true, false),
+                    Sm5Opcode::WaveMultiPrefixDsum => (0, true, true),
+                    Sm5Opcode::WaveMultiPrefixI64mul => (4, true, false),
+                    Sm5Opcode::WaveMultiPrefixDmul => (4, true, true),
+                    Sm5Opcode::WaveMultiPrefixI64and => (1, true, false),
+                    Sm5Opcode::WaveMultiPrefixI64or => (2, true, false),
+                    Sm5Opcode::WaveMultiPrefixI64xor => (3, true, false),
+                    _ => unreachable!(),
+                };
+                if is_64 {
+                    let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                    let (op_ty, acc_var) = if is_float {
+                        (self.ensure_f64_type(), self.wmp_acc_f64)
+                    } else {
+                        (self.ensure_u64_type(), self.wmp_acc_u64)
+                    };
+                    let mut out = [0u32; 4];
+                    for comp in 0..2 {
+                        let lo_bit = 1u8 << (comp * 2);
+                        let hi_bit = 1u8 << (comp * 2 + 1);
+                        if (mask & (lo_bit | hi_bit)) != 0 {
+                            let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                            let in_val = if is_float {
+                                self.bitcast(op_ty, u64_val)
+                            } else {
+                                u64_val
+                            };
+                            let res = self.emit_wave_multi_prefix_loop(
+                                in_val, mask_words, op_ty, op_kind, is_float, acc_var,
+                            );
+                            let res_u64 = if is_float {
+                                let t_u64 = self.ensure_u64_type();
+                                self.bitcast(t_u64, res)
+                            } else {
+                                res
+                            };
+                            let (lo, hi) = self.unpack_u64(res_u64);
+                            out[comp * 2] = lo;
+                            out[comp * 2 + 1] = hi;
+                        }
+                    }
+                    self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+                } else {
+                    let (kind, op_ty, acc_var) = if is_float {
+                        (RegValKind::F32, self.t_f32, self.wmp_acc_f32)
+                    } else {
+                        (RegValKind::U32Raw, self.t_u32, self.wmp_acc_u32)
+                    };
+                    let srcs = self.eval_src_masked(s_src, kind, mask)?;
+                    let mut out = [0u32; 4];
+                    for lane in 0..4 {
+                        if (mask & (1 << lane)) != 0 {
+                            out[lane] = self.emit_wave_multi_prefix_loop(
+                                srcs[lane], mask_words, op_ty, op_kind, is_float, acc_var,
+                            );
+                        }
+                    }
+                    self.write_dst(dst, out, kind, false)?;
+                }
+            }
+
             Sm5Opcode::WaveActiveIsum
             | Sm5Opcode::WaveActiveFsum
             | Sm5Opcode::WaveActiveImul
@@ -11859,6 +12077,154 @@ impl<'a> LowerCtx<'a> {
         );
         self.const_u64_cache.insert(val, id);
         id
+    }
+
+    fn ensure_f64_type(&mut self) -> u32 {
+        if self.t_f64 != 0 {
+            return self.t_f64;
+        }
+        self.b.cap(CAP_FLOAT64);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_FLOAT, &[t, 64]);
+        self.t_f64 = t;
+        t
+    }
+
+    fn const_f64_bits(&mut self, bits: u64) -> u32 {
+        if let Some(&id) = self.const_f64_cache.get(&bits) {
+            return id;
+        }
+        let t_f64 = self.ensure_f64_type();
+        let id = self.b.alloc();
+        SpvBuilder::push_inst(
+            &mut self.b.types_globals,
+            OP_CONSTANT,
+            &[t_f64, id, bits as u32, (bits >> 32) as u32],
+        );
+        self.const_f64_cache.insert(bits, id);
+        id
+    }
+
+    fn emit_wave_multi_prefix_loop(
+        &mut self,
+        val: u32,
+        mask_words: [u32; 4],
+        op_ty: u32,
+        op_kind: u32,
+        is_float: bool,
+        acc_var: u32,
+    ) -> u32 {
+        let init_id = if is_float && op_ty == self.t_f32 {
+            if op_kind == 4 {
+                self.const_f32_as_f32(1.0)
+            } else {
+                self.const_f32_as_f32(0.0)
+            }
+        } else if is_float {
+            if op_kind == 4 {
+                self.const_f64_bits(1.0f64.to_bits())
+            } else {
+                self.const_f64_bits(0.0f64.to_bits())
+            }
+        } else if op_ty == self.t_u64 && self.t_u64 != 0 {
+            match op_kind {
+                4 => self.const_u64(1),
+                1 => self.const_u64(u64::MAX),
+                _ => self.const_u64(0),
+            }
+        } else {
+            match op_kind {
+                4 => self.const_u32(1),
+                1 => self.const_u32(u32::MAX),
+                _ => self.const_u32(0),
+            }
+        };
+        let c0 = self.const_u32(0);
+        let c1 = self.const_u32(1);
+        let c_all = self.const_u32(u32::MAX);
+        let c_true = self.const_bool(true);
+        let scope = self.const_u32(SCOPE_SUBGROUP);
+        let rem_var = self.wmp_rem_var;
+
+        let lane_id = if let Some(lv) = self.in_subgroup_local_id {
+            self.load(self.t_u32, lv)
+        } else {
+            c0
+        };
+        let active_bal = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, c_true]);
+
+        self.flush_and_invalidate_reg_cache();
+        self.emit_void(OP_STORE, &[acc_var, init_id]);
+
+        let combine_op = match (op_kind, is_float) {
+            (0, true) => OP_F_ADD,
+            (0, false) => OP_I_ADD,
+            (1, false) => OP_BITWISE_AND,
+            (2, false) => OP_BITWISE_OR,
+            (3, false) => OP_BITWISE_XOR,
+            (4, true) => OP_F_MUL,
+            (4, false) => OP_I_MUL,
+            (_, true) => OP_F_ADD,
+            _ => OP_I_ADD,
+        };
+
+        for (word_idx, &mask_word) in mask_words.iter().enumerate() {
+            let word_base = self.const_u32((word_idx as u32) * 32);
+            let word_next = self.const_u32(((word_idx as u32) + 1) * 32);
+            let active_word = self.emit(
+                OP_COMPOSITE_EXTRACT,
+                self.t_u32,
+                &[active_bal, word_idx as u32],
+            );
+            let ge_next = self.emit(OP_U_GREATER_THAN_EQUAL, self.t_bool, &[lane_id, word_next]);
+            let lt_base = self.emit(OP_U_LESS_THAN, self.t_bool, &[lane_id, word_base]);
+            let rel_raw = self.emit(OP_I_SUB, self.t_u32, &[lane_id, word_base]);
+            let rel_lo = self.emit(OP_SELECT, self.t_u32, &[lt_base, c0, rel_raw]);
+            let safe_rel = self.emit(OP_SELECT, self.t_u32, &[ge_next, c0, rel_lo]);
+            let bit = self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[c1, safe_rel]);
+            let lt_mid = self.emit(OP_I_SUB, self.t_u32, &[bit, c1]);
+            let lt_a = self.emit(OP_SELECT, self.t_u32, &[lt_base, c0, lt_mid]);
+            let lt_mask = self.emit(OP_SELECT, self.t_u32, &[ge_next, c_all, lt_a]);
+            let ma = self.emit(OP_BITWISE_AND, self.t_u32, &[mask_word, active_word]);
+            let init_rem = self.emit(OP_BITWISE_AND, self.t_u32, &[ma, lt_mask]);
+            self.emit_void(OP_STORE, &[rem_var, init_rem]);
+
+            let header_lbl = self.b.alloc();
+            let body_lbl = self.b.alloc();
+            let cont_lbl = self.b.alloc();
+            let merge_lbl = self.b.alloc();
+
+            self.emit_void(OP_BRANCH, &[header_lbl]);
+            self.emit_void(OP_LABEL, &[header_lbl]);
+            let rem = self.load(self.t_u32, rem_var);
+            let has_bit = self.emit(OP_I_NOT_EQUAL, self.t_bool, &[rem, c0]);
+            let any_rem = self.emit(OP_GROUP_NON_UNIFORM_ANY, self.t_bool, &[scope, has_bit]);
+            self.emit_void(OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+            self.emit_void(OP_BRANCH_CONDITIONAL, &[any_rem, body_lbl, merge_lbl]);
+
+            self.emit_void(OP_LABEL, &[body_lbl]);
+            let lsb = self.glsl(GLSL_FIND_I_LSB, self.t_i32, &[rem]);
+            let lsb_u = self.bitcast(self.t_u32, lsb);
+            let abs_lane = self.emit(OP_I_ADD, self.t_u32, &[lsb_u, word_base]);
+            let src_lane = self.emit(OP_SELECT, self.t_u32, &[has_bit, abs_lane, lane_id]);
+            let shuffled = self.emit(OP_GROUP_NON_UNIFORM_SHUFFLE, op_ty, &[scope, val, src_lane]);
+            let cur_acc = self.load(op_ty, acc_var);
+            let combined = self.emit(combine_op, op_ty, &[cur_acc, shuffled]);
+            let next_acc = self.emit(OP_SELECT, op_ty, &[has_bit, combined, cur_acc]);
+            self.emit_void(OP_STORE, &[acc_var, next_acc]);
+            let rem_minus_1 = self.emit(OP_I_SUB, self.t_u32, &[rem, c1]);
+            let cleared = self.emit(OP_BITWISE_AND, self.t_u32, &[rem, rem_minus_1]);
+            let next_rem = self.emit(OP_SELECT, self.t_u32, &[has_bit, cleared, rem]);
+            self.emit_void(OP_STORE, &[rem_var, next_rem]);
+            self.emit_void(OP_BRANCH, &[cont_lbl]);
+
+            self.emit_void(OP_LABEL, &[cont_lbl]);
+            self.emit_void(OP_BRANCH, &[header_lbl]);
+
+            self.emit_void(OP_LABEL, &[merge_lbl]);
+        }
+
+        self.load(op_ty, acc_var)
     }
 
     fn pack_u64(&mut self, lo: u32, hi: u32) -> u32 {

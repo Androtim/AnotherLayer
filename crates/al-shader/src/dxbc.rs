@@ -306,6 +306,22 @@ pub(crate) const SM5_OP_IMM_ATOMIC64_IMIN: u16 = 0x34F;
 pub(crate) const SM5_OP_IMM_ATOMIC64_UMIN: u16 = 0x350;
 pub(crate) const SM5_OP_IMM_ATOMIC64_IMAX: u16 = 0x351;
 pub(crate) const SM5_OP_IMM_ATOMIC64_UMAX: u16 = 0x352;
+// Internal SM6.6 extension opcodes for WaveMultiPrefix* (11-bit opcode space 0x360..=0x36E).
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_ISUM: u16 = 0x360;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_FSUM: u16 = 0x361;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_IMUL: u16 = 0x362;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_FMUL: u16 = 0x363;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_AND: u16 = 0x364;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_OR: u16 = 0x365;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_XOR: u16 = 0x366;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_COUNT_BITS: u16 = 0x367;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64SUM: u16 = 0x368;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_DSUM: u16 = 0x369;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64MUL: u16 = 0x36A;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_DMUL: u16 = 0x36B;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64AND: u16 = 0x36C;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64OR: u16 = 0x36D;
+pub(crate) const SM5_OP_WAVE_MULTI_PREFIX_I64XOR: u16 = 0x36E;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -812,6 +828,21 @@ pub enum Sm5Opcode {
     WaveActiveCountBits,
     WavePrefixImul,
     WavePrefixFmul,
+    WaveMultiPrefixIsum,
+    WaveMultiPrefixFsum,
+    WaveMultiPrefixImul,
+    WaveMultiPrefixFmul,
+    WaveMultiPrefixAnd,
+    WaveMultiPrefixOr,
+    WaveMultiPrefixXor,
+    WaveMultiPrefixCountBits,
+    WaveMultiPrefixI64sum,
+    WaveMultiPrefixDsum,
+    WaveMultiPrefixI64mul,
+    WaveMultiPrefixDmul,
+    WaveMultiPrefixI64and,
+    WaveMultiPrefixI64or,
+    WaveMultiPrefixI64xor,
     RayQueryTraceRayInline,
     RayQueryProceed,
     RayQueryAbort,
@@ -1786,6 +1817,21 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_WAVE_ACTIVE_COUNT_BITS => Sm5Opcode::WaveActiveCountBits,
         SM5_OP_WAVE_PREFIX_IMUL => Sm5Opcode::WavePrefixImul,
         SM5_OP_WAVE_PREFIX_FMUL => Sm5Opcode::WavePrefixFmul,
+        SM5_OP_WAVE_MULTI_PREFIX_ISUM => Sm5Opcode::WaveMultiPrefixIsum,
+        SM5_OP_WAVE_MULTI_PREFIX_FSUM => Sm5Opcode::WaveMultiPrefixFsum,
+        SM5_OP_WAVE_MULTI_PREFIX_IMUL => Sm5Opcode::WaveMultiPrefixImul,
+        SM5_OP_WAVE_MULTI_PREFIX_FMUL => Sm5Opcode::WaveMultiPrefixFmul,
+        SM5_OP_WAVE_MULTI_PREFIX_AND => Sm5Opcode::WaveMultiPrefixAnd,
+        SM5_OP_WAVE_MULTI_PREFIX_OR => Sm5Opcode::WaveMultiPrefixOr,
+        SM5_OP_WAVE_MULTI_PREFIX_XOR => Sm5Opcode::WaveMultiPrefixXor,
+        SM5_OP_WAVE_MULTI_PREFIX_COUNT_BITS => Sm5Opcode::WaveMultiPrefixCountBits,
+        SM5_OP_WAVE_MULTI_PREFIX_I64SUM => Sm5Opcode::WaveMultiPrefixI64sum,
+        SM5_OP_WAVE_MULTI_PREFIX_DSUM => Sm5Opcode::WaveMultiPrefixDsum,
+        SM5_OP_WAVE_MULTI_PREFIX_I64MUL => Sm5Opcode::WaveMultiPrefixI64mul,
+        SM5_OP_WAVE_MULTI_PREFIX_DMUL => Sm5Opcode::WaveMultiPrefixDmul,
+        SM5_OP_WAVE_MULTI_PREFIX_I64AND => Sm5Opcode::WaveMultiPrefixI64and,
+        SM5_OP_WAVE_MULTI_PREFIX_I64OR => Sm5Opcode::WaveMultiPrefixI64or,
+        SM5_OP_WAVE_MULTI_PREFIX_I64XOR => Sm5Opcode::WaveMultiPrefixI64xor,
         SM5_OP_RAY_QUERY_TRACE_RAY_INLINE => Sm5Opcode::RayQueryTraceRayInline,
         SM5_OP_RAY_QUERY_PROCEED => Sm5Opcode::RayQueryProceed,
         SM5_OP_RAY_QUERY_ABORT => Sm5Opcode::RayQueryAbort,

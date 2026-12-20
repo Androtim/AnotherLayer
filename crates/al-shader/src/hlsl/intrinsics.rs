@@ -1670,6 +1670,12 @@ pub(crate) fn eval_builtin_call(
         | "WavePrefixSum"
         | "WavePrefixProduct"
         | "WavePrefixCountBits"
+        | "WaveMultiPrefixSum"
+        | "WaveMultiPrefixProduct"
+        | "WaveMultiPrefixCountBits"
+        | "WaveMultiPrefixBitAnd"
+        | "WaveMultiPrefixBitOr"
+        | "WaveMultiPrefixBitXor"
         | "WaveReadLaneAt"
         | "WaveReadLaneFirst"
         | "QuadReadLaneAt"
@@ -4914,6 +4920,121 @@ fn emit_wave_intrinsic(
             );
             let out_ty = val.ty.clone();
             l.free_val(&val);
+            Ok(Val {
+                ty: out_ty,
+                regs: vec![dst],
+            })
+        }
+        "WaveMultiPrefixCountBits" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let raw = l.eval_expr(&args[0])?;
+            let b = l.cast_val(&raw, &Ty::Scalar(ScalarTy::Bool), args[0].span)?;
+            l.free_val(&raw);
+            let mask_raw = l.eval_expr(&args[1])?;
+            let mask_u4 = l.cast_val(&mask_raw, &Ty::Vec(ScalarTy::Uint, 4), args[1].span)?;
+            l.free_val(&mask_raw);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_WAVE_MULTI_PREFIX_COUNT_BITS,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0x1),
+                    Op::src_r(b.regs[0], [0, 0, 0, 0]),
+                    Op::src_r(mask_u4.regs[0], [0, 1, 2, 3]),
+                ],
+            );
+            l.free_val(&b);
+            l.free_val(&mask_u4);
+            Ok(Val {
+                ty: Ty::Scalar(ScalarTy::Uint),
+                regs: vec![dst],
+            })
+        }
+        "WaveMultiPrefixSum"
+        | "WaveMultiPrefixProduct"
+        | "WaveMultiPrefixBitAnd"
+        | "WaveMultiPrefixBitOr"
+        | "WaveMultiPrefixBitXor" => {
+            expect_arg_count(l, name, args, 2, span)?;
+            let val = l.eval_expr(&args[0])?;
+            let is_bit_op = matches!(
+                name,
+                "WaveMultiPrefixBitAnd" | "WaveMultiPrefixBitOr" | "WaveMultiPrefixBitXor"
+            );
+            let sk = match val.ty.scalar_kind() {
+                Some(s @ (ScalarTy::Int | ScalarTy::Uint | ScalarTy::Int64 | ScalarTy::Uint64)) => {
+                    s
+                }
+                Some(s @ (ScalarTy::Float | ScalarTy::Double)) if !is_bit_op => s,
+                _ => {
+                    l.free_val(&val);
+                    let kind_desc = if is_bit_op {
+                        "int, uint, int64_t, or uint64_t"
+                    } else {
+                        "float, double, int, uint, int64_t, or uint64_t"
+                    };
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        format!("`{name}` expects {kind_desc} scalar/vector"),
+                    ));
+                }
+            };
+            let is_64 = matches!(sk, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64);
+            if is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
+                l.free_val(&val);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    format!("`{name}` supports up to 2-component 64-bit vectors in SM5 lowering"),
+                ));
+            }
+            let mask_raw = l.eval_expr(&args[1])?;
+            let mask_u4 = l.cast_val(&mask_raw, &Ty::Vec(ScalarTy::Uint, 4), args[1].span)?;
+            l.free_val(&mask_raw);
+            let op = match (name, sk) {
+                ("WaveMultiPrefixSum", ScalarTy::Float) => OP_WAVE_MULTI_PREFIX_FSUM,
+                ("WaveMultiPrefixSum", ScalarTy::Double) => OP_WAVE_MULTI_PREFIX_DSUM,
+                ("WaveMultiPrefixSum", ScalarTy::Int64 | ScalarTy::Uint64) => {
+                    OP_WAVE_MULTI_PREFIX_I64SUM
+                }
+                ("WaveMultiPrefixSum", _) => OP_WAVE_MULTI_PREFIX_ISUM,
+                ("WaveMultiPrefixProduct", ScalarTy::Float) => OP_WAVE_MULTI_PREFIX_FMUL,
+                ("WaveMultiPrefixProduct", ScalarTy::Double) => OP_WAVE_MULTI_PREFIX_DMUL,
+                ("WaveMultiPrefixProduct", ScalarTy::Int64 | ScalarTy::Uint64) => {
+                    OP_WAVE_MULTI_PREFIX_I64MUL
+                }
+                ("WaveMultiPrefixProduct", _) => OP_WAVE_MULTI_PREFIX_IMUL,
+                ("WaveMultiPrefixBitAnd", ScalarTy::Int64 | ScalarTy::Uint64) => {
+                    OP_WAVE_MULTI_PREFIX_I64AND
+                }
+                ("WaveMultiPrefixBitAnd", _) => OP_WAVE_MULTI_PREFIX_AND,
+                ("WaveMultiPrefixBitOr", ScalarTy::Int64 | ScalarTy::Uint64) => {
+                    OP_WAVE_MULTI_PREFIX_I64OR
+                }
+                ("WaveMultiPrefixBitOr", _) => OP_WAVE_MULTI_PREFIX_OR,
+                ("WaveMultiPrefixBitXor", ScalarTy::Int64 | ScalarTy::Uint64) => {
+                    OP_WAVE_MULTI_PREFIX_I64XOR
+                }
+                ("WaveMultiPrefixBitXor", _) => OP_WAVE_MULTI_PREFIX_XOR,
+                _ => unreachable!(),
+            };
+            let wmask = ty_mask(&val.ty);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                op,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, wmask),
+                    Op::src_r(val.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(mask_u4.regs[0], [0, 1, 2, 3]),
+                ],
+            );
+            let out_ty = val.ty.clone();
+            l.free_val(&val);
+            l.free_val(&mask_u4);
             Ok(Val {
                 ty: out_ty,
                 regs: vec![dst],
