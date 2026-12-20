@@ -506,6 +506,46 @@ fn ws_opaque_response_field_keeps_header_and_first_frame() {
     exchange(false, FirstFrame::WithOpaqueField);
 }
 
+fn invalid_upgrade_reply(case: &str, accept: &str) -> String {
+    let mut response = switching_protocols(accept);
+    match case {
+        "missing accept" => {
+            response = response.replace(&format!("Sec-WebSocket-Accept: {accept}\r\n"), "")
+        }
+        "duplicate accept" => response.push_str(&format!("sec-websocket-accept: {accept}\r\n")),
+        "invalid accept" => {
+            let different = if accept.starts_with('A') { 'B' } else { 'A' };
+            response = response.replace(accept, &format!("{different}{}", &accept[1..]));
+        }
+        "connection" => {
+            response = response.replace("keep-alive, UpGrAdE", "keep-alive, NopeUpgrade")
+        }
+        "upgrade" => response = response.replace("WebSocket", "h2c"),
+        "protocol" => response.push_str("Sec-WebSocket-Protocol: unsupported\r\n"),
+        // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
+        "content length" => response.push_str("Content-Length: 0\r\n"),
+        // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
+        "transfer encoding" => response.push_str("Transfer-Encoding: chunked\r\n"),
+        "both framing fields" => {
+            response.push_str("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n")
+        }
+        _ => unreachable!(),
+    }
+    response
+}
+
+#[test]
+fn winhttp_round1_f4_bad_upgrade_fixture_preserves_accept() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.2
+    let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    let valid = switching_protocols(accept);
+    let invalid = invalid_upgrade_reply("upgrade", accept);
+    assert_eq!(
+        invalid,
+        valid.replace("\r\nUpgrade: WebSocket\r\n", "\r\nUpgrade: h2c\r\n")
+    );
+}
+
 #[test]
 fn invalid_upgrade_replies_keep_status_but_drop_socket() {
     for case in [
@@ -521,32 +561,7 @@ fn invalid_upgrade_replies_keep_status_but_drop_socket() {
     ] {
         let peer = Peer::start(None, move |mut io| {
             let accept = request_accept(&io.read_request());
-            let mut response = switching_protocols(&accept);
-            match case {
-                "missing accept" => {
-                    response = response.replace(&format!("Sec-WebSocket-Accept: {accept}\r\n"), "")
-                }
-                "duplicate accept" => {
-                    response.push_str(&format!("sec-websocket-accept: {accept}\r\n"))
-                }
-                "invalid accept" => {
-                    let different = if accept.starts_with('A') { 'B' } else { 'A' };
-                    response = response.replace(&accept, &format!("{different}{}", &accept[1..]));
-                }
-                "connection" => {
-                    response = response.replace("keep-alive, UpGrAdE", "keep-alive, NopeUpgrade")
-                }
-                "upgrade" => response = response.replace("WebSocket", "h2c"),
-                "protocol" => response.push_str("Sec-WebSocket-Protocol: unsupported\r\n"),
-                // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
-                "content length" => response.push_str("Content-Length: 0\r\n"),
-                // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
-                "transfer encoding" => response.push_str("Transfer-Encoding: chunked\r\n"),
-                "both framing fields" => {
-                    response.push_str("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n")
-                }
-                _ => unreachable!(),
-            }
+            let mut response = invalid_upgrade_reply(case, &accept);
             response.push_str("\r\n");
             io.send(response.as_bytes());
             io.expect_eof();
@@ -1484,6 +1499,259 @@ fn winhttp_aeg_f2_refused_ws_upgrade_requires_a_complete_bounded_body() {
     }
     peer.finish();
     assert_eq!((send, error), (0, ERROR_WINHTTP_CANNOT_CONNECT));
+}
+
+fn round1_refusal(
+    secure: bool,
+    reply: Vec<u8>,
+    eof_after_reply: bool,
+) -> Result<(u32, String, Vec<u8>), u32> {
+    let state = WinHttpState::new();
+    let tls = secure.then(|| {
+        let (trust, server) = tls_peer();
+        state.enable_loopback_tls(trust);
+        server
+    });
+    let peer = Peer::start(tls, move |mut io| {
+        let head = io.read_request();
+        assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+        request_accept(&head);
+        io.send(&reply);
+        if eof_after_reply {
+            if let Some(tls) = &mut io.tls {
+                io.socket.write_all(&tls.send_close_notify()).unwrap();
+            }
+            io.socket.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        io.expect_eof();
+    });
+    let (session, connection, request) = client_request(&state, peer.address.port(), secure);
+    set_upgrade(&state, request);
+    let sent = send_request(&state, request, "");
+    let send_error = state.last_error();
+    let received = state.receive_response(request, ptr::null_mut());
+    let result = if sent == 0 {
+        assert_eq!(
+            (received, state.last_error()),
+            (0, ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+        );
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_STATUS_CODE, None),
+            None
+        );
+        Err(send_error)
+    } else {
+        assert_eq!(received, 1);
+        let status = query_status(&state, request);
+        let length = query_header(&state, request, WINHTTP_QUERY_CONTENT_LENGTH, None).unwrap();
+        let mut body = [0; 3];
+        let count = read_http_body(&state, request, &mut body);
+        Ok((status, length, body[..count as usize].to_vec()))
+    };
+    assert_eq!(
+        state.take_upgrade(request).err(),
+        Some(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+    );
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
+    result
+}
+
+#[test]
+fn winhttp_round1_f1_rejects_conflicting_content_lengths_in_either_order() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+    let mut conflicting = Vec::new();
+    for secure in [false, true] {
+        for (first, second) in [(3, 0), (0, 3)] {
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {first}\r\ncOnTeNt-LeNgTh: {second}\r\n\r\nno!"
+            );
+            conflicting.push((
+                secure,
+                first,
+                second,
+                round1_refusal(secure, reply.into_bytes(), false),
+            ));
+        }
+    }
+    assert!(
+        conflicting
+            .iter()
+            .all(|(_, _, _, result)| *result == Err(ERROR_WINHTTP_CANNOT_CONNECT)),
+        "TLS, first length, second length, and API result: {conflicting:?}"
+    );
+}
+
+#[test]
+fn winhttp_round1_f1_accepts_consistent_content_length_fields_and_lists() {
+    let mut replies = Vec::new();
+    for secure in [false, true] {
+        for (fields, length) in [
+            ("Content-Length: 3\r\nContent-Length: 3\r\n", "3"),
+            ("Content-Length: 3, 3\r\n", "3, 3"),
+        ] {
+            let reply = format!("HTTP/1.1 403 Forbidden\r\n{fields}\r\nno!");
+            let observed = round1_refusal(secure, reply.into_bytes(), false);
+            replies.push((
+                secure,
+                fields,
+                observed,
+                Ok((403, length.to_owned(), b"no!".to_vec())),
+            ));
+        }
+    }
+    assert!(
+        replies
+            .iter()
+            .all(|(_, _, observed, expected)| observed == expected),
+        "TLS, length fields, API result, and expected result: {replies:?}"
+    );
+}
+
+#[test]
+fn winhttp_round1_f2_rejects_duplicate_of_nbsp_field_before_and_after_option() {
+    let mut observations = Vec::new();
+    for option_first in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state = WinHttpState::new();
+        let (session, connection, request) =
+            client_request(&state, listener.local_addr().unwrap().port(), false);
+        if option_first {
+            set_upgrade(&state, request);
+        }
+        assert_eq!(
+            add_fields(&state, request, "X-Label: old\r\n", WINHTTP_ADDREQ_FLAG_ADD),
+            1
+        );
+        assert_eq!(
+            add_fields(
+                &state,
+                request,
+                "X-Label: \u{00a0}\r\n",
+                WINHTTP_ADDREQ_FLAG_REPLACE
+            ),
+            1
+        );
+        let before = state.request_headers(request);
+        let add = add_fields(
+            &state,
+            request,
+            "x-label: new\r\n",
+            WINHTTP_ADDREQ_FLAG_ADD_IF_NEW,
+        );
+        let add_error = state.last_error();
+        let unchanged = state.request_headers(request) == before;
+        if !option_first {
+            set_upgrade(&state, request);
+        }
+        let (send, send_error, wire) = thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                let mut io = accept_retry_connection(&listener)?;
+                let head = io.read_request();
+                let accept = request_accept(&head);
+                let values = head
+                    .split("\r\n")
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("X-Label"))
+                    .map(|(_, value)| value.as_bytes().to_vec())
+                    .collect::<Vec<_>>();
+                io.send(format!("{}\r\n", switching_protocols(&accept)).as_bytes());
+                io.expect_eof();
+                Some(values)
+            });
+            let send = send_request(&state, request, "");
+            let send_error = state.last_error();
+            if send == 1 {
+                assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+                assert_eq!(query_status(&state, request), 101);
+                drop(state.take_upgrade(request).unwrap());
+            }
+            for handle in [request, connection, session] {
+                assert_eq!(state.close_handle(handle), 1);
+            }
+            (send, send_error, peer.join().unwrap())
+        });
+        observations.push((
+            option_first,
+            add,
+            add_error,
+            unchanged,
+            send,
+            send_error,
+            wire,
+        ));
+    }
+    let expected_wire = Some(vec![b" \xc2\xa0".to_vec()]);
+    assert_eq!(
+        observations,
+        [false, true].map(|option_first| {
+            (option_first, 0, ERROR_INVALID_PARAMETER, true, 1, ERROR_SUCCESS, expected_wire.clone())
+        }),
+        "option before adds, AddRequestHeaders result/error, unchanged fields, SendRequest result/error, raw field values"
+    );
+}
+
+#[test]
+fn winhttp_round1_f3_rejects_eof_before_response_head_terminator() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-2.1
+    let incomplete: [&[u8]; 3] = [
+        b"HTTP/1.1 204 No Content\r\nX-Refusal: first\r\n",
+        b"HTTP/1.1 403 Forbidden\r\n",
+        b"HTTP/1.1 403 Forbidden",
+    ];
+    let mut truncated = Vec::new();
+    for secure in [false, true] {
+        for reply in incomplete {
+            truncated.push((secure, reply, round1_refusal(secure, reply.to_vec(), true)));
+        }
+        assert_eq!(
+            round1_refusal(
+                secure,
+                b"HTTP/1.1 204 No Content\r\nX-Refusal: first\r\n\r\n".to_vec(),
+                false,
+            ),
+            Ok((204, "0".to_owned(), Vec::new()))
+        );
+    }
+    assert!(
+        truncated
+            .iter()
+            .all(|(_, _, result)| *result == Err(ERROR_WINHTTP_CANNOT_CONNECT)),
+        "TLS, incomplete reply, and API result: {truncated:?}"
+    );
+}
+
+#[test]
+fn winhttp_round1_f5_reports_original_implicit_length_after_partial_read() {
+    let peer = Peer::start(None, |mut io| {
+        let head = io.read_request();
+        assert!(head.starts_with("GET /test HTTP/1.1\r\n"));
+        assert!(header_values(&head, "Upgrade").is_empty());
+        io.send(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nno!");
+        io.socket.shutdown(std::net::Shutdown::Write).unwrap();
+        io.expect_eof();
+    });
+    let state = WinHttpState::new();
+    let (session, connection, request) = client_request(&state, peer.address.port(), false);
+    assert_eq!(send_request(&state, request, ""), 1);
+    assert_eq!(state.receive_response(request, ptr::null_mut()), 1);
+    let mut body = [0; 3];
+    assert_eq!(read_http_body(&state, request, &mut body[..1]), 1);
+    assert_eq!(query_status(&state, request), 200);
+    assert_eq!(
+        query_header(&state, request, WINHTTP_QUERY_CONTENT_LENGTH, None).as_deref(),
+        Some("3")
+    );
+    assert_eq!(read_http_body(&state, request, &mut body[1..]), 2);
+    assert_eq!(&body, b"no!");
+    assert_eq!(read_http_body(&state, request, &mut body), 0);
+    for handle in [request, connection, session] {
+        assert_eq!(state.close_handle(handle), 1);
+    }
+    peer.finish();
 }
 
 #[test]
