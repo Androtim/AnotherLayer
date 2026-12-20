@@ -354,13 +354,22 @@ struct Wire {
 
 impl Wire {
     fn take(&mut self, count: usize) -> Vec<u8> {
+        let bytes = self.take_until_eof(count);
+        assert_eq!(bytes.len(), count, "EOF before masked client frame");
+        bytes
+    }
+
+    fn take_until_eof(&mut self, count: usize) -> Vec<u8> {
         let deadline = Instant::now() + SERVER_TIMEOUT;
         while self.pending.len() < count {
             let bytes = self.io.read_app(deadline);
-            assert!(!bytes.is_empty(), "EOF before masked client frame");
+            if bytes.is_empty() {
+                break;
+            }
             self.pending.extend(bytes);
         }
-        self.pending.drain(..count).collect()
+        let available = count.min(self.pending.len());
+        self.pending.drain(..available).collect()
     }
 
     fn expect_frame(&mut self, first: u8, expected: &[u8]) {
@@ -1505,14 +1514,17 @@ fn aeg_f3_close_sends_before_timing_out_with_silent_peer() {
 fn aeg_f3_shutdown_writer_uses_finite_request_send_timeout() {
     let _global = Global::acquire();
     let (http, ws) = (Http::resolve(), Ws::resolve());
-    let send_ms = 80;
+    // Within the transport's existing 100–30000 ms clamp for finite socket timeouts.
+    let send_ms = 200;
+    let receive_ms = 4000;
+    let limit = Duration::from_millis(1500);
     for secure in [false, true] {
         let server = peer(secure, b"", Wire::eof);
         let request = http.request(server.address.port(), secure);
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
         // SAFETY: SetTimeouts takes an opaque request handle and integer timeouts.
         assert_eq!(
-            unsafe { (http.set_timeouts)(request.request, 2000, 2000, send_ms, 2000) },
+            unsafe { (http.set_timeouts)(request.request, 2000, 2000, send_ms, receive_ms) },
             1
         );
         http.exchange(request.request);
@@ -1528,12 +1540,13 @@ fn aeg_f3_shutdown_writer_uses_finite_request_send_timeout() {
                 let code = ws.end(socket, NORMAL_CLOSURE, b"", true);
                 sent.send((code, started.elapsed())).unwrap();
             });
-            let while_blocked = result.recv_timeout(SERVER_TIMEOUT);
+            let while_blocked = result.recv_timeout(limit);
             drop(writer);
+            eprintln!("Shutdown with held writer: TLS={secure} outcome={while_blocked:?}");
             let (code, elapsed) = while_blocked.expect("shutdown must finish while writer is held");
             assert_eq!(code, TIMEOUT);
             assert!(
-                elapsed >= Duration::from_millis(send_ms as u64),
+                (Duration::from_millis(send_ms as u64)..limit).contains(&elapsed),
                 "{elapsed:?}"
             );
         });
@@ -1757,6 +1770,129 @@ fn ws_control_during_write() {
 #[test]
 fn wss_control_during_write() {
     receive_during_application_write(true, true);
+}
+
+#[test]
+fn pr3_review1_f1_ws_queued_pong_outlives_receive() {
+    queued_pong_outlives_receive(false);
+}
+
+#[test]
+fn pr3_review1_f1_wss_queued_pong_outlives_receive() {
+    queued_pong_outlives_receive(true);
+}
+
+// Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2
+fn matches_masked_short_frame(wire: &[u8], opcode: u8, payload: &[u8]) -> bool {
+    wire.len() == 6 + payload.len()
+        && wire[..2] == [opcode, 0x80 | payload.len() as u8]
+        && wire[6..]
+            .iter()
+            .zip(payload)
+            .enumerate()
+            .all(|(index, (encoded, expected))| encoded ^ wire[2 + index % 4] == *expected)
+}
+
+fn queued_pong_outlives_receive(secure: bool) {
+    const SEND_MS: i32 = 2000;
+    const RECEIVE_MS: i32 = 200;
+    const PAUSE: Duration = Duration::from_millis(300);
+    const OUTBOUND: &[u8] = b"\x00client\xFF";
+    const PING: &[u8] = b"p";
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let (writing, writer_ready) = mpsc::channel();
+    let (offered, peer_ready) = mpsc::channel();
+    let (observed, wire_frames) = mpsc::channel();
+    let server = peer(secure, b"", move |mut wire| {
+        writer_ready.recv_timeout(SERVER_TIMEOUT).unwrap();
+        // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.2
+        wire.send(b"\x89\x01p\x81\x02Hi");
+        offered.send(()).unwrap();
+        let app = wire.take_until_eof(6 + OUTBOUND.len());
+        let pong = wire.take_until_eof(6 + PING.len());
+        let seen = matches_masked_short_frame(&app, 0x82, OUTBOUND)
+            && matches_masked_short_frame(&pong, 0x8A, PING);
+        observed.send((app, pong)).unwrap();
+        if seen {
+            wire.expect_frame(0x82, b"next");
+            wire.send(b"\x81\x02ok");
+        }
+        wire.eof();
+    });
+    let request = http.request(server.address.port(), secure);
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsettimeouts
+    // SAFETY: The timeout arguments and request handle are passed by value.
+    assert_eq!(
+        unsafe { (http.set_timeouts)(request.request, 2000, 2000, SEND_MS, RECEIVE_MS) },
+        1
+    );
+    http.exchange(request.request);
+    let socket = ws.upgrade(request.request);
+    http.release_parent_handles(request);
+    let (release, resume) = mpsc::channel();
+    let (sent, outcome) = mpsc::channel();
+    let (receive, stayed_parked, send, raw) = thread::scope(|scope| {
+        scope.spawn(move || {
+            transport::before_next_wire_write_for_test(move || {
+                writing.send(()).unwrap();
+                resume.recv_timeout(SERVER_TIMEOUT).unwrap();
+            });
+            let started = Instant::now();
+            let code = ws.send_data(socket, BINARY, OUTBOUND);
+            sent.send((code, started.elapsed())).unwrap();
+        });
+        peer_ready.recv_timeout(SERVER_TIMEOUT).unwrap();
+        let mut text = [0xA5; 2];
+        let receive = (ws.receive_data(socket, &mut text), text);
+        // Keep the writer parked past the original receive deadline even after Receive returned.
+        let early = outcome.recv_timeout(PAUSE);
+        let stayed_parked = early == Err(mpsc::RecvTimeoutError::Timeout);
+        let _ = release.send(());
+        let send = if stayed_parked {
+            outcome.recv_timeout(SERVER_TIMEOUT)
+        } else {
+            early
+        };
+        (
+            receive,
+            stayed_parked,
+            send,
+            wire_frames.recv_timeout(SERVER_TIMEOUT),
+        )
+    });
+    eprintln!(
+        "queued Pong: TLS={secure} receive={receive:?} stayed_parked={stayed_parked} \
+         send={send:?} wire_app_and_pong={raw:02x?} (empty Pong means EOF)"
+    );
+    if matches!(send, Ok((0, _)))
+        && raw.as_ref().is_ok_and(|(app, pong)| {
+            matches_masked_short_frame(app, 0x82, OUTBOUND)
+                && matches_masked_short_frame(pong, 0x8A, PING)
+        })
+    {
+        assert_eq!(ws.send_data(socket, BINARY, b"next"), 0);
+        ws.expect(socket, 2, TEXT, b"ok");
+    }
+    http.release(socket);
+    server.finish();
+    assert_eq!(state().open_handle_count(), 0);
+    assert_eq!(receive, ((0, 2, TEXT), *b"Hi"));
+    assert!(stayed_parked);
+    let (send, elapsed) = send.unwrap();
+    let (app, pong) = raw.unwrap();
+    assert!(
+        matches_masked_short_frame(&app, 0x82, OUTBOUND),
+        "{app:02x?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(SEND_MS as u64),
+        "{elapsed:?}"
+    );
+    assert_eq!(
+        (send, matches_masked_short_frame(&pong, 0x8A, PING)),
+        (0, true)
+    );
 }
 
 fn receive_during_application_write(secure: bool, ping: bool) {

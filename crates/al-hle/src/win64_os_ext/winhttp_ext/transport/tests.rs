@@ -311,6 +311,45 @@ fn with_paused_tls_write<T>(
 }
 
 #[test]
+fn pr3_review1_f1_queued_tls_key_update_outlives_receive() {
+    let (client, mut server) = connected_tls_pair();
+    // Spec: https://www.rfc-editor.org/rfc/rfc8446.html#section-4.6.3
+    let mut records = server.request_key_update();
+    records.extend_from_slice(&server.send_app_data(b"Hi"));
+    let (transport, mut peer) = staged_tls_transport(client, &records, None);
+    let mut data = [0; 2];
+    let (read, first) = with_paused_tls_write(&transport, || {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let read = transport.poll_websocket_read(&mut data, deadline, Some(deadline));
+        // The socket writer remains parked after this completed read's deadline.
+        let release_after = deadline + Duration::from_millis(50);
+        while let Ok(wait) = remaining(release_after) {
+            std::thread::park_timeout(wait);
+        }
+        read
+    });
+    let next = transport.write_all(b"next");
+    let _ = transport.shutdown();
+    let mut wire = Vec::new();
+    peer.read_to_end(&mut wire).unwrap();
+    let (out, app) = server.process_client_bytes(&wire);
+    eprintln!(
+        "queued KeyUpdate: read={read:?} first={first:?} next={next:?} \
+         plaintext={app:02x?} key_update_replies={}",
+        server.key_update_replies
+    );
+    assert_eq!(read.unwrap(), data.len());
+    assert_eq!(&data, b"Hi");
+    assert!(out.is_empty());
+    assert_eq!(
+        (app.as_slice(), server.key_update_replies),
+        (&b"firstnext"[..], 1)
+    );
+    first.unwrap();
+    next.unwrap();
+}
+
+#[test]
 fn winhttp_tls_control_during_write_drains_fifo() {
     let (client, mut server) = connected_tls_pair();
     let (transport, mut peer) = staged_tls_transport(client, b"", None);
