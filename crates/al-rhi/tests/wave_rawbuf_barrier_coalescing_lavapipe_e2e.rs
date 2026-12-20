@@ -215,16 +215,16 @@ fn wrap_dxil_container(bitcode: &[u8]) -> Vec<u8> {
     build_dxbc_container(&[(b"DXIL", &chunk)])
 }
 
-/// Builds a DXIL SM 6.6 compute shader `[numthreads(32, 1, 1)]` exercising:
+/// Builds a DXIL SM 6.6 compute shader `[numthreads(num_threads, 1, 1)]` exercising:
 /// - `rawBufferLoad.i32` (u0, input at offset `tid * 4`)
 /// - `waveActiveBit.i32` (And=0, Or=1, Xor=2)
 /// - `waveReadLaneFirst.i32`
 /// - `waveReadLaneAt.i32` (reading from `(lane + 1) & (lane_count - 1)`)
 /// - `waveIsFirstLane`
 /// - `waveGetLaneIndex` & `waveGetLaneCount`
-fn build_wave_i32_dxil_cs() -> Vec<u8> {
+fn build_wave_i32_dxil_cs(num_threads: u32) -> Vec<u8> {
     let bitcode = emit_cs_dxil_with_numthreads(
-        [32, 1, 1],
+        [i64::from(num_threads), 1, 1],
         |w| {
             w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[16]);
             w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
@@ -539,11 +539,11 @@ fn build_wave_i32_dxil_cs() -> Vec<u8> {
     wrap_dxil_container(&bitcode)
 }
 
-/// Builds a DXIL SM 6.6 compute shader `[numthreads(16, 1, 1)]` exercising 64-bit
+/// Builds a DXIL SM 6.6 compute shader `[numthreads(num_threads, 1, 1)]` exercising 64-bit
 /// `waveActiveBit.i64` (And/Or/Xor), `waveReadLaneFirst.i64`, and `waveReadLaneAt.i64`.
-fn build_wave_i64_dxil_cs() -> Vec<u8> {
+fn build_wave_i64_dxil_cs(num_threads: u32) -> Vec<u8> {
     let bitcode = emit_cs_dxil_with_numthreads(
-        [16, 1, 1],
+        [i64::from(num_threads), 1, 1],
         |w| {
             w.write_unabbrev(4, TYPE_CODE_NUMENTRY, &[18]);
             w.write_unabbrev(4, TYPE_CODE_VOID, &[]); // 0
@@ -1342,8 +1342,14 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
     let info = vk_dev.adapter_info().clone();
     let has_i64 =
         vk_dev.supports_shader_int64() && vk_dev.supports_shader_subgroup_extended_types();
+    // Size the workgroup to at least 64 threads (and at least the adapter's reported
+    // subgroup size, rounded up to a power of two) so every subgroup across 4/8/16/32/64-lane
+    // hardware is completely full and `(lane + 1) & (lane_count - 1)` always reads an active lane.
+    let n_threads = (vk_dev.subgroup_size() as usize)
+        .max(64)
+        .next_power_of_two();
 
-    let dxil_i32 = build_wave_i32_dxil_cs();
+    let dxil_i32 = build_wave_i32_dxil_cs(n_threads as u32);
     let (c_pso_i32, _) = D3d12ExecComputePsoSpec::from_shader_container(
         32901,
         &dxil_i32,
@@ -1357,7 +1363,6 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
     let u1_b = find_uav_binding(&c_pso_i32.bindings, 1);
 
     let mut exec = D3d12VkExecutor::new(vk_dev).expect("executor");
-    let n_threads = 32usize;
     let mut in_bytes = Vec::with_capacity(n_threads * 4);
     let mut input_vals = Vec::with_capacity(n_threads);
     for i in 0..n_threads {
@@ -1418,8 +1423,8 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
     }
     let lane_count = rows[0][7] as usize;
     assert!(
-        (1..=32).contains(&lane_count) && lane_count.is_power_of_two(),
-        "unexpected live subgroup size: {lane_count}"
+        (1..=n_threads).contains(&lane_count) && lane_count.is_power_of_two(),
+        "unexpected live subgroup size: {lane_count} (workgroup size {n_threads})"
     );
     let mut wave_start = 0usize;
     while wave_start < n_threads {
@@ -1468,7 +1473,8 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
     }
 
     if has_i64 {
-        let dxil_i64 = build_wave_i64_dxil_cs();
+        let n64 = n_threads;
+        let dxil_i64 = build_wave_i64_dxil_cs(n64 as u32);
         let (c_pso_i64, _) = D3d12ExecComputePsoSpec::from_shader_container(
             32902,
             &dxil_i64,
@@ -1480,7 +1486,6 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
         .expect("compile wave i64 DXIL");
         let u0_64 = find_uav_binding(&c_pso_i64.bindings, 0);
         let u1_64 = find_uav_binding(&c_pso_i64.bindings, 1);
-        let n64 = 16usize;
         let mut in64_vals = Vec::with_capacity(n64);
         let mut in64_bytes = Vec::with_capacity(n64 * 8);
         for i in 0..n64 {
@@ -1547,6 +1552,10 @@ fn entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e() {
             u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
         };
         let lc64 = read_u32(52) as usize;
+        assert!(
+            (1..=n64).contains(&lc64) && lc64.is_power_of_two(),
+            "unexpected live i64 subgroup size: {lc64} (workgroup size {n64})"
+        );
         let mut ws = 0usize;
         while ws < n64 {
             let we = (ws + lc64).min(n64);

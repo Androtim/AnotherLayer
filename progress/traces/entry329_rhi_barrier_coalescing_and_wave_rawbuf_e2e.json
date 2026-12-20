@@ -34,9 +34,43 @@
     "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_rawbuf_multi_width_dxil_lavapipe_e2e",
     "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_coalesced_barrier_chain_copy_compute_graphics_lavapipe_e2e"
   ],
+  "rtx_4060_ti_hardware_fixes": [
+    {
+      "test": "wave_rawbuf_barrier_coalescing_lavapipe_e2e::entry329_wave_bitwise_broadcast_elect_dxil_lavapipe_e2e",
+      "root_cause": "The i64 wave test hardcoded [numthreads(16, 1, 1)] (and i32 hardcoded [numthreads(32, 1, 1)] with an upper bound of 32 lanes). On NVIDIA GeForce RTX 4060 Ti (subgroup_size = 32), lane 15 computed target_lane = (15 + 1) & 31 = 16, reading an inactive lane on GPU and panicking with index out of bounds (len 16, index 16) on CPU.",
+      "fix": "Parameterized build_wave_i32_dxil_cs(num_threads) and build_wave_i64_dxil_cs(num_threads) and sized the workgroup dynamically to (vk_dev.subgroup_size() as usize).max(64).next_power_of_two() so every subgroup across 4/8/16/32/64-lane hardware is completely full and every WaveReadLaneAt target is an active in-bounds lane."
+    },
+    {
+      "test": "multi_viewport_mrt_minlod_lavapipe_e2e::multi_viewport_multi_scissor_gs_renders_distinct_colors_on_lavapipe",
+      "root_cause": "The hand-assembled SPIR-V geometry shader had three wrong SPIR-V ExecutionMode constants: EXEC_MODE_TRIANGLES was 21 (InputLinesAdjacency) instead of 22 (Triangles), EXEC_MODE_OUTPUT_TRIANGLE_STRIP was 28 (OutputLineStrip) instead of 29 (OutputTriangleStrip), and EXEC_MODE_INVOCATIONS was 29 (OutputTriangleStrip) instead of 0 (Invocations). Mesa Lavapipe ignored the invalid ExecutionMode combination, whereas NVIDIA RTX 4060 Ti rejected/discarded the mismatched InputLinesAdjacency geometry shader against a 3-vertex triangle list draw and left the render target at clear blue [0, 0, 255, 255].",
+      "fix": "Corrected the SPIR-V ExecutionMode constants in multi_viewport_mrt_minlod_lavapipe_e2e.rs to EXEC_MODE_INVOCATIONS = 0, EXEC_MODE_TRIANGLES = 22, and EXEC_MODE_OUTPUT_TRIANGLE_STRIP = 29."
+    }
+  ],
+  "rtx_4060_ti_e2e_metrics": {
+    "adapter": "NVIDIA GeForce RTX 4060 Ti (native Windows Vulkan)",
+    "subgroup_size_i32": 32,
+    "subgroup_size_i64": 32,
+    "multi_viewport_max_viewports": 16,
+    "cargo_test_al_rhi": {
+      "passed": 383,
+      "failed": 0,
+      "ignored": 0,
+      "lib_unit_tests": 290,
+      "integration_and_fuzz_tests": 93
+    }
+  },
   "verification": {
     "cargo_fmt_check": "PASS",
     "cargo_clippy_al_rhi_all_targets_deny_warnings": "PASS",
+    "cargo_test_al_rhi_wsl_lavapipe": {
+      "wave_rawbuf_barrier_coalescing_lavapipe_e2e": "3 passed, 0 failed (subgroup=8)",
+      "multi_viewport_mrt_minlod_lavapipe_e2e": "3 passed, 0 failed (llvmpipe)"
+    },
+    "cargo_test_al_rhi_windows_rtx_4060_ti": {
+      "passed": 383,
+      "failed": 0,
+      "ignored": 0
+    },
     "cargo_test_al_rhi": {
       "passed": 418,
       "failed": 0,
