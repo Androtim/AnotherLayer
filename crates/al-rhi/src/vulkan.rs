@@ -2695,7 +2695,9 @@ pub struct VulkanDevice {
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
     shader_shared_int64_atomics_enabled: bool,
+    shader_resource_residency_enabled: bool,
     shader_resource_min_lod_enabled: bool,
+    shader_demote_to_helper_invocation_enabled: bool,
     storage_buffer_16bit_access_enabled: bool,
     uniform_and_storage_buffer_16bit_access_enabled: bool,
     shader_subgroup_extended_types_enabled: bool,
@@ -2803,7 +2805,9 @@ struct InitializedDevice {
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
     shader_shared_int64_atomics_enabled: bool,
+    shader_resource_residency_enabled: bool,
     shader_resource_min_lod_enabled: bool,
+    shader_demote_to_helper_invocation_enabled: bool,
     storage_buffer_16bit_access_enabled: bool,
     uniform_and_storage_buffer_16bit_access_enabled: bool,
     shader_subgroup_extended_types_enabled: bool,
@@ -2977,7 +2981,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
+            shader_demote_to_helper_invocation_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -3072,7 +3078,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
+            shader_demote_to_helper_invocation_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -3319,11 +3327,14 @@ impl VulkanDevice {
         let mut mem_prio_avail: VkPhysicalDeviceMemoryPriorityFeaturesEXT = unsafe { zeroed() };
         mem_prio_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
 
+        let mut vk13_avail: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
+        vk13_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        if adapter_info.capabilities.memory_priority {
+            vk13_avail.p_next = (&raw mut mem_prio_avail).cast();
+        }
         let mut vk12_avail: VkPhysicalDeviceVulkan12Features = unsafe { zeroed() };
         vk12_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        if adapter_info.capabilities.memory_priority {
-            vk12_avail.p_next = (&raw mut mem_prio_avail).cast();
-        }
+        vk12_avail.p_next = (&raw mut vk13_avail).cast();
         let mut vk11_avail: VkPhysicalDeviceVulkan11Features = unsafe { zeroed() };
         vk11_avail.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         vk11_avail.p_next = (&raw mut vk12_avail).cast();
@@ -3332,6 +3343,37 @@ impl VulkanDevice {
         feats2_avail.p_next = (&raw mut vk11_avail).cast();
         unsafe { (instance_fns.get_physical_device_features2)(physical_device, &mut feats2_avail) };
 
+        let shader_demote_to_helper_invocation_enabled =
+            vk13_avail.shader_demote_to_helper_invocation != 0;
+        vk13_enable.shader_demote_to_helper_invocation =
+            vk13_avail.shader_demote_to_helper_invocation;
+        if shader_demote_to_helper_invocation_enabled {
+            let mut ext_count = 0u32;
+            let _ = unsafe {
+                (instance_fns.enumerate_device_extension_properties)(
+                    physical_device,
+                    ptr::null(),
+                    &mut ext_count,
+                    ptr::null_mut(),
+                )
+            };
+            let mut exts = vec![unsafe { zeroed::<VkExtensionProperties>() }; ext_count as usize];
+            if ext_count > 0 {
+                let _ = unsafe {
+                    (instance_fns.enumerate_device_extension_properties)(
+                        physical_device,
+                        ptr::null(),
+                        &mut ext_count,
+                        exts.as_mut_ptr(),
+                    )
+                };
+            }
+            if exts.iter().any(|e| {
+                cstr_from_fixed(&e.extension_name) == "VK_EXT_shader_demote_to_helper_invocation"
+            }) {
+                ext_names.push(c"VK_EXT_shader_demote_to_helper_invocation".as_ptr().cast());
+            }
+        }
         let memory_priority_enabled =
             adapter_info.capabilities.memory_priority && mem_prio_avail.memory_priority != 0;
         let mut mem_prio_enable: VkPhysicalDeviceMemoryPriorityFeaturesEXT = unsafe { zeroed() };
@@ -3423,6 +3465,7 @@ impl VulkanDevice {
             36, // shaderStorageImageArrayDynamicIndexing
             40, // shaderInt64 (required for OpCapability Int64 / Int64Atomics)
             41, // shaderInt16
+            42, // shaderResourceResidency
             43, // shaderResourceMinLod (55-field core struct; index 51 is sparseResidency16Samples)
             44, // sparseBinding
             45, // sparseResidencyBuffer
@@ -3446,6 +3489,7 @@ impl VulkanDevice {
         let shader_int64_enabled = feats2_enable.features.features[40] != 0;
         let shader_buffer_int64_atomics_enabled = vk12_enable.shader_buffer_int64_atomics != 0;
         let shader_shared_int64_atomics_enabled = vk12_enable.shader_shared_int64_atomics != 0;
+        let shader_resource_residency_enabled = feats2_enable.features.features[42] != 0;
         let shader_resource_min_lod_enabled = feats2_enable.features.features[43] != 0;
         let storage_buffer_16bit_access_enabled = vk11_enable.storage_buffer_16bit_access != 0;
         let uniform_and_storage_buffer_16bit_access_enabled =
@@ -3590,7 +3634,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
+            shader_demote_to_helper_invocation_enabled,
             storage_buffer_16bit_access_enabled,
             uniform_and_storage_buffer_16bit_access_enabled,
             shader_subgroup_extended_types_enabled,
@@ -3902,8 +3948,18 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_shader_resource_residency(&self) -> bool {
+        self.shader_resource_residency_enabled
+    }
+
+    #[must_use]
     pub const fn supports_shader_resource_min_lod(&self) -> bool {
         self.shader_resource_min_lod_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_demote_to_helper_invocation(&self) -> bool {
+        self.shader_demote_to_helper_invocation_enabled
     }
 
     #[must_use]

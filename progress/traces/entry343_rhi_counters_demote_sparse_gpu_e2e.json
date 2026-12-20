@@ -1,0 +1,59 @@
+{
+  "entry": 343,
+  "title": "RHI Vulkan feature wiring and live GPU E2E tests for SM5 UAV counters, DXIL demote/helper-lane/quad, and sparse residency feedback",
+  "base_commit": "cfc79b5",
+  "branch": "entry343-rhi-counters-demote-sparse-gpu-e2e",
+  "changes": [
+    {
+      "path": "crates/al-rhi/src/vulkan.rs",
+      "summary": "Chained VkPhysicalDeviceVulkan13Features into logical device feature queries, enabled shaderDemoteToHelperInvocation (plus VK_EXT_shader_demote_to_helper_invocation device extension when advertised so SPV_EXT_demote_to_helper_invocation modules pass cleanly), enabled VkPhysicalDeviceFeatures index 42 (shaderResourceResidency), and added supports_shader_demote_to_helper_invocation() and supports_shader_resource_residency() accessors on VulkanDevice."
+    },
+    {
+      "path": "crates/al-rhi/tests/entry343_counters_demote_sparse_gpu_e2e.rs",
+      "summary": "Added 3 live Vulkan GPU E2E tests (with graceful CI skip when no adapter or required feature is present): SM5 Append/Consume StructuredBuffer counters via hidden UAV counter binding 84 (exec kind 9), DXIL Fragment IsHelperLane + discard (OpDemoteToHelperInvocation) + QuadReadAcrossX + derivCoarseX, and DXIL CheckAccessFullyMapped (OpImageSparseFetch + OpImageSparseTexelsResident) against a live 2-tile sparse 2D image updated dynamically via vkQueueBindSparse."
+    }
+  ],
+  "audit_findings": {
+    "shader_demote_to_helper_invocation": "Fixed: VkPhysicalDeviceVulkan13Features was not chained in vk12_avail for logical device creation, shader_demote_to_helper_invocation was left false, and VK_EXT_shader_demote_to_helper_invocation was not enabled when present.",
+    "shader_resource_residency": "Fixed: VkPhysicalDeviceFeatures index 42 (shaderResourceResidency) was skipped between index 41 (shaderInt16) and index 43 (shaderResourceMinLod).",
+    "uav_counter_binding": "Verified already wired end-to-end: DxbcBindingKind::UavCounter maps to exec kind 9 in types.rs and cache.rs, and descriptors.rs handles kind 9 as VK_DESCRIPTOR_TYPE_STORAGE_BUFFER across pool budgeting, layout creation, barrier tracking, and descriptor writes at binding 84+slot (below PS_SPIRV_BINDING_OFFSET=100)."
+  },
+  "verification": {
+    "fmt_check": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check)",
+    "clippy": "PASS (cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-rhi --all-targets -- -D warnings)",
+    "windows_rtx_4060_ti_full_al_rhi": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "features": {
+        "shader_demote_to_helper_invocation": true,
+        "shader_resource_residency": true,
+        "sparse_residency_image_2d": true
+      },
+      "passed": 396,
+      "failed": 0,
+      "ignored": 0,
+      "suites": 26,
+      "entry343_details": {
+        "sm5_append_consume": "append counter 5->13, indices [5,6,7,8,9,10,11,12], u0[5..13]=[100,101,102,103,104,105,106,107]; consume counter 13->9, indices [12,11,10,9], vals [107,106,105,104]",
+        "dxil_demote_helper_quad": "16/16 pixels exact: even=[0.0, 0.0, 77.0, 67.0], odd=[-1.0, -2.0, -3.0, -4.0]",
+        "dxil_sparse_residency": "256x128 sparse image (tile_shape 128x128, 2 tiles): pass1=[1, 123, 0, 0], pass2 after dynamic flip via vkQueueBindSparse=[0, 0, 1, 66]"
+      }
+    },
+    "wsl_mesa_lavapipe_entry343": {
+      "adapter": "llvmpipe (LLVM 21.1.8, 256 bits)",
+      "features": {
+        "shader_demote_to_helper_invocation": true,
+        "shader_resource_residency": true,
+        "sparse_residency_image_2d": true
+      },
+      "passed": 3,
+      "failed": 0,
+      "ignored": 0,
+      "duration_s": 0.08,
+      "entry343_details": {
+        "sm5_append_consume": "append counter 5->13, indices [5,6,7,8,9,10,11,12], u0[5..13]=[100,101,102,103,104,105,106,107]; consume counter 13->9, indices [12,11,10,9], vals [107,106,105,104]",
+        "dxil_demote_helper_quad": "16/16 pixels exact: even=[0.0, 0.0, 77.0, 67.0], odd=[-1.0, -2.0, -3.0, -4.0]",
+        "dxil_sparse_residency": "256x128 sparse image (tile_shape 128x128, 2 tiles): pass1=[1, 123, 0, 0], pass2 after dynamic flip via vkQueueBindSparse=[0, 0, 1, 66]"
+      }
+    }
+  }
+}
