@@ -26,7 +26,13 @@
       "file": "crates/al-shader/src/hlsl/intrinsics.rs, crates/al-shader/src/sm5_spirv.rs",
       "area": "Texture LOD query intrinsics and mip GetDimensions",
       "issue": "intrinsics.rs only wired CalculateLevelOfDetail and CalculateLevelOfDetailUnclamped on Texture2D, omitting Texture2DArray, TextureCube, TextureCubeArray, and Texture3D. sm5_spirv.rs used decl.dim.sample_coord_comps() for OpImageQueryLod, which included the array layer component on Texture2DArray (3 instead of 2) and TextureCubeArray (4 instead of 3).",
-      "fix": "Enabled CalculateLevelOfDetail and CalculateLevelOfDetailUnclamped on Texture2DArray (vec2 coords), TextureCube (vec3), TextureCubeArray (vec3), and Texture3D (vec3) in intrinsics.rs and switched emit_texture_lod to exclude array layers. Updated Sm5Opcode::Lod in sm5_spirv.rs to use decl.dim.grad_comps() (matching SPIR-V OpImageQueryLod coordinate dimensionality without array layers) and removed the now-unused sample_coord_comps helper. Verified GetDimensions with mipLevel across Texture2D, Texture2DArray, TextureCube, TextureCubeArray, and Texture3D lowers cleanly to OpImageQuerySizeLod and OpImageQueryLevels."
+      "fix": "Enabled CalculateLevelOfDetail and CalculateLevelOfDetailUnclamped on Texture2DArray (vec2 coords), TextureCube (vec3), TextureCubeArray (vec3), and Texture3D (vec3) in intrinsics.rs and switched emit_texture_lod to exclude array layers. Updated Sm5Opcode::Lod in sm5_spirv.rs to use decl.dim.grad_comps() (matching SPIR-V OpImageQueryLod coordinate dimensionality without array layers), while keeping sample_coord_comps() for Sample* and Gather4* (restored in Entry #376b after integration testing caught the arrayed sampling regression). Verified GetDimensions with mipLevel across Texture2D, Texture2DArray, TextureCube, TextureCubeArray, and Texture3D lowers cleanly to OpImageQuerySizeLod and OpImageQueryLevels."
+    },
+    {
+      "file": "crates/al-shader/src/sm5_spirv.rs, crates/al-shader/tests/entry376_hlsl_rayquery_clipdist_lod_sysvals_fuzz.rs",
+      "area": "Entry #376b integration regression fix: TextureCubeArray and arrayed Sample/Gather coordinate dimensionality",
+      "issue": "During integration on top of Entry #375 (6039efa), live RTX 4060 Ti test entry375_texture_cube_array_sampling_gpu failed on cubearray face 4 (got=0xffc828a0, exp=0xffff00ff). Entry #376 had replaced decl.dim.sample_coord_comps() with decl.dim.grad_comps() not only in Sm5Opcode::Lod (OpImageQueryLod) but also in Sm5Opcode::Sample* and Sm5Opcode::Gather4*, and removed sample_coord_comps(). That truncated arrayed sampling/gather coordinates (dropping the array layer component: 3 instead of 4 for TexCubeArray, 2 instead of 3 for Tex2DArray, and 1 instead of 2 for Tex1DArray).",
+      "fix": "Restored Sm5ResDim::sample_coord_comps() and switched both Sm5Opcode::Sample* and Sm5Opcode::Gather4* back to decl.dim.sample_coord_comps(), leaving only Sm5Opcode::Lod on decl.dim.grad_comps(). Added unit regression test entry376b_arrayed_sample_gather_preserve_layer_coord_while_lod_excludes_it verifying OpImageSampleExplicitLod and OpImageGather preserve the array layer coordinate (4 for TextureCubeArray, 3 for Texture2DArray) while OpImageQueryLod excludes it (3 for TextureCubeArray, 2 for Texture2DArray). Verified live RTX 4060 Ti entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e passes 5/5."
     },
     {
       "file": "crates/al-shader/src/spirv.rs",
@@ -49,7 +55,8 @@
       "entry376_sysvals_clip_cull_layer_vp_vid_iid_pid",
       "entry376_texture_lod_and_mip_get_dimensions",
       "entry376_negative_diagnostics_and_spirv_validator_checks",
-      "entry376_deterministic_fuzz_2600_rayquery_clipdist_lod_sysvals"
+      "entry376_deterministic_fuzz_2600_rayquery_clipdist_lod_sysvals",
+      "entry376b_arrayed_sample_gather_preserve_layer_coord_while_lod_excludes_it"
     ],
     "tests_passed": {
       "al_shader_unit": 287,
@@ -67,16 +74,18 @@
       "al_shader_entry366_integration": 6,
       "al_shader_entry371_integration": 6,
       "al_shader_entry374_integration": 5,
-      "al_shader_entry376_integration": 5,
-      "total_passed": 382,
+      "al_shader_entry376_integration": 6,
+      "al_rhi_entry375_gpu_e2e": 5,
+      "total_passed": 388,
       "total_failed": 0
     },
     "verification_commands": [
       "cargo fmt --check",
       "cargo clippy -p al-shader --all-targets -- -D warnings",
-      "cargo test -p al-shader"
+      "cargo test -p al-shader",
+      "cargo test -p al-rhi --test entry375_texel_buffer_arrays_3d_uav_indirect_gpu_e2e"
     ],
     "toolchain": "1.98.1-x86_64-pc-windows-gnu",
-    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry376_shader_hlsl_rayquery_clipdist_lod_sysvals_fuzz.json modified."
+    "notes": "Entry #376b restored sample_coord_comps() for Sample* and Gather4* and verified both al-shader (383/383) and live RTX 4060 Ti entry375 GPU E2E (5/5). Zero external crates added and zero Cargo.lock changes. Only crates/al-shader/ and progress/traces/entry376_shader_hlsl_rayquery_clipdist_lod_sysvals_fuzz.json modified."
   }
 }

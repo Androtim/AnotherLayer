@@ -442,6 +442,15 @@ impl Sm5ResDim {
         }
     }
 
+    fn sample_coord_comps(self) -> usize {
+        match self {
+            Self::Buffer | Self::Tex1D => 1,
+            Self::Tex2D | Self::Tex2DMS | Self::Tex1DArray => 2,
+            Self::Tex3D | Self::TexCube | Self::Tex2DArray | Self::Tex2DMSArray => 3,
+            Self::TexCubeArray => 4,
+        }
+    }
+
     fn grad_comps(self) -> usize {
         match self {
             Self::Buffer | Self::Tex1D | Self::Tex1DArray => 1,
@@ -8419,8 +8428,7 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
-                // Per SPIR-V spec, OpImageQueryLod coordinates exclude any array layer component.
-                let coord_comps = decl.dim.grad_comps();
+                let coord_comps = decl.dim.sample_coord_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);
@@ -9047,8 +9055,7 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let (samp_val, samp_non_uniform) = self.resolve_sampler_for_op(s_samp)?;
-                // Per SPIR-V spec, OpImageQueryLod coordinates exclude any array layer component.
-                let coord_comps = decl.dim.grad_comps();
+                let coord_comps = decl.dim.sample_coord_comps();
                 let coord_mask = (1u8 << coord_comps) - 1;
                 let coord_c = self.eval_src_masked(s_coord, RegValKind::F32, coord_mask)?;
                 let uv = self.build_float_coord(coord_comps, coord_c);

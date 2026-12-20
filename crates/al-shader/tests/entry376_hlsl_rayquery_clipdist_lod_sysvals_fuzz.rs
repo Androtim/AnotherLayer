@@ -1154,3 +1154,133 @@ fn entry376_deterministic_fuzz_2600_rayquery_clipdist_lod_sysvals() {
         }
     }
 }
+
+#[test]
+fn entry376b_arrayed_sample_gather_preserve_layer_coord_while_lod_excludes_it() {
+    const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    const OP_IMAGE_GATHER: u16 = 96;
+    const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+
+    let find_coord_vec_len = |words: &[u32], target_op: u16| -> Option<u32> {
+        let insts = iter_spv(words);
+        let mut type_vec_len = std::collections::BTreeMap::new();
+        let mut result_type = std::collections::BTreeMap::new();
+        for &(op, ops) in &insts {
+            if op == OP_TYPE_VECTOR && ops.len() >= 3 {
+                type_vec_len.insert(ops[0], ops[2]);
+            }
+            if matches!(op, OP_COMPOSITE_CONSTRUCT) && ops.len() >= 2 {
+                result_type.insert(ops[1], ops[0]);
+            }
+            if matches!(op, 61 | 87..=99 | 105) && ops.len() >= 2 {
+                result_type.insert(ops[1], ops[0]);
+            }
+        }
+        insts.iter().find_map(|&(op, ops)| {
+            if op == target_op && ops.len() >= 4 {
+                let coord_id = ops[3];
+                let ty_id = result_type.get(&coord_id).copied()?;
+                type_vec_len.get(&ty_id).copied()
+            } else {
+                None
+            }
+        })
+    };
+
+    // 1. TextureCubeArray::SampleLevel must pass a 4-component coord (dir.xyz, cube_index).
+    let cube_sample_hlsl = r#"
+        TextureCubeArray<float4> cubes : register(t0);
+        SamplerState s0 : register(s0);
+        RWStructuredBuffer<float4> out_buf : register(u0);
+        [numthreads(1, 1, 1)]
+        void CSMain(uint3 dtid : SV_DispatchThreadID) {
+            float3 dir = float3(0.0f, 0.0f, 1.0f);
+            out_buf[dtid.x] = cubes.SampleLevel(s0, float4(dir, (float)dtid.x), 0.0f);
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(cube_sample_hlsl, "CSMain", "cs_6_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_SAMPLE_EXPLICIT_LOD),
+        Some(4),
+        "TextureCubeArray.SampleLevel must emit 4-component coord to OpImageSampleExplicitLod"
+    );
+
+    // 2. TextureCubeArray::Gather must pass a 4-component coord.
+    let cube_gather_hlsl = r#"
+        TextureCubeArray<float4> cubes : register(t0);
+        SamplerState s0 : register(s0);
+        RWStructuredBuffer<float4> out_buf : register(u0);
+        [numthreads(1, 1, 1)]
+        void CSMain(uint3 dtid : SV_DispatchThreadID) {
+            out_buf[dtid.x] = cubes.GatherRed(s0, float4(0.0f, 0.0f, 1.0f, (float)dtid.x));
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(cube_gather_hlsl, "CSMain", "cs_6_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_GATHER),
+        Some(4),
+        "TextureCubeArray.GatherRed must emit 4-component coord to OpImageGather"
+    );
+
+    // 3. Texture2DArray::SampleLevel and Gather must pass a 3-component coord (uv.xy, layer).
+    let arr2d_sample_hlsl = r#"
+        Texture2DArray<float4> tex : register(t0);
+        SamplerState s0 : register(s0);
+        RWStructuredBuffer<float4> out_buf : register(u0);
+        [numthreads(1, 1, 1)]
+        void CSMain(uint3 dtid : SV_DispatchThreadID) {
+            out_buf[dtid.x] = tex.SampleLevel(s0, float3(0.5f, 0.5f, (float)dtid.x), 0.0f);
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(arr2d_sample_hlsl, "CSMain", "cs_6_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_SAMPLE_EXPLICIT_LOD),
+        Some(3),
+        "Texture2DArray.SampleLevel must emit 3-component coord to OpImageSampleExplicitLod"
+    );
+
+    let arr2d_gather_hlsl = r#"
+        Texture2DArray<float4> tex : register(t0);
+        SamplerState s0 : register(s0);
+        RWStructuredBuffer<float4> out_buf : register(u0);
+        [numthreads(1, 1, 1)]
+        void CSMain(uint3 dtid : SV_DispatchThreadID) {
+            out_buf[dtid.x] = tex.GatherRed(s0, float3(0.5f, 0.5f, (float)dtid.x));
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(arr2d_gather_hlsl, "CSMain", "cs_6_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_GATHER),
+        Some(3),
+        "Texture2DArray.GatherRed must emit 3-component coord to OpImageGather"
+    );
+
+    // 4. OpImageQueryLod must continue excluding array layer (3 for CubeArray, 2 for 2DArray).
+    let cube_lod_hlsl = r#"
+        TextureCubeArray<float4> cubes : register(t0);
+        SamplerState s0 : register(s0);
+        float4 PSMain(float4 pos : SV_Position, float3 dir : TEXCOORD0) : SV_Target {
+            return float4(cubes.CalculateLevelOfDetail(s0, dir), 0.0f, 0.0f, 1.0f);
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(cube_lod_hlsl, "PSMain", "ps_5_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_QUERY_LOD),
+        Some(3),
+        "TextureCubeArray.CalculateLevelOfDetail must emit 3-component coord to OpImageQueryLod"
+    );
+
+    let arr2d_lod_hlsl = r#"
+        Texture2DArray<float4> tex : register(t0);
+        SamplerState s0 : register(s0);
+        float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            return float4(tex.CalculateLevelOfDetail(s0, uv), 0.0f, 0.0f, 1.0f);
+        }
+    "#;
+    let (_pre, post, _) = compile_pre_post_opt(arr2d_lod_hlsl, "PSMain", "ps_5_0");
+    assert_eq!(
+        find_coord_vec_len(&post, OP_IMAGE_QUERY_LOD),
+        Some(2),
+        "Texture2DArray.CalculateLevelOfDetail must emit 2-component coord to OpImageQueryLod"
+    );
+}
