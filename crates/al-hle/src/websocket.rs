@@ -65,7 +65,14 @@ pub fn validate_upgrade<'a>(
             .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| trim_ows(value))
     };
-    let mut upgrade = values("Upgrade");
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
+    let list_members = |name| {
+        values(name)
+            .flat_map(|value| value.split(',').map(trim_ows))
+            .filter(|value| !value.is_empty())
+    };
+    let mut upgrade = list_members("Upgrade");
     if !upgrade
         .next()
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
@@ -75,10 +82,7 @@ pub fn validate_upgrade<'a>(
     }
 
     let mut connection_upgrade = false;
-    for value in values("Connection").flat_map(|value| value.split(',').map(trim_ows)) {
-        if value.is_empty() {
-            continue;
-        }
+    for value in list_members("Connection") {
         if !is_token(value) || value.eq_ignore_ascii_case("close") {
             return Err(Error::InvalidHandshake);
         }

@@ -116,6 +116,41 @@ fn websocket_upgrade_headers_and_protocols() {
 }
 
 #[test]
+fn websocket_upgrade_ignores_only_empty_list_members() {
+    // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2
+    let base = headers(&[
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    ]);
+    for (field_lines, expected) in [
+        (&["WebSocket,"][..], Ok(None)),
+        (&[",WebSocket"][..], Ok(None)),
+        (&[" , \tWebSocket\t, , "][..], Ok(None)),
+        (&[",", "WebSocket", " , "][..], Ok(None)),
+        (&[" , \t, "][..], Err(Error::InvalidHandshake)),
+        (&["websocket, websocket"][..], Err(Error::InvalidHandshake)),
+        (
+            &["websocket,", ", WebSocket"][..],
+            Err(Error::InvalidHandshake),
+        ),
+        (&[", websocket, h2c, "][..], Err(Error::InvalidHandshake)),
+        (&[", websocket, \u{a0}"][..], Err(Error::InvalidHandshake)),
+    ] {
+        let mut response = base.clone();
+        response.extend(
+            field_lines
+                .iter()
+                .map(|&line| ("Upgrade".to_owned(), line.to_owned())),
+        );
+        assert_eq!(
+            validate_upgrade(101, &response, "dGhlIHNhbXBsZSBub25jZQ==", &[]),
+            expected,
+            "Upgrade fields {field_lines:?}"
+        );
+    }
+}
+
+#[test]
 fn websocket_masked_hello_vector() {
     // Spec: https://www.rfc-editor.org/rfc/rfc6455.html#section-5.7
     let mask = [0x37, 0xfa, 0x21, 0x3d];
