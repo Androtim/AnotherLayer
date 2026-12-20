@@ -219,11 +219,13 @@ const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_TESSELLATION: u32 = 3;
 const CAP_FLOAT16: u32 = 9;
 const CAP_INT64: u32 = 11;
+const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
+const CAP_MIN_LOD: u32 = 42;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
@@ -2973,6 +2975,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_tessellation_cap = false;
     let mut has_float16_cap = false;
     let mut has_int16_cap = false;
+    let mut has_int64_cap = false;
+    let mut has_int64_atomics_cap = false;
+    let mut has_min_lod_cap = false;
     let mut has_ssbo_16bit_cap = false;
     let mut has_ubo_ssbo_16bit_cap = false;
     let mut has_16bit_storage_ext = false;
@@ -3024,6 +3029,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_accel_type = false;
     let mut uses_subgroup_ops = false;
     let mut uses_image_sampling = false;
+    let mut uses_min_lod = false;
     let mut uses_uniform_buffers = false;
     let mut uses_bindless_descriptors = false;
     let mut uses_non_uniform_descriptors = false;
@@ -3047,6 +3053,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
+    let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
+    let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3088,6 +3096,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_float16_cap = true;
                     } else if cap == CAP_INT16 {
                         has_int16_cap = true;
+                    } else if cap == CAP_INT64 {
+                        has_int64_cap = true;
+                    } else if cap == CAP_INT64_ATOMICS {
+                        has_int64_atomics_cap = true;
+                    } else if cap == CAP_MIN_LOD {
+                        has_min_lod_cap = true;
                     } else if cap == CAP_STORAGE_BUFFER_16BIT_ACCESS {
                         has_ssbo_16bit_cap = true;
                     } else if cap == CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS {
@@ -3661,14 +3675,85 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             pending_const_offset_checks.push((op, co_id));
                             cur += 1;
                         }
-                        if (mask & 0x10) != 0 && cur >= ops.len() {
-                            return Err(AlError::parse(
-                                "shader::spirv",
-                                format!("image opcode {op} missing Offset operand"),
-                            ));
+                        if (mask & 0x10) != 0 {
+                            if cur >= ops.len() {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!("image opcode {op} missing Offset operand"),
+                                ));
+                            }
+                            cur += 1; // Offset
+                        }
+                        if (mask & 0x20) != 0 {
+                            if cur >= ops.len() {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!("image opcode {op} missing ConstOffsets operand"),
+                                ));
+                            }
+                            cur += 1; // ConstOffsets
+                        }
+                        if (mask & 0x40) != 0 {
+                            if cur >= ops.len() {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!("image opcode {op} missing Sample operand"),
+                                ));
+                            }
+                            cur += 1; // Sample
+                        }
+                        if (mask & 0x80) != 0 {
+                            uses_min_lod = true;
+                            if (mask & 0x02) != 0 {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!(
+                                        "image opcode {op} cannot combine MinLod (0x80) with Lod (0x02)"
+                                    ),
+                                ));
+                            }
+                            let Some(&min_lod_id) = ops.get(cur) else {
+                                return Err(AlError::parse(
+                                    "shader::spirv",
+                                    format!("image opcode {op} missing MinLod operand"),
+                                ));
+                            };
+                            pending_min_lod_checks.push((op, min_lod_id));
                         }
                     }
                 }
+            }
+            229 // OpAtomicExchange
+            | OP_ATOMIC_I_ADD
+            | 235 // OpAtomicISub
+            | 236 // OpAtomicSMin
+            | 237 // OpAtomicUMin
+            | 238 // OpAtomicSMax
+            | 239 // OpAtomicUMax
+            | 240 // OpAtomicAnd
+            | 241 // OpAtomicOr
+            | 242 // OpAtomicXor
+            => {
+                if ops.len() < 6 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("atomic opcode {op} requires 6 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_atomic_checks.push((op, ops[0], ops[2]));
+            }
+            230 // OpAtomicCompareExchange
+            => {
+                if ops.len() < 8 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpAtomicCompareExchange requires 8 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_atomic_checks.push((op, ops[0], ops[2]));
             }
             OP_SELECTION_MERGE => {
                 if !in_block || ops.len() < 2 {
@@ -4180,6 +4265,50 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
             }
+        }
+    }
+    for (img_op, min_lod_id) in pending_min_lod_checks {
+        if let Some(&ml_ty) = id_types.get(&min_lod_id) {
+            if !float_types.contains_key(&ml_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("image opcode {img_op} MinLod id %{min_lod_id} must be a scalar float"),
+                ));
+            }
+        }
+    }
+    if uses_min_lod && !has_min_lod_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "Image operand MinLod (0x80) requires OpCapability MinLod",
+        ));
+    }
+    if has_int64_atomics_cap && !has_int64_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpCapability Int64Atomics requires OpCapability Int64",
+        ));
+    }
+    for (atom_op, res_ty, ptr_id) in pending_atomic_checks {
+        if let Some(&ptr_ty) = id_types.get(&ptr_id) {
+            if let Some(&(_, pointee_ty)) = pointer_types.get(&ptr_ty) {
+                if pointee_ty != res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "atomic opcode {atom_op} result type %{res_ty} does not match pointer pointee type %{pointee_ty}"
+                        ),
+                    ));
+                }
+            }
+        }
+        if int_types.get(&res_ty) == Some(&64) && !(has_int64_cap && has_int64_atomics_cap) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "64-bit integer atomic opcode {atom_op} requires OpCapability Int64 and OpCapability Int64Atomics"
+                ),
+            ));
         }
     }
     if uses_ray_query && (!has_ray_query_cap || !has_ray_query_ext) {
@@ -9928,5 +10057,218 @@ mod tests {
             .unwrap_err()
             .message()
             .contains("requires at least 5 operands"));
+    }
+
+    #[test]
+    fn entry304_validate_spirv_checks_min_lod_and_int64_atomics() {
+        let build_sample = |caps: &[u32], mask: u32, extra: &str| -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            for &c in caps {
+                sw.emit(OP_CAPABILITY, &[c]);
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_f32 = sw.alloc_id();
+            let t_i32 = sw.alloc_id();
+            let t_v2f32 = sw.alloc_id();
+            let t_v4f32 = sw.alloc_id();
+            let t_v2i32 = sw.alloc_id();
+            let t_img = sw.alloc_id();
+            let t_samp = sw.alloc_id();
+            let t_si = sw.alloc_id();
+            let t_ptr_si = sw.alloc_id();
+            let var_si = sw.alloc_id();
+            let c_f0 = sw.alloc_id();
+            let c_f1 = sw.alloc_id();
+            let c_i1 = sw.alloc_id();
+            let c_uv = sw.alloc_id();
+            let c_off = sw.alloc_id();
+            let fn_id = sw.alloc_id();
+            let lbl = sw.alloc_id();
+            let si = sw.alloc_id();
+            let res = sw.alloc_id();
+            let mut ep = vec![EXEC_MODEL_FRAGMENT, fn_id];
+            ep.extend_from_slice(&encode_spirv_string("main"));
+            sw.emit(OP_ENTRY_POINT, &ep);
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT]);
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+            sw.emit(OP_TYPE_INT, &[t_i32, 32, 1]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v2f32, t_f32, 2]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
+            sw.emit(OP_TYPE_VECTOR, &[t_v2i32, t_i32, 2]);
+            sw.emit(OP_TYPE_IMAGE, &[t_img, t_f32, 1, 0, 0, 0, 1, 0]);
+            sw.emit(OP_TYPE_SAMPLER, &[t_samp]);
+            sw.emit(OP_TYPE_SAMPLED_IMAGE, &[t_si, t_img]);
+            sw.emit(OP_TYPE_POINTER, &[t_ptr_si, SC_UNIFORM_CONSTANT, t_si]);
+            sw.emit(OP_VARIABLE, &[t_ptr_si, var_si, SC_UNIFORM_CONSTANT]);
+            sw.emit(OP_CONSTANT, &[t_f32, c_f0, 0.0f32.to_bits()]);
+            sw.emit(OP_CONSTANT, &[t_f32, c_f1, 1.5f32.to_bits()]);
+            sw.emit(OP_CONSTANT, &[t_i32, c_i1, 1]);
+            sw.emit(OP_CONSTANT_COMPOSITE, &[t_v2f32, c_uv, c_f0, c_f0]);
+            sw.emit(OP_CONSTANT_COMPOSITE, &[t_v2i32, c_off, c_i1, c_i1]);
+            sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[lbl]);
+            sw.emit(OP_LOAD, &[t_si, si, var_si]);
+            match extra {
+                "bias_co_minlod" => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_f0, c_off, c_f1],
+                ),
+                "co_off_minlod" => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_off, c_off, c_f1],
+                ),
+                "minlod_int" => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_i1],
+                ),
+                "missing_minlod" => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_off],
+                ),
+                "lod_with_minlod" => sw.emit(
+                    OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_f0, c_f1],
+                ),
+                _ => sw.emit(
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+                    &[t_v4f32, res, si, c_uv, mask, c_f1],
+                ),
+            }
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut out = vec![SPIRV_MAGIC, 0x0001_0500, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+
+        assert_eq!(CAP_INT64_ATOMICS, 12);
+        assert_eq!(CAP_MIN_LOD, 42);
+        validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
+            0x01 | 0x08 | 0x80,
+            "bias_co_minlod",
+        ))
+        .expect("valid Bias + ConstOffset + MinLod");
+        validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
+            0x08 | 0x10 | 0x80,
+            "co_off_minlod",
+        ))
+        .expect("valid ConstOffset + Offset + MinLod");
+        assert!(validate_spirv(&build_sample(&[CAP_SHADER], 0x80, "ok"))
+            .unwrap_err()
+            .message()
+            .contains("OpCapability MinLod"));
+        assert!(validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
+            0x08 | 0x80,
+            "missing_minlod"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("missing MinLod"));
+        assert!(validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
+            0x80,
+            "minlod_int"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("scalar float"));
+        assert!(validate_spirv(&build_sample(
+            &[CAP_SHADER, CAP_MIN_LOD],
+            0x02 | 0x80,
+            "lod_with_minlod"
+        ))
+        .unwrap_err()
+        .message()
+        .contains("cannot combine MinLod"));
+
+        let build_atomic64 = |caps: &[u32], mismatch: bool, short_ops: bool| -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            for &c in caps {
+                sw.emit(OP_CAPABILITY, &[c]);
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let t_void = sw.alloc_id();
+            let t_fn = sw.alloc_id();
+            let t_u32 = sw.alloc_id();
+            let t_u64 = sw.alloc_id();
+            let t_ptr_u64 = sw.alloc_id();
+            let var_u64 = sw.alloc_id();
+            let c_scope = sw.alloc_id();
+            let c_sem = sw.alloc_id();
+            let c_v64 = sw.alloc_id();
+            let fn_id = sw.alloc_id();
+            let lbl = sw.alloc_id();
+            let res = sw.alloc_id();
+            let mut ep = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ep.extend_from_slice(&encode_spirv_string("main"));
+            sw.emit(OP_ENTRY_POINT, &ep);
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1]);
+            sw.emit(OP_TYPE_VOID, &[t_void]);
+            sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+            sw.emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+            sw.emit(OP_TYPE_INT, &[t_u64, 64, 0]);
+            sw.emit(OP_TYPE_POINTER, &[t_ptr_u64, 4, t_u64]);
+            sw.emit(OP_VARIABLE, &[t_ptr_u64, var_u64, 4]);
+            sw.emit(OP_CONSTANT, &[t_u32, c_scope, 2]);
+            sw.emit(OP_CONSTANT, &[t_u32, c_sem, 0]);
+            sw.emit(OP_CONSTANT, &[t_u64, c_v64, 5, 1]);
+            sw.emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+            sw.emit(OP_LABEL, &[lbl]);
+            let rty = if mismatch { t_u32 } else { t_u64 };
+            if short_ops {
+                sw.emit(OP_ATOMIC_I_ADD, &[rty, res, var_u64, c_scope, c_sem]);
+            } else {
+                sw.emit(OP_ATOMIC_I_ADD, &[rty, res, var_u64, c_scope, c_sem, c_v64]);
+            }
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            let mut out = vec![SPIRV_MAGIC, 0x0001_0500, 0, sw.next_id, 0];
+            out.extend_from_slice(&sw.words);
+            out
+        };
+
+        validate_spirv(&build_atomic64(
+            &[CAP_SHADER, CAP_INT64, CAP_INT64_ATOMICS],
+            false,
+            false,
+        ))
+        .expect("valid 64-bit OpAtomicIAdd");
+        assert!(
+            validate_spirv(&build_atomic64(&[CAP_SHADER, CAP_INT64], false, false))
+                .unwrap_err()
+                .message()
+                .contains("Int64Atomics")
+        );
+        assert!(validate_spirv(&build_atomic64(
+            &[CAP_SHADER, CAP_INT64_ATOMICS],
+            false,
+            false
+        ))
+        .unwrap_err()
+        .message()
+        .contains("requires OpCapability Int64"));
+        assert!(validate_spirv(&build_atomic64(
+            &[CAP_SHADER, CAP_INT64, CAP_INT64_ATOMICS],
+            true,
+            false
+        ))
+        .unwrap_err()
+        .message()
+        .contains("pointee type"));
+        assert!(validate_spirv(&build_atomic64(
+            &[CAP_SHADER, CAP_INT64, CAP_INT64_ATOMICS],
+            false,
+            true
+        ))
+        .unwrap_err()
+        .message()
+        .contains("requires 6 operands"));
     }
 }

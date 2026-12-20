@@ -3364,6 +3364,7 @@ pub struct SpvOptStats {
     pub insts_after: usize,
     pub peephole_folds: usize,
     pub gvn_cse_eliminated: usize,
+    pub local_loads_forwarded: usize,
     pub dce_eliminated: usize,
 }
 
@@ -4139,6 +4140,241 @@ fn peephole_and_gvn_pass(
 
 /// Shares `1.0 / d` across repeated scalar f32 `OpFDiv(x, d)` instructions within the same
 /// basic block (matching Direct3D SM5 2-ULP div precision while avoiding duplicate IEEE divides).
+fn is_plain_or_aligned_load(inst: &SpvInst) -> bool {
+    inst.op == OP_LOAD
+        && (inst.ops.len() == 3
+            || (inst.ops.len() == 4 && inst.ops[3] == 0)
+            || (inst.ops.len() == 5 && inst.ops[3] == 0x02))
+}
+
+fn is_plain_or_aligned_store(inst: &SpvInst) -> bool {
+    inst.op == OP_STORE
+        && (inst.ops.len() == 2
+            || (inst.ops.len() == 3 && inst.ops[2] == 0)
+            || (inst.ops.len() == 4 && inst.ops[2] == 0x02))
+}
+
+fn is_local_memory_barrier_or_call(op: u16) -> bool {
+    matches!(
+        op,
+        OP_FUNCTION_CALL
+            | OP_CONTROL_BARRIER
+            | OP_MEMORY_BARRIER
+            | OP_ATOMIC_LOAD
+            | OP_ATOMIC_STORE
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE_WEAK
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
+            | OP_ATOMIC_I_ADD
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_FLAG_TEST_AND_SET
+            | OP_ATOMIC_FLAG_CLEAR
+            | OP_TRACE_RAY_KHR
+            | OP_EXECUTE_CALLABLE_KHR
+    )
+}
+
+fn resolve_id_chain(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
+    while let Some(&next) = map.get(&id) {
+        if next == id {
+            break;
+        }
+        id = next;
+    }
+    id
+}
+
+/// Safe intra-block store-to-load forwarding and redundant `OpLoad` elimination
+/// for non-escaping, non-aliased scalar/vector `Function`-storage-class variables.
+///
+/// Disqualifies any variable whose pointer escapes (e.g., via `OpFunctionCall`,
+/// `OpAccessChain`, `OpCopyObject`, `OpPhi`, `OpSelect`, `OpStore` value, or
+/// volatile/atomic memory access masks). Invalidates tracked values on any
+/// intervening store to the variable or any barrier, call, or atomic instruction.
+fn local_store_to_load_forward(
+    m: &mut SpvModule,
+    tbl: &ModuleTables,
+    f_idx: usize,
+    stats: &mut SpvOptStats,
+) -> bool {
+    let f = &mut m.functions[f_idx];
+    if f.blocks.is_empty() {
+        return false;
+    }
+
+    // var_id -> (pointee_ty, optional_initializer_id)
+    let mut candidates: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
+    for b in &f.blocks {
+        for v in &b.vars {
+            if v.op != OP_VARIABLE
+                || (v.ops.len() != 3 && v.ops.len() != 4)
+                || v.ops[2] != SC_FUNCTION
+            {
+                continue;
+            }
+            let ptr_ty = v.ops[0];
+            let var_id = v.ops[1];
+            if tbl.decorated_ids.any_dec.contains(&var_id) {
+                continue;
+            }
+            let Some(ptr_info) = tbl.types.get(&ptr_ty) else {
+                continue;
+            };
+            if ptr_info.op != OP_TYPE_POINTER {
+                continue;
+            }
+            let pointee_ty = ptr_info.scalar_or_elem;
+            let Some(pt_info) = tbl.types.get(&pointee_ty) else {
+                continue;
+            };
+            let is_scalar_or_vec = match pt_info.op {
+                OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_BOOL => true,
+                OP_TYPE_VECTOR if (2..=4).contains(&pt_info.width_or_count) => {
+                    let elem_ty = pt_info.scalar_or_elem;
+                    tbl.types
+                        .get(&elem_ty)
+                        .is_some_and(|e| matches!(e.op, OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_BOOL))
+                }
+                _ => false,
+            };
+            if is_scalar_or_vec {
+                candidates.insert(var_id, (pointee_ty, v.ops.get(3).copied()));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    // Disqualify any candidate whose pointer escapes or aliases via non-load/store uses.
+    let mut bad_vars: BTreeSet<u32> = BTreeSet::new();
+    let entry_label = f.blocks[0].label_id;
+    let mut entry_has_pred = false;
+    for b in &f.blocks {
+        if b.successors().contains(&entry_label) {
+            entry_has_pred = true;
+        }
+        for v in &b.vars {
+            if let Some(&init) = v.ops.get(3) {
+                if candidates.contains_key(&init) {
+                    bad_vars.insert(init);
+                }
+            }
+        }
+        for phi in &b.phis {
+            let _ = phi.visit_used_ids(|id| {
+                if candidates.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        for inst in &b.insts {
+            if is_plain_or_aligned_load(inst) {
+                let load_ty = inst.ops[0];
+                let load_res = inst.ops[1];
+                let ptr_id = inst.ops[2];
+                if let Some(&(pointee_ty, _)) = candidates.get(&ptr_id) {
+                    if load_ty != pointee_ty || tbl.decorated_ids.any_dec.contains(&load_res) {
+                        bad_vars.insert(ptr_id);
+                    }
+                    continue;
+                }
+            } else if is_plain_or_aligned_store(inst) {
+                let ptr_id = inst.ops[0];
+                let val_id = inst.ops[1];
+                if candidates.contains_key(&val_id) {
+                    bad_vars.insert(val_id);
+                }
+                if candidates.contains_key(&ptr_id) {
+                    continue;
+                }
+            }
+            let _ = inst.visit_used_ids(|id| {
+                if candidates.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        if let Some(m_inst) = &b.merge {
+            let _ = m_inst.visit_used_ids(|id| {
+                if candidates.contains_key(&id) {
+                    bad_vars.insert(id);
+                }
+            });
+        }
+        let _ = b.term.visit_used_ids(|id| {
+            if candidates.contains_key(&id) {
+                bad_vars.insert(id);
+            }
+        });
+    }
+    for bad in bad_vars {
+        candidates.remove(&bad);
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut replacements: HashMap<u32, u32> = HashMap::new();
+    let mut forwarded = 0usize;
+
+    for (bi, b) in f.blocks.iter_mut().enumerate() {
+        let mut known_val: HashMap<u32, u32> = HashMap::new();
+        if bi == 0 && !entry_has_pred {
+            for v in &b.vars {
+                if v.op == OP_VARIABLE && v.ops.len() == 4 {
+                    let var_id = v.ops[1];
+                    if candidates.contains_key(&var_id) {
+                        known_val.insert(var_id, v.ops[3]);
+                    }
+                }
+            }
+        }
+        let old_insts = std::mem::take(&mut b.insts);
+        b.insts.reserve(old_insts.len());
+        for inst in old_insts {
+            if is_plain_or_aligned_store(&inst) && candidates.contains_key(&inst.ops[0]) {
+                let var_id = inst.ops[0];
+                let val_id = resolve_id_chain(&replacements, inst.ops[1]);
+                known_val.insert(var_id, val_id);
+                b.insts.push(inst);
+            } else if is_plain_or_aligned_load(&inst) && candidates.contains_key(&inst.ops[2]) {
+                let var_id = inst.ops[2];
+                let res_id = inst.ops[1];
+                if let Some(&fwd_id) = known_val.get(&var_id) {
+                    let resolved = resolve_id_chain(&replacements, fwd_id);
+                    replacements.insert(res_id, resolved);
+                    forwarded += 1;
+                } else {
+                    known_val.insert(var_id, res_id);
+                    b.insts.push(inst);
+                }
+            } else {
+                if is_local_memory_barrier_or_call(inst.op) {
+                    known_val.clear();
+                }
+                b.insts.push(inst);
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+    replace_ids_in_function(f, &replacements);
+    stats.local_loads_forwarded += forwarded;
+    true
+}
+
 fn share_block_fdiv_reciprocals(m: &mut SpvModule, tbl: &mut ModuleTables, f_idx: usize) -> bool {
     let mut changed = false;
     let one_bits = 1.0f32.to_bits();
@@ -4756,6 +4992,7 @@ pub fn optimize_spirv_with_stats(words: Vec<u32>) -> Result<(Vec<u32>, SpvOptSta
             let b1 = count_function_insts(&module);
             stats.dce_eliminated += b0.saturating_sub(b1);
             changed |= simplify_phis_and_typed_bitcasts(&mut module, &mut tbl, f_idx);
+            changed |= local_store_to_load_forward(&mut module, &tbl, f_idx, &mut stats);
             changed |= peephole_and_gvn_pass(&mut module, &mut tbl, f_idx, &mut stats);
             changed |= hoist_invariant_ops_to_lcd(&mut module, &tbl, f_idx);
             changed |= share_block_fdiv_reciprocals(&mut module, &mut tbl, f_idx);
@@ -5771,5 +6008,216 @@ mod tests {
         assert_eq!(count_opcode(&opt, OP_F_ORD_EQUAL), 1);
         // x + (+0.0) on unknown x MUST remain!
         assert!(count_opcode(&opt, OP_F_ADD) >= 5);
+    }
+
+    #[test]
+    fn entry304_local_store_to_load_forward_and_redundant_load_elim_safety() {
+        let mut spv = TestSpv::new();
+        let glsl = spv.alloc();
+        let t_void = spv.alloc();
+        let t_fn = spv.alloc();
+        let t_u32 = spv.alloc();
+        let t_f32 = spv.alloc();
+        let t_v4f32 = spv.alloc();
+        let t_in_f32 = spv.alloc();
+        let t_out_f32 = spv.alloc();
+        let t_out_v4f32 = spv.alloc();
+        let t_fn_f32 = spv.alloc();
+        let t_fn_v4f32 = spv.alloc();
+        let t_helper_fn = spv.alloc();
+        let v_in = spv.alloc();
+        let v_out1 = spv.alloc();
+        let v_out2 = spv.alloc();
+        let v_out3 = spv.alloc();
+        let v_out4 = spv.alloc();
+        let c_f1 = spv.alloc();
+        let c_f2 = spv.alloc();
+        let c_u_scope = spv.alloc();
+        let c_u_sem = spv.alloc();
+        let c_u0 = spv.alloc();
+        let c_vec = spv.alloc();
+        let helper_id = spv.alloc();
+        let helper_param = spv.alloc();
+        let helper_lbl = spv.alloc();
+        let fn_id = spv.alloc();
+        let lbl = spv.alloc();
+        // Local vars:
+        let var_init = spv.alloc(); // initialized scalar (skipped by mem2reg)
+        let var_aligned = spv.alloc(); // Aligned mem-access scalar (skipped by mem2reg)
+        let var_vec = spv.alloc(); // initialized vec4 (skipped by mem2reg)
+        let var_esc = spv.alloc(); // escapes to OpFunctionCall (MUST NOT forward)
+        let var_ac = spv.alloc(); // accessed via OpAccessChain (MUST NOT forward)
+        let var_bar = spv.alloc(); // initialized, read before & after barrier
+
+        let in_val = spv.alloc();
+        let l_init0 = spv.alloc();
+        let l_init1 = spv.alloc();
+        let l_init2 = spv.alloc();
+        let l_al1 = spv.alloc();
+        let l_al2 = spv.alloc();
+        let l_al3 = spv.alloc();
+        let l_v1 = spv.alloc();
+        let l_v2 = spv.alloc();
+        let v_x = spv.alloc();
+        let l_esc = spv.alloc();
+        let ac_ptr = spv.alloc();
+        let l_ac = spv.alloc();
+        let l_bar1 = spv.alloc();
+        let l_bar2 = spv.alloc();
+        let s1 = spv.alloc();
+        let s2 = spv.alloc();
+        let s3 = spv.alloc();
+
+        spv.push(OP_CAPABILITY, &[1]);
+        spv.push(
+            OP_EXT_INST_IMPORT,
+            &[glsl, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0],
+        );
+        spv.push(OP_MEMORY_MODEL, &[0, 1]);
+        spv.push(
+            OP_ENTRY_POINT,
+            &[
+                4,
+                fn_id,
+                0x6E69_616D,
+                0,
+                v_in,
+                v_out1,
+                v_out2,
+                v_out3,
+                v_out4,
+            ],
+        );
+        spv.push(OP_EXECUTION_MODE, &[fn_id, 7]); // OriginUpperLeft
+        spv.push(OP_DECORATE, &[v_in, 30, 0]);
+        spv.push(OP_DECORATE, &[v_out1, 30, 0]);
+        spv.push(OP_DECORATE, &[v_out2, 30, 1]);
+        spv.push(OP_DECORATE, &[v_out3, 30, 2]);
+        spv.push(OP_DECORATE, &[v_out4, 30, 3]);
+
+        spv.push(OP_TYPE_VOID, &[t_void]);
+        spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
+        spv.push(OP_TYPE_FLOAT, &[t_f32, 32]);
+        spv.push(OP_TYPE_VECTOR, &[t_v4f32, t_f32, 4]);
+        spv.push(OP_TYPE_POINTER, &[t_in_f32, 1, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_f32, 3, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_out_v4f32, 3, t_v4f32]);
+        spv.push(OP_TYPE_POINTER, &[t_fn_f32, SC_FUNCTION, t_f32]);
+        spv.push(OP_TYPE_POINTER, &[t_fn_v4f32, SC_FUNCTION, t_v4f32]);
+        spv.push(OP_TYPE_FUNCTION, &[t_helper_fn, t_void, t_fn_f32]);
+
+        spv.push(OP_VARIABLE, &[t_in_f32, v_in, 1]);
+        spv.push(OP_VARIABLE, &[t_out_f32, v_out1, 3]);
+        spv.push(OP_VARIABLE, &[t_out_f32, v_out2, 3]);
+        spv.push(OP_VARIABLE, &[t_out_v4f32, v_out3, 3]);
+        spv.push(OP_VARIABLE, &[t_out_f32, v_out4, 3]);
+
+        spv.push(OP_CONSTANT, &[t_f32, c_f1, 1.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_f32, c_f2, 2.0f32.to_bits()]);
+        spv.push(OP_CONSTANT, &[t_u32, c_u_scope, 2]);
+        spv.push(OP_CONSTANT, &[t_u32, c_u_sem, 0]);
+        spv.push(OP_CONSTANT, &[t_u32, c_u0, 0]);
+        spv.push(
+            OP_CONSTANT_COMPOSITE,
+            &[t_v4f32, c_vec, c_f1, c_f2, c_f1, c_f2],
+        );
+
+        // Helper mutating its pointer argument.
+        spv.push(OP_FUNCTION, &[t_void, helper_id, 0, t_helper_fn]);
+        spv.push(OP_FUNCTION_PARAMETER, &[t_fn_f32, helper_param]);
+        spv.push(OP_LABEL, &[helper_lbl]);
+        spv.push(OP_STORE, &[helper_param, c_f2]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        spv.push(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        spv.push(OP_LABEL, &[lbl]);
+        spv.push(OP_VARIABLE, &[t_fn_f32, var_init, SC_FUNCTION, c_f1]);
+        spv.push(OP_VARIABLE, &[t_fn_f32, var_aligned, SC_FUNCTION]);
+        spv.push(OP_VARIABLE, &[t_fn_v4f32, var_vec, SC_FUNCTION, c_vec]);
+        spv.push(OP_VARIABLE, &[t_fn_f32, var_esc, SC_FUNCTION, c_f1]);
+        spv.push(OP_VARIABLE, &[t_fn_v4f32, var_ac, SC_FUNCTION, c_vec]);
+        spv.push(OP_VARIABLE, &[t_fn_f32, var_bar, SC_FUNCTION, c_f2]);
+
+        spv.push(OP_LOAD, &[t_f32, in_val, v_in]);
+
+        // 1. Initialized scalar: load before store -> c_f1, store in_val, two loads -> in_val
+        spv.push(OP_LOAD, &[t_f32, l_init0, var_init]);
+        spv.push(OP_STORE, &[var_init, in_val]);
+        spv.push(OP_LOAD, &[t_f32, l_init1, var_init]);
+        spv.push(OP_LOAD, &[t_f32, l_init2, var_init]);
+
+        // 2. Aligned store/load (mem_access = 0x02, align = 4): first load forwarded,
+        //    overwritten by intervening store of c_f2, next two loads forwarded to c_f2.
+        spv.push(OP_STORE, &[var_aligned, in_val, 0x02, 4]);
+        spv.push(OP_LOAD, &[t_f32, l_al1, var_aligned, 0x02, 4]);
+        spv.push(OP_STORE, &[var_aligned, c_f2, 0x02, 4]);
+        spv.push(OP_LOAD, &[t_f32, l_al2, var_aligned, 0x02, 4]);
+        spv.push(OP_LOAD, &[t_f32, l_al3, var_aligned, 0x02, 4]);
+
+        // 3. Initialized vec4: two loads forwarded to c_vec.
+        spv.push(OP_LOAD, &[t_v4f32, l_v1, var_vec]);
+        spv.push(OP_LOAD, &[t_v4f32, l_v2, var_vec]);
+        spv.push(OP_COMPOSITE_EXTRACT, &[t_f32, v_x, l_v2, 0]);
+
+        // 4. Escaping pointer passed to helper_id: load after call MUST remain!
+        spv.push(OP_STORE, &[var_esc, c_f1]);
+        let l_bar_pre = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, l_bar_pre, var_bar]); // forwards to c_f2 before call
+        let call_res = spv.alloc();
+        spv.push(OP_FUNCTION_CALL, &[t_void, call_res, helper_id, var_esc]);
+        spv.push(OP_LOAD, &[t_f32, l_esc, var_esc]);
+
+        // 5. Aliased via OpAccessChain: load after access-chain store MUST remain!
+        spv.push(OP_ACCESS_CHAIN, &[t_fn_f32, ac_ptr, var_ac, c_u0]);
+        spv.push(OP_STORE, &[ac_ptr, in_val]);
+        spv.push(OP_LOAD, &[t_f32, l_ac, ac_ptr]);
+
+        // 6. Call & barrier invalidation: load after call is NOT forwarded (l_bar_after_call),
+        //    store + load before barrier IS forwarded (l_bar1), load after barrier MUST remain (l_bar2)!
+        let l_bar_after_call = spv.alloc();
+        spv.push(OP_LOAD, &[t_f32, l_bar_after_call, var_bar]);
+        spv.push(OP_STORE, &[var_bar, c_f2]);
+        spv.push(OP_LOAD, &[t_f32, l_bar1, var_bar]);
+        spv.push(OP_CONTROL_BARRIER, &[c_u_scope, c_u_scope, c_u_sem]);
+        spv.push(OP_LOAD, &[t_f32, l_bar2, var_bar]);
+
+        spv.push(OP_F_ADD, &[t_f32, s1, l_init0, l_init1]);
+        spv.push(OP_F_ADD, &[t_f32, s2, l_init2, l_al1]);
+        spv.push(OP_F_ADD, &[t_f32, s3, l_al2, l_al3]);
+        spv.push(OP_STORE, &[v_out1, s1]);
+        let s4 = spv.alloc();
+        let s5 = spv.alloc();
+        let s6 = spv.alloc();
+        let s_bar = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, s4, s2, s3]);
+        spv.push(OP_F_ADD, &[t_f32, s5, l_esc, l_ac]);
+        spv.push(OP_F_ADD, &[t_f32, s_bar, l_bar_pre, l_bar_after_call]);
+        spv.push(OP_F_ADD, &[t_f32, s6, l_bar1, l_bar2]);
+        spv.push(OP_STORE, &[v_out2, s4]);
+        spv.push(OP_STORE, &[v_out3, l_v1]);
+        let s7 = spv.alloc();
+        let s8 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, s7, s5, s6]);
+        spv.push(OP_F_ADD, &[t_f32, s8, s7, v_x]);
+        let s9 = spv.alloc();
+        spv.push(OP_F_ADD, &[t_f32, s9, s8, s_bar]);
+        spv.push(OP_STORE, &[v_out4, s9]);
+        spv.push(OP_RETURN, &[]);
+        spv.push(OP_FUNCTION_END, &[]);
+
+        let words = spv.finish();
+        validate_spirv(&words).expect("pre-opt spirv must be valid");
+        let (opt, stats) = optimize_spirv_with_stats(words).expect("optimize ok");
+        validate_spirv(&opt).expect("post-opt spirv must be valid");
+
+        // Forwarded: l_init0, l_init1, l_init2, l_al1, l_al2, l_al3, l_v1, l_v2, l_bar_pre, l_bar1 = 10.
+        assert_eq!(stats.local_loads_forwarded, 10, "stats={stats:?}");
+        assert!(stats.insts_after < stats.insts_before, "stats={stats:?}");
+        // Must still contain: in_val, l_esc, l_ac, l_bar_after_call, l_bar2 = 5 loads!
+        assert_eq!(count_opcode(&opt, OP_LOAD), 5, "stats={stats:?}");
+        assert_eq!(count_opcode(&opt, OP_CONTROL_BARRIER), 1);
+        assert_eq!(count_opcode(&opt, OP_FUNCTION_CALL), 1);
     }
 }

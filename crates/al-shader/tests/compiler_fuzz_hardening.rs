@@ -1693,3 +1693,185 @@ fn dxil_sm66_heap_annotate_and_dxr_lib66_fuzz_hardening() {
         start.elapsed()
     );
 }
+
+#[test]
+fn spv_opt_local_store_load_forwarding_fuzz_hardening() {
+    const OP_CAPABILITY: u16 = 17;
+    const OP_MEMORY_MODEL: u16 = 14;
+    const OP_ENTRY_POINT: u16 = 15;
+    const OP_EXECUTION_MODE: u16 = 16;
+    const OP_DECORATE: u16 = 71;
+    const OP_TYPE_VOID: u16 = 19;
+    const OP_TYPE_INT: u16 = 21;
+    const OP_TYPE_FLOAT: u16 = 22;
+    const OP_TYPE_POINTER: u16 = 32;
+    const OP_TYPE_FUNCTION: u16 = 33;
+    const OP_CONSTANT: u16 = 43;
+    const OP_FUNCTION: u16 = 54;
+    const OP_FUNCTION_PARAMETER: u16 = 55;
+    const OP_FUNCTION_END: u16 = 56;
+    const OP_FUNCTION_CALL: u16 = 57;
+    const OP_VARIABLE: u16 = 59;
+    const OP_LOAD: u16 = 61;
+    const OP_STORE: u16 = 62;
+    const OP_F_ADD: u16 = 129;
+    const OP_CONTROL_BARRIER: u16 = 224;
+    const OP_LABEL: u16 = 248;
+    const OP_RETURN: u16 = 253;
+
+    let mut rng = SplitMix64::new(0xE304_5F00_DA7A_0001);
+    let mut total_forwarded = 0usize;
+    let mut total_before = 0usize;
+    let mut total_after = 0usize;
+
+    for iter in 0..64u32 {
+        let mut words = vec![0x0723_0203u32, 0x0001_0500, 0, 0, 0];
+        let mut next_id = 1u32;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let mut emit = |op: u16, ops: &[u32]| {
+            words.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+            words.extend_from_slice(ops);
+        };
+
+        let t_void = alloc();
+        let t_fn = alloc();
+        let t_u32 = alloc();
+        let t_f32 = alloc();
+        let t_in_f32 = alloc();
+        let t_out_f32 = alloc();
+        let t_fn_f32 = alloc();
+        let t_helper = alloc();
+        let v_in = alloc();
+        let v_out = alloc();
+        let c_f1 = alloc();
+        let c_f2 = alloc();
+        let c_scope = alloc();
+        let c_sem = alloc();
+        let helper_id = alloc();
+        let helper_p = alloc();
+        let helper_lbl = alloc();
+        let fn_id = alloc();
+        let lbl = alloc();
+        let v_safe0 = alloc();
+        let v_safe1 = alloc();
+        let v_esc = alloc();
+        let in_val = alloc();
+        let mut acc = in_val;
+
+        emit(OP_CAPABILITY, &[1]);
+        emit(OP_MEMORY_MODEL, &[0, 1]);
+        emit(OP_ENTRY_POINT, &[4, fn_id, 0x6E69_616D, 0, v_in, v_out]);
+        emit(OP_EXECUTION_MODE, &[fn_id, 7]);
+        emit(OP_DECORATE, &[v_in, 30, 0]);
+        emit(OP_DECORATE, &[v_out, 30, 0]);
+        emit(OP_TYPE_VOID, &[t_void]);
+        emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
+        emit(OP_TYPE_INT, &[t_u32, 32, 0]);
+        emit(OP_TYPE_FLOAT, &[t_f32, 32]);
+        emit(OP_TYPE_POINTER, &[t_in_f32, 1, t_f32]);
+        emit(OP_TYPE_POINTER, &[t_out_f32, 3, t_f32]);
+        emit(OP_TYPE_POINTER, &[t_fn_f32, 7, t_f32]);
+        emit(OP_TYPE_FUNCTION, &[t_helper, t_void, t_fn_f32]);
+        emit(OP_VARIABLE, &[t_in_f32, v_in, 1]);
+        emit(OP_VARIABLE, &[t_out_f32, v_out, 3]);
+        emit(
+            OP_CONSTANT,
+            &[t_f32, c_f1, (1.0f32 + iter as f32 * 0.25).to_bits()],
+        );
+        emit(OP_CONSTANT, &[t_f32, c_f2, 2.0f32.to_bits()]);
+        emit(OP_CONSTANT, &[t_u32, c_scope, 2]);
+        emit(OP_CONSTANT, &[t_u32, c_sem, 0]);
+
+        emit(OP_FUNCTION, &[t_void, helper_id, 0, t_helper]);
+        emit(OP_FUNCTION_PARAMETER, &[t_fn_f32, helper_p]);
+        emit(OP_LABEL, &[helper_lbl]);
+        emit(OP_STORE, &[helper_p, c_f2]);
+        emit(OP_RETURN, &[]);
+        emit(OP_FUNCTION_END, &[]);
+
+        emit(OP_FUNCTION, &[t_void, fn_id, 0, t_fn]);
+        emit(OP_LABEL, &[lbl]);
+        // Initialized vars so mem2reg leaves them to local_store_to_load_forward.
+        emit(OP_VARIABLE, &[t_fn_f32, v_safe0, 7, c_f1]);
+        emit(OP_VARIABLE, &[t_fn_f32, v_safe1, 7, c_f2]);
+        emit(OP_VARIABLE, &[t_fn_f32, v_esc, 7, c_f1]);
+        emit(OP_LOAD, &[t_f32, in_val, v_in]);
+
+        let ops_n = 12 + (rng.next_u64() % 16) as usize;
+        for _ in 0..ops_n {
+            match rng.next_u64() % 6 {
+                0 => {
+                    let dst = if (rng.next_u64() & 1) == 0 {
+                        v_safe0
+                    } else {
+                        v_safe1
+                    };
+                    if (rng.next_u64() & 1) == 0 {
+                        emit(OP_STORE, &[dst, acc]);
+                    } else {
+                        emit(OP_STORE, &[dst, acc, 0x02, 4]);
+                    }
+                }
+                1 | 2 => {
+                    let src = if (rng.next_u64() & 1) == 0 {
+                        v_safe0
+                    } else {
+                        v_safe1
+                    };
+                    let l = alloc();
+                    if (rng.next_u64() & 1) == 0 {
+                        emit(OP_LOAD, &[t_f32, l, src]);
+                    } else {
+                        emit(OP_LOAD, &[t_f32, l, src, 0x02, 4]);
+                    }
+                    let sum = alloc();
+                    emit(OP_F_ADD, &[t_f32, sum, acc, l]);
+                    acc = sum;
+                }
+                3 => {
+                    emit(OP_CONTROL_BARRIER, &[c_scope, c_scope, c_sem]);
+                }
+                4 => {
+                    let cr = alloc();
+                    emit(OP_FUNCTION_CALL, &[t_void, cr, helper_id, v_esc]);
+                    let l = alloc();
+                    emit(OP_LOAD, &[t_f32, l, v_esc]);
+                    let sum = alloc();
+                    emit(OP_F_ADD, &[t_f32, sum, acc, l]);
+                    acc = sum;
+                }
+                _ => {
+                    emit(OP_STORE, &[v_safe0, c_f2]);
+                    let l = alloc();
+                    emit(OP_LOAD, &[t_f32, l, v_safe0]);
+                    let sum = alloc();
+                    emit(OP_F_ADD, &[t_f32, sum, acc, l]);
+                    acc = sum;
+                }
+            }
+        }
+        emit(OP_STORE, &[v_out, acc]);
+        emit(OP_RETURN, &[]);
+        emit(OP_FUNCTION_END, &[]);
+        words[3] = next_id;
+
+        validate_spirv(&words).expect("fuzz pre-opt spirv must be valid");
+        let (opt, stats) =
+            al_shader::spv_opt::optimize_spirv_with_stats(words).expect("fuzz opt must succeed");
+        validate_spirv(&opt).expect("fuzz post-opt spirv must be valid");
+        assert!(stats.insts_after <= stats.insts_before);
+        total_forwarded += stats.local_loads_forwarded;
+        total_before += stats.insts_before;
+        total_after += stats.insts_after;
+    }
+
+    assert!(
+        total_forwarded > 0,
+        "expected forwarded local loads across fuzz corpus"
+    );
+    assert!(total_after < total_before);
+}

@@ -10006,5 +10006,719 @@ fn entry300_dxil_gather_cmp_and_sample_cmp_lz_const_offsets() {
     );
 }
 
+#[test]
+fn entry304_dxil_sm66_int64_atomics_buffers_bindless_and_workgroup() {
+    // Part 1: Raw UAV, Structured UAV, and Bindless heap 64-bit integer atomics.
+    let mut values = Vec::new();
+    let c0 = push_c_u32(&mut values, 0);
+    let c1 = push_c_u32(&mut values, 1);
+    let c8 = push_c_u32(&mut values, 8);
+    let c16 = push_c_u32(&mut values, 16);
+    let cb_false = push_c_i1(&mut values, false);
+    let undef_i = push_undef(&mut values, 1);
+
+    let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+    let op_heap = push_c_u32(&mut values, DXOP_CREATE_HANDLE_FROM_HEAP);
+    let op_ann = push_c_u32(&mut values, DXOP_ANNOTATE_HANDLE);
+    let op_bin = push_c_u32(&mut values, DXOP_ATOMIC_BINOP);
+    let op_cas = push_c_u32(&mut values, DXOP_ATOMIC_CMP_XCHG);
+    let op_store = push_c_u32(&mut values, DXOP_RAW_BUFFER_STORE);
+
+    // Add i64 type at index = types.len()
+    let mut types = entry271_base_types();
+    let t_i64 = types.len();
+    types.push(LlvmType::Integer(64));
+
+    let push_c_i64 = |vals: &mut Vec<LlvmValue>, v: u64| -> usize {
+        let id = vals.len();
+        vals.push(LlvmValue {
+            ty: t_i64,
+            name: None,
+            kind: LlvmValueKind::Constant {
+                ty: t_i64,
+                val: LlvmConstant::Int(v),
+            },
+        });
+        id
+    };
+
+    let c64_add = push_c_i64(&mut values, 0x0000_0001_0000_0005);
+    let c64_cmp = push_c_i64(&mut values, 0x0000_0002_1111_2222);
+    let c64_new = push_c_i64(&mut values, 0x0000_0003_DEAD_BEEF);
+
+    // Atomic binop opcodes: Add=0, And=1, Or=2, Xor=3, IMin=4, IMax=5, UMin=6, UMax=7, Xchg=8
+    let c_op_and = push_c_u32(&mut values, 1);
+    let c_op_or = push_c_u32(&mut values, 2);
+    let c_op_xor = push_c_u32(&mut values, 3);
+    let c_op_smin = push_c_u32(&mut values, 4);
+    let c_op_smax = push_c_u32(&mut values, 5);
+    let c_op_umin = push_c_u32(&mut values, 6);
+    let c_op_umax = push_c_u32(&mut values, 7);
+    let c_op_xchg = push_c_u32(&mut values, 8);
+
+    let c_rp_w0 = push_c_u32(&mut values, 11 | (1 << 12)); // raw UAV
+    let rp_raw_uav = values.len();
+    values.push(LlvmValue {
+        ty: 9,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: 9,
+            val: LlvmConstant::Aggregate(vec![c_rp_w0, c0]),
+        },
+    });
+
+    let h_raw = push_inst_val(&mut values, 4);
+    let h_struct = push_inst_val(&mut values, 4);
+    let h_heap = push_inst_val(&mut values, 4);
+    let h_heap_ann = push_inst_val(&mut values, 4);
+    let r_add = push_inst_val(&mut values, t_i64);
+    let r_and = push_inst_val(&mut values, t_i64);
+    let r_or = push_inst_val(&mut values, t_i64);
+    let r_xor = push_inst_val(&mut values, t_i64);
+    let r_smin = push_inst_val(&mut values, t_i64);
+    let r_smax = push_inst_val(&mut values, t_i64);
+    let r_umin = push_inst_val(&mut values, t_i64);
+    let r_umax = push_inst_val(&mut values, t_i64);
+    let r_xchg = push_inst_val(&mut values, t_i64);
+    let r_cas_raw = push_inst_val(&mut values, t_i64);
+    let r_cas_struct = push_inst_val(&mut values, t_i64);
+    let r_cas_bindless = push_inst_val(&mut values, t_i64);
+    let t_low = push_inst_val(&mut values, 1);
+
+    let resources = vec![
+        DxilResDesc {
+            range_id: 0,
+            class: DxilResClass::Uav,
+            space: 0,
+            reg: 0,
+            range_size: 1,
+            shape: 11, // RWByteAddressBuffer
+            elem_type: 5,
+            stride_bytes: 0,
+            global_val_id: None,
+        },
+        DxilResDesc {
+            range_id: 1,
+            class: DxilResClass::Uav,
+            space: 0,
+            reg: 1,
+            range_size: 1,
+            shape: 12, // RWStructuredBuffer
+            elem_type: 5,
+            stride_bytes: 16,
+            global_val_id: None,
+        },
+    ];
+
+    let blk = vec![
+        mk_call(
+            Some(h_raw),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c1, c0, c0, cb_false],
+        ),
+        mk_call(
+            Some(h_struct),
+            4,
+            "dx.op.createHandle",
+            vec![op_create, c1, c1, c1, cb_false],
+        ),
+        mk_call(
+            Some(h_heap),
+            4,
+            "dx.op.createHandleFromHeap",
+            vec![op_heap, c0, cb_false, cb_false],
+        ),
+        mk_call(
+            Some(h_heap_ann),
+            4,
+            "dx.op.annotateHandle",
+            vec![op_ann, h_heap, rp_raw_uav],
+        ),
+        mk_call(
+            Some(r_add),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_raw, c0, c8, undef_i, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_and),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_raw, c_op_and, c8, undef_i, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_or),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_raw, c_op_or, c8, undef_i, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_xor),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_raw, c_op_xor, c8, undef_i, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_smin),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_struct, c_op_smin, c1, c8, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_smax),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_struct, c_op_smax, c1, c8, undef_i, c64_add],
+        ),
+        mk_call(
+            Some(r_umin),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![
+                op_bin, h_heap_ann, c_op_umin, c16, undef_i, undef_i, c64_add,
+            ],
+        ),
+        mk_call(
+            Some(r_umax),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![
+                op_bin, h_heap_ann, c_op_umax, c16, undef_i, undef_i, c64_add,
+            ],
+        ),
+        mk_call(
+            Some(r_xchg),
+            t_i64,
+            "dx.op.atomicBinOp.i64",
+            vec![op_bin, h_raw, c_op_xchg, c8, undef_i, undef_i, c64_new],
+        ),
+        mk_call(
+            Some(r_cas_raw),
+            t_i64,
+            "dx.op.atomicCompareExchange.i64",
+            vec![op_cas, h_raw, c8, undef_i, undef_i, c64_cmp, c64_new],
+        ),
+        mk_call(
+            Some(r_cas_struct),
+            t_i64,
+            "dx.op.atomicCompareExchange.i64",
+            vec![op_cas, h_struct, c1, c8, undef_i, c64_cmp, c64_new],
+        ),
+        mk_call(
+            Some(r_cas_bindless),
+            t_i64,
+            "dx.op.atomicCompareExchange.i64",
+            vec![op_cas, h_heap_ann, c16, undef_i, undef_i, c64_cmp, c64_new],
+        ),
+        IrInstruction::Cast {
+            res_id: t_low,
+            dst_ty: 1,
+            op: 0, // Trunc i64 -> i32
+            val: r_cas_bindless,
+        },
+        mk_call(
+            None,
+            0,
+            "dx.op.rawBufferStore.i32",
+            vec![op_store, h_raw, c0, undef_i, t_low, c0, c0, c0, c1],
+        ),
+        IrInstruction::Ret { val: None },
+    ];
+    let mut module = mk_test_module(ShaderStage::Compute, resources, values, vec![blk]);
+    module.types = types;
+    let func = module.entry_function.take().unwrap();
+    let mut ctx = DxilSpirvCtx::new(&module);
+    ctx.lower_function(&func)
+        .expect("lower SM 6.6 Int64Atomics buffer shader");
+    let words = ctx.spv.finish();
+    validate_spirv(&words).expect("valid SPIR-V for SM 6.6 Int64Atomics buffers");
+    let insts = decode_spv_insts(&words);
+
+    assert!(insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_INT64)));
+    assert!(insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_INT64_ATOMICS)));
+    // Verify ArrayStride 8 exists for u64 SSBO runtime array.
+    assert!(insts.iter().any(|(op, ops)| *op == OP_DECORATE
+        && ops.get(1) == Some(&DEC_ARRAY_STRIDE)
+        && ops.get(2) == Some(&8)));
+    // Verify full 64-bit constant encoding (low & high 32-bit words preserved).
+    let const_u64s: BTreeSet<(u32, u32)> = insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 4)
+        .map(|(_, ops)| (ops[2], ops[3]))
+        .collect();
+    assert!(const_u64s.contains(&(0x0000_0005, 0x0000_0001)));
+    assert!(const_u64s.contains(&(0x1111_2222, 0x0000_0002)));
+    assert!(const_u64s.contains(&(0xDEAD_BEEF, 0x0000_0003)));
+    // Verify every atomic opcode emitted uses 64-bit int result type.
+    let i64_types: BTreeSet<u32> = insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_TYPE_INT && ops.get(1) == Some(&64))
+        .map(|(_, ops)| ops[0])
+        .collect();
+    assert!(!i64_types.is_empty());
+    for req_op in [
+        OP_ATOMIC_I_ADD,
+        OP_ATOMIC_AND,
+        OP_ATOMIC_OR,
+        OP_ATOMIC_XOR,
+        OP_ATOMIC_S_MIN,
+        OP_ATOMIC_S_MAX,
+        OP_ATOMIC_U_MIN,
+        OP_ATOMIC_U_MAX,
+        OP_ATOMIC_EXCHANGE,
+        OP_ATOMIC_COMPARE_EXCHANGE,
+    ] {
+        let matched: Vec<&Vec<u32>> = insts
+            .iter()
+            .filter_map(|(op, ops)| (*op == req_op).then_some(ops))
+            .collect();
+        assert!(!matched.is_empty(), "missing atomic opcode {req_op}");
+        for ops in matched {
+            assert!(
+                i64_types.contains(&ops[0]),
+                "atomic opcode {req_op} must have 64-bit result type"
+            );
+        }
+    }
+
+    // Part 2: Workgroup (groupshared) uint64_t AtomicRmw + AtomicCmpXchg.
+    let mut wg_types = entry271_base_types();
+    let wt_i64 = wg_types.len();
+    wg_types.push(LlvmType::Integer(64));
+    let wt_ptr_i64 = wg_types.len();
+    wg_types.push(LlvmType::Pointer {
+        pointee: wt_i64,
+        addr_space: 3,
+    });
+    let wt_cas_pair = wg_types.len();
+    wg_types.push(LlvmType::Struct {
+        name: None,
+        is_packed: false,
+        fields: vec![wt_i64, 2],
+    });
+    let mut wg_vals = Vec::new();
+    let wg_g = wg_vals.len();
+    wg_vals.push(LlvmValue {
+        ty: wt_ptr_i64,
+        name: Some("g_atomic64".to_owned()),
+        kind: LlvmValueKind::GlobalVar {
+            ty: wt_ptr_i64,
+            init: None,
+        },
+    });
+    let wg_c_add = wg_vals.len();
+    wg_vals.push(LlvmValue {
+        ty: wt_i64,
+        name: None,
+        kind: LlvmValueKind::Constant {
+            ty: wt_i64,
+            val: LlvmConstant::Int(0x0000_0007_0000_0009),
+        },
+    });
+    let wg_rmw = push_inst_val(&mut wg_vals, wt_i64);
+    let wg_cas = push_inst_val(&mut wg_vals, wt_cas_pair);
+    let wg_old = push_inst_val(&mut wg_vals, wt_i64);
+    let wg_ok = push_inst_val(&mut wg_vals, 2);
+    let mut wg_mod = mk_test_module(
+        ShaderStage::Compute,
+        Vec::new(),
+        wg_vals.clone(),
+        vec![vec![
+            IrInstruction::AtomicRmw {
+                res_id: wg_rmw,
+                ty: wt_i64,
+                op: 1, // Add
+                ptr: wg_g,
+                val: wg_c_add,
+            },
+            IrInstruction::AtomicCmpXchg {
+                res_id: wg_cas,
+                elem_ty: wt_i64,
+                ptr: wg_g,
+                cmp: wg_rmw,
+                val: wg_c_add,
+            },
+            IrInstruction::ExtractVal {
+                res_id: wg_old,
+                ty: wt_i64,
+                agg: wg_cas,
+                indices: vec![0],
+            },
+            IrInstruction::ExtractVal {
+                res_id: wg_ok,
+                ty: 2,
+                agg: wg_cas,
+                indices: vec![1],
+            },
+            IrInstruction::Ret { val: None },
+        ]],
+    );
+    wg_mod.types = wg_types;
+    wg_mod.module_values = wg_vals;
+    let wg_func = wg_mod.entry_function.take().unwrap();
+    let mut wg_ctx = DxilSpirvCtx::new(&wg_mod);
+    wg_ctx
+        .lower_function(&wg_func)
+        .expect("lower workgroup 64-bit atomics");
+    let wg_words = wg_ctx.spv.finish();
+    validate_spirv(&wg_words).expect("valid SPIR-V for workgroup 64-bit atomics");
+    let wg_insts = decode_spv_insts(&wg_words);
+    assert!(wg_insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_INT64_ATOMICS)));
+    let wg_i64_types: BTreeSet<u32> = wg_insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_TYPE_INT && ops.get(1) == Some(&64))
+        .map(|(_, ops)| ops[0])
+        .collect();
+    assert!(wg_insts
+        .iter()
+        .any(|(op, ops)| *op == OP_ATOMIC_I_ADD && wg_i64_types.contains(&ops[0])));
+    assert!(wg_insts
+        .iter()
+        .any(|(op, ops)| *op == OP_ATOMIC_COMPARE_EXCHANGE && wg_i64_types.contains(&ops[0])));
+}
+
+#[test]
+fn entry304_dxil_sm66_minlod_sample_bias_grad_cmp_and_explicit_lod_fallback() {
+    let build_minlod_module = |stage: ShaderStage, with_clamp: bool| -> Vec<u32> {
+        let mut values = Vec::new();
+        let c0 = push_c_u32(&mut values, 0);
+        let c1 = push_c_u32(&mut values, 1);
+        let c2 = push_c_u32(&mut values, 2);
+        let c_neg1 = push_c_u32(&mut values, (-1i32) as u32);
+        let cf_half = push_c_f32(&mut values, 0.5);
+        let cf_bias = push_c_f32(&mut values, 0.25);
+        let cf_dx = push_c_f32(&mut values, 0.125);
+        let cf_dy = push_c_f32(&mut values, 0.0625);
+        let cf_ref = push_c_f32(&mut values, 0.75);
+        let cf_clamp = push_c_f32(&mut values, 2.5);
+        let undef_f = push_undef(&mut values, 3);
+        let undef_i = push_undef(&mut values, 1);
+        let cb_false = push_c_i1(&mut values, false);
+        let clamp_arg = if with_clamp { cf_clamp } else { undef_f };
+
+        let op_create = push_c_u32(&mut values, DXOP_CREATE_HANDLE);
+        let op_sample = push_c_u32(&mut values, DXOP_SAMPLE);
+        let op_bias = push_c_u32(&mut values, DXOP_SAMPLE_BIAS);
+        let op_grad = push_c_u32(&mut values, DXOP_SAMPLE_GRAD);
+        let op_cmp = push_c_u32(&mut values, DXOP_SAMPLE_CMP);
+
+        let h_tex = push_inst_val(&mut values, 4);
+        let h_smp = push_inst_val(&mut values, 4);
+        let s0 = push_inst_val(&mut values, 5);
+        let s1 = push_inst_val(&mut values, 5);
+        let s2 = push_inst_val(&mut values, 5);
+        let s3 = push_inst_val(&mut values, 5);
+
+        let resources = vec![
+            DxilResDesc {
+                range_id: 0,
+                class: DxilResClass::Srv,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 2, // Texture2D
+                elem_type: 9,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+            DxilResDesc {
+                range_id: 1,
+                class: DxilResClass::Sampler,
+                space: 0,
+                reg: 0,
+                range_size: 1,
+                shape: 14,
+                elem_type: 0,
+                stride_bytes: 0,
+                global_val_id: None,
+            },
+        ];
+        let blk = vec![
+            mk_call(
+                Some(h_tex),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c0, c0, c0, cb_false],
+            ),
+            mk_call(
+                Some(h_smp),
+                4,
+                "dx.op.createHandle",
+                vec![op_create, c2, c1, c0, cb_false],
+            ),
+            mk_call(
+                Some(s0),
+                5,
+                "dx.op.sample.f32",
+                vec![
+                    op_sample, h_tex, h_smp, cf_half, cf_half, undef_f, undef_f, c_neg1, c2,
+                    undef_i, clamp_arg,
+                ],
+            ),
+            mk_call(
+                Some(s1),
+                5,
+                "dx.op.sampleBias.f32",
+                vec![
+                    op_bias, h_tex, h_smp, cf_half, cf_half, undef_f, undef_f, c_neg1, c2, undef_i,
+                    cf_bias, clamp_arg,
+                ],
+            ),
+            mk_call(
+                Some(s2),
+                5,
+                "dx.op.sampleGrad.f32",
+                vec![
+                    op_grad, h_tex, h_smp, cf_half, cf_half, undef_f, undef_f, c_neg1, c2, undef_i,
+                    cf_dx, cf_dx, undef_f, cf_dy, cf_dy, undef_f, clamp_arg,
+                ],
+            ),
+            mk_call(
+                Some(s3),
+                5,
+                "dx.op.sampleCmp.f32",
+                vec![
+                    op_cmp, h_tex, h_smp, cf_half, cf_half, undef_f, undef_f, c_neg1, c2, undef_i,
+                    cf_ref, clamp_arg,
+                ],
+            ),
+            IrInstruction::Ret { val: None },
+        ];
+        let mut module = mk_test_module(stage, resources, values, vec![blk]);
+        let func = module.entry_function.take().unwrap();
+        let mut ctx = DxilSpirvCtx::new(&module);
+        ctx.lower_function(&func).expect("lower MinLod module");
+        let words = ctx.spv.finish();
+        validate_spirv(&words).expect("valid SPIR-V for MinLod module");
+        words
+    };
+
+    // Fragment with undef clamp: MUST NOT emit CAP_MIN_LOD or IMAGE_OPERAND_MIN_LOD.
+    let no_clamp_words = build_minlod_module(ShaderStage::Fragment, false);
+    let no_clamp_insts = decode_spv_insts(&no_clamp_words);
+    assert!(!no_clamp_insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_MIN_LOD)));
+
+    // Fragment with clamp=2.5: all 4 sample ops carry MinLod (0x80) in exact bit order.
+    let frag_words = build_minlod_module(ShaderStage::Fragment, true);
+    let frag_insts = decode_spv_insts(&frag_words);
+    assert!(frag_insts
+        .iter()
+        .any(|(op, ops)| *op == OP_CAPABILITY && ops.first() == Some(&CAP_MIN_LOD)));
+    let const_f32_map: BTreeMap<u32, u32> = frag_insts
+        .iter()
+        .filter(|(op, ops)| *op == OP_CONSTANT && ops.len() == 3)
+        .map(|(_, ops)| (ops[1], ops[2]))
+        .collect();
+    let defs = spv_def_map(&frag_insts);
+    let resolve_f32_bits = |id: u32| -> Option<u32> {
+        if let Some(&b) = const_f32_map.get(&id) {
+            return Some(b);
+        }
+        if let Some((OP_BITCAST, ops)) = defs.get(&id) {
+            return ops.get(2).and_then(|src| const_f32_map.get(src)).copied();
+        }
+        None
+    };
+    let expected_clamp_bits = 2.5f32.to_bits();
+
+    // Sample: ConstOffset | MinLod (mask at ops[4], co at ops[5], min_lod at ops[6]).
+    assert!(frag_insts.iter().any(|(op, ops)| {
+        *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            && ops.get(4) == Some(&(IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_MIN_LOD))
+            && resolve_f32_bits(ops[6]) == Some(expected_clamp_bits)
+    }));
+    // SampleBias: Bias | ConstOffset | MinLod (mask at ops[4], bias at ops[5], co at ops[6], min_lod at ops[7]).
+    assert!(frag_insts.iter().any(|(op, ops)| {
+        *op == OP_IMAGE_SAMPLE_IMPLICIT_LOD
+            && ops.get(4)
+                == Some(&(IMAGE_OPERAND_BIAS | IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_MIN_LOD))
+            && resolve_f32_bits(ops[7]) == Some(expected_clamp_bits)
+    }));
+    // SampleGrad: Grad | ConstOffset | MinLod (mask at ops[4], dx ops[5], dy ops[6], co ops[7], min_lod ops[8]).
+    assert!(frag_insts.iter().any(|(op, ops)| {
+        *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            && ops.get(4)
+                == Some(&(IMAGE_OPERAND_GRAD | IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_MIN_LOD))
+            && resolve_f32_bits(ops[8]) == Some(expected_clamp_bits)
+    }));
+    // SampleCmp: ConstOffset | MinLod (mask at ops[5], co at ops[6], min_lod at ops[7]).
+    assert!(frag_insts.iter().any(|(op, ops)| {
+        *op == OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+            && ops.get(5) == Some(&(IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_MIN_LOD))
+            && resolve_f32_bits(ops[7]) == Some(expected_clamp_bits)
+    }));
+
+    // Compute stage fallback: only SampleGrad uses MinLod; Sample/Bias/Cmp fall back to Lod without MinLod.
+    let cs_words = build_minlod_module(ShaderStage::Compute, true);
+    let cs_insts = decode_spv_insts(&cs_words);
+    assert!(cs_insts.iter().any(|(op, ops)| {
+        *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD
+            && ops.get(4)
+                == Some(&(IMAGE_OPERAND_GRAD | IMAGE_OPERAND_CONST_OFFSET | IMAGE_OPERAND_MIN_LOD))
+    }));
+    assert!(!cs_insts.iter().any(|(op, ops)| {
+        matches!(
+            *op,
+            OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+        ) && {
+            let mi = if *op == OP_IMAGE_SAMPLE_EXPLICIT_LOD {
+                4
+            } else {
+                5
+            };
+            ops.get(mi)
+                .is_some_and(|&m| (m & IMAGE_OPERAND_LOD) != 0 && (m & IMAGE_OPERAND_MIN_LOD) != 0)
+        }
+    }));
+}
+
+#[test]
+fn entry304_spv_opt_real_sm5_and_dxil_metrics() {
+    // 1. Real DXIL pixel shader (M8 textured pixel shader)
+    let ps_dxbc = build_m8_dxil_pixel_dxbc();
+    let ps_container =
+        crate::dxbc::parse_dxbc_container(&ps_dxbc).expect("parse DXIL PS container");
+    let ps_bitcode = extract_dxil_bitcode_slice(&ps_container).expect("extract DXIL PS bitcode");
+    let ps_hint = ps_container.dxil_info.as_ref().and_then(|i| {
+        i.program_stage
+            .to_shader_stage()
+            .ok()
+            .map(|st| (st, i.sm_major, i.sm_minor))
+    });
+    let ps_mod = parse_dxil_module(
+        ps_bitcode,
+        ps_hint,
+        &ps_container.input_signature,
+        &ps_container.output_signature,
+    )
+    .expect("parse DXIL PS module");
+    let mut ps_ctx = DxilSpirvCtx::new(&ps_mod);
+    ps_ctx
+        .lower_function(ps_mod.entry_function.as_ref().unwrap())
+        .expect("lower DXIL PS");
+    let ps_raw = ps_ctx.spv.finish();
+    validate_spirv(&ps_raw).expect("valid raw DXIL PS SPIR-V");
+    let (ps_opt, ps_stats) =
+        crate::spv_opt::optimize_spirv_with_stats(ps_raw).expect("opt DXIL PS");
+    validate_spirv(&ps_opt).expect("valid opt DXIL PS SPIR-V");
+    assert!(ps_stats.insts_after <= ps_stats.insts_before);
+
+    // 2. Real DXIL compute shader (M8 compute shader)
+    let cs_dxbc = build_m8_dxil_compute_dxbc();
+    let cs_container =
+        crate::dxbc::parse_dxbc_container(&cs_dxbc).expect("parse DXIL CS container");
+    let cs_bitcode = extract_dxil_bitcode_slice(&cs_container).expect("extract DXIL CS bitcode");
+    let cs_hint = cs_container.dxil_info.as_ref().and_then(|i| {
+        i.program_stage
+            .to_shader_stage()
+            .ok()
+            .map(|st| (st, i.sm_major, i.sm_minor))
+    });
+    let cs_mod = parse_dxil_module(
+        cs_bitcode,
+        cs_hint,
+        &cs_container.input_signature,
+        &cs_container.output_signature,
+    )
+    .expect("parse DXIL CS module");
+    let mut cs_ctx = DxilSpirvCtx::new(&cs_mod);
+    cs_ctx
+        .lower_function(cs_mod.entry_function.as_ref().unwrap())
+        .expect("lower DXIL CS");
+    let cs_raw = cs_ctx.spv.finish();
+    validate_spirv(&cs_raw).expect("valid raw DXIL CS SPIR-V");
+    let (cs_opt, cs_stats) =
+        crate::spv_opt::optimize_spirv_with_stats(cs_raw).expect("opt DXIL CS");
+    validate_spirv(&cs_opt).expect("valid opt DXIL CS SPIR-V");
+    assert!(cs_stats.insts_after <= cs_stats.insts_before);
+
+    // 3. Real HLSL -> SM5 pixel & compute shaders via compile_hlsl_to_dxbc + lower_sm5_dxbc_to_spirv
+    let ps_hlsl = r#"
+Texture2D<float4> t0 : register(t0);
+SamplerState s0 : register(s0);
+struct PsIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 main(PsIn i) : SV_Target {
+    float4 c = t0.Sample(s0, i.uv);
+    float4 a = c * 1.0 + 0.0;
+    float4 b = a * 0.5 + a * 0.5;
+    return b;
+}
+"#;
+    let ps_opts = crate::hlsl::HlslCompileOptions {
+        source_name: "entry304_ps.hlsl",
+        entry_point: "main",
+        target: "ps_5_0",
+        defines: &[],
+        flags: 0,
+    };
+    let ps_sm5_dxbc =
+        crate::hlsl::compile_hlsl_to_dxbc(ps_hlsl, &ps_opts).expect("compile SM5 PS HLSL");
+    let ps_sm5_container =
+        crate::dxbc::parse_dxbc_container(&ps_sm5_dxbc).expect("parse SM5 PS container");
+    let ps_sm5_spv = crate::sm5_spirv::lower_sm5_dxbc_to_spirv(
+        &ps_sm5_container,
+        "entry304_ps",
+        WaveTarget::Wave32,
+        None,
+    )
+    .expect("lower SM5 PS");
+    validate_spirv(&ps_sm5_spv.spirv.words).expect("valid opt SM5 PS SPIR-V");
+    let (ps_sm5_reopt, ps_sm5_stats) =
+        crate::spv_opt::optimize_spirv_with_stats(ps_sm5_spv.spirv.words.clone())
+            .expect("reopt SM5 PS");
+    validate_spirv(&ps_sm5_reopt).expect("valid reopt SM5 PS SPIR-V");
+    assert_eq!(ps_sm5_stats.insts_after, ps_sm5_stats.insts_before);
+
+    let cs_hlsl = r#"
+RWStructuredBuffer<float> buf : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    float x = (float)dtid.x;
+    float y = x * 1.0;
+    float z = y + y;
+    buf[dtid.x] = z + (x - x) * 0.0;
+}
+"#;
+    let cs_opts = crate::hlsl::HlslCompileOptions {
+        source_name: "entry304_cs.hlsl",
+        entry_point: "main",
+        target: "cs_5_0",
+        defines: &[],
+        flags: 0,
+    };
+    let cs_sm5_dxbc =
+        crate::hlsl::compile_hlsl_to_dxbc(cs_hlsl, &cs_opts).expect("compile SM5 CS HLSL");
+    let cs_sm5_container =
+        crate::dxbc::parse_dxbc_container(&cs_sm5_dxbc).expect("parse SM5 CS container");
+    let cs_sm5_spv = crate::sm5_spirv::lower_sm5_dxbc_to_spirv(
+        &cs_sm5_container,
+        "entry304_cs",
+        WaveTarget::Wave32,
+        None,
+    )
+    .expect("lower SM5 CS");
+    validate_spirv(&cs_sm5_spv.spirv.words).expect("valid opt SM5 CS SPIR-V");
+    let (cs_sm5_reopt, cs_sm5_stats) =
+        crate::spv_opt::optimize_spirv_with_stats(cs_sm5_spv.spirv.words.clone())
+            .expect("reopt SM5 CS");
+    validate_spirv(&cs_sm5_reopt).expect("valid reopt SM5 CS SPIR-V");
+    assert_eq!(cs_sm5_stats.insts_after, cs_sm5_stats.insts_before);
+
+    eprintln!(
+        "ENTRY304_SPV_OPT_METRICS dxil_ps={ps_stats:?} dxil_cs={cs_stats:?} sm5_ps_opt_words={} sm5_cs_opt_words={}",
+        ps_sm5_spv.spirv.words.len(),
+        cs_sm5_spv.spirv.words.len()
+    );
+}
+
 include!("dxil_mesh_sm66_tests.rs");
 include!("dxil_sm66_dxr_tests.rs");

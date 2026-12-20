@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "entry": 304,
+  "title": "DXIL SM 6.6 64-bit integer atomics (Int64Atomics), MinLod image sampling operand (0x80), SPIR-V validator checks, and intra-block local store-to-load forwarding in spv_opt",
+  "branch": "entry304-shader-sm66-atomics64-minlod-spvopt",
+  "base_commit": "cc0f2b0",
+  "scope": "crates/al-shader and progress/traces/entry304_shader_sm66_atomics64_minlod_spvopt.json only (zero external crates, zero runtime/rhi/hle edits)",
+  "changes": {
+    "dxil_sm66_int64_atomics": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/dxil_tests.rs"
+      ],
+      "details": [
+        "Added CAP_INT64 (11) and CAP_INT64_ATOMICS (12) constants, lazy t_i64/t_u64 types, cached 64-bit OpConstant helpers emitting full low/high 32-bit words, and 64-bit support in type_bit_width, llvm_ty_to_spv, materialize_spv_type, materialize_spv_const, bitcast_to, and resolve_val_scalar",
+        "Added lazy aliased uint64_t[] SSBO view types (ArrayStride 8, Block, Offset 0) and buffer variables for bound UAV buffers and the bindless buffer heap at the matching DescriptorSet/Binding, plus buffer_base_elem64_idx (byte offset >> 3 for raw/structured 64-bit accesses)",
+        "Moved OP_ENTRY_POINT emission in lower_function to after OP_FUNCTION_END and appended extra_iface_vars so lazily emitted aliased u64 SSBO variables are always listed in the entry point interface",
+        "Updated DXOP_ATOMIC_BINOP and DXOP_ATOMIC_CMP_XCHG for i64/u64 raw, structured, typed UAV buffers, bindless buffer heap, and storage images to emit OpCapability Int64, OpCapability Int64Atomics, and 64-bit pointer/value/result types without truncating to 32-bit",
+        "Updated IrInstruction::AtomicRmw and IrInstruction::AtomicCmpXchg (including Workgroup/groupshared 64-bit atomics) to emit OpCapability Int64Atomics and preserve full 64-bit operand/result/fallback types"
+      ]
+    },
+    "dxil_min_lod_image_operand": {
+      "files": [
+        "crates/al-shader/src/dxil.rs",
+        "crates/al-shader/src/dxil_tests.rs"
+      ],
+      "details": [
+        "Added CAP_MIN_LOD (42) and IMAGE_OPERAND_MIN_LOD (0x80) constants",
+        "Wired DXIL clamp operand on DXOP_SAMPLE (arg 10), DXOP_SAMPLE_BIAS (arg 11), DXOP_SAMPLE_GRAD (arg 16), and DXOP_SAMPLE_CMP (arg 11) to emit OpCapability MinLod and ImageOperands MinLod (0x80) in exact SPIR-V bit order after Bias/Grad/ConstOffset when non-undef",
+        "Skipped MinLod on explicit-LOD fallback paths (non-fragment or non-uniform control flow using IMAGE_OPERAND_LOD) so Lod and MinLod are never combined"
+      ]
+    },
+    "spirv_validator_hardening": {
+      "files": [
+        "crates/al-shader/src/spirv.rs"
+      ],
+      "details": [
+        "Added CAP_INT64_ATOMICS (12) and CAP_MIN_LOD (42) capability constants and tracking in validate_spirv",
+        "Fixed ImageOperands Offset (0x10) cursor advancement and added ConstOffsets (0x20), Sample (0x40), and MinLod (0x80) validation (rejecting missing operands, rejecting MinLod combined with Lod, requiring scalar float type, and requiring OpCapability MinLod)",
+        "Added atomic opcode validation for minimum operand counts (6 for binops/exchange, 8 for OpAtomicCompareExchange), pointer pointee-to-result type matching, OpCapability Int64Atomics requiring OpCapability Int64, and 64-bit integer atomics requiring both capabilities"
+      ]
+    },
+    "spv_opt_local_store_to_load_forwarding": {
+      "files": [
+        "crates/al-shader/src/spv_opt.rs",
+        "crates/al-shader/tests/compiler_fuzz_hardening.rs"
+      ],
+      "details": [
+        "Added SpvOptStats::local_loads_forwarded metric",
+        "Added safe intra-block local_store_to_load_forward pass for undecorated scalar/vector (2..=4) Function-storage-class OpVariables with plain or Aligned-only OpLoad/OpStore accesses, seeding entry-block initializers when entry has no predecessors",
+        "Disqualifies any variable whose pointer escapes or aliases via OpFunctionCall, OpAccessChain, OpPhi, OpVariable initializer, volatile/non-aligned masks, or any non-load/store use",
+        "Invalidates tracked values on intervening stores to the variable and clears all tracked state on OpFunctionCall, OpControlBarrier, OpMemoryBarrier, atomics, and ray-tracing call opcodes",
+        "Wired local_store_to_load_forward into the optimize_spirv_with_stats fixpoint loop"
+      ]
+    }
+  },
+  "optimizer_metrics": {
+    "dxil_pixel_shader": {
+      "insts_before": 32,
+      "insts_after": 25,
+      "reduction_pct": 21.9,
+      "peephole_folds": 5,
+      "gvn_cse_eliminated": 1,
+      "local_loads_forwarded": 0,
+      "dce_eliminated": 1
+    },
+    "dxil_compute_shader": {
+      "insts_before": 53,
+      "insts_after": 34,
+      "reduction_pct": 35.8,
+      "peephole_folds": 6,
+      "gvn_cse_eliminated": 2,
+      "local_loads_forwarded": 0,
+      "dce_eliminated": 9
+    },
+    "sm5_hlsl_pixel_shader_opt_words": 337,
+    "sm5_hlsl_compute_shader_opt_words": 238,
+    "local_forwarding_unit_test": {
+      "local_loads_forwarded": 10,
+      "loads_remaining_after_opt": 5
+    },
+    "local_forwarding_fuzz_corpus": {
+      "modules_validated": 64,
+      "pre_and_post_validate_spirv_pass_rate": "100%"
+    }
+  },
+  "new_tests": [
+    "spirv::tests::entry304_validate_spirv_checks_min_lod_and_int64_atomics",
+    "dxil::tests::entry304_dxil_sm66_int64_atomics_buffers_bindless_and_workgroup",
+    "dxil::tests::entry304_dxil_sm66_minlod_sample_bias_grad_cmp_and_explicit_lod_fallback",
+    "dxil::tests::entry304_spv_opt_real_sm5_and_dxil_metrics",
+    "spv_opt::tests::entry304_local_store_to_load_forward_and_redundant_load_elim_safety",
+    "spv_opt_local_store_load_forwarding_fuzz_hardening"
+  ],
+  "verification": {
+    "wsl_linux": {
+      "fmt_check": "PASS",
+      "clippy": "PASS (-D warnings)",
+      "unit_tests_passed": 245,
+      "fuzz_integration_tests_passed": 11,
+      "unit_wall_seconds": 0.04,
+      "fuzz_wall_seconds": 1.10,
+      "spirv_val": "not installed in WSL environment; validated with hardened validate_spirv"
+    },
+    "xtask_policy": "PASS (675 files scanned)",
+    "xtask_devlog_check": "PASS (48 progress/trace files validated)"
+  }
+}
