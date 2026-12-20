@@ -2796,6 +2796,8 @@ pub struct VulkanDevice {
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
+    shader_output_viewport_index_enabled: bool,
+    shader_output_layer_enabled: bool,
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
@@ -2920,6 +2922,8 @@ struct InitializedDevice {
     geometry_shader_enabled: bool,
     dual_src_blend_enabled: bool,
     multi_viewport_enabled: bool,
+    shader_output_viewport_index_enabled: bool,
+    shader_output_layer_enabled: bool,
     sampler_anisotropy_enabled: bool,
     depth_clamp_enabled: bool,
     depth_clip_enable_enabled: bool,
@@ -3110,6 +3114,8 @@ impl VulkanDevice {
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
+            shader_output_viewport_index_enabled,
+            shader_output_layer_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -3221,6 +3227,8 @@ impl VulkanDevice {
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
+            shader_output_viewport_index_enabled,
+            shader_output_layer_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -3630,6 +3638,8 @@ impl VulkanDevice {
         vk12_enable.shader_subgroup_extended_types = vk12_avail.shader_subgroup_extended_types;
         // Spec: VUID-VkSamplerCreateInfo-addressModeU-01079 requires samplerMirrorClampToEdge.
         vk12_enable.sampler_mirror_clamp_to_edge = vk12_avail.sampler_mirror_clamp_to_edge;
+        vk12_enable.shader_output_viewport_index = vk12_avail.shader_output_viewport_index;
+        vk12_enable.shader_output_layer = vk12_avail.shader_output_layer;
 
         let mut vk11_enable: VkPhysicalDeviceVulkan11Features = unsafe { zeroed() };
         vk11_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -3696,6 +3706,8 @@ impl VulkanDevice {
         let geometry_shader_enabled = feats2_enable.features.features[4] != 0;
         let dual_src_blend_enabled = feats2_enable.features.features[7] != 0;
         let multi_viewport_enabled = feats2_enable.features.features[18] != 0;
+        let shader_output_viewport_index_enabled = vk12_enable.shader_output_viewport_index != 0;
+        let shader_output_layer_enabled = vk12_enable.shader_output_layer != 0;
         let sampler_anisotropy_enabled = feats2_enable.features.features[19] != 0;
         let depth_clamp_enabled = feats2_enable.features.features[11] != 0;
         let depth_bias_clamp_enabled = feats2_enable.features.features[12] != 0;
@@ -3855,6 +3867,8 @@ impl VulkanDevice {
             geometry_shader_enabled,
             dual_src_blend_enabled,
             multi_viewport_enabled,
+            shader_output_viewport_index_enabled,
+            shader_output_layer_enabled,
             sampler_anisotropy_enabled,
             depth_clamp_enabled,
             depth_clip_enable_enabled,
@@ -4208,6 +4222,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_multi_viewport(&self) -> bool {
         self.multi_viewport_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_output_viewport_index(&self) -> bool {
+        self.shader_output_viewport_index_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_output_layer(&self) -> bool {
+        self.shader_output_layer_enabled
     }
 
     #[must_use]
