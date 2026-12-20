@@ -324,6 +324,7 @@ enum FirstFrame {
     Coalesced,
     Split,
     AfterEarlyHints,
+    AfterOpaqueEarlyHints,
     WithOpaqueField,
 }
 
@@ -348,10 +349,15 @@ fn exchange(secure: bool, placement: FirstFrame) {
             ["al.first, al.second"]
         );
         // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2
-        let mut wire = if matches!(placement, FirstFrame::AfterEarlyHints) {
-            b"HTTP/1.1 103 Early Hints\r\nLink: </test>; rel=preload\r\n\r\n".to_vec()
-        } else {
-            Vec::new()
+        let mut wire = match placement {
+            FirstFrame::AfterEarlyHints => {
+                b"HTTP/1.1 103 Early Hints\r\nLink: </test>; rel=preload\r\n\r\n".to_vec()
+            }
+            // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
+            FirstFrame::AfterOpaqueEarlyHints => {
+                b"HTTP/1.1 103 Early Hints\r\nX-Name: Andr\xe9\r\n\r\n".to_vec()
+            }
+            _ => Vec::new(),
         };
         wire.extend_from_slice(switching_protocols(&accept).as_bytes());
         // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
@@ -361,7 +367,10 @@ fn exchange(secure: bool, placement: FirstFrame) {
         wire.extend_from_slice(b"Sec-WebSocket-Protocol: al.second\r\n\r\n");
         // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
         match placement {
-            FirstFrame::Coalesced | FirstFrame::AfterEarlyHints | FirstFrame::WithOpaqueField => {
+            FirstFrame::Coalesced
+            | FirstFrame::AfterEarlyHints
+            | FirstFrame::AfterOpaqueEarlyHints
+            | FirstFrame::WithOpaqueField => {
                 wire.extend_from_slice(HI);
                 io.send(&wire);
             }
@@ -406,6 +415,12 @@ fn exchange(secure: bool, placement: FirstFrame) {
     assert_query_header(&state, request, "Sec-WebSocket-Protocol", "al.second");
     if matches!(placement, FirstFrame::WithOpaqueField) {
         assert_query_header(&state, request, "X-Name", "André");
+    }
+    if matches!(placement, FirstFrame::AfterOpaqueEarlyHints) {
+        assert_eq!(
+            query_header(&state, request, WINHTTP_QUERY_CUSTOM, Some("X-Name")),
+            None
+        );
     }
     let transport = state.take_upgrade(request).unwrap();
     assert_eq!(
@@ -473,6 +488,11 @@ fn wss_split_last_lf_and_first_frame_across_records() {
 #[test]
 fn ws_early_hints_then_upgrade_keeps_peer_open() {
     exchange(false, FirstFrame::AfterEarlyHints);
+}
+
+#[test]
+fn ws_opaque_early_hints_preserves_final_upgrade_and_first_frame() {
+    exchange(false, FirstFrame::AfterOpaqueEarlyHints);
 }
 
 #[test]
@@ -684,19 +704,24 @@ fn oversized_upgrade_headers_via_add_before_or_after_option_never_connect() {
 
 #[test]
 fn upgrade_with_whitespace_in_authority_never_connects() {
+    assert_invalid_generated_host_never_connects("127.0.0.1 ");
+}
+
+#[test]
+fn upgrade_with_bracketed_ipv4_in_generated_host_never_connects() {
+    assert_invalid_generated_host_never_connects("[127.0.0.1]");
+}
+
+fn assert_invalid_generated_host_never_connects(host: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let state = WinHttpState::new();
-    let (_, _, request) = client_request_to_host(
-        &state,
-        "127.0.0.1 ",
-        listener.local_addr().unwrap().port(),
-        false,
-    );
+    let (_, _, request) =
+        client_request_to_host(&state, host, listener.local_addr().unwrap().port(), false);
     let denied = !try_set_upgrade(&state, request) || send_request(&state, request, "") == 0;
     assert!(
         matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-        "upgrade with whitespace in authority reached the network"
+        "invalid generated Host reached the socket: {host:?}"
     );
     assert!(denied);
 }

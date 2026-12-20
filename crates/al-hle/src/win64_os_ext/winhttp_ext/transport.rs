@@ -375,6 +375,9 @@ fn format_http11_request(
     let mut wire = Vec::with_capacity(256 + body.len());
     wire.extend_from_slice(format!("{} {} {}\r\n", req.verb, path, req.version).as_bytes());
     if !has_header("host") {
+        if upgrade.is_some() && !valid_upgrade_authority(&host_header) {
+            return Err(invalid_upgrade_request());
+        }
         wire.extend_from_slice(format!("Host: {host_header}\r\n").as_bytes());
     }
     if !has_header("user-agent") {
@@ -477,7 +480,8 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         .and_then(|code| std::str::from_utf8(code).ok()?.parse::<u32>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
     let switching = status_code == 101;
-    let status_text = response_text(parts.next().unwrap_or_default(), switching)?.into_owned();
+    let allow_opaque = (100..200).contains(&status_code);
+    let status_text = response_text(parts.next().unwrap_or_default(), allow_opaque)?.into_owned();
 
     let mut headers = Vec::new();
     let mut line = Vec::new();
@@ -499,7 +503,7 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
         if n == 0 {
             break;
         }
-        let line = response_text(&line, switching)?;
+        let line = response_text(&line, allow_opaque)?;
         let trimmed = if switching {
             line.strip_suffix("\r\n").expect("checked CRLF")
         } else {
@@ -553,11 +557,11 @@ fn parse_http11_head<R: BufRead>(head: &mut io::Take<R>) -> io::Result<HttpRespo
     })
 }
 
-fn response_text(bytes: &[u8], switching: bool) -> io::Result<Cow<'_, str>> {
+fn response_text(bytes: &[u8], allow_opaque: bool) -> io::Result<Cow<'_, str>> {
     // Spec: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
     // Spec: https://www.rfc-editor.org/rfc/rfc9112.html#section-4
     // Map opaque octets reversibly to U+00xx for WinHTTP's UTF-16 queries.
-    if switching && !bytes.is_ascii() {
+    if allow_opaque && !bytes.is_ascii() {
         return Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()));
     }
     std::str::from_utf8(bytes)
