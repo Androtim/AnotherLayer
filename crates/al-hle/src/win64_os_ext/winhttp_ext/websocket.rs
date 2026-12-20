@@ -101,6 +101,9 @@ fn try_direction<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, u32> {
     }
 }
 
+#[cfg(test)]
+pub(super) type TestCallOutcome = (u32, Option<(&'static str, &'static str)>);
+
 enum CallFailure {
     Protocol(&'static str),
     ControlQueueFull,
@@ -387,15 +390,43 @@ impl WebSocket {
                             if error.kind() == io::ErrorKind::Interrupted
                                 || (io_code(&error) == ERROR_WINHTTP_TIMEOUT
                                     && !self.transport.is_shutdown()) => {}
-                        Err(error) => {
-                            self.check_phase(phase, true)?;
-                            *failure = CallFailure::from_transport(&error);
-                            return Err(io_code(&error));
-                        }
+                        Err(error) => return Err(self.classify_read_error(phase, &error, failure)),
                     }
                 }
             }
         }
+    }
+
+    fn classify_read_error(
+        &self,
+        phase: u32,
+        error: &io::Error,
+        failure: &mut Option<CallFailure>,
+    ) -> u32 {
+        *failure = CallFailure::from_transport(error);
+        if let Err(code) = self.check_phase(phase, true) {
+            return code;
+        }
+        io_code(error)
+    }
+
+    #[cfg(test)]
+    pub(super) fn classify_pending_control_overflow_for_test(&self) -> [TestCallOutcome; 2] {
+        let overflow = io::Error::other(ControlQueueFull);
+        let classify = || {
+            let mut failure = None;
+            let code = self.classify_read_error(OPEN, &overflow, &mut failure);
+            (code, failure.and_then(|failure| failure.field(code)))
+        };
+        // The TLS reply already failed. Let the interrupted Send publish its
+        // failure before classifying the Receive's saved transport error.
+        assert_eq!(
+            self.finish_write(Err(io::ErrorKind::BrokenPipe.into()), OPEN),
+            Err(ERROR_WINHTTP_CONNECTION_ERROR)
+        );
+        let failed = classify();
+        self.release();
+        [failed, classify()]
     }
 
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwebsocketreceive

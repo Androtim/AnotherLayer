@@ -1332,6 +1332,30 @@ fn ws_and_wss_control_during_write_overflow_returns_connection_error() {
 }
 
 #[test]
+fn wss_tls_control_during_write_keeps_overflow_cause_after_send_failure() {
+    let _global = Global::acquire();
+    let (http, ws) = (Http::resolve(), Ws::resolve());
+    let server = peer(true, b"", Wire::eof);
+    let socket = upgrade(http, ws, server.address.port(), true);
+    let internal = state().websocket(socket).unwrap();
+    let outcomes = internal.classify_pending_control_overflow_for_test();
+    http.release(socket);
+    server.finish();
+    assert_eq!(state().open_handle_count(), 0);
+
+    assert_eq!(
+        outcomes,
+        [
+            (
+                CONNECTION_ERROR,
+                Some(("transport_failure", "control_queue_full"))
+            ),
+            (CANCELLED, None),
+        ]
+    );
+}
+
+#[test]
 fn ws_and_wss_close_interrupts_receive() {
     let _global = Global::acquire();
     pending_receive(false, Pending::Close);
