@@ -63,9 +63,10 @@ pub use types::{
     D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc,
     D3d12ExecSubresourceTiling, D3d12ExecTileCoordinate, D3d12ExecTileRange,
     D3d12ExecTileRangeFlag, D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo,
-    D3d12ShaderContainerKind, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
-    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, DS_SPIRV_BINDING_OFFSET,
-    GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    D3d12ShaderContainerKind, ExecRingRetirementStats, SwapchainEventTuple,
+    AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES,
+    DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET,
+    PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -346,6 +347,24 @@ impl D3d12VkExecutor {
             .cache_stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns a read-only snapshot of multi-frame-in-flight command, descriptor,
+    /// inline-UBO, staging, and slab retirement queues for stress diagnostics.
+    #[must_use]
+    pub fn ring_retirement_stats(&self) -> ExecRingRetirementStats {
+        ExecRingRetirementStats {
+            pending_submits: self.pending_submits.len(),
+            deferred_shared_submits: self.deferred_shared_submits.len(),
+            pending_res_destroys: self.pending_res_destroys.len(),
+            pending_slab_retires: self.slab_pool.pending_retire_count(),
+            inline_ubo_active_chunks: self.inline_ubo_active_chunks.len(),
+            inline_ubo_free_chunks: self.inline_ubo_free_chunks.len(),
+            inline_ubo_bufs: self.inline_ubo_bufs.len(),
+            active_slab_count: self.slab_pool.active_slab_count(),
+            resident_slab_bytes: self.slab_pool.resident_slab_bytes(),
+            exec_tracker_seqs: self.exec_tracker_seqs,
+        }
     }
 
     /// Atomically flushes the live Vulkan `VkPipelineCache` blob to disk when new
@@ -1143,6 +1162,9 @@ impl Drop for D3d12VkExecutor {
         unsafe {
             (dfns.device_wait_idle)(dev);
             for sub in self.pending_submits.drain(..) {
+                for sec in sub.secondary_cmds {
+                    self.vk_dev.free_cmd_in_pool(sub.pool, sec);
+                }
                 self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
@@ -1172,6 +1194,9 @@ impl Drop for D3d12VkExecutor {
                 }
             }
             for sub in self.deferred_shared_submits.drain(..) {
+                for sec in sub.secondary_cmds {
+                    self.vk_dev.free_cmd_in_pool(sub.pool, sec);
+                }
                 self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
                 if sub.desc_pool != VK_NULL_HANDLE {
                     (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
@@ -1282,6 +1307,15 @@ impl Drop for D3d12VkExecutor {
             if let Some(db) = self.dummy_buf.take() {
                 (dfns.destroy_buffer)(dev, db.buffer, ptr::null());
                 (dfns.free_memory)(dev, db.memory, ptr::null());
+            }
+            for b in self.inline_ubo_bufs.drain(..) {
+                (dfns.destroy_buffer)(dev, b.buffer, ptr::null());
+                if b.owns_memory {
+                    if b.mapped_addr != 0 {
+                        (dfns.unmap_memory)(dev, b.memory);
+                    }
+                    (dfns.free_memory)(dev, b.memory, ptr::null());
+                }
             }
             for chunk in self.inline_ubo_active_chunks.drain(..) {
                 if chunk.mapped_addr != 0 {

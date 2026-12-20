@@ -174,6 +174,9 @@ const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR: u3
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceCustomBorderColorFeaturesEXT.html
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT: u32 = 1_000_287_001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: u32 = 1_000_287_002;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: u32 =
+    1_000_201_000;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineTessellationStateCreateInfo.html
 pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO: u32 = 21;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceConservativeRasterizationPropertiesEXT.html
@@ -699,6 +702,15 @@ pub(crate) struct VkPhysicalDeviceCustomBorderColorFeaturesEXT {
     pub(crate) p_next: *mut c_void,
     pub(crate) custom_border_colors: VkBool32,
     pub(crate) custom_border_color_without_format: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) compute_derivative_group_quads: VkBool32,
+    pub(crate) compute_derivative_group_linear: VkBool32,
 }
 
 #[repr(C)]
@@ -1793,6 +1805,8 @@ pub struct VulkanAdapterInfo {
     pub conservative_raster_max_extra_overestimation_bits: u32,
     pub custom_border_color: bool,
     pub max_custom_border_color_samplers: u32,
+    pub compute_shader_derivatives_quads: bool,
+    pub compute_shader_derivatives_linear: bool,
     pub capabilities: VulkanCapabilities,
 }
 
@@ -2073,8 +2087,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut deriv_feats: VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR = unsafe { zeroed() };
+    deriv_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+
     let mut border_feats: VkPhysicalDeviceCustomBorderColorFeaturesEXT = unsafe { zeroed() };
     border_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT;
+    border_feats.p_next = (&raw mut deriv_feats).cast();
 
     let mut fsr_feats: VkPhysicalDeviceFragmentShadingRateFeaturesKHR = unsafe { zeroed() };
     fsr_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR;
@@ -2215,6 +2233,11 @@ pub(crate) fn inspect_physical_device(
     } else {
         0
     };
+    let has_compute_deriv_ext = has_ext("VK_KHR_compute_shader_derivatives");
+    let compute_shader_derivatives_quads =
+        has_compute_deriv_ext && deriv_feats.compute_derivative_group_quads == VK_TRUE;
+    let compute_shader_derivatives_linear =
+        has_compute_deriv_ext && deriv_feats.compute_derivative_group_linear == VK_TRUE;
 
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
@@ -2429,6 +2452,8 @@ pub(crate) fn inspect_physical_device(
         conservative_raster_max_extra_overestimation_bits,
         custom_border_color,
         max_custom_border_color_samplers,
+        compute_shader_derivatives_quads,
+        compute_shader_derivatives_linear,
         capabilities: caps,
     };
     let dynamic_rendering = vk13.dynamic_rendering == VK_TRUE;
@@ -2650,6 +2675,8 @@ pub struct VulkanDevice {
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
+    compute_shader_derivatives_quads_enabled: bool,
+    compute_shader_derivatives_linear_enabled: bool,
     enabled_instance_extensions: Vec<String>,
     swapchain_extension_enabled: bool,
     queues: BTreeMap<u64, CommandQueueDesc>,
@@ -2756,6 +2783,8 @@ struct InitializedDevice {
     storage_buffer_update_after_bind_enabled: bool,
     storage_image_update_after_bind_enabled: bool,
     memory_priority_enabled: bool,
+    compute_shader_derivatives_quads_enabled: bool,
+    compute_shader_derivatives_linear_enabled: bool,
 }
 
 impl VulkanDevice {
@@ -2928,6 +2957,8 @@ impl VulkanDevice {
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
+            compute_shader_derivatives_quads_enabled,
+            compute_shader_derivatives_linear_enabled,
         } = initialized;
 
         let caps = RhiCapabilities {
@@ -3021,6 +3052,8 @@ impl VulkanDevice {
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
+            compute_shader_derivatives_quads_enabled,
+            compute_shader_derivatives_linear_enabled,
             enabled_instance_extensions,
             swapchain_extension_enabled,
             queues: BTreeMap::new(),
@@ -3130,6 +3163,23 @@ impl VulkanDevice {
             border_enable.custom_border_color_without_format = VK_TRUE;
             ext_names.push(c"VK_EXT_custom_border_color".as_ptr().cast());
         }
+        let mut deriv_enable: VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR =
+            unsafe { zeroed() };
+        deriv_enable.s_type =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+        let compute_shader_derivatives_quads_enabled =
+            adapter_info.compute_shader_derivatives_quads;
+        let compute_shader_derivatives_linear_enabled =
+            adapter_info.compute_shader_derivatives_linear;
+        let compute_deriv_enabled =
+            compute_shader_derivatives_quads_enabled || compute_shader_derivatives_linear_enabled;
+        if compute_deriv_enabled {
+            deriv_enable.compute_derivative_group_quads =
+                VkBool32::from(compute_shader_derivatives_quads_enabled);
+            deriv_enable.compute_derivative_group_linear =
+                VkBool32::from(compute_shader_derivatives_linear_enabled);
+            ext_names.push(c"VK_KHR_compute_shader_derivatives".as_ptr().cast());
+        }
         if adapter_info.conservative_rasterization {
             ext_names.push(c"VK_EXT_conservative_rasterization".as_ptr().cast());
         }
@@ -3204,6 +3254,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if compute_deriv_enabled {
+            deriv_enable.p_next = vk13_next;
+            vk13_next = (&raw mut deriv_enable).cast();
+        }
         if adapter_info.custom_border_color {
             border_enable.p_next = vk13_next;
             vk13_next = (&raw mut border_enable).cast();
@@ -3514,6 +3568,8 @@ impl VulkanDevice {
             storage_buffer_update_after_bind_enabled,
             storage_image_update_after_bind_enabled,
             memory_priority_enabled,
+            compute_shader_derivatives_quads_enabled,
+            compute_shader_derivatives_linear_enabled,
         })
     }
 
@@ -3652,6 +3708,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_sparse_residency_image_2d(&self) -> bool {
         self.adapter_info.capabilities.sparse_residency_image_2d
+    }
+
+    #[must_use]
+    pub const fn supports_compute_shader_derivatives_quads(&self) -> bool {
+        self.compute_shader_derivatives_quads_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_compute_shader_derivatives_linear(&self) -> bool {
+        self.compute_shader_derivatives_linear_enabled
     }
 
     #[must_use]
@@ -6026,6 +6092,44 @@ mod tests {
         assert!(VulkanDevice::validate_secondary_inheritance_rendering(&[37; 9], 0, 0, 1).is_err());
         assert!(
             VulkanDevice::validate_secondary_inheritance_rendering(&[37], 126, 130, 1).is_err()
+        );
+    }
+
+    #[test]
+    fn entry311_compute_shader_derivatives_features_abi_layout() {
+        assert_eq!(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR,
+            1_000_201_000
+        );
+        assert_eq!(
+            std::mem::size_of::<VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR>(),
+            24
+        );
+        assert_eq!(
+            std::mem::align_of::<VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR, s_type),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR, p_next),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+                compute_derivative_group_quads
+            ),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+                compute_derivative_group_linear
+            ),
+            20
         );
     }
 }

@@ -9451,7 +9451,6 @@ impl LiveVkSwapchain {
             return Ok(false);
         }
 
-        self.minimized = false;
         let target_w = width.max(1);
         let target_h = height.max(1);
 
@@ -9460,8 +9459,17 @@ impl LiveVkSwapchain {
             if let Some((hwnd, ref bridge)) = self.headless_hwnd_bridge {
                 let _ = os_window::take_virtual_hwnd_extent_if_dirty(hwnd, Some(bridge));
             }
+            if !self.minimized
+                && self.headless_extent == (target_w, target_h)
+                && self.headless_image != VK_NULL_HANDLE
+            {
+                self.logical_w = target_w;
+                self.logical_h = target_h;
+                return Ok(false);
+            }
             if self.headless_extent == (target_w, target_h) && self.headless_image != VK_NULL_HANDLE
             {
+                self.minimized = false;
                 self.logical_w = target_w;
                 self.logical_h = target_h;
                 return Ok(false);
@@ -9470,21 +9478,40 @@ impl LiveVkSwapchain {
                 let _ = (self.cleanup.device_wait_idle)(self.cleanup.vk_dev);
             }
             self.destroy_headless_target();
-            let (img, mem) = vk_dev.create_image_2d_with_format(
+            let (img, mem) = match vk_dev.create_image_2d_with_format(
                 target_w,
                 target_h,
                 VK_FORMAT_R8G8B8A8_UNORM,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-            )?;
-            let view = create_swapchain_image_view(vk_dev, img, VK_FORMAT_R8G8B8A8_UNORM)?;
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.logical_w = 0;
+                    self.logical_h = 0;
+                    return Err(e);
+                }
+            };
+            let view = match create_swapchain_image_view(vk_dev, img, VK_FORMAT_R8G8B8A8_UNORM) {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        (self.cleanup.destroy_image)(self.cleanup.vk_dev, img, ptr::null());
+                        (self.cleanup.free_memory)(self.cleanup.vk_dev, mem, ptr::null());
+                    }
+                    self.logical_w = 0;
+                    self.logical_h = 0;
+                    return Err(e);
+                }
+            };
             self.headless_image = img;
             self.headless_mem = mem;
             self.headless_view = view;
             self.headless_extent = (target_w, target_h);
             self.logical_w = target_w;
             self.logical_h = target_h;
+            self.minimized = false;
             self.swapchain_recreate_count += 1;
             return Ok(true);
         }
@@ -9501,7 +9528,7 @@ impl LiveVkSwapchain {
             .filter(|&(cw, ch)| cw > 0 && ch > 0)
             .unwrap_or((target_w, target_h));
         let prev = self.active_sc.take();
-        let next = create_or_recreate_swapchain(
+        let next = match create_or_recreate_swapchain(
             vk_dev,
             sfns,
             sc_api,
@@ -9510,10 +9537,18 @@ impl LiveVkSwapchain {
             eff.1,
             self.preferred_present_mode,
             prev,
-        )?;
+        ) {
+            Ok(sc) => sc,
+            Err(e) => {
+                self.logical_w = 0;
+                self.logical_h = 0;
+                return Err(e);
+            }
+        };
         self.logical_w = next.extent.0;
         self.logical_h = next.extent.1;
         self.active_sc = Some(next);
+        self.minimized = false;
         self.swapchain_recreate_count += 1;
         Ok(true)
     }
@@ -9537,6 +9572,7 @@ impl LiveVkSwapchain {
                 self.headless_mem = 0;
             }
         }
+        self.headless_extent = (0, 0);
     }
 
     fn can_blit_source_to_target(
@@ -10342,7 +10378,17 @@ impl LiveVkSwapchain {
                 }
             }
 
-            let sc_handle = self.active_sc.as_ref().expect("active swapchain").handle;
+            let sc_handle = self
+                .active_sc
+                .as_ref()
+                .ok_or_else(|| {
+                    AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::wsi_presenter",
+                        "swapchain is unavailable after failed resize",
+                    )
+                })?
+                .handle;
             let acquire_fn = self
                 .sc_fns
                 .as_ref()
@@ -10361,13 +10407,16 @@ impl LiveVkSwapchain {
             };
             if acq_res == VK_ERROR_OUT_OF_DATE_KHR && attempt < 2 {
                 self.out_of_date_or_suboptimal_count += 1;
+                if let Some(ref mut win) = self.native_win {
+                    win.sync_pending_resize();
+                }
                 let (cw, ch) = self
                     .native_win
                     .as_ref()
                     .map(|w| w.client_extent())
                     .unwrap_or((self.logical_w, self.logical_h));
                 if cw == 0 || ch == 0 {
-                    self.minimized = true;
+                    let _ = self.resize(vk_dev, 0, 0)?;
                     return Ok((SwapchainPresentOutcome::Minimized, None));
                 }
                 let _ = self.resize(vk_dev, cw, ch)?;
@@ -10386,7 +10435,13 @@ impl LiveVkSwapchain {
             }
 
             let (sc_image, sc_view, sc_fmt, sc_extent, sc_can_blit, sc_can_src, sc_sig_sem) = {
-                let sc = self.active_sc.as_ref().expect("active swapchain");
+                let sc = self.active_sc.as_ref().ok_or_else(|| {
+                    AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::wsi_presenter",
+                        "swapchain is unavailable during acquire",
+                    )
+                })?;
                 let idx = image_index as usize;
                 (
                     sc.images[idx],
@@ -10518,12 +10573,17 @@ impl LiveVkSwapchain {
                 self.out_of_date_or_suboptimal_count += 1;
             }
             if pres_needs_recreate || acq_suboptimal {
+                if let Some(ref mut win) = self.native_win {
+                    win.sync_pending_resize();
+                }
                 let (cw, ch) = self
                     .native_win
                     .as_ref()
                     .map(|w| w.client_extent())
                     .unwrap_or(sc_extent);
-                if cw > 0 && ch > 0 {
+                if cw == 0 || ch == 0 {
+                    let _ = self.resize(vk_dev, 0, 0)?;
+                } else {
                     let _ = self.resize(vk_dev, cw, ch)?;
                     recreated = true;
                 }

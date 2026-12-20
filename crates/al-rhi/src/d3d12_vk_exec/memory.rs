@@ -442,12 +442,10 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
         self.slabs.values().filter(|s| pred(&s.key)).count()
     }
 
-    #[cfg(test)]
     pub fn active_slab_count(&self) -> usize {
         self.slabs.len()
     }
 
-    #[cfg(test)]
     pub const fn resident_slab_bytes(&self) -> u64 {
         self.resident_slab_bytes
     }

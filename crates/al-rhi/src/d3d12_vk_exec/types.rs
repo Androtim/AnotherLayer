@@ -1364,3 +1364,18 @@ pub struct D3d12ExecBatchResult {
     pub vk_barriers: usize,
     pub exec_time_us: u64,
 }
+
+/// Snapshot of multi-frame-in-flight retirement queues and staging/inline-UBO pools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecRingRetirementStats {
+    pub pending_submits: usize,
+    pub deferred_shared_submits: usize,
+    pub pending_res_destroys: usize,
+    pub pending_slab_retires: usize,
+    pub inline_ubo_active_chunks: usize,
+    pub inline_ubo_free_chunks: usize,
+    pub inline_ubo_bufs: usize,
+    pub active_slab_count: usize,
+    pub resident_slab_bytes: u64,
+    pub exec_tracker_seqs: [u64; 3],
+}

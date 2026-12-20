@@ -536,6 +536,14 @@ impl SwapchainBridge {
         Ok(())
     }
 
+    /// Transitions an active swapchain to `NeedsRecreate` after `VK_ERROR_OUT_OF_DATE_KHR`
+    /// so subsequent acquire/present calls force a fence-drained `resize()` before resuming.
+    pub fn mark_needs_recreate(&mut self) {
+        if self.state == SwapchainState::Active {
+            self.state = SwapchainState::NeedsRecreate;
+        }
+    }
+
     /// Executes the deterministic resize state machine:
     /// `drain in-flight fences -> drop backbuffer views -> recreate (or park Minimized on 0x0)`.
     pub fn resize<F>(
@@ -810,5 +818,96 @@ mod tests {
             .capabilities
             .supported_present_modes
             .contains(&PresentMode::Fifo));
+    }
+
+    #[test]
+    fn entry311_rapid_resize_and_out_of_date_recovery() {
+        let rec = test_recorder();
+        let caps = SwapchainCapabilities {
+            supported_formats: vec![SwapchainColorFormat::SdrSrgb],
+            supported_present_modes: vec![PresentMode::Fifo, PresentMode::Mailbox],
+            dxgi_allow_tearing: false,
+            vk_khr_surface: true,
+            vk_khr_swapchain: true,
+            vk_ext_swapchain_colorspace: false,
+            vk_ext_hdr_metadata: false,
+        };
+        let mut sc = SwapchainBridge::new(
+            SwapchainConfig {
+                width: 640,
+                height: 480,
+                image_count: 3,
+                preferred_format: SwapchainColorFormat::SdrSrgb,
+                preferred_present_mode: PresentMode::Mailbox,
+                hdr_max_luminance_nits: 0.0,
+            },
+            caps,
+            Some(&rec),
+        )
+        .unwrap();
+
+        let sequence = [
+            (800, 600),
+            (1280, 720),
+            (0, 0),
+            (0, 0),
+            (1, 1),
+            (1920, 1080),
+            (320, 240),
+            (0, 0),
+            (1024, 768),
+        ];
+        let mut fence = 1u64;
+        for &(w, h) in &sequence {
+            if sc.state() == SwapchainState::Active {
+                let idx = sc.acquire_next_image(fence).unwrap().unwrap();
+                sc.present(idx, fence).unwrap();
+                // Simulate OUT_OF_DATE transition before recreating.
+                sc.mark_needs_recreate();
+                assert_eq!(sc.state(), SwapchainState::NeedsRecreate);
+                assert!(sc.acquire_next_image(fence + 1).is_err());
+                assert!(sc.present(idx, fence + 1).is_err());
+            } else {
+                assert_eq!(sc.acquire_next_image(fence).unwrap(), None);
+                sc.mark_needs_recreate();
+                assert_eq!(sc.state(), SwapchainState::Minimized);
+            }
+            let expected_drain = if sc.state() == SwapchainState::Minimized {
+                fence.saturating_sub(1)
+            } else {
+                fence
+            };
+            sc.resize(
+                w,
+                h,
+                |target| {
+                    assert!(target >= expected_drain);
+                    Ok(target)
+                },
+                Some(&rec),
+            )
+            .unwrap();
+            if w == 0 || h == 0 {
+                assert_eq!(sc.state(), SwapchainState::Minimized);
+                assert_eq!(sc.live_handle_count(), 0);
+            } else {
+                assert_eq!(sc.state(), SwapchainState::Active);
+                assert_eq!(sc.dimensions(), (w, h));
+                assert_eq!(sc.live_handle_count(), 3);
+                fence += 1;
+            }
+        }
+        // Incomplete fence drain transitions cleanly to NeedsRecreate without leaking views.
+        let idx = sc.acquire_next_image(fence).unwrap().unwrap();
+        sc.present(idx, fence + 5).unwrap();
+        assert!(sc.resize(512, 512, |target| Ok(target - 1), None).is_err());
+        assert_eq!(sc.state(), SwapchainState::NeedsRecreate);
+        assert_eq!(sc.live_handle_count(), 3);
+        sc.resize(512, 512, Ok, Some(&rec)).unwrap();
+        assert_eq!(sc.state(), SwapchainState::Active);
+        assert_eq!(sc.dimensions(), (512, 512));
+        assert_eq!(sc.live_handle_count(), 3);
+        sc.destroy(Ok).unwrap();
+        assert_eq!(sc.live_handle_count(), 0);
     }
 }
