@@ -1,0 +1,1460 @@
+//! Pure-`std` zero-crate software rasterizer for GDI32 bitmap text, Win32 3D edges,
+//! frame controls, focus rects, and classic Win32 dialog/control surfaces.
+//!
+//! Renders into [`super::gdi_framebuffer::GdiFramebufferStore`] so pure-GDI32 native
+//! Win32 applications (PuTTY, puttygen, pterm, SciTE) produce crisp, legible frames
+//! on Linux Wayland (`wl_shm`) and PNG captures (`AL_GDI_CAPTURE_PATH`).
+
+use super::gdi_framebuffer::GdiFramebufferStore;
+
+// Standard Win32 COLORREF values (`0x00BB_GGRR`).
+pub const CLR_WHITE: u32 = 0x00FF_FFFF;
+pub const CLR_BLACK: u32 = 0x0000_0000;
+pub const CLR_BTNFACE: u32 = 0x00F0_F0F0;
+pub const CLR_BTNHIGHLIGHT: u32 = 0x00FF_FFFF;
+pub const CLR_3DLIGHT: u32 = 0x00E3_E3E3;
+pub const CLR_BTNSHADOW: u32 = 0x00A0_A0A0;
+pub const CLR_3DDKSHADOW: u32 = 0x0069_6969;
+pub const CLR_GRAYTEXT: u32 = 0x006D_6D6D;
+pub const CLR_CAPTION_BG: u32 = 0x008A_5B2B; // Classic steel blue (#2B5B8A)
+pub const CLR_CAPTION_TEXT: u32 = 0x00FF_FFFF;
+pub const CLR_HIGHLIGHT: u32 = 0x00D4_7800; // Accent blue (#0078D4)
+pub const CLR_HIGHLIGHT_TEXT: u32 = 0x00FF_FFFF;
+pub const CLR_WINDOW: u32 = 0x00FF_FFFF;
+pub const CLR_WINDOWTEXT: u32 = 0x001E_1E1E;
+pub const CLR_TAB_INACTIVE: u32 = 0x00E5_E5E5;
+
+// DrawEdge constants.
+pub const BDR_RAISEDOUTER: u32 = 0x0001;
+pub const BDR_SUNKENOUTER: u32 = 0x0002;
+pub const BDR_RAISEDINNER: u32 = 0x0004;
+pub const BDR_SUNKENINNER: u32 = 0x0008;
+pub const BF_LEFT: u32 = 0x0001;
+pub const BF_TOP: u32 = 0x0002;
+pub const BF_RIGHT: u32 = 0x0004;
+pub const BF_BOTTOM: u32 = 0x0008;
+pub const BF_MIDDLE: u32 = 0x0800;
+pub const BF_ADJUST: u32 = 0x2000;
+
+// DrawFrameControl constants.
+pub const DFC_CAPTION: u32 = 1;
+pub const DFC_SCROLL: u32 = 3;
+pub const DFC_BUTTON: u32 = 4;
+pub const DFCS_CAPTIONCLOSE: u32 = 0x0000;
+pub const DFCS_CAPTIONMIN: u32 = 0x0001;
+pub const DFCS_CAPTIONMAX: u32 = 0x0002;
+pub const DFCS_BUTTONCHECK: u32 = 0x0000;
+pub const DFCS_BUTTONRADIO: u32 = 0x0004;
+pub const DFCS_BUTTONPUSH: u32 = 0x0010;
+pub const DFCS_CHECKED: u32 = 0x0400;
+pub const DFCS_PUSHED: u32 = 0x0200;
+pub const DFCS_INACTIVE: u32 = 0x0100;
+pub const DFCS_SCROLLUP: u32 = 0x0000;
+pub const DFCS_SCROLLDOWN: u32 = 0x0001;
+pub const DFCS_SCROLLLEFT: u32 = 0x0002;
+pub const DFCS_SCROLLRIGHT: u32 = 0x0003;
+pub const DFCS_SCROLLCOMBOBOX: u32 = 0x0005;
+
+// DrawText constants.
+pub const DT_LEFT: u32 = 0x0000_0000;
+pub const DT_CENTER: u32 = 0x0000_0001;
+pub const DT_RIGHT: u32 = 0x0000_0002;
+pub const DT_VCENTER: u32 = 0x0000_0004;
+pub const DT_BOTTOM: u32 = 0x0000_0008;
+pub const DT_SINGLELINE: u32 = 0x0000_0020;
+pub const DT_CALCRECT: u32 = 0x0000_0400;
+pub const DT_NOPREFIX: u32 = 0x0000_0800;
+
+/// Bitmap cell width in pixels (5x7 glyph inside an 6x10 cell at scale 1).
+pub const FONT_CELL_W: i32 = 6;
+/// Bitmap cell height in pixels.
+pub const FONT_CELL_H: i32 = 10;
+
+/// Returns a 7-row, 5-bit-wide glyph bitmap (MSB = leftmost pixel, bits `4..=0`).
+/// Covers printable ASCII `0x20..=0x7E`.
+#[must_use]
+pub const fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '&' => [0x08, 0x14, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        ':' => [0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x11, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15],
+        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x00, 0x0D, 0x13, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+        _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+    }
+}
+
+/// Strips Win32 `&` mnemonic prefix markers (turning `&&` into `&`) unless `noprefix` is set.
+#[must_use]
+pub fn strip_mnemonic_prefix(text: &str, noprefix: bool) -> (String, Option<usize>) {
+    if noprefix {
+        return (text.to_owned(), None);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut underline_idx = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if let Some(next) = chars.next() {
+                if next == '&' {
+                    out.push('&');
+                } else {
+                    if underline_idx.is_none() {
+                        underline_idx = Some(out.chars().count());
+                    }
+                    out.push(next);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (out, underline_idx)
+}
+
+/// Draws a 1px horizontal line `[x0..x1, y]` in `colorref`.
+pub fn draw_hline(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    x0: i32,
+    x1: i32,
+    y: i32,
+    colorref: u32,
+) {
+    let (start, end) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    store.fill_rect(hdc, start, y, end, y + 1, colorref);
+}
+
+/// Draws a 1px vertical line `[x, y0..y1]` in `colorref`.
+pub fn draw_vline(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    x: i32,
+    y0: i32,
+    y1: i32,
+    colorref: u32,
+) {
+    let (start, end) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    store.fill_rect(hdc, x, start, x + 1, end, colorref);
+}
+
+/// Draws a 1px rectangular outline.
+pub fn draw_rect_outline(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    colorref: u32,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    store.fill_rect(hdc, left, top, right, top + 1, colorref);
+    store.fill_rect(hdc, left, bottom - 1, right, bottom, colorref);
+    store.fill_rect(hdc, left, top, left + 1, bottom, colorref);
+    store.fill_rect(hdc, right - 1, top, right, bottom, colorref);
+}
+
+/// Bresenham integer line rasterizer.
+pub fn draw_line(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    colorref: u32,
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut steps = 0usize;
+    let max_steps = 8192usize;
+    loop {
+        store.set_pixel_colorref(hdc, x0, y0, colorref);
+        if (x0 == x1 && y0 == y1) || steps >= max_steps {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+        steps += 1;
+    }
+}
+
+/// Draws a dotted focus rectangle inside `[left..right, top..bottom)`.
+pub fn draw_focus_rect(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let mut x = left;
+    while x < right {
+        if ((x - left) & 1) == 0 {
+            store.set_pixel_colorref(hdc, x, top, CLR_3DDKSHADOW);
+            store.set_pixel_colorref(hdc, x, bottom - 1, CLR_3DDKSHADOW);
+        }
+        x += 1;
+    }
+    let mut y = top;
+    while y < bottom {
+        if ((y - top) & 1) == 0 {
+            store.set_pixel_colorref(hdc, left, y, CLR_3DDKSHADOW);
+            store.set_pixel_colorref(hdc, right - 1, y, CLR_3DDKSHADOW);
+        }
+        y += 1;
+    }
+}
+
+/// Draws a Win32 `DrawEdge` 3D border onto `hdc`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_edge(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    edge: u32,
+    flags: u32,
+) {
+    if right - left < 2 || bottom - top < 2 {
+        return;
+    }
+    if (flags & BF_MIDDLE) != 0 {
+        store.fill_rect(hdc, left, top, right, bottom, CLR_BTNFACE);
+    }
+    let (outer_tl, outer_br) = if (edge & BDR_RAISEDOUTER) != 0 {
+        (CLR_BTNHIGHLIGHT, CLR_3DDKSHADOW)
+    } else if (edge & BDR_SUNKENOUTER) != 0 {
+        (CLR_BTNSHADOW, CLR_BTNHIGHLIGHT)
+    } else {
+        (CLR_BTNFACE, CLR_BTNFACE)
+    };
+    let (inner_tl, inner_br) = if (edge & BDR_RAISEDINNER) != 0 {
+        (CLR_3DLIGHT, CLR_BTNSHADOW)
+    } else if (edge & BDR_SUNKENINNER) != 0 {
+        (CLR_3DDKSHADOW, CLR_3DLIGHT)
+    } else {
+        (CLR_BTNFACE, CLR_BTNFACE)
+    };
+
+    let draw_outer = (edge & (BDR_RAISEDOUTER | BDR_SUNKENOUTER)) != 0;
+    let draw_inner = (edge & (BDR_RAISEDINNER | BDR_SUNKENINNER)) != 0;
+
+    if draw_outer {
+        if (flags & BF_TOP) != 0 {
+            draw_hline(store, hdc, left, right, top, outer_tl);
+        }
+        if (flags & BF_LEFT) != 0 {
+            draw_vline(store, hdc, left, top, bottom, outer_tl);
+        }
+        if (flags & BF_BOTTOM) != 0 {
+            draw_hline(store, hdc, left, right, bottom - 1, outer_br);
+        }
+        if (flags & BF_RIGHT) != 0 {
+            draw_vline(store, hdc, right - 1, top, bottom, outer_br);
+        }
+    }
+    if draw_inner && right - left >= 4 && bottom - top >= 4 {
+        let il = left + i32::from(draw_outer);
+        let it = top + i32::from(draw_outer);
+        let ir = right - i32::from(draw_outer);
+        let ib = bottom - i32::from(draw_outer);
+        if (flags & BF_TOP) != 0 {
+            draw_hline(store, hdc, il, ir, it, inner_tl);
+        }
+        if (flags & BF_LEFT) != 0 {
+            draw_vline(store, hdc, il, it, ib, inner_tl);
+        }
+        if (flags & BF_BOTTOM) != 0 {
+            draw_hline(store, hdc, il, ir, ib - 1, inner_br);
+        }
+        if (flags & BF_RIGHT) != 0 {
+            draw_vline(store, hdc, ir - 1, it, ib, inner_br);
+        }
+    }
+}
+
+/// Draws a Win32 `DrawFrameControl` glyph/button into `[left..right, top..bottom)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_frame_control(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    u_type: u32,
+    u_state: u32,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let pushed = (u_state & DFCS_PUSHED) != 0;
+    let checked = (u_state & DFCS_CHECKED) != 0;
+    let inactive = (u_state & DFCS_INACTIVE) != 0;
+    let fg = if inactive { CLR_GRAYTEXT } else { CLR_BLACK };
+    let base_state = u_state & 0x00FF;
+    let cx = left + (right - left) / 2;
+    let cy = top + (bottom - top) / 2;
+
+    match u_type {
+        DFC_BUTTON => match base_state {
+            DFCS_BUTTONCHECK => {
+                store.fill_rect(hdc, left, top, right, bottom, CLR_WINDOW);
+                draw_edge(
+                    store,
+                    hdc,
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+                if checked {
+                    // Draw a crisp checkmark.
+                    draw_line(store, hdc, cx - 3, cy, cx - 1, cy + 2, fg);
+                    draw_line(store, hdc, cx - 3, cy + 1, cx - 1, cy + 3, fg);
+                    draw_line(store, hdc, cx - 1, cy + 2, cx + 3, cy - 2, fg);
+                    draw_line(store, hdc, cx - 1, cy + 3, cx + 3, cy - 1, fg);
+                }
+            }
+            DFCS_BUTTONRADIO => {
+                let r = ((right - left).min(bottom - top) / 2).max(4);
+                let r2 = r * r;
+                let inner_r2 = (r - 1) * (r - 1);
+                let dot_r2 = (r / 2).max(2) * (r / 2).max(2);
+                for py in (cy - r)..=(cy + r) {
+                    for px in (cx - r)..=(cx + r) {
+                        let dx = px - cx;
+                        let dy = py - cy;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= inner_r2 {
+                            let col = if checked && d2 <= dot_r2 {
+                                fg
+                            } else {
+                                CLR_WINDOW
+                            };
+                            store.set_pixel_colorref(hdc, px, py, col);
+                        } else if d2 <= r2 {
+                            let col = if dx + dy < 0 {
+                                CLR_BTNSHADOW
+                            } else {
+                                CLR_BTNHIGHLIGHT
+                            };
+                            store.set_pixel_colorref(hdc, px, py, col);
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Push button.
+                store.fill_rect(hdc, left, top, right, bottom, CLR_BTNFACE);
+                let edge = if pushed {
+                    BDR_SUNKENOUTER | BDR_SUNKENINNER
+                } else {
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER
+                };
+                draw_edge(
+                    store,
+                    hdc,
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    edge,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+            }
+        },
+        DFC_SCROLL => {
+            store.fill_rect(hdc, left, top, right, bottom, CLR_BTNFACE);
+            draw_edge(
+                store,
+                hdc,
+                left,
+                top,
+                right,
+                bottom,
+                if pushed {
+                    BDR_SUNKENOUTER
+                } else {
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER
+                },
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            match base_state {
+                DFCS_SCROLLUP => {
+                    for i in 0..4 {
+                        draw_hline(store, hdc, cx - i, cx + i + 1, cy - 2 + i, fg);
+                    }
+                }
+                DFCS_SCROLLDOWN | DFCS_SCROLLCOMBOBOX => {
+                    for i in 0..4 {
+                        draw_hline(store, hdc, cx - i, cx + i + 1, cy + 2 - i, fg);
+                    }
+                }
+                DFCS_SCROLLLEFT => {
+                    for i in 0..4 {
+                        draw_vline(store, hdc, cx - 2 + i, cy - i, cy + i + 1, fg);
+                    }
+                }
+                DFCS_SCROLLRIGHT => {
+                    for i in 0..4 {
+                        draw_vline(store, hdc, cx + 2 - i, cy - i, cy + i + 1, fg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        DFC_CAPTION => {
+            store.fill_rect(hdc, left, top, right, bottom, CLR_BTNFACE);
+            draw_edge(
+                store,
+                hdc,
+                left,
+                top,
+                right,
+                bottom,
+                if pushed {
+                    BDR_SUNKENOUTER
+                } else {
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER
+                },
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            match base_state {
+                DFCS_CAPTIONCLOSE => {
+                    draw_line(store, hdc, cx - 3, cy - 3, cx + 3, cy + 3, fg);
+                    draw_line(store, hdc, cx - 2, cy - 3, cx + 3, cy + 2, fg);
+                    draw_line(store, hdc, cx + 3, cy - 3, cx - 3, cy + 3, fg);
+                    draw_line(store, hdc, cx + 2, cy - 3, cx - 3, cy + 2, fg);
+                }
+                DFCS_CAPTIONMIN => {
+                    draw_hline(store, hdc, cx - 3, cx + 4, cy + 2, fg);
+                    draw_hline(store, hdc, cx - 3, cx + 4, cy + 3, fg);
+                }
+                DFCS_CAPTIONMAX => {
+                    draw_rect_outline(store, hdc, cx - 3, cy - 3, cx + 4, cy + 4, fg);
+                    draw_hline(store, hdc, cx - 3, cx + 4, cy - 2, fg);
+                }
+                _ => {}
+            }
+        }
+        _ => {
+            store.fill_rect(hdc, left, top, right, bottom, CLR_BTNFACE);
+            draw_edge(
+                store,
+                hdc,
+                left,
+                top,
+                right,
+                bottom,
+                BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+        }
+    }
+}
+
+/// Renders a single line of bitmap text at `(x, y)` with optional clip rectangle.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_at(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    x: i32,
+    y: i32,
+    text: &str,
+    fg_colorref: u32,
+    bg_colorref: u32,
+    opaque: bool,
+    underline_idx: Option<usize>,
+    clip: Option<[i32; 4]>,
+) {
+    let mut pen_x = x;
+    let clip_ok = |px: i32, py: i32| -> bool {
+        if let Some([cl, ct, cr, cb]) = clip {
+            px >= cl && px < cr && py >= ct && py < cb
+        } else {
+            true
+        }
+    };
+
+    for (idx, ch) in text.chars().enumerate() {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        let glyph = glyph_5x7(ch);
+        if opaque {
+            let bx0 = clip.map_or(pen_x, |c| pen_x.max(c[0]));
+            let by0 = clip.map_or(y, |c| y.max(c[1]));
+            let bx1 = clip.map_or(pen_x + FONT_CELL_W, |c| (pen_x + FONT_CELL_W).min(c[2]));
+            let by1 = clip.map_or(y + FONT_CELL_H, |c| (y + FONT_CELL_H).min(c[3]));
+            store.fill_rect(hdc, bx0, by0, bx1, by1, bg_colorref);
+        }
+        for (row, &bits) in glyph.iter().enumerate() {
+            let py = y + 1 + row as i32;
+            for col in 0..5i32 {
+                if ((bits >> (4 - col)) & 1) != 0 {
+                    let px = pen_x + col;
+                    if clip_ok(px, py) {
+                        store.set_pixel_colorref(hdc, px, py, fg_colorref);
+                    }
+                }
+            }
+        }
+        if underline_idx == Some(idx) {
+            let uy = y + 9;
+            for col in 0..5i32 {
+                let px = pen_x + col;
+                if clip_ok(px, uy) {
+                    store.set_pixel_colorref(hdc, px, uy, fg_colorref);
+                }
+            }
+        }
+        pen_x = pen_x.saturating_add(FONT_CELL_W);
+    }
+}
+
+/// Renders text inside `[left..right, top..bottom)` obeying `DT_CENTER`, `DT_RIGHT`,
+/// `DT_VCENTER`, `DT_SINGLELINE`, and `DT_NOPREFIX`. Returns rendered height in pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_in_rect(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    format: u32,
+    fg_colorref: u32,
+    bg_colorref: u32,
+    opaque: bool,
+) -> i32 {
+    let noprefix = (format & DT_NOPREFIX) != 0;
+    let lines: Vec<&str> = if (format & DT_SINGLELINE) != 0 {
+        vec![text]
+    } else {
+        text.split('\n').map(|s| s.trim_end_matches('\r')).collect()
+    };
+    let total_h = (lines.len() as i32).saturating_mul(FONT_CELL_H);
+    let rect_h = (bottom - top).max(0);
+    let rect_w = (right - left).max(0);
+
+    let mut cur_y = if (format & DT_VCENTER) != 0 && rect_h > total_h {
+        top + (rect_h - total_h) / 2
+    } else if (format & DT_BOTTOM) != 0 && rect_h > total_h {
+        bottom - total_h
+    } else {
+        top
+    };
+
+    let clip = if right > left && bottom > top {
+        Some([left, top, right, bottom])
+    } else {
+        None
+    };
+
+    for line in &lines {
+        let (clean, ul) = strip_mnemonic_prefix(line, noprefix);
+        let line_w = (clean.chars().count() as i32).saturating_mul(FONT_CELL_W);
+        let cur_x = if (format & DT_CENTER) != 0 && rect_w > line_w {
+            left + (rect_w - line_w) / 2
+        } else if (format & DT_RIGHT) != 0 && rect_w > line_w {
+            right - line_w
+        } else {
+            left
+        };
+        draw_text_at(
+            store,
+            hdc,
+            cur_x,
+            cur_y,
+            &clean,
+            fg_colorref,
+            bg_colorref,
+            opaque,
+            ul,
+            clip,
+        );
+        cur_y = cur_y.saturating_add(FONT_CELL_H);
+    }
+
+    total_h
+}
+
+/// Logical control classification used when painting decoded `RT_DIALOG` surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogControlKind {
+    PushButton,
+    DefPushButton,
+    CheckBox,
+    RadioButton,
+    GroupBox,
+    Edit,
+    Static,
+    StaticEtched,
+    StaticSunken,
+    ListBox,
+    ComboBox,
+    ScrollBar,
+    TabControl,
+    TreeView,
+    ListView,
+    ProgressBar,
+    Other,
+}
+
+impl DialogControlKind {
+    /// Classifies a Win32 control class name + window style bits into a visual kind.
+    #[must_use]
+    pub fn classify(class_name: &str, style: u32) -> Self {
+        let lower = class_name.to_ascii_lowercase();
+        if lower == "button" {
+            let bs_type = style & 0x0F;
+            match bs_type {
+                0x01 => Self::DefPushButton,                 // BS_DEFPUSHBUTTON
+                0x02 | 0x03 | 0x05 | 0x06 => Self::CheckBox, // BS_CHECKBOX / AUTOCHECKBOX / 3STATE
+                0x04 | 0x09 => Self::RadioButton,            // BS_RADIOBUTTON / AUTORADIOBUTTON
+                0x07 => Self::GroupBox,                      // BS_GROUPBOX
+                _ => Self::PushButton,
+            }
+        } else if lower == "edit" {
+            Self::Edit
+        } else if lower == "static" {
+            let ss_type = style & 0x1F;
+            if ss_type == 0x10 || ss_type == 0x11 || ss_type == 0x12 {
+                Self::StaticEtched
+            } else if (style & 0x0000_1000) != 0 {
+                Self::StaticSunken
+            } else {
+                Self::Static
+            }
+        } else if lower == "listbox" {
+            Self::ListBox
+        } else if lower == "combobox" {
+            Self::ComboBox
+        } else if lower == "scrollbar" {
+            Self::ScrollBar
+        } else if lower.contains("systabcontrol") {
+            Self::TabControl
+        } else if lower.contains("systreeview") {
+            Self::TreeView
+        } else if lower.contains("syslistview") {
+            Self::ListView
+        } else if lower.contains("progress") {
+            Self::ProgressBar
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Snapshot of a single child control inside a dialog for GDI32 software rendering.
+#[derive(Debug, Clone)]
+pub struct DialogPaintControl {
+    pub id: u32,
+    pub kind: DialogControlKind,
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub checked: bool,
+    pub visible: bool,
+    pub multiline: bool,
+}
+
+/// Height in pixels of the rendered Win32 dialog caption bar.
+pub const DIALOG_CAPTION_HEIGHT: i32 = 24;
+/// Border padding around the dialog client area.
+pub const DIALOG_FRAME_BORDER: i32 = 3;
+
+/// Renders a complete classic Win32 dialog window (outer raised frame, blue title
+/// bar with caption text and min/max/close glyphs, `#F0F0F0` dialog face, and every
+/// visible child control) into `hdc` inside [`GdiFramebufferStore`].
+pub fn render_win32_dialog_surface(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    title: &str,
+    client_w: u32,
+    client_h: u32,
+    controls: &[DialogPaintControl],
+) {
+    let mut max_right = client_w.clamp(120, 2048) as i32;
+    let mut max_bottom = client_h.clamp(60, 2048) as i32;
+    for c in controls {
+        if c.visible {
+            let cw_i = c.w.max(4);
+            let ch_i = c.h.max(4);
+            max_right = max_right.max(c.x.saturating_add(cw_i).saturating_add(12));
+            max_bottom = max_bottom.max(c.y.saturating_add(ch_i).saturating_add(12));
+        }
+    }
+    let cw = max_right.clamp(120, 2048);
+    let ch = max_bottom.clamp(60, 2048);
+    let total_w = cw + DIALOG_FRAME_BORDER * 2;
+    let total_h = ch + DIALOG_CAPTION_HEIGHT + DIALOG_FRAME_BORDER * 2;
+
+    // 1. Dialog background & outer 3D frame.
+    store.fill_rect(hdc, 0, 0, total_w, total_h, CLR_BTNFACE);
+    draw_edge(
+        store,
+        hdc,
+        0,
+        0,
+        total_w,
+        total_h,
+        BDR_RAISEDOUTER | BDR_RAISEDINNER,
+        BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+    );
+
+    // 2. Classic Win32 title bar.
+    let cap_x = DIALOG_FRAME_BORDER;
+    let cap_y = DIALOG_FRAME_BORDER;
+    store.fill_rect(
+        hdc,
+        cap_x,
+        cap_y,
+        cap_x + cw,
+        cap_y + DIALOG_CAPTION_HEIGHT,
+        CLR_CAPTION_BG,
+    );
+    draw_text_in_rect(
+        store,
+        hdc,
+        title,
+        cap_x + 8,
+        cap_y,
+        (cap_x + cw - 52).max(cap_x + 12),
+        cap_y + DIALOG_CAPTION_HEIGHT,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        CLR_CAPTION_TEXT,
+        CLR_CAPTION_BG,
+        false,
+    );
+    // Close & minimize caption buttons.
+    let btn_sz = 18;
+    let btn_y = cap_y + (DIALOG_CAPTION_HEIGHT - btn_sz) / 2;
+    draw_frame_control(
+        store,
+        hdc,
+        cap_x + cw - btn_sz - 3,
+        btn_y,
+        cap_x + cw - 3,
+        btn_y + btn_sz,
+        DFC_CAPTION,
+        DFCS_CAPTIONCLOSE,
+    );
+    draw_frame_control(
+        store,
+        hdc,
+        cap_x + cw - btn_sz * 2 - 5,
+        btn_y,
+        cap_x + cw - btn_sz - 5,
+        btn_y + btn_sz,
+        DFC_CAPTION,
+        DFCS_CAPTIONMIN,
+    );
+
+    let ox = DIALOG_FRAME_BORDER;
+    let oy = DIALOG_FRAME_BORDER + DIALOG_CAPTION_HEIGHT;
+
+    // First pass: paint group boxes so controls inside them sit cleanly on top.
+    for ctrl in controls {
+        if !ctrl.visible || ctrl.kind != DialogControlKind::GroupBox {
+            continue;
+        }
+        paint_single_control(store, hdc, ox, oy, ctrl);
+    }
+    // Second pass: paint all remaining controls.
+    for ctrl in controls {
+        if !ctrl.visible || ctrl.kind == DialogControlKind::GroupBox {
+            continue;
+        }
+        paint_single_control(store, hdc, ox, oy, ctrl);
+    }
+}
+
+fn paint_single_control(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    ox: i32,
+    oy: i32,
+    ctrl: &DialogPaintControl,
+) {
+    let x0 = ox + ctrl.x;
+    let y0 = oy + ctrl.y;
+    let w = ctrl.w.max(4);
+    let h = ctrl.h.max(4);
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+
+    match ctrl.kind {
+        DialogControlKind::GroupBox => {
+            let top_line = y0 + 5;
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                top_line,
+                x1,
+                y1,
+                BDR_SUNKENOUTER | BDR_RAISEDINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                let (clean, _) = strip_mnemonic_prefix(&ctrl.text, false);
+                let label_w = (clean.chars().count() as i32 * FONT_CELL_W + 6).min(w - 12);
+                if label_w > 4 {
+                    store.fill_rect(hdc, x0 + 8, y0, x0 + 8 + label_w, y0 + 11, CLR_BTNFACE);
+                    draw_text_in_rect(
+                        store,
+                        hdc,
+                        &ctrl.text,
+                        x0 + 11,
+                        y0,
+                        x0 + 8 + label_w,
+                        y0 + 11,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                        CLR_WINDOWTEXT,
+                        CLR_BTNFACE,
+                        false,
+                    );
+                }
+            }
+        }
+        DialogControlKind::PushButton | DialogControlKind::DefPushButton => {
+            if ctrl.kind == DialogControlKind::DefPushButton {
+                draw_rect_outline(store, hdc, x0, y0, x1, y1, CLR_BLACK);
+                draw_frame_control(
+                    store,
+                    hdc,
+                    x0 + 1,
+                    y0 + 1,
+                    x1 - 1,
+                    y1 - 1,
+                    DFC_BUTTON,
+                    DFCS_BUTTONPUSH,
+                );
+            } else {
+                draw_frame_control(store, hdc, x0, y0, x1, y1, DFC_BUTTON, DFCS_BUTTONPUSH);
+            }
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 3,
+                    y0 + 2,
+                    x1 - 3,
+                    y1 - 2,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::CheckBox => {
+            let box_sz = 13.min(h);
+            let by = y0 + (h - box_sz) / 2;
+            draw_frame_control(
+                store,
+                hdc,
+                x0,
+                by,
+                x0 + box_sz,
+                by + box_sz,
+                DFC_BUTTON,
+                DFCS_BUTTONCHECK | if ctrl.checked { DFCS_CHECKED } else { 0 },
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + box_sz + 5,
+                    y0,
+                    x1,
+                    y1,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::RadioButton => {
+            let box_sz = 13.min(h);
+            let by = y0 + (h - box_sz) / 2;
+            draw_frame_control(
+                store,
+                hdc,
+                x0,
+                by,
+                x0 + box_sz,
+                by + box_sz,
+                DFC_BUTTON,
+                DFCS_BUTTONRADIO | if ctrl.checked { DFCS_CHECKED } else { 0 },
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + box_sz + 5,
+                    y0,
+                    x1,
+                    y1,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::Edit => {
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_WINDOW);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                let flags = if ctrl.multiline || ctrl.text.contains('\n') {
+                    DT_LEFT | DT_NOPREFIX
+                } else {
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+                };
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 4,
+                    y0 + 3,
+                    x1 - 4,
+                    y1 - 3,
+                    flags,
+                    CLR_WINDOWTEXT,
+                    CLR_WINDOW,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::ComboBox => {
+            let box_h = h.min(22);
+            let drop_w = 17.min(w / 2);
+            store.fill_rect(hdc, x0, y0, x1, y0 + box_h, CLR_WINDOW);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y0 + box_h,
+                BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            draw_frame_control(
+                store,
+                hdc,
+                x1 - drop_w - 2,
+                y0 + 2,
+                x1 - 2,
+                y0 + box_h - 2,
+                DFC_SCROLL,
+                DFCS_SCROLLCOMBOBOX,
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 4,
+                    y0 + 2,
+                    x1 - drop_w - 4,
+                    y0 + box_h - 2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    CLR_WINDOWTEXT,
+                    CLR_WINDOW,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::TreeView => {
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_WINDOW);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                let mut row_y = y0 + 4;
+                for (idx, line) in ctrl.text.split('\n').enumerate() {
+                    if row_y + FONT_CELL_H + 2 > y1 {
+                        break;
+                    }
+                    let (fg, bg) = if idx == 0 {
+                        store.fill_rect(
+                            hdc,
+                            x0 + 2,
+                            row_y,
+                            x1 - 2,
+                            row_y + FONT_CELL_H + 2,
+                            CLR_HIGHLIGHT,
+                        );
+                        (CLR_HIGHLIGHT_TEXT, CLR_HIGHLIGHT)
+                    } else {
+                        (CLR_WINDOWTEXT, CLR_WINDOW)
+                    };
+                    draw_text_in_rect(
+                        store,
+                        hdc,
+                        line,
+                        x0 + 6,
+                        row_y + 1,
+                        x1 - 4,
+                        row_y + FONT_CELL_H + 1,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        fg,
+                        bg,
+                        false,
+                    );
+                    row_y += FONT_CELL_H + 4;
+                }
+            }
+        }
+        DialogControlKind::ProgressBar => {
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_3DLIGHT);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+        }
+        DialogControlKind::ListBox | DialogControlKind::ListView => {
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_WINDOW);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 4,
+                    y0 + 4,
+                    x1 - 4,
+                    y1 - 4,
+                    DT_LEFT | DT_NOPREFIX,
+                    CLR_WINDOWTEXT,
+                    CLR_WINDOW,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::TabControl => {
+            store.fill_rect(hdc, x0, y0 + 20, x1, y1, CLR_BTNFACE);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0 + 20,
+                x1,
+                y1,
+                BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            let tab_w = 80.min(w);
+            store.fill_rect(hdc, x0, y0, x0 + tab_w, y0 + 21, CLR_WINDOW);
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x0 + tab_w,
+                y0 + 21,
+                BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT,
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 4,
+                    y0 + 2,
+                    x0 + tab_w - 4,
+                    y0 + 20,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    CLR_WINDOWTEXT,
+                    CLR_WINDOW,
+                    false,
+                );
+            }
+            if x0 + tab_w + 4 < x1 {
+                store.fill_rect(
+                    hdc,
+                    x0 + tab_w + 2,
+                    y0 + 2,
+                    (x0 + tab_w + 70).min(x1),
+                    y0 + 20,
+                    CLR_TAB_INACTIVE,
+                );
+            }
+        }
+        DialogControlKind::ScrollBar => {
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_3DLIGHT);
+            if h >= w {
+                let sz = w.min(18);
+                draw_frame_control(store, hdc, x0, y0, x1, y0 + sz, DFC_SCROLL, DFCS_SCROLLUP);
+                draw_frame_control(store, hdc, x0, y1 - sz, x1, y1, DFC_SCROLL, DFCS_SCROLLDOWN);
+            } else {
+                let sz = h.min(18);
+                draw_frame_control(store, hdc, x0, y0, x0 + sz, y1, DFC_SCROLL, DFCS_SCROLLLEFT);
+                draw_frame_control(
+                    store,
+                    hdc,
+                    x1 - sz,
+                    y0,
+                    x1,
+                    y1,
+                    DFC_SCROLL,
+                    DFCS_SCROLLRIGHT,
+                );
+            }
+        }
+        DialogControlKind::StaticEtched => {
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER | BDR_RAISEDINNER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+        }
+        DialogControlKind::StaticSunken => {
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 3,
+                    y0 + 1,
+                    x1 - 3,
+                    y1 - 1,
+                    DT_LEFT | DT_VCENTER,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::Static => {
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    DT_LEFT,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+        DialogControlKind::Other => {
+            draw_edge(
+                store,
+                hdc,
+                x0,
+                y0,
+                x1,
+                y1,
+                BDR_SUNKENOUTER,
+                BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+            );
+            if !ctrl.text.is_empty() {
+                draw_text_in_rect(
+                    store,
+                    hdc,
+                    &ctrl.text,
+                    x0 + 3,
+                    y0 + 2,
+                    x1 - 3,
+                    y1 - 2,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    CLR_WINDOWTEXT,
+                    CLR_BTNFACE,
+                    false,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win64_os_ext::gdi_framebuffer::encode_png_rgb_from_xrgb;
+
+    #[test]
+    fn strip_mnemonic_tracks_underline_and_escapes_double_amp() {
+        let (clean, idx) = strip_mnemonic_prefix("&Open && Save", false);
+        assert_eq!(clean, "Open & Save");
+        assert_eq!(idx, Some(0));
+        let (raw, raw_idx) = strip_mnemonic_prefix("&Open", true);
+        assert_eq!(raw, "&Open");
+        assert_eq!(raw_idx, None);
+    }
+
+    #[test]
+    fn render_dialog_auto_sizes_and_respects_visibility() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x7777_0378usize;
+        store.clear_dc(hdc);
+        let controls = vec![
+            DialogPaintControl {
+                id: 1,
+                kind: DialogControlKind::DefPushButton,
+                text: "&OK".to_owned(),
+                x: 20,
+                y: 220, // Extends past declared client_h=120 to verify auto-grow
+                w: 80,
+                h: 26,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 2,
+                kind: DialogControlKind::Edit,
+                text: "Hidden control".to_owned(),
+                x: 20,
+                y: 600,
+                w: 80,
+                h: 24,
+                checked: false,
+                visible: false,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 3,
+                kind: DialogControlKind::TreeView,
+                text: "Session\nLogging\nTerminal".to_owned(),
+                x: 10,
+                y: 10,
+                w: 140,
+                h: 120,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+        ];
+        render_win32_dialog_surface(store, hdc, "Test Dialog", 240, 120, &controls);
+        let (w, h, px) = store.snapshot(hdc).expect("dialog surface exists");
+        assert_eq!(w, 240 + DIALOG_FRAME_BORDER as u32 * 2);
+        // Should expand to fit OK button (220 + 26 + 12 = 258 client height), NOT hidden control at y=600.
+        assert_eq!(
+            h,
+            258 + DIALOG_CAPTION_HEIGHT as u32 + DIALOG_FRAME_BORDER as u32 * 2
+        );
+        let png = encode_png_rgb_from_xrgb(w, h, &px);
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn draw_primitives_produce_non_uniform_pixels() {
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x7777_0379usize;
+        store.clear_dc(hdc);
+        store.fill_rect(hdc, 0, 0, 120, 60, CLR_BTNFACE);
+        draw_edge(
+            store,
+            hdc,
+            4,
+            4,
+            116,
+            56,
+            BDR_RAISEDOUTER | BDR_RAISEDINNER,
+            BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+        );
+        draw_frame_control(
+            store,
+            hdc,
+            10,
+            12,
+            24,
+            26,
+            DFC_BUTTON,
+            DFCS_BUTTONCHECK | DFCS_CHECKED,
+        );
+        draw_text_in_rect(
+            store,
+            hdc,
+            "PuTTY OK",
+            30,
+            12,
+            110,
+            28,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            CLR_WINDOWTEXT,
+            CLR_BTNFACE,
+            false,
+        );
+        let (_, _, px) = store.snapshot(hdc).expect("surface exists");
+        let first = px[0];
+        assert!(px.iter().any(|&p| p != first));
+        store.clear_dc(hdc);
+    }
+}

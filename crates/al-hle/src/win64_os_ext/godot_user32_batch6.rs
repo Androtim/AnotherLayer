@@ -865,7 +865,7 @@ impl GodotUser32Batch6State {
             .contains_key(&hwnd)
     }
 
-    fn window_title(&self, hwnd: u64) -> Option<String> {
+    pub fn window_title(&self, hwnd: u64) -> Option<String> {
         if !self.is_known_window(hwnd) {
             return None;
         }

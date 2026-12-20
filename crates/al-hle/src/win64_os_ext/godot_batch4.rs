@@ -250,6 +250,9 @@ enum GdiTrackedObject {
 struct GdiDcAttributes {
     bk_mode: i32,
     text_color: u32,
+    bk_color: u32,
+    cur_x: i32,
+    cur_y: i32,
 }
 
 impl Default for GdiDcAttributes {
@@ -257,6 +260,9 @@ impl Default for GdiDcAttributes {
         Self {
             bk_mode: GDI_OPAQUE,
             text_color: 0,
+            bk_color: 0x00FF_FFFF,
+            cur_x: 0,
+            cur_y: 0,
         }
     }
 }
@@ -1726,6 +1732,57 @@ batch4_abi_fn!(pub hle_gdi32_set_text_color(hdc: *mut c_void, color: u32) -> u32
     st.set_last_error(ERROR_SUCCESS);
     prev
 });
+
+/// Returns `(text_colorref, bk_colorref, opaque)` for `hdc`.
+#[must_use]
+pub fn lookup_dc_text_attrs(hdc: usize) -> (u32, u32, bool) {
+    let attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let a = attrs.get(&hdc).copied().unwrap_or_default();
+    (a.text_color, a.bk_color, a.bk_mode == GDI_OPAQUE)
+}
+
+/// Returns the current background mode (`TRANSPARENT = 1` or `OPAQUE = 2`) for `hdc`.
+#[must_use]
+pub fn lookup_dc_bk_mode(hdc: usize) -> i32 {
+    default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&hdc)
+        .map_or(GDI_OPAQUE, |a| a.bk_mode)
+}
+
+/// Updates the background color for `hdc` and returns the previous color (`COLORREF`).
+pub fn set_dc_bk_color(hdc: usize, color: u32) -> u32 {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    let prev = entry.bk_color;
+    entry.bk_color = color & 0x00FF_FFFF;
+    prev
+}
+
+/// Updates the current pen position for `hdc` and returns the previous `(x, y)`.
+pub fn move_dc_cursor(hdc: usize, x: i32, y: i32) -> (i32, i32) {
+    let mut attrs = default_os_ext()
+        .godot_batch4
+        .gdi_dc_attrs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = attrs.entry(hdc).or_default();
+    let prev = (entry.cur_x, entry.cur_y);
+    entry.cur_x = x;
+    entry.cur_y = y;
+    prev
+}
 
 // ---- 3. ws2_32.dll Helpers (Pure Rust IPv4/IPv6 + Loopback-Only Sandbox) ----
 

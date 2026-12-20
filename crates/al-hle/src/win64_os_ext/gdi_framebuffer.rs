@@ -405,6 +405,95 @@ impl GdiFramebufferStore {
     pub fn total_presents(&self) -> u64 {
         self.total_presents.load(Ordering::Relaxed)
     }
+
+    /// Ensures the surface for `hdc` is at least `width x height` and marked dirty.
+    pub fn ensure_surface_size(&self, hdc: usize, width: u32, height: u32) {
+        if hdc == 0 || width == 0 || height == 0 {
+            return;
+        }
+        let w = width.clamp(1, MAX_FB_DIM);
+        let h = height.clamp(1, MAX_FB_DIM);
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let surf = guard.entry(hdc).or_insert_with(|| GdiSurface::new(w, h));
+        surf.ensure_size(w, h);
+        surf.dirty = true;
+    }
+
+    /// Marks `hdc`'s surface dirty so the next `present_and_capture_hdc` flushes it.
+    pub fn mark_dirty(&self, hdc: usize) {
+        if hdc == 0 {
+            return;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(surf) = guard.get_mut(&hdc) {
+            surf.dirty = true;
+        }
+    }
+
+    /// Copies a rectangular region from `src_hdc`'s software surface to `dst_hdc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_hdc_to_hdc(
+        &self,
+        dst_hdc: usize,
+        dst_x: i32,
+        dst_y: i32,
+        cx: i32,
+        cy: i32,
+        src_hdc: usize,
+        src_x: i32,
+        src_y: i32,
+    ) -> bool {
+        if dst_hdc == 0 || src_hdc == 0 || cx <= 0 || cy <= 0 {
+            return false;
+        }
+        let Some((sw, sh, src_pixels)) = self.snapshot(src_hdc) else {
+            return false;
+        };
+        let target_w = ((dst_x.max(0) as u32).saturating_add(cx as u32)).min(MAX_FB_DIM);
+        let target_h = ((dst_y.max(0) as u32).saturating_add(cy as u32)).min(MAX_FB_DIM);
+        if target_w == 0 || target_h == 0 {
+            return false;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dst = guard
+            .entry(dst_hdc)
+            .or_insert_with(|| GdiSurface::new(target_w, target_h));
+        dst.ensure_size(target_w, target_h);
+        let dw = dst.width as i32;
+        let dh = dst.height as i32;
+        let mut wrote = false;
+        for row in 0..cy {
+            let sy = src_y + row;
+            let dy = dst_y + row;
+            if sy < 0 || sy >= sh as i32 || dy < 0 || dy >= dh {
+                continue;
+            }
+            for col in 0..cx {
+                let sx = src_x + col;
+                let dx = dst_x + col;
+                if sx < 0 || sx >= sw as i32 || dx < 0 || dx >= dw {
+                    continue;
+                }
+                let s_idx = (sy as usize) * (sw as usize) + (sx as usize);
+                let d_idx = (dy as usize) * (dst.width as usize) + (dx as usize);
+                dst.pixels[d_idx] = src_pixels[s_idx];
+                wrote = true;
+            }
+        }
+        if wrote {
+            dst.dirty = true;
+        }
+        wrote
+    }
 }
 
 /// Returns whether `AL_GDI_TRACE=1` diagnostics are enabled.

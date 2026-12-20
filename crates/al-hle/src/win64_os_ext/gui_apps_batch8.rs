@@ -559,8 +559,11 @@ b8_abi_fn!(pub hle_get_current_object(_hdc: usize, _obj_type: u32) -> usize {
     0
 });
 
-b8_abi_fn!(pub hle_set_bk_color(_hdc: usize, _color: u32) -> u32 {
-    CLR_WHITE
+b8_abi_fn!(pub hle_set_bk_color(hdc: usize, color: u32) -> u32 {
+    if hdc == 0 {
+        return CLR_WHITE;
+    }
+    super::godot_batch4::set_dc_bk_color(hdc, color)
 });
 
 b8_abi_fn!(pub hle_reset_dc_w(hdc: usize, _lpdm: *const c_void) -> usize {

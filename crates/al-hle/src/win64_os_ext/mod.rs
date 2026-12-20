@@ -61,6 +61,7 @@ pub mod dmanip_com;
 pub mod dwm_uxtheme_ext;
 pub mod engine_ui_sys;
 pub mod gdi_framebuffer;
+pub mod gdi_raster;
 pub mod godot_batch2;
 pub mod godot_batch3;
 pub mod godot_batch4;

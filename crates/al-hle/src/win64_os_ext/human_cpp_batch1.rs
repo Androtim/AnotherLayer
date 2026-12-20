@@ -17,11 +17,13 @@ use super::gui_apps_ext;
 use super::read_cstr_bounded;
 use crate::resolver::ImportResolution;
 use al_loader::canonical_module_name;
+use al_loader::resource_decoders::MenuTemplate;
+use al_loader::resources::ResourceId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 const MIN_VALID_GUEST_PTR: usize = 0x10000;
@@ -60,8 +62,254 @@ static CURRENT_MAP_MODE: AtomicUsize = AtomicUsize::new(MM_TEXT as usize);
 
 static DLG_CHECK_STATE: OnceLock<Mutex<BTreeMap<(usize, i32), u32>>> = OnceLock::new();
 static DLG_TEXT_STATE: OnceLock<Mutex<BTreeMap<(usize, i32), String>>> = OnceLock::new();
+type DlgListMap = BTreeMap<(usize, i32), Vec<String>>;
+static DLG_LIST_ITEMS: OnceLock<Mutex<DlgListMap>> = OnceLock::new();
+static DLG_CUR_SEL: OnceLock<Mutex<BTreeMap<(usize, i32), i32>>> = OnceLock::new();
 static PALETTE_ENTRIES: OnceLock<Mutex<BTreeMap<usize, Vec<u32>>>> = OnceLock::new();
+static LOADED_MENUS: OnceLock<Mutex<BTreeMap<usize, MenuTemplate>>> = OnceLock::new();
+static LOADED_ICONS: OnceLock<Mutex<BTreeMap<usize, (u32, u32)>>> = OnceLock::new();
+static NEXT_MENU_HANDLE: AtomicUsize = AtomicUsize::new(0x4D4E_0001);
+static NEXT_ICON_HANDLE: AtomicUsize = AtomicUsize::new(0x4943_0001);
 static LAST_ATOMIC_NOTIFY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Runtime hooks enabling `CreateDialogParamA/W` and `DialogBoxParamA/W` to create real
+/// Win32 dialog/control HWNDs, dispatch `WM_INITDIALOG`, paint via GDI32 to Wayland,
+/// and run modal dialog message loops inside `al-runtime`.
+#[derive(Clone, Copy)]
+pub struct DialogRuntimeHooks {
+    pub create_dialog_param: fn(
+        h_instance: usize,
+        res_name: ResourceId,
+        h_wnd_parent: usize,
+        dlg_proc: usize,
+        init_param: isize,
+        wide: bool,
+    ) -> usize,
+    pub dialog_box_param: fn(
+        h_instance: usize,
+        res_name: ResourceId,
+        h_wnd_parent: usize,
+        dlg_proc: usize,
+        init_param: isize,
+        wide: bool,
+    ) -> isize,
+}
+
+static ACTIVE_DIALOG_HOOKS: RwLock<Option<DialogRuntimeHooks>> = RwLock::new(None);
+
+/// Installs or clears active `DialogRuntimeHooks` for `al-runtime`.
+pub fn set_dialog_runtime_hooks(hooks: Option<DialogRuntimeHooks>) {
+    *ACTIVE_DIALOG_HOOKS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hooks;
+}
+
+fn active_dialog_hooks() -> Option<DialogRuntimeHooks> {
+    *ACTIVE_DIALOG_HOOKS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn dlg_list_items() -> &'static Mutex<DlgListMap> {
+    DLG_LIST_ITEMS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn dlg_cur_sel() -> &'static Mutex<BTreeMap<(usize, i32), i32>> {
+    DLG_CUR_SEL.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn loaded_menus() -> &'static Mutex<BTreeMap<usize, MenuTemplate>> {
+    LOADED_MENUS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn loaded_icons() -> &'static Mutex<BTreeMap<usize, (u32, u32)>> {
+    LOADED_ICONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Appends a list/combobox/treeview item string for `(h_dlg, id_dlg_item)`.
+pub fn push_dlg_list_item(h_dlg: usize, id_dlg_item: i32, text: String) -> usize {
+    let mut lists = dlg_list_items()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vec = lists.entry((h_dlg, id_dlg_item)).or_default();
+    let idx = vec.len();
+    vec.push(text);
+    idx
+}
+
+/// Records text override for `(h_dlg, id_dlg_item)`.
+pub fn set_dlg_item_text_value(h_dlg: usize, id_dlg_item: i32, text: String) {
+    dlg_text_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((h_dlg, id_dlg_item), text);
+}
+
+/// Records button check state for `(h_dlg, id_dlg_item)`.
+pub fn set_dlg_check_value(h_dlg: usize, id_dlg_item: i32, checked: u32) {
+    dlg_check_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((h_dlg, id_dlg_item), checked);
+}
+
+/// Records selected item index for `(h_dlg, id_dlg_item)`.
+pub fn set_dlg_cur_sel_value(h_dlg: usize, id_dlg_item: i32, sel: i32) {
+    dlg_cur_sel()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((h_dlg, id_dlg_item), sel);
+}
+
+/// Returns the checked button state stored for `(h_dlg, id_dlg_item)`.
+#[must_use]
+pub fn query_dlg_check_state(h_dlg: usize, id_dlg_item: i32) -> u32 {
+    dlg_check_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_dlg, id_dlg_item))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Returns the text override stored for `(h_dlg, id_dlg_item)`.
+#[must_use]
+pub fn query_dlg_item_text(h_dlg: usize, id_dlg_item: i32) -> Option<String> {
+    dlg_text_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_dlg, id_dlg_item))
+        .cloned()
+}
+
+/// Returns list/combo items added via `LB_ADDSTRING` / `CB_ADDSTRING` for `(h_dlg, id_dlg_item)`.
+#[must_use]
+pub fn query_dlg_list_items(h_dlg: usize, id_dlg_item: i32) -> Vec<String> {
+    dlg_list_items()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_dlg, id_dlg_item))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Returns selected item index for a listbox/combobox control (`-1` if none).
+#[must_use]
+pub fn query_dlg_cur_sel(h_dlg: usize, id_dlg_item: i32) -> i32 {
+    dlg_cur_sel()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_dlg, id_dlg_item))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Clears transient dialog control state for `h_dlg` on destroy.
+pub fn clear_dlg_state(h_dlg: usize) {
+    dlg_check_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(d, _), _| d != h_dlg);
+    dlg_text_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(d, _), _| d != h_dlg);
+    dlg_list_items()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(d, _), _| d != h_dlg);
+    dlg_cur_sel()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|&(d, _), _| d != h_dlg);
+}
+
+/// Resolves an `RT_GROUP_ICON` + `RT_ICON` resource from `kernel32_rsrc` and allocates an `HICON`.
+#[must_use]
+pub fn load_icon_from_rsrc(h_instance: usize, res_name: &ResourceId) -> Option<usize> {
+    let rsrc = &default_os_ext().kernel32_rsrc;
+    if let Some(group) = rsrc.load_group_icon(h_instance, res_name) {
+        let best = group.entries.iter().max_by_key(|e| {
+            (
+                u32::from(e.effective_width()) * u32::from(e.effective_height()),
+                u32::from(e.bit_count),
+            )
+        });
+        if let Some(entry) = best {
+            if let Some((info, _bytes)) = rsrc.load_icon_image_info(h_instance, entry.icon_id) {
+                let handle = NEXT_ICON_HANDLE.fetch_add(1, Ordering::Relaxed);
+                loaded_icons()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(handle, (info.width, info.height));
+                return Some(handle);
+            }
+        }
+        let handle = NEXT_ICON_HANDLE.fetch_add(1, Ordering::Relaxed);
+        loaded_icons()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(handle, (32, 32));
+        return Some(handle);
+    }
+    if let ResourceId::Id(id) = *res_name {
+        if let Ok(id16) = u16::try_from(id) {
+            if let Some((info, _)) = rsrc.load_icon_image_info(h_instance, id16) {
+                let handle = NEXT_ICON_HANDLE.fetch_add(1, Ordering::Relaxed);
+                loaded_icons()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(handle, (info.width, info.height));
+                return Some(handle);
+            }
+        }
+    }
+    None
+}
+
+/// Returns decoded `(width, height)` for an `HICON` created via [`load_icon_from_rsrc`].
+#[must_use]
+pub fn lookup_loaded_icon_size(h_icon: usize) -> Option<(u32, u32)> {
+    loaded_icons()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h_icon)
+        .copied()
+}
+
+/// Returns the decoded `MenuTemplate` for an `HMENU` loaded via `LoadMenuA/W`.
+#[must_use]
+pub fn lookup_loaded_menu(h_menu: usize) -> Option<MenuTemplate> {
+    loaded_menus()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&h_menu)
+        .cloned()
+}
+
+unsafe fn parse_res_id_a(ptr: *const u8) -> Option<ResourceId> {
+    let raw = ptr as usize;
+    if raw == 0 {
+        return None;
+    }
+    if raw <= 0xFFFF {
+        return Some(ResourceId::Id(raw as u32));
+    }
+    let s = unsafe { read_cstr_bounded(ptr, 1024) }?;
+    super::kernel32_rsrc::parse_resource_str_or_hash_id(&s).ok()
+}
+
+unsafe fn parse_res_id_w(ptr: *const u16) -> Option<ResourceId> {
+    let raw = ptr as usize;
+    if raw == 0 {
+        return None;
+    }
+    if raw <= 0xFFFF {
+        return Some(ResourceId::Id(raw as u32));
+    }
+    let s = unsafe { read_utf16_z(ptr, 1024) }?;
+    super::kernel32_rsrc::parse_resource_str_or_hash_id(&s).ok()
+}
 
 fn dlg_check_state() -> &'static Mutex<BTreeMap<(usize, i32), u32>> {
     DLG_CHECK_STATE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -579,13 +827,22 @@ hcb1_abi_fn!(pub hle_ext_text_out_a(
     if hdc.is_null() || (c > 0 && !is_valid_ptr(lp_string)) {
         return 0;
     }
-    let mut wide = Vec::with_capacity(c as usize);
-    for i in 0..c as usize {
+    let mut wide = Vec::with_capacity((c as usize).min(4096));
+    for i in 0..(c as usize).min(4096) {
         let b = unsafe { ptr::read_unaligned(lp_string.add(i)) };
         wide.push(u16::from(b));
     }
     unsafe {
-        gui_apps_ext::hle_ext_text_out_w(hdc, x, y, options, lprect, wide.as_ptr(), c, lp_dx)
+        gui_apps_ext::hle_ext_text_out_w(
+            hdc,
+            x,
+            y,
+            options,
+            lprect,
+            wide.as_ptr(),
+            wide.len() as u32,
+            lp_dx,
+        )
     }
 });
 
@@ -613,7 +870,13 @@ hcb1_abi_fn!(pub hle_text_out_a(
     }
 });
 
-hcb1_abi_fn!(pub hle_get_bk_mode(_hdc: *mut c_void) -> i32 { TRANSPARENT_BK });
+hcb1_abi_fn!(pub hle_get_bk_mode(hdc: *mut c_void) -> i32 {
+    if hdc.is_null() {
+        TRANSPARENT_BK
+    } else {
+        super::godot_batch4::lookup_dc_bk_mode(hdc as usize)
+    }
+});
 
 hcb1_abi_fn!(pub hle_get_text_metrics_a(_hdc: *mut c_void, lptm: *mut TextMetricA) -> i32 {
     if !is_valid_mut_ptr(lptm) {
@@ -1132,7 +1395,15 @@ hcb1_abi_fn!(pub hle_set_dlg_item_text_a(
     dlg_text_state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((h_dlg as usize, id_dlg_item), text);
+        .insert((h_dlg as usize, id_dlg_item), text.clone());
+    let child = default_os_ext()
+        .godot_user32_final_a_m
+        .get_dlg_item(h_dlg, id_dlg_item);
+    if !child.is_null() {
+        default_os_ext()
+            .godot_user32_batch6
+            .note_window_text(child as usize as u64, &text);
+    }
     1
 });
 
@@ -1148,7 +1419,15 @@ hcb1_abi_fn!(pub hle_set_dlg_item_text_w(
     dlg_text_state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert((h_dlg as usize, id_dlg_item), text);
+        .insert((h_dlg as usize, id_dlg_item), text.clone());
+    let child = default_os_ext()
+        .godot_user32_final_a_m
+        .get_dlg_item(h_dlg, id_dlg_item);
+    if !child.is_null() {
+        default_os_ext()
+            .godot_user32_batch6
+            .note_window_text(child as usize as u64, &text);
+    }
     1
 });
 
@@ -1166,8 +1445,56 @@ hcb1_abi_fn!(pub hle_get_dlg_item_text_a(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&(h_dlg as usize, id_dlg_item))
         .cloned()
+        .or_else(|| {
+            let child = default_os_ext()
+                .godot_user32_final_a_m
+                .get_dlg_item(h_dlg, id_dlg_item);
+            if child.is_null() {
+                None
+            } else {
+                default_os_ext()
+                    .godot_user32_batch6
+                    .window_title(child as usize as u64)
+            }
+        })
         .unwrap_or_default();
     unsafe { write_cstr_buf(lp_string, cch_max as usize, &text) as u32 }
+});
+
+hcb1_abi_fn!(pub hle_get_dlg_item_text_w(
+    h_dlg: *mut c_void,
+    id_dlg_item: i32,
+    lp_string: *mut u16,
+    cch_max: i32,
+) -> u32 {
+    if h_dlg.is_null() || !is_valid_mut_ptr(lp_string) || cch_max <= 0 {
+        return 0;
+    }
+    let text = dlg_text_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(h_dlg as usize, id_dlg_item))
+        .cloned()
+        .or_else(|| {
+            let child = default_os_ext()
+                .godot_user32_final_a_m
+                .get_dlg_item(h_dlg, id_dlg_item);
+            if child.is_null() {
+                None
+            } else {
+                default_os_ext()
+                    .godot_user32_batch6
+                    .window_title(child as usize as u64)
+            }
+        })
+        .unwrap_or_default();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let copy_len = units.len().min((cch_max as usize).saturating_sub(1));
+    unsafe {
+        ptr::copy_nonoverlapping(units.as_ptr(), lp_string, copy_len);
+        ptr::write_unaligned(lp_string.add(copy_len), 0);
+    }
+    copy_len as u32
 });
 
 hcb1_abi_fn!(pub hle_set_dlg_item_int(
@@ -1232,23 +1559,159 @@ hcb1_abi_fn!(pub hle_get_dlg_item_int(
 });
 
 hcb1_abi_fn!(pub hle_send_dlg_item_message_a(
-    _h_dlg: *mut c_void,
-    _id_dlg_item: i32,
-    _msg: u32,
-    _w_param: usize,
-    _l_param: isize,
+    h_dlg: *mut c_void,
+    id_dlg_item: i32,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
 ) -> isize {
-    0
+    if h_dlg.is_null() {
+        return 0;
+    }
+    let d = h_dlg as usize;
+    match msg {
+        0x000C => {
+            // WM_SETTEXT
+            let text = unsafe { read_cstr_bounded(l_param as *const u8, 4096) }.unwrap_or_default();
+            dlg_text_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), text);
+            1
+        }
+        0x000D => {
+            // WM_GETTEXT
+            unsafe {
+                hle_get_dlg_item_text_a(h_dlg, id_dlg_item, l_param as *mut u8, w_param as i32)
+                    as isize
+            }
+        }
+        0x000E => {
+            // WM_GETTEXTLENGTH
+            query_dlg_item_text(d, id_dlg_item).map_or(0, |s| s.len() as isize)
+        }
+        0x00F0 => {
+            // BM_GETCHECK
+            query_dlg_check_state(d, id_dlg_item) as isize
+        }
+        0x00F1 => {
+            // BM_SETCHECK
+            dlg_check_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), w_param as u32);
+            0
+        }
+        0x0143 | 0x0180 => {
+            // CB_ADDSTRING | LB_ADDSTRING
+            let text = unsafe { read_cstr_bounded(l_param as *const u8, 1024) }.unwrap_or_default();
+            let mut lists = dlg_list_items()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let vec = lists.entry((d, id_dlg_item)).or_default();
+            let idx = vec.len() as isize;
+            vec.push(text);
+            idx
+        }
+        0x0146 | 0x018B => {
+            // CB_GETCOUNT | LB_GETCOUNT
+            dlg_list_items()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(d, id_dlg_item))
+                .map_or(0, |v| v.len() as isize)
+        }
+        0x0147 | 0x0188 => {
+            // CB_GETCURSEL | LB_GETCURSEL
+            query_dlg_cur_sel(d, id_dlg_item) as isize
+        }
+        0x014E | 0x0186 => {
+            // CB_SETCURSEL | LB_SETCURSEL
+            dlg_cur_sel()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), w_param as i32);
+            w_param as isize
+        }
+        0x014B | 0x0184 => {
+            // CB_RESETCONTENT | LB_RESETCONTENT
+            dlg_list_items()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(d, id_dlg_item));
+            0
+        }
+        _ => 0,
+    }
 });
 
 hcb1_abi_fn!(pub hle_send_dlg_item_message_w(
-    _h_dlg: *mut c_void,
-    _id_dlg_item: i32,
-    _msg: u32,
-    _w_param: usize,
-    _l_param: isize,
+    h_dlg: *mut c_void,
+    id_dlg_item: i32,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
 ) -> isize {
-    0
+    if h_dlg.is_null() {
+        return 0;
+    }
+    let d = h_dlg as usize;
+    match msg {
+        0x000C => {
+            let text = unsafe { read_utf16_z(l_param as *const u16, 4096) }.unwrap_or_default();
+            dlg_text_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), text);
+            1
+        }
+        0x000D => unsafe {
+            hle_get_dlg_item_text_w(h_dlg, id_dlg_item, l_param as *mut u16, w_param as i32)
+                as isize
+        },
+        0x000E => {
+            query_dlg_item_text(d, id_dlg_item).map_or(0, |s| s.encode_utf16().count() as isize)
+        }
+        0x00F0 => query_dlg_check_state(d, id_dlg_item) as isize,
+        0x00F1 => {
+            dlg_check_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), w_param as u32);
+            0
+        }
+        0x0143 | 0x0180 => {
+            let text = unsafe { read_utf16_z(l_param as *const u16, 1024) }.unwrap_or_default();
+            let mut lists = dlg_list_items()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let vec = lists.entry((d, id_dlg_item)).or_default();
+            let idx = vec.len() as isize;
+            vec.push(text);
+            idx
+        }
+        0x0146 | 0x018B => dlg_list_items()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(d, id_dlg_item))
+            .map_or(0, |v| v.len() as isize),
+        0x0147 | 0x0188 => query_dlg_cur_sel(d, id_dlg_item) as isize,
+        0x014E | 0x0186 => {
+            dlg_cur_sel()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert((d, id_dlg_item), w_param as i32);
+            w_param as isize
+        }
+        0x014B | 0x0184 => {
+            dlg_list_items()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(d, id_dlg_item));
+            0
+        }
+        _ => 0,
+    }
 });
 
 hcb1_abi_fn!(pub hle_get_window_text_a(
@@ -1259,49 +1722,215 @@ hcb1_abi_fn!(pub hle_get_window_text_a(
     if h_wnd.is_null() || !is_valid_mut_ptr(lp_string) || n_max_count <= 0 {
         return 0;
     }
-    unsafe { ptr::write_unaligned(lp_string, 0) };
-    0
+    let text = default_os_ext()
+        .godot_user32_batch6
+        .window_title(h_wnd as usize as u64)
+        .unwrap_or_default();
+    unsafe { write_cstr_buf(lp_string, n_max_count as usize, &text) as i32 }
 });
 
-hcb1_abi_fn!(pub hle_get_window_text_length_a(_h_wnd: *mut c_void) -> i32 { 0 });
+hcb1_abi_fn!(pub hle_get_window_text_length_a(h_wnd: *mut c_void) -> i32 {
+    if h_wnd.is_null() {
+        return 0;
+    }
+    default_os_ext()
+        .godot_user32_batch6
+        .window_title(h_wnd as usize as u64)
+        .map_or(0, |t| t.len() as i32)
+});
+
+hcb1_abi_fn!(pub hle_load_string_a(
+    h_instance: *mut c_void,
+    u_id: u32,
+    lp_buffer: *mut u8,
+    cch_buffer_max: i32,
+) -> i32 {
+    if !is_valid_mut_ptr(lp_buffer) || cch_buffer_max <= 0 {
+        return 0;
+    }
+    let Some(text) = default_os_ext()
+        .kernel32_rsrc
+        .load_string_resource(h_instance as usize, u_id)
+    else {
+        unsafe { ptr::write_unaligned(lp_buffer, 0) };
+        return 0;
+    };
+    unsafe { write_cstr_buf(lp_buffer, cch_buffer_max as usize, &text) as i32 }
+});
+
+hcb1_abi_fn!(pub hle_load_menu_a(
+    h_instance: *mut c_void,
+    lp_menu_name: *const u8,
+) -> *mut c_void {
+    let Some(res_name) = (unsafe { parse_res_id_a(lp_menu_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let Some(menu) = default_os_ext()
+        .kernel32_rsrc
+        .load_menu_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    let handle = NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed);
+    loaded_menus()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, menu);
+    set_last_error(ERROR_SUCCESS);
+    handle as *mut c_void
+});
+
+hcb1_abi_fn!(pub hle_load_menu_w(
+    h_instance: *mut c_void,
+    lp_menu_name: *const u16,
+) -> *mut c_void {
+    let Some(res_name) = (unsafe { parse_res_id_w(lp_menu_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    let Some(menu) = default_os_ext()
+        .kernel32_rsrc
+        .load_menu_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    let handle = NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed);
+    loaded_menus()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle, menu);
+    set_last_error(ERROR_SUCCESS);
+    handle as *mut c_void
+});
 
 hcb1_abi_fn!(pub hle_create_dialog_param_a(
-    _h_instance: *mut c_void,
-    _lp_template_name: *const u8,
-    _h_wnd_parent: *mut c_void,
-    _lp_dialog_func: *const c_void,
-    _dw_init_param: isize,
+    h_instance: *mut c_void,
+    lp_template_name: *const u8,
+    h_wnd_parent: *mut c_void,
+    lp_dialog_func: *const c_void,
+    dw_init_param: isize,
 ) -> *mut c_void {
+    let Some(res_name) = (unsafe { parse_res_id_a(lp_template_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    if let Some(hooks) = active_dialog_hooks() {
+        return (hooks.create_dialog_param)(
+            h_instance as usize,
+            res_name,
+            h_wnd_parent as usize,
+            lp_dialog_func as usize,
+            dw_init_param,
+            false,
+        ) as *mut c_void;
+    }
+    let Some(tpl) = default_os_ext()
+        .kernel32_rsrc
+        .load_dialog_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    let _ = tpl;
     ptr::null_mut()
 });
 
 hcb1_abi_fn!(pub hle_create_dialog_param_w(
-    _h_instance: *mut c_void,
-    _lp_template_name: *const u16,
-    _h_wnd_parent: *mut c_void,
-    _lp_dialog_func: *const c_void,
-    _dw_init_param: isize,
+    h_instance: *mut c_void,
+    lp_template_name: *const u16,
+    h_wnd_parent: *mut c_void,
+    lp_dialog_func: *const c_void,
+    dw_init_param: isize,
 ) -> *mut c_void {
+    let Some(res_name) = (unsafe { parse_res_id_w(lp_template_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return ptr::null_mut();
+    };
+    if let Some(hooks) = active_dialog_hooks() {
+        return (hooks.create_dialog_param)(
+            h_instance as usize,
+            res_name,
+            h_wnd_parent as usize,
+            lp_dialog_func as usize,
+            dw_init_param,
+            true,
+        ) as *mut c_void;
+    }
+    let Some(tpl) = default_os_ext()
+        .kernel32_rsrc
+        .load_dialog_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return ptr::null_mut();
+    };
+    let _ = tpl;
     ptr::null_mut()
 });
 
 hcb1_abi_fn!(pub hle_dialog_box_param_a(
-    _h_instance: *mut c_void,
-    _lp_template_name: *const u8,
-    _h_wnd_parent: *mut c_void,
-    _lp_dialog_func: *const c_void,
-    _dw_init_param: isize,
+    h_instance: *mut c_void,
+    lp_template_name: *const u8,
+    h_wnd_parent: *mut c_void,
+    lp_dialog_func: *const c_void,
+    dw_init_param: isize,
 ) -> isize {
+    let Some(res_name) = (unsafe { parse_res_id_a(lp_template_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    };
+    if let Some(hooks) = active_dialog_hooks() {
+        return (hooks.dialog_box_param)(
+            h_instance as usize,
+            res_name,
+            h_wnd_parent as usize,
+            lp_dialog_func as usize,
+            dw_init_param,
+            false,
+        );
+    }
+    let Some(tpl) = default_os_ext()
+        .kernel32_rsrc
+        .load_dialog_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return -1;
+    };
+    let _ = tpl;
     -1
 });
 
 hcb1_abi_fn!(pub hle_dialog_box_param_w(
-    _h_instance: *mut c_void,
-    _lp_template_name: *const u16,
-    _h_wnd_parent: *mut c_void,
-    _lp_dialog_func: *const c_void,
-    _dw_init_param: isize,
+    h_instance: *mut c_void,
+    lp_template_name: *const u16,
+    h_wnd_parent: *mut c_void,
+    lp_dialog_func: *const c_void,
+    dw_init_param: isize,
 ) -> isize {
+    let Some(res_name) = (unsafe { parse_res_id_w(lp_template_name) }) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    };
+    if let Some(hooks) = active_dialog_hooks() {
+        return (hooks.dialog_box_param)(
+            h_instance as usize,
+            res_name,
+            h_wnd_parent as usize,
+            lp_dialog_func as usize,
+            dw_init_param,
+            true,
+        );
+    }
+    let Some(tpl) = default_os_ext()
+        .kernel32_rsrc
+        .load_dialog_template(h_instance as usize, &res_name)
+    else {
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return -1;
+    };
+    let _ = tpl;
     -1
 });
 
@@ -1341,23 +1970,79 @@ hcb1_abi_fn!(pub hle_map_dialog_rect(_h_dlg: *mut c_void, lp_rect: *mut WinRect)
 hcb1_abi_fn!(pub hle_draw_edge(
     hdc: *mut c_void,
     qrc: *mut WinRect,
-    _edge: u32,
-    _grf_flags: u32,
+    edge: u32,
+    grf_flags: u32,
 ) -> i32 {
-    if hdc.is_null() || !is_valid_mut_ptr(qrc) { 0 } else { 1 }
+    if hdc.is_null() || !is_valid_mut_ptr(qrc) {
+        return 0;
+    }
+    let mut r = unsafe { ptr::read_unaligned(qrc) };
+    super::gdi_raster::draw_edge(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        hdc as usize,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        edge,
+        grf_flags,
+    );
+    if (grf_flags & super::gdi_raster::BF_ADJUST) != 0 {
+        let inset = i32::from((edge & 0x03) != 0) + i32::from((edge & 0x0C) != 0);
+        if (grf_flags & super::gdi_raster::BF_LEFT) != 0 {
+            r.left = r.left.saturating_add(inset);
+        }
+        if (grf_flags & super::gdi_raster::BF_TOP) != 0 {
+            r.top = r.top.saturating_add(inset);
+        }
+        if (grf_flags & super::gdi_raster::BF_RIGHT) != 0 {
+            r.right = r.right.saturating_sub(inset);
+        }
+        if (grf_flags & super::gdi_raster::BF_BOTTOM) != 0 {
+            r.bottom = r.bottom.saturating_sub(inset);
+        }
+        unsafe { ptr::write_unaligned(qrc, r) };
+    }
+    1
 });
 
 hcb1_abi_fn!(pub hle_draw_focus_rect(hdc: *mut c_void, lprc: *const WinRect) -> i32 {
-    if hdc.is_null() || !is_valid_ptr(lprc) { 0 } else { 1 }
+    if hdc.is_null() || !is_valid_ptr(lprc) {
+        return 0;
+    }
+    let r = unsafe { ptr::read_unaligned(lprc) };
+    super::gdi_raster::draw_focus_rect(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        hdc as usize,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+    );
+    1
 });
 
 hcb1_abi_fn!(pub hle_draw_frame_control(
     hdc: *mut c_void,
     lprc: *mut WinRect,
-    _u_type: u32,
-    _u_state: u32,
+    u_type: u32,
+    u_state: u32,
 ) -> i32 {
-    if hdc.is_null() || !is_valid_mut_ptr(lprc) { 0 } else { 1 }
+    if hdc.is_null() || !is_valid_mut_ptr(lprc) {
+        return 0;
+    }
+    let r = unsafe { ptr::read_unaligned(lprc) };
+    super::gdi_raster::draw_frame_control(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        hdc as usize,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        u_type,
+        u_state,
+    );
+    1
 });
 
 hcb1_abi_fn!(pub hle_load_accelerators_w(
@@ -1407,8 +2092,8 @@ hcb1_abi_fn!(pub hle_show_caret(_h_wnd: *mut c_void) -> i32 { 1 });
 
 hcb1_abi_fn!(pub hle_tabbed_text_out_a(
     hdc: *mut c_void,
-    _x: i32,
-    _y: i32,
+    x: i32,
+    y: i32,
     lp_string: *const u8,
     ch_count: i32,
     _n_tab_positions: i32,
@@ -1417,6 +2102,24 @@ hcb1_abi_fn!(pub hle_tabbed_text_out_a(
 ) -> i32 {
     if hdc.is_null() || ch_count < 0 || (ch_count > 0 && !is_valid_ptr(lp_string)) {
         return 0;
+    }
+    if ch_count > 0 {
+        let len = (ch_count as usize).min(4096);
+        let bytes = unsafe { std::slice::from_raw_parts(lp_string, len) };
+        let text = String::from_utf8_lossy(bytes);
+        let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+        super::gdi_raster::draw_text_at(
+            super::gdi_framebuffer::GdiFramebufferStore::global(),
+            hdc as usize,
+            x,
+            y,
+            &text,
+            fg,
+            bg,
+            bk_opaque,
+            None,
+            None,
+        );
     }
     let w = ch_count.saturating_mul(DEFAULT_CHAR_WIDTH_PX);
     w | (DEFAULT_CHAR_HEIGHT_PX << 16)
@@ -1827,6 +2530,10 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("user32.dll", "SetDlgItemTextA") => hle_set_dlg_item_text_a as *const () as usize,
         ("user32.dll", "SetDlgItemTextW") => hle_set_dlg_item_text_w as *const () as usize,
         ("user32.dll", "GetDlgItemTextA") => hle_get_dlg_item_text_a as *const () as usize,
+        ("user32.dll", "GetDlgItemTextW") => hle_get_dlg_item_text_w as *const () as usize,
+        ("user32.dll", "LoadStringA") => hle_load_string_a as *const () as usize,
+        ("user32.dll", "LoadMenuA") => hle_load_menu_a as *const () as usize,
+        ("user32.dll", "LoadMenuW") => hle_load_menu_w as *const () as usize,
         ("user32.dll", "SetDlgItemInt") => hle_set_dlg_item_int as *const () as usize,
         ("user32.dll", "GetDlgItemInt") => hle_get_dlg_item_int as *const () as usize,
         ("user32.dll", "SendDlgItemMessageA") => hle_send_dlg_item_message_a as *const () as usize,
@@ -2014,5 +2721,141 @@ mod tests {
             hle_global_memory_status(&mut ms);
             assert!(ms.dw_total_phys > 0);
         }
+    }
+
+    #[test]
+    fn resource_decoders_wire_load_string_menu_icon_and_dlg_messages() {
+        use super::super::gui_apps_batch2::hle_load_string_w;
+        use super::super::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
+        use al_loader::resources::{LANG_NEUTRAL, RT_GROUP_ICON, RT_ICON, RT_MENU, RT_STRING};
+
+        // Build RT_STRING block #1 (IDs 0..=15), putting "Hello PuTTY" at index 5 (uID = 5).
+        let mut str_block = Vec::new();
+        for i in 0..16 {
+            if i == 5 {
+                let text: Vec<u16> = "Hello PuTTY".encode_utf16().collect();
+                str_block.extend_from_slice(&(text.len() as u16).to_le_bytes());
+                for u in text {
+                    str_block.extend_from_slice(&u.to_le_bytes());
+                }
+            } else {
+                str_block.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+
+        // Build standard RT_MENU with one item ("&File", id=101, MF_END).
+        let mut menu_buf = Vec::new();
+        menu_buf.extend_from_slice(&0u16.to_le_bytes()); // version=0
+        menu_buf.extend_from_slice(&0u16.to_le_bytes()); // offset=0
+        menu_buf.extend_from_slice(&0x0080u16.to_le_bytes()); // MF_END
+        menu_buf.extend_from_slice(&101u16.to_le_bytes()); // menu ID
+        for u in "&File".encode_utf16().chain(std::iter::once(0u16)) {
+            menu_buf.extend_from_slice(&u.to_le_bytes());
+        }
+
+        // Build RT_GROUP_ICON pointing at RT_ICON #7 (32x32 PNG icon).
+        let mut grp_icon = Vec::new();
+        grp_icon.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        grp_icon.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+        grp_icon.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        grp_icon.extend_from_slice(&[32, 32, 0, 0]); // w, h, colors, res
+        grp_icon.extend_from_slice(&1u16.to_le_bytes()); // planes
+        grp_icon.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        grp_icon.extend_from_slice(&24u32.to_le_bytes()); // bytes_in_res
+        grp_icon.extend_from_slice(&7u16.to_le_bytes()); // icon_id
+
+        // Minimal PNG header payload (24 bytes: 8-byte sig + IHDR len/type/w/h).
+        let mut png_icon = Vec::new();
+        png_icon.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png_icon.extend_from_slice(&13u32.to_be_bytes());
+        png_icon.extend_from_slice(b"IHDR");
+        png_icon.extend_from_slice(&32u32.to_be_bytes());
+        png_icon.extend_from_slice(&32u32.to_be_bytes());
+
+        let hmod = 0x5555_3780usize;
+        let dir = ResourceDirectory::from_entries(vec![
+            ResourceDirectoryItem {
+                res_type: ResourceId::Id(RT_STRING),
+                res_name: ResourceId::Id(1),
+                language: LANG_NEUTRAL,
+                code_page: 0,
+                data: str_block,
+            },
+            ResourceDirectoryItem {
+                res_type: ResourceId::Id(RT_MENU),
+                res_name: ResourceId::Id(20),
+                language: LANG_NEUTRAL,
+                code_page: 0,
+                data: menu_buf,
+            },
+            ResourceDirectoryItem {
+                res_type: ResourceId::Id(RT_GROUP_ICON),
+                res_name: ResourceId::Id(10),
+                language: LANG_NEUTRAL,
+                code_page: 0,
+                data: grp_icon,
+            },
+            ResourceDirectoryItem {
+                res_type: ResourceId::Id(RT_ICON),
+                res_name: ResourceId::Id(7),
+                language: LANG_NEUTRAL,
+                code_page: 0,
+                data: png_icon,
+            },
+        ]);
+
+        let rsrc = &default_os_ext().kernel32_rsrc;
+        rsrc.register_directory(hmod, dir);
+        unsafe {
+            let mut a_buf = [0u8; 32];
+            let a_len = hle_load_string_a(hmod as *mut c_void, 5, a_buf.as_mut_ptr(), 32);
+            assert_eq!(a_len, 11);
+            assert_eq!(
+                read_cstr_bounded(a_buf.as_ptr(), 32).as_deref(),
+                Some("Hello PuTTY")
+            );
+
+            let mut w_buf = [0u16; 32];
+            let w_len = hle_load_string_w(hmod as *mut c_void, 5, w_buf.as_mut_ptr(), 32);
+            assert_eq!(w_len, 11);
+            assert_eq!(
+                read_utf16_z(w_buf.as_ptr(), 32).as_deref(),
+                Some("Hello PuTTY")
+            );
+
+            let mut str_ptr: *const u16 = ptr::null();
+            let ptr_len =
+                hle_load_string_w(hmod as *mut c_void, 5, (&raw mut str_ptr).cast::<u16>(), 0);
+            assert_eq!(ptr_len, 11);
+            assert_eq!(read_utf16_z(str_ptr, 32).as_deref(), Some("Hello PuTTY"));
+
+            let hmenu = hle_load_menu_a(hmod as *mut c_void, 20usize as *const u8);
+            assert!(!hmenu.is_null());
+            let decoded = lookup_loaded_menu(hmenu as usize).expect("menu decoded");
+            assert_eq!(decoded.items.len(), 1);
+            assert_eq!(decoded.items[0].text, "&File");
+
+            let hicon = load_icon_from_rsrc(hmod, &ResourceId::Id(10)).expect("icon decoded");
+            assert_eq!(lookup_loaded_icon_size(hicon), Some((32, 32)));
+
+            // Dialog item list/check/text roundtrip.
+            let dlg = 0x5555_0378usize as *mut c_void;
+            let idx = hle_send_dlg_item_message_a(
+                dlg,
+                1008,
+                0x0180,
+                0,
+                c"Default Settings".as_ptr() as isize,
+            );
+            assert_eq!(idx, 0);
+            assert_eq!(
+                query_dlg_list_items(dlg as usize, 1008),
+                vec!["Default Settings"]
+            );
+            hle_send_dlg_item_message_a(dlg, 1049, 0x00F1, 1, 0);
+            assert_eq!(query_dlg_check_state(dlg as usize, 1049), 1);
+            clear_dlg_state(dlg as usize);
+        }
+        rsrc.unregister_module(hmod);
     }
 }

@@ -759,11 +759,13 @@ pub mod imp {
     struct WaylandGlobals {
         display: *mut c_void,
         compositor: *mut c_void,
+        shm: *mut c_void,
         wm_base: *mut c_void,
         proxy_marshal_array_flags: FnWlProxyMarshalArrayFlags,
         proxy_add_listener: FnWlProxyAddListener,
         proxy_get_version: FnWlProxyGetVersion,
         wl_compositor_interface: *const WlInterface,
+        wl_shm_interface: *const WlInterface,
         xdg_wm_base_interface: *const WlInterface,
         pending_events: Vec<WglWindowEvent>,
     }
@@ -836,6 +838,27 @@ pub mod imp {
                 )
             };
             g.compositor = obj;
+        } else if iface_name == b"wl_shm" && g.shm.is_null() && !g.wl_shm_interface.is_null() {
+            let bind_ver = version.min(1);
+            let mut args = [
+                WlArgument { u: name },
+                WlArgument {
+                    s: unsafe { (*g.wl_shm_interface).name },
+                },
+                WlArgument { u: bind_ver },
+                WlArgument { n: 0 },
+            ];
+            let obj = unsafe {
+                (g.proxy_marshal_array_flags)(
+                    registry,
+                    WL_REGISTRY_BIND,
+                    g.wl_shm_interface,
+                    bind_ver,
+                    0,
+                    args.as_mut_ptr(),
+                )
+            };
+            g.shm = obj;
         } else if iface_name == b"xdg_wm_base" && g.wm_base.is_null() {
             let bind_ver = version.min(1);
             let mut args = [
@@ -1011,6 +1034,8 @@ pub mod imp {
                 unsafe { dlsym(libwl, c"wl_compositor_interface".as_ptr()) as *const WlInterface };
             let wl_surface_interface =
                 unsafe { dlsym(libwl, c"wl_surface_interface".as_ptr()) as *const WlInterface };
+            let wl_shm_interface =
+                unsafe { dlsym(libwl, c"wl_shm_interface".as_ptr()) as *const WlInterface };
             if wl_registry_interface.is_null()
                 || wl_compositor_interface.is_null()
                 || wl_surface_interface.is_null()
@@ -1034,11 +1059,13 @@ pub mod imp {
             let mut globals = Box::new(WaylandGlobals {
                 display: dpy,
                 compositor: ptr::null_mut(),
+                shm: ptr::null_mut(),
                 wm_base: ptr::null_mut(),
                 proxy_marshal_array_flags,
                 proxy_add_listener,
                 proxy_get_version,
                 wl_compositor_interface,
+                wl_shm_interface,
                 xdg_wm_base_interface: ifaces.wm_base.as_ref() as *const WlInterface,
                 pending_events: Vec::new(),
             });
@@ -1591,10 +1618,538 @@ pub mod imp {
         }
     }
 
-    /// Presents a GDI32 `0x00RR_GGBB` software framebuffer to a live X11 window.
+    // =========================================================================
+    // GDI32 software framebuffer Wayland `wl_shm` presentation (`dlopen`)
+    // =========================================================================
+
+    const WL_SHM_CREATE_POOL: u32 = 0;
+    const WL_SHM_POOL_CREATE_BUFFER: u32 = 0;
+    const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+    const WL_SURFACE_ATTACH: u32 = 1;
+    const WL_SURFACE_DAMAGE: u32 = 2;
+    const MFD_CLOEXEC: c_uint = 1;
+    const PROT_READ_WRITE: c_int = 3;
+    const MAP_SHARED: c_int = 1;
+
+    extern "C" {
+        fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+        fn ftruncate(fd: c_int, length: i64) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    struct GdiWaylandWindow {
+        state: Box<WaylandSurfaceState>,
+        width: u32,
+        height: u32,
+        shm_fd: c_int,
+        shm_ptr: *mut u8,
+        shm_len: usize,
+        wl_pool: usize,
+        wl_buffer: usize,
+    }
+
+    struct GdiWaylandInner {
+        globals: Box<WaylandGlobals>,
+        _ifaces: XdgIfaces,
+        _registry: usize,
+        wl_surface_interface: *const WlInterface,
+        wl_shm_pool_interface: *const WlInterface,
+        wl_buffer_interface: *const WlInterface,
+        display_roundtrip: FnWlDisplayRoundtrip,
+        display_dispatch_pending: FnWlDisplayDispatchPending,
+        display_flush: FnWlDisplayFlush,
+        proxy_destroy: FnWlProxyDestroy,
+        windows: BTreeMap<u64, GdiWaylandWindow>,
+    }
+
+    struct GdiWaylandPresenter {
+        inner: Mutex<GdiWaylandInner>,
+    }
+
+    // SAFETY: Serialized behind `inner`.
+    unsafe impl Send for GdiWaylandPresenter {}
+    unsafe impl Sync for GdiWaylandPresenter {}
+
+    impl GdiWaylandPresenter {
+        fn open() -> Option<Self> {
+            if !super::env_has_wayland() {
+                return None;
+            }
+            let libwl =
+                unsafe { dlopen(c"libwayland-client.so.0".as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            if libwl.is_null() {
+                return None;
+            }
+            let display_connect: FnWlDisplayConnect =
+                unsafe { load_sym(libwl, c"wl_display_connect")? };
+            let display_roundtrip: FnWlDisplayRoundtrip =
+                unsafe { load_sym(libwl, c"wl_display_roundtrip")? };
+            let display_dispatch_pending: FnWlDisplayDispatchPending =
+                unsafe { load_sym(libwl, c"wl_display_dispatch_pending")? };
+            let display_flush: FnWlDisplayFlush = unsafe { load_sym(libwl, c"wl_display_flush")? };
+            let proxy_add_listener: FnWlProxyAddListener =
+                unsafe { load_sym(libwl, c"wl_proxy_add_listener")? };
+            let proxy_destroy: FnWlProxyDestroy = unsafe { load_sym(libwl, c"wl_proxy_destroy")? };
+            let proxy_marshal_array_flags: FnWlProxyMarshalArrayFlags =
+                unsafe { load_sym(libwl, c"wl_proxy_marshal_array_flags")? };
+            let proxy_get_version: FnWlProxyGetVersion =
+                unsafe { load_sym(libwl, c"wl_proxy_get_version")? };
+
+            let wl_registry_interface =
+                unsafe { dlsym(libwl, c"wl_registry_interface".as_ptr()) as *const WlInterface };
+            let wl_compositor_interface =
+                unsafe { dlsym(libwl, c"wl_compositor_interface".as_ptr()) as *const WlInterface };
+            let wl_surface_interface =
+                unsafe { dlsym(libwl, c"wl_surface_interface".as_ptr()) as *const WlInterface };
+            let wl_shm_interface =
+                unsafe { dlsym(libwl, c"wl_shm_interface".as_ptr()) as *const WlInterface };
+            let wl_shm_pool_interface =
+                unsafe { dlsym(libwl, c"wl_shm_pool_interface".as_ptr()) as *const WlInterface };
+            let wl_buffer_interface =
+                unsafe { dlsym(libwl, c"wl_buffer_interface".as_ptr()) as *const WlInterface };
+            if wl_registry_interface.is_null()
+                || wl_compositor_interface.is_null()
+                || wl_surface_interface.is_null()
+                || wl_shm_interface.is_null()
+                || wl_shm_pool_interface.is_null()
+                || wl_buffer_interface.is_null()
+            {
+                return None;
+            }
+
+            let dpy = unsafe { display_connect(ptr::null()) };
+            if dpy.is_null() {
+                return None;
+            }
+
+            let ifaces = build_xdg_ifaces();
+            let mut globals = Box::new(WaylandGlobals {
+                display: dpy,
+                compositor: ptr::null_mut(),
+                shm: ptr::null_mut(),
+                wm_base: ptr::null_mut(),
+                proxy_marshal_array_flags,
+                proxy_add_listener,
+                proxy_get_version,
+                wl_compositor_interface,
+                wl_shm_interface,
+                xdg_wm_base_interface: ifaces.wm_base.as_ref() as *const WlInterface,
+                pending_events: Vec::new(),
+            });
+
+            let mut get_reg_args = [WlArgument { n: 0 }];
+            let registry = unsafe {
+                proxy_marshal_array_flags(
+                    dpy,
+                    1,
+                    wl_registry_interface,
+                    proxy_get_version(dpy),
+                    0,
+                    get_reg_args.as_mut_ptr(),
+                )
+            };
+            if registry.is_null() {
+                return None;
+            }
+            unsafe {
+                let _ = proxy_add_listener(
+                    registry,
+                    REGISTRY_LISTENER.0.as_ptr() as *mut *const c_void,
+                    (globals.as_mut() as *mut WaylandGlobals).cast(),
+                );
+                let _ = display_roundtrip(dpy);
+            }
+            if globals.compositor.is_null() || globals.shm.is_null() || globals.wm_base.is_null() {
+                unsafe {
+                    proxy_destroy(registry);
+                }
+                return None;
+            }
+
+            Some(Self {
+                inner: Mutex::new(GdiWaylandInner {
+                    globals,
+                    _ifaces: ifaces,
+                    _registry: registry as usize,
+                    wl_surface_interface,
+                    wl_shm_pool_interface,
+                    wl_buffer_interface,
+                    display_roundtrip,
+                    display_dispatch_pending,
+                    display_flush,
+                    proxy_destroy,
+                    windows: BTreeMap::new(),
+                }),
+            })
+        }
+
+        fn release_shm(win: &mut GdiWaylandWindow, proxy_destroy: FnWlProxyDestroy) {
+            if win.wl_buffer != 0 {
+                unsafe { proxy_destroy(win.wl_buffer as *mut c_void) };
+                win.wl_buffer = 0;
+            }
+            if win.wl_pool != 0 {
+                unsafe { proxy_destroy(win.wl_pool as *mut c_void) };
+                win.wl_pool = 0;
+            }
+            if !win.shm_ptr.is_null() && win.shm_len > 0 {
+                unsafe {
+                    let _ = munmap(win.shm_ptr.cast(), win.shm_len);
+                }
+                win.shm_ptr = ptr::null_mut();
+                win.shm_len = 0;
+            }
+            if win.shm_fd >= 0 {
+                unsafe {
+                    let _ = close(win.shm_fd);
+                }
+                win.shm_fd = -1;
+            }
+        }
+
+        fn alloc_shm_buffer(
+            g: &WaylandGlobals,
+            wl_shm_pool_interface: *const WlInterface,
+            wl_buffer_interface: *const WlInterface,
+            width: u32,
+            height: u32,
+        ) -> Option<(c_int, *mut u8, usize, usize, usize)> {
+            let stride = (width as usize).checked_mul(4)?;
+            let byte_len = stride.checked_mul(height as usize)?;
+            if byte_len == 0 || byte_len > i32::MAX as usize {
+                return None;
+            }
+            let fd = unsafe { memfd_create(c"al-gdi-shm".as_ptr(), MFD_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            if unsafe { ftruncate(fd, byte_len as i64) } != 0 {
+                unsafe {
+                    let _ = close(fd);
+                }
+                return None;
+            }
+            let mapped = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    byte_len,
+                    PROT_READ_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if mapped.is_null() || mapped as isize == -1 {
+                unsafe {
+                    let _ = close(fd);
+                }
+                return None;
+            }
+            let shm_ver = unsafe { (g.proxy_get_version)(g.shm) };
+            let mut pool_args = [
+                WlArgument { n: 0 },
+                WlArgument { i: fd },
+                WlArgument { i: byte_len as i32 },
+            ];
+            let pool = unsafe {
+                (g.proxy_marshal_array_flags)(
+                    g.shm,
+                    WL_SHM_CREATE_POOL,
+                    wl_shm_pool_interface,
+                    shm_ver,
+                    0,
+                    pool_args.as_mut_ptr(),
+                )
+            };
+            if pool.is_null() {
+                unsafe {
+                    let _ = munmap(mapped, byte_len);
+                    let _ = close(fd);
+                }
+                return None;
+            }
+            let pool_ver = unsafe { (g.proxy_get_version)(pool) };
+            let mut buf_args = [
+                WlArgument { n: 0 },
+                WlArgument { i: 0 },
+                WlArgument { i: width as i32 },
+                WlArgument { i: height as i32 },
+                WlArgument { i: stride as i32 },
+                WlArgument {
+                    u: WL_SHM_FORMAT_XRGB8888,
+                },
+            ];
+            let buffer = unsafe {
+                (g.proxy_marshal_array_flags)(
+                    pool,
+                    WL_SHM_POOL_CREATE_BUFFER,
+                    wl_buffer_interface,
+                    pool_ver,
+                    0,
+                    buf_args.as_mut_ptr(),
+                )
+            };
+            if buffer.is_null() {
+                unsafe {
+                    let _ = munmap(mapped, byte_len);
+                    let _ = close(fd);
+                }
+                return None;
+            }
+            Some((
+                fd,
+                mapped.cast::<u8>(),
+                byte_len,
+                pool as usize,
+                buffer as usize,
+            ))
+        }
+
+        fn present(&self, hwnd: u64, width: u32, height: u32, xrgb: &[u32]) -> bool {
+            if hwnd == 0
+                || width == 0
+                || height == 0
+                || width > super::MAX_WSI_DIM
+                || height > super::MAX_WSI_DIM
+            {
+                return false;
+            }
+            let Some(count) = (width as usize).checked_mul(height as usize) else {
+                return false;
+            };
+            let Some(byte_len) = count.checked_mul(4) else {
+                return false;
+            };
+            if byte_len == 0 || xrgb.len() < count {
+                return false;
+            }
+            let mut st = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let g_ptr = st.globals.as_mut() as *mut WaylandGlobals;
+            let wl_surface_iface = st.wl_surface_interface;
+            let wl_shm_pool_iface = st.wl_shm_pool_interface;
+            let wl_buffer_iface = st.wl_buffer_interface;
+            let roundtrip = st.display_roundtrip;
+            let dispatch_pending = st.display_dispatch_pending;
+            let flush = st.display_flush;
+            let proxy_destroy = st.proxy_destroy;
+            let wm_base_iface = st._ifaces.xdg_surface.as_ref() as *const WlInterface;
+            let toplevel_iface = st._ifaces.xdg_toplevel.as_ref() as *const WlInterface;
+
+            if let std::collections::btree_map::Entry::Vacant(entry) = st.windows.entry(hwnd) {
+                let g = unsafe { &*g_ptr };
+                let comp_ver = unsafe { (g.proxy_get_version)(g.compositor) };
+                let mut surf_args = [WlArgument { n: 0 }];
+                let wl_surface = unsafe {
+                    (g.proxy_marshal_array_flags)(
+                        g.compositor,
+                        WL_COMPOSITOR_CREATE_SURFACE,
+                        wl_surface_iface,
+                        comp_ver,
+                        0,
+                        surf_args.as_mut_ptr(),
+                    )
+                };
+                if wl_surface.is_null() {
+                    return false;
+                }
+                let wm_ver = unsafe { (g.proxy_get_version)(g.wm_base) };
+                let mut xs_args = [WlArgument { n: 0 }, WlArgument { o: wl_surface }];
+                let xdg_surface = unsafe {
+                    (g.proxy_marshal_array_flags)(
+                        g.wm_base,
+                        XDG_WM_BASE_GET_XDG_SURFACE,
+                        wm_base_iface,
+                        wm_ver,
+                        0,
+                        xs_args.as_mut_ptr(),
+                    )
+                };
+                if xdg_surface.is_null() {
+                    unsafe { proxy_destroy(wl_surface) };
+                    return false;
+                }
+                let xs_ver = unsafe { (g.proxy_get_version)(xdg_surface) };
+                let mut top_args = [WlArgument { n: 0 }];
+                let xdg_toplevel = unsafe {
+                    (g.proxy_marshal_array_flags)(
+                        xdg_surface,
+                        XDG_SURFACE_GET_TOPLEVEL,
+                        toplevel_iface,
+                        xs_ver,
+                        0,
+                        top_args.as_mut_ptr(),
+                    )
+                };
+                if xdg_toplevel.is_null() {
+                    unsafe {
+                        proxy_destroy(xdg_surface);
+                        proxy_destroy(wl_surface);
+                    }
+                    return false;
+                }
+                let mut surf_state = Box::new(WaylandSurfaceState {
+                    hwnd,
+                    wl_surface: wl_surface as usize,
+                    xdg_surface: xdg_surface as usize,
+                    xdg_toplevel: xdg_toplevel as usize,
+                    wl_egl_window: 0,
+                    pending_size: None,
+                    globals: g_ptr,
+                });
+                let state_ptr = (surf_state.as_mut() as *mut WaylandSurfaceState).cast::<c_void>();
+                let safe_title = CString::new("AnotherLayer Win32").unwrap_or_default();
+                unsafe {
+                    let _ = (g.proxy_add_listener)(
+                        xdg_surface,
+                        XDG_SURFACE_LISTENER.0.as_ptr() as *mut *const c_void,
+                        state_ptr,
+                    );
+                    let _ = (g.proxy_add_listener)(
+                        xdg_toplevel,
+                        XDG_TOPLEVEL_LISTENER.0.as_ptr() as *mut *const c_void,
+                        state_ptr,
+                    );
+                    let top_ver = (g.proxy_get_version)(xdg_toplevel);
+                    let mut title_args = [WlArgument {
+                        s: safe_title.as_ptr(),
+                    }];
+                    let _ = (g.proxy_marshal_array_flags)(
+                        xdg_toplevel,
+                        XDG_TOPLEVEL_SET_TITLE,
+                        ptr::null(),
+                        top_ver,
+                        0,
+                        title_args.as_mut_ptr(),
+                    );
+                    let mut empty_args: [WlArgument; 0] = [];
+                    let surf_ver = (g.proxy_get_version)(wl_surface);
+                    let _ = (g.proxy_marshal_array_flags)(
+                        wl_surface,
+                        WL_SURFACE_COMMIT,
+                        ptr::null(),
+                        surf_ver,
+                        0,
+                        empty_args.as_mut_ptr(),
+                    );
+                    let _ = roundtrip(g.display);
+                }
+                entry.insert(GdiWaylandWindow {
+                    state: surf_state,
+                    width: 0,
+                    height: 0,
+                    shm_fd: -1,
+                    shm_ptr: ptr::null_mut(),
+                    shm_len: 0,
+                    wl_pool: 0,
+                    wl_buffer: 0,
+                });
+            }
+
+            let Some(win) = st.windows.get_mut(&hwnd) else {
+                return false;
+            };
+            let g = unsafe { &*g_ptr };
+            if win.width != width || win.height != height || win.wl_buffer == 0 {
+                Self::release_shm(win, proxy_destroy);
+                let Some((fd, ptr_u8, len, pool, buffer)) =
+                    Self::alloc_shm_buffer(g, wl_shm_pool_iface, wl_buffer_iface, width, height)
+                else {
+                    return false;
+                };
+                win.shm_fd = fd;
+                win.shm_ptr = ptr_u8;
+                win.shm_len = len;
+                win.wl_pool = pool;
+                win.wl_buffer = buffer;
+                win.width = width;
+                win.height = height;
+            }
+            if win.shm_ptr.is_null() || win.shm_len < byte_len {
+                return false;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(xrgb.as_ptr().cast::<u8>(), win.shm_ptr, byte_len);
+                let wl_surface = win.state.wl_surface as *mut c_void;
+                let surf_ver = (g.proxy_get_version)(wl_surface);
+                let mut attach_args = [
+                    WlArgument {
+                        o: win.wl_buffer as *mut c_void,
+                    },
+                    WlArgument { i: 0 },
+                    WlArgument { i: 0 },
+                ];
+                let _ = (g.proxy_marshal_array_flags)(
+                    wl_surface,
+                    WL_SURFACE_ATTACH,
+                    ptr::null(),
+                    surf_ver,
+                    0,
+                    attach_args.as_mut_ptr(),
+                );
+                let mut dmg_args = [
+                    WlArgument { i: 0 },
+                    WlArgument { i: 0 },
+                    WlArgument { i: width as i32 },
+                    WlArgument { i: height as i32 },
+                ];
+                let _ = (g.proxy_marshal_array_flags)(
+                    wl_surface,
+                    WL_SURFACE_DAMAGE,
+                    ptr::null(),
+                    surf_ver,
+                    0,
+                    dmg_args.as_mut_ptr(),
+                );
+                let mut empty_args: [WlArgument; 0] = [];
+                let _ = (g.proxy_marshal_array_flags)(
+                    wl_surface,
+                    WL_SURFACE_COMMIT,
+                    ptr::null(),
+                    surf_ver,
+                    0,
+                    empty_args.as_mut_ptr(),
+                );
+                let _ = dispatch_pending(g.display);
+                let _ = flush(g.display);
+            }
+            if super::super::gdi_framebuffer::gdi_trace_enabled() {
+                eprintln!("[gdi-wl] presented hwnd=0x{hwnd:x} {width}x{height} via wl_shm");
+            }
+            true
+        }
+    }
+
+    /// Presents a GDI32 `0x00RR_GGBB` software framebuffer to a live Wayland (`wl_shm`)
+    /// window when available, falling back to X11 (`XPutImage`).
     pub fn present_gdi_xrgb(hwnd: u64, width: u32, height: u32, xrgb: &[u32]) {
-        static PRESENTER: std::sync::OnceLock<Option<GdiX11Presenter>> = std::sync::OnceLock::new();
-        if let Some(p) = PRESENTER.get_or_init(GdiX11Presenter::open).as_ref() {
+        static WL_PRESENTER: std::sync::OnceLock<Option<GdiWaylandPresenter>> =
+            std::sync::OnceLock::new();
+        static X11_PRESENTER: std::sync::OnceLock<Option<GdiX11Presenter>> =
+            std::sync::OnceLock::new();
+
+        let prefer_x11 = std::env::var("AL_WGL_PLATFORM")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("x11"));
+        if !prefer_x11 && super::env_has_wayland() {
+            if let Some(wl) = WL_PRESENTER.get_or_init(GdiWaylandPresenter::open).as_ref() {
+                if wl.present(hwnd, width, height, xrgb) {
+                    return;
+                }
+            }
+        }
+        if let Some(p) = X11_PRESENTER.get_or_init(GdiX11Presenter::open).as_ref() {
             p.present(hwnd, width, height, xrgb);
         }
     }

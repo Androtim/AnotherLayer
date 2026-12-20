@@ -7,9 +7,15 @@
 
 use super::{default_os_ext, ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
 use al_core::{AlError, FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use al_loader::resource_decoders::{
+    parse_dialog_template, parse_group_icon, parse_icon_image_info, parse_menu_template,
+    parse_string_table_entry, parse_version_info, string_table_location, DialogTemplate,
+    GroupIconDirectory, IconImageInfo, MenuTemplate, VersionInfo,
+};
 use al_loader::resources::{
     list_resources, list_resources_in_pe, read_resource_data, read_resource_data_in_pe,
-    resource_directory as pe_resource_directory, ResourceId, LANG_EN_US, LANG_NEUTRAL,
+    resource_directory as pe_resource_directory, ResourceId, LANG_EN_US, LANG_NEUTRAL, RT_DIALOG,
+    RT_GROUP_ICON, RT_ICON, RT_MENU, RT_STRING, RT_VERSION,
 };
 use al_loader::Pe64Image;
 use std::collections::{BTreeMap, BTreeSet};
@@ -889,6 +895,174 @@ impl Kernel32RsrcState {
             ERROR_SUCCESS,
         );
         1
+    }
+
+    /// Reads raw resource bytes for `(h_module, res_type, res_name, w_language)` without
+    /// modifying guest last-error state or allocating Win32 handles.
+    #[must_use]
+    pub fn read_resource_bytes(
+        &self,
+        h_module: usize,
+        res_type: &ResourceId,
+        res_name: &ResourceId,
+        w_language: u16,
+    ) -> Option<Vec<u8>> {
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, table) = reg.resolve_module(h_module)?;
+        if !table.has_rsrc {
+            return None;
+        }
+        let idx = select_entry_index(&table.entries, res_type, res_name, w_language).ok()?;
+        Some(table.entries.get(idx)?.payload.to_vec())
+    }
+
+    /// Reads raw resource bytes using standard neutral -> en-US -> first-match language fallback.
+    #[must_use]
+    pub fn read_resource_bytes_fallback(
+        &self,
+        h_module: usize,
+        res_type: &ResourceId,
+        res_name: &ResourceId,
+    ) -> Option<Vec<u8>> {
+        self.read_resource_bytes(h_module, res_type, res_name, LANG_NEUTRAL)
+    }
+
+    /// Decodes an `RT_STRING` entry by numeric string ID via `al_loader::resource_decoders`.
+    #[must_use]
+    pub fn load_string_resource(&self, h_module: usize, u_id: u32) -> Option<String> {
+        let id16 = u16::try_from(u_id).ok()?;
+        let (block_id, index) = string_table_location(id16);
+        let block = self
+            .read_resource_bytes_fallback(
+                h_module,
+                &ResourceId::Id(RT_STRING),
+                &ResourceId::Id(block_id),
+            )
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(
+                        0,
+                        &ResourceId::Id(RT_STRING),
+                        &ResourceId::Id(block_id),
+                    )
+                } else {
+                    None
+                }
+            })?;
+        parse_string_table_entry(&block, index).ok()
+    }
+
+    /// Decodes an `RT_DIALOG` template (`DLGTEMPLATE`/`DLGTEMPLATEEX`) from `h_module`.
+    #[must_use]
+    pub fn load_dialog_template(
+        &self,
+        h_module: usize,
+        res_name: &ResourceId,
+    ) -> Option<DialogTemplate> {
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_DIALOG), res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_DIALOG), res_name)
+                } else {
+                    None
+                }
+            })?;
+        parse_dialog_template(&data).ok()
+    }
+
+    /// Decodes an `RT_MENU` template (`MENUITEMTEMPLATE`/`MENUEX_TEMPLATE_ITEM`) from `h_module`.
+    #[must_use]
+    pub fn load_menu_template(
+        &self,
+        h_module: usize,
+        res_name: &ResourceId,
+    ) -> Option<MenuTemplate> {
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_MENU), res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_MENU), res_name)
+                } else {
+                    None
+                }
+            })?;
+        parse_menu_template(&data).ok()
+    }
+
+    /// Decodes an `RT_GROUP_ICON` directory from `h_module`.
+    #[must_use]
+    pub fn load_group_icon(
+        &self,
+        h_module: usize,
+        res_name: &ResourceId,
+    ) -> Option<GroupIconDirectory> {
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_GROUP_ICON), res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_GROUP_ICON), res_name)
+                } else {
+                    None
+                }
+            })?;
+        parse_group_icon(&data).ok()
+    }
+
+    /// Decodes an `RT_ICON` image descriptor and returns `(info, raw_bytes)`.
+    #[must_use]
+    pub fn load_icon_image_info(
+        &self,
+        h_module: usize,
+        icon_id: u16,
+    ) -> Option<(IconImageInfo, Vec<u8>)> {
+        let res_name = ResourceId::Id(u32::from(icon_id));
+        let data = self
+            .read_resource_bytes_fallback(h_module, &ResourceId::Id(RT_ICON), &res_name)
+            .or_else(|| {
+                if h_module != 0 {
+                    self.read_resource_bytes_fallback(0, &ResourceId::Id(RT_ICON), &res_name)
+                } else {
+                    None
+                }
+            })?;
+        let info = parse_icon_image_info(&data).ok()?;
+        Some((info, data))
+    }
+
+    /// Reads and decodes the `RT_VERSION` (`VS_VERSIONINFO`) block from `h_module`.
+    #[must_use]
+    pub fn load_version_info_bytes(&self, h_module: usize) -> Option<(Vec<u8>, VersionInfo)> {
+        let reg = self
+            .registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, table) = reg.resolve_module(h_module)?;
+        if !table.has_rsrc {
+            return None;
+        }
+        let target = table
+            .entries
+            .iter()
+            .find(|e| e.res_type == ResourceId::Id(RT_VERSION) && e.res_name == ResourceId::Id(1))
+            .or_else(|| {
+                table
+                    .entries
+                    .iter()
+                    .find(|e| e.res_type == ResourceId::Id(RT_VERSION))
+            })?;
+        let info = parse_version_info(&target.payload).ok()?;
+        if target.payload.len() < 2 {
+            return None;
+        }
+        let w_len = usize::from(u16::from_le_bytes([target.payload[0], target.payload[1]]));
+        if w_len < 6 || w_len > target.payload.len() {
+            return None;
+        }
+        Some((target.payload[..w_len].to_vec(), info))
     }
 }
 

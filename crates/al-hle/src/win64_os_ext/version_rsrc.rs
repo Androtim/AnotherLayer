@@ -11,6 +11,7 @@ use super::{
 };
 use crate::vfs::VfsRouter;
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
+use al_loader::resource_decoders::parse_version_info;
 use al_loader::resources::{
     find_resource_in_pe, list_resources_in_pe, parse_vs_fixed_file_info, read_resource_data_in_pe,
     ResourceId, VsFixedFileInfo, LANG_NEUTRAL, RT_VERSION, VS_FIXEDFILEINFO_SIZE,
@@ -167,9 +168,28 @@ impl VersionRsrcState {
         if guest_path.is_empty() {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let Some(vfs) = self.vfs() else {
-            return Err(ERROR_FILE_NOT_FOUND);
+        let vfs_err = if let Some(vfs) = self.vfs() {
+            match self.load_version_resource_from_vfs(&vfs, guest_path) {
+                Ok(res) => return Ok(res),
+                Err(err) => err,
+            }
+        } else {
+            ERROR_FILE_NOT_FOUND
         };
+        // Fall back to the live loaded primary module's RT_VERSION block when available.
+        if let Some((bytes, info)) = default_os_ext().kernel32_rsrc.load_version_info_bytes(0) {
+            if let Some(ffi) = info.fixed_info {
+                return Ok((bytes, ffi));
+            }
+        }
+        Err(vfs_err)
+    }
+
+    fn load_version_resource_from_vfs(
+        &self,
+        vfs: &VfsRouter,
+        guest_path: &str,
+    ) -> Result<(Vec<u8>, VsFixedFileInfo), u32> {
         let (_, host_path) = vfs
             .resolve_guest_path(guest_path)
             .map_err(|_| ERROR_FILE_NOT_FOUND)?;
@@ -209,8 +229,15 @@ impl VersionRsrcState {
 
         let raw_slice = read_resource_data_in_pe(&bytes, &pe, &found)
             .map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?;
-        let ffi = parse_vs_fixed_file_info(raw_slice).map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?;
+        let decoded = parse_version_info(raw_slice).map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?;
+        let ffi = decoded
+            .fixed_info
+            .or_else(|| parse_vs_fixed_file_info(raw_slice).ok())
+            .ok_or(ERROR_RESOURCE_DATA_NOT_FOUND)?;
         let w_length = usize::from(u16::from_le_bytes([raw_slice[0], raw_slice[1]]));
+        if w_length < 6 || w_length > raw_slice.len() {
+            return Err(ERROR_RESOURCE_DATA_NOT_FOUND);
+        }
         Ok((raw_slice[..w_length].to_vec(), ffi))
     }
 
@@ -396,12 +423,19 @@ impl VersionRsrcState {
         // SAFETY: `VS_VERSIONINFO` `wLength` is bounded by `u16::MAX` (65535 bytes) within `p_block`.
         let block_slice = unsafe { std::slice::from_raw_parts(p_block.cast::<u8>(), w_length) };
 
-        let Ok(ffi) = parse_vs_fixed_file_info(block_slice) else {
+        let Ok(decoded) = parse_version_info(block_slice) else {
             self.set_last_error(ERROR_INVALID_DATA);
             self.record_call(
                 "VerQueryValueW",
                 format!("VerQueryValueW(sub={sub_block}) -> FALSE (invalid VS_VERSIONINFO)"),
             );
+            return 0;
+        };
+        let Some(ffi) = decoded
+            .fixed_info
+            .or_else(|| parse_vs_fixed_file_info(block_slice).ok())
+        else {
+            self.set_last_error(ERROR_INVALID_DATA);
             return 0;
         };
 

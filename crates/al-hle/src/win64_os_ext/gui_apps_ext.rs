@@ -1082,10 +1082,10 @@ gui_abi_fn!(pub hle_create_pen(i_style: i32, c_width: i32, color: u32) -> *mut c
 
 gui_abi_fn!(pub hle_rectangle(
     hdc: *mut c_void,
-    _left: i32,
-    _top: i32,
-    _right: i32,
-    _bottom: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 ) -> i32 {
     let st = &default_os_ext().gui_apps_ext;
     st.record_call(GDI32_DLL, "Rectangle", HleCallDisposition::Handled);
@@ -1093,15 +1093,21 @@ gui_abi_fn!(pub hle_rectangle(
         return 0;
     }
     st.draw_rect_calls.fetch_add(1, Ordering::Relaxed);
+    let store = super::gdi_framebuffer::GdiFramebufferStore::global();
+    let (fg, bg, _) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+    if right > left + 1 && bottom > top + 1 {
+        store.fill_rect(hdc as usize, left + 1, top + 1, right - 1, bottom - 1, bg);
+    }
+    super::gdi_raster::draw_rect_outline(store, hdc as usize, left, top, right, bottom, fg);
     1
 });
 
 gui_abi_fn!(pub hle_ext_text_out_w(
     hdc: *mut c_void,
-    _x: i32,
-    _y: i32,
-    _options: u32,
-    _lprect: *const GuiRect,
+    x: i32,
+    y: i32,
+    options: u32,
+    lprect: *const GuiRect,
     lp_string: *const u16,
     c: u32,
     _lp_dx: *const i32,
@@ -1112,6 +1118,43 @@ gui_abi_fn!(pub hle_ext_text_out_w(
         return 0;
     }
     st.ext_text_out_calls.fetch_add(1, Ordering::Relaxed);
+    const ETO_OPAQUE: u32 = 0x0002;
+    const ETO_CLIPPED: u32 = 0x0004;
+    let store = super::gdi_framebuffer::GdiFramebufferStore::global();
+    let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+    let rect = if is_valid_ptr(lprect) {
+        let r = unsafe { ptr::read_unaligned(lprect) };
+        Some([r.left, r.top, r.right, r.bottom])
+    } else {
+        None
+    };
+    if (options & ETO_OPAQUE) != 0 {
+        if let Some([l, t, r, b]) = rect {
+            store.fill_rect(hdc as usize, l, t, r, b, bg);
+        }
+    }
+    if c > 0 {
+        let count = (c as usize).min(4096);
+        let units = unsafe { std::slice::from_raw_parts(lp_string, count) };
+        let text = String::from_utf16_lossy(units);
+        let clip = if (options & ETO_CLIPPED) != 0 {
+            rect
+        } else {
+            None
+        };
+        super::gdi_raster::draw_text_at(
+            store,
+            hdc as usize,
+            x,
+            y,
+            &text,
+            fg,
+            bg,
+            bk_opaque || (options & ETO_OPAQUE) != 0,
+            None,
+            clip,
+        );
+    }
     1
 });
 

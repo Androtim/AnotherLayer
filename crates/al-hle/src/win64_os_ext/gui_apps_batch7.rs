@@ -812,20 +812,35 @@ b7_abi_fn!(pub hle_crt_div(numer: i32, denom: i32) -> u64 {
 
 // ---- gdi32.dll (photocraft.exe) ----
 
-b7_abi_fn!(pub hle_line_to(_hdc: usize, _x: i32, _y: i32) -> i32 {
+b7_abi_fn!(pub hle_line_to(hdc: usize, x: i32, y: i32) -> i32 {
+    if hdc == 0 {
+        return 0;
+    }
+    let (x0, y0) = super::godot_batch4::move_dc_cursor(hdc, x, y);
+    let (fg, _, _) = super::godot_batch4::lookup_dc_text_attrs(hdc);
+    super::gdi_raster::draw_line(
+        super::gdi_framebuffer::GdiFramebufferStore::global(),
+        hdc,
+        x0,
+        y0,
+        x,
+        y,
+        fg,
+    );
     1
 });
 
 b7_abi_fn!(pub hle_move_to_ex(
-    _hdc: usize,
-    _x: i32,
-    _y: i32,
+    hdc: usize,
+    x: i32,
+    y: i32,
     lppt: *mut i32,
 ) -> i32 {
+    let (prev_x, prev_y) = super::godot_batch4::move_dc_cursor(hdc, x, y);
     if is_valid_mut_ptr(lppt) {
         unsafe {
-            ptr::write_unaligned(lppt, 0);
-            ptr::write_unaligned(lppt.add(1), 0);
+            ptr::write_unaligned(lppt, prev_x);
+            ptr::write_unaligned(lppt.add(1), prev_y);
         }
     }
     1

@@ -2921,11 +2921,37 @@ b2_abi_fn!(pub hle_load_string_w(
     cch_buffer_max: i32,
 ) -> i32 {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadstringw
-    let _ = (h_instance, u_id);
-    if is_valid_mut_ptr(lp_buffer) && cch_buffer_max > 0 {
-        ptr::write_unaligned(lp_buffer, 0);
+    if cch_buffer_max < 0 {
+        return 0;
     }
-    0
+    let Some(text) = super::default_os_ext()
+        .kernel32_rsrc
+        .load_string_resource(h_instance as usize, u_id)
+    else {
+        if is_valid_mut_ptr(lp_buffer) && cch_buffer_max > 0 {
+            ptr::write_unaligned(lp_buffer, 0);
+        }
+        return 0;
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if cch_buffer_max == 0 {
+        if !is_valid_mut_ptr(lp_buffer) {
+            return 0;
+        }
+        // Win32 contract: when `cchBufferMax == 0`, store a read-only pointer into `lpBuffer`.
+        let mut pinned = units.clone();
+        pinned.push(0);
+        let leaked = Box::leak(pinned.into_boxed_slice());
+        ptr::write_unaligned(lp_buffer.cast::<*const u16>(), leaked.as_ptr());
+        return units.len() as i32;
+    }
+    if !is_valid_mut_ptr(lp_buffer) {
+        return 0;
+    }
+    let copy_len = units.len().min((cch_buffer_max as usize).saturating_sub(1));
+    ptr::copy_nonoverlapping(units.as_ptr(), lp_buffer, copy_len);
+    ptr::write_unaligned(lp_buffer.add(copy_len), 0);
+    copy_len as i32
 });
 
 #[must_use]

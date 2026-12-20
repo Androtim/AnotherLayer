@@ -1748,6 +1748,40 @@ impl GodotUser32FinalAMState {
         1
     }
 
+    /// Registers an active modal/modeless dialog session tracked by `EndDialog`.
+    pub fn begin_dialog_session(&self, dlg_hwnd: u64, parent_hwnd: u64) {
+        self.active_dialogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                dlg_hwnd,
+                DialogSession {
+                    parent_hwnd,
+                    ended: false,
+                    result: 0,
+                },
+            );
+    }
+
+    /// Returns `Some(result)` once `EndDialog` has terminated `dlg_hwnd`.
+    #[must_use]
+    pub fn poll_dialog_ended(&self, dlg_hwnd: u64) -> Option<isize> {
+        self.active_dialogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dlg_hwnd)
+            .and_then(|s| s.ended.then_some(s.result))
+    }
+
+    /// Removes a dialog session after closing and returns `(ended, result)`.
+    pub fn finish_dialog_session(&self, dlg_hwnd: u64) -> Option<(bool, isize)> {
+        self.active_dialogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&dlg_hwnd)
+            .map(|s| (s.ended, s.result))
+    }
+
     /// `user32.dll!GetDlgItem` resolving a child control HWND inside dialog or parent `h_dlg`.
     pub fn get_dlg_item(&self, h_dlg: *mut c_void, n_id_dlg_item: i32) -> *mut c_void {
         self.record_call("GetDlgItem", HleCallDisposition::Handled);
@@ -2226,16 +2260,31 @@ impl GodotUser32FinalAMState {
         let mut rect = unsafe { ptr::read_unaligned(lprc) };
         let avail_w = rect[2].saturating_sub(rect[0]).max(0);
         let (max_w, total_h) = measure_draw_text(&text, avail_w, format);
-        self.drawn_texts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(text);
         if (format & DT_CALCRECT) != 0 {
             rect[2] = rect[0].saturating_add(max_w);
             rect[3] = rect[1].saturating_add(total_h);
             // SAFETY: `lprc` validated writable above.
             unsafe { ptr::write_unaligned(lprc, rect) };
+        } else {
+            let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+            let _ = super::gdi_raster::draw_text_in_rect(
+                super::gdi_framebuffer::GdiFramebufferStore::global(),
+                hdc as usize,
+                &text,
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                format,
+                fg,
+                bg,
+                bk_opaque,
+            );
         }
+        self.drawn_texts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text);
         self.set_last_error(0);
         total_h
     }

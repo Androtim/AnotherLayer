@@ -177,6 +177,26 @@ unsafe extern "win64" fn hle_send_message_w_entry341(
     hle_send_message_w(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "win64" fn hle_send_message_a_entry341(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    if al_hle::window::is_in_wndproc_dispatch()
+        && al_hle::window::should_defer_wndproc_lifecycle_message(msg)
+    {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let _ = env
+                .windows
+                .post_message(hwnd as usize as u64, msg, wparam, lparam as u64);
+            return 0;
+        }
+    }
+    let _guard = al_hle::window::WndProcDispatchGuard::enter();
+    hle_send_message_a(hwnd, msg, wparam, lparam)
+}
+
 // ---- Entry #346: Named pipe creation/disconnect tracking for ConnectNamedPipe wait semantics ----
 
 #[allow(clippy::too_many_arguments)]
@@ -1085,9 +1105,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "PostQuitMessage") => hle_post_quit_message as *const () as usize,
         ("user32.dll", "PostMessageA") => hle_post_message_a as *const () as usize,
         ("user32.dll", "PostMessageW") => hle_post_message_w as *const () as usize,
-        ("user32.dll", "SendMessageW" | "SendMessageA") => {
-            hle_send_message_w_entry341 as *const () as usize
-        }
+        ("user32.dll", "SendMessageW") => hle_send_message_w_entry341 as *const () as usize,
+        ("user32.dll", "SendMessageA") => hle_send_message_a_entry341 as *const () as usize,
         ("user32.dll", "GetClientRect") => hle_get_client_rect as *const () as usize,
         ("user32.dll", "GetWindowRect") => hle_get_window_rect as *const () as usize,
         ("user32.dll", "AdjustWindowRect") => hle_adjust_window_rect as *const () as usize,
@@ -1108,7 +1127,8 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("user32.dll", "ScreenToClient") => hle_screen_to_client as *const () as usize,
         ("user32.dll", "SetCursor") => hle_set_cursor as *const () as usize,
         ("user32.dll", "LoadCursorW" | "LoadCursorA") => hle_load_cursor_w as *const () as usize,
-        ("user32.dll", "LoadIconW" | "LoadIconA") => hle_load_icon_w as *const () as usize,
+        ("user32.dll", "LoadIconW") => hle_load_icon_w as *const () as usize,
+        ("user32.dll", "LoadIconA") => hle_load_icon_a as *const () as usize,
         ("user32.dll", "ShowCursor") => hle_show_cursor as *const () as usize,
         ("user32.dll", "MessageBoxW") => hle_message_box_w as *const () as usize,
         ("user32.dll", "MessageBoxA") => hle_message_box_a as *const () as usize,
@@ -4696,6 +4716,10 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("user32.dll", "SetDlgItemTextA"),
     ("user32.dll", "SetDlgItemTextW"),
     ("user32.dll", "GetDlgItemTextA"),
+    ("user32.dll", "GetDlgItemTextW"),
+    ("user32.dll", "LoadStringA"),
+    ("user32.dll", "LoadMenuA"),
+    ("user32.dll", "LoadMenuW"),
     ("user32.dll", "SetDlgItemInt"),
     ("user32.dll", "GetDlgItemInt"),
     ("user32.dll", "SendDlgItemMessageA"),

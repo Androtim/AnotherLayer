@@ -552,6 +552,7 @@ win64_abi_fn!(hle_draw_text_a(
         byte_len = cch_text as usize;
     }
     let text = unsafe { std::slice::from_raw_parts(lpch_text, byte_len) };
+    let text_str = String::from_utf8_lossy(text);
     let lines = text.iter().filter(|&&b| b == b'\n').count() as i32 + 1;
     let height = lines.saturating_mul(DEFAULT_TEXT_LINE_HEIGHT);
     if (format & DT_CALCRECT) != 0 {
@@ -564,6 +565,22 @@ win64_abi_fn!(hle_draw_text_a(
             (*lprc).right = (*lprc).left.saturating_add(max_cols.saturating_mul(8));
             (*lprc).bottom = (*lprc).top.saturating_add(height);
         }
+    } else {
+        let r = unsafe { ptr::read_unaligned(lprc) };
+        let (fg, bg, bk_opaque) = super::godot_batch4::lookup_dc_text_attrs(hdc as usize);
+        let _ = super::gdi_raster::draw_text_in_rect(
+            super::gdi_framebuffer::GdiFramebufferStore::global(),
+            hdc as usize,
+            &text_str,
+            r.left,
+            r.top,
+            r.right,
+            r.bottom,
+            format,
+            fg,
+            bg,
+            bk_opaque,
+        );
     }
     height
 });

@@ -12909,9 +12909,46 @@ unsafe fn create_window_common(
             h_parent as usize as u64,
         );
     if !h_parent.is_null() {
+        let p = h_parent as usize as u64;
         al_hle::win64_os_ext::default_os_ext()
             .godot_user32_batch6
-            .note_window_parent(hwnd, h_parent as usize as u64);
+            .note_window_parent(hwnd, p);
+        // If created as a child of a tracked Win32 dialog, record it so GDI32 paints it!
+        if let Some(rec) = linux_dialogs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&p)
+        {
+            let ctrl_id = h_menu as usize as u32;
+            let cls_name = match &state {
+                Some(s) => s.class_name.clone(),
+                None => String::new(),
+            };
+            let cx = if width > 0 { width } else { eff_w as i32 };
+            let cy = if height > 0 { height } else { eff_h as i32 };
+            rec.controls.push(LinuxDialogControl {
+                id: ctrl_id,
+                hwnd,
+                class_name: cls_name.clone(),
+                default_text: title.clone(),
+                style,
+                x,
+                y,
+                w: cx,
+                h: cy,
+            });
+            al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_final_a_m
+                .register_dialog_item(p, ctrl_id as i32, hwnd);
+            al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .note_window_text(hwnd, &title);
+            if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+                eprintln!(
+                    "[dialog-child] parent=0x{p:x} hwnd=0x{hwnd:x} id={ctrl_id} cls={cls_name:?} text={title:?} ({x},{y} {cx}x{cy}) style=0x{style:08x}"
+                );
+            }
+        }
     }
     al_hle::win64_os_ext::default_os_ext()
         .godot_user32_final_a_m
@@ -13151,7 +13188,11 @@ unsafe extern "win64" fn hle_show_window(hwnd: *mut c_void, cmd_show: i32) -> i3
     i32::from(prev_visible)
 }
 
-unsafe extern "win64" fn hle_update_window(_hwnd: *mut c_void) -> i32 {
+unsafe extern "win64" fn hle_update_window(hwnd: *mut c_void) -> i32 {
+    let h = hwnd as usize as u64;
+    if h != 0 && is_linux_dialog(h) {
+        paint_linux_dialog(h);
+    }
     1
 }
 
@@ -13569,11 +13610,12 @@ unsafe extern "win64" fn hle_post_message_w(
     )
 }
 
-unsafe extern "win64" fn hle_send_message_w(
+unsafe fn send_message_impl(
     hwnd: *mut c_void,
     msg: u32,
     wparam: u64,
     lparam: i64,
+    wide: bool,
 ) -> isize {
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
@@ -13589,10 +13631,124 @@ unsafe extern "win64" fn hle_send_message_w(
     if wndproc != 0 {
         let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
             std::mem::transmute(wndproc);
-        proc_fn(h, msg, wparam, lparam)
-    } else {
-        hle_def_window_proc_w(hwnd, msg, wparam, lparam)
+        return proc_fn(h, msg, wparam, lparam);
     }
+    // Built-in Win32 child control message handling (for dialogs & standard controls).
+    let parent_and_id = linux_control_parent_and_id(h);
+    let read_str = |ptr_raw: usize, is_w: bool| -> String {
+        if ptr_raw < 0x10000 {
+            return String::new();
+        }
+        if is_w {
+            read_wstr(ptr_raw as *const u16).unwrap_or_default()
+        } else {
+            read_cstr(ptr_raw as *const u8).unwrap_or_default()
+        }
+    };
+    match msg {
+        0x000C => {
+            // WM_SETTEXT
+            let text = read_str(lparam as usize, wide);
+            al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .note_window_text(h, &text);
+            if let Some((parent, id)) = parent_and_id {
+                al_hle::win64_os_ext::human_cpp_batch1::set_dlg_item_text_value(
+                    parent as usize,
+                    id as i32,
+                    text,
+                );
+            }
+            return 1;
+        }
+        0x00F0 => {
+            // BM_GETCHECK
+            if let Some((parent, id)) = parent_and_id {
+                return al_hle::win64_os_ext::human_cpp_batch1::query_dlg_check_state(
+                    parent as usize,
+                    id as i32,
+                ) as isize;
+            }
+            return 0;
+        }
+        0x00F1 => {
+            // BM_SETCHECK
+            if let Some((parent, id)) = parent_and_id {
+                al_hle::win64_os_ext::human_cpp_batch1::set_dlg_check_value(
+                    parent as usize,
+                    id as i32,
+                    wparam as u32,
+                );
+            }
+            return 0;
+        }
+        0x0143 | 0x0180 => {
+            // CB_ADDSTRING | LB_ADDSTRING
+            let text = read_str(lparam as usize, wide);
+            if let Some((parent, id)) = parent_and_id {
+                return al_hle::win64_os_ext::human_cpp_batch1::push_dlg_list_item(
+                    parent as usize,
+                    id as i32,
+                    text,
+                ) as isize;
+            }
+            return 0;
+        }
+        0x014E | 0x0186 => {
+            // CB_SETCURSEL | LB_SETCURSEL
+            if let Some((parent, id)) = parent_and_id {
+                al_hle::win64_os_ext::human_cpp_batch1::set_dlg_cur_sel_value(
+                    parent as usize,
+                    id as i32,
+                    wparam as i32,
+                );
+            }
+            return wparam as isize;
+        }
+        0x1100 | 0x1132 => {
+            // TVM_INSERTITEMA (0x1100) / TVM_INSERTITEMW (0x1132)
+            let is_w = msg == 0x1132;
+            let raw = lparam as usize;
+            if raw >= 0x10000 {
+                // On Win64 TVINSERTSTRUCT: hParent(0..8), hInsertAfter(8..16),
+                // TVITEMEX.mask(16..20), pad(20..24), hItem(24..32),
+                // state(32..36), stateMask(36..40), pszText(40..48).
+                let psz_text = ptr::read_unaligned((raw + 40) as *const usize);
+                let text = read_str(psz_text, is_w);
+                if !text.is_empty() {
+                    if let Some((parent, id)) = parent_and_id {
+                        let idx = al_hle::win64_os_ext::human_cpp_batch1::push_dlg_list_item(
+                            parent as usize,
+                            id as i32,
+                            text,
+                        );
+                        return (0x5456_0001usize + idx) as isize;
+                    }
+                }
+            }
+            return 0x5456_0001isize;
+        }
+        _ => {}
+    }
+    hle_def_window_proc_w(hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "win64" fn hle_send_message_w(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    send_message_impl(hwnd, msg, wparam, lparam, true)
+}
+
+unsafe extern "win64" fn hle_send_message_a(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: u64,
+    lparam: i64,
+) -> isize {
+    send_message_impl(hwnd, msg, wparam, lparam, false)
 }
 
 unsafe extern "win64" fn hle_get_client_rect(hwnd: *mut c_void, rect: *mut [i32; 4]) -> i32 {
@@ -13825,8 +13981,541 @@ unsafe extern "win64" fn hle_load_cursor_w(inst: *mut c_void, name: *const u16) 
     al_hle::win64_os_ext::godot_batch3::hle_load_cursor_w(inst, name)
 }
 
-unsafe extern "win64" fn hle_load_icon_w(_inst: *mut c_void, _name: *const u16) -> *mut c_void {
+unsafe extern "win64" fn hle_load_icon_w(inst: *mut c_void, name: *const u16) -> *mut c_void {
+    let raw = name as usize;
+    let res_id = if raw == 0 {
+        None
+    } else if raw <= 0xFFFF {
+        Some(al_loader::resources::ResourceId::Id(raw as u32))
+    } else {
+        read_wstr(name).and_then(|s| {
+            al_hle::win64_os_ext::kernel32_rsrc::parse_resource_str_or_hash_id(&s).ok()
+        })
+    };
+    if let Some(id) = res_id {
+        if let Some(hicon) =
+            al_hle::win64_os_ext::human_cpp_batch1::load_icon_from_rsrc(inst as usize, &id)
+        {
+            return hicon as *mut c_void;
+        }
+    }
     0x0001_0002usize as *mut c_void
+}
+
+unsafe extern "win64" fn hle_load_icon_a(inst: *mut c_void, name: *const u8) -> *mut c_void {
+    let raw = name as usize;
+    let res_id = if raw == 0 {
+        None
+    } else if raw <= 0xFFFF {
+        Some(al_loader::resources::ResourceId::Id(raw as u32))
+    } else {
+        read_cstr(name).and_then(|s| {
+            al_hle::win64_os_ext::kernel32_rsrc::parse_resource_str_or_hash_id(&s).ok()
+        })
+    };
+    if let Some(id) = res_id {
+        if let Some(hicon) =
+            al_hle::win64_os_ext::human_cpp_batch1::load_icon_from_rsrc(inst as usize, &id)
+        {
+            return hicon as *mut c_void;
+        }
+    }
+    0x0001_0002usize as *mut c_void
+}
+
+// =========================================================================
+// Real Win32 RT_DIALOG instantiation, GDI32 painting, and modal message loop
+// =========================================================================
+
+const WM_INITDIALOG: u32 = 0x0110;
+const DLG_BASE_UNIT_X: i32 = 7;
+const DLG_BASE_UNIT_Y: i32 = 14;
+
+#[derive(Clone)]
+struct LinuxDialogControl {
+    id: u32,
+    hwnd: u64,
+    class_name: String,
+    default_text: String,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Clone)]
+struct LinuxDialogRecord {
+    title: String,
+    width: u32,
+    height: u32,
+    hdc: usize,
+    controls: Vec<LinuxDialogControl>,
+}
+
+static LINUX_DIALOGS: OnceLock<Mutex<BTreeMap<u64, LinuxDialogRecord>>> = OnceLock::new();
+
+fn linux_dialogs() -> &'static Mutex<BTreeMap<u64, LinuxDialogRecord>> {
+    LINUX_DIALOGS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn is_linux_dialog(hwnd: u64) -> bool {
+    linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&hwnd)
+}
+
+fn linux_control_parent_and_id(child_hwnd: u64) -> Option<(u64, u32)> {
+    let map = linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (&parent, rec) in map.iter() {
+        for c in &rec.controls {
+            if c.hwnd == child_hwnd {
+                return Some((parent, c.id));
+            }
+        }
+    }
+    None
+}
+
+fn du_x(x: i16) -> i32 {
+    (i32::from(x) * DLG_BASE_UNIT_X) / 4
+}
+
+fn du_y(y: i16) -> i32 {
+    (i32::from(y) * DLG_BASE_UNIT_Y) / 8
+}
+
+fn dialog_or_ord_text(v: &al_loader::resource_decoders::DialogOrOrd) -> String {
+    match v {
+        al_loader::resource_decoders::DialogOrOrd::Name(s) => s.clone(),
+        al_loader::resource_decoders::DialogOrOrd::Ordinal(ord) => format!("#{ord}"),
+        al_loader::resource_decoders::DialogOrOrd::None => String::new(),
+    }
+}
+
+fn dialog_control_class_name(v: &al_loader::resource_decoders::DialogOrOrd) -> String {
+    if let Some(std_cls) = v.standard_control_class() {
+        return std_cls.to_owned();
+    }
+    match v {
+        al_loader::resource_decoders::DialogOrOrd::Name(s) => s.clone(),
+        al_loader::resource_decoders::DialogOrOrd::Ordinal(ord) => format!("#{ord}"),
+        al_loader::resource_decoders::DialogOrOrd::None => "Static".to_owned(),
+    }
+}
+
+fn paint_linux_dialog(dlg_hwnd: u64) {
+    let record = linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&dlg_hwnd)
+        .cloned();
+    let Some(rec) = record else {
+        return;
+    };
+    let live_title = al_hle::win64_os_ext::default_os_ext()
+        .godot_user32_batch6
+        .window_title(dlg_hwnd)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(rec.title);
+    let d_usize = dlg_hwnd as usize;
+    let paint_controls: Vec<al_hle::win64_os_ext::gdi_raster::DialogPaintControl> = rec
+        .controls
+        .iter()
+        .map(|c| {
+            let kind = al_hle::win64_os_ext::gdi_raster::DialogControlKind::classify(
+                &c.class_name,
+                c.style,
+            );
+            let text = match kind {
+                al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListBox
+                | al_hle::win64_os_ext::gdi_raster::DialogControlKind::TreeView
+                | al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListView => {
+                    let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                        d_usize,
+                        c.id as i32,
+                    );
+                    if !items.is_empty() {
+                        items.join("\n")
+                    } else {
+                        al_hle::win64_os_ext::human_cpp_batch1::query_dlg_item_text(
+                            d_usize,
+                            c.id as i32,
+                        )
+                        .or_else(|| {
+                            al_hle::win64_os_ext::default_os_ext()
+                                .godot_user32_batch6
+                                .window_title(c.hwnd)
+                        })
+                        .unwrap_or_else(|| c.default_text.clone())
+                    }
+                }
+                al_hle::win64_os_ext::gdi_raster::DialogControlKind::ComboBox => {
+                    let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                        d_usize,
+                        c.id as i32,
+                    );
+                    let sel = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_cur_sel(
+                        d_usize,
+                        c.id as i32,
+                    );
+                    if let Some(item) = (sel >= 0).then(|| items.get(sel as usize)).flatten() {
+                        item.clone()
+                    } else {
+                        al_hle::win64_os_ext::human_cpp_batch1::query_dlg_item_text(
+                            d_usize,
+                            c.id as i32,
+                        )
+                        .unwrap_or_else(|| c.default_text.clone())
+                    }
+                }
+                _ => al_hle::win64_os_ext::human_cpp_batch1::query_dlg_item_text(
+                    d_usize,
+                    c.id as i32,
+                )
+                .or_else(|| {
+                    al_hle::win64_os_ext::default_os_ext()
+                        .godot_user32_batch6
+                        .window_title(c.hwnd)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| c.default_text.clone()),
+            };
+            let checked =
+                al_hle::win64_os_ext::human_cpp_batch1::query_dlg_check_state(d_usize, c.id as i32)
+                    != 0;
+            // Respect live ShowWindow(SW_HIDE/SW_SHOW) state when tracked, otherwise WS_VISIBLE.
+            let visible = LinuxExecEnv::get_env()
+                .and_then(|env| env.windows.window_state(c.hwnd))
+                .map_or((c.style & 0x1000_0000) != 0, |s| s.visible);
+            let multiline = (c.style & 0x0000_0004) != 0; // ES_MULTILINE
+            al_hle::win64_os_ext::gdi_raster::DialogPaintControl {
+                id: c.id,
+                kind,
+                text,
+                x: c.x,
+                y: c.y,
+                w: c.w,
+                h: c.h,
+                checked,
+                visible,
+                multiline,
+            }
+        })
+        .collect();
+
+    let store = al_hle::win64_os_ext::gdi_framebuffer::GdiFramebufferStore::global();
+    al_hle::win64_os_ext::gdi_raster::render_win32_dialog_surface(
+        store,
+        rec.hdc,
+        &live_title,
+        rec.width,
+        rec.height,
+        &paint_controls,
+    );
+    al_hle::win64_os_ext::gdi_framebuffer::present_and_capture_hdc(rec.hdc);
+}
+
+fn linux_create_dialog_param(
+    h_instance: usize,
+    res_name: al_loader::resources::ResourceId,
+    h_wnd_parent: usize,
+    dlg_proc: usize,
+    init_param: isize,
+    wide: bool,
+) -> usize {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return 0;
+    };
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    let Some(tpl) = os_ext
+        .kernel32_rsrc
+        .load_dialog_template(h_instance, &res_name)
+    else {
+        set_last_error(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+        return 0;
+    };
+
+    let client_w = (du_x(tpl.cx).max(160)) as u32;
+    let client_h = (du_y(tpl.cy).max(100)) as u32;
+    let dlg_title = if tpl.title.is_empty() {
+        "Dialog".to_owned()
+    } else {
+        tpl.title.clone()
+    };
+    let desc = CreateWindowDesc {
+        ex_style: tpl.ex_style,
+        class_name: "#32770".to_owned(),
+        title: dlg_title.clone(),
+        style: tpl.style | 0x1000_0000,
+        x: du_x(tpl.x).max(0),
+        y: du_y(tpl.y).max(0),
+        width: client_w as i32,
+        height: client_h as i32,
+    };
+    let Ok(dlg_hwnd) = env
+        .windows
+        .create_window_for_class(wide, wide, desc, &env.recorder)
+    else {
+        return 0;
+    };
+
+    env.hwnd_procs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dlg_hwnd, dlg_proc);
+    env.tracked_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dlg_hwnd);
+    register_linux_virtual_hwnd(dlg_hwnd, &dlg_title, client_w, client_h, env.live_gpu);
+    os_ext
+        .godot_user32_batch6
+        .note_window_text(dlg_hwnd, &dlg_title);
+    os_ext.godot_user32_final_a_m.note_window_created(
+        dlg_hwnd,
+        h_wnd_parent as u64,
+        0,
+        tpl.style | 0x1000_0000,
+    );
+    os_ext
+        .godot_user32_final_a_m
+        .begin_dialog_session(dlg_hwnd, h_wnd_parent as u64);
+
+    let hdc = os_ext.godot_user32_final_n_z.acquire_window_dc(dlg_hwnd) as usize;
+    al_hle::win64_os_ext::wgl_linux_bridge::register_dc_hwnd(hdc, dlg_hwnd);
+
+    let mut controls = Vec::with_capacity(tpl.items.len());
+    let mut first_focus_hwnd = 0u64;
+    for item in &tpl.items {
+        let cls = dialog_control_class_name(&item.window_class);
+        let text = dialog_or_ord_text(&item.title);
+        let cx = du_x(item.cx).max(4);
+        let cy = du_y(item.cy).max(4);
+        let c_desc = CreateWindowDesc {
+            ex_style: item.ex_style,
+            class_name: cls.clone(),
+            title: text.clone(),
+            style: item.style,
+            x: du_x(item.x),
+            y: du_y(item.y),
+            width: cx,
+            height: cy,
+        };
+        let Ok(child_hwnd) = env
+            .windows
+            .create_window_for_class(wide, wide, c_desc, &env.recorder)
+        else {
+            continue;
+        };
+        if first_focus_hwnd == 0 && (item.style & 0x0001_0000) != 0 {
+            first_focus_hwnd = child_hwnd;
+        }
+        os_ext
+            .godot_user32_batch6
+            .note_window_text(child_hwnd, &text);
+        os_ext
+            .godot_user32_batch6
+            .note_window_parent(child_hwnd, dlg_hwnd);
+        os_ext.godot_user32_final_a_m.note_window_created(
+            child_hwnd,
+            dlg_hwnd,
+            item.id as u64,
+            item.style,
+        );
+        os_ext
+            .godot_user32_final_a_m
+            .register_dialog_item(dlg_hwnd, item.id as i32, child_hwnd);
+        os_ext
+            .godot_batch3
+            .note_window_pos(child_hwnd, du_x(item.x), du_y(item.y), cx, cy, 0);
+        controls.push(LinuxDialogControl {
+            id: item.id,
+            hwnd: child_hwnd,
+            class_name: cls,
+            default_text: text,
+            style: item.style,
+            x: du_x(item.x),
+            y: du_y(item.y),
+            w: cx,
+            h: cy,
+        });
+    }
+
+    linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            dlg_hwnd,
+            LinuxDialogRecord {
+                title: dlg_title.clone(),
+                width: client_w,
+                height: client_h,
+                hdc,
+                controls,
+            },
+        );
+
+    if al_hle::win64_os_ext::gdi_framebuffer::gdi_trace_enabled() {
+        eprintln!(
+            "[dialog] created hwnd=0x{dlg_hwnd:x} res={res_name} title={dlg_title:?} {client_w}x{client_h} controls={}",
+            tpl.items.len()
+        );
+    }
+
+    if dlg_proc >= 0x10000 {
+        let proc_fn: unsafe extern "win64" fn(u64, u32, u64, i64) -> isize =
+            unsafe { std::mem::transmute(dlg_proc) };
+        let _ = unsafe { proc_fn(dlg_hwnd, WM_INITDIALOG, first_focus_hwnd, init_param as i64) };
+    }
+
+    // Paint and present initial dialog surface with live WM_INITDIALOG updates.
+    paint_linux_dialog(dlg_hwnd);
+    env.dirty_paint_hwnds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dlg_hwnd);
+
+    set_last_error(0);
+    dlg_hwnd as usize
+}
+
+fn linux_dialog_box_param(
+    h_instance: usize,
+    res_name: al_loader::resources::ResourceId,
+    h_wnd_parent: usize,
+    dlg_proc: usize,
+    init_param: isize,
+    wide: bool,
+) -> isize {
+    let dlg_hwnd_usize = linux_create_dialog_param(
+        h_instance,
+        res_name,
+        h_wnd_parent,
+        dlg_proc,
+        init_param,
+        wide,
+    );
+    if dlg_hwnd_usize == 0 {
+        return -1;
+    }
+    let dlg_hwnd = dlg_hwnd_usize as u64;
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    let max_iters: usize = std::env::var("AL_DIALOG_MAX_ITERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .or_else(|| {
+            std::env::var("AL_MAX_FRAMES")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.max(1).saturating_mul(2))
+        })
+        .unwrap_or(60);
+
+    let mut msg = Win64Msg {
+        hwnd: 0,
+        message: 0,
+        _pad0: 0,
+        w_param: 0,
+        l_param: 0,
+        time: 0,
+        pt_x: 0,
+        pt_y: 0,
+        _pad1: 0,
+    };
+
+    let mut iter = 0usize;
+    while iter < max_iters {
+        iter += 1;
+        if os_ext
+            .godot_user32_final_a_m
+            .poll_dialog_ended(dlg_hwnd)
+            .is_some()
+        {
+            break;
+        }
+        if let Some(env) = LinuxExecEnv::get_env() {
+            if env.guest_exited.load(Ordering::Acquire) || !env.windows.is_live_window(dlg_hwnd) {
+                break;
+            }
+        }
+        let has_msg =
+            unsafe { peek_message(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE, wide, true) };
+        if has_msg != 0 {
+            if msg.message == WM_QUIT {
+                POSTED_QUIT.with(|c| c.set(Some(msg.w_param)));
+                break;
+            }
+            if msg.message == WM_PAINT && msg.hwnd == dlg_hwnd {
+                paint_linux_dialog(dlg_hwnd);
+                if let Some(env) = LinuxExecEnv::get_env() {
+                    env.dirty_paint_hwnds
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&dlg_hwnd);
+                }
+            }
+            let _ = unsafe { dispatch_message(&msg, wide) };
+        } else {
+            paint_linux_dialog(dlg_hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    let final_res = os_ext
+        .godot_user32_final_a_m
+        .finish_dialog_session(dlg_hwnd)
+        .map_or(0, |(ended, res)| if ended { res } else { 0 });
+
+    // Clean up dialog + child controls.
+    if let Some(rec) = linux_dialogs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&dlg_hwnd)
+    {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            for ctrl in &rec.controls {
+                let _ = env.windows.destroy_window(ctrl.hwnd, &env.recorder);
+            }
+            let _ = env.windows.destroy_window(dlg_hwnd, &env.recorder);
+            env.dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&dlg_hwnd);
+            env.hwnd_procs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&dlg_hwnd);
+        }
+        let _ = os_ext
+            .godot_user32_final_n_z
+            .release_window_dc(rec.hdc as *mut c_void);
+    }
+    al_hle::win64_os_ext::human_cpp_batch1::clear_dlg_state(dlg_hwnd_usize);
+    os_ext
+        .godot_user32_final_a_m
+        .note_window_destroyed(dlg_hwnd);
+    final_res
+}
+
+const LINUX_DIALOG_RUNTIME_HOOKS: al_hle::win64_os_ext::human_cpp_batch1::DialogRuntimeHooks =
+    al_hle::win64_os_ext::human_cpp_batch1::DialogRuntimeHooks {
+        create_dialog_param: linux_create_dialog_param,
+        dialog_box_param: linux_dialog_box_param,
+    };
+
+struct LinuxDialogHooksGuard;
+impl Drop for LinuxDialogHooksGuard {
+    fn drop(&mut self) {
+        al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(None);
+        linux_dialogs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 unsafe extern "win64" fn hle_show_cursor(show: i32) -> i32 {
@@ -21320,6 +22009,10 @@ pub(super) fn run_native_linux64(
     let _cli_batch7_hooks_guard = LinuxCliBatch7HooksGuard;
     al_hle::win64_os_ext::cli_batch8_ext::set_runtime_hooks(Some(&LINUX_CLI_BATCH8_HOOKS));
     let _cli_batch8_hooks_guard = LinuxCliBatch8HooksGuard;
+    al_hle::win64_os_ext::human_cpp_batch1::set_dialog_runtime_hooks(Some(
+        LINUX_DIALOG_RUNTIME_HOOKS,
+    ));
+    let _dialog_hooks_guard = LinuxDialogHooksGuard;
     let _kuser_shared_guard = map_kuser_shared_data();
     let _extended_peb_guard = unsafe { install_extended_peb_params(&peb, &env) };
     let _signal_bridge = GuestSignalBridge::install()?;

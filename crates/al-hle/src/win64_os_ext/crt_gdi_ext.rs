@@ -1634,6 +1634,22 @@ crt_abi_fn!(pub hle_gdi32_bit_blt(
         (dst, src)
     };
     let Some(src_id) = src_bmp_id else {
+        // Fallback: if the guest drew onto `hdc_src` via GDI raster ops without
+        // selecting a DIB bitmap, copy from the software framebuffer surface directly.
+        if dst_bmp_id.is_none()
+            && super::gdi_framebuffer::GdiFramebufferStore::global().blit_hdc_to_hdc(
+                hdc_dest as usize,
+                x,
+                y,
+                cx,
+                cy,
+                hdc_src as usize,
+                x1,
+                y1,
+            )
+        {
+            super::gdi_framebuffer::present_and_capture_hdc(hdc_dest as usize);
+        }
         return 1;
     };
     let Some(dst_id) = dst_bmp_id else {
