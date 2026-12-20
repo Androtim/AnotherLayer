@@ -7097,6 +7097,20 @@ impl<'a> Lowerer<'a> {
                             mask: None,
                         })
                     }
+                    LValue::Regs {
+                        ty: Ty::Vec(elem, n),
+                        regs,
+                        mask: None,
+                    } => {
+                        let i = eval_const_i64(idx_expr)
+                            .unwrap_or(0)
+                            .clamp(0, i64::from(n) - 1) as u8;
+                        Ok(LValue::Regs {
+                            ty: Ty::Scalar(elem),
+                            regs,
+                            mask: Some(vec![i]),
+                        })
+                    }
                     LValue::StructBuf {
                         is_uav,
                         is_tgsm,

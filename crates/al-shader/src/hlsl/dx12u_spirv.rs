@@ -26,6 +26,8 @@ const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_IMAGE_1D: u32 = 44;
+const CAP_SAMPLED_BUFFER: u32 = 46;
+const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
@@ -121,6 +123,7 @@ const BUILTIN_RAY_GEOMETRY_INDEX_KHR: u32 = 5352;
 const DIM_1D: u32 = 0;
 const DIM_2D: u32 = 1;
 const DIM_3D: u32 = 2;
+const DIM_BUFFER: u32 = 5;
 const IMAGE_FORMAT_UNKNOWN: u32 = 0;
 const IMAGE_FORMAT_RGBA32F: u32 = 1;
 const IMAGE_FORMAT_RGBA32I: u32 = 17;
@@ -891,6 +894,11 @@ enum ResourceBindingInfo {
         arrayed: u32,
         coord_comps: u8,
     },
+    TypedBuf {
+        var_id: u32,
+        elem_ty: Ty,
+        rw: bool,
+    },
     Sampler {
         var_id: u32,
     },
@@ -940,6 +948,15 @@ enum LValue {
         dim: u32,
         arrayed: u32,
         coord_id: u32,
+        mask: Option<Vec<u8>>,
+    },
+    MatRow {
+        ptr_id: u32,
+        sc: u32,
+        elem: ScalarTy,
+        rows: u8,
+        cols: u8,
+        row_id: u32,
         mask: Option<Vec<u8>>,
     },
 }
@@ -1008,6 +1025,7 @@ struct Compiler<'a> {
     fn_body: Vec<u32>,
     terminated: bool,
     scopes: Vec<BTreeMap<String, LocalVar>>,
+    res_alias_scopes: Vec<BTreeMap<String, ResourceBindingInfo>>,
     loop_stack: Vec<LoopCtx>,
     switch_break_stack: Vec<u32>,
     inline_ret_slot: Option<(u32, Ty, u32)>, // (ptr, ty, merge_label)
@@ -1309,6 +1327,201 @@ fn collect_counter_used_buffers(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
+type DirectCall = (String, Vec<Option<String>>);
+
+fn collect_direct_calls(stmts: &[Stmt], out: &mut Vec<DirectCall>) {
+    fn walk_expr(e: &Expr, out: &mut Vec<DirectCall>) {
+        match &e.kind {
+            ExprKind::Call(name, args) => {
+                let arg_idents = args
+                    .iter()
+                    .map(|a| {
+                        if let ExprKind::Ident(id) = &a.kind {
+                            Some(id.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                out.push((name.clone(), arg_idents));
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::MethodCall(recv, _, args)
+            | ExprKind::TemplatedMethodCall(recv, _, _, args) => {
+                walk_expr(recv, out);
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::Construct(_, args) | ExprKind::InitList(args) | ExprKind::Comma(args) => {
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            ExprKind::Cast(_, x) | ExprKind::Member(x, _) | ExprKind::Unary(_, x) => {
+                walk_expr(x, out);
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(_, a, b) => {
+                walk_expr(a, out);
+                walk_expr(b, out);
+            }
+            ExprKind::Ternary(c, t, f) => {
+                walk_expr(c, out);
+                walk_expr(t, out);
+                walk_expr(f, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(s: &Stmt, out: &mut Vec<DirectCall>) {
+        match s {
+            Stmt::Block(v) => {
+                for st in v {
+                    walk_stmt(st, out);
+                }
+            }
+            Stmt::VarDecl { items, .. } => {
+                for i in items {
+                    if let Some(init) = &i.init {
+                        walk_expr(init, out);
+                    }
+                }
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => walk_expr(e, out),
+            Stmt::If {
+                cond,
+                then_br,
+                else_br,
+                ..
+            } => {
+                walk_expr(cond, out);
+                walk_stmt(then_br, out);
+                if let Some(eb) = else_br {
+                    walk_stmt(eb, out);
+                }
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+                ..
+            } => {
+                match init {
+                    ForInit::VarDecl { items, .. } => {
+                        for i in items {
+                            if let Some(e) = &i.init {
+                                walk_expr(e, out);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => walk_expr(e, out),
+                    ForInit::Empty => {}
+                }
+                if let Some(c) = cond {
+                    walk_expr(c, out);
+                }
+                if let Some(st) = step {
+                    walk_expr(st, out);
+                }
+                walk_stmt(body, out);
+            }
+            Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
+                walk_expr(cond, out);
+                walk_stmt(body, out);
+            }
+            Stmt::Switch { expr, cases, .. } => {
+                walk_expr(expr, out);
+                for (_, stmts) in cases {
+                    for st in stmts {
+                        walk_stmt(st, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        walk_stmt(s, out);
+    }
+}
+
+fn propagate_counter_used_buffers(
+    entry_body: &[Stmt],
+    functions: &BTreeMap<String, FunctionDecl>,
+    counter_used_bufs: &mut BTreeSet<String>,
+) {
+    let mut fn_counter_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut fn_calls: BTreeMap<String, Vec<DirectCall>> = BTreeMap::new();
+    let mut fn_param_idx: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+
+    for (fname, fdecl) in functions {
+        let mut pmap = BTreeMap::new();
+        for (i, p) in fdecl.params.iter().enumerate() {
+            pmap.insert(p.name.clone(), i);
+        }
+        let mut used = BTreeSet::new();
+        collect_counter_used_buffers(&fdecl.body, &mut used);
+        let mut pset = BTreeSet::new();
+        for name in used {
+            if let Some(&idx) = pmap.get(&name) {
+                pset.insert(idx);
+            } else {
+                counter_used_bufs.insert(name);
+            }
+        }
+        let mut calls = Vec::new();
+        collect_direct_calls(&fdecl.body, &mut calls);
+        fn_counter_params.insert(fname.clone(), pset);
+        fn_calls.insert(fname.clone(), calls);
+        fn_param_idx.insert(fname.clone(), pmap);
+    }
+
+    let mut entry_calls = Vec::new();
+    collect_direct_calls(entry_body, &mut entry_calls);
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (fname, calls) in &fn_calls {
+            let pmap = &fn_param_idx[fname];
+            for (callee, args) in calls {
+                let Some(callee_params) = fn_counter_params.get(callee).cloned() else {
+                    continue;
+                };
+                for idx in callee_params {
+                    if let Some(Some(arg_name)) = args.get(idx) {
+                        if let Some(&caller_idx) = pmap.get(arg_name) {
+                            if fn_counter_params
+                                .entry(fname.clone())
+                                .or_default()
+                                .insert(caller_idx)
+                            {
+                                changed = true;
+                            }
+                        } else if counter_used_bufs.insert(arg_name.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (callee, args) in &entry_calls {
+        let Some(callee_params) = fn_counter_params.get(callee) else {
+            continue;
+        };
+        for &idx in callee_params {
+            if let Some(Some(arg_name)) = args.get(idx) {
+                counter_used_bufs.insert(arg_name.clone());
+            }
+        }
+    }
+}
+
 fn vec_elem_ty(ty: &Ty) -> Option<(ScalarTy, u8)> {
     match ty {
         Ty::Scalar(s) => Some((*s, 1)),
@@ -1548,6 +1761,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         fn_body: Vec::new(),
         terminated: false,
         scopes: vec![BTreeMap::new()],
+        res_alias_scopes: Vec::new(),
         loop_stack: Vec::new(),
         switch_break_stack: Vec::new(),
         inline_ret_slot: None,
@@ -1557,9 +1771,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
     // Emit declared cbuffers and resources.
     let mut counter_used_bufs: BTreeSet<String> = BTreeSet::new();
     collect_counter_used_buffers(&entry.body, &mut counter_used_bufs);
-    for f in c.functions.values() {
-        collect_counter_used_buffers(&f.body, &mut counter_used_bufs);
-    }
+    propagate_counter_used_buffers(&entry.body, &c.functions, &mut counter_used_bufs);
     c.emit_cbuffers(&cbuffers)?;
     c.emit_resources(&res_decls, &counter_used_bufs)?;
 
@@ -2070,6 +2282,65 @@ impl<'a> Compiler<'a> {
                     );
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::StorageImage,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::Buffer(elem) => {
+                    self.spv.caps.insert(CAP_SAMPLED_BUFFER);
+                    let (slot, space) = alloc_slot(&mut used_t, &r.register);
+                    let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let st = self.scalar_spv(sk);
+                    let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let spv_bind = spirv_binding_for_srv(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::TypedBuf {
+                            var_id,
+                            elem_ty: (**elem).clone(),
+                            rw: false,
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::TexelBufferSrv,
+                        register: slot,
+                        space,
+                        spirv_binding: spv_bind,
+                        vec4_count_or_stride: 0,
+                    });
+                }
+                Ty::RwBuffer(elem) => {
+                    self.spv.caps.insert(CAP_IMAGE_BUFFER);
+                    let (slot, space) = alloc_slot(&mut used_u, &r.register);
+                    let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
+                    let fmt = match sk {
+                        ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                        ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                        _ => IMAGE_FORMAT_RGBA32F,
+                    };
+                    let st = self.scalar_spv(sk);
+                    let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 2, fmt);
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let spv_bind = spirv_binding_for_uav(slot);
+                    self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
+                    self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
+                    self.interface_vars.insert(var_id);
+                    self.resources.insert(
+                        r.name.clone(),
+                        ResourceBindingInfo::TypedBuf {
+                            var_id,
+                            elem_ty: (**elem).clone(),
+                            rw: true,
+                        },
+                    );
+                    self.bindings.push(DxbcSpirvBinding {
+                        kind: DxbcBindingKind::TexelBufferUav,
                         register: slot,
                         space,
                         spirv_binding: spv_bind,
@@ -3014,6 +3285,19 @@ impl<'a> Compiler<'a> {
         None
     }
 
+    fn lookup_resource(&self, name: &str) -> Option<ResourceBindingInfo> {
+        for scope in self.res_alias_scopes.iter().rev() {
+            if let Some(r) = scope.get(name) {
+                return Some(r.clone());
+            }
+        }
+        self.resources.get(name).cloned()
+    }
+
+    fn has_resource(&self, name: &str) -> bool {
+        self.lookup_resource(name).is_some()
+    }
+
     fn coerce_scalar(&mut self, v: Val, target: ScalarTy) -> Result<Val, HlslCompileError> {
         let Some((src, n)) = vec_elem_ty(&v.ty) else {
             return Ok(v);
@@ -3723,6 +4007,95 @@ impl<'a> Compiler<'a> {
                     ty: target_ty.clone(),
                 })
             }
+            Ty::Mat {
+                elem, rows, cols, ..
+            } => {
+                let mut scalar_ids = Vec::with_capacity((*rows as usize) * (*cols as usize));
+                let es = self.scalar_spv(*elem);
+                for expr in elems {
+                    let v = self.emit_expr(expr)?;
+                    if let Ty::Mat {
+                        elem: me,
+                        rows: mr,
+                        cols: mc,
+                        ..
+                    } = v.ty.clone()
+                    {
+                        let col_spv = self.spv_type(&Ty::Vec(me, mr), false)?;
+                        let me_spv = self.scalar_spv(me);
+                        for r in 0..mr {
+                            for c in 0..mc {
+                                let col_id = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[col_spv, col_id, v.id, c as u32],
+                                );
+                                let sc_id = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[me_spv, sc_id, col_id, r as u32],
+                                );
+                                let cv = self.coerce_scalar(
+                                    Val {
+                                        id: sc_id,
+                                        ty: Ty::Scalar(me),
+                                    },
+                                    *elem,
+                                )?;
+                                scalar_ids.push(cv.id);
+                            }
+                        }
+                    } else if let Some((_, vn)) = vec_elem_ty(&v.ty) {
+                        let cv = self.coerce_scalar(v, *elem)?;
+                        if vn == 1 {
+                            scalar_ids.push(cv.id);
+                        } else {
+                            for k in 0..vn {
+                                let cid = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[es, cid, cv.id, k as u32],
+                                );
+                                scalar_ids.push(cid);
+                            }
+                        }
+                    }
+                }
+                let total = (*rows as usize) * (*cols as usize);
+                if scalar_ids.len() == 1 && total > 1 {
+                    let only = scalar_ids[0];
+                    scalar_ids.resize(total, only);
+                }
+                let zero = self.scalar_zero(*elem);
+                while scalar_ids.len() < total {
+                    scalar_ids.push(zero);
+                }
+                let col_spv = self.spv_type(&Ty::Vec(*elem, *rows), false)?;
+                let mat_spv = self.spv_type(target_ty, false)?;
+                let mat_id = self.spv.alloc();
+                let mut mat_ops = Vec::with_capacity((*cols as usize) + 2);
+                mat_ops.push(mat_spv);
+                mat_ops.push(mat_id);
+                for c in 0..(*cols as usize) {
+                    let col_id = self.spv.alloc();
+                    let mut col_ops = Vec::with_capacity((*rows as usize) + 2);
+                    col_ops.push(col_spv);
+                    col_ops.push(col_id);
+                    for r in 0..(*rows as usize) {
+                        col_ops.push(scalar_ids[r * (*cols as usize) + c]);
+                    }
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &col_ops);
+                    mat_ops.push(col_id);
+                }
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &mat_ops);
+                Ok(Val {
+                    id: mat_id,
+                    ty: target_ty.clone(),
+                })
+            }
             Ty::Vec(s, n) => {
                 let mut scalar_ids = Vec::with_capacity(*n as usize);
                 for expr in elems {
@@ -3827,29 +4200,48 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index(base, idx_expr) => {
                 if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(ResourceBindingInfo::RwTexture {
-                        var_id,
-                        elem_ty,
-                        dim,
-                        arrayed,
-                        coord_comps,
-                    }) = self.resources.get(rname).cloned()
-                    {
-                        let cv = self.emit_expr(idx_expr)?;
-                        let coord_ty = if coord_comps == 1 {
-                            Ty::Scalar(ScalarTy::Int)
-                        } else {
-                            Ty::Vec(ScalarTy::Int, coord_comps)
-                        };
-                        let ci = self.coerce_val(cv, &coord_ty, idx_expr.span)?;
-                        return Ok(LValue::ImageElem {
-                            img_var: var_id,
+                    match self.lookup_resource(rname) {
+                        Some(ResourceBindingInfo::RwTexture {
+                            var_id,
                             elem_ty,
                             dim,
                             arrayed,
-                            coord_id: ci.id,
-                            mask: None,
-                        });
+                            coord_comps,
+                        }) => {
+                            let cv = self.emit_expr(idx_expr)?;
+                            let coord_ty = if coord_comps == 1 {
+                                Ty::Scalar(ScalarTy::Int)
+                            } else {
+                                Ty::Vec(ScalarTy::Int, coord_comps)
+                            };
+                            let ci = self.coerce_val(cv, &coord_ty, idx_expr.span)?;
+                            return Ok(LValue::ImageElem {
+                                img_var: var_id,
+                                elem_ty,
+                                dim,
+                                arrayed,
+                                coord_id: ci.id,
+                                mask: None,
+                            });
+                        }
+                        Some(ResourceBindingInfo::TypedBuf {
+                            var_id,
+                            elem_ty,
+                            rw: true,
+                        }) => {
+                            let cv = self.emit_expr(idx_expr)?;
+                            let ci =
+                                self.coerce_val(cv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
+                            return Ok(LValue::ImageElem {
+                                img_var: var_id,
+                                elem_ty,
+                                dim: DIM_BUFFER,
+                                arrayed: 0,
+                                coord_id: ci.id,
+                                mask: None,
+                            });
+                        }
+                        _ => {}
                     }
                 }
                 let idx_v = self.emit_expr(idx_expr)?;
@@ -3857,7 +4249,7 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(rname) = &base.kind {
                     if let Some(ResourceBindingInfo::StructuredBuf {
                         var_id, elem_ty, ..
-                    }) = self.resources.get(rname).cloned()
+                    }) = self.lookup_resource(rname)
                     {
                         let zero = self.spv.const_u32(0);
                         let et = self.spv_type(&elem_ty, true)?;
@@ -3914,22 +4306,17 @@ impl<'a> Compiler<'a> {
                                 sc,
                             })
                         }
-                        Ty::Mat { elem, rows, .. } => {
-                            let col_ty = Ty::Vec(elem, rows);
-                            let ct = self.spv_type(&col_ty, false)?;
-                            let ptr_ty = self.spv.t_ptr(sc, ct);
-                            let ac = self.spv.alloc();
-                            push_inst(
-                                &mut self.fn_body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_ty, ac, id, idx_u.id],
-                            );
-                            Ok(LValue::Ptr {
-                                id: ac,
-                                ty: col_ty,
-                                sc,
-                            })
-                        }
+                        Ty::Mat {
+                            elem, rows, cols, ..
+                        } => Ok(LValue::MatRow {
+                            ptr_id: id,
+                            sc,
+                            elem,
+                            rows,
+                            cols,
+                            row_id: idx_u.id,
+                            mask: None,
+                        }),
                         other => Err(err(
                             self.source_name,
                             e.span,
@@ -3937,6 +4324,28 @@ impl<'a> Compiler<'a> {
                             format!("cannot index type `{other:?}`"),
                         )),
                     },
+                    LValue::MatRow {
+                        ptr_id,
+                        sc,
+                        elem,
+                        row_id,
+                        mask: None,
+                        ..
+                    } => {
+                        let es = self.scalar_spv(elem);
+                        let ptr_ty = self.spv.t_ptr(sc, es);
+                        let ac = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_ty, ac, ptr_id, idx_u.id, row_id],
+                        );
+                        Ok(LValue::Ptr {
+                            id: ac,
+                            ty: Ty::Scalar(elem),
+                            sc,
+                        })
+                    }
                     other => Err(err(
                         self.source_name,
                         e.span,
@@ -3949,7 +4358,7 @@ impl<'a> Compiler<'a> {
                 // Handle cbuffer name.field syntax.
                 if let ExprKind::Ident(bname) = &base.kind {
                     if let Some(ResourceBindingInfo::CBuffer { var_id, fields }) =
-                        self.resources.get(bname).cloned()
+                        self.lookup_resource(bname)
                     {
                         if let Some((_, ty, midx)) = fields.iter().find(|(n, _, _)| n == field) {
                             let m_id = self.spv.const_u32(*midx);
@@ -4066,6 +4475,33 @@ impl<'a> Compiler<'a> {
                             dim,
                             arrayed,
                             coord_id,
+                            mask: Some(comps),
+                        })
+                    }
+                    LValue::MatRow {
+                        ptr_id,
+                        sc,
+                        elem,
+                        rows,
+                        cols,
+                        row_id,
+                        mask: None,
+                    } => {
+                        let comps = parse_swizzle(field, cols).ok_or_else(|| {
+                            err(
+                                self.source_name,
+                                e.span,
+                                "X3018",
+                                format!("invalid write swizzle `.{field}` on matrix row"),
+                            )
+                        })?;
+                        Ok(LValue::MatRow {
+                            ptr_id,
+                            sc,
+                            elem,
+                            rows,
+                            cols,
+                            row_id,
                             mask: Some(comps),
                         })
                     }
@@ -4240,6 +4676,55 @@ impl<'a> Compiler<'a> {
                     self.coerce_val(Val { id: out, ty: v4_ty }, elem_ty, Span::new(1, 1))?;
                 if let Some(comps) = mask {
                     self.apply_swizzle(base_val, sk, comps)
+                } else {
+                    Ok(base_val)
+                }
+            }
+            LValue::MatRow {
+                ptr_id,
+                sc,
+                elem,
+                cols,
+                row_id,
+                mask,
+                ..
+            } => {
+                let es = self.scalar_spv(*elem);
+                let ptr_ty = self.spv.t_ptr(*sc, es);
+                let mut col_vals = Vec::with_capacity(*cols as usize);
+                for c in 0..(*cols as u32) {
+                    let c_id = self.spv.const_u32(c);
+                    let ac = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_ty, ac, *ptr_id, c_id, *row_id],
+                    );
+                    let ev = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_LOAD, &[es, ev, ac]);
+                    col_vals.push(ev);
+                }
+                let base_val = if *cols == 1 {
+                    Val {
+                        id: col_vals[0],
+                        ty: Ty::Scalar(*elem),
+                    }
+                } else {
+                    let row_ty = Ty::Vec(*elem, *cols);
+                    let vt = self.spv_type(&row_ty, false)?;
+                    let row_val = self.spv.alloc();
+                    let mut ops = Vec::with_capacity(col_vals.len() + 2);
+                    ops.push(vt);
+                    ops.push(row_val);
+                    ops.extend_from_slice(&col_vals);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Val {
+                        id: row_val,
+                        ty: row_ty,
+                    }
+                };
+                if let Some(comps) = mask {
+                    self.apply_swizzle(base_val, *elem, comps)
                 } else {
                     Ok(base_val)
                 }
@@ -4577,6 +5062,46 @@ impl<'a> Compiler<'a> {
                 );
                 Ok(())
             }
+            LValue::MatRow {
+                ptr_id,
+                sc,
+                elem,
+                cols,
+                row_id,
+                mask,
+                ..
+            } => {
+                let target_cols: Vec<u8> = match mask {
+                    Some(m) => m.clone(),
+                    None => (0..*cols).collect(),
+                };
+                let target_ty = make_vec_ty(*elem, target_cols.len() as u8);
+                let rhs = self.coerce_val(val, &target_ty, span)?;
+                let es = self.scalar_spv(*elem);
+                let ptr_ty = self.spv.t_ptr(*sc, es);
+                for (si, &c) in target_cols.iter().enumerate() {
+                    let elem_id = if target_cols.len() == 1 {
+                        rhs.id
+                    } else {
+                        let ex = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[es, ex, rhs.id, si as u32],
+                        );
+                        ex
+                    };
+                    let c_id = self.spv.const_u32(c as u32);
+                    let ac = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_ACCESS_CHAIN,
+                        &[ptr_ty, ac, *ptr_id, c_id, *row_id],
+                    );
+                    push_inst(&mut self.fn_body, OP_STORE, &[ac, elem_id]);
+                }
+                Ok(())
+            }
             LValue::MeshOutArray { .. } => Err(err(
                 self.source_name,
                 span,
@@ -4713,7 +5238,7 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Member(base, field) => {
                 if let ExprKind::Ident(bname) = &base.kind {
-                    if self.resources.contains_key(bname) {
+                    if self.has_resource(bname) {
                         let lv = self.emit_lvalue(e)?;
                         return self.load_lvalue(&lv);
                     }
@@ -4800,13 +5325,36 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Index(base, idx_expr) => {
                 if let ExprKind::Ident(rname) = &base.kind {
-                    if self.resources.contains_key(rname) {
+                    if let Some(ResourceBindingInfo::TypedBuf {
+                        var_id,
+                        elem_ty,
+                        rw: false,
+                    }) = self.lookup_resource(rname)
+                    {
+                        let iv = self.emit_expr(idx_expr)?;
+                        let ci = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
+                        let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                        let st = self.scalar_spv(sk);
+                        let img_spv = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
+                        let img_v = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                        let v4_ty = Ty::Vec(sk, 4);
+                        let v4_spv = self.spv_type(&v4_ty, false)?;
+                        let out = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_IMAGE_FETCH,
+                            &[v4_spv, out, img_v, ci.id],
+                        );
+                        return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, e.span);
+                    }
+                    if self.has_resource(rname) {
                         let lv = self.emit_lvalue(e)?;
                         return self.load_lvalue(&lv);
                     }
                 }
                 if let Ok(lv) = self.emit_lvalue(e) {
-                    if matches!(lv, LValue::Ptr { .. }) {
+                    if matches!(lv, LValue::Ptr { .. } | LValue::MatRow { .. }) {
                         return self.load_lvalue(&lv);
                     }
                 }
@@ -4815,10 +5363,24 @@ impl<'a> Compiler<'a> {
                 let iu = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
                 let ptr = self.alloc_local_var(&bv.ty)?;
                 push_inst(&mut self.fn_body, OP_STORE, &[ptr, bv.id]);
+                if let Ty::Mat {
+                    elem, rows, cols, ..
+                } = bv.ty.clone()
+                {
+                    let lv = LValue::MatRow {
+                        ptr_id: ptr,
+                        sc: SC_FUNCTION,
+                        elem,
+                        rows,
+                        cols,
+                        row_id: iu.id,
+                        mask: None,
+                    };
+                    return self.load_lvalue(&lv);
+                }
                 let elem_ty = match &bv.ty {
                     Ty::Array(el, _) => (**el).clone(),
                     Ty::Vec(s, _) => Ty::Scalar(*s),
-                    Ty::Mat { elem, rows, .. } => Ty::Vec(*elem, *rows),
                     other => {
                         return Err(err(
                             self.source_name,
@@ -5344,8 +5906,8 @@ impl<'a> Compiler<'a> {
                     ));
                 }
                 let tlas_var = if let ExprKind::Ident(tn) = &args[0].kind {
-                    match self.resources.get(tn) {
-                        Some(ResourceBindingInfo::AccelStruct { var_id }) => *var_id,
+                    match self.lookup_resource(tn) {
+                        Some(ResourceBindingInfo::AccelStruct { var_id }) => var_id,
                         _ => {
                             return Err(err(
                                 self.source_name,
@@ -6947,10 +7509,35 @@ impl<'a> Compiler<'a> {
         span: Span,
     ) -> Result<Val, HlslCompileError> {
         let mut arg_vals = Vec::with_capacity(args.len());
+        let mut res_aliases = BTreeMap::new();
         let mut out_bindings = Vec::new();
         for (i, p) in fdecl.params.iter().enumerate() {
             if let Some(ae) = args.get(i) {
-                if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
+                if p.ty.is_handle_resource() {
+                    let arg_name = match &ae.kind {
+                        ExprKind::Ident(n) => n,
+                        _ => {
+                            return Err(err(
+                                self.source_name,
+                                ae.span,
+                                "X3013",
+                                format!(
+                                    "resource parameter `{}` requires a resource identifier",
+                                    p.name
+                                ),
+                            ))
+                        }
+                    };
+                    let info = self.lookup_resource(arg_name).ok_or_else(|| {
+                        err(
+                            self.source_name,
+                            ae.span,
+                            "X3004",
+                            format!("undeclared resource `{arg_name}`"),
+                        )
+                    })?;
+                    res_aliases.insert(p.name.clone(), info);
+                } else if matches!(p.dir, ParamDir::Out | ParamDir::InOut) {
                     let lv = self.emit_lvalue(ae)?;
                     let cur = if p.dir == ParamDir::InOut {
                         Some(self.load_lvalue(&lv)?)
@@ -6986,6 +7573,7 @@ impl<'a> Compiler<'a> {
                 .replace((ret_ptr.unwrap_or(0), fdecl.ret_ty.clone(), merge_lbl));
         self.inline_depth += 1;
         self.scopes.push(BTreeMap::new());
+        self.res_alias_scopes.push(res_aliases);
         for (pname, ptr, pty) in arg_vals {
             if let Some(top) = self.scopes.last_mut() {
                 top.insert(
@@ -7014,6 +7602,7 @@ impl<'a> Compiler<'a> {
         }
         push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
         self.terminated = false;
+        self.res_alias_scopes.pop();
         self.scopes.pop();
         self.inline_depth -= 1;
         self.inline_ret_slot = prev_ret;
@@ -7798,7 +8387,7 @@ impl<'a> Compiler<'a> {
         };
         if let ExprKind::Ident(rname) = &recv.kind {
             if let Some(ResourceBindingInfo::ByteAddressBuf { var_id, rw, .. }) =
-                self.resources.get(rname).cloned()
+                self.lookup_resource(rname)
             {
                 let c4 = self.spv.const_u32(4);
                 return match method {
@@ -7890,7 +8479,7 @@ impl<'a> Compiler<'a> {
             ty: Ty::Scalar(ScalarTy::Void),
         };
         if let ExprKind::Ident(rname) = &recv.kind {
-            if let Some(res) = self.resources.get(rname).cloned() {
+            if let Some(res) = self.lookup_resource(rname) {
                 match res {
                     ResourceBindingInfo::StructuredBuf {
                         var_id,
@@ -8139,8 +8728,8 @@ impl<'a> Compiler<'a> {
                                         ))
                                     }
                                 };
-                                let samp_var = match self.resources.get(&samp_name) {
-                                    Some(ResourceBindingInfo::Sampler { var_id: sv }) => *sv,
+                                let samp_var = match self.lookup_resource(&samp_name) {
+                                    Some(ResourceBindingInfo::Sampler { var_id: sv }) => sv,
                                     _ => {
                                         return Err(err(
                                             self.source_name,
@@ -8354,6 +8943,77 @@ impl<'a> Compiler<'a> {
                                 }
                             }
                             return Ok(void_val);
+                        }
+                    }
+                    ResourceBindingInfo::TypedBuf {
+                        var_id,
+                        elem_ty,
+                        rw,
+                    } => {
+                        let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
+                        let st = self.scalar_spv(sk);
+                        let img_spv = if rw {
+                            let fmt = match sk {
+                                ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                                ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                                _ => IMAGE_FORMAT_RGBA32F,
+                            };
+                            self.spv.t_image(st, DIM_BUFFER, 0, 2, fmt)
+                        } else {
+                            self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN)
+                        };
+                        let v4_ty = Ty::Vec(sk, 4);
+                        let v4_spv = self.spv_type(&v4_ty, false)?;
+                        match method {
+                            "Load" => {
+                                if args.is_empty() {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3014",
+                                        "Buffer.Load expects an index argument",
+                                    ));
+                                }
+                                let iv = self.emit_expr(&args[0])?;
+                                let ci =
+                                    self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let out = self.spv.alloc();
+                                let opc = if rw { OP_IMAGE_READ } else { OP_IMAGE_FETCH };
+                                push_inst(&mut self.fn_body, opc, &[v4_spv, out, img_v, ci.id]);
+                                return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
+                            }
+                            "GetDimensions" => {
+                                if args.is_empty() {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        "Buffer.GetDimensions expects 1 output argument",
+                                    ));
+                                }
+                                self.spv.caps.insert(CAP_IMAGE_QUERY);
+                                let img_v = self.spv.alloc();
+                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let sz = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_IMAGE_QUERY_SIZE,
+                                    &[self.spv.t_u32, sz, img_v],
+                                );
+                                let dst_lv = self.emit_lvalue(&args[0])?;
+                                self.store_lvalue(
+                                    &dst_lv,
+                                    Val {
+                                        id: sz,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    },
+                                    args[0].span,
+                                )?;
+                                return Ok(void_val);
+                            }
+                            _ => {}
                         }
                     }
                     ResourceBindingInfo::ByteAddressBuf {
