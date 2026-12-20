@@ -1,0 +1,65 @@
+{
+  "entry": 350,
+  "milestone": "Phase 2",
+  "title": "Harden HLSL structured/typed/constant buffer element types, Append/Consume/RWBuffer, Geometry Shader & Hull/Domain tessellation compilation, and add 2,600 deterministic fuzz cases",
+  "branch": "entry350-shader-structuredbuf-types-gs-tess-hlsl-fuzz",
+  "base_commit": "4e4ca1a",
+  "mode": "cpu_only",
+  "ownership": [
+    "crates/al-shader/**",
+    "progress/traces/entry350_shader_structuredbuf_types_gs_tess_fuzz.json"
+  ],
+  "bugs_found_and_fixed": [
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, parser.rs, lower.rs, intrinsics.rs",
+      "area": "Structured, typed, append/consume, and constant buffer element types and layout",
+      "issue": "Forward-declared structs and nested structs declared out of order failed to parse or computed wrong 4-byte placeholder strides during a single-pass layout loop. packoffset inside structs was ignored. store_to_structured lacked Ty::Mat support and relied on val.ty.row_major even though cast_val normalized matrix values to row_major: true, corrupting column_major matrix writes. AppendStructuredBuffer<T>, ConsumeStructuredBuffer<T>, RWBuffer<T>, fixed array element types inside buffer templates (e.g. StructuredBuffer<float4[4]>), StructuredBuffer.Load, RWStructuredBuffer.Load/IncrementCounter/DecrementCounter, and RWBuffer.Load/GetDimensions were missing.",
+      "fix": "Added top-level struct name pre-scanning and forward `struct Name;` handling in parser.rs plus optional fixed array dimensions inside StructuredBuffer/RWStructuredBuffer/AppendStructuredBuffer/ConsumeStructuredBuffer/ConstantBuffer templates and optional `struct` prefix in parse_type. Replaced single-pass struct layout computation in lower.rs with an iterative dependency-ordered resolver with cycle detection and struct packoffset support. Added store_to_structured_typed supporting Ty::Mat in both row_major and column_major layouts using destination element layout. Wired AppendStructuredBuffer, ConsumeStructuredBuffer, and RWBuffer across resource allocation, SM5.1 sym IDs, SHEX declarations, RDEF bindings, indexing, lvalues, and intrinsics (imm_atomic_alloc/imm_atomic_consume, ld_uav_typed/store_uav_typed, Load, GetDimensions, IncrementCounter, DecrementCounter)."
+    },
+    {
+      "file": "crates/al-shader/src/hlsl/ast.rs, mod.rs, parser.rs, sm5_emit.rs, lower.rs, intrinsics.rs, sm5_spirv.rs",
+      "area": "HLSL Geometry Shader (gs_5_0) and Hull/Domain tessellation (hs_5_0, ds_5_0) compilation",
+      "issue": "The HLSL front-end only accepted vs_*/ps_*/cs_* targets, lacked string/float attribute arguments, lacked PointStream/LineStream/TriangleStream/InputPatch/OutputPatch types and point/line/triangle/lineadj/triangleadj parameter modifiers, lacked SM5 GS/HS/DS opcodes and register encodings in sm5_emit.rs, and flatten_sig_type ignored field array_len (breaking float edges[3] : SV_TessFactor and float inside[2] : SV_InsideTessFactor). sm5_spirv.rs did not map GS output SV_RenderTargetArrayIndex (Layer), SV_ViewportArrayIndex (ViewportIndex with Capability MultiViewport), or SV_PrimitiveID (PrimitiveId) to SPIR-V built-ins.",
+      "fix": "Added gs_*/hs_*/ds_* targets in hlsl/mod.rs, string/float literal attribute parsing and GS primitive/stream/patch parsing in parser.rs, SM5 GS/HS/DS opcodes and register operands in sm5_emit.rs, and full gs_5_0/hs_5_0/ds_5_0 lowering in lower.rs (including [maxvertexcount], [instance], Stream.Append/RestartStrip, hs_decls/hs_control_point_phase/hs_fork_phase, patchconstantfunc reachability, tessellation factor SIV codes for tri/quad/isoline, and InputPatch/OutputPatch/SV_DomainLocation/SV_OutputControlPointID). Fixed flatten_sig_type to wrap field array_len and extracted emit_return_value_writes with array-element path indexing. Added BuiltIn Layer, ViewportIndex (MultiViewport capability), and PrimitiveId output emission in sm5_spirv.rs."
+    }
+  ],
+  "cactusviewer_context": {
+    "entry346_error": "<source>(79,35): error X3000: unsupported structured buffer element type (VSMain, vs_5_0)",
+    "finding": "Entry #345 (5b0eb44, merged after Entry #346 base 3c74eb5) added Ty::Array in load_from_structured; Entry #350 completes full element-type parity across scalars, vectors, row_major/column_major matrices, typedef aliases, fixed arrays inside template brackets and struct fields, forward-declared nested structs, packoffset, store_to_structured_typed, Load/GetDimensions, Append/Consume, and RWBuffer."
+  },
+  "fuzz_and_test_verification": {
+    "new_deterministic_fuzz_cases": 2600,
+    "breakdown": {
+      "structured_rw_append_consume_typed_and_constant_buffers": 1400,
+      "geometry_shaders_all_primitives_streams_and_sv": 600,
+      "hull_and_domain_tessellation_shaders": 600
+    },
+    "targeted_new_tests": [
+      "structured_and_typed_buffer_all_element_types_and_methods",
+      "rw_append_consume_structured_typed_and_constant_buffers",
+      "geometry_shader_all_primitives_streams_and_system_values",
+      "hull_and_domain_tessellation_shaders_end_to_end",
+      "fuzz_2600_structuredbuf_gs_tess_cases"
+    ],
+    "tests_passed": {
+      "al_shader_unit": 287,
+      "al_shader_compiler_fuzz_hardening": 12,
+      "al_shader_entry338_integration": 6,
+      "al_shader_entry340_integration": 5,
+      "al_shader_entry342_integration": 8,
+      "al_shader_entry345_integration": 6,
+      "al_shader_entry348_integration": 5,
+      "al_shader_entry350_integration": 5,
+      "total_passed": 334,
+      "total_failed": 0
+    },
+    "verification_commands": [
+      "cargo +1.98.1-x86_64-pc-windows-gnu fmt --all -- --check",
+      "cargo +1.98.1-x86_64-pc-windows-gnu clippy -p al-shader --all-targets -- -D warnings",
+      "cargo +1.98.1-x86_64-pc-windows-gnu test -p al-shader",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- policy",
+      "cargo +1.98.1-x86_64-pc-windows-gnu run -p xtask -- devlog-check"
+    ],
+    "notes": "Strictly CPU-only. Zero external crates added and zero Cargo.lock changes."
+  }
+}

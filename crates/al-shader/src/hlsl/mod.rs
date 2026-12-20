@@ -59,6 +59,9 @@ impl std::error::Error for HlslCompileError {}
 pub(crate) enum ShaderStageKind {
     Vertex,
     Pixel,
+    Geometry,
+    Hull,
+    Domain,
     Compute,
 }
 
@@ -75,6 +78,12 @@ impl ShaderTarget {
             (ShaderStageKind::Vertex, r)
         } else if let Some(r) = lower.strip_prefix("ps_") {
             (ShaderStageKind::Pixel, r)
+        } else if let Some(r) = lower.strip_prefix("gs_") {
+            (ShaderStageKind::Geometry, r)
+        } else if let Some(r) = lower.strip_prefix("hs_") {
+            (ShaderStageKind::Hull, r)
+        } else if let Some(r) = lower.strip_prefix("ds_") {
+            (ShaderStageKind::Domain, r)
         } else if let Some(r) = lower.strip_prefix("cs_") {
             (ShaderStageKind::Compute, r)
         } else {
@@ -83,7 +92,9 @@ impl ShaderTarget {
                 1,
                 1,
                 "X3500",
-                format!("unsupported shader target `{target}` (expected vs_*, ps_*, or cs_*)"),
+                format!(
+                    "unsupported shader target `{target}` (expected vs_*, ps_*, gs_*, hs_*, ds_*, or cs_*)"
+                ),
             ));
         };
         let sm_minor = if rest == "5_1" { 1 } else { 0 };
@@ -94,6 +105,9 @@ impl ShaderTarget {
         match self.stage {
             ShaderStageKind::Pixel => 0,
             ShaderStageKind::Vertex => 1,
+            ShaderStageKind::Geometry => 2,
+            ShaderStageKind::Hull => 3,
+            ShaderStageKind::Domain => 4,
             ShaderStageKind::Compute => 5,
         }
     }

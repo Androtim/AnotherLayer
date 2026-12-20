@@ -201,6 +201,7 @@ const CAP_INTERPOLATION_FUNCTION: u32 = 52;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_MULTI_VIEWPORT: u32 = 57;
 const CAP_STENCIL_EXPORT_EXT: u32 = 5013;
 const CAP_FRAGMENT_BARYCENTRIC_KHR: u32 = 5284;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -264,6 +265,8 @@ const BUILTIN_POSITION: u32 = 0;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#InvocationId
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
+const BUILTIN_LAYER: u32 = 9;
+const BUILTIN_VIEWPORT_INDEX: u32 = 10;
 const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
@@ -524,6 +527,9 @@ impl Default for InRegInfo {
 #[derive(Debug, Clone, Default)]
 struct OutRegInfo {
     is_sys_pos: bool,
+    is_layer: bool,
+    is_viewport_index: bool,
+    is_prim_id: bool,
     mask: u8,
     tess_factor_outer_idx: Option<u32>,
     tess_factor_inner_idx: Option<u32>,
@@ -1197,6 +1203,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             e.mask |= op.write_mask.max(0xF);
                             if sv == 1 {
                                 e.is_sys_pos = true;
+                            } else if sv == 4 {
+                                e.is_layer = true;
+                            } else if sv == 5 {
+                                e.is_viewport_index = true;
+                            } else if sv == 7 && stage == ShaderStage::Geometry {
+                                e.is_prim_id = true;
                             }
                         }
                     } else if op.reg_type == Sm5RegType::OutputControlPoint {
@@ -1986,6 +1998,7 @@ struct LowerCtx<'a> {
     // Stage IO vars
     in_loc_vars: BTreeMap<u32, (u32, u32)>,
     out_loc_vars: BTreeMap<u32, u32>,
+    out_i32_builtin_vars: BTreeMap<u32, u32>,
     in_pos_var: Option<u32>,
     in_front_facing_var: Option<u32>,
     in_sample_id_var: Option<u32>,
@@ -2172,6 +2185,7 @@ impl<'a> LowerCtx<'a> {
             tgsm_vars: BTreeMap::new(),
             in_loc_vars: BTreeMap::new(),
             out_loc_vars: BTreeMap::new(),
+            out_i32_builtin_vars: BTreeMap::new(),
             in_pos_var: None,
             in_front_facing_var: None,
             in_sample_id_var: None,
@@ -3209,6 +3223,34 @@ impl<'a> LowerCtx<'a> {
                 );
                 self.b.dec(v, DEC_BUILTIN, &[BUILTIN_POSITION]);
                 self.out_pos_var = Some(v);
+                iface_vars.push(v);
+                continue;
+            }
+            if (info.is_layer || info.is_viewport_index || info.is_prim_id)
+                && matches!(
+                    self.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                )
+            {
+                let builtin = if info.is_layer {
+                    self.b.cap(CAP_GEOMETRY);
+                    BUILTIN_LAYER
+                } else if info.is_viewport_index {
+                    self.b.cap(CAP_MULTI_VIEWPORT);
+                    BUILTIN_VIEWPORT_INDEX
+                } else {
+                    self.b.cap(CAP_GEOMETRY);
+                    BUILTIN_PRIMITIVE_ID
+                };
+                let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                let v = self.b.alloc();
+                SpvBuilder::push_inst(
+                    &mut self.b.types_globals,
+                    OP_VARIABLE,
+                    &[ptr_out_i32, v, SC_OUTPUT],
+                );
+                self.b.dec(v, DEC_BUILTIN, &[builtin]);
+                self.out_i32_builtin_vars.insert(reg, v);
                 iface_vars.push(v);
                 continue;
             }
@@ -8426,6 +8468,10 @@ impl<'a> LowerCtx<'a> {
                 if let Some(pos_var) = self.out_pos_var {
                     self.emit_void(OP_STORE, &[pos_var, fv]);
                 }
+            } else if let Some(&bi_var) = self.out_i32_builtin_vars.get(&reg) {
+                let s0 = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, 0]);
+                let i0 = self.bitcast(self.t_i32, s0);
+                self.emit_void(OP_STORE, &[bi_var, i0]);
             } else if let Some(&loc_var) = self.out_loc_vars.get(&reg) {
                 self.emit_void(OP_STORE, &[loc_var, fv]);
             }

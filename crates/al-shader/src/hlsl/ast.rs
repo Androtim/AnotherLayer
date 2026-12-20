@@ -41,15 +41,23 @@ pub(crate) enum Ty {
     Texture2DMS(Box<Ty>),
     RwTexture2D(Box<Ty>),
     Buffer(Box<Ty>),
+    RwBuffer(Box<Ty>),
     SamplerState {
         comparison: bool,
     },
     StructuredBuffer(Box<Ty>),
     RwStructuredBuffer(Box<Ty>),
+    AppendStructuredBuffer(Box<Ty>),
+    ConsumeStructuredBuffer(Box<Ty>),
     ConstantBuffer(Box<Ty>),
     ByteAddressBuffer {
         rw: bool,
     },
+    PointStream(Box<Ty>),
+    LineStream(Box<Ty>),
+    TriangleStream(Box<Ty>),
+    InputPatch(Box<Ty>, usize),
+    OutputPatch(Box<Ty>, usize),
 }
 
 impl Ty {
@@ -89,11 +97,35 @@ impl Ty {
                 | Self::Texture2DMS(_)
                 | Self::RwTexture2D(_)
                 | Self::Buffer(_)
+                | Self::RwBuffer(_)
                 | Self::SamplerState { .. }
                 | Self::StructuredBuffer(_)
                 | Self::RwStructuredBuffer(_)
+                | Self::AppendStructuredBuffer(_)
+                | Self::ConsumeStructuredBuffer(_)
                 | Self::ByteAddressBuffer { .. }
         )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GsInputPrim {
+    Point = 1,
+    Line = 2,
+    Triangle = 3,
+    LineAdj = 6,
+    TriangleAdj = 7,
+}
+
+impl GsInputPrim {
+    pub(crate) const fn vertex_count(self) -> usize {
+        match self {
+            Self::Point => 1,
+            Self::Line => 2,
+            Self::Triangle => 3,
+            Self::LineAdj => 4,
+            Self::TriangleAdj => 6,
+        }
     }
 }
 
@@ -198,6 +230,7 @@ pub(crate) struct GlobalVarDecl {
 pub(crate) struct ParamDecl {
     pub dir: ParamDir,
     pub interp: InterpMode,
+    pub gs_prim: Option<GsInputPrim>,
     pub ty: Ty,
     pub name: String,
     pub semantic: Option<Semantic>,
@@ -208,6 +241,8 @@ pub(crate) struct ParamDecl {
 pub(crate) struct Attr {
     pub name: String,
     pub args: Vec<i64>,
+    pub str_args: Vec<String>,
+    pub float_args: Vec<f32>,
     pub _span: Span,
 }
 

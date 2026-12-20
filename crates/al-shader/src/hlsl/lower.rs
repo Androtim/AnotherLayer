@@ -186,6 +186,7 @@ pub(crate) struct Lowerer<'a> {
     pub entry_input_regs: BTreeMap<(String, Vec<String>), (u32, u8, Ty)>,
     pub compute_sys_regs: BTreeMap<String, (Reg, Ty)>,
     pub sampler_dyn_sources: BTreeMap<u32, (String, u32, u32)>,
+    pub gs_stream_var: Option<(String, Ty)>,
     inline_stack: Vec<InlineFnCtx>,
     loop_continue_stack: Vec<LoopContinueAction>,
 }
@@ -252,7 +253,10 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
     let upper = sem.name.to_ascii_uppercase();
     match upper.as_str() {
         "SV_POSITION" => (1, "SV_Position"),
+        "SV_RENDERTARGETARRAYINDEX" => (4, "SV_RenderTargetArrayIndex"),
+        "SV_VIEWPORTARRAYINDEX" => (5, "SV_ViewportArrayIndex"),
         "SV_VERTEXID" if is_vs_in => (6, "SV_VertexID"),
+        "SV_PRIMITIVEID" => (7, "SV_PrimitiveID"),
         "SV_INSTANCEID" if is_vs_in => (8, "SV_InstanceID"),
         "SV_ISFRONTFACE" if !is_vs_in => (9, "SV_IsFrontFace"),
         "SV_SAMPLEINDEX" if !is_vs_in => (10, "SV_SampleIndex"),
@@ -266,6 +270,50 @@ fn sysval_from_semantic(sem: &Semantic, is_vs_in: bool) -> (u32, &'static str) {
         "SV_DEPTHLESSEQUAL" if !is_vs_in => (68, "SV_DepthLessEqual"),
         "SV_STENCILREF" if !is_vs_in => (69, "SV_StencilRef"),
         _ => (0, ""),
+    }
+}
+
+fn tess_domain_from_str(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "isoline" => Some(1),
+        "tri" => Some(2),
+        "quad" => Some(3),
+        _ => None,
+    }
+}
+
+fn tess_partitioning_from_str(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "integer" => Some(1),
+        "pow2" => Some(2),
+        "fractional_odd" => Some(3),
+        "fractional_even" => Some(4),
+        _ => None,
+    }
+}
+
+fn tess_output_prim_from_str(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "point" => Some(1),
+        "line" => Some(2),
+        "triangle_cw" => Some(3),
+        "triangle_ccw" => Some(4),
+        _ => None,
+    }
+}
+
+fn tess_factor_siv_code(domain: u32, is_inside: bool, idx: usize) -> Option<u32> {
+    // Spec: D3D12TokenizedProgramFormat.hpp D3D10_SB_NAME (SHEX tokens):
+    // Quad outer: 11..=14, Quad inside: 15..=16
+    // Tri outer: 17..=19, Tri inside: 20
+    // Line detail/density: 21..=22
+    match (domain, is_inside) {
+        (3, false) if idx < 4 => Some(11 + idx as u32),
+        (3, true) if idx < 2 => Some(15 + idx as u32),
+        (2, false) if idx < 3 => Some(17 + idx as u32),
+        (2, true) if idx < 1 => Some(20),
+        (1, false) if idx < 2 => Some(21 + idx as u32),
+        _ => None,
     }
 }
 
@@ -375,13 +423,42 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        // Resolve struct layouts iteratively so forward-referenced nested structs
+        // (and structs with packoffset/padding) get exact byte offsets and stride.
         let mut struct_layouts = BTreeMap::new();
-        for name in &struct_order {
-            if let Some(sd) = structs.get(name) {
+        let mut remaining: Vec<String> = struct_order.clone();
+        while !remaining.is_empty() {
+            let mut next_remaining = Vec::new();
+            let mut progressed = false;
+            for name in remaining {
+                let Some(sd) = structs.get(&name) else {
+                    progressed = true;
+                    continue;
+                };
+                let all_deps_ready = sd.fields.iter().all(|f| {
+                    fn deps_ready(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> bool {
+                        match ty {
+                            Ty::Struct(s) => layouts.contains_key(s),
+                            Ty::Array(elem, _) => deps_ready(elem, layouts),
+                            _ => true,
+                        }
+                    }
+                    deps_ready(&f.ty, &struct_layouts)
+                });
+                if !all_deps_ready {
+                    next_remaining.push(name);
+                    continue;
+                }
                 let mut fields = BTreeMap::new();
                 let mut field_order = Vec::new();
                 let mut off = 0u32;
+                let mut max_end = 0u32;
                 for f in &sd.fields {
+                    let field_off = if let Some((reg, comp)) = f.packoffset {
+                        reg * 16 + u32::from(comp) * 4
+                    } else {
+                        off
+                    };
                     let sz = compute_byte_size(&f.ty, &struct_layouts)
                         * (f.array_len.unwrap_or(1) as u32);
                     let field_ty = if let Some(len) = f.array_len {
@@ -393,21 +470,35 @@ impl<'a> Lowerer<'a> {
                         f.name.clone(),
                         StructFieldLayout {
                             ty: field_ty,
-                            byte_offset: off,
+                            byte_offset: field_off,
                         },
                     );
                     field_order.push(f.name.clone());
-                    off += sz;
+                    off = field_off + sz;
+                    max_end = max_end.max(off);
                 }
                 struct_layouts.insert(
-                    name.clone(),
+                    name,
                     StructLayout {
-                        stride_bytes: off.max(4),
+                        stride_bytes: max_end.max(4),
                         fields,
                         field_order,
                     },
                 );
+                progressed = true;
             }
+            if !progressed {
+                let first = &next_remaining[0];
+                let sp = structs.get(first).map_or(Span::new(1, 1), |s| s.span);
+                return Err(HlslCompileError::new(
+                    source_name,
+                    sp.line,
+                    sp.col,
+                    "X3000",
+                    format!("cyclic or unresolved struct layout involving `{first}`"),
+                ));
+            }
+            remaining = next_remaining;
         }
 
         // Partition ConstantBuffer<T> declarations from other resources
@@ -587,7 +678,10 @@ impl<'a> Lowerer<'a> {
                 }
                 (
                     Ty::RwTexture2D(_)
+                    | Ty::RwBuffer(_)
                     | Ty::RwStructuredBuffer(_)
+                    | Ty::AppendStructuredBuffer(_)
+                    | Ty::ConsumeStructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: true },
                     None,
                 ) => {
@@ -662,6 +756,7 @@ impl<'a> Lowerer<'a> {
             entry_input_regs: BTreeMap::new(),
             compute_sys_regs: BTreeMap::new(),
             sampler_dyn_sources: BTreeMap::new(),
+            gs_stream_var: None,
             inline_stack: Vec::new(),
             loop_continue_stack: Vec::new(),
         })
@@ -741,8 +836,13 @@ impl<'a> Lowerer<'a> {
                 for f in &st.fields {
                     let mut p = path.clone();
                     p.push(f.name.clone());
+                    let f_ty = if let Some(len) = f.array_len {
+                        Ty::Array(Box::new(f.ty.clone()), len)
+                    } else {
+                        f.ty.clone()
+                    };
                     self.flatten_sig_type(
-                        &f.ty,
+                        &f_ty,
                         f.semantic.as_ref(),
                         f.interp,
                         p,
@@ -751,6 +851,14 @@ impl<'a> Lowerer<'a> {
                         out,
                         span,
                     )?;
+                }
+                Ok(())
+            }
+            Ty::Array(elem_ty, len) => {
+                for i in 0..*len {
+                    let mut p = path.clone();
+                    p.push(i.to_string());
+                    self.flatten_sig_type(elem_ty, sem, interp, p, is_vs_in, next_reg, out, span)?;
                 }
                 Ok(())
             }
@@ -869,7 +977,10 @@ impl<'a> Lowerer<'a> {
                         next_s += 1;
                     }
                     Ty::RwTexture2D(_)
+                    | Ty::RwBuffer(_)
                     | Ty::RwStructuredBuffer(_)
+                    | Ty::AppendStructuredBuffer(_)
+                    | Ty::ConsumeStructuredBuffer(_)
                     | Ty::ByteAddressBuffer { rw: true } => {
                         res.sym_id = next_u;
                         next_u += 1;
@@ -945,11 +1056,16 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
-                Ty::RwTexture2D(elem) => {
+                Ty::RwTexture2D(elem) | Ty::RwBuffer(elem) => {
+                    let dim_code = if matches!(&res.ty, Ty::RwBuffer(_)) {
+                        1u32
+                    } else {
+                        3u32
+                    };
                     let (_, ret_word) = sm5_res_ret_info(elem);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_TYPED) | (3 << 11),
+                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11),
                             &[Op::sm51_decl_range(
                                 Reg::Uav,
                                 res.sym_id,
@@ -960,7 +1076,7 @@ impl<'a> Lowerer<'a> {
                         );
                     } else {
                         self.sm5.emit_decl_words(
-                            u32::from(OP_DCL_UAV_TYPED) | (3 << 11),
+                            u32::from(OP_DCL_UAV_TYPED) | (dim_code << 11),
                             &[Op::res_u_dst(res.slot, 0)],
                             &[ret_word],
                         );
@@ -1006,7 +1122,9 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
-                Ty::RwStructuredBuffer(elem_ty) => {
+                Ty::RwStructuredBuffer(elem_ty)
+                | Ty::AppendStructuredBuffer(elem_ty)
+                | Ty::ConsumeStructuredBuffer(elem_ty) => {
                     let stride = self.byte_size_for(elem_ty).max(4);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
@@ -1818,9 +1936,58 @@ impl<'a> Lowerer<'a> {
                     } else {
                         self.eval_expr(e)?
                     };
-                    if outputs.len() == 1 && outputs[0].path.is_empty() {
-                        let out_f = &outputs[0];
-                        let cv = self.cast_val(&ev, &out_f.ty, *span)?;
+                    self.emit_return_value_writes(&ev, *span)?;
+                    self.free_val(&ev);
+                }
+                self.sm5.emit_body(OP_RET, false, false, &[]);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn emit_return_value_writes(
+        &mut self,
+        ev: &Val,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        let outputs = self.entry_outputs.clone();
+        if outputs.len() == 1 && outputs[0].path.is_empty() {
+            let out_f = &outputs[0];
+            let cv = self.cast_val(ev, &out_f.ty, span)?;
+            let dst = ps_output_dst_op(out_f.sysval, out_f.reg, out_f.mask);
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[dst, Op::src_r(cv.regs[0], [0, 1, 2, 3])],
+            );
+            self.free_val(&cv);
+            return Ok(());
+        }
+        if let Ty::Struct(sname) = &ev.ty {
+            let offsets = self.struct_field_reg_ranges(sname);
+            for out_f in &outputs {
+                let Some(first) = out_f.path.first() else {
+                    continue;
+                };
+                if let Some((f_ty, start_r, end_r)) = offsets.get(first) {
+                    let (elem_ty, reg_idx) =
+                        if let (Some(idx_s), Ty::Array(ae, _)) = (out_f.path.get(1), f_ty) {
+                            let ai = idx_s.parse::<usize>().unwrap_or(0);
+                            let step = self.reg_count_for(ae);
+                            (
+                                (**ae).clone(),
+                                (*start_r + ai * step).min(end_r.saturating_sub(1)),
+                            )
+                        } else {
+                            (f_ty.clone(), *start_r)
+                        };
+                    if reg_idx < ev.regs.len() {
+                        let fval = Val {
+                            ty: elem_ty,
+                            regs: vec![ev.regs[reg_idx]],
+                        };
+                        let cv = self.cast_val(&fval, &out_f.ty, span)?;
                         let dst = ps_output_dst_op(out_f.sysval, out_f.reg, out_f.mask);
                         self.sm5.emit_body(
                             OP_MOV,
@@ -1829,34 +1996,11 @@ impl<'a> Lowerer<'a> {
                             &[dst, Op::src_r(cv.regs[0], [0, 1, 2, 3])],
                         );
                         self.free_val(&cv);
-                    } else if let Ty::Struct(sname) = &ev.ty {
-                        let offsets = self.struct_field_reg_ranges(sname);
-                        for out_f in &outputs {
-                            if let Some((f_ty, start_r, _)) =
-                                out_f.path.first().and_then(|p| offsets.get(p))
-                            {
-                                let fval = Val {
-                                    ty: f_ty.clone(),
-                                    regs: vec![ev.regs[*start_r]],
-                                };
-                                let cv = self.cast_val(&fval, &out_f.ty, *span)?;
-                                let dst = ps_output_dst_op(out_f.sysval, out_f.reg, out_f.mask);
-                                self.sm5.emit_body(
-                                    OP_MOV,
-                                    false,
-                                    false,
-                                    &[dst, Op::src_r(cv.regs[0], [0, 1, 2, 3])],
-                                );
-                                self.free_val(&cv);
-                            }
-                        }
                     }
-                    self.free_val(&ev);
                 }
-                self.sm5.emit_body(OP_RET, false, false, &[]);
-                Ok(())
             }
         }
+        Ok(())
     }
 
     pub fn eval_init(&mut self, ty: &Ty, expr: &Expr) -> Result<Val, HlslCompileError> {
@@ -2675,9 +2819,24 @@ impl<'a> Lowerer<'a> {
         val: &Val,
         span: Span,
     ) -> Result<(), HlslCompileError> {
-        match &val.ty {
+        self.store_to_structured_typed(is_tgsm, sym_id, slot, idx_reg, byte_off, val, &val.ty, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_to_structured_typed(
+        &mut self,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        idx_reg: u32,
+        byte_off: u32,
+        val: &Val,
+        dst_ty: &Ty,
+        span: Span,
+    ) -> Result<(), HlslCompileError> {
+        match dst_ty {
             Ty::Scalar(_) | Ty::Vec(_, _) => {
-                let mask = ty_mask(&val.ty);
+                let mask = ty_mask(dst_ty);
                 let dst_op = if is_tgsm {
                     Op::res_g_dst(slot, mask)
                 } else {
@@ -2696,6 +2855,68 @@ impl<'a> Lowerer<'a> {
                 );
                 Ok(())
             }
+            Ty::Mat {
+                rows,
+                cols,
+                row_major,
+                ..
+            } => {
+                let row_mask = ((1u32 << u32::from(*cols)) - 1) as u8;
+                let col_mask = ((1u32 << u32::from(*rows)) - 1) as u8;
+                if *row_major {
+                    for r_i in 0..u32::from(*rows) {
+                        let dst_op = if is_tgsm {
+                            Op::res_g_dst(slot, row_mask)
+                        } else {
+                            self.op_u_dst(sym_id, slot, row_mask)
+                        };
+                        self.sm5.emit_body(
+                            OP_STORE_STRUCTURED,
+                            false,
+                            false,
+                            &[
+                                dst_op,
+                                Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(byte_off + r_i * u32::from(*cols) * 4),
+                                Op::src_r(val.regs[r_i as usize], [0, 1, 2, 3]),
+                            ],
+                        );
+                    }
+                } else {
+                    for c_i in 0..*cols {
+                        let tc = self.alloc_temp();
+                        for r_i in 0..*rows {
+                            self.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(tc, 1 << r_i),
+                                    Op::src_r(val.regs[usize::from(r_i)], [c_i; 4]),
+                                ],
+                            );
+                        }
+                        let dst_op = if is_tgsm {
+                            Op::res_g_dst(slot, col_mask)
+                        } else {
+                            self.op_u_dst(sym_id, slot, col_mask)
+                        };
+                        self.sm5.emit_body(
+                            OP_STORE_STRUCTURED,
+                            false,
+                            false,
+                            &[
+                                dst_op,
+                                Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(byte_off + u32::from(c_i) * u32::from(*rows) * 4),
+                                Op::src_r(tc, [0, 1, 2, 3]),
+                            ],
+                        );
+                        self.free_regs(&[tc]);
+                    }
+                }
+                Ok(())
+            }
             Ty::Struct(sname) => {
                 let layout = self
                     .struct_layouts
@@ -2710,13 +2931,14 @@ impl<'a> Lowerer<'a> {
                         ty: f_ty.clone(),
                         regs: val.regs[*sr..*er].to_vec(),
                     };
-                    self.store_to_structured(
+                    self.store_to_structured_typed(
                         is_tgsm,
                         sym_id,
                         slot,
                         idx_reg,
                         byte_off + fl.byte_offset,
                         &sub,
+                        &fl.ty,
                         span,
                     )?;
                 }
@@ -2730,13 +2952,14 @@ impl<'a> Lowerer<'a> {
                         ty: (**elem_ty).clone(),
                         regs: val.regs[i * elem_regs..(i + 1) * elem_regs].to_vec(),
                     };
-                    self.store_to_structured(
+                    self.store_to_structured_typed(
                         is_tgsm,
                         sym_id,
                         slot,
                         idx_reg,
                         byte_off + (i as u32) * elem_stride,
                         &sub,
+                        elem_ty,
                         span,
                     )?;
                 }
@@ -3137,6 +3360,24 @@ impl<'a> Lowerer<'a> {
                             regs: vec![dst],
                         }
                     }
+                    Ty::RwBuffer(elem) => {
+                        self.used_resources.insert(res.name.clone());
+                        let dst = self.alloc_temp();
+                        self.sm5.emit_body(
+                            OP_LD_UAV_TYPED,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst, 0xF),
+                                Op::src_r(iu.regs[0], [0, 0, 0, 0]),
+                                self.op_u_src(res.sym_id, res.slot, [0, 1, 2, 3]),
+                            ],
+                        );
+                        Val {
+                            ty: (**elem).clone(),
+                            regs: vec![dst],
+                        }
+                    }
                     Ty::SamplerState { .. } => {
                         let idx_reg = iu.regs[0];
                         self.sampler_dyn_sources
@@ -3522,6 +3763,19 @@ impl<'a> Lowerer<'a> {
                                 mask: None,
                             });
                         }
+                        if let Ty::RwBuffer(elem) = &res.ty {
+                            self.used_resources.insert(res.name.clone());
+                            let iv = self.eval_expr(idx_expr)?;
+                            let ii = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Int), expr.span)?;
+                            self.free_val(&iv);
+                            return Ok(LValue::UavTyped {
+                                sym_id: res.sym_id,
+                                slot: res.slot,
+                                coord_reg: ii.regs[0],
+                                elem_ty: (**elem).clone(),
+                                mask: None,
+                            });
+                        }
                     }
                     if let Some(tg) = self.tgsms.get(rname).cloned() {
                         let iv = self.eval_expr(idx_expr)?;
@@ -3879,7 +4133,9 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.cast_val(val, &ty, span)?
                 };
-                self.store_to_structured(is_tgsm, sym_id, slot, idx_reg, byte_off, &cv, span)?;
+                self.store_to_structured_typed(
+                    is_tgsm, sym_id, slot, idx_reg, byte_off, &cv, &ty, span,
+                )?;
                 self.free_val(&cv);
                 self.free_regs(&[idx_reg]);
                 Ok(())
@@ -5054,6 +5310,22 @@ impl<'a> Lowerer<'a> {
         })?;
         l.entry_ret_ty = entry.ret_ty.clone();
         l.collect_reachability(&entry);
+        // For Hull Shaders, also collect resources/globals reachable from patchconstantfunc.
+        let hs_pcf_name = if target.stage_code() == 3 {
+            entry
+                .attrs
+                .iter()
+                .find(|a| a.name == "patchconstantfunc")
+                .and_then(|a| a.str_args.first())
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(ref pcf_name) = hs_pcf_name {
+            if let Some(pcf) = l.functions.get(pcf_name).cloned() {
+                l.collect_reachability(&pcf);
+            }
+        }
         l.assign_sm51_sym_ids_and_mode();
         l.emit_resource_decls();
 
@@ -5061,6 +5333,893 @@ impl<'a> Lowerer<'a> {
         let mut osgn_elems: Vec<SigField> = Vec::new();
 
         match target.stage_code() {
+            2 => {
+                // Geometry Shader (gs_5_0)
+                let mvc_attr = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "maxvertexcount")
+                    .ok_or_else(|| {
+                        l.err(
+                            entry.span,
+                            "X3000",
+                            "geometry shader requires [maxvertexcount(N)] attribute",
+                        )
+                    })?;
+                let max_verts = mvc_attr.args.first().copied().unwrap_or(0);
+                if !(1..=1024).contains(&max_verts) {
+                    return Err(l.err(
+                        entry.span,
+                        "X3000",
+                        "geometry shader maxvertexcount must be in 1..=1024",
+                    ));
+                }
+                let gs_inst = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "instance")
+                    .and_then(|a| a.args.first().copied());
+                if let Some(inst) = gs_inst {
+                    if !(1..=32).contains(&inst) || max_verts > 1024 / inst {
+                        return Err(l.err(
+                            entry.span,
+                            "X3000",
+                            "geometry shader instance count must be in 1..=32 with maxvertexcount <= 1024/instances",
+                        ));
+                    }
+                    l.sm5
+                        .emit_decl_words(u32::from(OP_DCL_GS_INSTANCE_COUNT), &[], &[inst as u32]);
+                }
+
+                // Find GS input primitive param, stream output param, and optional SV_PrimitiveID/SV_GSInstanceID params.
+                let mut gs_prim = GsInputPrim::Triangle;
+                let mut in_arr_param: Option<(&ParamDecl, Ty, usize)> = None;
+                let mut stream_param: Option<(&ParamDecl, Ty, u32)> = None;
+                let mut prim_id_param: Option<&ParamDecl> = None;
+                let mut inst_id_param: Option<&ParamDecl> = None;
+
+                for p in &entry.params {
+                    if let Some(pr) = p.gs_prim {
+                        gs_prim = pr;
+                    }
+                    match &p.ty {
+                        Ty::PointStream(elem) => {
+                            stream_param = Some((p, (**elem).clone(), 1));
+                        }
+                        Ty::LineStream(elem) => {
+                            stream_param = Some((p, (**elem).clone(), 3));
+                        }
+                        Ty::TriangleStream(elem) => {
+                            stream_param = Some((p, (**elem).clone(), 5));
+                        }
+                        Ty::Array(elem, len) => {
+                            in_arr_param = Some((p, (**elem).clone(), *len));
+                        }
+                        _ => {
+                            if let Some(sem) = &p.semantic {
+                                let up = sem.name.to_ascii_uppercase();
+                                if up == "SV_PRIMITIVEID" {
+                                    prim_id_param = Some(p);
+                                } else if up == "SV_GSINSTANCEID" {
+                                    inst_id_param = Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                let (stream_p, stream_elem_ty, out_topo) = stream_param.ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        "geometry shader requires PointStream<T>, LineStream<T>, or TriangleStream<T> parameter",
+                    )
+                })?;
+
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_INPUT_PRIMITIVE) | ((gs_prim as u32) << 11),
+                    &[],
+                    &[],
+                );
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_OUTPUT_TOPOLOGY) | (out_topo << 11),
+                    &[],
+                    &[],
+                );
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_MAX_OUTPUT_VERTEX_COUNT),
+                    &[],
+                    &[max_verts as u32],
+                );
+
+                // Input declarations & copies into local array var
+                if let Some((inp, elem_ty, arr_len)) = in_arr_param {
+                    let verts = arr_len.min(gs_prim.vertex_count()).max(1);
+                    let mut in_reg = 0u32;
+                    let mut fields = Vec::new();
+                    l.flatten_sig_type(
+                        &elem_ty,
+                        inp.semantic.as_ref(),
+                        inp.interp,
+                        Vec::new(),
+                        false,
+                        &mut in_reg,
+                        &mut fields,
+                        inp.span,
+                    )?;
+                    for f in &fields {
+                        if f.sysval == 1 {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT_SIV),
+                                &[Op::dcl_v2d(Reg::Input, verts as u32, f.reg, f.mask)],
+                                &[1],
+                            );
+                        } else {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT),
+                                &[Op::dcl_v2d(Reg::Input, verts as u32, f.reg, f.mask)],
+                                &[],
+                            );
+                        }
+                    }
+                    let mut all_regs = Vec::with_capacity(arr_len * fields.len().max(1));
+                    for vi in 0..arr_len {
+                        let v_idx = vi.min(verts - 1) as u32;
+                        for f in &fields {
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(r, f.mask),
+                                    Op::src_v2d(Reg::Input, v_idx, f.reg, [0, 1, 2, 3]),
+                                ],
+                            );
+                            all_regs.push(r);
+                        }
+                    }
+                    l.insert_var(
+                        inp.name.clone(),
+                        Val {
+                            ty: inp.ty.clone(),
+                            regs: all_regs,
+                        },
+                    );
+                    isgn_elems.extend(fields);
+                }
+                if let Some(pid_p) = prim_id_param {
+                    l.sm5.emit_decl_words(
+                        u32::from(OP_DCL_INPUT),
+                        &[Op::scalar_sys(Reg::InputPrimitiveId)],
+                        &[],
+                    );
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::InputPrimitiveId)],
+                    );
+                    l.insert_var(
+                        pid_p.name.clone(),
+                        Val {
+                            ty: pid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
+                if let Some(iid_p) = inst_id_param {
+                    l.sm5.emit_decl_words(
+                        u32::from(OP_DCL_INPUT),
+                        &[Op::scalar_sys(Reg::GsInstanceId)],
+                        &[],
+                    );
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::GsInstanceId)],
+                    );
+                    l.insert_var(
+                        iid_p.name.clone(),
+                        Val {
+                            ty: iid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
+
+                // Output declarations from stream element type
+                let mut out_reg = 0u32;
+                l.flatten_sig_type(
+                    &stream_elem_ty,
+                    None,
+                    InterpMode::Linear,
+                    Vec::new(),
+                    false,
+                    &mut out_reg,
+                    &mut osgn_elems,
+                    stream_p.span,
+                )?;
+                for f in &osgn_elems {
+                    if matches!(f.sysval, 1 | 4 | 5 | 7) {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT_SIV),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[f.sysval],
+                        );
+                    } else {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[],
+                        );
+                    }
+                }
+                l.entry_outputs = osgn_elems.clone();
+                l.gs_stream_var = Some((stream_p.name.clone(), stream_elem_ty));
+            }
+            3 => {
+                // Hull Shader (hs_5_0)
+                let domain_str = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "domain")
+                    .and_then(|a| a.str_args.first())
+                    .map(String::as_str)
+                    .unwrap_or("tri");
+                let part_str = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "partitioning")
+                    .and_then(|a| a.str_args.first())
+                    .map(String::as_str)
+                    .unwrap_or("integer");
+                let topo_str = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "outputtopology")
+                    .and_then(|a| a.str_args.first())
+                    .map(String::as_str)
+                    .unwrap_or("triangle_cw");
+                let domain = tess_domain_from_str(domain_str).ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        format!("unsupported hull shader domain `{domain_str}`"),
+                    )
+                })?;
+                let part = tess_partitioning_from_str(part_str).ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        format!("unsupported hull shader partitioning `{part_str}`"),
+                    )
+                })?;
+                let out_prim = tess_output_prim_from_str(topo_str).ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        format!("unsupported hull shader outputtopology `{topo_str}`"),
+                    )
+                })?;
+                let out_cp = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "outputcontrolpoints")
+                    .and_then(|a| a.args.first().copied())
+                    .unwrap_or(3)
+                    .clamp(1, 32) as u32;
+                let max_tess = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "maxtessfactor")
+                    .and_then(|a| {
+                        a.float_args
+                            .first()
+                            .copied()
+                            .or_else(|| a.args.first().map(|&v| v as f32))
+                    })
+                    .unwrap_or(64.0)
+                    .clamp(1.0, 64.0);
+                let pcf_name = hs_pcf_name.ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        "hull shader requires [patchconstantfunc(\"...\")] attribute",
+                    )
+                })?;
+                let pcf = l.functions.get(&pcf_name).cloned().ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3501",
+                        format!("patchconstantfunc `{pcf_name}` not found"),
+                    )
+                })?;
+
+                let mut in_cp = out_cp;
+                let mut cp_in_patch: Option<(&ParamDecl, Ty, usize)> = None;
+                let mut cp_id_param: Option<&ParamDecl> = None;
+                let mut cp_prim_param: Option<&ParamDecl> = None;
+                for p in &entry.params {
+                    if let Ty::InputPatch(elem, n) = &p.ty {
+                        in_cp = (*n as u32).clamp(1, 32);
+                        cp_in_patch = Some((p, (**elem).clone(), *n));
+                    } else if let Some(sem) = &p.semantic {
+                        let up = sem.name.to_ascii_uppercase();
+                        if up == "SV_OUTPUTCONTROLPOINTID" {
+                            cp_id_param = Some(p);
+                        } else if up == "SV_PRIMITIVEID" {
+                            cp_prim_param = Some(p);
+                        }
+                    }
+                }
+
+                // Emit hs_decls section (stored in decls buffer)
+                l.sm5.emit_decl_words(u32::from(OP_HS_DECLS), &[], &[]);
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_INPUT_CONTROL_POINT_COUNT) | (in_cp << 11),
+                    &[],
+                    &[],
+                );
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_OUTPUT_CONTROL_POINT_COUNT) | (out_cp << 11),
+                    &[],
+                    &[],
+                );
+                l.sm5
+                    .emit_decl_words(u32::from(OP_DCL_TESS_DOMAIN) | (domain << 11), &[], &[]);
+                l.sm5
+                    .emit_decl_words(u32::from(OP_DCL_TESS_PARTITIONING) | (part << 11), &[], &[]);
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_TESS_OUTPUT_PRIMITIVE) | (out_prim << 11),
+                    &[],
+                    &[],
+                );
+                l.sm5.emit_decl_words(
+                    u32::from(OP_DCL_HS_MAX_TESSFACTOR),
+                    &[],
+                    &[max_tess.to_bits()],
+                );
+
+                // Control point phase
+                l.sm5
+                    .emit_body(OP_HS_CONTROL_POINT_PHASE, false, false, &[]);
+                let mut cp_in_fields = Vec::new();
+                if let Some((inp, elem_ty, n)) = cp_in_patch {
+                    let mut in_reg = 0u32;
+                    l.flatten_sig_type(
+                        &elem_ty,
+                        inp.semantic.as_ref(),
+                        inp.interp,
+                        Vec::new(),
+                        false,
+                        &mut in_reg,
+                        &mut cp_in_fields,
+                        inp.span,
+                    )?;
+                    for f in &cp_in_fields {
+                        if f.sysval == 1 {
+                            l.sm5.emit_body_ext(
+                                OP_DCL_INPUT_SIV,
+                                0,
+                                false,
+                                false,
+                                None,
+                                &[Op::dcl_v2d(Reg::InputControlPoint, in_cp, f.reg, f.mask)],
+                            );
+                            l.sm5.body.push(1);
+                            let last = l.sm5.body.len() - 5;
+                            let len_old = (l.sm5.body[last] >> 24) & 0x7F;
+                            l.sm5.body[last] =
+                                (l.sm5.body[last] & 0x80FF_FFFF) | ((len_old + 1) << 24);
+                        } else {
+                            l.sm5.emit_body(
+                                OP_DCL_INPUT,
+                                false,
+                                false,
+                                &[Op::dcl_v2d(Reg::InputControlPoint, in_cp, f.reg, f.mask)],
+                            );
+                        }
+                    }
+                    let mut all_regs = Vec::with_capacity(n * cp_in_fields.len().max(1));
+                    for ci in 0..n {
+                        for f in &cp_in_fields {
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(r, f.mask),
+                                    Op::src_v2d(
+                                        Reg::InputControlPoint,
+                                        ci as u32,
+                                        f.reg,
+                                        [0, 1, 2, 3],
+                                    ),
+                                ],
+                            );
+                            all_regs.push(r);
+                        }
+                    }
+                    l.insert_var(
+                        inp.name.clone(),
+                        Val {
+                            ty: Ty::Array(Box::new(elem_ty), n),
+                            regs: all_regs,
+                        },
+                    );
+                    isgn_elems.extend(cp_in_fields.clone());
+                }
+                if let Some(cpid_p) = cp_id_param {
+                    l.sm5.emit_body(
+                        OP_DCL_INPUT,
+                        false,
+                        false,
+                        &[Op::scalar_sys(Reg::OutputControlPointId)],
+                    );
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::OutputControlPointId)],
+                    );
+                    l.insert_var(
+                        cpid_p.name.clone(),
+                        Val {
+                            ty: cpid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
+                if let Some(pid_p) = cp_prim_param {
+                    l.sm5.emit_body(
+                        OP_DCL_INPUT,
+                        false,
+                        false,
+                        &[Op::scalar_sys(Reg::InputPrimitiveId)],
+                    );
+                    let r = l.alloc_temp();
+                    l.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::InputPrimitiveId)],
+                    );
+                    l.insert_var(
+                        pid_p.name.clone(),
+                        Val {
+                            ty: pid_p.ty.clone(),
+                            regs: vec![r],
+                        },
+                    );
+                }
+
+                let mut out_reg = 0u32;
+                l.flatten_sig_type(
+                    &entry.ret_ty,
+                    entry.ret_semantic.as_ref(),
+                    InterpMode::Linear,
+                    Vec::new(),
+                    false,
+                    &mut out_reg,
+                    &mut osgn_elems,
+                    entry.span,
+                )?;
+                for f in &osgn_elems {
+                    if f.sysval == 1 {
+                        l.sm5.emit_body(
+                            OP_DCL_OUTPUT_SIV,
+                            false,
+                            false,
+                            &[Op::dst_o(f.reg, f.mask)],
+                        );
+                        l.sm5.body.push(1);
+                        let last = l.sm5.body.len() - 4;
+                        let len_old = (l.sm5.body[last] >> 24) & 0x7F;
+                        l.sm5.body[last] = (l.sm5.body[last] & 0x80FF_FFFF) | ((len_old + 1) << 24);
+                    } else {
+                        l.sm5
+                            .emit_body(OP_DCL_OUTPUT, false, false, &[Op::dst_o(f.reg, f.mask)]);
+                    }
+                }
+                l.entry_outputs = osgn_elems.clone();
+                l.lower_stmt_list(&entry.body)?;
+                let ret_tok = u32::from(OP_RET) | (1 << 24);
+                if entry.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+                    l.sm5.emit_body(OP_RET, false, false, &[]);
+                }
+
+                // Fork phase: patch constant function
+                l.sm5.emit_body(OP_HS_FORK_PHASE, false, false, &[]);
+                l.push_scope();
+                let mut pc_fields = Vec::new();
+                let mut pc_reg = 0u32;
+                l.flatten_sig_type(
+                    &pcf.ret_ty,
+                    pcf.ret_semantic.as_ref(),
+                    InterpMode::Linear,
+                    Vec::new(),
+                    false,
+                    &mut pc_reg,
+                    &mut pc_fields,
+                    pcf.span,
+                )?;
+                let mut outer_idx = 0usize;
+                let mut inner_idx = 0usize;
+                for f in &mut pc_fields {
+                    let up = f.semantic.name.to_ascii_uppercase();
+                    if up == "SV_TESSFACTOR" {
+                        if let Some(siv) = tess_factor_siv_code(domain, false, outer_idx) {
+                            f.sysval = siv;
+                            outer_idx += 1;
+                            l.sm5.emit_body(
+                                OP_DCL_OUTPUT_SIV,
+                                false,
+                                false,
+                                &[Op::dst_o(f.reg, f.mask)],
+                            );
+                            l.sm5.body.push(siv);
+                            let last = l.sm5.body.len() - 4;
+                            let len_old = (l.sm5.body[last] >> 24) & 0x7F;
+                            l.sm5.body[last] =
+                                (l.sm5.body[last] & 0x80FF_FFFF) | ((len_old + 1) << 24);
+                            continue;
+                        }
+                    } else if up == "SV_INSIDETESSFACTOR" {
+                        if let Some(siv) = tess_factor_siv_code(domain, true, inner_idx) {
+                            f.sysval = siv;
+                            inner_idx += 1;
+                            l.sm5.emit_body(
+                                OP_DCL_OUTPUT_SIV,
+                                false,
+                                false,
+                                &[Op::dst_o(f.reg, f.mask)],
+                            );
+                            l.sm5.body.push(siv);
+                            let last = l.sm5.body.len() - 4;
+                            let len_old = (l.sm5.body[last] >> 24) & 0x7F;
+                            l.sm5.body[last] =
+                                (l.sm5.body[last] & 0x80FF_FFFF) | ((len_old + 1) << 24);
+                            continue;
+                        }
+                    }
+                    l.sm5
+                        .emit_body(OP_DCL_OUTPUT, false, false, &[Op::dst_o(f.reg, f.mask)]);
+                }
+
+                for p in &pcf.params {
+                    match &p.ty {
+                        Ty::InputPatch(elem, n) => {
+                            let mut all_regs = Vec::with_capacity(n * cp_in_fields.len().max(1));
+                            for ci in 0..*n {
+                                for f in &cp_in_fields {
+                                    let r = l.alloc_temp();
+                                    l.sm5.emit_body(
+                                        OP_MOV,
+                                        false,
+                                        false,
+                                        &[
+                                            Op::dst_r(r, f.mask),
+                                            Op::src_v2d(
+                                                Reg::InputControlPoint,
+                                                ci as u32,
+                                                f.reg,
+                                                [0, 1, 2, 3],
+                                            ),
+                                        ],
+                                    );
+                                    all_regs.push(r);
+                                }
+                            }
+                            l.insert_var(
+                                p.name.clone(),
+                                Val {
+                                    ty: Ty::Array(Box::new((**elem).clone()), *n),
+                                    regs: all_regs,
+                                },
+                            );
+                        }
+                        Ty::OutputPatch(elem, n) => {
+                            let mut all_regs = Vec::with_capacity(n * osgn_elems.len().max(1));
+                            for ci in 0..*n {
+                                for f in &osgn_elems {
+                                    let r = l.alloc_temp();
+                                    l.sm5.emit_body(
+                                        OP_MOV,
+                                        false,
+                                        false,
+                                        &[
+                                            Op::dst_r(r, f.mask),
+                                            Op::src_v2d(
+                                                Reg::OutputControlPoint,
+                                                ci as u32,
+                                                f.reg,
+                                                [0, 1, 2, 3],
+                                            ),
+                                        ],
+                                    );
+                                    all_regs.push(r);
+                                }
+                            }
+                            l.insert_var(
+                                p.name.clone(),
+                                Val {
+                                    ty: Ty::Array(Box::new((**elem).clone()), *n),
+                                    regs: all_regs,
+                                },
+                            );
+                        }
+                        _ => {
+                            if let Some(sem) = &p.semantic {
+                                if sem.name.eq_ignore_ascii_case("SV_PRIMITIVEID") {
+                                    l.sm5.emit_body(
+                                        OP_DCL_INPUT,
+                                        false,
+                                        false,
+                                        &[Op::scalar_sys(Reg::InputPrimitiveId)],
+                                    );
+                                    let r = l.alloc_temp();
+                                    l.sm5.emit_body(
+                                        OP_MOV,
+                                        false,
+                                        false,
+                                        &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::InputPrimitiveId)],
+                                    );
+                                    l.insert_var(
+                                        p.name.clone(),
+                                        Val {
+                                            ty: p.ty.clone(),
+                                            regs: vec![r],
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                l.entry_ret_ty = pcf.ret_ty.clone();
+                l.entry_outputs = pc_fields;
+                l.lower_stmt_list(&pcf.body)?;
+                if pcf.ret_ty.is_void() || l.sm5.body.last().copied() != Some(ret_tok) {
+                    l.sm5.emit_body(OP_RET, false, false, &[]);
+                }
+                l.pop_scope();
+
+                // Skip trailing entry-body lowering below by finishing container directly.
+                let is_sm51 = l.sm5.is_sm51;
+                let num_temps = l.next_temp;
+                let (rdef, isgn, osgn) =
+                    l.build_rdef_and_sigs(is_sm51, 3, &isgn_elems, &osgn_elems);
+                let shex = l.sm5.finish_shex(3, num_temps);
+                return Ok(build_dxbc_container(&[
+                    (b"RDEF", &rdef),
+                    (b"ISGN", &isgn),
+                    (b"OSGN", &osgn),
+                    (b"SHEX", &shex),
+                ]));
+            }
+            4 => {
+                // Domain Shader (ds_5_0)
+                let domain_str = entry
+                    .attrs
+                    .iter()
+                    .find(|a| a.name == "domain")
+                    .and_then(|a| a.str_args.first())
+                    .map(String::as_str)
+                    .unwrap_or("tri");
+                let domain = tess_domain_from_str(domain_str).ok_or_else(|| {
+                    l.err(
+                        entry.span,
+                        "X3000",
+                        format!("unsupported domain shader domain `{domain_str}`"),
+                    )
+                })?;
+                l.sm5
+                    .emit_decl_words(u32::from(OP_DCL_TESS_DOMAIN) | (domain << 11), &[], &[]);
+
+                let mut pc_reg = 0u32;
+                let mut cp_reg = 0u32;
+                for p in &entry.params {
+                    if let Ty::OutputPatch(elem, n) = &p.ty {
+                        let in_cp = (*n as u32).clamp(1, 32);
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_INPUT_CONTROL_POINT_COUNT) | (in_cp << 11),
+                            &[],
+                            &[],
+                        );
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            elem,
+                            p.semantic.as_ref(),
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut cp_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        for f in &fields {
+                            if f.sysval == 1 {
+                                l.sm5.emit_decl_words(
+                                    u32::from(OP_DCL_INPUT_SIV),
+                                    &[Op::dcl_v2d(Reg::InputControlPoint, in_cp, f.reg, f.mask)],
+                                    &[1],
+                                );
+                            } else {
+                                l.sm5.emit_decl_words(
+                                    u32::from(OP_DCL_INPUT),
+                                    &[Op::dcl_v2d(Reg::InputControlPoint, in_cp, f.reg, f.mask)],
+                                    &[],
+                                );
+                            }
+                        }
+                        let mut all_regs = Vec::with_capacity(n * fields.len().max(1));
+                        for ci in 0..*n {
+                            for f in &fields {
+                                let r = l.alloc_temp();
+                                l.sm5.emit_body(
+                                    OP_MOV,
+                                    false,
+                                    false,
+                                    &[
+                                        Op::dst_r(r, f.mask),
+                                        Op::src_v2d(
+                                            Reg::InputControlPoint,
+                                            ci as u32,
+                                            f.reg,
+                                            [0, 1, 2, 3],
+                                        ),
+                                    ],
+                                );
+                                all_regs.push(r);
+                            }
+                        }
+                        l.insert_var(
+                            p.name.clone(),
+                            Val {
+                                ty: Ty::Array(Box::new((**elem).clone()), *n),
+                                regs: all_regs,
+                            },
+                        );
+                        isgn_elems.extend(fields);
+                    } else if let Some(sem) = &p.semantic {
+                        let up = sem.name.to_ascii_uppercase();
+                        if up == "SV_DOMAINLOCATION" {
+                            let mask = ty_mask(&p.ty);
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT),
+                                &[Op::dcl_domain_point(mask)],
+                                &[],
+                            );
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(r, mask), Op::src_domain_point([0, 1, 2, 3])],
+                            );
+                            l.insert_var(
+                                p.name.clone(),
+                                Val {
+                                    ty: p.ty.clone(),
+                                    regs: vec![r],
+                                },
+                            );
+                        } else if up == "SV_PRIMITIVEID" {
+                            l.sm5.emit_decl_words(
+                                u32::from(OP_DCL_INPUT),
+                                &[Op::scalar_sys(Reg::InputPrimitiveId)],
+                                &[],
+                            );
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(r, 0x1), Op::scalar_sys(Reg::InputPrimitiveId)],
+                            );
+                            l.insert_var(
+                                p.name.clone(),
+                                Val {
+                                    ty: p.ty.clone(),
+                                    regs: vec![r],
+                                },
+                            );
+                        }
+                    } else if matches!(p.ty, Ty::Struct(_)) {
+                        // Patch constant struct parameter
+                        let mut fields = Vec::new();
+                        l.flatten_sig_type(
+                            &p.ty,
+                            None,
+                            p.interp,
+                            Vec::new(),
+                            false,
+                            &mut pc_reg,
+                            &mut fields,
+                            p.span,
+                        )?;
+                        let mut outer_idx = 0usize;
+                        let mut inner_idx = 0usize;
+                        let mut regs = Vec::with_capacity(fields.len());
+                        for f in &mut fields {
+                            let up = f.semantic.name.to_ascii_uppercase();
+                            let siv = if up == "SV_TESSFACTOR" {
+                                let s = tess_factor_siv_code(domain, false, outer_idx);
+                                outer_idx += 1;
+                                s
+                            } else if up == "SV_INSIDETESSFACTOR" {
+                                let s = tess_factor_siv_code(domain, true, inner_idx);
+                                inner_idx += 1;
+                                s
+                            } else {
+                                None
+                            };
+                            if let Some(sv) = siv {
+                                f.sysval = sv;
+                                l.sm5.emit_decl_words(
+                                    u32::from(OP_DCL_INPUT_SIV),
+                                    &[Op::dcl_vpc(f.reg, f.mask)],
+                                    &[sv],
+                                );
+                            } else {
+                                l.sm5.emit_decl_words(
+                                    u32::from(OP_DCL_INPUT),
+                                    &[Op::dcl_vpc(f.reg, f.mask)],
+                                    &[],
+                                );
+                            }
+                            let r = l.alloc_temp();
+                            l.sm5.emit_body(
+                                OP_MOV,
+                                false,
+                                false,
+                                &[Op::dst_r(r, f.mask), Op::src_vpc(f.reg, [0, 1, 2, 3])],
+                            );
+                            regs.push(r);
+                        }
+                        l.insert_var(
+                            p.name.clone(),
+                            Val {
+                                ty: p.ty.clone(),
+                                regs,
+                            },
+                        );
+                    }
+                }
+
+                let mut out_reg = 0u32;
+                l.flatten_sig_type(
+                    &entry.ret_ty,
+                    entry.ret_semantic.as_ref(),
+                    InterpMode::Linear,
+                    Vec::new(),
+                    false,
+                    &mut out_reg,
+                    &mut osgn_elems,
+                    entry.span,
+                )?;
+                for f in &osgn_elems {
+                    if matches!(f.sysval, 1 | 4 | 5 | 7) {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT_SIV),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[f.sysval],
+                        );
+                    } else {
+                        l.sm5.emit_decl_words(
+                            u32::from(OP_DCL_OUTPUT),
+                            &[Op::dst_o(f.reg, f.mask)],
+                            &[],
+                        );
+                    }
+                }
+                l.entry_outputs = osgn_elems.clone();
+            }
             5 => {
                 // Compute
                 let mut wg = [1u32, 1, 1];
@@ -5299,12 +6458,33 @@ impl<'a> Lowerer<'a> {
         let is_sm51 = l.sm5.is_sm51;
         let num_temps = l.next_temp;
         let prog_type = target.stage_code();
+        let (rdef, isgn, osgn) =
+            l.build_rdef_and_sigs(is_sm51, prog_type, &isgn_elems, &osgn_elems);
         let shex = l.sm5.finish_shex(prog_type, num_temps);
 
+        if prog_type == 5 {
+            Ok(build_dxbc_container(&[(b"RDEF", &rdef), (b"SHEX", &shex)]))
+        } else {
+            Ok(build_dxbc_container(&[
+                (b"RDEF", &rdef),
+                (b"ISGN", &isgn),
+                (b"OSGN", &osgn),
+                (b"SHEX", &shex),
+            ]))
+        }
+    }
+
+    fn build_rdef_and_sigs(
+        &self,
+        is_sm51: bool,
+        prog_type: u16,
+        isgn_elems: &[SigField],
+        osgn_elems: &[SigField],
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         // Build RDEF chunk
         let mut rdef_cbs = Vec::new();
-        for &cb_idx in &l.used_cbs {
-            let cb = &l.cbuffers[cb_idx];
+        for &cb_idx in &self.used_cbs {
+            let cb = &self.cbuffers[cb_idx];
             rdef_cbs.push(DxbcConstantBufferDesc {
                 name: cb.name.clone(),
                 buffer_type: 0,
@@ -5314,8 +6494,8 @@ impl<'a> Lowerer<'a> {
             });
         }
         let mut rdef_rbs_with_space = Vec::new();
-        for &cb_idx in &l.used_cbs {
-            let cb = &l.cbuffers[cb_idx];
+        for &cb_idx in &self.used_cbs {
+            let cb = &self.cbuffers[cb_idx];
             rdef_rbs_with_space.push((
                 DxbcResourceBindingDesc {
                     name: cb.name.clone(),
@@ -5331,8 +6511,8 @@ impl<'a> Lowerer<'a> {
                 cb.sym_id,
             ));
         }
-        for rname in &l.used_resources {
-            let res = &l.resources[rname];
+        for rname in &self.used_resources {
+            let res = &self.resources[rname];
             let (sit, ret, dim) = match &res.ty {
                 Ty::Buffer(elem) => (2, sm5_res_ret_info(elem).0, 1),
                 Ty::Texture2D(elem) => (2, sm5_res_ret_info(elem).0, 4),
@@ -5342,11 +6522,14 @@ impl<'a> Lowerer<'a> {
                 Ty::TextureCube(elem) => (2, sm5_res_ret_info(elem).0, 9),
                 Ty::TextureCubeArray(elem) => (2, sm5_res_ret_info(elem).0, 10),
                 Ty::RwTexture2D(elem) => (4, sm5_res_ret_info(elem).0, 4),
+                Ty::RwBuffer(elem) => (4, sm5_res_ret_info(elem).0, 1),
                 Ty::SamplerState { .. } => (3, 0, 0),
                 // Spec: d3dcommon.h D3D_SRV_DIMENSION_BUFFER = 1 (9 is TEXTURECUBE).
                 Ty::StructuredBuffer(_) => (5, 0, 1),
                 Ty::ByteAddressBuffer { rw: false } => (7, 0, 11),
-                Ty::RwStructuredBuffer(_) => (6, 0, 1),
+                Ty::RwStructuredBuffer(_)
+                | Ty::AppendStructuredBuffer(_)
+                | Ty::ConsumeStructuredBuffer(_) => (6, 0, 1),
                 Ty::ByteAddressBuffer { rw: true } => (8, 0, 11),
                 _ => (2, 5, 4),
             };
@@ -5407,17 +6590,7 @@ impl<'a> Lowerer<'a> {
 
         let isgn = encode_dxbc_signature_chunk(&isgn_tuples);
         let osgn = encode_dxbc_signature_chunk(&osgn_tuples);
-
-        if prog_type == 5 {
-            Ok(build_dxbc_container(&[(b"RDEF", &rdef), (b"SHEX", &shex)]))
-        } else {
-            Ok(build_dxbc_container(&[
-                (b"RDEF", &rdef),
-                (b"ISGN", &isgn),
-                (b"OSGN", &osgn),
-                (b"SHEX", &shex),
-            ]))
-        }
+        (rdef, isgn, osgn)
     }
 }
 

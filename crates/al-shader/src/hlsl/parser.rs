@@ -10,6 +10,7 @@ enum TokKind {
     IntLit(i64),
     UintLit(u64),
     FloatLit(f32),
+    StringLit(String),
     LParen,
     RParen,
     LBrace,
@@ -84,6 +85,41 @@ fn tokenize(src: &str, source_name: &str) -> Result<Vec<Token>, HlslCompileError
         }
         let col = i - line_start + 1;
         let span = Span::new(line, col);
+
+        // String literals (e.g. [domain("tri")], [patchconstantfunc("HSConst")])
+        if ch == b'"' {
+            i += 1;
+            let mut s = String::new();
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    i += 1;
+                    s.push(b[i] as char);
+                    i += 1;
+                } else {
+                    if b[i] == b'\n' {
+                        line += 1;
+                        line_start = i + 1;
+                    }
+                    s.push(b[i] as char);
+                    i += 1;
+                }
+            }
+            if i >= b.len() {
+                return Err(HlslCompileError::new(
+                    source_name,
+                    line,
+                    col,
+                    "X3000",
+                    "unterminated string literal",
+                ));
+            }
+            i += 1;
+            toks.push(Token {
+                kind: TokKind::StringLit(s),
+                span,
+            });
+            continue;
+        }
 
         // Numbers: starts with digit OR `.` followed by digit
         if ch.is_ascii_digit() || (ch == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
@@ -461,9 +497,17 @@ impl<'a> Parser<'a> {
                     | "Texture2DMS"
                     | "RWTexture2D"
                     | "Buffer"
+                    | "RWBuffer"
                     | "StructuredBuffer"
                     | "RWStructuredBuffer"
+                    | "AppendStructuredBuffer"
+                    | "ConsumeStructuredBuffer"
                     | "ConstantBuffer"
+                    | "PointStream"
+                    | "LineStream"
+                    | "TriangleStream"
+                    | "InputPatch"
+                    | "OutputPatch"
                     | "vector"
                     | "matrix"
             )
@@ -478,18 +522,46 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let (name, _) = self.expect_ident("attribute name")?;
             let mut args = Vec::new();
+            let mut str_args = Vec::new();
+            let mut float_args = Vec::new();
             if self.eat(&TokKind::LParen) {
                 if !matches!(self.cur().kind, TokKind::RParen) {
                     loop {
-                        let e = self.parse_assign()?;
-                        let v = eval_const_i64_with(&e, &self.const_ints).ok_or_else(|| {
-                            self.err(
-                                e.span,
-                                "X3000",
-                                "attribute argument must be constant integer",
-                            )
-                        })?;
-                        args.push(v);
+                        match self.cur().kind.clone() {
+                            TokKind::StringLit(s) => {
+                                self.pos += 1;
+                                str_args.push(s);
+                            }
+                            TokKind::FloatLit(f) => {
+                                self.pos += 1;
+                                float_args.push(f);
+                            }
+                            TokKind::Minus
+                                if matches!(
+                                    self.toks.get(self.pos + 1).map(|t| &t.kind),
+                                    Some(TokKind::FloatLit(_))
+                                ) =>
+                            {
+                                self.pos += 1;
+                                if let TokKind::FloatLit(f) = self.cur().kind {
+                                    self.pos += 1;
+                                    float_args.push(-f);
+                                }
+                            }
+                            _ => {
+                                let e = self.parse_assign()?;
+                                let v = eval_const_i64_with(&e, &self.const_ints).ok_or_else(
+                                    || {
+                                        self.err(
+                                            e.span,
+                                            "X3000",
+                                            "attribute argument must be constant integer, float, or string",
+                                        )
+                                    },
+                                )?;
+                                args.push(v);
+                            }
+                        }
                         if !self.eat(&TokKind::Comma) {
                             break;
                         }
@@ -501,6 +573,8 @@ impl<'a> Parser<'a> {
             attrs.push(Attr {
                 name,
                 args,
+                str_args,
+                float_args,
                 _span: span,
             });
         }
@@ -530,6 +604,7 @@ impl<'a> Parser<'a> {
                             | "globallycoherent"
                             | "unorm"
                             | "snorm"
+                            | "struct"
                     ) =>
                 {
                     self.pos += 1;
@@ -543,7 +618,7 @@ impl<'a> Parser<'a> {
         }
         match name.as_str() {
             "Texture2D" | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray"
-            | "Texture2DMS" | "RWTexture2D" | "Buffer" => {
+            | "Texture2DMS" | "RWTexture2D" | "Buffer" | "RWBuffer" => {
                 let elem = if self.eat(&TokKind::Lt) {
                     let t = self.parse_type()?;
                     if self.eat(&TokKind::Comma) {
@@ -569,26 +644,77 @@ impl<'a> Parser<'a> {
                     "TextureCubeArray" => Ty::TextureCubeArray(Box::new(elem)),
                     "Texture2DMS" => Ty::Texture2DMS(Box::new(elem)),
                     "RWTexture2D" => Ty::RwTexture2D(Box::new(elem)),
+                    "RWBuffer" => Ty::RwBuffer(Box::new(elem)),
                     _ => Ty::Buffer(Box::new(elem)),
                 })
             }
-            "StructuredBuffer" => {
+            "StructuredBuffer"
+            | "RWStructuredBuffer"
+            | "AppendStructuredBuffer"
+            | "ConsumeStructuredBuffer" => {
                 self.expect(&TokKind::Lt, "`<`")?;
-                let elem = self.parse_type()?;
+                let base_elem = self.parse_type()?;
+                let dims = self.parse_optional_array_dims()?;
+                let elem = Self::wrap_array_dims(base_elem, &dims);
                 self.expect(&TokKind::Gt, "`>`")?;
-                Ok(Ty::StructuredBuffer(Box::new(elem)))
-            }
-            "RWStructuredBuffer" => {
-                self.expect(&TokKind::Lt, "`<`")?;
-                let elem = self.parse_type()?;
-                self.expect(&TokKind::Gt, "`>`")?;
-                Ok(Ty::RwStructuredBuffer(Box::new(elem)))
+                Ok(match name.as_str() {
+                    "StructuredBuffer" => Ty::StructuredBuffer(Box::new(elem)),
+                    "RWStructuredBuffer" => Ty::RwStructuredBuffer(Box::new(elem)),
+                    "AppendStructuredBuffer" => Ty::AppendStructuredBuffer(Box::new(elem)),
+                    _ => Ty::ConsumeStructuredBuffer(Box::new(elem)),
+                })
             }
             "ConstantBuffer" => {
                 self.expect(&TokKind::Lt, "`<`")?;
-                let elem = self.parse_type()?;
+                let base_elem = self.parse_type()?;
+                let dims = self.parse_optional_array_dims()?;
+                let elem = Self::wrap_array_dims(base_elem, &dims);
                 self.expect(&TokKind::Gt, "`>`")?;
                 Ok(Ty::ConstantBuffer(Box::new(elem)))
+            }
+            "PointStream" | "LineStream" | "TriangleStream" => {
+                self.expect(&TokKind::Lt, "`<`")?;
+                let elem = self.parse_type()?;
+                self.expect(&TokKind::Gt, "`>`")?;
+                Ok(match name.as_str() {
+                    "PointStream" => Ty::PointStream(Box::new(elem)),
+                    "LineStream" => Ty::LineStream(Box::new(elem)),
+                    _ => Ty::TriangleStream(Box::new(elem)),
+                })
+            }
+            "InputPatch" | "OutputPatch" => {
+                self.expect(&TokKind::Lt, "`<`")?;
+                let elem = self.parse_type()?;
+                self.expect(&TokKind::Comma, "`,`")?;
+                let n = match self.cur().kind {
+                    TokKind::IntLit(v) => {
+                        self.pos += 1;
+                        v.clamp(1, 32) as usize
+                    }
+                    TokKind::UintLit(v) => {
+                        self.pos += 1;
+                        (v as i64).clamp(1, 32) as usize
+                    }
+                    TokKind::Ident(ref s) => {
+                        let v = self.const_ints.get(s).copied().unwrap_or(1);
+                        self.pos += 1;
+                        v.clamp(1, 32) as usize
+                    }
+                    _ => {
+                        let s = self.cur().span;
+                        return Err(self.err(
+                            s,
+                            "X3000",
+                            "patch control point count must be an integer constant",
+                        ));
+                    }
+                };
+                self.expect(&TokKind::Gt, "`>`")?;
+                Ok(if name == "InputPatch" {
+                    Ty::InputPatch(Box::new(elem), n)
+                } else {
+                    Ty::OutputPatch(Box::new(elem), n)
+                })
             }
             "vector" => {
                 self.expect(&TokKind::Lt, "`<`")?;
@@ -839,7 +965,9 @@ impl<'a> Parser<'a> {
             let attrs = self.parse_attrs()?;
             match &self.cur().kind {
                 TokKind::Ident(s) if s == "struct" => {
-                    decls.push(TopDecl::Struct(self.parse_struct_decl()?));
+                    if let Some(sd) = self.parse_struct_decl()? {
+                        decls.push(TopDecl::Struct(sd));
+                    }
                 }
                 TokKind::Ident(s) if s == "cbuffer" || s == "tbuffer" => {
                     decls.push(TopDecl::CBuffer(self.parse_cbuffer_decl()?));
@@ -900,9 +1028,12 @@ impl<'a> Parser<'a> {
                                 | Ty::Texture2DMS(_)
                                 | Ty::RwTexture2D(_)
                                 | Ty::Buffer(_)
+                                | Ty::RwBuffer(_)
                                 | Ty::SamplerState { .. }
                                 | Ty::StructuredBuffer(_)
                                 | Ty::RwStructuredBuffer(_)
+                                | Ty::AppendStructuredBuffer(_)
+                                | Ty::ConsumeStructuredBuffer(_)
                                 | Ty::ConstantBuffer(_)
                                 | Ty::ByteAddressBuffer { .. }
                         )
@@ -1013,16 +1144,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_struct_decl(&mut self) -> Result<StructDecl, HlslCompileError> {
+    fn parse_struct_decl(&mut self) -> Result<Option<StructDecl>, HlslCompileError> {
         let span = self.cur().span;
         self.pos += 1; // "struct"
         let (name, _) = self.expect_ident("struct name")?;
+        if self.eat(&TokKind::Semi) {
+            // Forward struct declaration: `struct Foo;`
+            self.struct_names.insert(name);
+            return Ok(None);
+        }
+        self.struct_names.insert(name.clone());
         self.expect(&TokKind::LBrace, "`{`")?;
         let fields = self.parse_field_list()?;
         self.expect(&TokKind::RBrace, "`}`")?;
         let _ = self.eat(&TokKind::Semi);
-        self.struct_names.insert(name.clone());
-        Ok(StructDecl { name, fields, span })
+        Ok(Some(StructDecl { name, fields, span }))
     }
 
     fn parse_cbuffer_decl(&mut self) -> Result<CBufferDecl, HlslCompileError> {
@@ -1142,6 +1278,7 @@ impl<'a> Parser<'a> {
                 let mut nopersp = false;
                 let mut centroid = false;
                 let mut sample = false;
+                let mut gs_prim = None;
                 while let TokKind::Ident(s) = &self.cur().kind {
                     match s.as_str() {
                         "in" => {
@@ -1154,6 +1291,26 @@ impl<'a> Parser<'a> {
                         }
                         "inout" => {
                             dir = ParamDir::InOut;
+                            self.pos += 1;
+                        }
+                        "point" => {
+                            gs_prim = Some(GsInputPrim::Point);
+                            self.pos += 1;
+                        }
+                        "line" => {
+                            gs_prim = Some(GsInputPrim::Line);
+                            self.pos += 1;
+                        }
+                        "triangle" => {
+                            gs_prim = Some(GsInputPrim::Triangle);
+                            self.pos += 1;
+                        }
+                        "lineadj" => {
+                            gs_prim = Some(GsInputPrim::LineAdj);
+                            self.pos += 1;
+                        }
+                        "triangleadj" => {
+                            gs_prim = Some(GsInputPrim::TriangleAdj);
                             self.pos += 1;
                         }
                         "nointerpolation" => {
@@ -1198,6 +1355,7 @@ impl<'a> Parser<'a> {
                 params.push(ParamDecl {
                     dir,
                     interp,
+                    gs_prim,
                     ty: p_ty,
                     name: p_name,
                     semantic,
@@ -2015,11 +2173,34 @@ pub(crate) fn parse_hlsl(
     default_row_major: bool,
 ) -> Result<TranslationUnit, HlslCompileError> {
     let toks = tokenize(src, source_name)?;
+    // Pre-scan top-level `struct <Ident>` names so forward-referenced structs
+    // inside `StructuredBuffer<T>`, `ConstantBuffer<T>`, and nested structs parse cleanly.
+    let mut struct_names = BTreeSet::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i].kind {
+            TokKind::LBrace => brace_depth += 1,
+            TokKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            TokKind::Ident(s) if brace_depth == 0 && s == "struct" => {
+                if let Some(TokKind::Ident(sname)) = toks.get(i + 1).map(|t| &t.kind) {
+                    if matches!(
+                        toks.get(i + 2).map(|t| &t.kind),
+                        Some(TokKind::LBrace | TokKind::Semi)
+                    ) {
+                        struct_names.insert(sname.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
     let mut p = Parser {
         source_name,
         toks,
         pos: 0,
-        struct_names: BTreeSet::new(),
+        struct_names,
         typedefs: BTreeMap::new(),
         const_ints: BTreeMap::new(),
         default_row_major,

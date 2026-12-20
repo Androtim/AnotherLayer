@@ -4450,6 +4450,48 @@ pub(crate) fn eval_method_call(
     args: &[Expr],
     span: Span,
 ) -> Result<Val, HlslCompileError> {
+    if let ExprKind::Ident(sname) = &obj.kind {
+        if let Some(stream_ty) =
+            l.gs_stream_var.as_ref().and_then(
+                |(n, ty)| {
+                    if n == sname {
+                        Some(ty.clone())
+                    } else {
+                        None
+                    }
+                },
+            )
+        {
+            return match method {
+                "Append" => {
+                    expect_arg_count(l, "Stream.Append", args, 1, span)?;
+                    let v = l.eval_expr(&args[0])?;
+                    let cv = l.cast_val(&v, &stream_ty, args[0].span)?;
+                    l.free_val(&v);
+                    l.emit_return_value_writes(&cv, span)?;
+                    l.free_val(&cv);
+                    l.sm5.emit_body(OP_EMIT, false, false, &[]);
+                    Ok(Val {
+                        ty: Ty::Scalar(ScalarTy::Void),
+                        regs: Vec::new(),
+                    })
+                }
+                "RestartStrip" => {
+                    expect_arg_count(l, "Stream.RestartStrip", args, 0, span)?;
+                    l.sm5.emit_body(OP_CUT, false, false, &[]);
+                    Ok(Val {
+                        ty: Ty::Scalar(ScalarTy::Void),
+                        regs: Vec::new(),
+                    })
+                }
+                _ => Err(l.err(
+                    span,
+                    "X3020",
+                    format!("unsupported geometry stream method `{method}`"),
+                )),
+            };
+        }
+    }
     let (res_ty, t_slot, t_sym_id) = resolve_resource_by_expr(l, obj, span)?;
     match res_ty {
         Ty::Texture2D(elem) => {
@@ -4896,7 +4938,69 @@ pub(crate) fn eval_method_call(
                 format!("unsupported Buffer method `{method}`"),
             )),
         },
+        Ty::RwBuffer(elem) => match method {
+            "Load" => {
+                expect_arg_count(l, "RWBuffer.Load", args, 1, span)?;
+                validate_tex_elem_ty(l, &elem, "RWBuffer.Load", span)?;
+                let idx_v = l.eval_expr(&args[0])?;
+                let idx_i = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                l.free_val(&idx_v);
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_LD_UAV_TYPED,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, ty_mask(&elem)),
+                        Op::src_r(idx_i.regs[0], [0, 0, 0, 0]),
+                        l.op_u_src(t_sym_id, t_slot, [0, 1, 2, 3]),
+                    ],
+                );
+                l.free_val(&idx_i);
+                Ok(Val {
+                    ty: *elem,
+                    regs: vec![dst],
+                })
+            }
+            "GetDimensions" => emit_resinfo_get_dimensions(
+                l,
+                &ResTarget {
+                    label: "RWBuffer",
+                    sym_id: t_sym_id,
+                    slot: t_slot,
+                    coord_comps: 1,
+                    is_uav: true,
+                },
+                args,
+                &[0],
+                false,
+                span,
+            ),
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported RWBuffer method `{method}`"),
+            )),
+        },
         Ty::StructuredBuffer(elem) => match method {
+            "Load" => {
+                expect_arg_count(l, "StructuredBuffer.Load", args, 1, span)?;
+                let idx_v = l.eval_expr(&args[0])?;
+                let idx_u = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&idx_v);
+                let out = l.load_from_structured(
+                    false,
+                    false,
+                    t_sym_id,
+                    t_slot,
+                    idx_u.regs[0],
+                    0,
+                    &elem,
+                    span,
+                )?;
+                l.free_val(&idx_u);
+                Ok(out)
+            }
             "GetDimensions" => {
                 let stride = l.byte_size_for(&elem).max(4);
                 emit_bufinfo_get_dimensions(
@@ -4920,6 +5024,52 @@ pub(crate) fn eval_method_call(
             )),
         },
         Ty::RwStructuredBuffer(elem) => match method {
+            "Load" => {
+                expect_arg_count(l, "RWStructuredBuffer.Load", args, 1, span)?;
+                let idx_v = l.eval_expr(&args[0])?;
+                let idx_u = l.cast_val(&idx_v, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                l.free_val(&idx_v);
+                let out = l.load_from_structured(
+                    true,
+                    false,
+                    t_sym_id,
+                    t_slot,
+                    idx_u.regs[0],
+                    0,
+                    &elem,
+                    span,
+                )?;
+                l.free_val(&idx_u);
+                Ok(out)
+            }
+            "IncrementCounter" => {
+                expect_arg_count(l, "RWStructuredBuffer.IncrementCounter", args, 0, span)?;
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IMM_ATOMIC_ALLOC,
+                    false,
+                    false,
+                    &[Op::dst_r(dst, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                    regs: vec![dst],
+                })
+            }
+            "DecrementCounter" => {
+                expect_arg_count(l, "RWStructuredBuffer.DecrementCounter", args, 0, span)?;
+                let dst = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IMM_ATOMIC_CONSUME,
+                    false,
+                    false,
+                    &[Op::dst_r(dst, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                );
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Uint),
+                    regs: vec![dst],
+                })
+            }
             "GetDimensions" => {
                 let stride = l.byte_size_for(&elem).max(4);
                 emit_bufinfo_get_dimensions(
@@ -4940,6 +5090,86 @@ pub(crate) fn eval_method_call(
                 span,
                 "X3020",
                 format!("unsupported RWStructuredBuffer method `{method}`"),
+            )),
+        },
+        Ty::AppendStructuredBuffer(elem) => match method {
+            "Append" => {
+                expect_arg_count(l, "AppendStructuredBuffer.Append", args, 1, span)?;
+                let val = l.eval_expr(&args[0])?;
+                let cv = l.cast_val(&val, &elem, args[0].span)?;
+                l.free_val(&val);
+                let idx_r = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IMM_ATOMIC_ALLOC,
+                    false,
+                    false,
+                    &[Op::dst_r(idx_r, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                );
+                l.store_to_structured_typed(false, t_sym_id, t_slot, idx_r, 0, &cv, &elem, span)?;
+                l.free_regs(&[idx_r]);
+                l.free_val(&cv);
+                Ok(Val {
+                    ty: Ty::Scalar(ScalarTy::Void),
+                    regs: Vec::new(),
+                })
+            }
+            "GetDimensions" => {
+                let stride = l.byte_size_for(&elem).max(4);
+                emit_bufinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label: "AppendStructuredBuffer",
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        coord_comps: 1,
+                        is_uav: true,
+                    },
+                    Some(stride),
+                    args,
+                    span,
+                )
+            }
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported AppendStructuredBuffer method `{method}`"),
+            )),
+        },
+        Ty::ConsumeStructuredBuffer(elem) => match method {
+            "Consume" => {
+                expect_arg_count(l, "ConsumeStructuredBuffer.Consume", args, 0, span)?;
+                let idx_r = l.alloc_temp();
+                l.sm5.emit_body(
+                    OP_IMM_ATOMIC_CONSUME,
+                    false,
+                    false,
+                    &[Op::dst_r(idx_r, 0x1), l.op_u_dst(t_sym_id, t_slot, 0xF)],
+                );
+                let out =
+                    l.load_from_structured(true, false, t_sym_id, t_slot, idx_r, 0, &elem, span)?;
+                l.free_regs(&[idx_r]);
+                Ok(out)
+            }
+            "GetDimensions" => {
+                let stride = l.byte_size_for(&elem).max(4);
+                emit_bufinfo_get_dimensions(
+                    l,
+                    &ResTarget {
+                        label: "ConsumeStructuredBuffer",
+                        sym_id: t_sym_id,
+                        slot: t_slot,
+                        coord_comps: 1,
+                        is_uav: true,
+                    },
+                    Some(stride),
+                    args,
+                    span,
+                )
+            }
+            _ => Err(l.err(
+                span,
+                "X3020",
+                format!("unsupported ConsumeStructuredBuffer method `{method}`"),
             )),
         },
         Ty::ByteAddressBuffer { rw } => {

@@ -11,9 +11,15 @@ pub(crate) enum Reg {
     Sampler = 6,
     Resource = 7,
     ConstantBuffer = 8,
+    InputPrimitiveId = 11,
     OutputDepth = 12,
     Null = 13,
     OutputCoverageMask = 15,
+    OutputControlPointId = 22,
+    InputControlPoint = 25,
+    OutputControlPoint = 26,
+    InputPatchConstant = 27,
+    InputDomainPoint = 28,
     Uav = 30,
     Tgsm = 31,
     ThreadId = 32,
@@ -21,6 +27,7 @@ pub(crate) enum Reg {
     ThreadIdInGroup = 34,
     InputCoverageMask = 35,
     ThreadIdInGroupFlattened = 36,
+    GsInstanceId = 37,
     OutputDepthGE = 38,
     OutputDepthLE = 39,
     OutputStencilRef = 41,
@@ -211,6 +218,118 @@ impl Op {
             swizzle: [0, 1, 2, 3],
             indices: [idx, 0, 0],
             index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dcl_v2d(reg: Reg, dim0: u32, dim1: u32, mask: u8) -> Self {
+        Self {
+            reg,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [dim0, dim1, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn src_v2d(reg: Reg, dim0: u32, dim1: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [dim0, dim1, 0],
+            index_dim: 2,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dcl_vpc(reg_idx: u32, mask: u8) -> Self {
+        Self {
+            reg: Reg::InputPatchConstant,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [reg_idx, 0, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn src_vpc(reg_idx: u32, swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::InputPatchConstant,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [reg_idx, 0, 0],
+            index_dim: 1,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn scalar_sys(reg: Reg) -> Self {
+        Self {
+            reg,
+            num_components: 1,
+            sel_mode: 0,
+            mask: 0x1,
+            swizzle: [0, 0, 0, 0],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn dcl_domain_point(mask: u8) -> Self {
+        Self {
+            reg: Reg::InputDomainPoint,
+            num_components: 4,
+            sel_mode: 0,
+            mask,
+            swizzle: [0, 1, 2, 3],
+            indices: [0, 0, 0],
+            index_dim: 0,
+            imm32: [0; 4],
+            neg: false,
+            abs: false,
+            rel_index: None,
+        }
+    }
+
+    pub const fn src_domain_point(swizzle: [u8; 4]) -> Self {
+        Self {
+            reg: Reg::InputDomainPoint,
+            num_components: 4,
+            sel_mode: 1,
+            mask: 0xF,
+            swizzle,
+            indices: [0, 0, 0],
+            index_dim: 0,
             imm32: [0; 4],
             neg: false,
             abs: false,
@@ -691,6 +810,7 @@ pub(crate) const OP_CASE: u16 = 0x06;
 pub(crate) const OP_CONTINUE: u16 = 0x07;
 #[allow(dead_code)]
 pub(crate) const OP_CONTINUEC: u16 = 0x08;
+pub(crate) const OP_CUT: u16 = 0x09;
 pub(crate) const OP_DEFAULT: u16 = 0x0A;
 pub(crate) const OP_DISCARD: u16 = 0x0D;
 pub(crate) const OP_DIV: u16 = 0x0E;
@@ -698,6 +818,7 @@ pub(crate) const OP_DP2: u16 = 0x0F;
 pub(crate) const OP_DP3: u16 = 0x10;
 pub(crate) const OP_DP4: u16 = 0x11;
 pub(crate) const OP_ELSE: u16 = 0x12;
+pub(crate) const OP_EMIT: u16 = 0x13;
 // Spec: d3d10TokenizedProgramFormat.hpp (`D3D10_SB_OPCODE_EQ = 0x18`)
 pub(crate) const OP_EQ: u16 = 0x18;
 pub(crate) const OP_ENDIF: u16 = 0x15;
@@ -764,8 +885,12 @@ pub(crate) const OP_XOR: u16 = 0x57;
 pub(crate) const OP_DCL_RESOURCE: u16 = 0x58;
 pub(crate) const OP_DCL_CONSTANT_BUFFER: u16 = 0x59;
 pub(crate) const OP_DCL_SAMPLER: u16 = 0x5A;
+pub(crate) const OP_DCL_OUTPUT_TOPOLOGY: u16 = 0x5C;
+pub(crate) const OP_DCL_INPUT_PRIMITIVE: u16 = 0x5D;
+pub(crate) const OP_DCL_MAX_OUTPUT_VERTEX_COUNT: u16 = 0x5E;
 pub(crate) const OP_DCL_INPUT: u16 = 0x5F;
 pub(crate) const OP_DCL_INPUT_SGV: u16 = 0x60;
+pub(crate) const OP_DCL_INPUT_SIV: u16 = 0x61;
 pub(crate) const OP_DCL_INPUT_PS: u16 = 0x62;
 pub(crate) const OP_DCL_INPUT_PS_SGV: u16 = 0x63;
 pub(crate) const OP_DCL_INPUT_PS_SIV: u16 = 0x64;
@@ -773,6 +898,9 @@ pub(crate) const OP_DCL_OUTPUT: u16 = 0x65;
 pub(crate) const OP_DCL_OUTPUT_SIV: u16 = 0x67;
 pub(crate) const OP_LOD: u16 = 0x6C;
 pub(crate) const OP_GATHER4: u16 = 0x6D;
+pub(crate) const OP_HS_DECLS: u16 = 0x71;
+pub(crate) const OP_HS_CONTROL_POINT_PHASE: u16 = 0x72;
+pub(crate) const OP_HS_FORK_PHASE: u16 = 0x73;
 pub(crate) const OP_BUFINFO: u16 = 0x79;
 pub(crate) const OP_DERIV_RTX_COARSE: u16 = 0x7A;
 pub(crate) const OP_DERIV_RTX_FINE: u16 = 0x7B;
@@ -793,6 +921,12 @@ pub(crate) const OP_IBFE: u16 = 0x8B;
 #[allow(dead_code)]
 pub(crate) const OP_BFI: u16 = 0x8C;
 pub(crate) const OP_BFREV: u16 = 0x8D;
+pub(crate) const OP_DCL_INPUT_CONTROL_POINT_COUNT: u16 = 0x93;
+pub(crate) const OP_DCL_OUTPUT_CONTROL_POINT_COUNT: u16 = 0x94;
+pub(crate) const OP_DCL_TESS_DOMAIN: u16 = 0x95;
+pub(crate) const OP_DCL_TESS_PARTITIONING: u16 = 0x96;
+pub(crate) const OP_DCL_TESS_OUTPUT_PRIMITIVE: u16 = 0x97;
+pub(crate) const OP_DCL_HS_MAX_TESSFACTOR: u16 = 0x98;
 pub(crate) const OP_DCL_THREAD_GROUP: u16 = 0x9B;
 pub(crate) const OP_DCL_UAV_TYPED: u16 = 0x9C;
 pub(crate) const OP_DCL_UAV_RAW: u16 = 0x9D;
@@ -815,6 +949,8 @@ pub(crate) const OP_ATOMIC_IMAX: u16 = 0xAE;
 pub(crate) const OP_ATOMIC_IMIN: u16 = 0xAF;
 pub(crate) const OP_ATOMIC_UMAX: u16 = 0xB0;
 pub(crate) const OP_ATOMIC_UMIN: u16 = 0xB1;
+pub(crate) const OP_IMM_ATOMIC_ALLOC: u16 = 0xB2;
+pub(crate) const OP_IMM_ATOMIC_CONSUME: u16 = 0xB3;
 pub(crate) const OP_IMM_ATOMIC_IADD: u16 = 0xB4;
 pub(crate) const OP_IMM_ATOMIC_AND: u16 = 0xB5;
 pub(crate) const OP_IMM_ATOMIC_OR: u16 = 0xB6;
@@ -828,3 +964,4 @@ pub(crate) const OP_IMM_ATOMIC_UMIN: u16 = 0xBD;
 pub(crate) const OP_EVAL_SNAPPED: u16 = 0xCB;
 pub(crate) const OP_EVAL_SAMPLE_INDEX: u16 = 0xCC;
 pub(crate) const OP_EVAL_CENTROID: u16 = 0xCD;
+pub(crate) const OP_DCL_GS_INSTANCE_COUNT: u16 = 0xCE;
