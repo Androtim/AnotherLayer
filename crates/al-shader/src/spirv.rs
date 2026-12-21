@@ -97,6 +97,8 @@ const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
 const OP_BITCAST: u16 = 124;
+const OP_S_NEGATE: u16 = 126;
+const OP_F_NEGATE: u16 = 127;
 const OP_I_ADD: u16 = 128;
 const OP_F_ADD: u16 = 129;
 const OP_I_SUB: u16 = 130;
@@ -118,6 +120,15 @@ const OP_MATRIX_TIMES_VECTOR: u16 = 145;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
 const OP_OUTER_PRODUCT: u16 = 147;
 const OP_DOT: u16 = 148;
+const OP_ANY: u16 = 154;
+const OP_ALL: u16 = 155;
+const OP_IS_NAN: u16 = 156;
+const OP_IS_INF: u16 = 157;
+const OP_LOGICAL_EQUAL: u16 = 164;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -151,6 +162,8 @@ const OP_NOT: u16 = 200;
 const OP_BIT_FIELD_INSERT: u16 = 201;
 const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+const OP_BIT_REVERSE: u16 = 204;
+const OP_BIT_COUNT: u16 = 205;
 const OP_EMIT_VERTEX: u16 = 218;
 const OP_END_PRIMITIVE: u16 = 219;
 const OP_EMIT_STREAM_VERTEX: u16 = 220;
@@ -433,15 +446,22 @@ const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
 const BUILTIN_PATCH_VERTICES: u32 = 14;
+const BUILTIN_FRAG_COORD: u32 = 15;
 const BUILTIN_FRONT_FACING: u32 = 17;
 const BUILTIN_SAMPLE_ID: u32 = 18;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_HELPER_INVOCATION: u32 = 23;
+const BUILTIN_NUM_WORKGROUPS: u32 = 24;
 const BUILTIN_WORKGROUP_SIZE: u32 = 25;
+const BUILTIN_WORKGROUP_ID: u32 = 26;
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
+const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+const BUILTIN_VERTEX_INDEX: u32 = 42;
+const BUILTIN_INSTANCE_INDEX: u32 = 43;
 const BUILTIN_VIEW_INDEX: u32 = 4440;
 const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
@@ -3457,7 +3477,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_atomic_checks: Vec<AtomicCheck> = Vec::new();
     let mut pending_barrier_checks: Vec<BarrierCheck> = Vec::new();
     let mut pending_gnu_checks: Vec<GroupNonUniformCheck> = Vec::new();
-    let mut pending_bitfield_checks: Vec<(u16, u32, u32)> = Vec::new();
+    struct BitfieldCheck {
+        op: u16,
+        res_ty: u32,
+        res_id: u32,
+        base_id: u32,
+        insert_id: Option<u32>,
+        off_id: u32,
+        cnt_id: u32,
+    }
+    let mut pending_bitfield_checks: Vec<BitfieldCheck> = Vec::new();
+    let mut pending_unary_type_checks: Vec<(u16, u32, u32, u32)> = Vec::new();
+    let mut pending_logical_binop_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
+    let mut builtin_var_decos: Vec<(u32, u32)> = Vec::new();
     let mut cull_prim_vars: BTreeSet<u32> = BTreeSet::new();
     let mut per_prim_vars: BTreeSet<u32> = BTreeSet::new();
 
@@ -3711,6 +3743,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if ops.get(1).copied() == Some(DEC_BUILTIN) {
                     if let Some(&target_id) = ops.first() {
                         builtin_structs.insert(target_id);
+                        if let Some(&bi) = ops.get(2) {
+                            builtin_var_decos.push((target_id, bi));
+                        }
                     }
                 }
                 if ops.get(1).copied() == Some(DEC_INDEX) && ops.len() != 3 {
@@ -4533,11 +4568,31 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_DPDX | OP_DPDY | OP_FWIDTH => {
                 uses_deriv_ops = true;
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "derivative opcode {op} requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_unary_type_checks.push((op, ops[0], ops[1], ops[2]));
             }
             OP_DPDX_FINE | OP_DPDY_FINE | OP_FWIDTH_FINE | OP_DPDX_COARSE | OP_DPDY_COARSE
             | OP_FWIDTH_COARSE => {
                 uses_deriv_ops = true;
                 uses_deriv_control_ops = true;
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "derivative opcode {op} requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_unary_type_checks.push((op, ops[0], ops[1], ops[2]));
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
@@ -4958,17 +5013,32 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     group_op,
                 });
             }
-            156 | 157 | 204 | 205 => {
-                // OpIsNan, OpIsInf, OpBitReverse, OpBitCount: (ResultType, ResultId, Operand)
+            OP_S_NEGATE | OP_F_NEGATE | OP_NOT | OP_LOGICAL_NOT | OP_ANY | OP_ALL | OP_IS_NAN
+            | OP_IS_INF | OP_BIT_REVERSE | OP_BIT_COUNT => {
+                // Unary numeric/logical/bit/predication opcodes: (ResultType, ResultId, Operand)
                 if ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "unary special-float/bit opcode {op} requires exactly 3 operands (got {})",
+                            "unary opcode {op} requires exactly 3 operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
+                pending_unary_type_checks.push((op, ops[0], ops[1], ops[2]));
+            }
+            OP_LOGICAL_EQUAL | OP_LOGICAL_NOT_EQUAL | OP_LOGICAL_OR | OP_LOGICAL_AND => {
+                // Binary logical opcodes: (ResultType, ResultId, Operand1, Operand2)
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "logical binary opcode {op} requires exactly 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_logical_binop_checks.push((op, ops[0], ops[1], ops[2], ops[3]));
             }
             OP_BIT_FIELD_S_EXTRACT | OP_BIT_FIELD_U_EXTRACT => {
                 // OpBitField{S,U}Extract: (ResultType, ResultId, Base, Offset, Count)
@@ -4981,7 +5051,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
-                pending_bitfield_checks.push((op, ops[3], ops[4]));
+                pending_bitfield_checks.push(BitfieldCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    base_id: ops[2],
+                    insert_id: None,
+                    off_id: ops[3],
+                    cnt_id: ops[4],
+                });
             }
             OP_BIT_FIELD_INSERT => {
                 // OpBitFieldInsert: (ResultType, ResultId, Base, Insert, Offset, Count)
@@ -4994,7 +5072,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
-                pending_bitfield_checks.push((op, ops[4], ops[5]));
+                pending_bitfield_checks.push(BitfieldCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    base_id: ops[2],
+                    insert_id: Some(ops[3]),
+                    off_id: ops[4],
+                    cnt_id: ops[5],
+                });
             }
             OP_GROUP_NON_UNIFORM_SHUFFLE
             | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
@@ -7032,13 +7118,205 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpCapability Int64Atomics requires OpCapability Int64",
         ));
     }
-    for (bf_op, off_id, cnt_id) in pending_bitfield_checks {
+    for (op, res_ty, res_id, src_id) in pending_unary_type_checks {
+        require_defined_id("result type", res_ty)?;
+        let src_ty = require_id_type(&format!("unary opcode {op} %{res_id} operand"), src_id)?;
+        match op {
+            OP_S_NEGATE | OP_NOT | OP_BIT_REVERSE | OP_BIT_COUNT => {
+                let op_name = match op {
+                    OP_S_NEGATE => "OpSNegate",
+                    OP_NOT => "OpNot",
+                    OP_BIT_REVERSE => "OpBitReverse",
+                    OP_BIT_COUNT => "OpBitCount",
+                    _ => "int unary",
+                };
+                let (Some((false, res_w, res_c)), Some((false, src_w, src_c))) =
+                    (numeric_shape(res_ty), numeric_shape(src_ty))
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} requires scalar/vector integer operand and result (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                };
+                if res_w != src_w || res_c != src_c {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} shape mismatch (operand {src_c}x{src_w}, result {res_c}x{res_w})"
+                        ),
+                    ));
+                }
+            }
+            OP_F_NEGATE => {
+                if !matches!(numeric_shape(res_ty), Some((true, _, _))) || src_ty != res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpFNegate %{res_id} requires exact matching scalar/vector float type (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                }
+            }
+            OP_LOGICAL_NOT => {
+                let (Some(_), Some(_)) = (bool_shape(res_ty), bool_shape(src_ty)) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpLogicalNot %{res_id} requires scalar/vector bool operand and result (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                };
+                if res_ty != src_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpLogicalNot %{res_id} type mismatch (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                }
+            }
+            OP_ANY | OP_ALL => {
+                let op_name = if op == OP_ANY { "OpAny" } else { "OpAll" };
+                let is_bool_vec = vec_types
+                    .get(&src_ty)
+                    .is_some_and(|&(elem, _)| bool_types.contains(&elem));
+                if !is_bool_vec || !bool_types.contains(&res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} requires bool vector operand and scalar bool result (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                }
+            }
+            OP_IS_NAN | OP_IS_INF => {
+                let op_name = if op == OP_IS_NAN {
+                    "OpIsNan"
+                } else {
+                    "OpIsInf"
+                };
+                let (Some((true, _, src_c)), Some(res_c)) =
+                    (numeric_shape(src_ty), bool_shape(res_ty))
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} requires scalar/vector float operand and scalar/vector bool result (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                };
+                if res_c != src_c {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} component count mismatch (operand {src_c}, result {res_c})"
+                        ),
+                    ));
+                }
+            }
+            OP_DPDX | OP_DPDY | OP_FWIDTH | OP_DPDX_FINE | OP_DPDY_FINE | OP_FWIDTH_FINE
+            | OP_DPDX_COARSE | OP_DPDY_COARSE | OP_FWIDTH_COARSE => {
+                let op_name = match op {
+                    OP_DPDX => "OpDPdx",
+                    OP_DPDY => "OpDPdy",
+                    OP_FWIDTH => "OpFwidth",
+                    OP_DPDX_FINE => "OpDPdxFine",
+                    OP_DPDY_FINE => "OpDPdyFine",
+                    OP_FWIDTH_FINE => "OpFwidthFine",
+                    OP_DPDX_COARSE => "OpDPdxCoarse",
+                    OP_DPDY_COARSE => "OpDPdyCoarse",
+                    OP_FWIDTH_COARSE => "OpFwidthCoarse",
+                    _ => "derivative",
+                };
+                if !matches!(numeric_shape(res_ty), Some((true, 32, _))) || src_ty != res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} requires exact matching scalar/vector 32-bit float type (operand %{src_ty}, result %{res_ty})"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (op, res_ty, res_id, lhs_id, rhs_id) in pending_logical_binop_checks {
+        require_defined_id("result type", res_ty)?;
+        let lhs_ty = require_id_type(&format!("logical opcode {op} %{res_id} lhs"), lhs_id)?;
+        let rhs_ty = require_id_type(&format!("logical opcode {op} %{res_id} rhs"), rhs_id)?;
+        let op_name = match op {
+            OP_LOGICAL_EQUAL => "OpLogicalEqual",
+            OP_LOGICAL_NOT_EQUAL => "OpLogicalNotEqual",
+            OP_LOGICAL_OR => "OpLogicalOr",
+            OP_LOGICAL_AND => "OpLogicalAnd",
+            _ => "logical",
+        };
+        if bool_shape(res_ty).is_none() || lhs_ty != res_ty || rhs_ty != res_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} requires exact matching scalar/vector bool types (lhs %{lhs_ty}, rhs %{rhs_ty}, result %{res_ty})"
+                ),
+            ));
+        }
+    }
+    for BitfieldCheck {
+        op: bf_op,
+        res_ty,
+        res_id,
+        base_id,
+        insert_id,
+        off_id,
+        cnt_id,
+    } in pending_bitfield_checks
+    {
         let op_name = match bf_op {
             OP_BIT_FIELD_INSERT => "OpBitFieldInsert",
             OP_BIT_FIELD_S_EXTRACT => "OpBitFieldSExtract",
             OP_BIT_FIELD_U_EXTRACT => "OpBitFieldUExtract",
             _ => "bitfield",
         };
+        require_defined_id("result type", res_ty)?;
+        let base_ty = require_id_type(&format!("{op_name} %{res_id} Base"), base_id)?;
+        let (Some((false, res_w, res_c)), Some((false, base_w, base_c))) =
+            (numeric_shape(res_ty), numeric_shape(base_ty))
+        else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} requires scalar/vector integer Base and result (Base %{base_ty}, result %{res_ty})"
+                ),
+            ));
+        };
+        if res_w != base_w || res_c != base_c {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} Base shape mismatch (Base {base_c}x{base_w}, result {res_c}x{res_w})"
+                ),
+            ));
+        }
+        if let Some(ins_id) = insert_id {
+            let ins_ty = require_id_type(&format!("{op_name} %{res_id} Insert"), ins_id)?;
+            let Some((false, ins_w, ins_c)) = numeric_shape(ins_ty) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} Insert must be scalar/vector integer (got %{ins_ty})"
+                    ),
+                ));
+            };
+            if res_w != ins_w || res_c != ins_c {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} Insert shape mismatch (Insert {ins_c}x{ins_w}, result {res_c}x{res_w})"
+                    ),
+                ));
+            }
+        }
         for (label, op_id) in [("Offset", off_id), ("Count", cnt_id)] {
             match id_types.get(&op_id) {
                 Some(&ty) if int_types.contains_key(&ty) => {}
@@ -8850,11 +9128,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 format!("OpEntryPoint function ID %{fn_id} is not a declared OpFunction"),
             ));
         }
+        let mut seen_iface: BTreeSet<u32> = BTreeSet::new();
         for iface_id in iface_ids {
-            if !var_ptr_types.contains_key(&iface_id) {
+            if !seen_iface.insert(iface_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpEntryPoint for function %{fn_id} lists duplicate interface ID %{iface_id}"
+                    ),
+                ));
+            }
+            let Some(&(_, sc)) = var_ptr_types.get(&iface_id) else {
                 return Err(AlError::parse(
                     "shader::spirv",
                     format!("OpEntryPoint interface ID %{iface_id} is not a declared OpVariable"),
+                ));
+            };
+            if sc == SC_FUNCTION {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpEntryPoint interface ID %{iface_id} cannot use Function storage class"
+                    ),
                 ));
             }
         }
@@ -10492,6 +10787,163 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
             }
+        }
+    }
+    for (vid, bi) in builtin_var_decos {
+        let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) else {
+            continue;
+        };
+        let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) else {
+            continue;
+        };
+        let is_scalar_i32 = int_types.get(&pointee).copied() == Some(32);
+        let is_scalar_f32 = float_types.get(&pointee).copied() == Some(32);
+        let is_scalar_bool = bool_types.contains(&pointee);
+        let is_v3_i32 = vec_types
+            .get(&pointee)
+            .is_some_and(|&(comp, len)| len == 3 && int_types.get(&comp).copied() == Some(32));
+        let is_v3_f32 = vec_types
+            .get(&pointee)
+            .is_some_and(|&(comp, len)| len == 3 && float_types.get(&comp).copied() == Some(32));
+        let is_v4_f32 = vec_types
+            .get(&pointee)
+            .is_some_and(|&(comp, len)| len == 4 && float_types.get(&comp).copied() == Some(32));
+        match bi {
+            BUILTIN_POSITION => {
+                if !is_v4_f32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn Position variable %{vid} must be vec4<f32>"),
+                    ));
+                }
+            }
+            BUILTIN_FRAG_COORD => {
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FragCoord variable %{vid} must use Input storage class"),
+                    ));
+                }
+                if !is_v4_f32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FragCoord variable %{vid} must be vec4<f32>"),
+                    ));
+                }
+            }
+            BUILTIN_FRONT_FACING => {
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FrontFacing variable %{vid} must use Input storage class"),
+                    ));
+                }
+                if !is_scalar_bool {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FrontFacing variable %{vid} must be bool"),
+                    ));
+                }
+            }
+            BUILTIN_SAMPLE_ID => {
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn SampleId variable %{vid} must use Input storage class"),
+                    ));
+                }
+                if !is_scalar_i32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn SampleId variable %{vid} must be a 32-bit integer scalar"),
+                    ));
+                }
+            }
+            BUILTIN_FRAG_DEPTH => {
+                if sc != SC_OUTPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FragDepth variable %{vid} must use Output storage class"),
+                    ));
+                }
+                if !is_scalar_f32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn FragDepth variable %{vid} must be f32"),
+                    ));
+                }
+            }
+            BUILTIN_NUM_WORKGROUPS
+            | BUILTIN_WORKGROUP_ID
+            | BUILTIN_LOCAL_INVOCATION_ID
+            | BUILTIN_GLOBAL_INVOCATION_ID => {
+                let bi_name = match bi {
+                    BUILTIN_NUM_WORKGROUPS => "NumWorkgroups",
+                    BUILTIN_WORKGROUP_ID => "WorkgroupId",
+                    BUILTIN_LOCAL_INVOCATION_ID => "LocalInvocationId",
+                    BUILTIN_GLOBAL_INVOCATION_ID => "GlobalInvocationId",
+                    _ => "invocation",
+                };
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn {bi_name} variable %{vid} must use Input storage class"),
+                    ));
+                }
+                if !is_v3_i32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn {bi_name} variable %{vid} must be a 3-component 32-bit integer vector"
+                        ),
+                    ));
+                }
+            }
+            BUILTIN_LOCAL_INVOCATION_INDEX
+            | BUILTIN_SUBGROUP_SIZE
+            | BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID
+            | BUILTIN_VERTEX_INDEX
+            | BUILTIN_INSTANCE_INDEX => {
+                let bi_name = match bi {
+                    BUILTIN_LOCAL_INVOCATION_INDEX => "LocalInvocationIndex",
+                    BUILTIN_SUBGROUP_SIZE => "SubgroupSize",
+                    BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID => "SubgroupLocalInvocationId",
+                    BUILTIN_VERTEX_INDEX => "VertexIndex",
+                    BUILTIN_INSTANCE_INDEX => "InstanceIndex",
+                    _ => "index",
+                };
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn {bi_name} variable %{vid} must use Input storage class"),
+                    ));
+                }
+                if !is_scalar_i32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn {bi_name} variable %{vid} must be a 32-bit integer scalar"
+                        ),
+                    ));
+                }
+            }
+            BUILTIN_BARY_COORD_KHR => {
+                if sc != SC_INPUT {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "BuiltIn BaryCoordKHR variable %{vid} must use Input storage class"
+                        ),
+                    ));
+                }
+                if !is_v3_f32 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn BaryCoordKHR variable %{vid} must be vec3<f32>"),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 

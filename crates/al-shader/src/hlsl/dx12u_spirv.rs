@@ -278,6 +278,8 @@ const OP_MATRIX_TIMES_MATRIX: u16 = 146;
 const OP_DOT: u16 = 148;
 const OP_ANY: u16 = 154;
 const OP_ALL: u16 = 155;
+const OP_IS_NAN: u16 = 156;
+const OP_IS_INF: u16 = 157;
 const OP_LOGICAL_EQUAL: u16 = 164;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
 const OP_LOGICAL_OR: u16 = 166;
@@ -11431,6 +11433,65 @@ impl<'a> Compiler<'a> {
                     id,
                     ty: Ty::Scalar(ScalarTy::Bool),
                 })
+            }
+            "isnan" | "isinf" | "isfinite" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
+                let raw = self.emit_expr(&args[0])?;
+                let (float_ty, out_ty) = match &raw.ty {
+                    Ty::Scalar(ScalarTy::Double) => {
+                        (Ty::Scalar(ScalarTy::Double), Ty::Scalar(ScalarTy::Bool))
+                    }
+                    Ty::Vec(ScalarTy::Double, n) => {
+                        (Ty::Vec(ScalarTy::Double, *n), Ty::Vec(ScalarTy::Bool, *n))
+                    }
+                    Ty::Scalar(_) => (Ty::Scalar(ScalarTy::Float), Ty::Scalar(ScalarTy::Bool)),
+                    Ty::Vec(_, n) => (Ty::Vec(ScalarTy::Float, *n), Ty::Vec(ScalarTy::Bool, *n)),
+                    _ => {
+                        return Err(err(
+                            self.source_name,
+                            args[0].span,
+                            "X3017",
+                            format!("`{name}` expects float scalar or vector"),
+                        ));
+                    }
+                };
+                let fv = self.coerce_val(raw, &float_ty, args[0].span)?;
+                let bool_spv = self.spv_type(&out_ty, false)?;
+                let id = match name {
+                    "isnan" => {
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_IS_NAN, &[bool_spv, out, fv.id]);
+                        out
+                    }
+                    "isinf" => {
+                        let out = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_IS_INF, &[bool_spv, out, fv.id]);
+                        out
+                    }
+                    _ => {
+                        let nan_id = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_IS_NAN, &[bool_spv, nan_id, fv.id]);
+                        let inf_id = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_IS_INF, &[bool_spv, inf_id, fv.id]);
+                        let non_fin = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_LOGICAL_OR,
+                            &[bool_spv, non_fin, nan_id, inf_id],
+                        );
+                        let fin = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_LOGICAL_NOT, &[bool_spv, fin, non_fin]);
+                        fin
+                    }
+                };
+                Ok(Val { id, ty: out_ty })
             }
             "select" => {
                 let c = self.emit_expr(&args[0])?;
