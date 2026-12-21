@@ -5616,16 +5616,25 @@ fn emit_wave_intrinsic(
                 "WaveMultiPrefixBitAnd" | "WaveMultiPrefixBitOr" | "WaveMultiPrefixBitXor"
             );
             let sk = match val.ty.scalar_kind() {
-                Some(s @ (ScalarTy::Int | ScalarTy::Uint | ScalarTy::Int64 | ScalarTy::Uint64)) => {
+                Some(
+                    s @ (ScalarTy::Int
+                    | ScalarTy::Uint
+                    | ScalarTy::Int16
+                    | ScalarTy::Uint16
+                    | ScalarTy::Int64
+                    | ScalarTy::Uint64),
+                ) => s,
+                Some(s @ (ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double))
+                    if !is_bit_op =>
+                {
                     s
                 }
-                Some(s @ (ScalarTy::Float | ScalarTy::Double)) if !is_bit_op => s,
                 _ => {
                     l.free_val(&val);
                     let kind_desc = if is_bit_op {
-                        "int, uint, int64_t, or uint64_t"
+                        "int, uint, min16int/int16_t, min16uint/uint16_t, int64_t, or uint64_t"
                     } else {
-                        "float, double, int, uint, int64_t, or uint64_t"
+                        "float16_t, float, double, int, uint, int16_t, uint16_t, int64_t, or uint64_t"
                     };
                     return Err(l.err(
                         span,
@@ -5647,13 +5656,17 @@ fn emit_wave_intrinsic(
             let mask_u4 = l.cast_val(&mask_raw, &Ty::Vec(ScalarTy::Uint, 4), args[1].span)?;
             l.free_val(&mask_raw);
             let op = match (name, sk) {
-                ("WaveMultiPrefixSum", ScalarTy::Float) => OP_WAVE_MULTI_PREFIX_FSUM,
+                ("WaveMultiPrefixSum", ScalarTy::Float | ScalarTy::Float16) => {
+                    OP_WAVE_MULTI_PREFIX_FSUM
+                }
                 ("WaveMultiPrefixSum", ScalarTy::Double) => OP_WAVE_MULTI_PREFIX_DSUM,
                 ("WaveMultiPrefixSum", ScalarTy::Int64 | ScalarTy::Uint64) => {
                     OP_WAVE_MULTI_PREFIX_I64SUM
                 }
                 ("WaveMultiPrefixSum", _) => OP_WAVE_MULTI_PREFIX_ISUM,
-                ("WaveMultiPrefixProduct", ScalarTy::Float) => OP_WAVE_MULTI_PREFIX_FMUL,
+                ("WaveMultiPrefixProduct", ScalarTy::Float | ScalarTy::Float16) => {
+                    OP_WAVE_MULTI_PREFIX_FMUL
+                }
                 ("WaveMultiPrefixProduct", ScalarTy::Double) => OP_WAVE_MULTI_PREFIX_DMUL,
                 ("WaveMultiPrefixProduct", ScalarTy::Int64 | ScalarTy::Uint64) => {
                     OP_WAVE_MULTI_PREFIX_I64MUL
@@ -5685,6 +5698,7 @@ fn emit_wave_intrinsic(
                     Op::src_r(mask_u4.regs[0], [0, 1, 2, 3]),
                 ],
             );
+            l.narrow_int16_reg(sk, dst, wmask);
             let out_ty = val.ty.clone();
             l.free_val(&val);
             l.free_val(&mask_u4);

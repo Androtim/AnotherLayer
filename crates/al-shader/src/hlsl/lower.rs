@@ -3389,6 +3389,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[Op::dst_r(d_tmp, 0x1), Op::src_r(p, [0; 4])],
                 );
+                self.free_regs(&[p]);
             }
             self.sm5.emit_body(
                 OP_MOV,
@@ -3654,7 +3655,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn narrow_int16_reg(&mut self, scalar: ScalarTy, reg: u32, mask: u8) {
+    pub(super) fn narrow_int16_reg(&mut self, scalar: ScalarTy, reg: u32, mask: u8) {
         match scalar {
             ScalarTy::Uint16 => {
                 self.sm5.emit_body(
@@ -3704,6 +3705,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &[Op::dst_r(reg, mask), Op::src_r(p, [0, 1, 2, 3])],
                 );
+                self.free_regs(&[p]);
             }
             _ => {}
         }
@@ -10186,23 +10188,25 @@ impl<'a> Lowerer<'a> {
             }
             UnaryOp::BitNot => {
                 let v = self.eval_expr(inner)?;
-                let dst = self.alloc_temp();
+                let s = v.ty.scalar_kind();
+                let is_64 = s.is_some_and(is_64bit_scalar);
+                let out_regs = self.alloc_temps_for(&v.ty);
                 let mask = ty_mask(&v.ty);
-                self.sm5.emit_body(
-                    OP_NOT,
-                    false,
-                    false,
-                    &[Op::dst_r(dst, mask), Op::src_r(v.regs[0], [0, 1, 2, 3])],
-                );
-                if let Some(s) = v.ty.scalar_kind() {
-                    self.narrow_int16_reg(s, dst, mask);
+                for (i, (&dst, &src)) in out_regs.iter().zip(v.regs.iter()).enumerate() {
+                    let rmask = if is_64 { f64_reg_mask(&v.ty, i) } else { mask };
+                    self.sm5.emit_body(
+                        OP_NOT,
+                        false,
+                        false,
+                        &[Op::dst_r(dst, rmask), Op::src_r(src, [0, 1, 2, 3])],
+                    );
+                    if let Some(sk) = s {
+                        self.narrow_int16_reg(sk, dst, rmask);
+                    }
                 }
                 let ty = v.ty.clone();
                 self.free_val(&v);
-                Ok(Val {
-                    ty,
-                    regs: vec![dst],
-                })
+                Ok(Val { ty, regs: out_regs })
             }
             UnaryOp::LogNot => {
                 let v = self.eval_expr(inner)?;

@@ -8891,7 +8891,7 @@ impl<'a> Compiler<'a> {
                 out_elem,
                 ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double
             );
-            let is_signed = out_elem == ScalarTy::Int || out_elem == ScalarTy::Int16;
+            let is_signed = matches!(out_elem, ScalarTy::Int | ScalarTy::Int16 | ScalarTy::Int64);
             let opc = match op {
                 BinaryOp::Add => {
                     if is_fp {
@@ -10427,7 +10427,8 @@ impl<'a> Compiler<'a> {
                         format!("`{name}` expects numeric scalar or vector"),
                     )
                 })?;
-                if is_bit_op && matches!(sk, ScalarTy::Float | ScalarTy::Double) {
+                if is_bit_op && matches!(sk, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double)
+                {
                     return Err(err(
                         self.source_name,
                         span,
@@ -12572,11 +12573,13 @@ impl<'a> Compiler<'a> {
         lane_id: u32,
         op_kind: u32,
     ) -> Result<u32, HlslCompileError> {
-        let is_float = matches!(sk, ScalarTy::Float | ScalarTy::Double);
+        let is_float = matches!(sk, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double);
         let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
         let elem_ty = Ty::Scalar(sk);
         let spv_ty = self.scalar_spv(sk);
         let init_id = match (sk, op_kind) {
+            (ScalarTy::Float16, 4) => self.spv.const_f16_bits(0x3C00),
+            (ScalarTy::Float16, _) => self.spv.const_f16_bits(0x0000),
             (ScalarTy::Float, 4) => self.spv.const_f32(1.0),
             (ScalarTy::Float, _) => self.spv.const_f32(0.0),
             (ScalarTy::Double, 4) => {

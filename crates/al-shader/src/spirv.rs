@@ -109,6 +109,7 @@ const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
 const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
 const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u16 = 91;
 const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u16 = 92;
+const OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD: u16 = 93;
 const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_GATHER: u16 = 96;
 const OP_IMAGE_DREF_GATHER: u16 = 97;
@@ -361,6 +362,11 @@ const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
+const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
+const CAP_INT8: u32 = 39;
+const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
+const CAP_SAMPLED_BUFFER: u32 = 46;
+const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
@@ -383,6 +389,11 @@ const CAP_SHADER_LAYER: u32 = 69;
 const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
+const CAP_STORAGE_PUSH_CONSTANT_16: u32 = 4435;
+const CAP_STORAGE_INPUT_OUTPUT_16: u32 = 4436;
+const CAP_STORAGE_BUFFER_8BIT_ACCESS: u32 = 4448;
+const CAP_UNIFORM_AND_STORAGE_BUFFER_8BIT_ACCESS: u32 = 4449;
+const CAP_STORAGE_PUSH_CONSTANT_8: u32 = 4450;
 const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
@@ -3262,6 +3273,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut viewport_index_vars: BTreeSet<u32> = BTreeSet::new();
     let mut var_ptr_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut pending_var_ptr_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut pending_var_init_checks: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut image_types: BTreeMap<u32, (u32, u32, u32, u32, u32)> = BTreeMap::new();
     let mut sampler_types: BTreeSet<u32> = BTreeSet::new();
     let mut sampled_image_types: BTreeMap<u32, u32> = BTreeMap::new();
@@ -3309,14 +3321,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_compute_deriv_ext = false;
     let mut has_deriv_group_quads_mode = false;
     let mut has_deriv_group_linear_mode = false;
+    let mut deriv_group_quads_fns: BTreeSet<u32> = BTreeSet::new();
+    let mut deriv_group_linear_fns: BTreeSet<u32> = BTreeSet::new();
     let mut uses_deriv_ops = false;
     let mut uses_deriv_control_ops = false;
+    let mut deriv_or_implicit_lod_sites: Vec<(u16, Option<u32>)> = Vec::new();
+    let mut kill_or_term_sites: Vec<(u16, Option<u32>)> = Vec::new();
+    let mut fn_callees: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut has_int8_cap = false;
     let mut has_ssbo_16bit_cap = false;
     let mut has_ubo_ssbo_16bit_cap = false;
+    let mut has_push_const_16bit_cap = false;
+    let mut has_io_16bit_cap = false;
+    let mut has_ssbo_8bit_cap = false;
+    let mut has_ubo_ssbo_8bit_cap = false;
+    let mut has_push_const_8bit_cap = false;
     let mut has_16bit_storage_ext = false;
+    let mut has_image_cube_array_cap = false;
+    let mut has_sampled_cube_array_cap = false;
+    let mut has_sampled_buffer_cap = false;
+    let mut has_image_buffer_cap = false;
     let mut has_f16_type = false;
     let mut f16_non_storage_use_types: Vec<u32> = Vec::new();
     let mut has_f64_type = false;
+    let mut has_i8_type = false;
     let mut has_i16_type = false;
     let mut has_i64_type = false;
     let mut has_ray_query_cap = false;
@@ -3481,7 +3509,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_type_pointer_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_type_function_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_type_struct_checks: Vec<(u32, Vec<u32>)> = Vec::new();
-    let mut pending_type_image_checks: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut pending_type_image_checks: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
     let mut pending_type_sampled_image_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_constant_composite_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
@@ -3780,10 +3808,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_float16_cap = true;
                     } else if cap == CAP_FLOAT64 {
                         has_float64_cap = true;
+                    } else if cap == CAP_INT8 {
+                        has_int8_cap = true;
                     } else if cap == CAP_INT16 {
                         has_int16_cap = true;
                     } else if cap == CAP_INT64 {
                         has_int64_cap = true;
+                    } else if cap == CAP_IMAGE_CUBE_ARRAY {
+                        has_image_cube_array_cap = true;
+                    } else if cap == CAP_SAMPLED_CUBE_ARRAY {
+                        has_sampled_cube_array_cap = true;
+                    } else if cap == CAP_SAMPLED_BUFFER {
+                        has_sampled_buffer_cap = true;
+                    } else if cap == CAP_IMAGE_BUFFER {
+                        has_image_buffer_cap = true;
                     } else if cap == CAP_INT64_ATOMICS {
                         has_int64_atomics_cap = true;
                     } else if cap == CAP_INT64_IMAGE_EXT {
@@ -3812,6 +3850,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_ssbo_16bit_cap = true;
                     } else if cap == CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS {
                         has_ubo_ssbo_16bit_cap = true;
+                    } else if cap == CAP_STORAGE_PUSH_CONSTANT_16 {
+                        has_push_const_16bit_cap = true;
+                    } else if cap == CAP_STORAGE_INPUT_OUTPUT_16 {
+                        has_io_16bit_cap = true;
+                    } else if cap == CAP_STORAGE_BUFFER_8BIT_ACCESS {
+                        has_ssbo_8bit_cap = true;
+                    } else if cap == CAP_UNIFORM_AND_STORAGE_BUFFER_8BIT_ACCESS {
+                        has_ubo_ssbo_8bit_cap = true;
+                    } else if cap == CAP_STORAGE_PUSH_CONSTANT_8 {
+                        has_push_const_8bit_cap = true;
                     } else if cap == CAP_RAY_QUERY_KHR {
                         has_ray_query_cap = true;
                     } else if cap == 32 {
@@ -4213,7 +4261,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     if ops.len() >= 3 {
                         int_signedness.insert(ops[0], ops[2]);
                     }
-                    if ops[1] == 16 {
+                    if ops[1] == 8 {
+                        has_i8_type = true;
+                    } else if ops[1] == 16 {
                         has_i16_type = true;
                     } else if ops[1] == 64 {
                         has_i64_type = true;
@@ -4308,6 +4358,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "shader::spirv",
                         format!("OpFunctionCall requires at least 3 operands (got {})", ops.len()),
                     ));
+                }
+                if let Some(caller_id) = cur_fn_id {
+                    fn_callees.entry(caller_id).or_default().push(ops[2]);
                 }
                 pending_fn_call_checks.push((ops[0], ops[1], ops[2], ops[3..].to_vec()));
             }
@@ -4651,11 +4704,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 });
             }
             OP_VARIABLE => {
-                if ops.len() < 3 {
+                if ops.len() < 3 || ops.len() > 4 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "OpVariable requires at least 3 operands (got {})",
+                            "OpVariable requires at least 3 operands and at most 4 (got {})",
                             ops.len()
                         ),
                     ));
@@ -4665,6 +4718,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 let sc = ops[2];
                 var_ptr_types.insert(var_id, (ptr_ty, sc));
                 pending_var_ptr_checks.push((var_id, ptr_ty, sc));
+                if let Some(&init_id) = ops.get(3) {
+                    pending_var_init_checks.push((var_id, ptr_ty, sc, init_id));
+                }
                 if sc == SC_FUNCTION {
                     if !in_function {
                         return Err(AlError::parse(
@@ -4845,8 +4901,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_mesh_output_topology = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DERIVATIVE_GROUP_QUADS_KHR) {
                     has_deriv_group_quads_mode = true;
+                    deriv_group_quads_fns.insert(ops[0]);
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR) {
                     has_deriv_group_linear_mode = true;
+                    deriv_group_linear_fns.insert(ops[0]);
                 }
             }
             OP_EXECUTION_MODE_ID => {
@@ -4878,6 +4936,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_DPDX | OP_DPDY | OP_FWIDTH => {
                 uses_deriv_ops = true;
+                deriv_or_implicit_lod_sites.push((op, cur_fn_id));
                 if ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -4893,6 +4952,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_FWIDTH_COARSE => {
                 uses_deriv_ops = true;
                 uses_deriv_control_ops = true;
+                deriv_or_implicit_lod_sites.push((op, cur_fn_id));
                 if ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -5623,6 +5683,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
             | OP_IMAGE_GATHER
             | OP_IMAGE_DREF_GATHER
             | 105 // OpImageQueryLod
@@ -5648,7 +5709,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ));
                         }
                         image_types.insert(ops[0], (ops[2], ops[4], ops[5], ops[6], ops[1]));
-                        pending_type_image_checks.push((ops[0], ops[1], ops[2], ops[6]));
+                        pending_type_image_checks.push((ops[0], ops[1], ops[2], ops[4], ops[6]));
                     } else if op == OP_TYPE_SAMPLER {
                         if let Some(&ty_id) = ops.first() {
                             sampler_types.insert(ty_id);
@@ -5743,6 +5804,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             is_proj: true,
                         });
                     }
+                    OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD => {
+                        if ops.len() < 5 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageSampleProjDrefImplicitLod requires at least 5 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        deriv_or_implicit_lod_sites.push((op, cur_fn_id));
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            res_ty: Some(ops[0]),
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: Some(ops[4]),
+                            comp_id: None,
+                            is_sample: true,
+                            is_proj: true,
+                        });
+                    }
                     OP_IMAGE_GATHER => {
                         if ops.len() < 5 {
                             return Err(AlError::parse(
@@ -5787,6 +5870,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     _ => {}
                 }
+                if matches!(
+                    op,
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                        | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                        | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+                ) {
+                    deriv_or_implicit_lod_sites.push((op, cur_fn_id));
+                }
                 let mask_idx = match op {
                     OP_IMAGE_SAMPLE_IMPLICIT_LOD
                     | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -5794,6 +5885,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => Some(4),
                     OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
                     | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                    | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
                     | OP_IMAGE_GATHER
                     | OP_IMAGE_DREF_GATHER => Some(5),
                     _ => None,
@@ -6162,6 +6254,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
@@ -6786,7 +6879,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                     }
                 }
-                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                | OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD
                     if in_block =>
                 {
                     for &oid in ops.iter().skip(2).take(3) {
@@ -6949,7 +7044,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }
                 match op {
-                    OP_TERMINATE_INVOCATION | OP_UNREACHABLE => {
+                    OP_KILL => {
+                        if !ops.is_empty() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("OpKill takes 0 operands (got {})", ops.len()),
+                            ));
+                        }
+                        kill_or_term_sites.push((op, cur_fn_id));
+                    }
+                    OP_TERMINATE_INVOCATION => {
+                        if !ops.is_empty() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpTerminateInvocation/OpUnreachable take 0 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        kill_or_term_sites.push((op, cur_fn_id));
+                    }
+                    OP_UNREACHABLE => {
                         if !ops.is_empty() {
                             return Err(AlError::parse(
                                 "shader::spirv",
@@ -7155,10 +7271,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "missing OpCapability Shader",
         ));
     }
-    if has_f16_type && !(has_float16_cap || has_ssbo_16bit_cap || has_ubo_ssbo_16bit_cap) {
+    let has_16bit_storage_cap = has_ssbo_16bit_cap
+        || has_ubo_ssbo_16bit_cap
+        || has_push_const_16bit_cap
+        || has_io_16bit_cap;
+    let has_8bit_storage_cap =
+        has_ssbo_8bit_cap || has_ubo_ssbo_8bit_cap || has_push_const_8bit_cap;
+    if has_f16_type && !(has_float16_cap || has_16bit_storage_cap) {
         return Err(AlError::parse(
             "shader::spirv",
-            "OpTypeFloat 16 requires OpCapability Float16, StorageBuffer16BitAccess, or UniformAndStorageBuffer16BitAccess",
+            "OpTypeFloat 16 requires OpCapability Float16, StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess, StoragePushConstant16, or StorageInputOutput16",
         ));
     }
     if has_f16_type
@@ -7178,10 +7300,38 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpTypeFloat 64 requires OpCapability Float64",
         ));
     }
-    if has_i16_type && !has_int16_cap {
+    if has_i16_type && !(has_int16_cap || has_16bit_storage_cap) {
         return Err(AlError::parse(
             "shader::spirv",
-            "OpTypeInt 16 requires OpCapability Int16",
+            "OpTypeInt 16 requires OpCapability Int16, StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess, StoragePushConstant16, or StorageInputOutput16",
+        ));
+    }
+    if has_i16_type
+        && !has_int16_cap
+        && f16_non_storage_use_types
+            .iter()
+            .any(|ty| int_types.get(ty).copied() == Some(16))
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "16-bit integer constants require OpCapability Int16",
+        ));
+    }
+    if has_i8_type && !(has_int8_cap || has_8bit_storage_cap) {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "OpTypeInt 8 requires OpCapability Int8, StorageBuffer8BitAccess, UniformAndStorageBuffer8BitAccess, or StoragePushConstant8",
+        ));
+    }
+    if has_i8_type
+        && !has_int8_cap
+        && f16_non_storage_use_types
+            .iter()
+            .any(|ty| int_types.get(ty).copied() == Some(8))
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "8-bit integer constants require OpCapability Int8",
         ));
     }
     if has_i64_type && !has_int64_cap {
@@ -7766,6 +7916,121 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "Fine/Coarse derivative opcodes require OpCapability DerivativeControl",
         ));
+    }
+    // Entry #551 Rule A & Rule B: call-graph reachability from entry points for
+    // OpKill / OpTerminateInvocation and derivative / implicit-LOD stage hygiene.
+    if !entry_points.is_empty()
+        && (!kill_or_term_sites.is_empty() || !deriv_or_implicit_lod_sites.is_empty())
+    {
+        let mut fn_enclosing_eps: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for &(ep_model, ep_fn_id) in &entry_points {
+            let mut visited: BTreeSet<u32> = BTreeSet::new();
+            let mut stack = vec![ep_fn_id];
+            while let Some(fid) = stack.pop() {
+                if !visited.insert(fid) {
+                    continue;
+                }
+                fn_enclosing_eps
+                    .entry(fid)
+                    .or_default()
+                    .push((ep_model, ep_fn_id));
+                if let Some(callees) = fn_callees.get(&fid) {
+                    for &callee in callees {
+                        if !visited.contains(&callee) {
+                            stack.push(callee);
+                        }
+                    }
+                }
+            }
+        }
+        let ep_allows_deriv = |ep_model: u32, ep_fn_id: u32| -> bool {
+            if ep_model == EXEC_MODEL_FRAGMENT {
+                return true;
+            }
+            if matches!(
+                ep_model,
+                EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+            ) {
+                let valid_quads = has_compute_deriv_ext
+                    && has_compute_deriv_quads_cap
+                    && deriv_group_quads_fns.contains(&ep_fn_id);
+                let valid_linear = has_compute_deriv_ext
+                    && has_compute_deriv_linear_cap
+                    && deriv_group_linear_fns.contains(&ep_fn_id);
+                return valid_quads || valid_linear;
+            }
+            false
+        };
+        let has_fragment_ep = entry_points.iter().any(|&(m, _)| m == EXEC_MODEL_FRAGMENT);
+        for (site_op, fn_id_opt) in &kill_or_term_sites {
+            let op_name = if *site_op == OP_KILL {
+                "OpKill"
+            } else {
+                "OpTerminateInvocation"
+            };
+            if !has_fragment_ep {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("{op_name} requires a Fragment OpEntryPoint"),
+                ));
+            }
+            if let Some(fid) = fn_id_opt {
+                if let Some(eps) = fn_enclosing_eps.get(fid) {
+                    if let Some(&(bad_model, bad_ep)) =
+                        eps.iter().find(|&&(m, _)| m != EXEC_MODEL_FRAGMENT)
+                    {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} in function %{fid} is reachable from non-Fragment entry point %{bad_ep} (ExecutionModel {bad_model})"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let any_ep_allows_deriv = entry_points.iter().any(|&(m, f)| ep_allows_deriv(m, f));
+        for (site_op, fn_id_opt) in &deriv_or_implicit_lod_sites {
+            let op_name = match *site_op {
+                OP_DPDX => "OpDPdx",
+                OP_DPDY => "OpDPdy",
+                OP_FWIDTH => "OpFwidth",
+                OP_DPDX_FINE => "OpDPdxFine",
+                OP_DPDY_FINE => "OpDPdyFine",
+                OP_FWIDTH_FINE => "OpFwidthFine",
+                OP_DPDX_COARSE => "OpDPdxCoarse",
+                OP_DPDY_COARSE => "OpDPdyCoarse",
+                OP_FWIDTH_COARSE => "OpFwidthCoarse",
+                OP_IMAGE_SAMPLE_IMPLICIT_LOD => "OpImageSampleImplicitLod",
+                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD => "OpImageSampleDrefImplicitLod",
+                OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD => "OpImageSampleProjImplicitLod",
+                OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD => "OpImageSampleProjDrefImplicitLod",
+                _ => "derivative/implicit-LOD op",
+            };
+            if let Some(fid) = fn_id_opt {
+                if let Some(eps) = fn_enclosing_eps.get(fid) {
+                    if let Some(&(bad_model, bad_ep)) =
+                        eps.iter().find(|&&(m, f)| !ep_allows_deriv(m, f))
+                    {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} in function %{fid} is reachable from entry point %{bad_ep} (ExecutionModel {bad_model}), which does not allow derivatives or implicit LOD"
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if !any_ep_allows_deriv {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} requires a Fragment entry point (or GLCompute/MeshEXT/TaskEXT with DerivativeGroupQuadsKHR/LinearKHR)"
+                    ),
+                ));
+            }
+        }
     }
     if uses_deriv_ops && has_entry_point {
         if execution_model == EXEC_MODEL_FRAGMENT {
@@ -10000,7 +10265,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
     }
-    for (img_ty, sampled_ty, dim, sampled) in pending_type_image_checks {
+    for (img_ty, sampled_ty, dim, arrayed, sampled) in pending_type_image_checks {
         let valid_sampled_ty = float_types.contains_key(&sampled_ty)
             || int_types.contains_key(&sampled_ty)
             || void_types.contains(&sampled_ty);
@@ -10022,6 +10287,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!("OpTypeImage %{img_ty} has invalid Sampled value {sampled} (expected 0, 1, or 2)"),
+            ));
+        }
+        if dim == 3 && arrayed == 1 && !(has_sampled_cube_array_cap || has_image_cube_array_cap) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeImage %{img_ty} with Dim Cube and Arrayed=1 requires OpCapability SampledCubeArray (45) or ImageCubeArray (34)"
+                ),
+            ));
+        }
+        if dim == 5 && !(has_sampled_buffer_cap || has_image_buffer_cap) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeImage %{img_ty} with Dim Buffer requires OpCapability SampledBuffer (46) or ImageBuffer (47)"
+                ),
             ));
         }
     }
@@ -11055,6 +11336,40 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             ));
         }
     }
+    for (var_id, ptr_ty, sc, init_id) in pending_var_init_checks {
+        if sc == SC_INPUT {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVariable %{var_id} with StorageClass Input cannot have an Initializer (%{init_id})"
+                ),
+            ));
+        }
+        if !const_ids.contains(&init_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVariable %{var_id} Initializer %{init_id} must reference a declared constant"
+                ),
+            ));
+        }
+        if let Some(&(_, pointee_ty)) = pointer_types.get(&ptr_ty) {
+            let Some(&init_ty) = id_types.get(&init_id) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpVariable %{var_id} Initializer %{init_id} has unknown type"),
+                ));
+            };
+            if init_ty != pointee_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpVariable %{var_id} Initializer %{init_id} type %{init_ty} does not match pointee type %{pointee_ty}"
+                    ),
+                ));
+            }
+        }
+    }
     for ImageCoordCheck {
         op,
         res_ty,
@@ -11073,6 +11388,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD => "OpImageSampleDrefExplicitLod",
             OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD => "OpImageSampleProjImplicitLod",
             OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => "OpImageSampleProjExplicitLod",
+            OP_IMAGE_SAMPLE_PROJ_DREF_IMPLICIT_LOD => "OpImageSampleProjDrefImplicitLod",
             OP_IMAGE_FETCH => "OpImageFetch",
             OP_IMAGE_GATHER => "OpImageGather",
             OP_IMAGE_DREF_GATHER => "OpImageDrefGather",
