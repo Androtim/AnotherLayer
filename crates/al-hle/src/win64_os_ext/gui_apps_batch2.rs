@@ -1869,14 +1869,18 @@ b2_abi_fn!(pub hle_sh_create_std_enum_fmt_etc(
 });
 
 b2_abi_fn!(pub hle_get_registered_raw_input_devices(
-    _p_raw_input_devices: *mut c_void,
+    p_raw_input_devices: *mut c_void,
     pui_num_devices: *mut u32,
-    _cb_size: u32,
+    cb_size: u32,
 ) -> u32 {
-    if is_valid_mut_ptr(pui_num_devices) {
-        ptr::write_unaligned(pui_num_devices, 0);
+    // SAFETY: The Win64 caller supplies a count pointer and an optional output array.
+    unsafe {
+        default_os_ext().engine_ui.get_registered_raw_input_devices(
+            p_raw_input_devices,
+            pui_num_devices,
+            cb_size,
+        )
     }
-    0
 });
 
 b2_abi_fn!(pub hle_clsid_from_prog_id(_lpsz_prog_id: *const u16, lpclsid: *mut u8) -> i32 {
