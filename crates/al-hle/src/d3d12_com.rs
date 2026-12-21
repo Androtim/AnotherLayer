@@ -2429,6 +2429,7 @@ pub struct D3D12ComBridge {
     capture_next_present: Mutex<bool>,
     capture_from_present: Mutex<Option<u64>>,
     auto_close_after_presents: Mutex<Option<u64>>,
+    auto_close_posted_hwnds: Mutex<BTreeSet<u64>>,
     last_present_capture: Mutex<Option<CapturedSwapchainRgba8>>,
     ref_png_capture: Mutex<Option<PendingRefPngCapture>>,
     ref_png_pre_run_snapshot: Mutex<Option<(PathBuf, Option<RefPngFileFingerprint>)>>,
@@ -2933,6 +2934,7 @@ impl D3D12ComBridge {
             capture_next_present: Mutex::new(false),
             capture_from_present: Mutex::new(None),
             auto_close_after_presents: Mutex::new(None),
+            auto_close_posted_hwnds: Mutex::new(BTreeSet::new()),
             last_present_capture: Mutex::new(None),
             ref_png_capture: Mutex::new(None),
             ref_png_pre_run_snapshot: Mutex::new(ref_png_pre_run_snapshot),
@@ -3436,13 +3438,18 @@ impl D3D12ComBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = min_present;
     }
 
-    /// Posts `WM_CLOSE` once to a guest-owned Win32 swapchain `HWND` after `max_presents` calls
-    /// to `IDXGISwapChain::Present` so interactive windowed guests can exit cleanly on frame limit.
+    /// Posts `WM_CLOSE` once to every guest-owned Win32 swapchain `HWND` once total
+    /// `IDXGISwapChain::Present` calls reach `max_presents` so interactive multi-window
+    /// guests can exit cleanly on frame limit.
     pub fn set_auto_close_after_presents(&self, max_presents: Option<u64>) {
         *self
             .auto_close_after_presents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = max_presents;
+        self.auto_close_posted_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Total `IDXGISwapChain::Present` calls recorded on this bridge.
@@ -10618,8 +10625,6 @@ unsafe fn dxgi_swapchain_present_impl(
         next_bb_idx,
         width,
         height,
-        hwnd,
-        is_managed_os_window,
         d3d11_state_opt,
     ) = {
         let mut st = obj
@@ -10636,7 +10641,7 @@ unsafe fn dxgi_swapchain_present_impl(
         let d11_opt = sc.d3d11_device.as_ref().and_then(Weak::upgrade);
         let cur_idx = if d11_opt.is_some() {
             // In D3D11, apps obtain backbuffer 0 via GetBuffer(0) and keep rendering into it across
-            // Present() calls; always present slot 0 so every frame displays the rendered surface.
+            // Present() calls; always present slot 0 so every frame shows the rendered surface.
             0
         } else {
             (sc.current_backbuffer as usize).min(sc.backbuffer_resource_ids.len().saturating_sub(1))
@@ -10655,8 +10660,6 @@ unsafe fn dxgi_swapchain_present_impl(
             sc.current_backbuffer,
             sc.width,
             sc.height,
-            sc.hwnd,
-            sc.is_managed_os_window,
             d11_opt,
         )
     };
@@ -10829,16 +10832,35 @@ unsafe fn dxgi_swapchain_present_impl(
         ),
         fields,
     );
-    let should_auto_close = !is_managed_os_window
-        && hwnd != 0
-        && obj
+    let max_presents = *obj
+        .bridge
+        .auto_close_after_presents
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let close_hwnds = if max_presents.is_some_and(|max_p| global_present_idx >= max_p) {
+        let st = obj
             .bridge
-            .auto_close_after_presents
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|max_p| global_present_idx == max_p);
-    if should_auto_close {
-        post_wm_close_to_hwnd(hwnd);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut posted = obj
+            .bridge
+            .auto_close_posted_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        collect_auto_close_hwnds(
+            max_presents,
+            global_present_idx,
+            &st.swapchains,
+            &mut posted,
+        )
+    } else {
+        Vec::new()
+    };
+    if !close_hwnds.is_empty() {
+        for target_hwnd in close_hwnds {
+            post_wm_close_to_hwnd(target_hwnd);
+        }
     } else if !pending_sync_wait.is_zero() {
         std::thread::sleep(pending_sync_wait);
     }
@@ -11694,6 +11716,27 @@ fn write_rgba8_png_file(path: &Path, rgba: &[u8], w: u32, h: u32) -> std::io::Re
         }
     }
     std::fs::write(path, png)
+}
+
+fn collect_auto_close_hwnds(
+    max_presents: Option<u64>,
+    global_present_idx: u64,
+    swapchains: &BTreeMap<u64, SwapChainEntry>,
+    already_posted: &mut BTreeSet<u64>,
+) -> Vec<u64> {
+    let Some(max_p) = max_presents else {
+        return Vec::new();
+    };
+    if global_present_idx < max_p {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for sc in swapchains.values() {
+        if !sc.is_managed_os_window && sc.hwnd != 0 && already_posted.insert(sc.hwnd) {
+            out.push(sc.hwnd);
+        }
+    }
+    out
 }
 
 fn post_wm_close_to_hwnd(hwnd_u64: u64) {

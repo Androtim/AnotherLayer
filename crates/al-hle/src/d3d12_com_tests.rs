@@ -7770,3 +7770,49 @@ fn entry497_indirect_cpu_vs_gpu_expansion_and_zero_max_count() {
     );
     assert_eq!(expand_uncounted_dispatch_offsets(2, 0, 0, 8), vec![0, 12]);
 }
+
+#[test]
+fn entry517_multi_window_auto_close_posts_all_guest_hwnds_once() {
+    let make_sc = |hwnd: u64, is_managed_os_window: bool| SwapChainEntry {
+        width: 640,
+        height: 480,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        buffer_count: 2,
+        current_backbuffer: 0,
+        backbuffer_resource_ids: vec![1, 2],
+        hwnd,
+        is_managed_os_window,
+        minimized: false,
+        fullscreen: false,
+        flags: 0,
+        present_count: 0,
+        waitable_event: None,
+        color_space: 0,
+        bg_color: [0.0, 0.0, 0.0, 1.0],
+        matrix_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        d3d11_device: None,
+        vk_prefer_srgb: false,
+    };
+
+    let mut swapchains = BTreeMap::new();
+    swapchains.insert(1, make_sc(0x1001, false));
+    swapchains.insert(2, make_sc(0x2002, false));
+    swapchains.insert(3, make_sc(0x3003, true));
+    swapchains.insert(4, make_sc(0, false));
+    let mut posted = BTreeSet::new();
+
+    assert!(collect_auto_close_hwnds(None, 10, &swapchains, &mut posted).is_empty());
+    assert!(collect_auto_close_hwnds(Some(5), 4, &swapchains, &mut posted).is_empty());
+
+    let mut first = collect_auto_close_hwnds(Some(5), 5, &swapchains, &mut posted);
+    first.sort_unstable();
+    assert_eq!(first, vec![0x1001, 0x2002]);
+
+    assert!(collect_auto_close_hwnds(Some(5), 6, &swapchains, &mut posted).is_empty());
+
+    swapchains.insert(5, make_sc(0x4004, false));
+    assert_eq!(
+        collect_auto_close_hwnds(Some(5), 7, &swapchains, &mut posted),
+        vec![0x4004]
+    );
+}
