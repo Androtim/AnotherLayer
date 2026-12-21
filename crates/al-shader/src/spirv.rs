@@ -155,14 +155,30 @@ const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformAllEqual (opcode 336)
 const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBroadcast (opcode 337)
+const OP_GROUP_NON_UNIFORM_BROADCAST: u16 = 337;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBroadcastFirst (opcode 338)
 const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallot (opcode 339)
 const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformInverseBallot (opcode 340)
+const OP_GROUP_NON_UNIFORM_INVERSE_BALLOT: u16 = 340;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotBitExtract (opcode 341)
+const OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT: u16 = 341;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotBitCount (opcode 342)
 const OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT: u16 = 342;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotFindLSB (opcode 343)
+const OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB: u16 = 343;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformBallotFindMSB (opcode 344)
+const OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB: u16 = 344;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformShuffle (opcode 345)
 const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformShuffleXor (opcode 346)
+const OP_GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformShuffleUp (opcode 347)
+const OP_GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformShuffleDown (opcode 348)
+const OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformIAdd (opcode 349)
 const OP_GROUP_NON_UNIFORM_I_ADD: u16 = 349;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformFAdd (opcode 350)
@@ -256,17 +272,21 @@ const CAP_MIN_LOD: u32 = 42;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_DERIVATIVE_CONTROL: u32 = 51;
 const CAP_INTERPOLATION_FUNCTION: u32 = 52;
+const CAP_MULTI_VIEWPORT: u32 = 57;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_SHADER_LAYER: u32 = 69;
+const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
+const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_COMPUTE_DERIVATIVE_GROUP_LINEAR_KHR: u32 = 5350;
@@ -343,6 +363,8 @@ const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
 const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
+const BUILTIN_LAYER: u32 = 9;
+const BUILTIN_VIEWPORT_INDEX: u32 = 10;
 const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
@@ -3060,6 +3082,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut frag_depth_vars: BTreeSet<u32> = BTreeSet::new();
     let mut frag_stencil_ref_vars: BTreeSet<u32> = BTreeSet::new();
     let mut bary_coord_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut layer_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut viewport_index_vars: BTreeSet<u32> = BTreeSet::new();
     let mut var_ptr_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut glsl_ext_ids: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sparse_image_ops = false;
@@ -3083,6 +3107,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_ubo_ssbo_16bit_cap = false;
     let mut has_16bit_storage_ext = false;
     let mut has_f16_type = false;
+    let mut f16_non_storage_use_types: Vec<u32> = Vec::new();
     let mut has_f64_type = false;
     let mut has_i16_type = false;
     let mut has_i64_type = false;
@@ -3326,13 +3351,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_cull_distance_cap = true;
                     } else if cap == 50 {
                         has_image_query_cap = true;
-                    } else if cap == 57 {
+                    } else if cap == CAP_MULTI_VIEWPORT {
                         has_multi_viewport_cap = true;
-                    } else if cap == 69 {
+                    } else if cap == CAP_SHADER_LAYER {
                         has_shader_layer_cap = true;
-                    } else if cap == 70 {
+                    } else if cap == CAP_SHADER_VIEWPORT_INDEX {
                         has_shader_viewport_index_cap = true;
-                    } else if cap == 5254 {
+                    } else if cap == CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT {
                         has_shader_vp_layer_ext_cap = true;
                     } else if cap == CAP_MULTI_VIEW {
                         has_multi_view_cap = true;
@@ -3496,13 +3521,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 {
                     uses_cull_distance_builtin = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
-                    && ops.get(2).copied() == Some(9)
+                    && ops.get(2).copied() == Some(BUILTIN_LAYER)
                 {
                     uses_layer_builtin = true;
+                    if let Some(&target_id) = ops.first() {
+                        layer_vars.insert(target_id);
+                    }
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
-                    && ops.get(2).copied() == Some(10)
+                    && ops.get(2).copied() == Some(BUILTIN_VIEWPORT_INDEX)
                 {
                     uses_viewport_index_builtin = true;
+                    if let Some(&target_id) = ops.first() {
+                        viewport_index_vars.insert(target_id);
+                    }
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && ops.get(2).copied() == Some(BUILTIN_VIEW_INDEX)
                 {
@@ -3523,6 +3554,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_MEMBER_DECORATE => {
                 if ops.get(2).copied() == Some(DEC_BUILTIN)
+                    && ops.get(3).copied() == Some(BUILTIN_LAYER)
+                {
+                    uses_layer_builtin = true;
+                } else if ops.get(2).copied() == Some(DEC_BUILTIN)
+                    && ops.get(3).copied() == Some(BUILTIN_VIEWPORT_INDEX)
+                {
+                    uses_viewport_index_builtin = true;
+                } else if ops.get(2).copied() == Some(DEC_BUILTIN)
                     && ops.get(3).copied() == Some(BUILTIN_VIEW_INDEX)
                 {
                     uses_view_index_builtin = true;
@@ -4117,6 +4156,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             => {
                 if ops.len() >= 2 {
                     const_ids.insert(ops[1]);
+                    if matches!(op, OP_CONSTANT | OP_SPEC_CONSTANT) {
+                        f16_non_storage_use_types.push(ops[0]);
+                    }
                     if op == OP_CONSTANT && ops.len() >= 3 {
                         let raw = if ops.len() >= 4 {
                             u64::from(ops[2]) | (u64::from(ops[3]) << 32)
@@ -4144,13 +4186,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_subgroup_ops = true;
                 uses_sg_vote = true;
             }
-            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+            OP_GROUP_NON_UNIFORM_BROADCAST
+            | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
-            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
-                let min_ops = if op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT {
-                    5
-                } else {
-                    4
+            | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB => {
+                let min_ops = match op {
+                    OP_GROUP_NON_UNIFORM_BROADCAST
+                    | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
+                    | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => 5,
+                    _ => 4,
                 };
                 if ops.len() < min_ops {
                     return Err(AlError::parse(
@@ -4202,7 +4250,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 pending_bitfield_checks.push((op, ops[4], ops[5]));
             }
-            OP_GROUP_NON_UNIFORM_SHUFFLE => {
+            OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
+                if ops.len() < 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform shuffle opcode {op} requires at least 5 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
                 uses_subgroup_ops = true;
                 uses_sg_shuffle = true;
             }
@@ -4663,10 +4723,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_ALL
             | OP_GROUP_NON_UNIFORM_ANY
             | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+            | OP_GROUP_NON_UNIFORM_BROADCAST
             | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
             | OP_GROUP_NON_UNIFORM_BALLOT
+            | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+            | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+            | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
             | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
             | OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
             | OP_GROUP_NON_UNIFORM_I_MUL
@@ -4732,6 +4800,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | OP_BIT_FIELD_INSERT
                 | OP_SELECT
                 | OP_GROUP_NON_UNIFORM_SHUFFLE
+                | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+                | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+                | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
                 | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
                 | OP_GROUP_NON_UNIFORM_QUAD_SWAP
                 | 229 // OpAtomicExchange
@@ -4851,9 +4922,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | OP_GROUP_NON_UNIFORM_ALL
                 | OP_GROUP_NON_UNIFORM_ANY
                 | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+                | OP_GROUP_NON_UNIFORM_BROADCAST
                 | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
                 | OP_GROUP_NON_UNIFORM_BALLOT
+                | OP_GROUP_NON_UNIFORM_INVERSE_BALLOT
+                | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
                 | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
+                | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB
                 => {
                     if let Some(&ty_id) = ops.first() {
                         pending_defined_id_refs.push(("result type", ty_id));
@@ -5139,10 +5215,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "missing OpCapability Shader",
         ));
     }
-    if has_f16_type && !has_float16_cap {
+    if has_f16_type && !(has_float16_cap || has_ssbo_16bit_cap || has_ubo_ssbo_16bit_cap) {
         return Err(AlError::parse(
             "shader::spirv",
-            "OpTypeFloat 16 requires OpCapability Float16",
+            "OpTypeFloat 16 requires OpCapability Float16, StorageBuffer16BitAccess, or UniformAndStorageBuffer16BitAccess",
+        ));
+    }
+    if has_f16_type
+        && !has_float16_cap
+        && f16_non_storage_use_types
+            .iter()
+            .any(|ty| float_types.get(ty).copied() == Some(16))
+    {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "16-bit float constants require OpCapability Float16",
         ));
     }
     if has_f64_type && !has_float64_cap {
@@ -5655,7 +5742,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     if uses_sg_shuffle && !has_group_non_uniform_shuffle_cap {
         return Err(AlError::parse(
             "shader::spirv",
-            "OpGroupNonUniformShuffle requires OpCapability GroupNonUniformShuffle",
+            "GroupNonUniform shuffle instructions require OpCapability GroupNonUniformShuffle",
         ));
     }
     if uses_sg_quad && !has_group_non_uniform_quad_cap {
@@ -6432,6 +6519,29 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "BuiltIn Layer requires Geometry, ShaderViewportIndexLayerEXT, or ShaderLayer capability",
         ));
     }
+    for &vid in &layer_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if !matches!(sc, SC_INPUT | SC_OUTPUT) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("BuiltIn Layer variable %{vid} must use Input or Output storage class"),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                let scalar_ty = if execution_model == EXEC_MODEL_MESH_EXT {
+                    array_elem_types.get(&pointee).copied().unwrap_or(pointee)
+                } else {
+                    pointee
+                };
+                if int_types.get(&scalar_ty).copied() != Some(32) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn Layer variable %{vid} must be a 32-bit integer"),
+                    ));
+                }
+            }
+        }
+    }
     if uses_viewport_index_builtin
         && !has_multi_viewport_cap
         && !has_shader_vp_layer_ext_cap
@@ -6441,6 +6551,31 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "BuiltIn ViewportIndex requires MultiViewport, ShaderViewportIndexLayerEXT, or ShaderViewportIndex capability",
         ));
+    }
+    for &vid in &viewport_index_vars {
+        if let Some(&(ptr_ty, sc)) = var_ptr_types.get(&vid) {
+            if !matches!(sc, SC_INPUT | SC_OUTPUT) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "BuiltIn ViewportIndex variable %{vid} must use Input or Output storage class"
+                    ),
+                ));
+            }
+            if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                let scalar_ty = if execution_model == EXEC_MODEL_MESH_EXT {
+                    array_elem_types.get(&pointee).copied().unwrap_or(pointee)
+                } else {
+                    pointee
+                };
+                if int_types.get(&scalar_ty).copied() != Some(32) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("BuiltIn ViewportIndex variable %{vid} must be a 32-bit integer"),
+                    ));
+                }
+            }
+        }
     }
     if uses_view_index_builtin && !has_multi_view_cap {
         return Err(AlError::parse(

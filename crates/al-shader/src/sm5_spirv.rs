@@ -941,14 +941,29 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         {
             e.is_sample_index = true;
             uses_sample_rate_shading = true;
+        } else if (sig.system_value_type == 4
+            || sig
+                .semantic_name
+                .eq_ignore_ascii_case("SV_RenderTargetArrayIndex"))
+            && stage == ShaderStage::Fragment
+        {
+            e.is_layer = true;
+        } else if (sig.system_value_type == 5
+            || sig
+                .semantic_name
+                .eq_ignore_ascii_case("SV_ViewportArrayIndex"))
+            && stage == ShaderStage::Fragment
+        {
+            e.is_viewport_index = true;
         } else if (sig.system_value_type == 7
             || sig.semantic_name.eq_ignore_ascii_case("SV_PrimitiveID"))
             && stage == ShaderStage::Fragment
         {
             e.is_prim_id = true;
             uses_primitive_id = true;
-        } else if sig.system_value_type == 23
-            || sig.semantic_name.eq_ignore_ascii_case("SV_Barycentrics")
+        } else if (sig.system_value_type == 23
+            || sig.semantic_name.eq_ignore_ascii_case("SV_Barycentrics"))
+            && stage == ShaderStage::Fragment
         {
             e.is_barycentrics = true;
             uses_barycentrics = true;
@@ -993,6 +1008,26 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         e.mask |= sig.mask;
         if sig.system_value_type == 1 {
             e.is_sys_pos = true;
+        } else if (sig.system_value_type == 4
+            || sig
+                .semantic_name
+                .eq_ignore_ascii_case("SV_RenderTargetArrayIndex"))
+            && matches!(
+                stage,
+                ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+            )
+        {
+            e.is_layer = true;
+        } else if (sig.system_value_type == 5
+            || sig
+                .semantic_name
+                .eq_ignore_ascii_case("SV_ViewportArrayIndex"))
+            && matches!(
+                stage,
+                ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+            )
+        {
+            e.is_viewport_index = true;
         } else if (sig.system_value_type == 7
             || sig.semantic_name.eq_ignore_ascii_case("SV_PrimitiveID"))
             && stage == ShaderStage::Geometry
@@ -1529,6 +1564,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         } else if sv == 7 && stage == ShaderStage::Fragment {
                             e.is_prim_id = true;
                             uses_primitive_id = true;
+                        } else if sv == 23 && stage == ShaderStage::Fragment {
+                            e.is_barycentrics = true;
+                            uses_barycentrics = true;
                         }
                     }
                 }

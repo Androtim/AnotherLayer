@@ -621,12 +621,15 @@ const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+const CAP_MULTI_VIEWPORT: u32 = 57;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_SHADER_LAYER: u32 = 69;
+const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 #[allow(dead_code)]
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 #[allow(dead_code)]
@@ -634,6 +637,7 @@ const CAP_UNIFORM_AND_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4434;
 const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_QUERY_KHR: u32 = 4472;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
+const CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT: u32 = 5254;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
@@ -729,6 +733,8 @@ const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_INSTANCE_ID: u32 = 6;
 const BUILTIN_PRIMITIVE_ID: u32 = 7;
 const BUILTIN_INVOCATION_ID: u32 = 8;
+const BUILTIN_LAYER: u32 = 9;
+const BUILTIN_VIEWPORT_INDEX: u32 = 10;
 const BUILTIN_TESS_LEVEL_OUTER: u32 = 11;
 const BUILTIN_TESS_LEVEL_INNER: u32 = 12;
 const BUILTIN_TESS_COORD: u32 = 13;
@@ -5433,8 +5439,14 @@ struct DxilSpirvCtx<'a> {
     in_front_facing: Option<u32>,
     in_sample_id: Option<u32>,
     in_barycentrics: Option<u32>,
+    in_layer_var: Option<u32>,
+    in_viewport_index_var: Option<u32>,
     out_sample_mask: Option<u32>,
     out_stencil_ref: Option<u32>,
+    out_layer_var: Option<u32>,
+    out_viewport_index_var: Option<u32>,
+    out_prim_layer_var: Option<u32>,
+    out_prim_viewport_index_var: Option<u32>,
     depth_out_mode: u8, // 0=none, 1=replace, 2=greater, 3=less
     in_tess_coord: Option<u32>,
     in_prim_id: Option<u32>,
@@ -5672,8 +5684,14 @@ impl<'a> DxilSpirvCtx<'a> {
             in_front_facing: None,
             in_sample_id: None,
             in_barycentrics: None,
+            in_layer_var: None,
+            in_viewport_index_var: None,
             out_sample_mask: None,
             out_stencil_ref: None,
+            out_layer_var: None,
+            out_viewport_index_var: None,
+            out_prim_layer_var: None,
+            out_prim_viewport_index_var: None,
             depth_out_mode: 0,
             in_tess_coord: None,
             in_prim_id: None,
@@ -8369,6 +8387,14 @@ impl<'a> DxilSpirvCtx<'a> {
                 inp.sys_val_kind == 66 || inp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE");
             let is_bary =
                 inp.sys_val_kind == 23 || inp.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS");
+            let is_layer = inp.sys_val_kind == 4
+                || inp
+                    .semantic_name
+                    .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX");
+            let is_viewport_index = inp.sys_val_kind == 5
+                || inp
+                    .semantic_name
+                    .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
             if self.module.stage == ShaderStage::Vertex && is_vid {
                 if self.in_vertex_id.is_none() {
                     let v = self.spv.alloc();
@@ -8446,6 +8472,36 @@ impl<'a> DxilSpirvCtx<'a> {
                         _ => {}
                     }
                     self.in_barycentrics = Some(v);
+                    iface_vars.push(v);
+                }
+            } else if self.module.stage == ShaderStage::Fragment && is_layer {
+                if self.in_layer_var.is_none() {
+                    self.spv.cap(CAP_GEOMETRY);
+                    let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_i32, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                    self.spv.dec(v, DEC_FLAT, &[]);
+                    self.in_layer_var = Some(v);
+                    iface_vars.push(v);
+                }
+            } else if self.module.stage == ShaderStage::Fragment && is_viewport_index {
+                if self.in_viewport_index_var.is_none() {
+                    self.spv.cap(CAP_MULTI_VIEWPORT);
+                    let ptr_in_i32 = self.ptr_type(SC_INPUT, self.t_i32);
+                    let v = self.spv.alloc();
+                    SpvEmitter::inst(
+                        &mut self.spv.types_globals,
+                        OP_VARIABLE,
+                        &[ptr_in_i32, v, SC_INPUT],
+                    );
+                    self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                    self.spv.dec(v, DEC_FLAT, &[]);
+                    self.in_viewport_index_var = Some(v);
                     iface_vars.push(v);
                 }
             } else if (is_gs || is_tess) && is_pos {
@@ -8602,8 +8658,18 @@ impl<'a> DxilSpirvCtx<'a> {
                     || po.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE");
                 let is_pid =
                     po.sys_val_kind == 7 || po.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
+                let is_layer = po.sys_val_kind == 4
+                    || po
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX");
+                let is_vp = po.sys_val_kind == 5
+                    || po
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
                 !is_cull
                     && !is_pid
+                    && !is_layer
+                    && !is_vp
                     && (0..po.rows.max(1))
                         .any(|r| used_vert_locs.contains(&po.start_row.saturating_add(r)))
             });
@@ -8617,6 +8683,14 @@ impl<'a> DxilSpirvCtx<'a> {
                     || prim_out
                         .semantic_name
                         .eq_ignore_ascii_case("SV_PRIMITIVEID");
+                let is_layer = prim_out.sys_val_kind == 4
+                    || prim_out
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX");
+                let is_vp = prim_out.sys_val_kind == 5
+                    || prim_out
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
                 if is_cull {
                     if self.out_cull_prim_var.is_none() {
                         let arr_ty = self.array_type(self.t_bool, max_prims);
@@ -8646,6 +8720,38 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
                         self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
                         self.out_prim_id_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if is_layer {
+                    if self.out_prim_layer_var.is_none() {
+                        self.spv.cap(CAP_SHADER_LAYER);
+                        let arr_ty = self.array_type(self.t_i32, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.out_prim_layer_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if is_vp {
+                    if self.out_prim_viewport_index_var.is_none() {
+                        self.spv.cap(CAP_SHADER_VIEWPORT_INDEX);
+                        let arr_ty = self.array_type(self.t_i32, max_prims);
+                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_ty, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.out_prim_viewport_index_var = Some(v);
                         iface_vars.push(v);
                     }
                 } else {
@@ -8713,6 +8819,14 @@ impl<'a> DxilSpirvCtx<'a> {
                     || outp.semantic_name.eq_ignore_ascii_case("SV_COVERAGE");
                 let is_stencil_out = outp.sys_val_kind == 69
                     || outp.semantic_name.eq_ignore_ascii_case("SV_STENCILREF");
+                let is_layer_out = outp.sys_val_kind == 4
+                    || outp
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX");
+                let is_vp_out = outp.sys_val_kind == 5
+                    || outp
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX");
                 if is_hs && is_pos {
                     if self.hs_out_pos_arr_var.is_none() {
                         let t_per_vtx = self.spv.alloc();
@@ -8787,6 +8901,54 @@ impl<'a> DxilSpirvCtx<'a> {
                     && (is_coverage_out || is_stencil_out)
                 {
                     // Declared as `out_sample_mask` / `out_stencil_ref` above.
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_layer_out
+                {
+                    if self.out_layer_var.is_none() {
+                        if matches!(self.module.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                            self.spv.cap(CAP_SHADER_LAYER);
+                            self.spv.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                            self.spv.ext("SPV_EXT_shader_viewport_index_layer");
+                        } else {
+                            self.spv.cap(CAP_GEOMETRY);
+                        }
+                        let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_i32, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_LAYER]);
+                        self.out_layer_var = Some(v);
+                        iface_vars.push(v);
+                    }
+                } else if matches!(
+                    self.module.stage,
+                    ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                ) && is_vp_out
+                {
+                    if self.out_viewport_index_var.is_none() {
+                        if matches!(self.module.stage, ShaderStage::Vertex | ShaderStage::Domain) {
+                            self.spv.cap(CAP_SHADER_VIEWPORT_INDEX);
+                            self.spv.cap(CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT);
+                            self.spv.ext("SPV_EXT_shader_viewport_index_layer");
+                        } else {
+                            self.spv.cap(CAP_MULTI_VIEWPORT);
+                        }
+                        let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                        let v = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.types_globals,
+                            OP_VARIABLE,
+                            &[ptr_out_i32, v, SC_OUTPUT],
+                        );
+                        self.spv.dec(v, DEC_BUILTIN, &[BUILTIN_VIEWPORT_INDEX]);
+                        self.out_viewport_index_var = Some(v);
+                        iface_vars.push(v);
+                    }
                 } else if created_out_locs.insert(outp.start_row) {
                     let v = self.spv.alloc();
                     SpvEmitter::inst(
@@ -9328,6 +9490,12 @@ impl<'a> DxilSpirvCtx<'a> {
         if !matches!(self.module.stage, ShaderStage::Hull | ShaderStage::Mesh) {
             if let Some(_p) = self.out_pos_var {
                 self.get_or_alloc_out_shadow(u32::MAX);
+            }
+            if let Some(_l) = self.out_layer_var {
+                self.get_or_alloc_out_shadow(u32::MAX - 1);
+            }
+            if let Some(_vp) = self.out_viewport_index_var {
+                self.get_or_alloc_out_shadow(u32::MAX - 2);
             }
             let locs: Vec<u32> = self.out_loc_vars.keys().copied().collect();
             for loc in locs {
@@ -10140,6 +10308,35 @@ impl<'a> DxilSpirvCtx<'a> {
             let v = self.spv.alloc();
             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v, shadow]);
             SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[pos_var, v]);
+        }
+        if let (Some(layer_var), Some(&shadow)) =
+            (self.out_layer_var, self.out_shadows.get(&(u32::MAX - 1)))
+        {
+            let v = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v, shadow]);
+            let s0 = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, s0, v, 0],
+            );
+            let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
+            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[layer_var, i0]);
+        }
+        if let (Some(vp_var), Some(&shadow)) = (
+            self.out_viewport_index_var,
+            self.out_shadows.get(&(u32::MAX - 2)),
+        ) {
+            let v = self.spv.alloc();
+            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v, shadow]);
+            let s0 = self.spv.alloc();
+            SpvEmitter::inst(
+                &mut self.spv.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.t_f32, s0, v, 0],
+            );
+            let i0 = self.bitcast_to(self.t_i32, s0, self.t_f32);
+            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[vp_var, i0]);
         }
         let pairs: Vec<(u32, u32)> = self.out_loc_vars.iter().map(|(&k, &v)| (k, v)).collect();
         for (loc, out_var) in pairs {
@@ -11753,6 +11950,16 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 23
                             || s.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS")
                     });
+                    let is_layer = sig.is_some_and(|s| {
+                        s.sys_val_kind == 4
+                            || s.semantic_name
+                                .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX")
+                    });
+                    let is_viewport_index = sig.is_some_and(|s| {
+                        s.sys_val_kind == 5
+                            || s.semantic_name
+                                .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
+                    });
                     let base_row = sig.map_or(sig_id, |s| s.start_row);
                     let row_count = sig.map_or(1, |s| s.rows.max(1));
                     let loc = base_row.saturating_add(row_const.unwrap_or(0));
@@ -11996,6 +12203,32 @@ impl<'a> DxilSpirvCtx<'a> {
                         } else {
                             self.const_f32(0.0)
                         }
+                    } else if self.module.stage == ShaderStage::Fragment && is_layer {
+                        if let Some(var_id) = self.in_layer_var {
+                            let iv = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_i32, iv, var_id],
+                            );
+                            self.bitcast_to(spv_ty, iv, self.t_i32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    } else if self.module.stage == ShaderStage::Fragment && is_viewport_index {
+                        if let Some(var_id) = self.in_viewport_index_var {
+                            let iv = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_LOAD,
+                                &[self.t_i32, iv, var_id],
+                            );
+                            self.bitcast_to(spv_ty, iv, self.t_i32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
                     } else if let Some(&var_id) = self.in_loc_vars.get(&loc) {
                         let v4 = self.spv.alloc();
                         SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_v4f32, v4, var_id]);
@@ -12049,6 +12282,16 @@ impl<'a> DxilSpirvCtx<'a> {
                 });
                 let is_stencil_out = sig.is_some_and(|s| {
                     s.sys_val_kind == 69 || s.semantic_name.eq_ignore_ascii_case("SV_STENCILREF")
+                });
+                let is_layer_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 4
+                        || s.semantic_name
+                            .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX")
+                });
+                let is_vp_out = sig.is_some_and(|s| {
+                    s.sys_val_kind == 5
+                        || s.semantic_name
+                            .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
                 });
                 let base_row = sig.map_or(sig_id, |s| s.start_row);
                 let row_count = sig.map_or(1, |s| s.rows.max(1));
@@ -12164,6 +12407,18 @@ impl<'a> DxilSpirvCtx<'a> {
                     ) && is_pos
                     {
                         u32::MAX
+                    } else if matches!(
+                        self.module.stage,
+                        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                    ) && is_layer_out
+                    {
+                        u32::MAX - 1
+                    } else if matches!(
+                        self.module.stage,
+                        ShaderStage::Vertex | ShaderStage::Geometry | ShaderStage::Domain
+                    ) && is_vp_out
+                    {
+                        u32::MAX - 2
                     } else {
                         loc
                     };
@@ -18934,6 +19189,18 @@ impl<'a> DxilSpirvCtx<'a> {
             && sig.is_some_and(|s| {
                 s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
             });
+        let is_prim_layer = is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 4
+                    || s.semantic_name
+                        .eq_ignore_ascii_case("SV_RENDERTARGETARRAYINDEX")
+            });
+        let is_prim_vp = is_primitive
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 5
+                    || s.semantic_name
+                        .eq_ignore_ascii_case("SV_VIEWPORTARRAYINDEX")
+            });
         let loc = if is_primitive {
             self.prim_loc_map
                 .get(&sig_id)
@@ -18977,6 +19244,34 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_out_u32, elem_ptr, pid_var, elem_idx],
                 );
                 SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_u]);
+            }
+            return;
+        }
+        if is_prim_layer {
+            if let Some(layer_var) = self.out_prim_layer_var {
+                let (v_i, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_i32));
+                let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                let elem_ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_i32, elem_ptr, layer_var, elem_idx],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_i]);
+            }
+            return;
+        }
+        if is_prim_vp {
+            if let Some(vp_var) = self.out_prim_viewport_index_var {
+                let (v_i, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_i32));
+                let ptr_out_i32 = self.ptr_type(SC_OUTPUT, self.t_i32);
+                let elem_ptr = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_out_i32, elem_ptr, vp_var, elem_idx],
+                );
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_i]);
             }
             return;
         }
