@@ -1,6 +1,7 @@
 use super::*;
 use crate::tls13::{
     Tls13Client, Tls13ClientConfig, Tls13ClientOutput, Tls13ClientState, Tls13Error,
+    X509VerifyOptions,
 };
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -298,7 +299,7 @@ impl Transport {
         host: &str,
         port: u16,
         timeouts: &WinHttpTimeouts,
-        trust: Option<Tls13TrustStore>,
+        trust: Option<(Tls13TrustStore, X509VerifyOptions)>,
         cancellation: Option<&UpgradeCancellation>,
     ) -> io::Result<Self> {
         let socket = connect_loopback_stream(host, port, timeouts, cancellation)?;
@@ -308,9 +309,10 @@ impl Transport {
         }
         let receive_timeout = socket.read_timeout()?;
         let mut reader = ReadState::default();
-        let tls = if let Some(trust_store) = trust {
+        let tls = if let Some((trust_store, verify_options)) = trust {
             let mut cfg = Tls13ClientConfig::new(host);
             cfg.trust_store = trust_store;
+            cfg.verify_options = verify_options;
             cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
             let mut tls = Box::new(Tls13Client::new(cfg));
             (&socket).write_all(&tls.build_client_hello().map_err(tls_error)?)?;
@@ -1494,7 +1496,7 @@ pub(super) fn exchange(
     request: &RequestExchange,
     send_headers: Option<&str>,
     body: &[u8],
-    trust: Option<Tls13TrustStore>,
+    trust: Option<(Tls13TrustStore, X509VerifyOptions)>,
     cancellation: Option<&UpgradeCancellation>,
 ) -> Result<HttpExchange, (u32, String)> {
     // A refused upgrade can be retried after its entire body has been read.

@@ -26,7 +26,7 @@ use super::{
     default_os_ext, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
     ERROR_SUCCESS,
 };
-use crate::tls13::Tls13TrustStore;
+use crate::tls13::{Tls13TrustStore, X509VerifyOptions};
 use al_core::{FlightRecorder, HleCallDisposition, SubsystemDomain, TelemetryValue};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -112,6 +112,15 @@ pub const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
 pub const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9;
 /// WinHTTP option: security flags (`31`).
 pub const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+
+/// Security flag: ignore unknown certificate authority (`0x00000100`).
+pub const SECURITY_FLAG_IGNORE_UNKNOWN_CA: u32 = 0x0000_0100;
+/// Security flag: ignore certificate wrong usage (`0x00000200`).
+pub const SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE: u32 = 0x0000_0200;
+/// Security flag: ignore certificate hostname/CN mismatch (`0x00001000`).
+pub const SECURITY_FLAG_IGNORE_CERT_CN_INVALID: u32 = 0x0000_1000;
+/// Security flag: ignore certificate validity dates (`0x00002000`).
+pub const SECURITY_FLAG_IGNORE_CERT_DATE_INVALID: u32 = 0x0000_2000;
 
 /// WinHTTP handle types for `WINHTTP_OPTION_HANDLE_TYPE`.
 pub const WINHTTP_TYPE_HTTP_SESSION: u32 = 1;
@@ -332,15 +341,32 @@ struct RequestHandle {
     state: RequestState,
 }
 
+fn read_security_flags(options: &BTreeMap<u32, Vec<u8>>) -> Option<u32> {
+    options
+        .get(&WINHTTP_OPTION_SECURITY_FLAGS)
+        .and_then(|bytes| {
+            if bytes.len() >= 4 {
+                Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            } else {
+                None
+            }
+        })
+}
+
 struct RequestExchange {
     server_name: String,
     server_port: u16,
     user_agent: Option<String>,
+    security_flags: u32,
     metadata: RequestMetadata,
 }
 
 impl RequestExchange {
-    fn from_table(table: &HandleTable, metadata: &RequestMetadata) -> Result<Self, (u32, String)> {
+    fn from_table(
+        table: &HandleTable,
+        metadata: &RequestMetadata,
+        request_options: &BTreeMap<u32, Vec<u8>>,
+    ) -> Result<Self, (u32, String)> {
         let Some(HandleEntry::Connect(conn)) = table.entries.get(&metadata.connect_handle) else {
             return Err((ERROR_INVALID_HANDLE, "orphaned request".into()));
         };
@@ -367,10 +393,15 @@ impl RequestExchange {
             ));
         }
         let user_agent = session.and_then(|session| session.user_agent.clone());
+        let security_flags = read_security_flags(request_options)
+            .or_else(|| read_security_flags(&conn.options))
+            .or_else(|| session.and_then(|s| read_security_flags(&s.options)))
+            .unwrap_or(0);
         Ok(Self {
             server_name: conn.server_name.clone(),
             server_port: conn.server_port,
             user_agent,
+            security_flags,
             metadata: metadata.clone(),
         })
     }
@@ -1560,7 +1591,7 @@ impl WinHttpState {
                 if let Some(headers) = send_headers.as_deref() {
                     transport::validate_request_headers(headers)?;
                 }
-                let request = RequestExchange::from_table(&table, &req.metadata)?;
+                let request = RequestExchange::from_table(&table, &req.metadata, &req.options)?;
                 let Some(HandleEntry::Request(req)) = table.entries.get_mut(&h_request) else {
                     unreachable!("request was checked under the same lock");
                 };
@@ -1602,20 +1633,33 @@ impl WinHttpState {
     fn exchange_trust(
         &self,
         request: &RequestExchange,
-    ) -> Result<Option<Tls13TrustStore>, (u32, String)> {
-        let secure = request.metadata.flags & WINHTTP_FLAG_SECURE != 0;
-        let trust = if secure {
-            self.loopback_tls_trust_store()
-        } else {
-            None
-        };
-        if !is_loopback_host(&request.server_name) || (secure && trust.is_none()) {
+    ) -> Result<Option<(Tls13TrustStore, X509VerifyOptions)>, (u32, String)> {
+        if !is_loopback_host(&request.server_name) {
             return Err((
                 ERROR_WINHTTP_CANNOT_CONNECT,
-                "non-loopback or offline TLS rejected".into(),
+                "non-loopback host rejected".into(),
             ));
         }
-        Ok(trust)
+        let secure = request.metadata.flags & WINHTTP_FLAG_SECURE != 0;
+        if !secure {
+            return Ok(None);
+        }
+        let flags = request.security_flags;
+        let verify_options = X509VerifyOptions {
+            ignore_unknown_ca: (flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA) != 0,
+            ignore_cn_invalid: (flags & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) != 0,
+            ignore_date_invalid: (flags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) != 0,
+        };
+        if let Some(trust) = self.loopback_tls_trust_store() {
+            return Ok(Some((trust, verify_options)));
+        }
+        if verify_options.ignore_unknown_ca {
+            return Ok(Some((Tls13TrustStore::empty(), verify_options)));
+        }
+        Err((
+            ERROR_WINHTTP_CANNOT_CONNECT,
+            "offline TLS rejected without trust store or SECURITY_FLAG_IGNORE_UNKNOWN_CA".into(),
+        ))
     }
 
     fn finish_exchange(
@@ -1779,9 +1823,11 @@ impl WinHttpState {
                     None => return Err((ERROR_INVALID_HANDLE, "unknown request".into())),
                 };
                 let exchange = match req.state {
-                    RequestState::Writing { .. } => {
-                        Ok(Some(RequestExchange::from_table(&table, &req.metadata)?))
-                    }
+                    RequestState::Writing { .. } => Ok(Some(RequestExchange::from_table(
+                        &table,
+                        &req.metadata,
+                        &req.options,
+                    )?)),
                     RequestState::Sent(_) => Ok(None),
                     RequestState::Open => Err("request is not sent"),
                     RequestState::Exchanging(_) => Err("request exchange in progress"),

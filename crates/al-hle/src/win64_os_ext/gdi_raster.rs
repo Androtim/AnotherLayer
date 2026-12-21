@@ -239,12 +239,17 @@ pub fn strip_mnemonic_prefix(text: &str, noprefix: bool) -> (String, Option<usiz
             if let Some(next) = chars.next() {
                 if next == '&' {
                     out.push('&');
+                } else if next.is_whitespace() {
+                    out.push('&');
+                    out.push(next);
                 } else {
                     if underline_idx.is_none() {
                         underline_idx = Some(out.chars().count());
                     }
                     out.push(next);
                 }
+            } else {
+                out.push('&');
             }
         } else {
             out.push(c);
@@ -776,6 +781,8 @@ pub enum DialogControlKind {
     TreeView,
     ListView,
     ProgressBar,
+    TrackBar,
+    UpDown,
     Toolbar,
     StatusBar,
     Editor,
@@ -821,6 +828,10 @@ impl DialogControlKind {
             Self::ListView
         } else if lower.contains("progress") {
             Self::ProgressBar
+        } else if lower.contains("trackbar") {
+            Self::TrackBar
+        } else if lower.contains("updown") {
+            Self::UpDown
         } else if lower.contains("toolbarwindow") || lower.contains("rebarwindow") {
             Self::Toolbar
         } else if lower.contains("statusbar") {
@@ -1454,7 +1465,41 @@ fn paint_single_control(
             }
         }
         DialogControlKind::ProgressBar => {
-            store.fill_rect(hdc, x0, y0, x1, y1, CLR_3DLIGHT);
+            // Optional encoded state: "\x1dpos\x1fmin\x1fmax\x1fbar_rgb\x1fbk_rgb\x1fstate"
+            let (pos, min_v, max_v, bar_color, bk_color, pbst_state) =
+                if let Some(enc) = ctrl.text.strip_prefix('\x1d') {
+                    let mut it = enc.split('\x1f');
+                    let pos = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let min_v = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let max_v = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(100);
+                    let bar_c = it
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0xFF00_0000);
+                    let bk_c = it
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0xFF00_0000);
+                    let st = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+                    (pos, min_v, max_v, bar_c, bk_c, st)
+                } else {
+                    (0, 0, 100, 0xFF00_0000, 0xFF00_0000, 1)
+                };
+            let bg = if bk_color == 0xFF00_0000 {
+                CLR_3DLIGHT
+            } else {
+                bk_color & 0x00FF_FFFF
+            };
+            let fg = if bar_color != 0xFF00_0000 {
+                bar_color & 0x00FF_FFFF
+            } else {
+                match pbst_state {
+                    2 => 0x001C_2BC4, // PBST_ERROR: crisp red (#C42B1C)
+                    3 => 0x002B_82D9, // PBST_PAUSED: warm amber (#D9822B)
+                    _ => CLR_HIGHLIGHT,
+                }
+            };
+            store.fill_rect(hdc, x0, y0, x1, y1, bg);
             draw_edge(
                 store,
                 hdc,
@@ -1465,6 +1510,178 @@ fn paint_single_control(
                 BDR_SUNKENOUTER,
                 BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
             );
+            let span = (i64::from(max_v) - i64::from(min_v)).max(1);
+            let clamped = i64::from(pos).clamp(i64::from(min_v), i64::from(max_v));
+            let inner_w = (x1 - x0 - 4).max(0);
+            let fill_w = ((clamped - i64::from(min_v)) * i64::from(inner_w) / span) as i32;
+            if fill_w > 0 && y1 - y0 > 4 {
+                let fx0 = x0 + 2;
+                let fy0 = y0 + 2;
+                let fx1 = fx0 + fill_w;
+                let fy1 = y1 - 2;
+                store.fill_rect(hdc, fx0, fy0, fx1, fy1, fg);
+                // Subtle top sheen highlight line for crisp visual depth.
+                let sheen = {
+                    let r = ((fg & 0xFF) + (255 - (fg & 0xFF)) / 3).min(255);
+                    let g = (((fg >> 8) & 0xFF) + (255 - ((fg >> 8) & 0xFF)) / 3).min(255);
+                    let b = (((fg >> 16) & 0xFF) + (255 - ((fg >> 16) & 0xFF)) / 3).min(255);
+                    r | (g << 8) | (b << 16)
+                };
+                draw_hline(store, hdc, fx0, fx1, fy0, sheen);
+                if fy1 - fy0 >= 6 {
+                    draw_hline(store, hdc, fx0, fx1, fy0 + 1, sheen);
+                }
+            }
+        }
+        DialogControlKind::TrackBar => {
+            // Optional encoded state: "\x1dpos\x1fmin\x1fmax\x1ftic_freq\x1fsel_start\x1fsel_end\x1fhas_sel\x1fvert"
+            let (pos, min_v, max_v, tic_freq, sel_start, sel_end, has_sel, is_vert) =
+                if let Some(enc) = ctrl.text.strip_prefix('\x1d') {
+                    let mut it = enc.split('\x1f');
+                    let pos = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let min_v = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let max_v = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(100);
+                    let tic = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
+                    let ss = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let se = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                    let hs = it.next().is_some_and(|s| s == "1");
+                    let iv = it.next().is_some_and(|s| s == "1");
+                    (pos, min_v, max_v, tic.max(1), ss, se, hs, iv)
+                } else {
+                    (0, 0, 100, 10, 0, 0, false, h > w * 2)
+                };
+            store.fill_rect(hdc, x0, y0, x1, y1, CLR_BTNFACE);
+            let span = (i64::from(max_v) - i64::from(min_v)).max(1);
+            let clamped = i64::from(pos).clamp(i64::from(min_v), i64::from(max_v));
+            if !is_vert {
+                let pad = 9.min(w / 4);
+                let track_x0 = x0 + pad;
+                let track_x1 = (x1 - pad).max(track_x0 + 2);
+                let track_span = (track_x1 - track_x0).max(1);
+                let cy = y0 + (h / 2) - 2;
+                let gy0 = (cy - 2).max(y0 + 2);
+                let gy1 = (cy + 2).min(y1 - 2);
+                store.fill_rect(hdc, track_x0, gy0, track_x1, gy1, CLR_3DLIGHT);
+                draw_edge(
+                    store,
+                    hdc,
+                    track_x0,
+                    gy0,
+                    track_x1,
+                    gy1,
+                    BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+                let thumb_cx = track_x0
+                    + (((clamped - i64::from(min_v)) * i64::from(track_span)) / span) as i32;
+                if has_sel && sel_end > sel_start {
+                    let sx0 = track_x0
+                        + (((i64::from(sel_start).clamp(i64::from(min_v), i64::from(max_v))
+                            - i64::from(min_v))
+                            * i64::from(track_span))
+                            / span) as i32;
+                    let sx1 = track_x0
+                        + (((i64::from(sel_end).clamp(i64::from(min_v), i64::from(max_v))
+                            - i64::from(min_v))
+                            * i64::from(track_span))
+                            / span) as i32;
+                    if sx1 > sx0 {
+                        store.fill_rect(hdc, sx0, gy0 + 1, sx1, gy1 - 1, CLR_HIGHLIGHT);
+                    }
+                } else if thumb_cx > track_x0 + 1 {
+                    store.fill_rect(hdc, track_x0 + 1, gy0 + 1, thumb_cx, gy1 - 1, CLR_HIGHLIGHT);
+                }
+                // Tick marks below the track groove.
+                let tick_y0 = (gy1 + 4).min(y1 - 1);
+                let tick_y1 = (tick_y0 + 4).min(y1 - 1);
+                if tick_y1 > tick_y0 {
+                    let raw_steps = (span / i64::from(tic_freq)).max(1);
+                    let max_ticks = (track_span / 6).max(2) as i64;
+                    let step_mul = ((raw_steps + max_ticks - 1) / max_ticks).max(1);
+                    let eff_step = i64::from(tic_freq) * step_mul;
+                    let mut v = i64::from(min_v);
+                    while v <= i64::from(max_v) {
+                        let tx = track_x0
+                            + (((v - i64::from(min_v)) * i64::from(track_span)) / span) as i32;
+                        draw_vline(store, hdc, tx, tick_y0, tick_y1, CLR_3DDKSHADOW);
+                        v += eff_step;
+                    }
+                }
+                // Classic raised 3D slider thumb knob.
+                let tw = 11;
+                let th = (h - 6).clamp(14, 20);
+                let tx0 = (thumb_cx - tw / 2).clamp(x0 + 1, (x1 - tw - 1).max(x0 + 1));
+                let ty0 = (cy - th / 2).clamp(y0 + 1, (y1 - th - 1).max(y0 + 1));
+                let tx1 = tx0 + tw;
+                let ty1 = ty0 + th;
+                store.fill_rect(hdc, tx0, ty0, tx1, ty1, CLR_BTNFACE);
+                draw_edge(
+                    store,
+                    hdc,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+                draw_vline(store, hdc, tx0 + tw / 2, ty0 + 4, ty1 - 4, CLR_BTNSHADOW);
+            } else {
+                let pad = 9.min(h / 4);
+                let track_y0 = y0 + pad;
+                let track_y1 = (y1 - pad).max(track_y0 + 2);
+                let track_span = (track_y1 - track_y0).max(1);
+                let cx = x0 + (w / 2);
+                let gx0 = (cx - 2).max(x0 + 2);
+                let gx1 = (cx + 2).min(x1 - 2);
+                store.fill_rect(hdc, gx0, track_y0, gx1, track_y1, CLR_3DLIGHT);
+                draw_edge(
+                    store,
+                    hdc,
+                    gx0,
+                    track_y0,
+                    gx1,
+                    track_y1,
+                    BDR_SUNKENOUTER | BDR_SUNKENINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+                let thumb_cy = track_y0
+                    + (((clamped - i64::from(min_v)) * i64::from(track_span)) / span) as i32;
+                let tw = (w - 6).clamp(14, 20);
+                let th = 11;
+                let tx0 = (cx - tw / 2).clamp(x0 + 1, (x1 - tw - 1).max(x0 + 1));
+                let ty0 = (thumb_cy - th / 2).clamp(y0 + 1, (y1 - th - 1).max(y0 + 1));
+                store.fill_rect(hdc, tx0, ty0, tx0 + tw, ty0 + th, CLR_BTNFACE);
+                draw_edge(
+                    store,
+                    hdc,
+                    tx0,
+                    ty0,
+                    tx0 + tw,
+                    ty0 + th,
+                    BDR_RAISEDOUTER | BDR_RAISEDINNER,
+                    BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
+                );
+                draw_hline(
+                    store,
+                    hdc,
+                    tx0 + 4,
+                    tx0 + tw - 4,
+                    ty0 + th / 2,
+                    CLR_BTNSHADOW,
+                );
+            }
+        }
+        DialogControlKind::UpDown => {
+            if w > h + h / 2 {
+                let mid = x0 + w / 2;
+                draw_frame_control(store, hdc, x0, y0, mid, y1, DFC_SCROLL, DFCS_SCROLLLEFT);
+                draw_frame_control(store, hdc, mid, y0, x1, y1, DFC_SCROLL, DFCS_SCROLLRIGHT);
+            } else {
+                let mid = y0 + h / 2;
+                draw_frame_control(store, hdc, x0, y0, x1, mid, DFC_SCROLL, DFCS_SCROLLUP);
+                draw_frame_control(store, hdc, x0, mid, x1, y1, DFC_SCROLL, DFCS_SCROLLDOWN);
+            }
         }
         DialogControlKind::Toolbar => {
             store.fill_rect(hdc, x0, y0, x1, y1, CLR_BTNFACE);
@@ -2945,6 +3162,111 @@ mod tests {
         // Header/row region contains both white window pixels and dark text pixels.
         assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00FFFFFF));
         assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x0000_0000));
+        store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn strip_mnemonic_preserves_ampersand_before_space_and_end() {
+        assert_eq!(
+            strip_mnemonic_prefix("Volume & Dynamics", false),
+            ("Volume & Dynamics".to_owned(), None)
+        );
+        assert_eq!(
+            strip_mnemonic_prefix("Save &", false),
+            ("Save &".to_owned(), None)
+        );
+        assert_eq!(
+            strip_mnemonic_prefix("&File", false),
+            ("File".to_owned(), Some(0))
+        );
+        assert_eq!(
+            strip_mnemonic_prefix("A&&B", false),
+            ("A&B".to_owned(), None)
+        );
+    }
+
+    #[test]
+    fn trackbar_progressbar_and_updown_render() {
+        assert_eq!(
+            DialogControlKind::classify("msctls_trackbar32", 0),
+            DialogControlKind::TrackBar
+        );
+        assert_eq!(
+            DialogControlKind::classify("msctls_updown32", 0),
+            DialogControlKind::UpDown
+        );
+        let store = GdiFramebufferStore::global();
+        let hdc = 0x77_0093_usize;
+        store.clear_dc(hdc);
+        let controls = [
+            DialogPaintControl {
+                id: 1,
+                kind: DialogControlKind::TrackBar,
+                text: "\x1d50\x1f0\x1f100\x1f10\x1f20\x1f80\x1f1\x1f0".to_owned(),
+                x: 10,
+                y: 10,
+                w: 220,
+                h: 34,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 2,
+                kind: DialogControlKind::ProgressBar,
+                text: "\x1d75\x1f0\x1f100\x1f4278190080\x1f4278190080\x1f1".to_owned(),
+                x: 10,
+                y: 52,
+                w: 220,
+                h: 20,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 3,
+                kind: DialogControlKind::ProgressBar,
+                text: "\x1d60\x1f0\x1f100\x1f4278190080\x1f4278190080\x1f3".to_owned(),
+                x: 10,
+                y: 80,
+                w: 220,
+                h: 20,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 4,
+                kind: DialogControlKind::ProgressBar,
+                text: "\x1d90\x1f0\x1f100\x1f4278190080\x1f4278190080\x1f2".to_owned(),
+                x: 10,
+                y: 108,
+                w: 220,
+                h: 20,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+            DialogPaintControl {
+                id: 5,
+                kind: DialogControlKind::UpDown,
+                text: String::new(),
+                x: 240,
+                y: 10,
+                w: 18,
+                h: 24,
+                checked: false,
+                visible: true,
+                multiline: false,
+            },
+        ];
+        render_win32_toplevel_surface(store, hdc, "Rich", &[], 280, 150, &controls);
+        let (_w, _h, px) = store.snapshot(hdc).expect("rich surface");
+        // Verify Normal (blue #0078D4), Paused (amber #D9822B), and Error (red #C42B1C) bars painted.
+        // Note: GdiFramebufferStore stores pixels as BGRA/XRGB (`0x00RR_GGBB`).
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x0000_78D4));
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00D9_822B));
+        assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00C4_2B1C));
         store.clear_dc(hdc);
     }
 }

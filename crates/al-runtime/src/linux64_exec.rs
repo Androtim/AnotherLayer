@@ -13835,6 +13835,7 @@ fn is_builtin_control_class(class_name: &str) -> bool {
         || cl.contains("msctls_updown")
         || cl.contains("sysdatetimepick")
         || cl.contains("msctls_progress")
+        || cl.contains("msctls_trackbar")
         || cl.contains("sysheader")
         || cl == "edit"
         || cl == "button"
@@ -14271,6 +14272,27 @@ unsafe fn dispatch_builtin_control_message(
             }
             return 0;
         }
+        0x0146 => {
+            // CB_GETCOUNT
+            if let Some((parent, id)) = parent_and_id {
+                return al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                    parent as usize,
+                    id as i32,
+                )
+                .len() as isize;
+            }
+            return 0;
+        }
+        0x0147 => {
+            // CB_GETCURSEL
+            if let Some((parent, id)) = parent_and_id {
+                return al_hle::win64_os_ext::human_cpp_batch1::query_dlg_cur_sel(
+                    parent as usize,
+                    id as i32,
+                ) as isize;
+            }
+            return -1;
+        }
         0x014E | 0x0186 => {
             // CB_SETCURSEL | LB_SETCURSEL
             if let Some((parent, id)) = parent_and_id {
@@ -14281,6 +14303,228 @@ unsafe fn dispatch_builtin_control_message(
                 );
             }
             return wparam as isize;
+        }
+        0x0400..=0x0418
+            if env
+                .windows
+                .window_state(h)
+                .is_some_and(|st| st.class_name.to_ascii_lowercase().contains("trackbar")) =>
+        {
+            let mut map = linux_trackbar_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tb = map.entry(h).or_default();
+            match msg {
+                0x0400 => return tb.pos as isize, // TBM_GETPOS
+                0x0401 => return tb.min as isize, // TBM_GETRANGEMIN
+                0x0402 => return tb.max as isize, // TBM_GETRANGEMAX
+                0x0405 => {
+                    // TBM_SETPOS
+                    let (lo, hi) = if tb.min <= tb.max {
+                        (tb.min, tb.max)
+                    } else {
+                        (tb.max, tb.min)
+                    };
+                    tb.pos = (lparam as i32).clamp(lo, hi);
+                    return 0;
+                }
+                0x0406 => {
+                    // TBM_SETRANGE (LOWORD(lparam) = min, HIWORD(lparam) = max)
+                    let lo = (lparam as u32 & 0xFFFF) as i16 as i32;
+                    let hi = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                    tb.min = lo;
+                    tb.max = hi;
+                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    tb.pos = tb.pos.clamp(a, b);
+                    return 0;
+                }
+                0x0407 => {
+                    // TBM_SETRANGEMIN
+                    tb.min = lparam as i32;
+                    let (a, b) = if tb.min <= tb.max {
+                        (tb.min, tb.max)
+                    } else {
+                        (tb.max, tb.min)
+                    };
+                    tb.pos = tb.pos.clamp(a, b);
+                    return 0;
+                }
+                0x0408 => {
+                    // TBM_SETRANGEMAX
+                    tb.max = lparam as i32;
+                    let (a, b) = if tb.min <= tb.max {
+                        (tb.min, tb.max)
+                    } else {
+                        (tb.max, tb.min)
+                    };
+                    tb.pos = tb.pos.clamp(a, b);
+                    return 0;
+                }
+                0x040A => {
+                    // TBM_SETSEL
+                    tb.has_sel = true;
+                    tb.sel_start = (lparam as u32 & 0xFFFF) as i16 as i32;
+                    tb.sel_end = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                    return 0;
+                }
+                0x040B => {
+                    tb.has_sel = true;
+                    tb.sel_start = lparam as i32;
+                    return 0;
+                }
+                0x040C => {
+                    tb.has_sel = true;
+                    tb.sel_end = lparam as i32;
+                    return 0;
+                }
+                0x0410 => {
+                    // TBM_GETNUMTICS
+                    let span = (i64::from(tb.max) - i64::from(tb.min)).abs();
+                    let freq = i64::from(tb.tic_freq.max(1));
+                    return (span / freq + 1) as isize;
+                }
+                0x0411 => return tb.sel_start as isize, // TBM_GETSELSTART
+                0x0412 => return tb.sel_end as isize,   // TBM_GETSELEND
+                0x0413 => {
+                    // TBM_CLEARSEL
+                    tb.has_sel = false;
+                    tb.sel_start = 0;
+                    tb.sel_end = 0;
+                    return 0;
+                }
+                0x0414 => {
+                    // TBM_SETTICFREQ
+                    tb.tic_freq = (wparam as i32).max(1);
+                    return 0;
+                }
+                0x0415 => {
+                    // TBM_SETPAGESIZE
+                    let prev = tb.page_size;
+                    tb.page_size = lparam as i32;
+                    return prev as isize;
+                }
+                0x0416 => return tb.page_size as isize, // TBM_GETPAGESIZE
+                0x0417 => {
+                    // TBM_SETLINESIZE
+                    let prev = tb.line_size;
+                    tb.line_size = lparam as i32;
+                    return prev as isize;
+                }
+                0x0418 => return tb.line_size as isize, // TBM_GETLINESIZE
+                _ => return 0,
+            }
+        }
+        0x0401..=0x0411 | 0x2001
+            if env
+                .windows
+                .window_state(h)
+                .is_some_and(|st| st.class_name.to_ascii_lowercase().contains("progress")) =>
+        {
+            let mut map = linux_progressbar_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let pb = map.entry(h).or_default();
+            match msg {
+                0x0401 => {
+                    // PBM_SETRANGE
+                    let prev = ((pb.max as u32 & 0xFFFF) << 16) | (pb.min as u32 & 0xFFFF);
+                    pb.min = (lparam as u32 & 0xFFFF) as i32;
+                    pb.max = ((lparam as u32 >> 16) & 0xFFFF) as i32;
+                    let (a, b) = if pb.min <= pb.max {
+                        (pb.min, pb.max)
+                    } else {
+                        (pb.max, pb.min)
+                    };
+                    pb.pos = pb.pos.clamp(a, b);
+                    return prev as isize;
+                }
+                0x0402 => {
+                    // PBM_SETPOS
+                    let prev = pb.pos;
+                    let (a, b) = if pb.min <= pb.max {
+                        (pb.min, pb.max)
+                    } else {
+                        (pb.max, pb.min)
+                    };
+                    pb.pos = (wparam as i32).clamp(a, b);
+                    return prev as isize;
+                }
+                0x0403 => {
+                    // PBM_DELTAPOS
+                    let prev = pb.pos;
+                    let (a, b) = if pb.min <= pb.max {
+                        (pb.min, pb.max)
+                    } else {
+                        (pb.max, pb.min)
+                    };
+                    pb.pos = pb.pos.saturating_add(wparam as i32).clamp(a, b);
+                    return prev as isize;
+                }
+                0x0404 => {
+                    // PBM_SETSTEP
+                    let prev = pb.step;
+                    pb.step = wparam as i32;
+                    return prev as isize;
+                }
+                0x0405 => {
+                    // PBM_STEPIT
+                    let prev = pb.pos;
+                    let span = (i64::from(pb.max) - i64::from(pb.min)).max(1);
+                    let next = i64::from(pb.pos) + i64::from(pb.step);
+                    pb.pos = if next > i64::from(pb.max) {
+                        (i64::from(pb.min) + ((next - i64::from(pb.min)) % (span + 1))) as i32
+                    } else {
+                        next.clamp(i64::from(pb.min), i64::from(pb.max)) as i32
+                    };
+                    return prev as isize;
+                }
+                0x0406 => {
+                    // PBM_SETRANGE32
+                    let prev = ((pb.max as u32 & 0xFFFF) << 16) | (pb.min as u32 & 0xFFFF);
+                    pb.min = wparam as i32;
+                    pb.max = lparam as i32;
+                    let (a, b) = if pb.min <= pb.max {
+                        (pb.min, pb.max)
+                    } else {
+                        (pb.max, pb.min)
+                    };
+                    pb.pos = pb.pos.clamp(a, b);
+                    return prev as isize;
+                }
+                0x0407 => {
+                    // PBM_GETRANGE
+                    if lparam >= 0x10000 {
+                        ptr::write_unaligned(lparam as usize as *mut [i32; 2], [pb.min, pb.max]);
+                    }
+                    return if wparam != 0 { pb.min } else { pb.max } as isize;
+                }
+                0x0408 => return pb.pos as isize, // PBM_GETPOS
+                0x0409 => {
+                    // PBM_SETBARCOLOR
+                    let prev = pb.bar_color;
+                    pb.bar_color = lparam as u32;
+                    return prev as isize;
+                }
+                0x040A => {
+                    // PBM_SETMARQUEE
+                    pb.marquee = wparam != 0;
+                    return 1;
+                }
+                0x0410 => {
+                    // PBM_SETSTATE
+                    let prev = pb.state;
+                    pb.state = wparam as u32;
+                    return prev as isize;
+                }
+                0x0411 => return pb.state as isize, // PBM_GETSTATE
+                0x2001 => {
+                    // CCM_SETBKCOLOR / PBM_SETBKCOLOR
+                    let prev = pb.bk_color;
+                    pb.bk_color = lparam as u32;
+                    return prev as isize;
+                }
+                _ => return 0,
+            }
         }
         0x0401 | 0x040B => {
             // SB_SETTEXTA (0x0401) / SB_SETTEXTW (0x040B)
@@ -14476,6 +14720,61 @@ unsafe fn dispatch_builtin_control_message(
                     return 20;
                 }
             }
+        }
+        0x0465 => {
+            // UDM_SETRANGE (16-bit: LOWORD(lparam) = max, HIWORD(lparam) = min)
+            let mut map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.entry(h).or_default();
+            st.max = (lparam as u32 & 0xFFFF) as i16 as i32;
+            st.min = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+            let (lo, hi) = if st.min <= st.max {
+                (st.min, st.max)
+            } else {
+                (st.max, st.min)
+            };
+            st.pos = st.pos.clamp(lo, hi);
+            return 0;
+        }
+        0x0466 => {
+            // UDM_GETRANGE
+            let map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.get(&h).cloned().unwrap_or_default();
+            return (((st.min as u32 & 0xFFFF) << 16) | (st.max as u32 & 0xFFFF)) as isize;
+        }
+        0x0467 => {
+            // UDM_SETPOS
+            let (prev, buddy, new_pos) = {
+                let mut map = linux_updown_states()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let st = map.entry(h).or_default();
+                let prev = st.pos;
+                let (lo, hi) = if st.min <= st.max {
+                    (st.min, st.max)
+                } else {
+                    (st.max, st.min)
+                };
+                st.pos = ((lparam as u32 & 0xFFFF) as i16 as i32).clamp(lo, hi);
+                (prev, st.buddy, st.pos)
+            };
+            if buddy != 0 {
+                al_hle::win64_os_ext::default_os_ext()
+                    .godot_user32_batch6
+                    .note_window_text(buddy, &new_pos.to_string());
+            }
+            return prev as isize;
+        }
+        0x0468 => {
+            // UDM_GETPOS
+            let map = linux_updown_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = map.get(&h).cloned().unwrap_or_default();
+            return (st.pos as u32 & 0xFFFF) as isize;
         }
         0x0469 => {
             // UDM_SETBUDDY
@@ -15863,6 +16162,38 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
                         .unwrap_or_else(|| c.default_text.clone())
                     }
                 }
+                al_hle::win64_os_ext::gdi_raster::DialogControlKind::ProgressBar => {
+                    let pb = linux_progressbar_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&c.hwnd)
+                        .cloned()
+                        .unwrap_or_default();
+                    format!(
+                        "\x1d{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                        pb.pos, pb.min, pb.max, pb.bar_color, pb.bk_color, pb.state
+                    )
+                }
+                al_hle::win64_os_ext::gdi_raster::DialogControlKind::TrackBar => {
+                    let tb = linux_trackbar_states()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&c.hwnd)
+                        .cloned()
+                        .unwrap_or_default();
+                    let vert = i32::from((c.style & 0x0002) != 0);
+                    format!(
+                        "\x1d{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                        tb.pos,
+                        tb.min,
+                        tb.max,
+                        tb.tic_freq,
+                        tb.sel_start,
+                        tb.sel_end,
+                        i32::from(tb.has_sel),
+                        vert
+                    )
+                }
                 _ => al_hle::win64_os_ext::human_cpp_batch1::query_dlg_item_text(
                     d_usize,
                     c.id as i32,
@@ -16314,6 +16645,75 @@ fn linux_tab_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxTabS
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+#[derive(Clone, Debug)]
+struct LinuxTrackBarState {
+    min: i32,
+    max: i32,
+    pos: i32,
+    page_size: i32,
+    line_size: i32,
+    tic_freq: i32,
+    sel_start: i32,
+    sel_end: i32,
+    has_sel: bool,
+}
+
+impl Default for LinuxTrackBarState {
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: 100,
+            pos: 0,
+            page_size: 20,
+            line_size: 1,
+            tic_freq: 10,
+            sel_start: 0,
+            sel_end: 0,
+            has_sel: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LinuxProgressBarState {
+    min: i32,
+    max: i32,
+    pos: i32,
+    step: i32,
+    bar_color: u32,
+    bk_color: u32,
+    state: u32,
+    marquee: bool,
+}
+
+impl Default for LinuxProgressBarState {
+    fn default() -> Self {
+        Self {
+            min: 0,
+            max: 100,
+            pos: 0,
+            step: 10,
+            bar_color: 0xFF00_0000,
+            bk_color: 0xFF00_0000,
+            state: 1, // PBST_NORMAL
+            marquee: false,
+        }
+    }
+}
+
+fn linux_trackbar_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxTrackBarState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxTrackBarState>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn linux_progressbar_states(
+) -> &'static Mutex<std::collections::HashMap<u64, LinuxProgressBarState>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxProgressBarState>>> =
+        OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 fn linux_updown_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxUpDownState>> {
     static MAP: OnceLock<Mutex<std::collections::HashMap<u64, LinuxUpDownState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
@@ -16739,6 +17139,73 @@ fn collect_toplevel_controls_recursive(
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| c.default_text.clone())
                 })
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ComboBox {
+            let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                parent as usize,
+                c.id as i32,
+            );
+            let sel = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_cur_sel(
+                parent as usize,
+                c.id as i32,
+            );
+            let root_items = if items.is_empty() && parent != root {
+                al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                    root as usize,
+                    c.id as i32,
+                )
+            } else {
+                items
+            };
+            let root_sel = if sel < 0 && parent != root {
+                al_hle::win64_os_ext::human_cpp_batch1::query_dlg_cur_sel(
+                    root as usize,
+                    c.id as i32,
+                )
+            } else {
+                sel
+            };
+            if let Some(item) = (root_sel >= 0)
+                .then(|| root_items.get(root_sel as usize))
+                .flatten()
+            {
+                item.clone()
+            } else {
+                os_ext
+                    .godot_user32_batch6
+                    .window_title(c.hwnd)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| c.default_text.clone())
+            }
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ProgressBar {
+            let pb = linux_progressbar_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .cloned()
+                .unwrap_or_default();
+            format!(
+                "\x1d{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                pb.pos, pb.min, pb.max, pb.bar_color, pb.bk_color, pb.state
+            )
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::TrackBar {
+            let tb = linux_trackbar_states()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&c.hwnd)
+                .cloned()
+                .unwrap_or_default();
+            let vert = i32::from((c.style & 0x0002) != 0);
+            format!(
+                "\x1d{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                tb.pos,
+                tb.min,
+                tb.max,
+                tb.tic_freq,
+                tb.sel_start,
+                tb.sel_end,
+                i32::from(tb.has_sel),
+                vert
+            )
         } else if cls_lower.contains("sysdatetimepick") {
             os_ext
                 .godot_user32_batch6
@@ -24536,6 +25003,27 @@ pub(super) fn run_native_linux64(
     os_ext.kernel32_rsrc.clear();
     os_ext.reset_manifest_dpi_awareness();
     os_ext.winhttp_ext.reset();
+    if let Ok(ca_path) = std::env::var("AL_WINHTTP_CA_DER") {
+        let ca_path = ca_path.trim();
+        if !ca_path.is_empty() {
+            match std::fs::read(ca_path)
+                .map_err(|e| e.to_string())
+                .and_then(|der| {
+                    al_hle::tls13::Tls13TrustStore::with_root_der(&der)
+                        .map_err(|e| format!("{e:?}"))
+                }) {
+                Ok(store) => os_ext.winhttp_ext.enable_loopback_tls(store),
+                Err(err) => {
+                    eprintln!("[al-winhttp] failed to load AL_WINHTTP_CA_DER={ca_path}: {err}");
+                    os_ext.winhttp_ext.disable_loopback_tls();
+                }
+            }
+        } else {
+            os_ext.winhttp_ext.disable_loopback_tls();
+        }
+    } else {
+        os_ext.winhttp_ext.disable_loopback_tls();
+    }
     os_ext.wininet_ext.reset();
     os_ext.secur32_ext.reset();
     os_ext.userenv_net_ext.reset();
