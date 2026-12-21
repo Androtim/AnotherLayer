@@ -5481,6 +5481,7 @@ struct DxilSpirvCtx<'a> {
     val_map: BTreeMap<usize, DxilLoweredVal>,
     phi_vars: BTreeMap<usize, (u32, u32)>, // phi res_id -> (var_id, spv_ty)
     alloca_vars: BTreeMap<usize, (u32, u32)>,
+    rt_var_roots: BTreeMap<u32, u32>,
     bb_labels: Vec<u32>,
     func_vars_buf: Vec<u32>,
     body_ops: usize,
@@ -5718,6 +5719,7 @@ impl<'a> DxilSpirvCtx<'a> {
             val_map: BTreeMap::new(),
             phi_vars: BTreeMap::new(),
             alloca_vars: BTreeMap::new(),
+            rt_var_roots: BTreeMap::new(),
             bb_labels: Vec::new(),
             func_vars_buf: Vec::new(),
             body_ops: 0,
@@ -6038,6 +6040,9 @@ impl<'a> DxilSpirvCtx<'a> {
         let mut ops = vec![res_ptr_ty, out_ptr, base_var];
         ops.extend_from_slice(&spv_indices);
         SpvEmitter::inst(&mut self.spv.body, OP_ACCESS_CHAIN, &ops);
+        if let Some(&root) = self.rt_var_roots.get(&base_var) {
+            self.rt_var_roots.insert(out_ptr, root);
+        }
         Some((out_ptr, res_elem_spv_ty, sc))
     }
 
@@ -7082,7 +7087,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     } else if op_scan == DXOP_CALL_SHADER {
                         if let Some(&c_arg) = args.get(2) {
                             let mut cur = c_arg;
-                            for _ in 0..8 {
+                            let mut visited = BTreeSet::new();
+                            while visited.insert(cur) {
                                 if let Some(&parent) = gep_roots.get(&cur) {
                                     cur = parent;
                                 } else {
@@ -7094,7 +7100,27 @@ impl<'a> DxilSpirvCtx<'a> {
                     } else if op_scan == DXOP_REPORT_HIT {
                         if hit_attr_pointee.is_none() {
                             if let Some(&attr_arg) = args.get(3) {
-                                if let Some(val) = func.values.get(attr_arg) {
+                                let mut cur = attr_arg;
+                                let mut visited = BTreeSet::new();
+                                while visited.insert(cur) {
+                                    if let Some(&parent) = gep_roots.get(&cur) {
+                                        cur = parent;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let chosen = if func
+                                    .values
+                                    .get(attr_arg)
+                                    .and_then(|v| self.module.types.get(v.ty))
+                                    .is_some_and(|t| {
+                                        matches!(t, LlvmType::Pointer { pointee, .. } if matches!(self.module.types.get(*pointee), Some(LlvmType::Struct { .. })))
+                                    }) {
+                                    attr_arg
+                                } else {
+                                    cur
+                                };
+                                if let Some(val) = func.values.get(chosen) {
                                     if let Some(LlvmType::Pointer { pointee, .. }) =
                                         self.module.types.get(val.ty)
                                     {
@@ -7108,7 +7134,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     } else if op_scan == DXOP_DISPATCH_MESH {
                         if let Some(&p_arg) = args.get(4) {
                             let mut cur = p_arg;
-                            for _ in 0..8 {
+                            let mut visited = BTreeSet::new();
+                            while visited.insert(cur) {
                                 if let Some(&parent) = gep_roots.get(&cur) {
                                     cur = parent;
                                 } else {
@@ -7127,7 +7154,8 @@ impl<'a> DxilSpirvCtx<'a> {
                         uses_trace_ray = true;
                         if let Some(&p_arg) = args.get(15) {
                             let mut cur = p_arg;
-                            for _ in 0..8 {
+                            let mut visited = BTreeSet::new();
+                            while visited.insert(cur) {
                                 if let Some(&parent) = gep_roots.get(&cur) {
                                     cur = parent;
                                 } else {
@@ -8823,6 +8851,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.spv.dec(var_id, DEC_LOCATION, &[0]);
                     }
                     iface_vars.push(var_id);
+                    self.rt_var_roots.insert(var_id, var_id);
                     self.val_map.insert(
                         vid,
                         DxilLoweredVal::Ptr {
@@ -8856,6 +8885,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.spv.dec(var_id, DEC_LOCATION, &[next_payload_loc]);
                         next_payload_loc += 1;
                         iface_vars.push(var_id);
+                        self.rt_var_roots.insert(var_id, var_id);
                         self.alloca_vars.insert(*res_id, (var_id, spv_ty));
                         self.val_map.insert(
                             *res_id,
@@ -8877,6 +8907,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.spv.dec(var_id, DEC_LOCATION, &[next_callable_loc]);
                         next_callable_loc += 1;
                         iface_vars.push(var_id);
+                        self.rt_var_roots.insert(var_id, var_id);
                         self.alloca_vars.insert(*res_id, (var_id, spv_ty));
                         self.val_map.insert(
                             *res_id,
@@ -10179,6 +10210,14 @@ impl<'a> DxilSpirvCtx<'a> {
                 op,
                 val,
             } => {
+                if matches!(op, 11 | 12) {
+                    if let Some(ptr_val) = self.lookup_val(*val, func_values) {
+                        if matches!(ptr_val, DxilLoweredVal::Ptr { .. }) {
+                            self.val_map.insert(*res_id, ptr_val);
+                            return Ok(());
+                        }
+                    }
+                }
                 let dst_spv = self.ensure_llvm_ty_to_spv(*dst_ty);
                 let (src_id, src_spv) = self.resolve_val_scalar(*val, func_values, None);
                 let src_w = self.type_bit_width(src_spv);
@@ -16768,17 +16807,52 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_OBJECT_TO_WORLD | DXOP_WORLD_TO_OBJECT => {
+                if !matches!(
+                    self.module.stage,
+                    ShaderStage::Intersection | ShaderStage::AnyHit | ShaderStage::ClosestHit
+                ) {
+                    let op_name = if opcode == DXOP_OBJECT_TO_WORLD {
+                        "objectToWorld"
+                    } else {
+                        "worldToObject"
+                    };
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("{op_name} is invalid in stage {:?}", self.module.stage),
+                    ));
+                }
+                if args.len() < 3 {
+                    let op_name = if opcode == DXOP_OBJECT_TO_WORLD {
+                        "objectToWorld"
+                    } else {
+                        "worldToObject"
+                    };
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("{op_name} requires 3 args (got {})", args.len()),
+                    ));
+                }
+                if let Some(r) = self.resolve_const_u32(args[1], func_values) {
+                    if r >= 3 {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!("object/world matrix row {r} out of range (expected 0..3)"),
+                        ));
+                    }
+                }
+                if let Some(c) = self.resolve_const_u32(args[2], func_values) {
+                    if c >= 4 {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!("object/world matrix col {c} out of range (expected 0..4)"),
+                        ));
+                    }
+                }
                 if let Some(rid) = res_id {
-                    let (row_id, _) = self.resolve_val_scalar(
-                        args.get(1).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
-                    let (col_id, _) = self.resolve_val_scalar(
-                        args.get(2).copied().unwrap_or(0),
-                        func_values,
-                        Some(self.t_u32),
-                    );
+                    let (row_id, _) =
+                        self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
+                    let (col_id, _) =
+                        self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
                     let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
                     let mat_var = if opcode == DXOP_OBJECT_TO_WORLD {
                         self.in_object_to_world
@@ -16904,22 +16978,37 @@ impl<'a> DxilSpirvCtx<'a> {
                         format!("callShader is invalid in stage {:?}", self.module.stage),
                     ));
                 }
-                let (sbt_idx, _) = self.resolve_val_scalar(
-                    args.get(1).copied().unwrap_or(0),
-                    func_values,
-                    Some(self.t_u32),
-                );
-                let data_arg = args.get(2).copied().unwrap_or(0);
-                if let Some((data_var, _, sc)) = self.resolve_ptr_val(data_arg, func_values) {
-                    if matches!(sc, SC_CALLABLE_DATA_KHR | SC_INCOMING_CALLABLE_DATA_KHR) {
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_EXECUTE_CALLABLE_KHR,
-                            &[sbt_idx, data_var],
-                        );
-                        self.body_ops += 1;
-                    }
+                if args.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("callShader requires 3 args (got {})", args.len()),
+                    ));
                 }
+                let (sbt_idx, _) = self.resolve_val_scalar(args[1], func_values, Some(self.t_u32));
+                let (data_var, _, sc) =
+                    self.resolve_ptr_val(args[2], func_values).ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxil",
+                            "callShader: unresolved callable data pointer",
+                        )
+                    })?;
+                if !matches!(sc, SC_CALLABLE_DATA_KHR | SC_INCOMING_CALLABLE_DATA_KHR) {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("callShader: callable data pointer has invalid storage class {sc}"),
+                    ));
+                }
+                let root_var = self
+                    .rt_var_roots
+                    .get(&data_var)
+                    .copied()
+                    .unwrap_or(data_var);
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_EXECUTE_CALLABLE_KHR,
+                    &[sbt_idx, root_var],
+                );
+                self.body_ops += 1;
             }
             DXOP_REPORT_HIT => {
                 if self.module.stage != ShaderStage::Intersection {
@@ -16928,32 +17017,35 @@ impl<'a> DxilSpirvCtx<'a> {
                         format!("reportHit is invalid in stage {:?}", self.module.stage),
                     ));
                 }
-                let (t_hit, _) = self.resolve_val_scalar(
-                    args.get(1).copied().unwrap_or(0),
-                    func_values,
-                    Some(self.t_f32),
-                );
-                let (hit_kind, _) = self.resolve_val_scalar(
-                    args.get(2).copied().unwrap_or(0),
-                    func_values,
-                    Some(self.t_u32),
-                );
-                if let Some((attr_var, attr_spv_ty)) = self.out_hit_attr_var {
-                    let attr_arg = args.get(3).copied().unwrap_or(0);
-                    if let Some((src_var, src_elem_ty, _)) =
-                        self.resolve_ptr_val(attr_arg, func_values)
-                    {
-                        if src_elem_ty == attr_spv_ty {
-                            let loaded = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_LOAD,
-                                &[src_elem_ty, loaded, src_var],
-                            );
-                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[attr_var, loaded]);
-                        }
-                    }
+                if args.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("reportHit requires 4 args (got {})", args.len()),
+                    ));
                 }
+                let (t_hit, _) = self.resolve_val_scalar(args[1], func_values, Some(self.t_f32));
+                let (hit_kind, _) = self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
+                let (attr_var, attr_spv_ty) = self.out_hit_attr_var.ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxil",
+                        "reportHit: missing HitAttributeKHR output variable",
+                    )
+                })?;
+                let (src_var, src_elem_ty, _) =
+                    self.resolve_ptr_val(args[3], func_values).ok_or_else(|| {
+                        AlError::parse("shader::dxil", "reportHit: unresolved attribute pointer")
+                    })?;
+                if src_elem_ty != attr_spv_ty {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!(
+                            "reportHit: attribute type mismatch (src={src_elem_ty}, dst={attr_spv_ty})"
+                        ),
+                    ));
+                }
+                let loaded = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[src_elem_ty, loaded, src_var]);
+                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[attr_var, loaded]);
                 let hit_b = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.body,
@@ -16983,124 +17075,94 @@ impl<'a> DxilSpirvCtx<'a> {
                         format!("traceRay is invalid in stage {:?}", self.module.stage),
                     ));
                 }
-                let as_arg = args.get(1).copied().unwrap_or(0);
-                if let (Some(DxilLoweredVal::Handle { space, reg, .. }), Some(t_accel)) =
-                    (self.lookup_val(as_arg, func_values), self.t_accel)
-                {
-                    if let Some(&as_var) = self.accel_vars.get(&(space, reg)) {
-                        let as_id = self.spv.alloc();
-                        SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_accel, as_id, as_var]);
-                        let (ray_flags, _) = self.resolve_val_scalar(
-                            args.get(2).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let (raw_mask, _) = self.resolve_val_scalar(
-                            args.get(3).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let c_ff = self.const_u32(0xFF);
-                        let cull_mask = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_BITWISE_AND,
-                            &[self.t_u32, cull_mask, raw_mask, c_ff],
-                        );
-                        let (sbt_off, _) = self.resolve_val_scalar(
-                            args.get(4).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let (sbt_stride, _) = self.resolve_val_scalar(
-                            args.get(5).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let (miss_idx, _) = self.resolve_val_scalar(
-                            args.get(6).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_u32),
-                        );
-                        let (ox, _) = self.resolve_val_scalar(
-                            args.get(7).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let (oy, _) = self.resolve_val_scalar(
-                            args.get(8).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let (oz, _) = self.resolve_val_scalar(
-                            args.get(9).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let orig = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[self.t_v3f32, orig, ox, oy, oz],
-                        );
-                        let (tmin, _) = self.resolve_val_scalar(
-                            args.get(10).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let (dx, _) = self.resolve_val_scalar(
-                            args.get(11).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let (dy, _) = self.resolve_val_scalar(
-                            args.get(12).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let (dz, _) = self.resolve_val_scalar(
-                            args.get(13).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let dir = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_COMPOSITE_CONSTRUCT,
-                            &[self.t_v3f32, dir, dx, dy, dz],
-                        );
-                        let (tmax, _) = self.resolve_val_scalar(
-                            args.get(14).copied().unwrap_or(0),
-                            func_values,
-                            Some(self.t_f32),
-                        );
-                        let payload_arg = args.get(15).copied().unwrap_or(0);
-                        if let Some((payload_var, _, sc)) =
-                            self.resolve_ptr_val(payload_arg, func_values)
-                        {
-                            if matches!(sc, SC_RAY_PAYLOAD_KHR | SC_INCOMING_RAY_PAYLOAD_KHR) {
-                                SpvEmitter::inst(
-                                    &mut self.spv.body,
-                                    OP_TRACE_RAY_KHR,
-                                    &[
-                                        as_id,
-                                        ray_flags,
-                                        cull_mask,
-                                        sbt_off,
-                                        sbt_stride,
-                                        miss_idx,
-                                        orig,
-                                        tmin,
-                                        dir,
-                                        tmax,
-                                        payload_var,
-                                    ],
-                                );
-                                self.body_ops += 1;
-                            }
-                        }
-                    }
+                if args.len() < 16 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("traceRay requires 16 args (got {})", args.len()),
+                    ));
                 }
+                let as_arg = args[1];
+                let (space, reg) = match self.lookup_val(as_arg, func_values) {
+                    Some(DxilLoweredVal::Handle { space, reg, .. }) => (space, reg),
+                    _ => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "traceRay: unresolved acceleration structure handle",
+                        ));
+                    }
+                };
+                let t_accel = self.t_accel.ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxil",
+                        "traceRay: missing acceleration structure type declaration",
+                    )
+                })?;
+                let &as_var = self.accel_vars.get(&(space, reg)).ok_or_else(|| {
+                    AlError::parse(
+                        "shader::dxil",
+                        format!("traceRay: missing AS binding space {space} t{reg}"),
+                    )
+                })?;
+                let as_id = self.spv.alloc();
+                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[t_accel, as_id, as_var]);
+                let (ray_flags, _) =
+                    self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
+                let (raw_mask, _) = self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                let c_ff = self.const_u32(0xFF);
+                let cull_mask = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_BITWISE_AND,
+                    &[self.t_u32, cull_mask, raw_mask, c_ff],
+                );
+                let (sbt_off, _) = self.resolve_val_scalar(args[4], func_values, Some(self.t_u32));
+                let (sbt_stride, _) =
+                    self.resolve_val_scalar(args[5], func_values, Some(self.t_u32));
+                let (miss_idx, _) = self.resolve_val_scalar(args[6], func_values, Some(self.t_u32));
+                let (ox, _) = self.resolve_val_scalar(args[7], func_values, Some(self.t_f32));
+                let (oy, _) = self.resolve_val_scalar(args[8], func_values, Some(self.t_f32));
+                let (oz, _) = self.resolve_val_scalar(args[9], func_values, Some(self.t_f32));
+                let orig = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[self.t_v3f32, orig, ox, oy, oz],
+                );
+                let (tmin, _) = self.resolve_val_scalar(args[10], func_values, Some(self.t_f32));
+                let (dx, _) = self.resolve_val_scalar(args[11], func_values, Some(self.t_f32));
+                let (dy, _) = self.resolve_val_scalar(args[12], func_values, Some(self.t_f32));
+                let (dz, _) = self.resolve_val_scalar(args[13], func_values, Some(self.t_f32));
+                let dir = self.spv.alloc();
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[self.t_v3f32, dir, dx, dy, dz],
+                );
+                let (tmax, _) = self.resolve_val_scalar(args[14], func_values, Some(self.t_f32));
+                let (payload_var, _, sc) =
+                    self.resolve_ptr_val(args[15], func_values).ok_or_else(|| {
+                        AlError::parse("shader::dxil", "traceRay: unresolved payload pointer")
+                    })?;
+                if !matches!(sc, SC_RAY_PAYLOAD_KHR | SC_INCOMING_RAY_PAYLOAD_KHR) {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("traceRay: payload pointer has invalid storage class {sc}"),
+                    ));
+                }
+                let root_var = self
+                    .rt_var_roots
+                    .get(&payload_var)
+                    .copied()
+                    .unwrap_or(payload_var);
+                SpvEmitter::inst(
+                    &mut self.spv.body,
+                    OP_TRACE_RAY_KHR,
+                    &[
+                        as_id, ray_flags, cull_mask, sbt_off, sbt_stride, miss_idx, orig, tmin,
+                        dir, tmax, root_var,
+                    ],
+                );
+                self.body_ops += 1;
             }
             DXOP_DOT2_ADD_HALF => {
                 if let Some(rid) = res_id {

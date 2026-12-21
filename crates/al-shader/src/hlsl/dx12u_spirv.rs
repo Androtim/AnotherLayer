@@ -23,6 +23,7 @@ use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSIO
 // ============================================================================
 
 const CAP_SHADER: u32 = 1;
+const CAP_GEOMETRY: u32 = 2;
 const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
@@ -287,6 +288,9 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
+const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 const OP_BIT_REVERSE: u16 = 204;
 const OP_BIT_COUNT: u16 = 205;
 const OP_DPDX: u16 = 207;
@@ -386,6 +390,8 @@ const GLSL_F_MIX: u32 = 46;
 const GLSL_STEP: u32 = 48;
 const GLSL_SMOOTH_STEP: u32 = 49;
 const GLSL_FMA: u32 = 50;
+const GLSL_FREXP_STRUCT: u32 = 52;
+const GLSL_LDEXP: u32 = 53;
 const GLSL_UNPACK_HALF2X16: u32 = 62;
 const GLSL_PACK_HALF2X16: u32 = 58;
 const GLSL_LENGTH: u32 = 66;
@@ -3081,6 +3087,19 @@ impl<'a> Compiler<'a> {
                             var_id,
                             is_position: false,
                         });
+                    } else if sem_upper.as_deref() == Some("SV_PRIMITIVEID") {
+                        self.spv.caps.insert(CAP_GEOMETRY);
+                        let arr_ty = self.spv.t_arr(self.spv.t_u32, max_p, None);
+                        let var_id = self.spv.global_var(SC_OUTPUT, arr_ty);
+                        self.spv.dec(var_id, DEC_BUILTIN, &[BUILTIN_PRIMITIVE_ID]);
+                        self.spv.dec(var_id, DEC_PER_PRIMITIVE_EXT, &[]);
+                        self.interface_vars.insert(var_id);
+                        self.mesh_prim_fields.push(MeshFieldOut {
+                            path: f.path,
+                            ty: Ty::Scalar(ScalarTy::Uint),
+                            var_id,
+                            is_position: false,
+                        });
                     } else if sem_upper.as_deref() == Some("SV_VIEWPORTARRAYINDEX") {
                         self.spv.caps.insert(CAP_SHADER_VIEWPORT_INDEX);
                         let arr_ty = self.spv.t_arr(self.spv.t_i32, max_p, None);
@@ -4676,7 +4695,13 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         match s {
-            Stmt::Empty | Stmt::Discard(_) => Ok(()),
+            Stmt::Empty => Ok(()),
+            Stmt::Discard(span) => Err(err(
+                self.source_name,
+                *span,
+                "X3020",
+                "discard is only valid in pixel shaders",
+            )),
             Stmt::Block(list) => {
                 self.scopes.push(BTreeMap::new());
                 self.emit_stmt_list(list)?;
@@ -9496,6 +9521,12 @@ impl<'a> Compiler<'a> {
                 let one = Val { id: one_id, ty: rt };
                 self.emit_binary(BinaryOp::Div, one, xc, span)
             }
+            "clip" => Err(err(
+                self.source_name,
+                span,
+                "X3020",
+                "clip() is only valid in pixel shaders",
+            )),
             "mad" | "fma" => {
                 let a = self.emit_expr(&args[0])?;
                 let b = self.emit_expr(&args[1])?;
@@ -9507,20 +9538,150 @@ impl<'a> Compiler<'a> {
                     ),
                     c.ty.scalar_kind().unwrap_or(ScalarTy::Float),
                 );
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&c.ty).map_or(1, |p| p.1));
+                if name == "mad" && matches!(s, ScalarTy::Int | ScalarTy::Uint) {
+                    let rt = make_vec_ty(s, n);
+                    let ac = self.coerce_val(a, &rt, args[0].span)?;
+                    let bc = self.coerce_val(b, &rt, args[1].span)?;
+                    let cc = self.coerce_val(c, &rt, args[2].span)?;
+                    let spv_ty = self.spv_type(&rt, false)?;
+                    let prod = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_I_MUL, &[spv_ty, prod, ac.id, bc.id]);
+                    let sum = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_I_ADD, &[spv_ty, sum, prod, cc.id]);
+                    return Ok(Val { id: sum, ty: rt });
+                }
                 let fsk = if s == ScalarTy::Double {
                     ScalarTy::Double
                 } else {
                     ScalarTy::Float
                 };
-                let n = vec_elem_ty(&a.ty)
-                    .map_or(1, |p| p.1)
-                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1))
-                    .max(vec_elem_ty(&c.ty).map_or(1, |p| p.1));
                 let rt = make_vec_ty(fsk, n);
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let cc = self.coerce_val(c, &rt, args[2].span)?;
                 self.emit_glsl(GLSL_FMA, rt, &[ac.id, bc.id, cc.id])
+            }
+            "sincos" => {
+                if args.len() != 3 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`sincos` expects 3 arguments (x, out s, out c)",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let rt = make_vec_ty(ScalarTy::Float, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let s_val = self.emit_glsl(GLSL_SIN, rt.clone(), &[xc.id])?;
+                let c_val = self.emit_glsl(GLSL_COS, rt, &[xc.id])?;
+                let s_lv = self.emit_lvalue(&args[1])?;
+                self.store_lvalue(&s_lv, s_val, args[1].span)?;
+                let c_lv = self.emit_lvalue(&args[2])?;
+                self.store_lvalue(&c_lv, c_val, args[2].span)?;
+                Ok(void_val)
+            }
+            "modf" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`modf` expects 2 arguments (x, out ip)",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let fsk = if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
+                let rt = make_vec_ty(fsk, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let ip = self.emit_glsl(GLSL_TRUNC, rt.clone(), &[xc.id])?;
+                let ip_lv = self.emit_lvalue(&args[1])?;
+                self.store_lvalue(&ip_lv, ip.clone(), args[1].span)?;
+                self.emit_binary(BinaryOp::Sub, xc, ip, span)
+            }
+            "frexp" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`frexp` expects 2 arguments (x, out exp)",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let fsk = if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
+                let ft = make_vec_ty(fsk, n);
+                let it = make_vec_ty(ScalarTy::Int, n);
+                let xc = self.coerce_val(x, &ft, args[0].span)?;
+                let f_spv = self.spv_type(&ft, false)?;
+                let i_spv = self.spv_type(&it, false)?;
+                let st_ty = self.spv.alloc();
+                push_inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[st_ty, f_spv, i_spv],
+                );
+                let res = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_EXT_INST,
+                    &[st_ty, res, self.spv.ext_glsl, GLSL_FREXP_STRUCT, xc.id],
+                );
+                let sig = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[f_spv, sig, res, 0],
+                );
+                let exp_i = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[i_spv, exp_i, res, 1],
+                );
+                let exp_lv = self.emit_lvalue(&args[1])?;
+                self.store_lvalue(&exp_lv, Val { id: exp_i, ty: it }, args[1].span)?;
+                Ok(Val { id: sig, ty: ft })
+            }
+            "ldexp" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`ldexp` expects 2 arguments (x, exp)",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let e = self.emit_expr(&args[1])?;
+                let n = vec_elem_ty(&x.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&e.ty).map_or(1, |p| p.1));
+                let fsk = if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
+                let ft = make_vec_ty(fsk, n);
+                let it = make_vec_ty(ScalarTy::Int, n);
+                let xc = self.coerce_val(x, &ft, args[0].span)?;
+                let ec = self.coerce_val(e, &it, args[1].span)?;
+                self.emit_glsl(GLSL_LDEXP, ft, &[xc.id, ec.id])
             }
             "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
             | "exp2" | "log" | "log2" | "floor" | "ceil" | "round" | "trunc" | "frac" | "sign" => {
@@ -9962,34 +10123,246 @@ impl<'a> Compiler<'a> {
                     Ok(raw)
                 }
             }
-            "f16tof32" => {
-                let x = self.emit_expr(&args[0])?;
-                let xu = self.coerce_val(x, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
-                let v2 =
-                    self.emit_glsl(GLSL_UNPACK_HALF2X16, Ty::Vec(ScalarTy::Float, 2), &[xu.id])?;
-                let id = self.spv.alloc();
+            "bfi" => {
+                if args.len() != 4 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`bfi` expects 4 arguments (width, offset, insert, base)",
+                    ));
+                }
+                let w_raw = self.emit_expr(&args[0])?;
+                let o_raw = self.emit_expr(&args[1])?;
+                let ins_raw = self.emit_expr(&args[2])?;
+                let base_raw = self.emit_expr(&args[3])?;
+                let n = vec_elem_ty(&w_raw.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&o_raw.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&ins_raw.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&base_raw.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(ScalarTy::Uint, n);
+                let w = self.coerce_val(w_raw, &rt, args[0].span)?;
+                let o = self.coerce_val(o_raw, &rt, args[1].span)?;
+                let ins_v = self.coerce_val(ins_raw, &rt, args[2].span)?;
+                let base_v = self.coerce_val(base_raw, &rt, args[3].span)?;
+                let spv_ty = self.spv_type(&rt, false)?;
+                let bool_ty = self.spv_type(&make_vec_ty(ScalarTy::Bool, n), false)?;
+                let c0 = self.splat_const_u32(0, n)?;
+                let c31 = self.splat_const_u32(0x1F, n)?;
+                let c32 = self.splat_const_u32(32, n)?;
+                let wm = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[spv_ty, wm, w.id, c31]);
+                let om = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[spv_ty, om, o.id, c31]);
+                let max_c = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_SUB, &[spv_ty, max_c, c32, om]);
+                let cm = self.emit_glsl(GLSL_U_MIN, rt.clone(), &[wm, max_c])?;
+                let res = self.spv.alloc();
                 push_inst(
                     &mut self.fn_body,
-                    OP_COMPOSITE_EXTRACT,
-                    &[self.spv.t_f32, id, v2.id, 0],
+                    OP_BIT_FIELD_INSERT,
+                    &[spv_ty, res, base_v.id, ins_v.id, om, cm.id],
                 );
-                Ok(Val {
-                    id,
-                    ty: Ty::Scalar(ScalarTy::Float),
-                })
+                let is_zero = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_EQUAL, &[bool_ty, is_zero, wm, c0]);
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[spv_ty, out, is_zero, base_v.id, res],
+                );
+                Ok(Val { id: out, ty: rt })
+            }
+            "ibfe" | "ubfe" => {
+                if args.len() != 3 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 3 arguments (width, offset, base)"),
+                    ));
+                }
+                let w_raw = self.emit_expr(&args[0])?;
+                let o_raw = self.emit_expr(&args[1])?;
+                let base_raw = self.emit_expr(&args[2])?;
+                let n = vec_elem_ty(&w_raw.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&o_raw.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&base_raw.ty).map_or(1, |p| p.1));
+                let signed = name == "ibfe";
+                let ut = make_vec_ty(ScalarTy::Uint, n);
+                let rt = make_vec_ty(
+                    if signed {
+                        ScalarTy::Int
+                    } else {
+                        ScalarTy::Uint
+                    },
+                    n,
+                );
+                let w = self.coerce_val(w_raw, &ut, args[0].span)?;
+                let o = self.coerce_val(o_raw, &ut, args[1].span)?;
+                let base_v = self.coerce_val(base_raw, &rt, args[2].span)?;
+                let u_spv = self.spv_type(&ut, false)?;
+                let r_spv = self.spv_type(&rt, false)?;
+                let bool_ty = self.spv_type(&make_vec_ty(ScalarTy::Bool, n), false)?;
+                let c0_u = self.splat_const_u32(0, n)?;
+                let c0_r = if signed {
+                    self.splat_const_i32(0, n)?
+                } else {
+                    c0_u
+                };
+                let c31 = self.splat_const_u32(0x1F, n)?;
+                let c32 = self.splat_const_u32(32, n)?;
+                let wm = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, wm, w.id, c31]);
+                let om = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, om, o.id, c31]);
+                let max_c = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_SUB, &[u_spv, max_c, c32, om]);
+                let cm = self.emit_glsl(GLSL_U_MIN, ut, &[wm, max_c])?;
+                let ext = self.spv.alloc();
+                let spv_op = if signed {
+                    OP_BIT_FIELD_S_EXTRACT
+                } else {
+                    OP_BIT_FIELD_U_EXTRACT
+                };
+                push_inst(
+                    &mut self.fn_body,
+                    spv_op,
+                    &[r_spv, ext, base_v.id, om, cm.id],
+                );
+                let is_zero = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_I_EQUAL, &[bool_ty, is_zero, wm, c0_u]);
+                let out = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_SELECT,
+                    &[r_spv, out, is_zero, c0_r, ext],
+                );
+                Ok(Val { id: out, ty: rt })
+            }
+            "f16tof32" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`f16tof32` expects 1 argument",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let ut = make_vec_ty(ScalarTy::Uint, n);
+                let ft = make_vec_ty(ScalarTy::Float, n);
+                let xu = self.coerce_val(x, &ut, args[0].span)?;
+                if n == 1 {
+                    let v2 = self.emit_glsl(
+                        GLSL_UNPACK_HALF2X16,
+                        Ty::Vec(ScalarTy::Float, 2),
+                        &[xu.id],
+                    )?;
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[self.spv.t_f32, id, v2.id, 0],
+                    );
+                    Ok(Val { id, ty: ft })
+                } else {
+                    let mut elems = Vec::with_capacity(n as usize);
+                    for i in 0..u32::from(n) {
+                        let lane = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[self.spv.t_u32, lane, xu.id, i],
+                        );
+                        let v2 = self.emit_glsl(
+                            GLSL_UNPACK_HALF2X16,
+                            Ty::Vec(ScalarTy::Float, 2),
+                            &[lane],
+                        )?;
+                        let f = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[self.spv.t_f32, f, v2.id, 0],
+                        );
+                        elems.push(f);
+                    }
+                    let f_spv = self.spv_type(&ft, false)?;
+                    let id = self.spv.alloc();
+                    let mut ops = vec![f_spv, id];
+                    ops.extend_from_slice(&elems);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Ok(Val { id, ty: ft })
+                }
             }
             "f32tof16" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`f32tof16` expects 1 argument",
+                    ));
+                }
                 let x = self.emit_expr(&args[0])?;
-                let xf = self.coerce_val(x, &Ty::Scalar(ScalarTy::Float), args[0].span)?;
+                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let ft = make_vec_ty(ScalarTy::Float, n);
+                let ut = make_vec_ty(ScalarTy::Uint, n);
+                let xf = self.coerce_val(x, &ft, args[0].span)?;
                 let z = self.spv.const_f32(0.0);
+                let c_lo16 = self.spv.const_u32(0xFFFF);
                 let v2_spv = self.spv.t_vec(self.spv.t_f32, 2);
-                let v2 = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_COMPOSITE_CONSTRUCT,
-                    &[v2_spv, v2, xf.id, z],
-                );
-                self.emit_glsl(GLSL_PACK_HALF2X16, Ty::Scalar(ScalarTy::Uint), &[v2])
+                if n == 1 {
+                    let v2 = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_CONSTRUCT,
+                        &[v2_spv, v2, xf.id, z],
+                    );
+                    let packed = self.emit_glsl(GLSL_PACK_HALF2X16, ut.clone(), &[v2])?;
+                    let masked = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BITWISE_AND,
+                        &[self.spv.t_u32, masked, packed.id, c_lo16],
+                    );
+                    Ok(Val { id: masked, ty: ut })
+                } else {
+                    let mut elems = Vec::with_capacity(n as usize);
+                    for i in 0..u32::from(n) {
+                        let lane = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[self.spv.t_f32, lane, xf.id, i],
+                        );
+                        let v2 = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[v2_spv, v2, lane, z],
+                        );
+                        let packed =
+                            self.emit_glsl(GLSL_PACK_HALF2X16, Ty::Scalar(ScalarTy::Uint), &[v2])?;
+                        let masked = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_BITWISE_AND,
+                            &[self.spv.t_u32, masked, packed.id, c_lo16],
+                        );
+                        elems.push(masked);
+                    }
+                    let u_spv = self.spv_type(&ut, false)?;
+                    let id = self.spv.alloc();
+                    let mut ops = vec![u_spv, id];
+                    ops.extend_from_slice(&elems);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Ok(Val { id, ty: ut })
+                }
             }
             "mul" => {
                 let a = self.emit_expr(&args[0])?;

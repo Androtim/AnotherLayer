@@ -4127,6 +4127,106 @@ pub(crate) fn eval_builtin_call(
                 regs: vec![dst],
             })
         }
+        "bfi" => {
+            expect_arg_count(l, name, args, 4, span)?;
+            let w_v = l.eval_expr(&args[0])?;
+            let o_v = l.eval_expr(&args[1])?;
+            let ins_v = l.eval_expr(&args[2])?;
+            let base_v = l.eval_expr(&args[3])?;
+            let u0 = l.unify_binary_types(&w_v.ty, &o_v.ty, span)?;
+            let u1 = l.unify_binary_types(&u0, &ins_v.ty, span)?;
+            let uty = l.unify_binary_types(&u1, &base_v.ty, span)?;
+            let ut = matching_scalar_ty(
+                &Val {
+                    ty: uty,
+                    regs: Vec::new(),
+                },
+                ScalarTy::Uint,
+            );
+            let cw = l.cast_val(&w_v, &ut, span)?;
+            let co = l.cast_val(&o_v, &ut, span)?;
+            let ci = l.cast_val(&ins_v, &ut, span)?;
+            let cb = l.cast_val(&base_v, &ut, span)?;
+            l.free_val(&w_v);
+            l.free_val(&o_v);
+            l.free_val(&ins_v);
+            l.free_val(&base_v);
+            let mask = ty_mask(&ut);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_BFI,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, mask),
+                    Op::src_r(cw.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(co.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(ci.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(cb.regs[0], [0, 1, 2, 3]),
+                ],
+            );
+            l.free_val(&cw);
+            l.free_val(&co);
+            l.free_val(&ci);
+            l.free_val(&cb);
+            Ok(Val {
+                ty: ut,
+                regs: vec![dst],
+            })
+        }
+        "ibfe" | "ubfe" => {
+            expect_arg_count(l, name, args, 3, span)?;
+            let w_v = l.eval_expr(&args[0])?;
+            let o_v = l.eval_expr(&args[1])?;
+            let base_v = l.eval_expr(&args[2])?;
+            let u0 = l.unify_binary_types(&w_v.ty, &o_v.ty, span)?;
+            let uty = l.unify_binary_types(&u0, &base_v.ty, span)?;
+            let signed = name == "ibfe";
+            let wt = matching_scalar_ty(
+                &Val {
+                    ty: uty.clone(),
+                    regs: Vec::new(),
+                },
+                ScalarTy::Uint,
+            );
+            let rt = matching_scalar_ty(
+                &Val {
+                    ty: uty,
+                    regs: Vec::new(),
+                },
+                if signed {
+                    ScalarTy::Int
+                } else {
+                    ScalarTy::Uint
+                },
+            );
+            let cw = l.cast_val(&w_v, &wt, span)?;
+            let co = l.cast_val(&o_v, &wt, span)?;
+            let cb = l.cast_val(&base_v, &rt, span)?;
+            l.free_val(&w_v);
+            l.free_val(&o_v);
+            l.free_val(&base_v);
+            let mask = ty_mask(&rt);
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                if signed { OP_IBFE } else { OP_UBFE },
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, mask),
+                    Op::src_r(cw.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(co.regs[0], [0, 1, 2, 3]),
+                    Op::src_r(cb.regs[0], [0, 1, 2, 3]),
+                ],
+            );
+            l.free_val(&cw);
+            l.free_val(&co);
+            l.free_val(&cb);
+            Ok(Val {
+                ty: rt,
+                regs: vec![dst],
+            })
+        }
         "modf" => {
             expect_arg_count(l, name, args, 2, span)?;
             let x = l.eval_expr(&args[0])?;

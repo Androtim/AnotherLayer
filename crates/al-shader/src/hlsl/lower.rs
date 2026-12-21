@@ -4054,7 +4054,10 @@ impl<'a> Lowerer<'a> {
                 self.sm5.emit_body(OP_CONTINUE, false, false, &[]);
                 Ok(())
             }
-            Stmt::Discard(_) => {
+            Stmt::Discard(span) => {
+                if self.target.stage != super::ShaderStageKind::Pixel {
+                    return Err(self.err(*span, "X3020", "discard is only valid in pixel shaders"));
+                }
                 self.sm5
                     .emit_body(OP_DISCARD, false, true, &[Op::imm1(0xFFFF_FFFF)]);
                 Ok(())
@@ -8199,14 +8202,32 @@ impl<'a> Lowerer<'a> {
                     "pack_s8" | "pack_u8" | "pack_clamp_s8" | "pack_clamp_u8" => {
                         Some(Ty::Scalar(ScalarTy::Uint))
                     }
-                    "countbits" | "reversebits" | "firstbitlow" | "firstbithigh" => {
-                        args.first().and_then(|a| {
-                            self.infer_expr_ty(a).map(|t| match t {
-                                Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, n),
-                                _ => Ty::Scalar(ScalarTy::Uint),
-                            })
+                    "countbits" | "reversebits" | "firstbitlow" | "firstbithigh" | "ubfe"
+                    | "bfi" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, n),
+                            _ => Ty::Scalar(ScalarTy::Uint),
                         })
-                    }
+                    }),
+                    "ibfe" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Int, n),
+                            _ => Ty::Scalar(ScalarTy::Int),
+                        })
+                    }),
+                    "f16tof32" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Float, n),
+                            _ => Ty::Scalar(ScalarTy::Float),
+                        })
+                    }),
+                    "f32tof16" => args.first().and_then(|a| {
+                        self.infer_expr_ty(a).map(|t| match t {
+                            Ty::Vec(_, n) => Ty::Vec(ScalarTy::Uint, n),
+                            _ => Ty::Scalar(ScalarTy::Uint),
+                        })
+                    }),
+                    "modf" | "frexp" | "ldexp" => args.first().and_then(|a| self.infer_expr_ty(a)),
                     "WaveActiveSum"
                     | "WaveActiveProduct"
                     | "WaveActiveMin"
