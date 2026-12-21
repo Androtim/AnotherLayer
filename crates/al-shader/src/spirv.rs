@@ -89,6 +89,8 @@ const OP_IMAGE_READ: u16 = 98;
 const OP_IMAGE_WRITE: u16 = 99;
 const OP_IMAGE: u16 = 100;
 const OP_CONVERT_F_TO_U: u16 = 109;
+const OP_CONVERT_F_TO_S: u16 = 110;
+const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
 const OP_BITCAST: u16 = 124;
@@ -98,7 +100,14 @@ const OP_I_SUB: u16 = 130;
 const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
+const OP_U_DIV: u16 = 134;
+const OP_S_DIV: u16 = 135;
 const OP_F_DIV: u16 = 136;
+const OP_U_MOD: u16 = 137;
+const OP_S_REM: u16 = 138;
+const OP_S_MOD: u16 = 139;
+const OP_F_REM: u16 = 140;
+const OP_F_MOD: u16 = 141;
 const OP_VECTOR_TIMES_MATRIX: u16 = 144;
 const OP_MATRIX_TIMES_VECTOR: u16 = 145;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
@@ -114,12 +123,20 @@ const OP_S_LESS_THAN: u16 = 177;
 const OP_U_LESS_THAN_EQUAL: u16 = 178;
 const OP_S_LESS_THAN_EQUAL: u16 = 179;
 const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_UNORD_EQUAL: u16 = 181;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
 const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_UNORD_LESS_THAN: u16 = 185;
 const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_UNORD_GREATER_THAN: u16 = 187;
 const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_UNORD_LESS_THAN_EQUAL: u16 = 189;
 const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
 const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
 const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+const OP_SHIFT_RIGHT_ARITHMETIC: u16 = 195;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
@@ -3235,6 +3252,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut saw_block_in_fn = false;
     let mut fn_block_index = 0usize;
     let mut fn_entry_saw_non_var = false;
+    let mut block_saw_non_phi = false;
+    let mut cur_block_defs: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut cur_block_uses: Vec<(u16, usize, u32)> = Vec::new();
     let mut cur_fn_ret_ty: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
@@ -3267,6 +3287,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_fn_call_checks: Vec<(u32, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_convert_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_binop_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
+    let mut pending_cmp_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
+    let mut pending_select_checks: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
     let mut raw_int_consts: Vec<(u32, u32, u64)> = Vec::new();
     let mut pending_access_chain_checks: Vec<(u16, u32, u32, u32, Vec<u32>)> = Vec::new();
@@ -3346,6 +3369,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             && !matches!(op, OP_LABEL | OP_VARIABLE | OP_LINE | OP_NO_LINE)
         {
             fn_entry_saw_non_var = true;
+        }
+        if in_function
+            && in_block
+            && !matches!(op, OP_LABEL | OP_PHI | OP_LINE | OP_NO_LINE)
+            && !(fn_block_index == 1 && op == OP_VARIABLE)
+        {
+            block_saw_non_phi = true;
         }
 
         if op == OP_EXT_INST_IMPORT && ops.len() >= 2 {
@@ -3805,8 +3835,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_fn_call_checks.push((ops[0], ops[1], ops[2], ops[3..].to_vec()));
             }
             OP_PHI => {
-                if !in_block {
+                if !in_function || !in_block {
                     return Err(AlError::parse("shader::spirv", "OpPhi outside block"));
+                }
+                if block_saw_non_phi {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpPhi must appear immediately after OpLabel (and entry-block OpVariable instructions) before any non-OpPhi instruction",
+                    ));
                 }
                 if ops.len() < 2 || (ops.len() - 2) % 2 != 0 {
                     return Err(AlError::parse(
@@ -3818,10 +3854,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
                 let mut pairs = Vec::with_capacity((ops.len() - 2) / 2);
+                let mut seen_parents = BTreeSet::new();
                 let mut pi = 2usize;
                 while pi + 1 < ops.len() {
                     let val_id = ops[pi];
                     let blk_id = ops[pi + 1];
+                    if !seen_parents.insert(blk_id) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpPhi %{} contains duplicate incoming parent label %{blk_id}",
+                                ops[1]
+                            ),
+                        ));
+                    }
                     fn_label_refs.push(("OpPhi incoming block", blk_id));
                     pairs.push((val_id, blk_id));
                     pi += 2;
@@ -3832,17 +3878,93 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     pairs,
                 });
             }
-            OP_F_CONVERT | OP_S_CONVERT | OP_U_CONVERT => {
+            OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_F_CONVERT
+            | OP_S_CONVERT
+            | OP_U_CONVERT => {
                 if ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
+                        format!("convert opcode {op} requires 3 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_convert_checks.push((op, ops[0], ops[2]));
+            }
+            OP_I_ADD
+            | OP_I_SUB
+            | OP_I_MUL
+            | OP_U_DIV
+            | OP_S_DIV
+            | OP_U_MOD
+            | OP_S_REM
+            | OP_S_MOD
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
+            | OP_BITWISE_AND
+            | OP_SHIFT_RIGHT_LOGICAL
+            | OP_SHIFT_RIGHT_ARITHMETIC
+            | OP_SHIFT_LEFT_LOGICAL
+            | OP_F_ADD
+            | OP_F_SUB
+            | OP_F_MUL
+            | OP_F_DIV
+            | OP_F_REM
+            | OP_F_MOD => {
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
                         format!(
-                            "OpFConvert/OpSConvert/OpUConvert require 3 operands (got {})",
+                            "binary arithmetic/bitwise opcode {op} requires 4 operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
-                pending_convert_checks.push((op, ops[0], ops[2]));
+                pending_binop_checks.push((op, ops[0], ops[1], ops[2], ops[3]));
+            }
+            OP_I_EQUAL
+            | OP_I_NOT_EQUAL
+            | OP_U_GREATER_THAN
+            | OP_S_GREATER_THAN
+            | OP_U_GREATER_THAN_EQUAL
+            | OP_S_GREATER_THAN_EQUAL
+            | OP_U_LESS_THAN
+            | OP_S_LESS_THAN
+            | OP_U_LESS_THAN_EQUAL
+            | OP_S_LESS_THAN_EQUAL
+            | OP_F_ORD_EQUAL
+            | OP_F_UNORD_EQUAL
+            | OP_F_ORD_NOT_EQUAL
+            | OP_F_UNORD_NOT_EQUAL
+            | OP_F_ORD_LESS_THAN
+            | OP_F_UNORD_LESS_THAN
+            | OP_F_ORD_GREATER_THAN
+            | OP_F_UNORD_GREATER_THAN
+            | OP_F_ORD_LESS_THAN_EQUAL
+            | OP_F_UNORD_LESS_THAN_EQUAL
+            | OP_F_ORD_GREATER_THAN_EQUAL
+            | OP_F_UNORD_GREATER_THAN_EQUAL => {
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "comparison opcode {op} requires 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_cmp_checks.push((op, ops[0], ops[1], ops[2], ops[3]));
+            }
+            OP_SELECT => {
+                if ops.len() != 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpSelect requires 5 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_select_checks.push((ops[0], ops[1], ops[2], ops[3], ops[4]));
             }
             OP_BITCAST => {
                 if ops.len() != 3 {
@@ -5164,6 +5286,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             if ops.len() >= 2 && ops[1] == id {
                 id_types.insert(id, ops[0]);
             }
+            if in_block && op != OP_LABEL {
+                cur_block_defs.insert(id, instruction_count);
+            }
         }
 
         if in_function {
@@ -5198,6 +5323,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     for &oid in ops.iter().skip(2) {
                         pending_defined_id_refs.push(("operand", oid));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, oid));
+                        }
                     }
                 }
                 OP_ACCESS_CHAIN
@@ -5316,6 +5444,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             continue;
                         }
                         pending_defined_id_refs.push(("operand", oid));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, oid));
+                        }
                     }
                 }
                 OP_COMPOSITE_EXTRACT | 68 // OpArrayLength
@@ -5325,6 +5456,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     if let Some(&base_id) = ops.get(2) {
                         pending_defined_id_refs.push(("operand", base_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, base_id));
+                        }
                     }
                 }
                 OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => {
@@ -5333,9 +5467,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     if let Some(&id0) = ops.get(2) {
                         pending_defined_id_refs.push(("operand", id0));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, id0));
+                        }
                     }
                     if let Some(&id1) = ops.get(3) {
                         pending_defined_id_refs.push(("operand", id1));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, id1));
+                        }
                     }
                 }
                 OP_GROUP_NON_UNIFORM_I_ADD
@@ -5356,13 +5496,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     if let Some(&scope_id) = ops.get(2) {
                         pending_defined_id_refs.push(("operand", scope_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, scope_id));
+                        }
                     }
                     // ops[3] is GroupOperation literal.
                     if let Some(&val_id) = ops.get(4) {
                         pending_defined_id_refs.push(("operand", val_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, val_id));
+                        }
                     }
                     if let Some(&cluster_id) = ops.get(5) {
                         pending_defined_id_refs.push(("operand", cluster_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, cluster_id));
+                        }
                     }
                 }
                 OP_EXT_INST => {
@@ -5374,6 +5523,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         if glsl_ext_ids.contains(&set_id) {
                             for &arg_id in ops.iter().skip(4) {
                                 pending_defined_id_refs.push(("operand", arg_id));
+                                if in_block {
+                                    cur_block_uses.push((op, instruction_count, arg_id));
+                                }
                             }
                         }
                     }
@@ -5384,14 +5536,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     if let Some(&ptr_id) = ops.get(2) {
                         pending_defined_id_refs.push(("operand", ptr_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, ptr_id));
+                        }
                     }
                 }
                 OP_STORE => {
                     if let Some(&ptr_id) = ops.first() {
                         pending_defined_id_refs.push(("operand", ptr_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, ptr_id));
+                        }
                     }
                     if let Some(&val_id) = ops.get(1) {
                         pending_defined_id_refs.push(("operand", val_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, val_id));
+                        }
                     }
                 }
                 OP_PHI => {
@@ -5410,21 +5571,65 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     for &oid in ops.iter().skip(2) {
                         pending_defined_id_refs.push(("operand", oid));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, oid));
+                        }
                     }
                 }
                 OP_BRANCH_CONDITIONAL => {
                     if let Some(&cond_id) = ops.first() {
                         pending_defined_id_refs.push(("operand", cond_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, cond_id));
+                        }
                     }
                 }
                 OP_SWITCH => {
                     if let Some(&sel_id) = ops.first() {
                         pending_defined_id_refs.push(("operand", sel_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, sel_id));
+                        }
                     }
                 }
                 OP_RETURN_VALUE => {
                     if let Some(&val_id) = ops.first() {
                         pending_defined_id_refs.push(("operand", val_id));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, val_id));
+                        }
+                    }
+                }
+                OP_SAMPLED_IMAGE | OP_IMAGE if in_block => {
+                    for &oid in ops.iter().skip(2) {
+                        cur_block_uses.push((op, instruction_count, oid));
+                    }
+                }
+                OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+                | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
+                | OP_IMAGE_FETCH
+                | OP_IMAGE_READ
+                    if in_block =>
+                {
+                    if let Some(&img_id) = ops.get(2) {
+                        cur_block_uses.push((op, instruction_count, img_id));
+                    }
+                    if let Some(&coord_id) = ops.get(3) {
+                        cur_block_uses.push((op, instruction_count, coord_id));
+                    }
+                }
+                OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+                    if in_block =>
+                {
+                    for &oid in ops.iter().skip(2).take(3) {
+                        cur_block_uses.push((op, instruction_count, oid));
+                    }
+                }
+                OP_IMAGE_WRITE if in_block => {
+                    for &oid in ops.iter().take(3) {
+                        cur_block_uses.push((op, instruction_count, oid));
                     }
                 }
                 _ => {}
@@ -5444,6 +5649,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 saw_block_in_fn = false;
                 fn_block_index = 0;
                 fn_entry_saw_non_var = false;
+                block_saw_non_phi = false;
+                cur_block_defs.clear();
+                cur_block_uses.clear();
                 fn_labels.clear();
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
@@ -5467,6 +5675,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 in_block = true;
                 saw_block_in_fn = true;
                 fn_block_index += 1;
+                block_saw_non_phi = false;
+                cur_block_defs.clear();
+                cur_block_uses.clear();
                 if fn_block_index == 1 {
                     fn_entry_saw_non_var = false;
                 }
@@ -5559,6 +5770,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     _ => {}
                 }
+                for (use_op, use_idx, op_id) in cur_block_uses.drain(..) {
+                    if let Some(&def_idx) = cur_block_defs.get(&op_id) {
+                        if def_idx >= use_idx {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "same-block SSA use-before-def: opcode {use_op} at instruction {use_idx} uses %{op_id} defined later in the same block at instruction {def_idx}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                cur_block_defs.clear();
                 in_block = false;
             }
             OP_FUNCTION_END => {
@@ -5605,6 +5829,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 saw_block_in_fn = false;
                 fn_block_index = 0;
                 fn_entry_saw_non_var = false;
+                block_saw_non_phi = false;
+                cur_block_defs.clear();
+                cur_block_uses.clear();
             }
             _ => {}
         }
@@ -5764,14 +5991,37 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
         None
     };
+    let require_defined_id = |kind: &str, oid: u32| -> Result<(), AlError> {
+        if oid == 0 || oid >= bound || !defined_ids.contains(&oid) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("function body references undefined {kind} ID %{oid} (bound={bound})"),
+            ));
+        }
+        Ok(())
+    };
+    let require_id_type = |ctx: &str, oid: u32| -> Result<u32, AlError> {
+        if let Some(&ty) = id_types.get(&oid) {
+            return Ok(ty);
+        }
+        require_defined_id("operand", oid)?;
+        Err(AlError::parse(
+            "shader::spirv",
+            format!("{ctx} %{oid} has unknown type"),
+        ))
+    };
     for (conv_op, dst_ty, src_id) in pending_convert_checks {
-        let Some(&src_ty) = id_types.get(&src_id) else {
-            continue;
-        };
+        require_defined_id("result type", dst_ty)?;
+        let src_ty = require_id_type(&format!("convert opcode {conv_op} source operand"), src_id)?;
         let (Some((dst_is_f, dst_w, dst_c)), Some((src_is_f, src_w, src_c))) =
             (numeric_shape(dst_ty), numeric_shape(src_ty))
         else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "convert opcode {conv_op} requires scalar/vector int or float types (got %{src_ty} -> %{dst_ty})"
+                ),
+            ));
         };
         if dst_c != src_c {
             return Err(AlError::parse(
@@ -5780,6 +6030,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             ));
         }
         match conv_op {
+            OP_CONVERT_F_TO_U | OP_CONVERT_F_TO_S => {
+                if !src_is_f || dst_is_f {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "convert opcode {conv_op} requires float source and integer destination (got is_float={src_is_f} -> {dst_is_f})"
+                        ),
+                    ));
+                }
+            }
+            OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F => {
+                if src_is_f || !dst_is_f {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "convert opcode {conv_op} requires integer source and float destination (got is_float={src_is_f} -> {dst_is_f})"
+                        ),
+                    ));
+                }
+            }
             OP_F_CONVERT => {
                 if !dst_is_f || !src_is_f || dst_w == src_w {
                     return Err(AlError::parse(
@@ -5802,19 +6072,214 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
     }
     for (dst_ty, src_id) in pending_bitcast_checks {
-        let Some(&src_ty) = id_types.get(&src_id) else {
+        require_defined_id("result type", dst_ty)?;
+        let src_ty = require_id_type("OpBitcast source operand", src_id)?;
+        if pointer_types.contains_key(&dst_ty) && pointer_types.contains_key(&src_ty) {
             continue;
-        };
+        }
         let (Some((_, dst_w, dst_c)), Some((_, src_w, src_c))) =
             (numeric_shape(dst_ty), numeric_shape(src_ty))
         else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpBitcast requires matching bit-width numeric types or pointer-to-pointer (got %{src_ty} -> %{dst_ty})"
+                ),
+            ));
         };
         if dst_w.saturating_mul(dst_c) != src_w.saturating_mul(src_c) {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!("OpBitcast bit-width mismatch ({src_c}x{src_w} -> {dst_c}x{dst_w} bits)"),
             ));
+        }
+    }
+    let bool_shape = |ty: u32| -> Option<u32> {
+        if bool_types.contains(&ty) {
+            return Some(1);
+        }
+        if let Some(&(elem, count)) = vec_types.get(&ty) {
+            if bool_types.contains(&elem) {
+                return Some(count);
+            }
+        }
+        None
+    };
+    for (op, res_ty, res_id, lhs_id, rhs_id) in pending_binop_checks {
+        require_defined_id("result type", res_ty)?;
+        let lhs_ty = require_id_type(&format!("binary opcode {op} %{res_id} lhs"), lhs_id)?;
+        let rhs_ty = require_id_type(&format!("binary opcode {op} %{res_id} rhs"), rhs_id)?;
+        match op {
+            OP_F_ADD | OP_F_SUB | OP_F_MUL | OP_F_DIV | OP_F_REM | OP_F_MOD => {
+                if !matches!(numeric_shape(res_ty), Some((true, _, _)))
+                    || lhs_ty != res_ty
+                    || rhs_ty != res_ty
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "float binary opcode {op} %{res_id} requires exact matching scalar/vector float types (lhs %{lhs_ty}, rhs %{rhs_ty}, res %{res_ty})"
+                        ),
+                    ));
+                }
+            }
+            OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC | OP_SHIFT_LEFT_LOGICAL => {
+                let (
+                    Some((false, res_w, res_c)),
+                    Some((false, lhs_w, lhs_c)),
+                    Some((false, _, rhs_c)),
+                ) = (
+                    numeric_shape(res_ty),
+                    numeric_shape(lhs_ty),
+                    numeric_shape(rhs_ty),
+                )
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "shift opcode {op} %{res_id} requires scalar/vector integer operands and result (lhs %{lhs_ty}, rhs %{rhs_ty}, res %{res_ty})"
+                        ),
+                    ));
+                };
+                if res_c != lhs_c || res_c != rhs_c || res_w != lhs_w {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "shift opcode {op} %{res_id} shape mismatch (base {lhs_c}x{lhs_w}, shift {rhs_c} comps, res {res_c}x{res_w})"
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                let (
+                    Some((false, res_w, res_c)),
+                    Some((false, lhs_w, lhs_c)),
+                    Some((false, rhs_w, rhs_c)),
+                ) = (
+                    numeric_shape(res_ty),
+                    numeric_shape(lhs_ty),
+                    numeric_shape(rhs_ty),
+                )
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "integer binary opcode {op} %{res_id} requires scalar/vector integer operands and result (lhs %{lhs_ty}, rhs %{rhs_ty}, res %{res_ty})"
+                        ),
+                    ));
+                };
+                if res_c != lhs_c || res_c != rhs_c || res_w != lhs_w || res_w != rhs_w {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "integer binary opcode {op} %{res_id} shape mismatch (lhs {lhs_c}x{lhs_w}, rhs {rhs_c}x{rhs_w}, res {res_c}x{res_w})"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for (op, res_ty, res_id, lhs_id, rhs_id) in pending_cmp_checks {
+        require_defined_id("result type", res_ty)?;
+        let lhs_ty = require_id_type(&format!("comparison opcode {op} %{res_id} lhs"), lhs_id)?;
+        let rhs_ty = require_id_type(&format!("comparison opcode {op} %{res_id} rhs"), rhs_id)?;
+        let Some(res_c) = bool_shape(res_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "comparison opcode {op} %{res_id} result type %{res_ty} must be scalar or vector bool"
+                ),
+            ));
+        };
+        let is_float_cmp = matches!(
+            op,
+            OP_F_ORD_EQUAL
+                | OP_F_UNORD_EQUAL
+                | OP_F_ORD_NOT_EQUAL
+                | OP_F_UNORD_NOT_EQUAL
+                | OP_F_ORD_LESS_THAN
+                | OP_F_UNORD_LESS_THAN
+                | OP_F_ORD_GREATER_THAN
+                | OP_F_UNORD_GREATER_THAN
+                | OP_F_ORD_LESS_THAN_EQUAL
+                | OP_F_UNORD_LESS_THAN_EQUAL
+                | OP_F_ORD_GREATER_THAN_EQUAL
+                | OP_F_UNORD_GREATER_THAN_EQUAL
+        );
+        let (Some((lhs_is_f, lhs_w, lhs_c)), Some((rhs_is_f, rhs_w, rhs_c))) =
+            (numeric_shape(lhs_ty), numeric_shape(rhs_ty))
+        else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "comparison opcode {op} %{res_id} operands must be scalar/vector numeric types (lhs %{lhs_ty}, rhs %{rhs_ty})"
+                ),
+            ));
+        };
+        if is_float_cmp {
+            if !lhs_is_f || !rhs_is_f || lhs_ty != rhs_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "float comparison opcode {op} %{res_id} requires matching float operand types (lhs %{lhs_ty}, rhs %{rhs_ty})"
+                    ),
+                ));
+            }
+        } else if lhs_is_f || rhs_is_f || lhs_c != rhs_c || lhs_w != rhs_w {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "integer comparison opcode {op} %{res_id} requires matching integer operand width/component count (lhs %{lhs_ty}, rhs %{rhs_ty})"
+                ),
+            ));
+        }
+        if res_c != lhs_c {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "comparison opcode {op} %{res_id} result bool component count {res_c} does not match operand component count {lhs_c}"
+                ),
+            ));
+        }
+    }
+    for (res_ty, res_id, cond_id, obj1_id, obj2_id) in pending_select_checks {
+        require_defined_id("result type", res_ty)?;
+        let cond_ty = require_id_type(&format!("OpSelect %{res_id} condition"), cond_id)?;
+        let obj1_ty = require_id_type(&format!("OpSelect %{res_id} Object1"), obj1_id)?;
+        let obj2_ty = require_id_type(&format!("OpSelect %{res_id} Object2"), obj2_id)?;
+        if obj1_ty != res_ty || obj2_ty != res_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpSelect %{res_id} operand types must match result type (obj1 %{obj1_ty}, obj2 %{obj2_ty}, res %{res_ty})"
+                ),
+            ));
+        }
+        let Some(cond_c) = bool_shape(cond_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpSelect %{res_id} condition %{cond_id} type %{cond_ty} must be scalar or vector bool"
+                ),
+            ));
+        };
+        if cond_c != 1 {
+            let Some((_, res_len)) = vec_types.get(&res_ty) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpSelect %{res_id} vector bool condition (width {cond_c}) requires vector result type (got %{res_ty})"
+                    ),
+                ));
+            };
+            if cond_c != *res_len {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpSelect %{res_id} vector bool condition width {cond_c} does not match result vector width {res_len}"
+                    ),
+                ));
+            }
         }
     }
     for (img_op, co_id) in pending_const_offset_checks {
