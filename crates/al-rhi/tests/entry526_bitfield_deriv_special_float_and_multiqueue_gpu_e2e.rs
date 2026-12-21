@@ -95,12 +95,7 @@ void CSMain(
     bool all_fin = all(b_fin);
     bool any_inf = any(b_inf);
     bool log_xor = (any_nan != any_inf) && !(any_nan && any_inf);
-    // NOTE: Vector `b_nan || b_inf` currently hits a pre-existing bug in
-    // `crates/al-shader/src/hlsl/lower.rs:9785-9822`, where `BinaryOp::LogAnd` /
-    // `BinaryOp::LogOr` truncate vector operands to scalar `.x` even though
-    // `lower.rs:8826-8833` types the result as `boolN`. Use scalar `any_nan || any_inf`
-    // here until al-shader fixes vector logical operators.
-    bool log_eq = (all_fin == !(any_nan || any_inf));
+    bool log_eq = (all_fin == !any(b_nan || b_inf));
     bool log_or = any_nan || any_inf || all_fin;
 
     uint flags = 0u;
