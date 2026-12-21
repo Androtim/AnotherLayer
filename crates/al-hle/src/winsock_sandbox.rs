@@ -322,6 +322,7 @@ pub fn write_sockaddr_un_path(out: &mut [u8], path: &str) -> Option<usize> {
 
 #[derive(Debug, Clone)]
 struct PendingTcpAccept {
+    client_sock: u64,
     peer_addr: SandboxSockAddr,
     peer_unix_path: Option<String>,
     server_rx: Arc<LoopbackTcpPipe>,
@@ -337,6 +338,8 @@ struct SandboxSocketState {
     unix_path: Option<String>,
     owns_port_binding: bool,
     connected_peer: Option<SandboxSockAddr>,
+    peer_socket: Option<u64>,
+    pending_listener: Option<u64>,
     non_blocking: bool,
     listening: bool,
     connect_failed: bool,
@@ -507,6 +510,8 @@ impl WinsockSandbox {
                 unix_path: None,
                 owns_port_binding: false,
                 connected_peer: None,
+                peer_socket: None,
+                pending_listener: None,
                 non_blocking: false,
                 listening: false,
                 connect_failed: false,
@@ -719,6 +724,110 @@ impl WinsockSandbox {
         g.sockets.get(&sock).map(|s| s.family)
     }
 
+    /// Returns the connected loopback peer socket handle, if paired.
+    #[must_use]
+    pub fn peer_socket(&self, sock: u64) -> Option<u64> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sockets.get(&sock).and_then(|s| s.peer_socket)
+    }
+
+    /// Returns the listener socket handle awaiting accept for this client, if any.
+    #[must_use]
+    pub fn pending_listener(&self, client_sock: u64) -> Option<u64> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.sockets.get(&client_sock).and_then(|s| s.pending_listener)
+    }
+
+    /// Returns `true` if `sock` has queued incoming bytes, a pending datagram, or EOF.
+    #[must_use]
+    pub fn has_readable_or_eof(&self, sock: u64) -> bool {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(st) = g.sockets.get(&sock) else {
+            return false;
+        };
+        if st.sock_type == SOCK_DGRAM {
+            return !st.udp_inbox.is_empty();
+        }
+        if let Some(ref rx) = st.rx_stream {
+            let has_bytes = !rx
+                .buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            return has_bytes || rx.closed.load(Ordering::Acquire);
+        }
+        false
+    }
+
+    /// Non-blocking accept that binds the next queued loopback client directly into
+    /// a preallocated `accept_sock` (used by `AcceptEx`).
+    /// Returns `(local_addr, remote_addr)` on success, or `Err(wsa_error)`.
+    pub fn try_pop_accept_into(
+        &self,
+        listen_sock: u64,
+        accept_sock: u64,
+        recorder: &FlightRecorder,
+    ) -> Result<(SandboxSockAddr, SandboxSockAddr), i32> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        recorder.record_hle_call(WS2_32_DLL, "AcceptEx", HleCallDisposition::Handled);
+        if g.wsa_refcount == 0 {
+            self.set_last_error(WSANOTINITIALISED);
+            return Err(WSANOTINITIALISED);
+        }
+        if !g.sockets.contains_key(&accept_sock) {
+            self.set_last_error(WSAENOTSOCK);
+            return Err(WSAENOTSOCK);
+        }
+        let (local_addr, pending) = {
+            let Some(listener) = g.sockets.get_mut(&listen_sock) else {
+                self.set_last_error(WSAENOTSOCK);
+                return Err(WSAENOTSOCK);
+            };
+            if !listener.listening {
+                self.set_last_error(WSAEINVAL);
+                return Err(WSAEINVAL);
+            }
+            (listener.bound_addr, listener.accept_queue.pop_front())
+        };
+        let Some(p) = pending else {
+            self.set_last_error(WSAEWOULDBLOCK);
+            return Err(WSAEWOULDBLOCK);
+        };
+        let resolved_local = local_addr.unwrap_or(SandboxSockAddr::V4 {
+            ip: [127, 0, 0, 1],
+            port: 0,
+        });
+        if let Some(acc) = g.sockets.get_mut(&accept_sock) {
+            acc.bound_addr = Some(resolved_local);
+            acc.unix_path = p.peer_unix_path;
+            acc.connected_peer = Some(p.peer_addr);
+            acc.peer_socket = Some(p.client_sock);
+            acc.pending_listener = None;
+            acc.rx_stream = Some(p.server_rx);
+            acc.tx_stream = Some(p.server_tx);
+            acc.connect_failed = false;
+        }
+        if let Some(cli) = g.sockets.get_mut(&p.client_sock) {
+            cli.peer_socket = Some(accept_sock);
+            cli.pending_listener = None;
+        }
+        self.cv.notify_all();
+        self.set_last_error(WSA_SUCCESS);
+        Ok((resolved_local, p.peer_addr))
+    }
+
     /// `connect` shim for sandboxed local `AF_UNIX` stream sockets (strictly in-memory).
     pub fn connect_unix_path(&self, sock: u64, path: &str, recorder: &FlightRecorder) -> i32 {
         let mut g = self
@@ -754,6 +863,7 @@ impl WinsockSandbox {
             };
             if let Some(listener) = g.sockets.get_mut(&lid) {
                 listener.accept_queue.push_back(PendingTcpAccept {
+                    client_sock: sock,
                     peer_addr: cli_addr,
                     peer_unix_path: existing.unix_path.clone(),
                     server_rx: Arc::clone(&c2s),
@@ -762,6 +872,8 @@ impl WinsockSandbox {
             }
             if let Some(cli) = g.sockets.get_mut(&sock) {
                 cli.connected_peer = Some(cli_addr);
+                cli.peer_socket = None;
+                cli.pending_listener = Some(lid);
                 cli.rx_stream = Some(s2c);
                 cli.tx_stream = Some(c2s);
                 cli.connect_failed = false;
@@ -851,6 +963,7 @@ impl WinsockSandbox {
                     });
                 if let Some(listener) = g.sockets.get_mut(&lid) {
                     listener.accept_queue.push_back(PendingTcpAccept {
+                        client_sock: sock,
                         peer_addr: cli_addr,
                         peer_unix_path: None,
                         server_rx: Arc::clone(&c2s),
@@ -859,6 +972,8 @@ impl WinsockSandbox {
                 }
                 if let Some(cli) = g.sockets.get_mut(&sock) {
                     cli.connected_peer = Some(addr);
+                    cli.peer_socket = None;
+                    cli.pending_listener = Some(lid);
                     cli.rx_stream = Some(s2c);
                     cli.tx_stream = Some(c2s);
                     cli.connect_failed = false;
@@ -957,6 +1072,8 @@ impl WinsockSandbox {
                         unix_path: p.peer_unix_path,
                         owns_port_binding: false,
                         connected_peer: Some(p.peer_addr),
+                        peer_socket: Some(p.client_sock),
+                        pending_listener: None,
                         non_blocking: false,
                         listening: false,
                         connect_failed: false,
@@ -968,6 +1085,10 @@ impl WinsockSandbox {
                         sock_opts: BTreeMap::new(),
                     },
                 );
+                if let Some(cli) = g.sockets.get_mut(&p.client_sock) {
+                    cli.peer_socket = Some(accepted);
+                    cli.pending_listener = None;
+                }
                 g.sockets_created += 1;
                 self.cv.notify_all();
                 self.set_last_error(WSA_SUCCESS);
@@ -1616,6 +1737,7 @@ impl WinsockSandbox {
         const SOL_SOCKET: i32 = 0xFFFF;
         const SO_ERROR: i32 = 0x1007;
         const SO_TYPE: i32 = 0x1008;
+        const SO_PROTOCOL_INFOW: i32 = 0x2005;
         let bytes = if let Some(stored) = st.sock_opts.get(&(level, optname)) {
             stored.clone()
         } else if level == SOL_SOCKET && optname == SO_ERROR {
@@ -1627,6 +1749,24 @@ impl WinsockSandbox {
             err.to_le_bytes().to_vec()
         } else if level == SOL_SOCKET && optname == SO_TYPE {
             st.sock_type.to_le_bytes().to_vec()
+        } else if level == SOL_SOCKET && optname == SO_PROTOCOL_INFOW {
+            // WSAPROTOCOL_INFOW (628 bytes on Win64) with XP1_IFS_HANDLES (0x20000)
+            // so libuv uses direct IOCP completion notification modes.
+            let mut info = vec![0u8; 628];
+            const XP1_IFS_HANDLES: u32 = 0x0002_0000;
+            info[0..4].copy_from_slice(&XP1_IFS_HANDLES.to_le_bytes());
+            info[72..76].copy_from_slice(&2i32.to_le_bytes()); // iVersion = 2
+            info[76..80].copy_from_slice(&st.family.to_le_bytes()); // iAddressFamily
+            info[84..88].copy_from_slice(&st.sock_type.to_le_bytes()); // iSocketType
+            let proto = if st.sock_type == SOCK_DGRAM {
+                IPPROTO_UDP
+            } else if st.family == AF_UNIX {
+                0
+            } else {
+                IPPROTO_TCP
+            };
+            info[88..92].copy_from_slice(&proto.to_le_bytes()); // iProtocol
+            info
         } else if level == IPPROTO_IPV6 && optname == IPV6_V6ONLY {
             i32::from(st.ipv6_v6only).to_le_bytes().to_vec()
         } else {

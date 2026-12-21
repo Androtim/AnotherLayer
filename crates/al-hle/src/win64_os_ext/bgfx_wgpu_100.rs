@@ -920,6 +920,45 @@ bw_abi_fn!(pub hle_crt_open_osfhandle(osfhandle: isize, flags: i32) -> i32 {
     fd
 });
 
+bw_abi_fn!(pub hle_crt_pipe(pfds: *mut i32, psize: u32, textmode: i32) -> i32 {
+    let st = &default_os_ext().bgfx_wgpu;
+    st.record_call(UCRTBASE_DLL, "_pipe", HleCallDisposition::Handled);
+    if pfds.is_null() {
+        st.set_errno(EINVAL);
+        return -1;
+    }
+    let mut h_read: *mut c_void = ptr::null_mut();
+    let mut h_write: *mut c_void = ptr::null_mut();
+    // SAFETY: Valid local writable HANDLE slots for `CreatePipe`.
+    let created = unsafe {
+        default_os_ext()
+            .godot_batch3
+            .create_pipe(&mut h_read, &mut h_write, ptr::null_mut(), psize)
+    };
+    if created == 0 || h_read.is_null() || h_write.is_null() {
+        st.set_errno(24); // EMFILE
+        return -1;
+    }
+    let rfd = unsafe { hle_crt_open_osfhandle(h_read as isize, textmode) };
+    if rfd < 0 {
+        st.set_errno(24);
+        return -1;
+    }
+    let wfd = unsafe { hle_crt_open_osfhandle(h_write as isize, textmode) };
+    if wfd < 0 {
+        let _ = unsafe { hle_crt_close(rfd) };
+        st.set_errno(24);
+        return -1;
+    }
+    // SAFETY: Caller supplies a writable `int[2]` array.
+    unsafe {
+        ptr::write_unaligned(pfds, rfd);
+        ptr::write_unaligned(pfds.add(1), wfd);
+    }
+    st.set_errno(0);
+    0
+});
+
 bw_abi_fn!(pub hle_crt_lock(locknum: i32) -> () {
     let st = &default_os_ext().bgfx_wgpu;
     st.record_call(MSVCRT_DLL, "_lock", HleCallDisposition::Handled);
@@ -2234,6 +2273,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (MSVCRT_DLL | UCRTBASE_DLL, "_open_osfhandle") => {
             hle_crt_open_osfhandle as *const () as usize
         }
+        (MSVCRT_DLL | UCRTBASE_DLL, "_pipe") => hle_crt_pipe as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_lock") => hle_crt_lock as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_unlock") => hle_crt_unlock as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_time64") => hle_crt_time64 as *const () as usize,
@@ -2620,6 +2660,7 @@ mod tests {
             std::mem::transmute(lookup_win64_os_export("msvcrt.dll", "wcstombs").unwrap() as usize)
         };
 
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2643,6 +2684,18 @@ mod tests {
             assert_eq!(st.last_errno(), EBADF);
             assert_eq!(f_close(-5), -1);
             assert_eq!(f_close(1), 0);
+
+            // _pipe allocates two distinct fds and rejects null pointer
+            let f_pipe: abi_fn!(fn(*mut i32, u32, i32) -> i32) = std::mem::transmute(
+                lookup_win64_os_export("ucrtbase.dll", "_pipe").unwrap() as usize,
+            );
+            assert_eq!(f_pipe(ptr::null_mut(), 4096, 0x8000), -1);
+            assert_eq!(st.last_errno(), EINVAL);
+            let mut pfds = [-1i32; 2];
+            assert_eq!(f_pipe(pfds.as_mut_ptr(), 65536, 0x8000), 0);
+            assert!(pfds[0] >= 3 && pfds[1] >= 3 && pfds[0] != pfds[1]);
+            assert_eq!(f_close(pfds[0]), 0);
+            assert_eq!(f_close(pfds[1]), 0);
 
             // Reentrant _lock / _unlock + unmatched unlock no-op
             f_lock(7);
@@ -2763,6 +2816,7 @@ mod tests {
 
     #[test]
     fn bgfx_msvcrt_sandboxed_wmkdir_wremove_wrmdir() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2831,6 +2885,7 @@ mod tests {
 
     #[test]
     fn bgfx_kernel32_sandboxed_process_attrs_modules_dos_dll_and_handles() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3244,6 +3299,7 @@ mod tests {
             )
         };
 
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

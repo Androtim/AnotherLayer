@@ -9206,3 +9206,55 @@ fn entry530_create_io_completion_port_accepts_live_winsock_socket() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry534_cancel_io_ex_and_pipe_symbol_lookup() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry534_sock_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    env.winsock
+        .wsa_startup(0x0202, &env.recorder)
+        .expect("wsa_startup must succeed");
+    let sock = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_ne!(sock, u64::MAX);
+
+    // CancelIoEx must accept live Winsock socket handles and reject bogus ones.
+    assert_eq!(
+        unsafe { hle_cancel_io_ex(sock as usize as *mut c_void, ptr::null()) },
+        1
+    );
+    assert_eq!(
+        unsafe { hle_cancel_io_ex(0xDEAD_BEEFusize as *mut c_void, ptr::null()) },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_INVALID_HANDLE);
+
+    // _pipe must resolve via the PE64 symbol table for both ucrtbase.dll and msvcrt.dll.
+    assert!(hle_target_addr_for_symbol("ucrtbase.dll", "_pipe").is_some());
+    assert!(hle_target_addr_for_symbol("msvcrt.dll", "_pipe").is_some());
+
+    let _ = env.winsock.closesocket(sock, &env.recorder);
+    let _ = env.winsock.wsa_cleanup(&env.recorder);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -14,7 +14,8 @@ use super::{
 use crate::resolver::ImportResolution;
 use crate::vfs::VfsRouter;
 use crate::winsock_sandbox::{
-    WinsockSandbox, FIONBIO, FIONREAD, SOCKET_ERROR, WSAEINVAL, WSA_SUCCESS,
+    SandboxSockAddr, WinsockSandbox, AF_INET, AF_INET6, FIONBIO, FIONREAD, SOCKET_ERROR, WSAEINVAL,
+    WSAENOTSOCK, WSAEWOULDBLOCK, WSA_SUCCESS,
 };
 use al_core::{FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -75,13 +76,32 @@ const SCS_64BIT_BINARY: u32 = 6;
 
 const WSAEFAULT: i32 = 10014;
 const WSAEOPNOTSUPP: i32 = 10045;
+const ERROR_IO_PENDING: u32 = 997;
+const STATUS_PENDING_NT: u64 = 0x0000_0103;
+const STATUS_CANCELLED_NT: u64 = 0xC000_0120;
 const SIO_BSP_HANDLE: u32 = 0x4800_001B;
 const SIO_BSP_HANDLE_SELECT: u32 = 0x4800_001C;
 const SIO_BSP_HANDLE_POLL: u32 = 0x4800_001D;
 const SIO_BASE_HANDLE: u32 = 0x4800_0022;
+const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 const SIO_KEEPALIVE_VALS: u32 = 0x9800_0004;
 const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 const SIO_UDP_NETRESET: u32 = 0x9800_000F;
+const SIO_TCP_INITIAL_RTO: u32 = 0x9800_0011;
+
+// Standard MSWSock.h extension function GUIDs (little-endian wire format).
+const WSAID_ACCEPTEX: [u8; 16] = [
+    0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92,
+];
+const WSAID_CONNECTEX: [u8; 16] = [
+    0xb9, 0x07, 0xa2, 0x25, 0xf3, 0xdd, 0x60, 0x46, 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e,
+];
+const WSAID_GETACCEPTEXSOCKADDRS: [u8; 16] = [
+    0xf2, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92,
+];
+const WSAID_DISCONNECTEX: [u8; 16] = [
+    0x11, 0x2e, 0xda, 0x7f, 0x30, 0x86, 0x6f, 0x43, 0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee, 0xc1, 0x57,
+];
 
 const SOL_SOCKET: i32 = 0xFFFF;
 const SO_TYPE: i32 = 0x1008;
@@ -125,6 +145,7 @@ pub struct UvExtRuntimeHooks {
     pub cancel_io_ex: fn(usize, *const c_void) -> Result<(), u32>,
     pub send_message_w: fn(*mut c_void, u32, u64, i64) -> isize,
     pub set_last_error: fn(u32),
+    pub post_iocp_completion: fn(usize, *mut c_void, u64, u32),
 }
 
 static RUNTIME_HOOKS: AtomicPtr<UvExtRuntimeHooks> = AtomicPtr::new(ptr::null_mut());
@@ -282,6 +303,24 @@ enum FallbackHandle {
     Afd,
 }
 
+#[derive(Debug, Clone)]
+struct PendingAcceptEx {
+    listen_sock: u64,
+    accept_sock: u64,
+    output_buffer: usize,
+    recv_data_len: u32,
+    local_addr_len: u32,
+    remote_addr_len: u32,
+    overlapped: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingWsaRecv {
+    sock: u64,
+    bufs: Vec<(usize, usize)>,
+    overlapped: usize,
+}
+
 /// Stateful sandboxed HLE store for `uv_ext`.
 #[derive(Debug)]
 pub struct UvExtState {
@@ -298,6 +337,8 @@ pub struct UvExtState {
     afd_handles: Mutex<BTreeSet<usize>>,
     completion_modes: Mutex<BTreeMap<usize, u8>>,
     file_locks: Mutex<Vec<FileLockRange>>,
+    pending_accepts: Mutex<Vec<PendingAcceptEx>>,
+    pending_recvs: Mutex<Vec<PendingWsaRecv>>,
 }
 
 impl Default for UvExtState {
@@ -330,6 +371,8 @@ impl UvExtState {
             afd_handles: Mutex::new(BTreeSet::new()),
             completion_modes: Mutex::new(BTreeMap::new()),
             file_locks: Mutex::new(Vec::new()),
+            pending_accepts: Mutex::new(Vec::new()),
+            pending_recvs: Mutex::new(Vec::new()),
         }
     }
 
@@ -406,6 +449,14 @@ impl UvExtState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.file_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.pending_accepts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.pending_recvs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
@@ -1589,7 +1640,613 @@ uv_abi_fn!(pub hle_send_message_timeout_w(
     1
 });
 
-// ---- 5. ws2_32.dll (2 symbols) ----
+// ---- 5. ws2_32.dll (2 symbols + extension functions & IOCP completion dispatch) ----
+
+fn skip_iocp_on_success(sock: usize) -> bool {
+    let st = &default_os_ext().uv_ext;
+    let mode = st
+        .completion_modes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&sock)
+        .copied()
+        .unwrap_or(0);
+    (mode & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0
+}
+
+fn complete_socket_overlapped(
+    sock: usize,
+    overlapped: *mut c_void,
+    nt_status: u64,
+    bytes: u32,
+    post_iocp: bool,
+) {
+    if !is_valid_guest_mut_ptr(overlapped) {
+        return;
+    }
+    if post_iocp {
+        if let Some(hooks) = active_hooks() {
+            (hooks.post_iocp_completion)(sock, overlapped, nt_status, bytes);
+            return;
+        }
+    }
+    // SAFETY: Caller supplies a valid writable Win64 `OVERLAPPED` structure.
+    unsafe {
+        let ov_u64 = overlapped.cast::<u64>();
+        ptr::write_unaligned(ov_u64, nt_status);
+        ptr::write_unaligned(ov_u64.add(1), u64::from(bytes));
+    }
+}
+
+fn write_sandbox_sockaddr_bytes(dst: *mut u8, cap: usize, addr: SandboxSockAddr) -> usize {
+    if !is_valid_guest_mut_ptr(dst) {
+        return 0;
+    }
+    match addr {
+        SandboxSockAddr::V4 { ip, port } => {
+            if cap < 16 {
+                return 0;
+            }
+            // SAFETY: Validated writable buffer of at least 16 bytes.
+            unsafe {
+                ptr::write_bytes(dst, 0, 16);
+                ptr::write_unaligned(dst.cast::<u16>(), AF_INET as u16);
+                ptr::write_unaligned(dst.add(2).cast::<u16>(), port.to_be());
+                ptr::copy_nonoverlapping(ip.as_ptr(), dst.add(4), 4);
+            }
+            16
+        }
+        SandboxSockAddr::V6 { ip, port } => {
+            if cap < 28 {
+                return 0;
+            }
+            // SAFETY: Validated writable buffer of at least 28 bytes.
+            unsafe {
+                ptr::write_bytes(dst, 0, 28);
+                ptr::write_unaligned(dst.cast::<u16>(), AF_INET6 as u16);
+                ptr::write_unaligned(dst.add(2).cast::<u16>(), port.to_be());
+                ptr::copy_nonoverlapping(ip.as_ptr(), dst.add(8), 16);
+            }
+            28
+        }
+    }
+}
+
+fn write_accept_ex_addrs(p: &PendingAcceptEx, local: SandboxSockAddr, remote: SandboxSockAddr) {
+    if p.output_buffer < MIN_VALID_GUEST_PTR {
+        return;
+    }
+    let base = p.output_buffer as *mut u8;
+    let local_off = p.recv_data_len as usize;
+    let remote_off = local_off.saturating_add(p.local_addr_len as usize);
+    // SAFETY: Guest passed `lpOutputBuffer` covering `recv_data_len + local_addr_len + remote_addr_len`.
+    unsafe {
+        write_sandbox_sockaddr_bytes(base.add(local_off), p.local_addr_len as usize, local);
+        write_sandbox_sockaddr_bytes(base.add(remote_off), p.remote_addr_len as usize, remote);
+    }
+}
+
+fn parse_sockaddr_arg(name: *const u8, namelen: i32) -> Option<SandboxSockAddr> {
+    if !is_valid_guest_ptr(name) || namelen < 8 {
+        return None;
+    }
+    // SAFETY: Validated readable pointer of `namelen` bytes.
+    let slice = unsafe { std::slice::from_raw_parts(name, namelen as usize) };
+    SandboxSockAddr::from_sockaddr_bytes(slice).ok()
+}
+
+/// Attempts to pair a queued loopback connection on `listen_sock` with a pending `AcceptEx`.
+pub fn try_complete_pending_accept(
+    ws: &WinsockSandbox,
+    listen_sock: u64,
+    rec: &FlightRecorder,
+) -> bool {
+    let st = &default_os_ext().uv_ext;
+    let mut completed_any = false;
+    loop {
+        let pending = {
+            let mut q = st
+                .pending_accepts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pos) = q.iter().position(|p| p.listen_sock == listen_sock) else {
+                break;
+            };
+            q.remove(pos)
+        };
+        match ws.try_pop_accept_into(listen_sock, pending.accept_sock, rec) {
+            Ok((local, remote)) => {
+                write_accept_ex_addrs(&pending, local, remote);
+                complete_socket_overlapped(
+                    pending.listen_sock as usize,
+                    pending.overlapped as *mut c_void,
+                    0,
+                    0,
+                    true,
+                );
+                completed_any = true;
+            }
+            Err(WSAENOTSOCK) => {
+                complete_socket_overlapped(
+                    pending.listen_sock as usize,
+                    pending.overlapped as *mut c_void,
+                    STATUS_CANCELLED_NT,
+                    0,
+                    true,
+                );
+            }
+            Err(WSAEWOULDBLOCK) => {
+                let mut q = st
+                    .pending_accepts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.insert(0, pending);
+                break;
+            }
+            Err(_) => {
+                complete_socket_overlapped(
+                    pending.listen_sock as usize,
+                    pending.overlapped as *mut c_void,
+                    STATUS_CANCELLED_NT,
+                    0,
+                    true,
+                );
+            }
+        }
+    }
+    completed_any
+}
+
+/// Notifies `uv_ext` after a synchronous `connect` so any waiting `AcceptEx` completes immediately.
+pub fn on_socket_connect_complete(ws: &WinsockSandbox, client_sock: u64, rec: &FlightRecorder) {
+    if let Some(lid) = ws.pending_listener(client_sock) {
+        let _ = try_complete_pending_accept(ws, lid, rec);
+    }
+}
+
+/// Wakes any pending overlapped `WSARecv` requests on `sock` when bytes or EOF become available.
+pub fn notify_socket_readable(ws: &WinsockSandbox, sock: u64, rec: &FlightRecorder) {
+    if !ws.has_readable_or_eof(sock) {
+        return;
+    }
+    let st = &default_os_ext().uv_ext;
+    let ready: Vec<PendingWsaRecv> = {
+        let mut q = st
+            .pending_recvs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(q.len());
+        for item in q.drain(..) {
+            if item.sock == sock {
+                out.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *q = keep;
+        out
+    };
+    for req in ready {
+        if req.bufs.is_empty() {
+            complete_socket_overlapped(sock as usize, req.overlapped as *mut c_void, 0, 0, true);
+            continue;
+        }
+        let total_cap: usize = req.bufs.iter().map(|(_, len)| *len).sum();
+        match ws.recv(sock, total_cap, rec) {
+            Ok(data) => {
+                let mut offset = 0usize;
+                for (ptr_addr, len) in req.bufs {
+                    if offset >= data.len() {
+                        break;
+                    }
+                    let take = len.min(data.len() - offset);
+                    if take > 0 && ptr_addr >= MIN_VALID_GUEST_PTR {
+                        // SAFETY: Validated guest buffer pointer from pending `WSARecv`.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                data.as_ptr().add(offset),
+                                ptr_addr as *mut u8,
+                                take,
+                            );
+                        }
+                        offset += take;
+                    }
+                }
+                complete_socket_overlapped(
+                    sock as usize,
+                    req.overlapped as *mut c_void,
+                    0,
+                    offset as u32,
+                    true,
+                );
+            }
+            Err(WSAEWOULDBLOCK) => {
+                st.pending_recvs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req);
+            }
+            Err(_) => {
+                complete_socket_overlapped(
+                    sock as usize,
+                    req.overlapped as *mut c_void,
+                    STATUS_CANCELLED_NT,
+                    0,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+/// Cancels pending overlapped `AcceptEx` / `WSARecv` entries on `sock` (and wakes peer EOF on close).
+pub fn on_socket_closed(
+    ws: &WinsockSandbox,
+    sock: u64,
+    peer_sock: Option<u64>,
+    rec: &FlightRecorder,
+) {
+    let st = &default_os_ext().uv_ext;
+    let cancelled_accepts: Vec<PendingAcceptEx> = {
+        let mut q = st
+            .pending_accepts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(q.len());
+        for item in q.drain(..) {
+            if item.listen_sock == sock || item.accept_sock == sock {
+                out.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *q = keep;
+        out
+    };
+    for p in cancelled_accepts {
+        complete_socket_overlapped(
+            p.listen_sock as usize,
+            p.overlapped as *mut c_void,
+            STATUS_CANCELLED_NT,
+            0,
+            true,
+        );
+    }
+
+    let cancelled_recvs: Vec<PendingWsaRecv> = {
+        let mut q = st
+            .pending_recvs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(q.len());
+        for item in q.drain(..) {
+            if item.sock == sock {
+                out.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *q = keep;
+        out
+    };
+    for r in cancelled_recvs {
+        complete_socket_overlapped(
+            sock as usize,
+            r.overlapped as *mut c_void,
+            STATUS_CANCELLED_NT,
+            0,
+            true,
+        );
+    }
+
+    st.completion_modes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(sock as usize));
+
+    if let Some(peer) = peer_sock {
+        notify_socket_readable(ws, peer, rec);
+    }
+}
+
+/// Cancels pending overlapped socket operations matching `sock` (and optional `overlapped`).
+pub fn cancel_socket_io(sock: u64, overlapped: *const c_void) -> usize {
+    let st = &default_os_ext().uv_ext;
+    let target_ov = overlapped as usize;
+    let cancelled_accepts: Vec<PendingAcceptEx> = {
+        let mut q = st
+            .pending_accepts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(q.len());
+        for item in q.drain(..) {
+            if item.listen_sock == sock && (target_ov == 0 || item.overlapped == target_ov) {
+                out.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *q = keep;
+        out
+    };
+    let mut count = 0usize;
+    for p in cancelled_accepts {
+        complete_socket_overlapped(
+            p.listen_sock as usize,
+            p.overlapped as *mut c_void,
+            STATUS_CANCELLED_NT,
+            0,
+            true,
+        );
+        count += 1;
+    }
+
+    let cancelled_recvs: Vec<PendingWsaRecv> = {
+        let mut q = st
+            .pending_recvs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        let mut keep = Vec::with_capacity(q.len());
+        for item in q.drain(..) {
+            if item.sock == sock && (target_ov == 0 || item.overlapped == target_ov) {
+                out.push(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *q = keep;
+        out
+    };
+    for r in cancelled_recvs {
+        complete_socket_overlapped(
+            sock as usize,
+            r.overlapped as *mut c_void,
+            STATUS_CANCELLED_NT,
+            0,
+            true,
+        );
+        count += 1;
+    }
+    count
+}
+
+uv_abi_fn!(pub hle_ws2_accept_ex(
+    s_listen_socket: usize,
+    s_accept_socket: usize,
+    lp_output_buffer: *mut c_void,
+    dw_receive_data_length: u32,
+    dw_local_address_length: u32,
+    dw_remote_address_length: u32,
+    lpdw_bytes_received: *mut u32,
+    lp_overlapped: *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "AcceptEx", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+
+    if !is_valid_guest_mut_ptr(lp_overlapped) {
+        ws.set_last_error(WSAEINVAL);
+        st.set_last_error(WSAEINVAL as u32);
+        return 0;
+    }
+    if is_valid_guest_mut_ptr(lpdw_bytes_received) {
+        // SAFETY: Validated writable pointer.
+        unsafe { ptr::write_unaligned(lpdw_bytes_received, 0) };
+    }
+    if dw_receive_data_length > 0 && !is_valid_guest_mut_ptr(lp_output_buffer) {
+        ws.set_last_error(WSAEFAULT);
+        st.set_last_error(WSAEFAULT as u32);
+        return 0;
+    }
+    let pending = PendingAcceptEx {
+        listen_sock: s_listen_socket as u64,
+        accept_sock: s_accept_socket as u64,
+        output_buffer: lp_output_buffer as usize,
+        recv_data_len: dw_receive_data_length,
+        local_addr_len: dw_local_address_length,
+        remote_addr_len: dw_remote_address_length,
+        overlapped: lp_overlapped as usize,
+    };
+    match ws.try_pop_accept_into(s_listen_socket as u64, s_accept_socket as u64, &rec) {
+        Ok((local, remote)) => {
+            write_accept_ex_addrs(&pending, local, remote);
+            let skip = skip_iocp_on_success(s_listen_socket);
+            complete_socket_overlapped(s_listen_socket, lp_overlapped, 0, 0, !skip);
+            ws.set_last_error(WSA_SUCCESS);
+            st.set_last_error(ERROR_SUCCESS);
+            1
+        }
+        Err(WSAEWOULDBLOCK) => {
+            complete_socket_overlapped(s_listen_socket, lp_overlapped, STATUS_PENDING_NT, 0, false);
+            st.pending_accepts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(pending);
+            // Re-check after insert so a concurrent connect cannot miss the wakeup.
+            let _ = try_complete_pending_accept(ws, s_listen_socket as u64, &rec);
+            ws.set_last_error(ERROR_IO_PENDING as i32);
+            st.set_last_error(ERROR_IO_PENDING);
+            0
+        }
+        Err(err) => {
+            ws.set_last_error(err);
+            st.set_last_error(err as u32);
+            0
+        }
+    }
+});
+
+uv_abi_fn!(pub hle_ws2_connect_ex(
+    s: usize,
+    name: *const u8,
+    namelen: i32,
+    lp_send_buffer: *const c_void,
+    dw_send_data_length: u32,
+    lpdw_bytes_sent: *mut u32,
+    lp_overlapped: *mut c_void,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "ConnectEx", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+
+    if !is_valid_guest_mut_ptr(lp_overlapped) {
+        ws.set_last_error(WSAEINVAL);
+        st.set_last_error(WSAEINVAL as u32);
+        return 0;
+    }
+    if is_valid_guest_mut_ptr(lpdw_bytes_sent) {
+        // SAFETY: Validated writable pointer.
+        unsafe { ptr::write_unaligned(lpdw_bytes_sent, 0) };
+    }
+    let Some(sa) = parse_sockaddr_arg(name, namelen) else {
+        ws.set_last_error(WSAEINVAL);
+        st.set_last_error(WSAEINVAL as u32);
+        return 0;
+    };
+    if dw_send_data_length > 0 && !is_valid_guest_ptr(lp_send_buffer) {
+        ws.set_last_error(WSAEFAULT);
+        st.set_last_error(WSAEFAULT as u32);
+        return 0;
+    }
+
+    if ws.connect(s as u64, sa, &rec) != 0 {
+        let err = ws.get_last_error();
+        st.set_last_error(err as u32);
+        return 0;
+    }
+
+    let mut sent = 0u32;
+    if dw_send_data_length > 0 {
+        // SAFETY: Validated non-null readable buffer of `dw_send_data_length` bytes.
+        let slice = unsafe {
+            std::slice::from_raw_parts(lp_send_buffer.cast::<u8>(), dw_send_data_length as usize)
+        };
+        let n = ws.send(s as u64, slice, &rec);
+        if n > 0 {
+            sent = n as u32;
+        }
+    }
+    if is_valid_guest_mut_ptr(lpdw_bytes_sent) {
+        // SAFETY: Validated writable pointer.
+        unsafe { ptr::write_unaligned(lpdw_bytes_sent, sent) };
+    }
+
+    on_socket_connect_complete(ws, s as u64, &rec);
+    if sent > 0 {
+        if let Some(peer) = ws.peer_socket(s as u64) {
+            notify_socket_readable(ws, peer, &rec);
+        }
+    }
+
+    let skip = skip_iocp_on_success(s);
+    if skip {
+        complete_socket_overlapped(s, lp_overlapped, 0, sent, false);
+        ws.set_last_error(WSA_SUCCESS);
+        st.set_last_error(ERROR_SUCCESS);
+        1
+    } else {
+        complete_socket_overlapped(s, lp_overlapped, 0, sent, true);
+        ws.set_last_error(ERROR_IO_PENDING as i32);
+        st.set_last_error(ERROR_IO_PENDING);
+        0
+    }
+});
+
+uv_abi_fn!(pub hle_ws2_get_accept_ex_sockaddrs(
+    lp_output_buffer: *mut c_void,
+    dw_receive_data_length: u32,
+    dw_local_address_length: u32,
+    dw_remote_address_length: u32,
+    local_sockaddr: *mut *mut u8,
+    local_sockaddr_length: *mut i32,
+    remote_sockaddr: *mut *mut u8,
+    remote_sockaddr_length: *mut i32,
+) -> () {
+    let st = &default_os_ext().uv_ext;
+    st.record_call(
+        WS2_32_DLL,
+        "GetAcceptExSockaddrs",
+        HleCallDisposition::Handled,
+    );
+    if !is_valid_guest_mut_ptr(lp_output_buffer) {
+        return;
+    }
+    let base = lp_output_buffer.cast::<u8>();
+    // SAFETY: Caller supplies `lpOutputBuffer` written by `AcceptEx`.
+    unsafe {
+        let local_ptr = base.add(dw_receive_data_length as usize);
+        let remote_ptr = local_ptr.add(dw_local_address_length as usize);
+        let local_fam = ptr::read_unaligned(local_ptr.cast::<u16>()) as i32;
+        let remote_fam = ptr::read_unaligned(remote_ptr.cast::<u16>()) as i32;
+        let local_sz = if local_fam == AF_INET6 { 28i32 } else { 16i32 };
+        let remote_sz = if remote_fam == AF_INET6 { 28i32 } else { 16i32 };
+        if is_valid_guest_mut_ptr(local_sockaddr) {
+            ptr::write_unaligned(local_sockaddr, local_ptr);
+        }
+        if is_valid_guest_mut_ptr(local_sockaddr_length) {
+            ptr::write_unaligned(
+                local_sockaddr_length,
+                local_sz.min(dw_local_address_length as i32),
+            );
+        }
+        if is_valid_guest_mut_ptr(remote_sockaddr) {
+            ptr::write_unaligned(remote_sockaddr, remote_ptr);
+        }
+        if is_valid_guest_mut_ptr(remote_sockaddr_length) {
+            ptr::write_unaligned(
+                remote_sockaddr_length,
+                remote_sz.min(dw_remote_address_length as i32),
+            );
+        }
+    }
+});
+
+uv_abi_fn!(pub hle_ws2_disconnect_ex(
+    h_socket: usize,
+    lp_overlapped: *mut c_void,
+    _dw_flags: u32,
+    _dw_reserved: u32,
+) -> i32 {
+    let st = &default_os_ext().uv_ext;
+    let rec = st.recorder_clone();
+    rec.record_hle_call(WS2_32_DLL, "DisconnectEx", HleCallDisposition::Handled);
+    let ws_guard = st
+        .attached_winsock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
+    let peer = ws.peer_socket(h_socket as u64);
+    if ws.shutdown(h_socket as u64, 2, &rec) != 0 {
+        let err = ws.get_last_error();
+        st.set_last_error(err as u32);
+        return 0;
+    }
+    if let Some(p) = peer {
+        notify_socket_readable(ws, p, &rec);
+    }
+    if is_valid_guest_mut_ptr(lp_overlapped) {
+        let skip = skip_iocp_on_success(h_socket);
+        complete_socket_overlapped(h_socket, lp_overlapped, 0, 0, !skip);
+    }
+    ws.set_last_error(WSA_SUCCESS);
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
 
 uv_abi_fn!(pub hle_ws2_wsa_ioctl(
     s: usize,
@@ -1679,6 +2336,52 @@ uv_abi_fn!(pub hle_ws2_wsa_ioctl(
             ws.set_last_error(WSA_SUCCESS);
             0
         }
+        SIO_GET_EXTENSION_FUNCTION_POINTER => {
+            if cb_in_buffer < 16
+                || !is_valid_guest_ptr(lpv_in_buffer)
+                || cb_out_buffer < 8
+                || !is_valid_guest_mut_ptr(lpv_out_buffer)
+            {
+                ws.set_last_error(WSAEFAULT);
+                st.set_last_error(WSAEFAULT as u32);
+                return SOCKET_ERROR;
+            }
+            // SAFETY: Validated 16-byte GUID input and 8-byte function pointer output.
+            let guid = unsafe { std::slice::from_raw_parts(lpv_in_buffer.cast::<u8>(), 16) };
+            let fn_addr: usize = match guid {
+                g if g == WSAID_ACCEPTEX => hle_ws2_accept_ex as *const () as usize,
+                g if g == WSAID_CONNECTEX => hle_ws2_connect_ex as *const () as usize,
+                g if g == WSAID_GETACCEPTEXSOCKADDRS => {
+                    hle_ws2_get_accept_ex_sockaddrs as *const () as usize
+                }
+                g if g == WSAID_DISCONNECTEX => hle_ws2_disconnect_ex as *const () as usize,
+                _ => {
+                    ws.set_last_error(WSAEOPNOTSUPP);
+                    st.set_last_error(WSAEOPNOTSUPP as u32);
+                    return SOCKET_ERROR;
+                }
+            };
+            // SAFETY: Validated writable 8-byte output buffer.
+            unsafe {
+                ptr::write_unaligned(lpv_out_buffer.cast::<u64>(), fn_addr as u64);
+                if !lpcb_bytes_returned.is_null() {
+                    ptr::write_unaligned(lpcb_bytes_returned, 8);
+                }
+            }
+            ws.set_last_error(WSA_SUCCESS);
+            st.set_last_error(ERROR_SUCCESS);
+            0
+        }
+        SIO_TCP_INITIAL_RTO => {
+            if cb_in_buffer < 4 || !is_valid_guest_ptr(lpv_in_buffer) {
+                ws.set_last_error(WSAEFAULT);
+                st.set_last_error(WSAEFAULT as u32);
+                return SOCKET_ERROR;
+            }
+            ws.set_last_error(WSA_SUCCESS);
+            st.set_last_error(ERROR_SUCCESS);
+            0
+        }
         SIO_KEEPALIVE_VALS => {
             if cb_in_buffer < 12 || !is_valid_guest_ptr(lpv_in_buffer) {
                 ws.set_last_error(WSAEFAULT);
@@ -1736,11 +2439,21 @@ uv_abi_fn!(pub hle_ws2_wsa_send(
 
     let sent = ws.send(s as u64, &gathered, &rec);
     if sent < 0 {
+        st.set_last_error(ws.get_last_error() as u32);
         return SOCKET_ERROR;
     }
     if is_valid_guest_mut_ptr(lp_number_of_bytes_sent) {
         unsafe { ptr::write_unaligned(lp_number_of_bytes_sent, sent as u32) };
     }
+    if let Some(peer) = ws.peer_socket(s as u64) {
+        notify_socket_readable(ws, peer, &rec);
+    }
+    if is_valid_guest_mut_ptr(lp_overlapped) {
+        let skip = skip_iocp_on_success(s);
+        complete_socket_overlapped(s, lp_overlapped, 0, sent as u32, !skip);
+    }
+    ws.set_last_error(WSA_SUCCESS);
+    st.set_last_error(ERROR_SUCCESS);
     0
 });
 
@@ -1788,9 +2501,65 @@ uv_abi_fn!(pub hle_ws2_wsa_recv(
         }
     }
 
+    if is_valid_guest_mut_ptr(lp_overlapped) {
+        if ws.socket_family(s as u64).is_none() {
+            ws.set_last_error(WSAENOTSOCK);
+            st.set_last_error(WSAENOTSOCK as u32);
+            return SOCKET_ERROR;
+        }
+        if !ws.has_readable_or_eof(s as u64) {
+            let mut bufs_meta = Vec::new();
+            if total_cap > 0 {
+                for i in 0..(dw_buffer_count as usize) {
+                    // SAFETY: `lp_buffers` validated above.
+                    let wb = unsafe { ptr::read_unaligned(lp_buffers.add(i)) };
+                    if wb.len > 0 {
+                        bufs_meta.push((wb.buf as usize, wb.len as usize));
+                    }
+                }
+            }
+            if is_valid_guest_mut_ptr(lp_flags) {
+                // SAFETY: Validated non-null writable pointer.
+                unsafe { ptr::write_unaligned(lp_flags, 0) };
+            }
+            complete_socket_overlapped(s, lp_overlapped, STATUS_PENDING_NT, 0, false);
+            st.pending_recvs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(PendingWsaRecv {
+                    sock: s as u64,
+                    bufs: bufs_meta,
+                    overlapped: lp_overlapped as usize,
+                });
+            // Re-check after insert so a concurrent send/close cannot miss the wakeup.
+            notify_socket_readable(ws, s as u64, &rec);
+            ws.set_last_error(ERROR_IO_PENDING as i32);
+            st.set_last_error(ERROR_IO_PENDING);
+            return SOCKET_ERROR;
+        }
+        if total_cap == 0 {
+            if is_valid_guest_mut_ptr(lp_number_of_bytes_recvd) {
+                // SAFETY: Validated non-null writable pointer.
+                unsafe { ptr::write_unaligned(lp_number_of_bytes_recvd, 0) };
+            }
+            if is_valid_guest_mut_ptr(lp_flags) {
+                // SAFETY: Validated non-null writable pointer.
+                unsafe { ptr::write_unaligned(lp_flags, 0) };
+            }
+            let skip = skip_iocp_on_success(s);
+            complete_socket_overlapped(s, lp_overlapped, 0, 0, !skip);
+            ws.set_last_error(WSA_SUCCESS);
+            st.set_last_error(ERROR_SUCCESS);
+            return 0;
+        }
+    }
+
     let data = match ws.recv(s as u64, total_cap, &rec) {
         Ok(bytes) => bytes,
-        Err(_) => return SOCKET_ERROR,
+        Err(err) => {
+            st.set_last_error(err as u32);
+            return SOCKET_ERROR;
+        }
     };
     let mut offset = 0usize;
     for i in 0..(dw_buffer_count as usize) {
@@ -1813,6 +2582,12 @@ uv_abi_fn!(pub hle_ws2_wsa_recv(
         // SAFETY: Validated non-null writable pointer.
         unsafe { ptr::write_unaligned(lp_flags, 0) };
     }
+    if is_valid_guest_mut_ptr(lp_overlapped) {
+        let skip = skip_iocp_on_success(s);
+        complete_socket_overlapped(s, lp_overlapped, 0, offset as u32, !skip);
+    }
+    ws.set_last_error(WSA_SUCCESS);
+    st.set_last_error(ERROR_SUCCESS);
     0
 });
 
@@ -2359,6 +3134,7 @@ mod tests {
             cancel_io_ex: |_, _| Ok(()),
             send_message_w: |_, _, _, _| 0,
             set_last_error: |_| {},
+            post_iocp_completion: |_, _, _, _| {},
         };
         let os_ext = default_os_ext();
         os_ext.uv_ext.reset();
@@ -2382,5 +3158,283 @@ mod tests {
         assert!(os_ext
             .uv_ext
             .lock_file_range(0x5102usize as *mut c_void, 0x4000_0010, 510, true));
+    }
+
+    #[test]
+    fn uv_ext_wsa_ioctl_extensions_acceptex_connectex_iocp_echo() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let _guard = UV_EXT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        static COMPLETIONS: Mutex<Vec<(usize, usize, u64, u32)>> = Mutex::new(Vec::new());
+        fn record_iocp(sock: usize, ov: *mut c_void, status: u64, bytes: u32) {
+            unsafe {
+                let ov_u64 = ov.cast::<u64>();
+                ptr::write_unaligned(ov_u64, status);
+                ptr::write_unaligned(ov_u64.add(1), u64::from(bytes));
+            }
+            COMPLETIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((sock, ov as usize, status, bytes));
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                default_os_ext().uv_ext.reset();
+                default_os_ext().uv_ext.detach_runtime_hooks();
+                set_runtime_hooks(None);
+            }
+        }
+        static HOOKS: UvExtRuntimeHooks = UvExtRuntimeHooks {
+            resolve_host_path: |_| None,
+            open_file_handle: |_, _, _| Err(5),
+            open_afd_handle: || Err(5),
+            is_known_file_handle: |_| false,
+            file_lock_key: |_| None,
+            cancel_io_ex: |_, _| Ok(()),
+            send_message_w: |_, _, _, _| 0,
+            set_last_error: |_| {},
+            post_iocp_completion: record_iocp,
+        };
+        COMPLETIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+        set_runtime_hooks(Some(&HOOKS));
+        let _reset = ResetGuard;
+
+        let ws = Arc::new(WinsockSandbox::new());
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "uv-ext-iocp",
+            "AnotherLayer",
+            "dev",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec)
+            .expect("wsa startup");
+        os_ext.uv_ext.attach_winsock(Arc::clone(&ws));
+
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(listener, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            0
+        );
+        assert_eq!(ws.listen(listener, 4, &rec), 0);
+        let listen_addr = ws.bound_addr(listener).expect("bound addr");
+        let accept_sock = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        let client_sock = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(client_sock, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            0
+        );
+
+        unsafe {
+            // Query all 4 extension function pointers via WSAIoctl.
+            for (guid, expected) in [
+                (WSAID_ACCEPTEX, hle_ws2_accept_ex as *const () as u64),
+                (WSAID_CONNECTEX, hle_ws2_connect_ex as *const () as u64),
+                (
+                    WSAID_GETACCEPTEXSOCKADDRS,
+                    hle_ws2_get_accept_ex_sockaddrs as *const () as u64,
+                ),
+                (
+                    WSAID_DISCONNECTEX,
+                    hle_ws2_disconnect_ex as *const () as u64,
+                ),
+            ] {
+                let mut fn_ptr = 0u64;
+                let mut ret = 0u32;
+                assert_eq!(
+                    hle_ws2_wsa_ioctl(
+                        listener as usize,
+                        SIO_GET_EXTENSION_FUNCTION_POINTER,
+                        guid.as_ptr().cast(),
+                        16,
+                        (&raw mut fn_ptr).cast(),
+                        8,
+                        &mut ret,
+                        ptr::null_mut(),
+                        ptr::null(),
+                    ),
+                    0
+                );
+                assert_eq!(ret, 8);
+                assert_eq!(fn_ptr, expected);
+            }
+
+            // SO_PROTOCOL_INFOW reports XP1_IFS_HANDLES.
+            let proto_info = ws
+                .get_sock_opt(listener, SOL_SOCKET, 0x2005, &rec)
+                .expect("proto info");
+            assert_eq!(proto_info.len(), 628);
+            let svc_flags =
+                u32::from_le_bytes([proto_info[0], proto_info[1], proto_info[2], proto_info[3]]);
+            assert_ne!(svc_flags & 0x0002_0000, 0);
+
+            // Post pending AcceptEx before any client connects.
+            let mut accept_buf = [0u8; 256];
+            let mut accept_ov = Overlapped::default();
+            let mut bytes = 0u32;
+            assert_eq!(
+                hle_ws2_accept_ex(
+                    listener as usize,
+                    accept_sock as usize,
+                    accept_buf.as_mut_ptr().cast(),
+                    0,
+                    64,
+                    64,
+                    &mut bytes,
+                    (&raw mut accept_ov).cast(),
+                ),
+                0
+            );
+            assert_eq!(ws.get_last_error(), ERROR_IO_PENDING as i32);
+            assert_eq!(accept_ov.internal as u64, STATUS_PENDING_NT);
+
+            // ConnectEx completes both ConnectEx and the waiting AcceptEx on IOCP.
+            let mut sa_bytes = [0u8; 16];
+            sa_bytes[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            sa_bytes[2..4].copy_from_slice(&listen_addr.port().to_be_bytes());
+            sa_bytes[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            let mut conn_ov = Overlapped::default();
+            assert_eq!(
+                hle_ws2_connect_ex(
+                    client_sock as usize,
+                    sa_bytes.as_ptr(),
+                    16,
+                    ptr::null(),
+                    0,
+                    &mut bytes,
+                    (&raw mut conn_ov).cast(),
+                ),
+                0
+            );
+            assert_eq!(accept_ov.internal, 0);
+            assert_eq!(conn_ov.internal, 0);
+
+            // GetAcceptExSockaddrs decodes local and remote pointers.
+            let mut loc_ptr: *mut u8 = ptr::null_mut();
+            let mut loc_len = 0i32;
+            let mut rem_ptr: *mut u8 = ptr::null_mut();
+            let mut rem_len = 0i32;
+            hle_ws2_get_accept_ex_sockaddrs(
+                accept_buf.as_mut_ptr().cast(),
+                0,
+                64,
+                64,
+                &mut loc_ptr,
+                &mut loc_len,
+                &mut rem_ptr,
+                &mut rem_len,
+            );
+            assert_eq!(loc_len, 16);
+            assert_eq!(rem_len, 16);
+            assert_eq!(loc_ptr, accept_buf.as_mut_ptr());
+            assert_eq!(rem_ptr, accept_buf.as_mut_ptr().add(64));
+
+            // Zero-byte overlapped WSARecv waits with ERROR_IO_PENDING until WSASend wakes it.
+            let mut zero_byte = [0u8; 1];
+            let zbuf = WsaBuf {
+                len: 0,
+                buf: zero_byte.as_mut_ptr(),
+            };
+            let mut recv_ov = Overlapped::default();
+            let mut flags = 0u32;
+            assert_eq!(
+                hle_ws2_wsa_recv(
+                    accept_sock as usize,
+                    &zbuf,
+                    1,
+                    &mut bytes,
+                    &mut flags,
+                    (&raw mut recv_ov).cast(),
+                    ptr::null(),
+                ),
+                SOCKET_ERROR
+            );
+            assert_eq!(ws.get_last_error(), ERROR_IO_PENDING as i32);
+
+            let mut msg = *b"ping-iocp";
+            let sbuf = WsaBuf {
+                len: msg.len() as u32,
+                buf: msg.as_mut_ptr(),
+            };
+            let mut send_ov = Overlapped::default();
+            assert_eq!(
+                hle_ws2_wsa_send(
+                    client_sock as usize,
+                    &sbuf,
+                    1,
+                    &mut bytes,
+                    0,
+                    (&raw mut send_ov).cast(),
+                    ptr::null(),
+                ),
+                0
+            );
+            assert_eq!(bytes, 9);
+            assert_eq!(recv_ov.internal, 0);
+
+            // Sync WSARecv drains the payload.
+            let mut rx = [0u8; 16];
+            let rbuf = WsaBuf {
+                len: rx.len() as u32,
+                buf: rx.as_mut_ptr(),
+            };
+            assert_eq!(
+                hle_ws2_wsa_recv(
+                    accept_sock as usize,
+                    &rbuf,
+                    1,
+                    &mut bytes,
+                    &mut flags,
+                    ptr::null_mut(),
+                    ptr::null(),
+                ),
+                0
+            );
+            assert_eq!(&rx[..bytes as usize], b"ping-iocp");
+
+            // Closing a preallocated accept socket cancels its pending AcceptEx on IOCP.
+            let spare_accept = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+            let mut cancel_ov = Overlapped::default();
+            assert_eq!(
+                hle_ws2_accept_ex(
+                    listener as usize,
+                    spare_accept as usize,
+                    accept_buf.as_mut_ptr().cast(),
+                    0,
+                    64,
+                    64,
+                    &mut bytes,
+                    (&raw mut cancel_ov).cast(),
+                ),
+                0
+            );
+            on_socket_closed(&ws, spare_accept, None, &rec);
+            assert_eq!(cancel_ov.internal as u64, STATUS_CANCELLED_NT);
+
+            // DisconnectEx succeeds cleanly.
+            let mut disc_ov = Overlapped::default();
+            assert_eq!(
+                hle_ws2_disconnect_ex(client_sock as usize, (&raw mut disc_ov).cast(), 0, 0,),
+                1
+            );
+            assert_eq!(disc_ov.internal, 0);
+        }
+
+        let comps = COMPLETIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            comps.len() >= 5,
+            "expected IOCP completions, got {}",
+            comps.len()
+        );
     }
 }

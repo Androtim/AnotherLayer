@@ -8436,6 +8436,7 @@ unsafe extern "win64" fn hle_cancel_io_ex(h_file: *mut c_void, overlapped: *cons
     let Some(env) = LinuxExecEnv::get_env() else {
         return 0;
     };
+    let is_sock = env.winsock.socket_family(h).is_some();
     let valid = matches!(
         h,
         STD_INPUT_SENTINEL | STD_OUTPUT_SENTINEL | STD_ERROR_SENTINEL
@@ -8448,10 +8449,14 @@ unsafe extern "win64" fn hle_cancel_io_ex(h_file: *mut c_void, overlapped: *cons
             .named_pipes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&h);
+            .contains_key(&h)
+        || is_sock;
     if !valid {
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
+    }
+    if is_sock {
+        let _ = al_hle::win64_os_ext::uv_ext::cancel_socket_io(h, overlapped);
     }
     if !overlapped.is_null() {
         if let Some(pipe) = env
@@ -11767,8 +11772,10 @@ unsafe extern "win64" fn restore_win64_context_and_jump(
         "movdqu xmm13, [rcx + 0x270]",
         "movdqu xmm14, [rcx + 0x280]",
         "movdqu xmm15, [rcx + 0x290]",
+        "mov r10, rdx",
+        "mov rdx, [rcx + 0x88]",
         "mov rax, r8",
-        "jmp rdx",
+        "jmp r10",
     );
 }
 
@@ -11787,6 +11794,12 @@ thread_local! {
     /// `lj_err_unwind_win`) begins unwinding from the guest caller of `RaiseException`
     /// rather than stalling on our host Rust `hle_raise_exception_inner` ELF frame.
     static ACTIVE_RAISE_EXCEPTION_CONTEXT: std::cell::RefCell<Option<[u8; WIN64_CONTEXT_SIZE]>> =
+        const { std::cell::RefCell::new(None) };
+    /// Holds the starting guest `CONTEXT` of an outer `RtlUnwindEx` call so nested
+    /// collided unwinds (such as LLVM libunwind's `STATUS_GCC_UNWIND` called with an
+    /// uninitialized scratch `CONTEXT` during `_Unwind_Resume`) unwind from the real
+    /// guest context instead of a host Rust frame.
+    static ACTIVE_UNWIND_START_CONTEXT: std::cell::RefCell<Option<[u8; WIN64_CONTEXT_SIZE]>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -11834,7 +11847,10 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
             // If `RtlUnwindEx` was invoked by an SEH handler during `RaiseException` dispatch,
             // seed `context_record` from the guest exception site so unwinding walks guest
             // `.pdata` frames cleanly across our Rust `hle_raise_exception_inner` frame.
-            let active_exc_ctx = ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| c.borrow_mut().take());
+            // Keep the TLS context alive across nested/collided `RtlUnwindEx` calls (such as
+            // LLVM libunwind's `STATUS_GCC_UNWIND` transfer to a C++ landing pad); the outer
+            // `hle_raise_exception_inner` frame restores it on exit.
+            let active_exc_ctx = ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| *c.borrow());
             let from_raise_exception = active_exc_ctx.is_some();
             // Validate caller buffers before mutating `context_record` so invalid-pointer
             // calls leave caller memory untouched.
@@ -11842,12 +11858,43 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
                 && mem.can_write(ctx_addr, WIN64_CONTEXT_SIZE)
                 && (exc_addr == 0 || mem.can_write(exc_addr, WIN64_EXCEPTION_RECORD_SIZE))
                 && (hist_addr == 0 || mem.can_write(hist_addr, WIN64_UNWIND_HISTORY_TABLE_SIZE));
+            const STATUS_GCC_UNWIND_CODE: u32 = 0x2147_4343;
+            let incoming_is_gcc_unwind = exc_addr != 0
+                && Win64ExceptionRecord::read_from_guest(&mem, exc_addr)
+                    .is_some_and(|exc| exc.exception_code == STATUS_GCC_UNWIND_CODE);
+            let prev_unwind_ctx = ACTIVE_UNWIND_START_CONTEXT.with(|c| *c.borrow());
+            let mut pushed_unwind_ctx = false;
             if valid_ptrs {
                 if let Some(exc_ctx) = active_exc_ctx {
                     let _ = mem.write_bytes(ctx_addr, &exc_ctx);
-                } else if !regs.is_null() && !has_prepopulated_win64_context(&mem, ctx_addr) {
+                    ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+                        *c.borrow_mut() = Some(exc_ctx);
+                    });
+                    pushed_unwind_ctx = true;
+                } else if incoming_is_gcc_unwind && prev_unwind_ctx.is_some() {
+                    if let Some(outer_ctx) = prev_unwind_ctx {
+                        let _ = mem.write_bytes(ctx_addr, &outer_ctx);
+                    }
+                } else if has_prepopulated_win64_context(&mem, ctx_addr) {
+                    let mut start_ctx = [0u8; WIN64_CONTEXT_SIZE];
+                    if mem.read_bytes(ctx_addr, &mut start_ctx) {
+                        ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+                            *c.borrow_mut() = Some(start_ctx);
+                        });
+                        pushed_unwind_ctx = true;
+                    }
+                } else if let Some(outer_ctx) = prev_unwind_ctx {
+                    let _ = mem.write_bytes(ctx_addr, &outer_ctx);
+                } else if !regs.is_null() {
                     let snap = (*regs).to_snapshot();
                     let _ = disp.rtl_capture_context(&mem, ctx_addr, &snap);
+                    let mut start_ctx = [0u8; WIN64_CONTEXT_SIZE];
+                    if mem.read_bytes(ctx_addr, &mut start_ctx) {
+                        ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+                            *c.borrow_mut() = Some(start_ctx);
+                        });
+                        pushed_unwind_ctx = true;
+                    }
                 }
             }
             let report = disp.rtl_unwind_ex(
@@ -11860,6 +11907,11 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
                 hist_addr,
                 |inv| invoke_unwind_language_handler(&mem, inv),
             );
+            if pushed_unwind_ctx {
+                ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+                    *c.borrow_mut() = prev_unwind_ctx;
+                });
+            }
             if report.target_reached && report.final_context.rip != 0 {
                 final_ip = report.final_context.rip;
             }
@@ -11867,8 +11919,12 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
             // `STATUS_UNWIND_CONSOLIDATE` (`0x80000029`) with `ExceptionInformation[0]`
             // pointing to a consolidation callback (`_CxxCallCatchBlock`) that runs
             // the `catch` funclet and returns the real continuation IP in `rax`.
+            // LLVM `libunwind` uses `STATUS_GCC_UNWIND` (`0x21474343`) to transfer control
+            // to the landing pad with `RAX = return_value` and `RDX = ExceptionInformation[3]`.
             const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+            const STATUS_GCC_UNWIND: u32 = 0x2147_4343;
             let mut is_consolidate = false;
+            let mut is_gcc_unwind = false;
             if exc_addr != 0 {
                 if let Some(exc) = Win64ExceptionRecord::read_from_guest(&mem, exc_addr) {
                     if exc.exception_code == STATUS_UNWIND_CONSOLIDATE && exc.number_parameters >= 1
@@ -11883,10 +11939,19 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
                                 final_ip = cont_ip;
                             }
                         }
+                    } else if exc.exception_code == STATUS_GCC_UNWIND {
+                        is_gcc_unwind = true;
+                        if exc.number_parameters >= 4 && valid_ptrs {
+                            let _ = mem.write_bytes(
+                                ctx_addr + 0x88,
+                                &exc.exception_information[3].to_le_bytes(),
+                            );
+                        }
                     }
                 }
             }
-            should_jump = from_raise_exception || is_consolidate;
+            should_jump =
+                report.target_reached && (from_raise_exception || is_consolidate || is_gcc_unwind);
         }
         let lj = extract_longjmp_target(&mem, exception_record);
         let resume = if should_jump
@@ -11910,6 +11975,12 @@ unsafe extern "win64" fn hle_rtl_unwind_ex_inner(
         hle_crt_longjmp(jmp_buf, val);
     }
     if let Some(final_ip) = resume_ip {
+        ACTIVE_RAISE_EXCEPTION_CONTEXT.with(|c| {
+            *c.borrow_mut() = None;
+        });
+        ACTIVE_UNWIND_START_CONTEXT.with(|c| {
+            *c.borrow_mut() = None;
+        });
         restore_win64_context_and_jump(context_record, final_ip, return_value);
     }
 }
@@ -18476,7 +18547,16 @@ unsafe extern "win64" fn hle_ws2_closesocket(s: usize) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return SOCKET_ERROR;
     };
-    env.winsock.closesocket(s as u64, &env.recorder)
+    let peer = env.winsock.peer_socket(s as u64);
+    let rc = env.winsock.closesocket(s as u64, &env.recorder);
+    if rc == 0 {
+        al_hle::win64_os_ext::uv_ext::on_socket_closed(&env.winsock, s as u64, peer, &env.recorder);
+        env.iocp_file_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(s as u64));
+    }
+    rc
 }
 
 unsafe extern "win64" fn hle_ws2_bind(s: usize, name: *const u8, namelen: i32) -> i32 {
@@ -18498,7 +18578,15 @@ unsafe extern "win64" fn hle_ws2_connect(s: usize, name: *const u8, namelen: i32
         env.winsock.set_last_error(WSAEINVAL);
         return SOCKET_ERROR;
     };
-    env.winsock.connect(s as u64, sa, &env.recorder)
+    let rc = env.winsock.connect(s as u64, sa, &env.recorder);
+    if rc == 0 {
+        al_hle::win64_os_ext::uv_ext::on_socket_connect_complete(
+            &env.winsock,
+            s as u64,
+            &env.recorder,
+        );
+    }
+    rc
 }
 
 #[repr(C)]
@@ -18625,7 +18713,13 @@ unsafe extern "win64" fn hle_ws2_send(s: usize, buf: *const u8, len: i32, _flags
     } else {
         std::slice::from_raw_parts(buf, len as usize)
     };
-    env.winsock.send(s as u64, slice, &env.recorder)
+    let sent = env.winsock.send(s as u64, slice, &env.recorder);
+    if sent > 0 {
+        if let Some(peer) = env.winsock.peer_socket(s as u64) {
+            al_hle::win64_os_ext::uv_ext::notify_socket_readable(&env.winsock, peer, &env.recorder);
+        }
+    }
+    sent
 }
 
 unsafe extern "win64" fn hle_ws2_recv(s: usize, buf: *mut u8, len: i32, _flags: i32) -> i32 {
@@ -18767,7 +18861,14 @@ unsafe extern "win64" fn hle_ws2_shutdown(s: usize, how: i32) -> i32 {
     let Some(env) = LinuxExecEnv::get_env() else {
         return SOCKET_ERROR;
     };
-    env.winsock.shutdown(s as u64, how, &env.recorder)
+    let peer = env.winsock.peer_socket(s as u64);
+    let rc = env.winsock.shutdown(s as u64, how, &env.recorder);
+    if rc == 0 && matches!(how, 1 | 2) {
+        if let Some(p) = peer {
+            al_hle::win64_os_ext::uv_ext::notify_socket_readable(&env.winsock, p, &env.recorder);
+        }
+    }
+    rc
 }
 
 unsafe extern "win64" fn hle_ws2_htonl(hostlong: u32) -> u32 {
@@ -23790,6 +23891,15 @@ fn uv_hook_send_message_w(hwnd: *mut c_void, msg: u32, wparam: u64, lparam: i64)
     unsafe { hle_send_message_w(hwnd, msg, wparam, lparam) }
 }
 
+fn uv_hook_post_iocp_completion(sock: usize, overlapped: *mut c_void, nt_status: u64, bytes: u32) {
+    if let Some(env) = LinuxExecEnv::get_env() {
+        // SAFETY: `overlapped` points to a guest `OVERLAPPED` structure registered by Winsock.
+        unsafe {
+            complete_guest_overlapped_status(&env, sock as u64, overlapped, nt_status, bytes);
+        }
+    }
+}
+
 static LINUX_UV_EXT_HOOKS: al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks =
     al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks {
         resolve_host_path: crt_hook_resolve_host_path,
@@ -23800,6 +23910,7 @@ static LINUX_UV_EXT_HOOKS: al_hle::win64_os_ext::uv_ext::UvExtRuntimeHooks =
         cancel_io_ex: uv_hook_cancel_io_ex,
         send_message_w: uv_hook_send_message_w,
         set_last_error,
+        post_iocp_completion: uv_hook_post_iocp_completion,
     };
 
 struct LinuxUvExtHooksGuard;

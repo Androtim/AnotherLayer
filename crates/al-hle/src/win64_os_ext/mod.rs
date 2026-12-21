@@ -1373,10 +1373,10 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
         }
         (
             "msvcrt.dll" | "ucrtbase.dll",
-            "_close" | "_localtime64" | "_lock" | "_open_osfhandle" | "_strtoi64" | "_strtoui64"
-            | "_time64" | "_unlock" | "_wmkdir" | "_wremove" | "_wrmdir" | "isprint" | "isxdigit"
-            | "mbstowcs" | "wcstombs" | "_hypot" | "cosh" | "coshf" | "fma" | "fmaf" | "log1p"
-            | "log1pf" | "sinh" | "sinhf",
+            "_close" | "_localtime64" | "_lock" | "_open_osfhandle" | "_pipe" | "_strtoi64"
+            | "_strtoui64" | "_time64" | "_unlock" | "_wmkdir" | "_wremove" | "_wrmdir" | "isprint"
+            | "isxdigit" | "mbstowcs" | "wcstombs" | "_hypot" | "cosh" | "coshf" | "fma" | "fmaf"
+            | "log1p" | "log1pf" | "sinh" | "sinhf",
         ) => Some(ImportResolution::HleImplemented),
         ("msvcrt.dll" | "ucrtbase.dll", "_seh_filter_dll") => Some(ImportResolution::HleStubbed),
         ("kernel32.dll" | "kernelbase.dll", "CreateProcessA" | "CreateProcessW") => {
