@@ -340,6 +340,17 @@ impl GuiAppsExtState {
         THREAD_LAST_ERROR.with(Cell::get)
     }
 
+    /// Returns the menu handle attached via `SetMenu(hwnd, hmenu)` (or `0` if none).
+    #[must_use]
+    pub fn window_menu(&self, hwnd: usize) -> usize {
+        self.window_menus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn set_last_error(&self, err: u32) {
         THREAD_LAST_ERROR.with(|c| c.set(err));
     }
@@ -3266,6 +3277,10 @@ mod tests {
             let hwnd = 0x10_1234usize as *mut c_void;
             assert_eq!(hle_set_menu(hwnd, menu), 1);
             assert_eq!(hle_draw_menu_bar(hwnd), 1);
+            assert_eq!(
+                default_os_ext().gui_apps_ext.window_menu(hwnd as usize),
+                menu as usize
+            );
 
             let mut mbi = GuiMenuBarInfo {
                 cb_size: MENUBARINFO_SIZE,

@@ -668,7 +668,7 @@ pub struct GcpResultsW {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ScrollInfo {
     pub cb_size: u32,
     pub f_mask: u32,
@@ -677,6 +677,76 @@ pub struct ScrollInfo {
     pub n_page: u32,
     pub n_pos: i32,
     pub n_track_pos: i32,
+}
+
+const SIF_RANGE: u32 = 0x0001;
+const SIF_PAGE: u32 = 0x0002;
+const SIF_POS: u32 = 0x0004;
+const SIF_TRACKPOS: u32 = 0x0010;
+
+fn scroll_info_map() -> &'static Mutex<BTreeMap<(usize, i32), ScrollInfo>> {
+    static MAP: OnceLock<Mutex<BTreeMap<(usize, i32), ScrollInfo>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Updates tracked scrollbar state for `(hwnd, n_bar)` respecting Win32 `fMask` flags.
+pub fn store_scroll_info(hwnd: usize, n_bar: i32, incoming: ScrollInfo) -> i32 {
+    let mut map = scroll_info_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map.entry((hwnd, n_bar)).or_insert(ScrollInfo {
+        cb_size: std::mem::size_of::<ScrollInfo>() as u32,
+        f_mask: 0,
+        n_min: 0,
+        n_max: 100,
+        n_page: 0,
+        n_pos: 0,
+        n_track_pos: 0,
+    });
+    if (incoming.f_mask & SIF_RANGE) != 0 {
+        entry.n_min = incoming.n_min;
+        entry.n_max = incoming.n_max;
+    }
+    if (incoming.f_mask & SIF_PAGE) != 0 {
+        entry.n_page = incoming.n_page;
+    }
+    if (incoming.f_mask & SIF_POS) != 0 {
+        let hi = if entry.n_max >= entry.n_min {
+            entry.n_max
+        } else {
+            entry.n_min
+        };
+        entry.n_pos = incoming.n_pos.clamp(entry.n_min, hi);
+    }
+    if (incoming.f_mask & SIF_TRACKPOS) != 0 {
+        entry.n_track_pos = incoming.n_track_pos;
+    }
+    entry.n_pos
+}
+
+/// Reads tracked scrollbar state for `(hwnd, n_bar)` into `out` honoring `out.f_mask`.
+#[must_use]
+pub fn load_scroll_info(hwnd: usize, n_bar: i32, out: &mut ScrollInfo) -> bool {
+    let map = scroll_info_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(saved) = map.get(&(hwnd, n_bar)) else {
+        return false;
+    };
+    if (out.f_mask & SIF_RANGE) != 0 {
+        out.n_min = saved.n_min;
+        out.n_max = saved.n_max;
+    }
+    if (out.f_mask & SIF_PAGE) != 0 {
+        out.n_page = saved.n_page;
+    }
+    if (out.f_mask & SIF_POS) != 0 {
+        out.n_pos = saved.n_pos;
+    }
+    if (out.f_mask & SIF_TRACKPOS) != 0 {
+        out.n_track_pos = saved.n_track_pos;
+    }
+    true
 }
 
 unsafe fn write_cstr_buf(dst: *mut u8, cap: usize, text: &str) -> usize {
@@ -2323,15 +2393,16 @@ hcb1_abi_fn!(pub hle_set_class_long_ptr_a(
 });
 
 hcb1_abi_fn!(pub hle_set_scroll_info(
-    _h_wnd: *mut c_void,
-    _n_bar: i32,
+    h_wnd: *mut c_void,
+    n_bar: i32,
     lpsi: *const ScrollInfo,
     _redraw: i32,
 ) -> i32 {
     if !is_valid_ptr(lpsi) {
         return 0;
     }
-    unsafe { ptr::read_unaligned(lpsi).n_pos }
+    let incoming = unsafe { ptr::read_unaligned(lpsi) };
+    store_scroll_info(h_wnd as usize, n_bar, incoming)
 });
 
 hcb1_abi_fn!(pub hle_show_caret(_h_wnd: *mut c_void) -> i32 { 1 });
@@ -3280,5 +3351,39 @@ mod tests {
         ext.reset_manifest_dpi_awareness();
         assert_eq!(ext.engine_ui.dpi_awareness(), -1);
         assert_eq!(ext.engine_ui.dpi_awareness_context(), -4);
+    }
+
+    #[test]
+    fn entry486_scroll_info_roundtrip_respects_mask_and_clamps() {
+        let hwnd = 0x4860_1122usize;
+        let incoming = ScrollInfo {
+            cb_size: std::mem::size_of::<ScrollInfo>() as u32,
+            f_mask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            n_min: 10,
+            n_max: 110,
+            n_page: 20,
+            n_pos: 38,
+            n_track_pos: 0,
+        };
+        assert_eq!(store_scroll_info(hwnd, 2, incoming), 38);
+        let mut out = ScrollInfo {
+            cb_size: std::mem::size_of::<ScrollInfo>() as u32,
+            f_mask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            ..Default::default()
+        };
+        assert!(load_scroll_info(hwnd, 2, &mut out));
+        assert_eq!(
+            (out.n_min, out.n_max, out.n_page, out.n_pos),
+            (10, 110, 20, 38)
+        );
+
+        // Out-of-range pos clamps to [n_min, n_max].
+        let clamp_in = ScrollInfo {
+            cb_size: std::mem::size_of::<ScrollInfo>() as u32,
+            f_mask: SIF_POS,
+            n_pos: 999,
+            ..Default::default()
+        };
+        assert_eq!(store_scroll_info(hwnd, 2, clamp_in), 110);
     }
 }

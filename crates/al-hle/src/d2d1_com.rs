@@ -2250,6 +2250,7 @@ struct RenderTargetState {
     kind: RenderTargetKind,
     hwnd: *mut c_void,
     wic_bitmap: *mut c_void,
+    dxgi_target: Option<crate::d3d11_com::DxgiSurfaceTarget>,
     surface: Arc<Mutex<PixelSurface>>,
     transform: D2d1Matrix3x2F,
     antialias_mode: u32,
@@ -2423,6 +2424,17 @@ impl RenderTargetState {
                         pixels: surf.pixels.clone(),
                     },
                 );
+            }
+            return;
+        }
+        if let Some(ref target) = self.dxgi_target {
+            let surf = self
+                .surface
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if surf.width > 0 && surf.height > 0 && !surf.pixels.is_empty() {
+                let is_bgra = surf.format.format != DXGI_FORMAT_R8G8B8A8_UNORM;
+                let _ = target.write_pixels(surf.width, surf.height, is_bgra, &surf.pixels);
             }
             return;
         }
@@ -5695,6 +5707,7 @@ unsafe fn rt_create_compatible_rt_impl(
             kind: RenderTargetKind::Bitmap,
             hwnd: ptr::null_mut(),
             wic_bitmap: ptr::null_mut(),
+            dxgi_target: None,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,
@@ -7974,6 +7987,7 @@ unsafe fn fac_create_wic_rt_impl(
             kind: RenderTargetKind::Wic,
             hwnd: ptr::null_mut(),
             wic_bitmap: wic_bmp,
+            dxgi_target: None,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,
@@ -8028,6 +8042,7 @@ unsafe fn fac_create_hwnd_rt_impl(
             kind: RenderTargetKind::Hwnd,
             hwnd: hp.hwnd,
             wic_bitmap: ptr::null_mut(),
+            dxgi_target: None,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,
@@ -8047,7 +8062,7 @@ unsafe fn fac_create_hwnd_rt_impl(
 
 unsafe fn fac_create_dxgi_rt_impl(
     this: *mut c_void,
-    _dxgi_surface: *mut c_void,
+    dxgi_surface: *mut c_void,
     rt_props_ptr: *const D2d1RenderTargetProperties,
     pp_rt: *mut *mut c_void,
 ) -> i32 {
@@ -8063,11 +8078,23 @@ unsafe fn fac_create_dxgi_rt_impl(
     } else {
         D2d1RenderTargetProperties::default()
     };
-    let Some(fmt) = resolve_pixel_format(rp.pixel_format, default_rt_format()) else {
+    let dxgi_target = unsafe { crate::d3d11_com::dxgi_surface_target(dxgi_surface) };
+    let fallback_fmt = match dxgi_target.as_ref().map(|t| t.dxgi_format) {
+        Some(28 | 29) => D2d1PixelFormat {
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        _ => default_rt_format(),
+    };
+    let Some(fmt) = resolve_pixel_format(rp.pixel_format, fallback_fmt) else {
         return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     };
+    let (w, h) = match dxgi_target.as_ref() {
+        Some(t) => (t.width.max(1), t.height.max(1)),
+        None => (256, 256),
+    };
     let (dpi_x, dpi_y) = resolve_dpi(rp.dpi_x, rp.dpi_y, D2D1_DEFAULT_DPI, D2D1_DEFAULT_DPI);
-    let Some(surf) = PixelSurface::new(256, 256, fmt, dpi_x, dpi_y) else {
+    let Some(surf) = PixelSurface::new(w, h, fmt, dpi_x, dpi_y) else {
         return E_OUTOFMEMORY;
     };
     let rt = alloc_d2d1_com(D2d1Payload::RenderTarget {
@@ -8076,6 +8103,7 @@ unsafe fn fac_create_dxgi_rt_impl(
             kind: RenderTargetKind::Wic,
             hwnd: ptr::null_mut(),
             wic_bitmap: ptr::null_mut(),
+            dxgi_target,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,
@@ -8123,6 +8151,7 @@ unsafe fn fac_create_dc_rt_impl(
             kind: RenderTargetKind::Dc,
             hwnd: ptr::null_mut(),
             wic_bitmap: ptr::null_mut(),
+            dxgi_target: None,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,
@@ -11011,6 +11040,7 @@ mod tests {
             kind: RenderTargetKind::Wic,
             hwnd: ptr::null_mut(),
             wic_bitmap: ptr::null_mut(),
+            dxgi_target: None,
             surface: Arc::new(Mutex::new(surf)),
             transform: D2d1Matrix3x2F::identity(),
             antialias_mode: 0,

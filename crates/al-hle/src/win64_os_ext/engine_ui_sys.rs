@@ -623,6 +623,39 @@ impl EngineUiSysState {
         message_ready
     }
 
+    /// Collects any due `SetTimer` timers and posts `WM_TIMER` messages directly to
+    /// their target virtual windows without invoking `pump_host_events_hook`.
+    pub fn fire_due_timers(&self) -> usize {
+        let now = Instant::now();
+        let mut fired_hwnds = Vec::new();
+        {
+            let mut timers = self
+                .timers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in timers.values_mut() {
+                if now.duration_since(entry.last_fired)
+                    >= Duration::from_millis(u64::from(entry.elapse_ms))
+                {
+                    entry.last_fired = now;
+                    fired_hwnds.push((entry.hwnd, entry.id, entry.timer_proc));
+                }
+            }
+        }
+        let mut posted = 0usize;
+        if !fired_hwnds.is_empty() {
+            if let Some(ref w) = self.active_windows() {
+                for (hwnd, id, proc_addr) in fired_hwnds {
+                    if hwnd != 0 {
+                        let _ = w.post_message(hwnd, WM_TIMER, id as u64, proc_addr as u64);
+                        posted += 1;
+                    }
+                }
+            }
+        }
+        posted
+    }
+
     /// `user32.dll!MonitorFromWindow`.
     pub fn monitor_from_window(&self, hwnd: *mut c_void, dw_flags: u32) -> *mut c_void {
         self.record_call(USER32_DLL, "MonitorFromWindow", HleCallDisposition::Handled);

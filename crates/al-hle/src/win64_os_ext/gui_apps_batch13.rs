@@ -329,16 +329,27 @@ b13_abi_fn!(pub hle_get_sub_menu(_h_menu: *mut c_void, _n_pos: i32) -> *mut c_vo
 });
 
 b13_abi_fn!(pub hle_get_scroll_info(
-    _hwnd: *mut c_void,
-    _n_bar: i32,
+    hwnd: *mut c_void,
+    n_bar: i32,
     lpsi: *mut u8,
 ) -> i32 {
     if !is_valid_mut_ptr(lpsi) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    // SAFETY: Caller passed a validated guest SCROLLINFO pointer.
+    let mut si = unsafe {
+        ptr::read_unaligned(lpsi.cast::<super::human_cpp_batch1::ScrollInfo>())
+    };
+    let ok = super::human_cpp_batch1::load_scroll_info(hwnd as usize, n_bar, &mut si);
+    if ok {
+        // SAFETY: Validated guest SCROLLINFO pointer.
+        unsafe {
+            ptr::write_unaligned(lpsi.cast::<super::human_cpp_batch1::ScrollInfo>(), si);
+        }
+    }
     set_last_error(ERROR_SUCCESS);
-    0
+    i32::from(ok)
 });
 
 b13_abi_fn!(pub hle_hide_caret(_hwnd: *mut c_void) -> i32 {

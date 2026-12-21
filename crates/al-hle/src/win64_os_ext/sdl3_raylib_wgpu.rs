@@ -3176,14 +3176,22 @@ win64_abi_fn!(hle_get_clipboard_sequence_number() -> u32 {
 win64_abi_fn!(hle_get_menu(hwnd: *mut c_void) -> *mut c_void {
     let st = &default_os_ext().sdl3_raylib_wgpu;
     st.record_call(USER32_DLL, "GetMenu", HleCallDisposition::Handled);
-    let h = hwnd as usize as u64;
-    if !st.is_known_window(h) {
+    let h = hwnd as usize;
+    if h == 0 {
+        return ptr::null_mut();
+    }
+    let gui_menu = default_os_ext().gui_apps_ext.window_menu(h);
+    if gui_menu != 0 {
+        return gui_menu as *mut c_void;
+    }
+    let h64 = h as u64;
+    if !st.is_known_window(h64) {
         return ptr::null_mut();
     }
     st.window_menus
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&h)
+        .get(&h64)
         .copied()
         .unwrap_or(0) as *mut c_void
 });

@@ -3258,11 +3258,20 @@ unsafe fn dev_create_rtv_impl(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(res) = inner.resources.get_mut(&rid) {
             match &mut res.spec.kind {
-                D3d12ExecResourceKind::Texture2D { dxgi_format, .. } if is_backbuffer => {
+                D3d12ExecResourceKind::Texture2D { dxgi_format, .. }
+                    if is_backbuffer
+                        || matches!(
+                            (*dxgi_format, desc.format),
+                            (27, 29) | (28, 29) | (87, 91) | (90, 91)
+                        ) =>
+                {
                     *dxgi_format = desc.format;
                 }
                 D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
-                    if matches!((*dxgi_format, desc.format), (28, 29) | (87, 91)) =>
+                    if matches!(
+                        (*dxgi_format, desc.format),
+                        (27, 29) | (28, 29) | (87, 91) | (90, 91)
+                    ) =>
                 {
                     *dxgi_format = desc.format;
                 }
@@ -7689,13 +7698,16 @@ unsafe fn ctx_resolve_subresource_impl(
                                     if (rid == dst_id && is_bb)
                                         || matches!(
                                             (*dxgi_format, format),
-                                            (28, 29) | (87, 91)
+                                            (27, 29) | (28, 29) | (87, 91) | (90, 91)
                                         ) =>
                                 {
                                     *dxgi_format = format;
                                 }
                                 D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
-                                    if matches!((*dxgi_format, format), (28, 29) | (87, 91)) =>
+                                    if matches!(
+                                        (*dxgi_format, format),
+                                        (27, 29) | (28, 29) | (87, 91) | (90, 91)
+                                    ) =>
                                 {
                                     *dxgi_format = format;
                                 }
@@ -8481,6 +8493,122 @@ unsafe fn d3d11_create_device_and_swap_chain_impl(
     S_OK
 }
 
+/// Weak-pointer-free handle linking a Direct2D `CreateDxgiSurfaceRenderTarget`
+/// back to its backing D3D11 `Texture2D` resource without creating a COM refcount cycle.
+#[derive(Clone)]
+pub struct DxgiSurfaceTarget {
+    state: Arc<D3d11DeviceState>,
+    res_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dxgi_format: u32,
+}
+
+impl std::fmt::Debug for DxgiSurfaceTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DxgiSurfaceTarget")
+            .field("res_id", &self.res_id)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dxgi_format", &self.dxgi_format)
+            .finish()
+    }
+}
+
+impl DxgiSurfaceTarget {
+    /// Writes rendered RGBA8 or BGRA8 pixels from Direct2D into the backing D3D11
+    /// texture's CPU staging mirror and marks `cpu_dirty` so the next D3D11 draw
+    /// or SRV sample uploads the freshly rendered HUD overlay to Vulkan.
+    pub fn write_pixels(&self, width: u32, height: u32, is_bgra: bool, pixels: &[u8]) -> bool {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let expected = w.saturating_mul(h).saturating_mul(4);
+        if w == 0 || h == 0 || expected == 0 {
+            return false;
+        }
+        let needs_flush = {
+            let inner = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.pending.referenced_res_ids.contains(&self.res_id)
+        };
+        if needs_flush {
+            self.state.flush_immediate_context();
+        }
+        let dst_is_bgra = matches!(self.dxgi_format, 87 | 90 | 91 | 93);
+        let swap_rb = is_bgra != dst_is_bgra;
+        let mut inner = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(res) = inner.resources.get_mut(&self.res_id) else {
+            return false;
+        };
+        if !matches!(res.meta, D3d11ResourceMeta::Texture2D { .. }) {
+            return false;
+        }
+        let mut out = vec![0u8; expected];
+        let copy_w = w.min(width as usize);
+        let copy_h = h.min(height as usize);
+        let src_stride = (width as usize).saturating_mul(4);
+        let dst_stride = w.saturating_mul(4);
+        for y in 0..copy_h {
+            let src_row_start = y.saturating_mul(src_stride);
+            let dst_row_start = y.saturating_mul(dst_stride);
+            let row_bytes = copy_w.saturating_mul(4);
+            if src_row_start.saturating_add(row_bytes) > pixels.len() {
+                break;
+            }
+            let src_row = &pixels[src_row_start..src_row_start + row_bytes];
+            let dst_row = &mut out[dst_row_start..dst_row_start + row_bytes];
+            if swap_rb {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        res.cpu_bytes = out;
+        res.cpu_dirty = true;
+        res.gpu_dirty = false;
+        res.readback_valid_subs.clear();
+        true
+    }
+}
+
+/// Resolves an `IDXGISurface` COM pointer created by `al-hle::d3d11_com` into a
+/// [`DxgiSurfaceTarget`] handle for Direct2D surface interop.
+///
+/// # Safety
+/// `ptr` must be null or a valid guest COM pointer.
+#[must_use]
+pub unsafe fn dxgi_surface_target(ptr: *mut c_void) -> Option<DxgiSurfaceTarget> {
+    let obj = unsafe { valid_obj(ptr.cast::<D3d11ComObject>()) }?;
+    let rid = obj.payload.resource_id()?;
+    let state = Arc::clone(obj.payload.state());
+    let inner = state
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let D3d11ResourceMeta::Texture2D { desc } = inner.resources.get(&rid)?.meta else {
+        return None;
+    };
+    Some(DxgiSurfaceTarget {
+        state: Arc::clone(&state),
+        res_id: rid,
+        width: desc.width,
+        height: desc.height,
+        dxgi_format: desc.format,
+    })
+}
+
 /// Convenience helper for creating a standalone D3D11 device/context bound to an explicit bridge.
 pub fn create_d3d11_device_with_bridge(
     bridge: &Arc<D3D12ComBridge>,
@@ -8912,6 +9040,169 @@ mod dual_src_blend_tests {
             // Clean up all COM allocations.
             for raw in [
                 cl1, cl0, ps, vs, cl_tex, tex, cl_buf, vb, def1, def0, imm_raw, dev_raw,
+            ] {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
+    #[test]
+    fn entry486_typeless_srgb_promotion_and_dxgi_surface_target() {
+        use crate::SimulatedRhiDevice;
+        use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_rhi::GraphicsDevice;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d11-srgb-dxgi-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+        let (dev_raw, imm_raw) = create_d3d11_device_with_bridge(&bridge, 0, 0xB000, 0, 1);
+        unsafe {
+            // 1. Typeless 2D texture (R8G8B8A8_TYPELESS = 27) + sRGB RTV (29) promotes spec format.
+            let td_off = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                array_size: 1,
+                format: 27,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex_off: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td_off, ptr::null(), &mut tex_off),
+                S_OK
+            );
+            let rtv_desc_off = D3d11RenderTargetViewDesc {
+                format: 29,
+                view_dimension: 4,
+                data: [0; 3],
+            };
+            let mut rtv_off: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex_off.cast(), &rtv_desc_off, &mut rtv_off),
+                S_OK
+            );
+            let off_rid = (*tex_off.cast::<D3d11ComObject>())
+                .payload
+                .resource_id()
+                .unwrap();
+            let off_state = (*dev_raw).payload.state();
+            {
+                let inner = off_state.inner.lock().unwrap();
+                match inner.resources.get(&off_rid).unwrap().spec.kind {
+                    D3d12ExecResourceKind::Texture2D { dxgi_format, .. } => {
+                        assert_eq!(dxgi_format, 29)
+                    }
+                    _ => panic!("expected Texture2D"),
+                }
+            }
+
+            // 2. Typeless MSAA texture (B8G8R8A8_TYPELESS = 90) + sRGB RTV (91) promotes spec format.
+            let td_msaa = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                array_size: 1,
+                format: 90,
+                sample_desc: DxgiSampleDesc {
+                    count: 4,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_RENDER_TARGET,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex_msaa: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td_msaa, ptr::null(), &mut tex_msaa),
+                S_OK
+            );
+            let rtv_desc_msaa = D3d11RenderTargetViewDesc {
+                format: 91,
+                view_dimension: 6,
+                data: [0; 3],
+            };
+            let mut rtv_msaa: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex_msaa.cast(), &rtv_desc_msaa, &mut rtv_msaa),
+                S_OK
+            );
+            let msaa_rid = (*tex_msaa.cast::<D3d11ComObject>())
+                .payload
+                .resource_id()
+                .unwrap();
+            {
+                let inner = off_state.inner.lock().unwrap();
+                match inner.resources.get(&msaa_rid).unwrap().spec.kind {
+                    D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. } => {
+                        assert_eq!(dxgi_format, 91);
+                    }
+                    _ => panic!("expected Texture2DMsaa"),
+                }
+            }
+
+            // 3. DxgiSurfaceTarget roundtrip writes RGBA pixels with BGRA->RGBA swap and marks cpu_dirty.
+            let td_hud = D3d11Texture2dDesc {
+                width: 2,
+                height: 2,
+                mip_levels: 1,
+                array_size: 1,
+                format: 28,
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex_hud: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td_hud, ptr::null(), &mut tex_hud),
+                S_OK
+            );
+            let target = dxgi_surface_target(tex_hud).expect("dxgi surface target");
+            assert_eq!(
+                (target.width, target.height, target.dxgi_format),
+                (2, 2, 28)
+            );
+            let bgra = [
+                10u8, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 128, 1, 2, 3, 255,
+            ];
+            assert!(target.write_pixels(2, 2, true, &bgra));
+            {
+                let inner = off_state.inner.lock().unwrap();
+                let res = inner.resources.get(&target.res_id).unwrap();
+                assert!(res.cpu_dirty);
+                assert_eq!(&res.cpu_bytes[0..4], &[30, 20, 10, 255]);
+                assert_eq!(&res.cpu_bytes[4..8], &[60, 50, 40, 200]);
+            }
+
+            for raw in [
+                rtv_msaa.cast::<D3d11ComObject>(),
+                tex_msaa.cast::<D3d11ComObject>(),
+                rtv_off.cast::<D3d11ComObject>(),
+                tex_off.cast::<D3d11ComObject>(),
+                tex_hud.cast::<D3d11ComObject>(),
+                imm_raw,
+                dev_raw,
             ] {
                 drop(Box::from_raw(raw));
             }

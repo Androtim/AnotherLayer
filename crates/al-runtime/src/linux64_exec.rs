@@ -12701,6 +12701,9 @@ fn pump_virtual_hwnd_events(env: &LinuxExecEnv) {
     if !GuestThreadGuard::owns(&env.input_runtime) || env.guest_exited.load(Ordering::Acquire) {
         return;
     }
+    let _ = al_hle::win64_os_ext::default_os_ext()
+        .engine_ui
+        .fire_due_timers();
     env.d3d12_com.poll_swapchain_events();
     // Serialize drain and delivery across guest callers. No guest calls or
     // Wayland dispatch while the list is locked.
@@ -14323,8 +14326,8 @@ unsafe fn dispatch_builtin_control_message(
             }
             return 0;
         }
-        0x0146 => {
-            // CB_GETCOUNT
+        0x0146 | 0x018B => {
+            // CB_GETCOUNT | LB_GETCOUNT
             if let Some((parent, id)) = parent_and_id {
                 return al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
                     parent as usize,
@@ -14334,13 +14337,68 @@ unsafe fn dispatch_builtin_control_message(
             }
             return 0;
         }
-        0x0147 => {
-            // CB_GETCURSEL
+        0x0147 | 0x0188 => {
+            // CB_GETCURSEL | LB_GETCURSEL
             if let Some((parent, id)) = parent_and_id {
                 return al_hle::win64_os_ext::human_cpp_batch1::query_dlg_cur_sel(
                     parent as usize,
                     id as i32,
                 ) as isize;
+            }
+            return -1;
+        }
+        0x0148 | 0x0189 => {
+            // CB_GETLBTEXT | LB_GETTEXT
+            if let Some((parent, id)) = parent_and_id {
+                let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                    parent as usize,
+                    id as i32,
+                );
+                if let Some(item) = items.get(wparam as usize) {
+                    if lparam != 0 {
+                        if wide {
+                            let units: Vec<u16> =
+                                item.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    units.as_ptr(),
+                                    lparam as *mut u16,
+                                    units.len(),
+                                );
+                            }
+                            return (units.len() - 1) as isize;
+                        } else {
+                            let bytes = item.as_bytes();
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    lparam as *mut u8,
+                                    bytes.len(),
+                                );
+                                *(lparam as *mut u8).add(bytes.len()) = 0;
+                            }
+                            return bytes.len() as isize;
+                        }
+                    }
+                    return item.encode_utf16().count() as isize;
+                }
+            }
+            return -1;
+        }
+        0x0149 | 0x018A => {
+            // CB_GETLBTEXTLEN | LB_GETTEXTLEN
+            if let Some((parent, id)) = parent_and_id {
+                let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                    parent as usize,
+                    id as i32,
+                );
+                if let Some(item) = items.get(wparam as usize) {
+                    return if wide {
+                        item.encode_utf16().count() as isize
+                    } else {
+                        item.len() as isize
+                    };
+                }
             }
             return -1;
         }
@@ -17190,6 +17248,28 @@ fn collect_toplevel_controls_recursive(
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| c.default_text.clone())
                 })
+        } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ListBox {
+            let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                parent as usize,
+                c.id as i32,
+            );
+            let root_items = if items.is_empty() && parent != root {
+                al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
+                    root as usize,
+                    c.id as i32,
+                )
+            } else {
+                items
+            };
+            if !root_items.is_empty() {
+                root_items.join("\n")
+            } else {
+                os_ext
+                    .godot_user32_batch6
+                    .window_title(c.hwnd)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| c.default_text.clone())
+            }
         } else if kind == al_hle::win64_os_ext::gdi_raster::DialogControlKind::ComboBox {
             let items = al_hle::win64_os_ext::human_cpp_batch1::query_dlg_list_items(
                 parent as usize,
