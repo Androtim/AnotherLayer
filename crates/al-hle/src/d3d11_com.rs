@@ -1073,6 +1073,7 @@ struct ImmediateContextState {
     ps_samplers: [Option<u64>; 16],
     cs_samplers: [Option<u64>; 16],
     cs_uavs: [Option<u64>; 64],
+    om_uavs: [Option<u64>; 64],
 }
 
 impl Default for ImmediateContextState {
@@ -1118,6 +1119,7 @@ impl Default for ImmediateContextState {
             ps_samplers: [None; 16],
             cs_samplers: [None; 16],
             cs_uavs: [None; 64],
+            om_uavs: [None; 64],
         }
     }
 }
@@ -4967,6 +4969,7 @@ fn ensure_gfx_pso_and_emit_draw(
     let ps_cbvs = ctx.ps_cbvs;
     let ps_srvs = ctx.ps_srvs;
     let ps_samps = ctx.ps_samplers;
+    let om_uavs = ctx.om_uavs;
     collect_bound_slots_for_stage(
         &mut inner.resources,
         &inner.views,
@@ -4978,7 +4981,7 @@ fn ensure_gfx_pso_and_emit_draw(
         &ps_cbvs,
         &ps_srvs,
         &ps_samps,
-        None,
+        Some(&om_uavs),
         &mut bound_slots,
     );
 
@@ -5278,6 +5281,44 @@ unsafe fn ctx_om_set_render_targets_impl(
             }
         }
         ctx.dsv = valid_obj(p_dsv).map(|v| v.payload.object_id());
+        // Per D3D11 spec, OMSetRenderTargets unbinds any previously bound OM UAVs.
+        ctx.om_uavs = [None; 64];
+    });
+}
+
+const D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL: u32 = u32::MAX;
+const D3D11_KEEP_UNORDERED_ACCESS_VIEWS: u32 = u32::MAX;
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn ctx_om_set_render_targets_and_uavs_impl(
+    this: *mut D3d11ComObject,
+    num_rtvs: u32,
+    pp_rtvs: *const *mut D3d11ComObject,
+    p_dsv: *mut D3d11ComObject,
+    uav_start_slot: u32,
+    num_uavs: u32,
+    pp_uavs: *const *mut D3d11ComObject,
+    _p_uav_initial_counts: *const u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    with_ctx_state_mut(obj, |ctx| {
+        if num_rtvs != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL {
+            ctx.rtvs = [None; 8];
+            let n = (num_rtvs as usize).min(8);
+            ctx.num_rtvs = n;
+            if n > 0 && is_valid_ptr(pp_rtvs) {
+                for (i, slot) in ctx.rtvs.iter_mut().enumerate().take(n) {
+                    let p = *pp_rtvs.add(i);
+                    *slot = valid_obj(p).map(|v| v.payload.object_id());
+                }
+            }
+            ctx.dsv = valid_obj(p_dsv).map(|v| v.payload.object_id());
+        }
+        if num_uavs != D3D11_KEEP_UNORDERED_ACCESS_VIEWS {
+            set_obj_slots(&mut ctx.om_uavs, uav_start_slot, num_uavs, pp_uavs);
+        }
     });
 }
 
@@ -7664,6 +7705,7 @@ d11p_abi_fn!(cx_beg(t: *mut D3d11ComObject, a: *mut D3d11ComObject) => ctx_begin
 d11p_abi_fn!(cx_end(t: *mut D3d11ComObject, a: *mut D3d11ComObject) => ctx_end_impl);
 d11p_abi_fn!(cx_gdata(t: *mut D3d11ComObject, a: *mut D3d11ComObject, d: *mut c_void, s: u32, f: u32) -> i32 => ctx_get_data_impl);
 d11p_abi_fn!(cx_om_rt(t: *mut D3d11ComObject, n: u32, pp: *const *mut D3d11ComObject, dsv: *mut D3d11ComObject) => ctx_om_set_render_targets_impl);
+d11p_abi_fn!(cx_om_rt_uav(t: *mut D3d11ComObject, n_rtv: u32, pp_rtv: *const *mut D3d11ComObject, dsv: *mut D3d11ComObject, uav_s: u32, n_uav: u32, pp_uav: *const *mut D3d11ComObject, ic: *const u32) => ctx_om_set_render_targets_and_uavs_impl);
 d11p_abi_fn!(cx_om_bl(t: *mut D3d11ComObject, p: *mut D3d11ComObject, bf: *const f32, sm: u32) => ctx_om_set_blend_impl);
 d11p_abi_fn!(cx_om_ds(t: *mut D3d11ComObject, p: *mut D3d11ComObject, sr: u32) => ctx_om_set_ds_impl);
 d11p_abi_fn!(cx_disp(t: *mut D3d11ComObject, x: u32, y: u32, z: u32) => ctx_dispatch_impl);
@@ -7992,6 +8034,7 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[31] = cx_gs_srv as *const () as *const c_void;
     t[32] = cx_gs_sm as *const () as *const c_void;
     t[33] = cx_om_rt as *const () as *const c_void;
+    t[34] = cx_om_rt_uav as *const () as *const c_void;
     t[35] = cx_om_bl as *const () as *const c_void;
     t[36] = cx_om_ds as *const () as *const c_void;
     t[41] = cx_disp as *const () as *const c_void;
@@ -9675,6 +9718,175 @@ mod dual_src_blend_tests {
         }
 
         unsafe {
+            release_impl(tex);
+            release_impl(ctx);
+            release_impl(dev);
+        }
+    }
+
+    #[test]
+    fn entry503_d3d11_om_uav_binding_and_keep_sentinels() {
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            d3d11_create_device_impl(
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                7,
+                &mut dev_raw,
+                ptr::null_mut(),
+                &mut ctx_raw,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+        assert_eq!(
+            unsafe { *(*ctx).lp_vtbl.add(34) },
+            cx_om_rt_uav as *const () as *const c_void
+        );
+
+        let td = D3d11Texture2dDesc {
+            width: 4,
+            height: 4,
+            mip_levels: 1,
+            array_size: 1,
+            format: 28,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: 0,
+            bind_flags: 0x20, // D3D11_BIND_RENDER_TARGET
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut tex_raw: *mut c_void = ptr::null_mut();
+        let mut rtv_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_texture2d_impl(dev, &td, ptr::null(), &mut tex_raw) },
+            S_OK
+        );
+        let tex = tex_raw.cast::<D3d11ComObject>();
+        assert_eq!(
+            unsafe { dev_create_rtv_impl(dev, tex, ptr::null(), &mut rtv_raw) },
+            S_OK
+        );
+        let rtv = rtv_raw.cast::<D3d11ComObject>();
+        let rtv_id = unsafe { (*rtv).payload.object_id() };
+
+        let bd = D3d11BufferDesc {
+            byte_width: 256,
+            usage: 0,
+            bind_flags: 0x80, // D3D11_BIND_UNORDERED_ACCESS
+            cpu_access_flags: 0,
+            misc_flags: 0x20, // D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
+            structure_byte_stride: 0,
+        };
+        let mut buf_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_buffer_impl(dev, &bd, ptr::null(), &mut buf_raw) },
+            S_OK
+        );
+        let buf = buf_raw.cast::<D3d11ComObject>();
+        let uav_desc = D3d11UnorderedAccessViewDesc {
+            format: 39,        // DXGI_FORMAT_R32_TYPELESS
+            view_dimension: 1, // D3D11_UAV_DIMENSION_BUFFER
+            data: [0, 64, 1],  // FirstElement=0, NumElements=64, D3D11_BUFFER_UAV_FLAG_RAW
+        };
+        let mut uav_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_uav_impl(dev, buf, &uav_desc, &mut uav_raw) },
+            S_OK
+        );
+        let uav = uav_raw.cast::<D3d11ComObject>();
+        let uav_id = unsafe { (*uav).payload.object_id() };
+
+        // Bind RTV0 + UAV1 simultaneously.
+        unsafe {
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx,
+                1,
+                &rtv,
+                ptr::null_mut(),
+                1,
+                1,
+                &uav,
+                ptr::null(),
+            );
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            assert_eq!(inner.ctx.num_rtvs, 1);
+            assert_eq!(inner.ctx.rtvs[0], Some(rtv_id));
+            assert_eq!(inner.ctx.om_uavs[0], None);
+            assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+        }
+
+        // KEEP_RENDER_TARGETS preserves RTV0 while binding UAV2.
+        unsafe {
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx,
+                D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+                ptr::null(),
+                ptr::null_mut(),
+                2,
+                1,
+                &uav,
+                ptr::null(),
+            );
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            assert_eq!(inner.ctx.rtvs[0], Some(rtv_id));
+            assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+            assert_eq!(inner.ctx.om_uavs[2], Some(uav_id));
+        }
+
+        // KEEP_UNORDERED_ACCESS_VIEWS preserves UAV1/UAV2 while clearing RTVs.
+        unsafe {
+            ctx_om_set_render_targets_and_uavs_impl(
+                ctx,
+                0,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                D3D11_KEEP_UNORDERED_ACCESS_VIEWS,
+                ptr::null(),
+                ptr::null(),
+            );
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            assert_eq!(inner.ctx.num_rtvs, 0);
+            assert_eq!(inner.ctx.rtvs[0], None);
+            assert_eq!(inner.ctx.om_uavs[1], Some(uav_id));
+            assert_eq!(inner.ctx.om_uavs[2], Some(uav_id));
+        }
+
+        // OMSetRenderTargets unbinds OM UAVs per D3D11 spec.
+        unsafe {
+            ctx_om_set_render_targets_impl(ctx, 1, &rtv, ptr::null_mut());
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            assert_eq!(inner.ctx.rtvs[0], Some(rtv_id));
+            assert_eq!(inner.ctx.om_uavs[1], None);
+            assert_eq!(inner.ctx.om_uavs[2], None);
+        }
+
+        unsafe {
+            release_impl(uav);
+            release_impl(buf);
+            release_impl(rtv);
             release_impl(tex);
             release_impl(ctx);
             release_impl(dev);
