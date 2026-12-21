@@ -248,9 +248,12 @@ preserves the pending accent. A silent combination stays silent.
 
 If Shift changes right Alt into ordinary Alt, releasing Shift first
 keeps that action until right Alt goes up. The synchronous snapshot
-retains that choice for posted messages. If you hold AltGr across a
-group switch, the original modifier can still affect individual keys in
-the new group. Posted keys use that modifier too. This does not enable
+retains that choice for posted messages. If you press AltGr first,
+then Shift, a posted letter can use the shifted level even when
+VkKeyScanExW cannot offer mask 7 for both orders.
+
+If you hold AltGr across a group switch, the original modifier can still
+affect individual keys in the new group. Posted keys use that modifier too. This does not enable
 Ctrl+Alt lookups if a new press there acts as ordinary Alt.
 
 A direct ToUnicodeEx call only supplies Windows modifier bits. It can

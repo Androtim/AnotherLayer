@@ -690,6 +690,15 @@ fn keyboard_xkb_right_alt_action_depends_on_press_order() {
         take(hwnd, 0x100, 16, 42);
         send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, true)]);
         take(hwnd, 0x104, 18, 0x138);
+        // A fresh mask 7 is ambiguous. With Shift first the host chose
+        // ordinary Alt, so both paths must still produce a plain capital L.
+        assert_eq!(api.scan('Ł', 0), -1);
+        let shifted_alt = [SHIFT | (1 << 3), 0, 0, 0];
+        send(&mut host, env, hwnd, shifted_alt, &[(38, true)]);
+        text(hwnd, &take(hwnd, 0x104, 76, 38), 0x106, 'L');
+        send(&mut host, env, hwnd, shifted_alt, &[(38, false)]);
+        take(hwnd, 0x105, 76, 38);
+        post_l('L');
         send(&mut host, env, hwnd, ordinary_alt, &[(42, false)]);
         take(hwnd, 0x105, 16, 42);
 
@@ -715,6 +724,15 @@ fn keyboard_xkb_right_alt_action_depends_on_press_order() {
         post_l('ł');
         send(&mut host, env, hwnd, [MOD5, 0, 0, 0], &[(42, true)]);
         take(hwnd, 0x100, 16, 42);
+        // AltGr first keeps its action. A posted L sees the same held
+        // modifiers as a physical L even though the reverse query fails.
+        let shifted_level = [MOD5 | SHIFT, 0, 0, 0];
+        send(&mut host, env, hwnd, shifted_level, &[(38, true)]);
+        text(hwnd, &take(hwnd, 0x100, 76, 38), 0x102, 'Ł');
+        send(&mut host, env, hwnd, shifted_level, &[(38, false)]);
+        take(hwnd, 0x101, 76, 38);
+        assert_eq!(api.scan('Ł', 0), -1);
+        post_l('Ł');
         send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, false)]);
         take(hwnd, 0x101, 17, 29);
         take(hwnd, 0x105, 18, 0x138);

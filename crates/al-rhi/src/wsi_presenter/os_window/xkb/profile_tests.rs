@@ -160,8 +160,25 @@ fn keyboard_xkb_right_alt_make_uses_selected_action() {
     assert!(!key(&map, 0xe038, 108).altgr);
     assert!(map.profile().unwrap().altgr);
 
-    map.masks([1 << 5 | 1, 0, 0, 0]);
+    // Drive right Alt, then Shift on a separate server state. Use its
+    // observed mask so the held lookup cannot pass on a guessed Shift bit.
+    let reference = map_from_text(&source, false).unwrap();
+    // SAFETY: The second map owns the state and library for these calls.
+    let depressed = unsafe {
+        let press: unsafe extern "C" fn(Ptr, u32, i32) -> u32 =
+            dl_sym(reference._lib.0, c"xkb_state_update_key").unwrap();
+        let mods: Lookup = dl_sym(reference._lib.0, c"xkb_state_serialize_mods").unwrap();
+        press(reference.state, 108, 1);
+        press(reference.state, 50, 1);
+        mods(reference.state, 1)
+    };
+    assert_eq!(depressed, 1 << 5 | 1);
+    map.masks([depressed, 0, 0, 0]);
     let input = key(&map, 30, 38);
+    assert_eq!(
+        projection.held_altgr_symbol(b'A'.into(), true, false, false),
+        Some(('😀', false))
+    );
     assert_eq!(input.text, Some('😀'));
     assert!(input.altgr);
     assert!(!key(&map, 0xe038, 108).altgr);

@@ -14,6 +14,9 @@ pub struct KeyboardProfile {
     pub layout: u16,
     /// The physical right Alt acts as LevelThree in this group.
     pub altgr: bool,
+    // Fresh lookups require a proven action for this Shift/Caps state.
+    // The corresponding symbol can still be valid for a held selector.
+    altgr_reachable: [bool; 4],
     rows: Vec<Row>,
     fixed_rows: Vec<FixedRow>,
 }
@@ -31,7 +34,7 @@ impl KeyboardProfile {
     fn with_id(
         id: u64,
         layout: u16,
-        altgr: bool,
+        altgr_reachable: [bool; 4],
         mut rows: Vec<Row>,
         fixed_rows: Vec<FixedRow>,
     ) -> Self {
@@ -39,7 +42,8 @@ impl KeyboardProfile {
         Self {
             id,
             layout,
-            altgr,
+            altgr: altgr_reachable[0],
+            altgr_reachable,
             rows,
             fixed_rows,
         }
@@ -77,7 +81,7 @@ impl KeyboardProfile {
     ) -> Option<Option<(char, bool)>> {
         let (_, _, states) = self.rows.iter().find(|row| row.1 == vk)?;
         let index = usize::from(shift) | usize::from(caps) << 1 | usize::from(altgr) << 2;
-        Some(if altgr && !self.altgr {
+        Some(if altgr && !self.altgr_reachable[index & 3] {
             None
         } else {
             states[index]
@@ -102,7 +106,7 @@ impl KeyboardProfile {
             | usize::from(caps) << 1
             | usize::from(altgr) << 2
             | usize::from(num_lock) << 3;
-        Some(if altgr && !self.altgr {
+        Some(if altgr && !self.altgr_reachable[index & 3] {
             None
         } else {
             self.fixed_at(vk, index)
@@ -113,8 +117,8 @@ impl KeyboardProfile {
         self.fixed_rows.iter().find(|row| row.0 == vk)?.1[index]
     }
 
-    /// Translate a posted key with a verified selector held from another
-    /// group. This does not make a new AltGr combination reachable here.
+    /// Use the verified action of an earlier press for posted input.
+    /// Subsequent Shift or group changes can rule out a fresh press.
     pub fn held_altgr_symbol(
         &self,
         vk: u16,
@@ -167,7 +171,7 @@ impl KeyboardProfile {
     pub(super) fn project(
         id: u64,
         hint: u16,
-        altgr: bool,
+        altgr_reachable: [bool; 4],
         positions: impl IntoIterator<Item = (u16, Symbols)>,
         fixed_rows: Vec<FixedRow>,
     ) -> Self {
@@ -179,7 +183,7 @@ impl KeyboardProfile {
             for (scan, vk, _) in &mut rows {
                 *vk = virtual_key_for_scan(*scan, hint).expect("printable scan");
             }
-            return Self::with_id(id, hint, altgr, rows, fixed_rows);
+            return Self::with_id(id, hint, altgr_reachable, rows, fixed_rows);
         }
 
         // Claim only unambiguous ASCII letters before using positional VKs.
@@ -229,7 +233,7 @@ impl KeyboardProfile {
                 .next()
                 .expect("one printable VK per supported position");
         }
-        Self::with_id(id, u16::MAX, altgr, rows, fixed_rows)
+        Self::with_id(id, u16::MAX, altgr_reachable, rows, fixed_rows)
     }
 }
 

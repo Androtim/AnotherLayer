@@ -257,7 +257,7 @@ impl Projection {
                 altgr = None;
             }
         }
-        let level_three = altgr.map(|base| {
+        let level_three = altgr.map_or([None; 4], |base| {
             // Lock can select a different action on RAlt or Shift. If the
             // chosen action cannot be verified under Lock, leave it silent.
             [
@@ -268,19 +268,13 @@ impl Projection {
             ]
             .map(|probe| probe.filter(|p| p.both_orders).map(|p| p.mask))
         });
-        // A right Alt held across a group change keeps its original
-        // modifier. Every verified make uses the server probe's group-0
-        // action (see altgr). Sample that mask on the destination group
-        // even if a fresh press there would be ordinary Alt. These slots
-        // are private to posted input while the selector is still held.
-        let held_mask = if altgr.is_none() {
-            code(RIGHT_ALT)
-                .and_then(|alt| self.altgr(map, &query, (0, 0), alt, None))
-                .map(|probe| probe.mask)
-                .filter(|mask| mask & (shift | caps | control) == 0)
-        } else {
-            None
-        };
+        // A held selector keeps its original action across Shift and
+        // group changes. Every verified make uses the server probe's
+        // group-0 action. Keep fresh lookup eligibility separate below.
+        let held_mask = altgr
+            .or_else(|| self.altgr(map, &query, (0, 0), code(RIGHT_ALT)?, None))
+            .map(|probe| probe.mask)
+            .filter(|mask| mask & (shift | caps | control) == 0);
         for index in 0..8 {
             let shifted_state = index & 1 != 0;
             let caps_state = index & 2 != 0;
@@ -294,13 +288,12 @@ impl Projection {
                 } else {
                     0
                 }
+            } else if let Some(mask) = level_three[index - 4] {
+                mask
             } else if let Some(mask) = held_mask {
                 mask | if shifted_state { shift } else { 0 }
             } else {
-                let Some(mask) = level_three.and_then(|masks| masks[index - 4]) else {
-                    continue;
-                };
-                mask
+                continue;
             };
             // SAFETY: a dedicated client state with full masks and a valid
             // group. xkbcommon resolves each key's own effective group/level.
@@ -323,7 +316,7 @@ impl Projection {
         let profile = KeyboardProfile::project(
             self.generation | u64::from(group),
             hint,
-            altgr.is_some(),
+            level_three.map(|mask| mask.is_some()),
             rows.into_iter().map(|(scan, _, symbols)| (scan, symbols)),
             fixed_rows
                 .into_iter()
