@@ -14111,6 +14111,16 @@ impl<'a> Compiler<'a> {
                                     ));
                                 }
                                 let is_cmp = method.starts_with("GatherCmp");
+                                if is_cmp && sk != ScalarTy::Float {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3020",
+                                        format!(
+                                            "`{method}` requires a floating-point texture element type, got `{sk:?}`"
+                                        ),
+                                    ));
+                                }
                                 let comp = if method.ends_with("Green") {
                                     1i32
                                 } else if method.ends_with("Blue") {
@@ -14175,7 +14185,8 @@ impl<'a> Compiler<'a> {
                                 }
                                 let samp_var = self.resolve_sampler_var(&eff_args[0], method)?;
                                 let uv = self.emit_expr(&eff_args[1])?;
-                                let uvc = self.coerce_val(uv, &samp_coord_ty, eff_args[1].span)?;
+                                let uvc =
+                                    self.coerce_image_coord(uv, &samp_coord_ty, eff_args[1].span)?;
                                 let dref_id = if is_cmp {
                                     let dref = self.emit_expr(&eff_args[2])?;
                                     Some(

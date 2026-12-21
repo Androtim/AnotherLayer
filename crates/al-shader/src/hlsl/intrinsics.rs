@@ -6503,6 +6503,13 @@ fn emit_texture_gather(
         method,
         "GatherCmp" | "GatherCmpRed" | "GatherCmpGreen" | "GatherCmpBlue" | "GatherCmpAlpha"
     );
+    if is_cmp && !matches!(elem.scalar_kind(), Some(ScalarTy::Float) | None) {
+        return Err(l.err(
+            span,
+            "X3020",
+            format!("`{res_label}.{method}` requires a floating-point texture element type"),
+        ));
+    }
     let comp = match method {
         "Gather" | "GatherRed" | "GatherCmp" | "GatherCmpRed" => 0u8,
         "GatherGreen" | "GatherCmpGreen" => 1,

@@ -421,6 +421,9 @@ pub const EXEC_MODEL_TESSELLATION_EVALUATION: u32 = 2;
 pub const EXEC_MODEL_GEOMETRY: u32 = 3;
 pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODEL_KERNEL: u32 = 6;
+pub const EXEC_MODEL_TASK_NV: u32 = 5267;
+pub const EXEC_MODEL_MESH_NV: u32 = 5268;
 pub const EXEC_MODEL_RAY_GENERATION_KHR: u32 = 5313;
 pub const EXEC_MODEL_INTERSECTION_KHR: u32 = 5314;
 pub const EXEC_MODEL_ANY_HIT_KHR: u32 = 5315;
@@ -430,17 +433,20 @@ pub const EXEC_MODEL_CALLABLE_KHR: u32 = 5318;
 pub const EXEC_MODEL_TASK_EXT: u32 = 5364;
 pub const EXEC_MODEL_MESH_EXT: u32 = 5365;
 
+const EXEC_MODE_INVOCATIONS: u32 = 0;
 const EXEC_MODE_SPACING_EQUAL: u32 = 1;
 const EXEC_MODE_SPACING_FRACTIONAL_EVEN: u32 = 2;
 const EXEC_MODE_SPACING_FRACTIONAL_ODD: u32 = 3;
 const EXEC_MODE_VERTEX_ORDER_CW: u32 = 4;
 const EXEC_MODE_VERTEX_ORDER_CCW: u32 = 5;
 const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+const EXEC_MODE_ORIGIN_LOWER_LEFT: u32 = 8;
 const EXEC_MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
 const EXEC_MODE_POINT_MODE: u32 = 10;
 const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_DEPTH_GREATER: u32 = 14;
 const EXEC_MODE_DEPTH_LESS: u32 = 15;
+const EXEC_MODE_DEPTH_UNCHANGED: u32 = 16;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
 const EXEC_MODE_TRIANGLES: u32 = 22;
@@ -3264,13 +3270,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_image_query_checks: Vec<(u16, u32, u32, u32, Option<u32>)> = Vec::new();
     struct ImageCoordCheck {
         op: u16,
+        res_ty: Option<u32>,
         img_id: u32,
         coord_id: u32,
         dref_id: Option<u32>,
+        comp_id: Option<u32>,
         is_sample: bool,
         is_proj: bool,
     }
     let mut pending_image_coord_checks: Vec<ImageCoordCheck> = Vec::new();
+    let mut pending_exec_mode_checks: Vec<(bool, Vec<u32>)> = Vec::new();
     let mut descriptor_vars: Vec<(u32, u32)> = Vec::new();
     let mut descriptor_set_vars: BTreeSet<u32> = BTreeSet::new();
     let mut binding_vars: BTreeSet<u32> = BTreeSet::new();
@@ -3348,7 +3357,6 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut execution_model = EXEC_MODEL_GL_COMPUTE;
     let mut has_entry_point = false;
     let mut has_origin_upper_left = false;
-    let mut has_early_fragment_tests = false;
     let mut has_workgroup_size_builtin = false;
     let mut local_size_fns: BTreeSet<u32> = BTreeSet::new();
     let mut entry_points: Vec<(u32, u32)> = Vec::new();
@@ -4742,11 +4750,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_entry_point_checks.push((fn_id, ops[iface_start..].to_vec()));
             }
             OP_EXECUTION_MODE => {
-                if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpExecutionMode requires at least 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_exec_mode_checks.push((false, ops.to_vec()));
+                if ops[1] == EXEC_MODE_ORIGIN_UPPER_LEFT {
                     has_origin_upper_left = true;
-                } else if ops.get(1).copied() == Some(EXEC_MODE_EARLY_FRAGMENT_TESTS) {
-                    has_early_fragment_tests = true;
-                } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_REPLACING) {
+                } else if ops[1] == EXEC_MODE_INVOCATIONS {
+                    if ops.len() < 3 || ops[2] == 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            "OpExecutionMode Invocations requires a positive invocation count operand",
+                        ));
+                    }
+                } else if ops[1] == EXEC_MODE_DEPTH_REPLACING {
                     has_depth_replacing = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DEPTH_GREATER) {
                     has_depth_greater = true;
@@ -4827,7 +4850,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_EXECUTION_MODE_ID => {
-                if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE_ID) {
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpExecutionModeId requires at least 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_exec_mode_checks.push((true, ops.to_vec()));
+                if ops[1] == EXEC_MODE_LOCAL_SIZE_ID {
                     if ops.len() != 5 {
                         return Err(AlError::parse(
                             "shader::spirv",
@@ -5659,9 +5692,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                         pending_image_coord_checks.push(ImageCoordCheck {
                             op,
+                            res_ty: Some(ops[0]),
                             img_id: ops[2],
                             coord_id: ops[3],
                             dref_id: None,
+                            comp_id: None,
                             is_sample: true,
                             is_proj: false,
                         });
@@ -5678,9 +5713,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                         pending_image_coord_checks.push(ImageCoordCheck {
                             op,
+                            res_ty: Some(ops[0]),
                             img_id: ops[2],
                             coord_id: ops[3],
                             dref_id: Some(ops[4]),
+                            comp_id: None,
                             is_sample: true,
                             is_proj: false,
                         });
@@ -5697,11 +5734,55 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                         pending_image_coord_checks.push(ImageCoordCheck {
                             op,
+                            res_ty: Some(ops[0]),
                             img_id: ops[2],
                             coord_id: ops[3],
                             dref_id: None,
+                            comp_id: None,
                             is_sample: true,
                             is_proj: true,
+                        });
+                    }
+                    OP_IMAGE_GATHER => {
+                        if ops.len() < 5 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageGather requires at least 5 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            res_ty: Some(ops[0]),
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: None,
+                            comp_id: Some(ops[4]),
+                            is_sample: true,
+                            is_proj: false,
+                        });
+                    }
+                    OP_IMAGE_DREF_GATHER => {
+                        if ops.len() < 5 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpImageDrefGather requires at least 5 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            res_ty: Some(ops[0]),
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: Some(ops[4]),
+                            comp_id: None,
+                            is_sample: true,
+                            is_proj: false,
                         });
                     }
                     _ => {}
@@ -5807,9 +5888,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 pending_image_coord_checks.push(ImageCoordCheck {
                     op,
+                    res_ty: Some(ops[0]),
                     img_id: ops[2],
                     coord_id: ops[3],
                     dref_id: None,
+                    comp_id: None,
                     is_sample: false,
                     is_proj: false,
                 });
@@ -5826,9 +5909,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 pending_image_coord_checks.push(ImageCoordCheck {
                     op,
+                    res_ty: None,
                     img_id: ops[0],
                     coord_id: ops[1],
                     dref_id: None,
+                    comp_id: None,
                     is_sample: false,
                     is_proj: false,
                 });
@@ -8081,12 +8166,6 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "Fragment OpEntryPoint requires OpExecutionMode OriginUpperLeft",
         ));
     }
-    if has_entry_point && has_early_fragment_tests && execution_model != EXEC_MODEL_FRAGMENT {
-        return Err(AlError::parse(
-            "shader::spirv",
-            "OpExecutionMode EarlyFragmentTests is only valid in Fragment execution model",
-        ));
-    }
     if (uses_geometry_ops || (has_entry_point && execution_model == EXEC_MODEL_GEOMETRY))
         && (!has_geometry_cap || (execution_model == EXEC_MODEL_GEOMETRY && !has_output_vertices))
     {
@@ -9749,6 +9828,91 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
     }
+    let mut entry_point_models: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(ep_model, ep_fn_id) in &entry_points {
+        entry_point_models
+            .entry(ep_fn_id)
+            .or_default()
+            .push(ep_model);
+    }
+    for (is_id, em_ops) in pending_exec_mode_checks {
+        let op_name = if is_id {
+            "OpExecutionModeId"
+        } else {
+            "OpExecutionMode"
+        };
+        let target_fn = em_ops[0];
+        let mode = em_ops[1];
+        let Some(models) = entry_point_models.get(&target_fn) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} target %{target_fn} is not a declared OpEntryPoint function ID"),
+            ));
+        };
+        for &model in models {
+            match mode {
+                EXEC_MODE_LOCAL_SIZE | EXEC_MODE_LOCAL_SIZE_ID
+                    if !matches!(
+                        model,
+                        EXEC_MODEL_GL_COMPUTE
+                            | EXEC_MODEL_KERNEL
+                            | EXEC_MODEL_TASK_EXT
+                            | EXEC_MODEL_MESH_EXT
+                            | EXEC_MODEL_TASK_NV
+                            | EXEC_MODEL_MESH_NV
+                    ) =>
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} LocalSize/LocalSizeId is not valid for ExecutionModel {model} on entry point %{target_fn}"
+                        ),
+                    ));
+                }
+                EXEC_MODE_ORIGIN_UPPER_LEFT
+                | EXEC_MODE_ORIGIN_LOWER_LEFT
+                | EXEC_MODE_EARLY_FRAGMENT_TESTS
+                | EXEC_MODE_DEPTH_REPLACING
+                | EXEC_MODE_DEPTH_GREATER
+                | EXEC_MODE_DEPTH_LESS
+                | EXEC_MODE_DEPTH_UNCHANGED
+                    if model != EXEC_MODEL_FRAGMENT =>
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} mode {mode} is only valid in Fragment execution model (got ExecutionModel {model} on entry point %{target_fn})"
+                        ),
+                    ));
+                }
+                EXEC_MODE_INVOCATIONS if model != EXEC_MODEL_GEOMETRY => {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} Invocations is only valid in Geometry execution model (got ExecutionModel {model} on entry point %{target_fn})"
+                        ),
+                    ));
+                }
+                EXEC_MODE_OUTPUT_VERTICES
+                    if !matches!(
+                        model,
+                        EXEC_MODEL_GEOMETRY
+                            | EXEC_MODEL_TESSELLATION_CONTROL
+                            | EXEC_MODEL_MESH_EXT
+                            | EXEC_MODEL_MESH_NV
+                    ) =>
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} OutputVertices is not valid for ExecutionModel {model} on entry point %{target_fn}"
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     for (ptr_ty, pointee_ty) in pending_type_pointer_checks {
         if !declared_type_ids.contains(&pointee_ty) {
             return Err(AlError::parse(
@@ -10893,9 +11057,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     }
     for ImageCoordCheck {
         op,
+        res_ty,
         img_id,
         coord_id,
         dref_id,
+        comp_id,
         is_sample,
         is_proj,
     } in pending_image_coord_checks
@@ -10908,6 +11074,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD => "OpImageSampleProjImplicitLod",
             OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => "OpImageSampleProjExplicitLod",
             OP_IMAGE_FETCH => "OpImageFetch",
+            OP_IMAGE_GATHER => "OpImageGather",
+            OP_IMAGE_DREF_GATHER => "OpImageDrefGather",
             OP_IMAGE_READ => "OpImageRead",
             OP_IMAGE_WRITE => "OpImageWrite",
             _ => "image op",
@@ -10929,9 +11097,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             };
             underlying
         } else {
+            if sampled_image_types.contains_key(&operand_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} image operand %{img_id} has type OpTypeSampledImage (expected OpTypeImage)"
+                    ),
+                ));
+            }
             operand_ty
         };
-        let Some(&(dim, arrayed, _ms, _sampled, _sampled_ty)) = image_types.get(&img_ty) else {
+        let Some(&(dim, arrayed, _ms, sampled, sampled_ty)) = image_types.get(&img_ty) else {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
@@ -10939,6 +11115,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 ),
             ));
         };
+        if op == OP_IMAGE_FETCH && sampled == 2 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpImageFetch image operand %{img_id} cannot be a storage image (Sampled=2)"
+                ),
+            ));
+        }
+        let is_gather = matches!(op, OP_IMAGE_GATHER | OP_IMAGE_DREF_GATHER);
+        if is_gather && !matches!(dim, 1 | 3 | 4) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} requires OpTypeImage Dim to be 2D, Cube, or Rect (got Dim={dim})"
+                ),
+            ));
+        }
         let base_dim = match dim {
             0 | 5 => 1u32,     // 1D, Buffer
             1 | 4 | 6 => 2u32, // 2D, Rect, SubpassData
@@ -10966,6 +11159,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         let (comp_ty, comp_count) = if let Some(&(ct, len)) = vec_types.get(&coord_ty) {
             (ct, len)
         } else {
+            if is_gather {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} coordinate operand %{coord_id} must be a floating-point vector"
+                    ),
+                ));
+            }
             (coord_ty, 1u32)
         };
         if is_sample {
@@ -11016,6 +11217,35 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "shader::spirv",
                     format!(
                         "{op_name} Dref operand %{dref} type %{dref_ty} must be scalar OpTypeFloat"
+                    ),
+                ));
+            }
+        }
+        if let Some(comp) = comp_id {
+            let Some(&gather_comp_ty) = id_types.get(&comp) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("{op_name} Component operand %{comp} has unknown type"),
+                ));
+            };
+            if !int_types.contains_key(&gather_comp_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} Component operand %{comp} type %{gather_comp_ty} must be scalar OpTypeInt"
+                    ),
+                ));
+            }
+        }
+        if is_gather {
+            let Some(rt) = res_ty else {
+                continue;
+            };
+            if vec_types.get(&rt).copied() != Some((sampled_ty, 4)) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} result type %{rt} must be a 4-component vector of image SampledType %{sampled_ty}"
                     ),
                 ));
             }
