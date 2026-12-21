@@ -83,9 +83,24 @@ fn keyboard_fallback_reports_only_transitions() {
 }
 
 pub(super) type Ptr = *mut c_void;
+#[derive(Clone, Copy)]
 pub(super) struct Library(pub(super) Ptr);
+
+// SAFETY: Once loaded into a process-lifetime `OnceLock`, the shared library handle is
+// immutable and stays resident for the lifetime of the process (never `dlclose`d on drop).
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
+
 impl Library {
     pub(super) fn open(name: &CStr) -> Option<Self> {
+        static XKB_COMMON: std::sync::OnceLock<Option<Library>> = std::sync::OnceLock::new();
+        if name == c"libxkbcommon.so.0" {
+            return *XKB_COMMON.get_or_init(|| Self::open_uncached(name));
+        }
+        Self::open_uncached(name)
+    }
+
+    fn open_uncached(name: &CStr) -> Option<Self> {
         // SAFETY: name is terminated. Resolve eagerly to catch incomplete installations.
         let p = unsafe { dlopen(name.as_ptr().cast(), 2) };
         if p.is_null() {
@@ -95,12 +110,20 @@ impl Library {
         }
     }
 }
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: owned loader reference. No function is called after owner drop.
-        unsafe {
-            dlclose(self.0);
+
+#[test]
+fn xkb_library_handle_is_process_resident_and_reused() {
+    let first = Library::open(c"libxkbcommon.so.0");
+    let second = Library::open(c"libxkbcommon.so.0");
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            assert_eq!(a.0, b.0, "libxkbcommon handle must be reused across opens");
+            let _ = a;
+            let third = Library::open(c"libxkbcommon.so.0").expect("handle stays resident");
+            assert_eq!(third.0, b.0);
         }
+        (None, None) => {}
+        _ => panic!("inconsistent libxkbcommon availability across repeated opens"),
     }
 }
 

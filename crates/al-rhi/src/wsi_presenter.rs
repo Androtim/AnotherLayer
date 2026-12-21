@@ -2803,8 +2803,9 @@ mod os_window {
     type FnXcbChangeProperty =
         unsafe extern "C" fn(*mut c_void, u8, u32, u32, u32, u8, u32, *const c_void) -> u32;
 
+    #[derive(Clone, Copy)]
     struct XcbFns {
-        lib: *mut c_void,
+        _lib: *mut c_void,
         connect: FnXcbConnect,
         disconnect: FnXcbDisconnect,
         connection_has_error: FnXcbConnectionHasError,
@@ -2831,8 +2832,20 @@ mod os_window {
         }
     }
 
+    // SAFETY: Once initialized via `OnceLock`, XCB entry points are immutable function
+    // pointers and the underlying `libxcb.so.1` handle stays resident for the process lifetime
+    // (never `dlclose`d on presenter teardown).
+    unsafe impl Send for XcbFns {}
+    unsafe impl Sync for XcbFns {}
+
+    static XCB_FNS: std::sync::OnceLock<Option<XcbFns>> = std::sync::OnceLock::new();
+
     impl XcbFns {
         fn open() -> Option<Self> {
+            *XCB_FNS.get_or_init(Self::open_uncached)
+        }
+
+        fn open_uncached() -> Option<Self> {
             let lib = unsafe { dlopen(c"libxcb.so.1".as_ptr().cast(), RTLD_LAZY) };
             if lib.is_null() {
                 return None;
@@ -2840,7 +2853,7 @@ mod os_window {
             unsafe {
                 let loaded = (|| -> Option<Self> {
                     Some(Self {
-                        lib,
+                        _lib: lib,
                         connect: dl_sym(lib, c"xcb_connect")?,
                         disconnect: dl_sym(lib, c"xcb_disconnect")?,
                         connection_has_error: dl_sym(lib, c"xcb_connection_has_error")?,
@@ -2862,17 +2875,6 @@ mod os_window {
                     let _ = dlclose(lib);
                 }
                 loaded
-            }
-        }
-    }
-
-    impl Drop for XcbFns {
-        fn drop(&mut self) {
-            if !self.lib.is_null() {
-                unsafe {
-                    let _ = dlclose(self.lib);
-                }
-                self.lib = ptr::null_mut();
             }
         }
     }
@@ -2979,7 +2981,7 @@ mod os_window {
                 should_close: false,
                 input: xkeyboard::Input::new(close_on_escape),
             };
-            win.input.setup(conn, win.fns.lib);
+            win.input.setup(conn, win.fns._lib);
             unsafe {
                 let wm_protocols = win.intern_atom("WM_PROTOCOLS");
                 let wm_delete = win.intern_atom("WM_DELETE_WINDOW");
@@ -3023,7 +3025,7 @@ mod os_window {
                     // SAFETY: every live XCB event includes the 32-byte core wire prefix.
                     let wire = &*ev.cast::<[u8; 32]>();
                     self.input.event(wire);
-                    self.input.notify(wire, self.conn, self.fns.lib);
+                    self.input.notify(wire, self.conn, self.fns._lib);
                     match kind {
                         XCB_CONFIGURE_NOTIFY => {
                             let cfg = &*(ev.cast::<XcbConfigureNotifyEvent>());
@@ -3285,8 +3287,9 @@ mod os_window {
         *mut WlArgument,
     ) -> *mut c_void;
 
+    #[derive(Clone, Copy)]
     struct WaylandFns {
-        lib: *mut c_void,
+        _lib: *mut c_void,
         display_connect: FnWlDisplayConnect,
         display_disconnect: FnWlDisplayDisconnect,
         display_get_fd: FnWlDisplayGetFd,
@@ -3309,8 +3312,20 @@ mod os_window {
         wl_region_interface: *const WlInterface,
     }
 
+    // SAFETY: Once initialized via `OnceLock`, Wayland client entry points and interface
+    // descriptors are immutable process-global pointers and the underlying `libwayland-client.so.0`
+    // handle stays resident for the process lifetime (never `dlclose`d on presenter teardown).
+    unsafe impl Send for WaylandFns {}
+    unsafe impl Sync for WaylandFns {}
+
+    static WAYLAND_FNS: std::sync::OnceLock<Option<WaylandFns>> = std::sync::OnceLock::new();
+
     impl WaylandFns {
         fn open() -> Option<Self> {
+            *WAYLAND_FNS.get_or_init(Self::open_uncached)
+        }
+
+        fn open_uncached() -> Option<Self> {
             let lib = unsafe { dlopen(c"libwayland-client.so.0".as_ptr().cast(), RTLD_LAZY) };
             if lib.is_null() {
                 return None;
@@ -3322,7 +3337,7 @@ mod os_window {
                         (!p.is_null()).then_some(p.cast::<WlInterface>())
                     };
                     Some(Self {
-                        lib,
+                        _lib: lib,
                         display_connect: dl_sym(lib, c"wl_display_connect")?,
                         display_disconnect: dl_sym(lib, c"wl_display_disconnect")?,
                         display_get_fd: dl_sym(lib, c"wl_display_get_fd")?,
@@ -3352,13 +3367,40 @@ mod os_window {
         }
     }
 
-    impl Drop for WaylandFns {
-        fn drop(&mut self) {
-            if !self.lib.is_null() {
-                unsafe {
-                    let _ = dlclose(self.lib);
+    #[test]
+    fn linux_wsi_client_library_handles_are_process_resident_and_reused() {
+        for _ in 0..8 {
+            let xcb_a = XcbFns::open();
+            let xcb_b = XcbFns::open();
+            match (xcb_a, xcb_b) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(a._lib, b._lib, "libxcb.so.1 handle must be reused");
+                    assert_eq!(
+                        a.connect as usize, b.connect as usize,
+                        "xcb_connect function pointer must stay identical"
+                    );
                 }
-                self.lib = ptr::null_mut();
+                (None, None) => {}
+                _ => panic!("inconsistent libxcb.so.1 availability across repeated opens"),
+            }
+
+            let wl_a = WaylandFns::open();
+            let wl_b = WaylandFns::open();
+            match (wl_a, wl_b) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(
+                        a._lib, b._lib,
+                        "libwayland-client.so.0 handle must be reused"
+                    );
+                    assert_eq!(
+                        a.display_connect as usize, b.display_connect as usize,
+                        "wl_display_connect function pointer must stay identical"
+                    );
+                }
+                (None, None) => {}
+                _ => {
+                    panic!("inconsistent libwayland-client.so.0 availability across repeated opens")
+                }
             }
         }
     }

@@ -623,15 +623,25 @@ impl D3d12VkExecutor {
     ///
     /// Returns the number of blobs accepted and merged.
     pub fn merge_vk_pipeline_cache_blobs(&mut self, blobs: &[&[u8]]) -> Result<usize, AlError> {
-        let mut stats = self.lock_cache_stats();
-        import_vk_pipeline_cache_blobs(
+        let mut delta = ExecCacheStats::default();
+        let res = import_vk_pipeline_cache_blobs(
             &self.vk_dev,
             &self.fns,
             self.pipeline_cache,
             &self.pipeline_cache_key,
             blobs,
-            &mut stats,
-        )
+            &mut delta,
+        );
+        if delta.corrupt_evictions > 0 || delta.pipeline_cache_loaded_bytes > 0 {
+            let mut stats = self.lock_cache_stats();
+            stats.corrupt_evictions = stats
+                .corrupt_evictions
+                .saturating_add(delta.corrupt_evictions);
+            stats.pipeline_cache_loaded_bytes = stats
+                .pipeline_cache_loaded_bytes
+                .saturating_add(delta.pipeline_cache_loaded_bytes);
+        }
+        res
     }
 
     /// Compiles raw DXBC (`SM5`) or `DXIL` (`SM6`) bytecode using this adapter's wave target,
