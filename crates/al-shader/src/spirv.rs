@@ -3269,7 +3269,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
     let mut raw_int_consts: Vec<(u32, u32, u64)> = Vec::new();
-    let mut pending_access_chain_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_access_chain_checks: Vec<(u16, u32, u32, u32, Vec<u32>)> = Vec::new();
     struct CompositeCheck {
         op: u16,
         res_ty: u32,
@@ -3863,7 +3863,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
-                pending_access_chain_checks.push((op, ops[1], ops[2], ops[3..].to_vec()));
+                pending_access_chain_checks.push((op, ops[0], ops[1], ops[2], ops[3..].to_vec()));
             }
             OP_COMPOSITE_EXTRACT => {
                 if ops.len() < 3 {
@@ -6260,22 +6260,57 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         };
         int_const_vals.insert(cid, (val, is_neg));
     }
-    for (ac_op, res_id, base_id, indices) in pending_access_chain_checks {
+    for (ac_op, res_ty, res_id, base_id, indices) in pending_access_chain_checks {
         let op_name = if ac_op == OP_IN_BOUNDS_ACCESS_CHAIN {
             "OpInBoundsAccessChain"
         } else {
             "OpAccessChain"
         };
         let Some(&base_ptr_ty) = id_types.get(&base_id) else {
-            continue;
+            if base_id == 0 || base_id >= bound || !defined_ids.contains(&base_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "function body references undefined operand ID %{base_id} (bound={bound})"
+                    ),
+                ));
+            }
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} %{res_id} Base operand %{base_id} has unknown type"),
+            ));
         };
-        let Some(&(_, mut cur_ty)) = pointer_types.get(&base_ptr_ty) else {
-            continue;
+        let Some(&(base_sc, mut cur_ty)) = pointer_types.get(&base_ptr_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} Base operand %{base_id} type %{base_ptr_ty} must be OpTypePointer"
+                ),
+            ));
         };
+        let Some(&(res_sc, res_pointee)) = pointer_types.get(&res_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} %{res_id} Result Type %{res_ty} must be OpTypePointer"),
+            ));
+        };
+        if res_sc != base_sc {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} storage class mismatch: Base %{base_id} has storage class {base_sc}, Result Type %{res_ty} has storage class {res_sc}"
+                ),
+            ));
+        }
         for (idx_pos, &idx_id) in indices.iter().enumerate() {
             if let Some(members) = struct_member_types.get(&cur_ty) {
                 let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) else {
-                    break;
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeStruct %{cur_ty} must be a scalar integer OpConstant"
+                        ),
+                    ));
                 };
                 if is_neg || val >= members.len() as u64 {
                     return Err(AlError::parse(
@@ -6288,6 +6323,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 cur_ty = members[val as usize];
             } else if let Some(&(elem_ty, comp_count)) = vec_types.get(&cur_ty) {
+                let Some(&idx_ty) = id_types.get(&idx_id) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeVector %{cur_ty} has unknown type"
+                        ),
+                    ));
+                };
+                if !int_types.contains_key(&idx_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeVector %{cur_ty} must have scalar OpTypeInt type (got %{idx_ty})"
+                        ),
+                    ));
+                }
                 if let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) {
                     if is_neg || val >= u64::from(comp_count) {
                         return Err(AlError::parse(
@@ -6300,6 +6351,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 cur_ty = elem_ty;
             } else if let Some(&(col_ty, col_count)) = matrix_types.get(&cur_ty) {
+                let Some(&idx_ty) = id_types.get(&idx_id) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeMatrix %{cur_ty} has unknown type"
+                        ),
+                    ));
+                };
+                if !int_types.contains_key(&idx_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeMatrix %{cur_ty} must have scalar OpTypeInt type (got %{idx_ty})"
+                        ),
+                    ));
+                }
                 if let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) {
                     if is_neg || val >= u64::from(col_count) {
                         return Err(AlError::parse(
@@ -6312,6 +6379,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 cur_ty = col_ty;
             } else if let Some(&len_const_id) = array_length_ids.get(&cur_ty) {
+                let Some(&idx_ty) = id_types.get(&idx_id) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeArray %{cur_ty} has unknown type"
+                        ),
+                    ));
+                };
+                if !int_types.contains_key(&idx_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeArray %{cur_ty} must have scalar OpTypeInt type (got %{idx_ty})"
+                        ),
+                    ));
+                }
                 if let (Some(&(val, is_neg)), Some(&(arr_len, len_neg))) = (
                     int_const_vals.get(&idx_id),
                     int_const_vals.get(&len_const_id),
@@ -6325,12 +6408,32 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
-                if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
-                    cur_ty = elem_ty;
-                } else {
-                    break;
-                }
+                let Some(&elem_ty) = array_elem_types.get(&cur_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} OpTypeArray %{cur_ty} has unknown element type"
+                        ),
+                    ));
+                };
+                cur_ty = elem_ty;
             } else if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                let Some(&idx_ty) = id_types.get(&idx_id) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeRuntimeArray %{cur_ty} has unknown type"
+                        ),
+                    ));
+                };
+                if !int_types.contains_key(&idx_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] id %{idx_id} into OpTypeRuntimeArray %{cur_ty} must have scalar OpTypeInt type (got %{idx_ty})"
+                        ),
+                    ));
+                }
                 cur_ty = elem_ty;
             } else {
                 return Err(AlError::parse(
@@ -6340,6 +6443,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ),
                 ));
             }
+        }
+        if cur_ty != res_pointee {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} result pointee type mismatch: walked type is %{cur_ty}, Result Type %{res_ty} points to %{res_pointee}"
+                ),
+            ));
         }
     }
     for CompositeCheck {
@@ -6357,7 +6468,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpCompositeExtract"
         };
         let Some(&comp_ty) = id_types.get(&comp_id) else {
-            continue;
+            if comp_id == 0 || comp_id >= bound || !defined_ids.contains(&comp_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "function body references undefined operand ID %{comp_id} (bound={bound})"
+                    ),
+                ));
+            }
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} %{res_id} Composite operand %{comp_id} has unknown type"),
+            ));
         };
         let mut cur_ty = comp_ty;
         for (idx_pos, &lit_idx) in indices.iter().enumerate() {
@@ -6403,12 +6525,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
-                if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
-                    cur_ty = elem_ty;
-                } else {
-                    break;
-                }
-            } else if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                let Some(&elem_ty) = array_elem_types.get(&cur_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} OpTypeArray %{cur_ty} has unknown element type"
+                        ),
+                    ));
+                };
                 cur_ty = elem_ty;
             } else {
                 return Err(AlError::parse(
@@ -6438,15 +6562,27 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 ));
             }
             if let Some(obj_id) = insert_obj_id {
-                if let Some(&obj_ty) = id_types.get(&obj_id) {
-                    if obj_ty != cur_ty {
+                let Some(&obj_ty) = id_types.get(&obj_id) else {
+                    if obj_id == 0 || obj_id >= bound || !defined_ids.contains(&obj_id) {
                         return Err(AlError::parse(
                             "shader::spirv",
                             format!(
-                                "{op_name} %{res_id} object type mismatch: element type at index path is %{cur_ty}, inserted object %{obj_id} has type %{obj_ty}"
+                                "function body references undefined operand ID %{obj_id} (bound={bound})"
                             ),
                         ));
                     }
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("{op_name} %{res_id} Object operand %{obj_id} has unknown type"),
+                    ));
+                };
+                if obj_ty != cur_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} object type mismatch: element type at index path is %{cur_ty}, inserted object %{obj_id} has type %{obj_ty}"
+                        ),
+                    ));
                 }
             }
         }
