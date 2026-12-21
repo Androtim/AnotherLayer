@@ -7371,8 +7371,8 @@ impl<'a> LowerCtx<'a> {
             let uv = self.load(self.t_v4u32, shadow_ptr);
             let fv = self.bitcast(self.t_v4f32, uv);
             if let Some(info) = self.decls.hs_patch_const_out_regs.get(&reg) {
-                for comp in 0..4usize {
-                    if let Some((is_inner, tf_idx)) = info.tess_factor_comps[comp] {
+                for (comp, slot) in info.tess_factor_comps.into_iter().enumerate() {
+                    if let Some((is_inner, tf_idx)) = slot {
                         let target = if is_inner {
                             self.tess_level_inner_var
                         } else {
