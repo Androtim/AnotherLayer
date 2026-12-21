@@ -274,6 +274,68 @@ fn keyboard_host_layout_and_activation() {
 }
 
 #[test]
+fn keyboard_layout_queries_follow_host_until_activation() {
+    run_keyboard(|env, w| {
+        use al_hle::win64_os_ext::{default_os_ext, godot_user32_batch6};
+
+        let api = &default_os_ext().godot_user32_final_a_m;
+        let scan_addr = hle_target_addr_for_symbol("user32.dll", "VkKeyScanExW").unwrap();
+        let name_addr = hle_target_addr_for_symbol("user32.dll", "GetKeyboardLayoutNameW").unwrap();
+        // SAFETY: These resolved User32 exports have the corresponding Win64 signatures.
+        let scan: unsafe extern "win64" fn(u16, *mut c_void) -> i16 =
+            unsafe { std::mem::transmute(scan_addr) };
+        let name: unsafe extern "win64" fn(*mut u16) -> i32 =
+            unsafe { std::mem::transmute(name_addr) };
+        let check = |hkl, expected: Option<&[u8; 9]>, mapped| {
+            assert_eq!(api.get_keyboard_layout(0) as usize, hkl);
+            let mut klid = [0xAAAA; 9];
+            // SAFETY: The buffer has nine writable UTF-16 units.
+            let status = unsafe { name(klid.as_mut_ptr()) };
+            if let Some(expected) = expected {
+                assert_eq!(status, 1);
+                assert_eq!(klid, expected.map(u16::from));
+            } else {
+                assert_eq!(status, 0);
+                assert_eq!(godot_user32_batch6::thread_last_error(), 1168);
+                assert_eq!(klid, [0xAAAA; 9]);
+            }
+            // SAFETY: A NULL HKL selects the calling guest's active layout.
+            assert_eq!(unsafe { scan('@' as u16, ptr::null_mut()) }, mapped);
+        };
+        let report_layout = |layout| {
+            post_keyboard(
+                env,
+                w,
+                HostKey {
+                    action: Layout,
+                    layout,
+                    ..host(0, 0, None)
+                },
+            );
+        };
+
+        check(0x0409_0409, Some(b"00000409\0"), 0x0132);
+        for unknown in [0, u16::MAX] {
+            report_layout(0x0407);
+            check(0x0407_0407, Some(b"00000407\0"), 0x0651);
+            report_layout(unknown);
+            check(0, None, -1);
+            // SAFETY: The explicit DE HKL is an opaque handle.
+            assert_eq!(unsafe { scan('@' as u16, 0x0407_0407usize as _) }, 0x0651);
+        }
+        report_layout(0x0407);
+        check(0x0407_0407, Some(b"00000407\0"), 0x0651);
+        assert_eq!(
+            api.activate_keyboard_layout(0x040C_040Cusize as _, 0) as usize,
+            0x0407_0407
+        );
+        check(0x040C_040C, Some(b"0000040C\0"), 0x0630);
+        report_layout(0x0409);
+        check(0x040C_040C, Some(b"0000040C\0"), 0x0630);
+    });
+}
+
+#[test]
 fn keyboard_host_reset_discards_accent_and_repeat() {
     run_keyboard(|env, w| {
         let dead = HostKey {

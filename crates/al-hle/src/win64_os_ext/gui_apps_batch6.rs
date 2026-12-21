@@ -362,24 +362,31 @@ b6_abi_fn!(pub hle_unregister_suspend_resume_notification(handle: *mut c_void) -
     }
 });
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayoutnamew
 b6_abi_fn!(pub hle_get_keyboard_layout_name_w(pwsz_klid: *mut u16) -> i32 {
     if !is_valid_mut_ptr(pwsz_klid) {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // US English keyboard layout identifier ("00000409\0"), KL_NAMELENGTH = 9.
-    const EN_US: [u16; KL_NAMELENGTH] = [
-        b'0' as u16,
-        b'0' as u16,
-        b'0' as u16,
-        b'0' as u16,
-        b'0' as u16,
-        b'4' as u16,
-        b'0' as u16,
-        b'9' as u16,
-        0,
-    ];
-    unsafe { ptr::copy_nonoverlapping(EN_US.as_ptr(), pwsz_klid, KL_NAMELENGTH) };
+    let Some(layout) = default_os_ext().godot_user32_final_a_m.standard_layout(0) else {
+        set_last_error(ERROR_NOT_FOUND);
+        return 0;
+    };
+    let mut klid = [0u16; KL_NAMELENGTH];
+    let mut value = layout;
+    for digit in klid[..KL_NAMELENGTH - 1].iter_mut().rev() {
+        *digit = u16::from(b"0123456789ABCDEF"[usize::from(value & 0xF)]);
+        value >>= 4;
+    }
+    // SAFETY: The caller provides nine writable UTF-16 units. Copying bytes
+    // allows an unaligned guest buffer, which cannot overlap the local array.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            klid.as_ptr().cast::<u8>(),
+            pwsz_klid.cast::<u8>(),
+            std::mem::size_of_val(&klid),
+        )
+    };
     1
 });
 
