@@ -133,11 +133,26 @@ pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
 /// `WINHTTP_QUERY_*` header info levels (`winhttp.h`).
 pub const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
 pub const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+pub const WINHTTP_QUERY_ALLOW: u32 = 7;
+pub const WINHTTP_QUERY_DATE: u32 = 9;
+pub const WINHTTP_QUERY_EXPIRES: u32 = 10;
+pub const WINHTTP_QUERY_LAST_MODIFIED: u32 = 11;
 pub const WINHTTP_QUERY_VERSION: u32 = 18;
 pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 pub const WINHTTP_QUERY_STATUS_TEXT: u32 = 20;
 pub const WINHTTP_QUERY_RAW_HEADERS: u32 = 21;
 pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
+pub const WINHTTP_QUERY_CONNECTION: u32 = 23;
+pub const WINHTTP_QUERY_ACCEPT: u32 = 24;
+pub const WINHTTP_QUERY_LOCATION: u32 = 33;
+pub const WINHTTP_QUERY_RETRY_AFTER: u32 = 36;
+pub const WINHTTP_QUERY_SERVER: u32 = 37;
+pub const WINHTTP_QUERY_WWW_AUTHENTICATE: u32 = 40;
+pub const WINHTTP_QUERY_SET_COOKIE: u32 = 43;
+pub const WINHTTP_QUERY_CACHE_CONTROL: u32 = 49;
+pub const WINHTTP_QUERY_ETAG: u32 = 54;
+pub const WINHTTP_QUERY_HOST: u32 = 55;
+pub const WINHTTP_QUERY_TRANSFER_ENCODING: u32 = 63;
 pub const WINHTTP_QUERY_CUSTOM: u32 = 65535;
 pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
@@ -2012,6 +2027,66 @@ impl WinHttpState {
                 raw.push_str("\r\n");
                 (raw, start_idx)
             }
+            WINHTTP_QUERY_ALLOW => match find_header("allow") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_DATE => match find_header("date") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_EXPIRES => match find_header("expires") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_LAST_MODIFIED => match find_header("last-modified") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_CONNECTION => match find_header("connection") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_ACCEPT => match find_header("accept") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_LOCATION => match find_header("location") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_RETRY_AFTER => match find_header("retry-after") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_SERVER => match find_header("server") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_WWW_AUTHENTICATE => match find_header("www-authenticate") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_SET_COOKIE => match find_header("set-cookie") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_CACHE_CONTROL => match find_header("cache-control") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_ETAG => match find_header("etag") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_HOST => match find_header("host") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
+            WINHTTP_QUERY_TRANSFER_ENCODING => match find_header("transfer-encoding") {
+                Some(pair) => pair,
+                None => return fail(ERROR_WINHTTP_HEADER_NOT_FOUND),
+            },
             WINHTTP_QUERY_CUSTOM => {
                 if pwsz_name.is_null() {
                     return fail(ERROR_INVALID_PARAMETER);
@@ -4551,5 +4626,81 @@ mod tests {
         assert_eq!(state.open_handle_count(), 0);
         state.disable_loopback_tls();
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn query_headers_supports_location_and_standard_rest_headers() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf);
+            let resp = concat!(
+                "HTTP/1.1 302 Found\r\n",
+                "Location: /api/next\r\n",
+                "Server: AL-Test/24\r\n",
+                "Cache-Control: no-store\r\n",
+                "ETag: \"abc123\"\r\n",
+                "Set-Cookie: sid=1; HttpOnly\r\n",
+                "Content-Length: 4\r\n",
+                "Connection: close\r\n\r\n",
+                "move"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let state = WinHttpState::new();
+        let session = unsafe { state.open(ptr::null(), 1, ptr::null(), ptr::null(), 0) };
+        let host = utf16_z("127.0.0.1");
+        let conn = unsafe { state.connect(session, host.as_ptr(), port, 0) };
+        let verb = utf16_z("GET");
+        let path = utf16_z("/api/redirect");
+        let req = unsafe {
+            state.open_request(
+                conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(
+            unsafe { state.send_request(req, ptr::null(), 0, ptr::null(), 0, 0, 0) },
+            1
+        );
+        assert_eq!(state.receive_response(req, ptr::null_mut()), 1);
+
+        let query_str = |id: u32| -> String {
+            let mut buf = [0u16; 128];
+            let mut len = (buf.len() * 2) as u32;
+            let ok = unsafe {
+                state.query_headers(
+                    req,
+                    id,
+                    ptr::null(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(ok, 1, "query_headers id={id} failed");
+            let n = len as usize / 2;
+            String::from_utf16_lossy(&buf[..n])
+        };
+
+        assert_eq!(query_str(WINHTTP_QUERY_LOCATION), "/api/next");
+        assert_eq!(query_str(WINHTTP_QUERY_SERVER), "AL-Test/24");
+        assert_eq!(query_str(WINHTTP_QUERY_CACHE_CONTROL), "no-store");
+        assert_eq!(query_str(WINHTTP_QUERY_ETAG), "\"abc123\"");
+        assert_eq!(query_str(WINHTTP_QUERY_SET_COOKIE), "sid=1; HttpOnly");
+        assert_eq!(query_str(WINHTTP_QUERY_CONNECTION), "close");
+
+        assert_eq!(state.close_handle(req), 1);
+        assert_eq!(state.close_handle(conn), 1);
+        assert_eq!(state.close_handle(session), 1);
+        server.join().unwrap();
     }
 }
