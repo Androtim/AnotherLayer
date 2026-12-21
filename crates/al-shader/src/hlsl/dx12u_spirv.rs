@@ -13444,12 +13444,15 @@ impl<'a> Compiler<'a> {
                             return self.load_lvalue(&lv);
                         }
                         "GetDimensions" => {
-                            if args.len() < 2 {
+                            if args.len() != 2 {
                                 return Err(err(
                                     self.source_name,
                                     span,
                                     "X3014",
-                                    "StructuredBuffer.GetDimensions expects (numStructs, stride)",
+                                    format!(
+                                        "StructuredBuffer.GetDimensions expects 2 arguments (numStructs, stride), got {}",
+                                        args.len()
+                                    ),
                                 ));
                             }
                             let arr_len = self.spv.alloc();
@@ -14452,6 +14455,18 @@ impl<'a> Compiler<'a> {
                                         )?;
                                     }
                                 } else {
+                                    if args.len() != sc && args.len() != sc + 2 {
+                                        return Err(err(
+                                            self.source_name,
+                                            span,
+                                            "X3013",
+                                            format!(
+                                                "`Texture.GetDimensions` expects {sc} or {} argument(s), got {}",
+                                                sc + 2,
+                                                args.len()
+                                            ),
+                                        ));
+                                    }
                                     let with_mip = args.len() == sc + 2;
                                     let (base_idx, lvl_opt) = if with_mip {
                                         let mip = self.emit_expr(&args[0])?;
@@ -14590,7 +14605,18 @@ impl<'a> Compiler<'a> {
                             );
                             return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
                         }
-                        if method == "GetDimensions" && args.len() >= cc {
+                        if method == "GetDimensions" {
+                            if args.len() != cc {
+                                return Err(err(
+                                    self.source_name,
+                                    span,
+                                    "X3013",
+                                    format!(
+                                        "`RWTexture.GetDimensions` expects {cc} argument(s), got {}",
+                                        args.len()
+                                    ),
+                                ));
+                            }
                             self.spv.caps.insert(CAP_IMAGE_QUERY);
                             let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                             let st = self.scalar_spv(sk);
@@ -14679,12 +14705,15 @@ impl<'a> Compiler<'a> {
                                 return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, span);
                             }
                             "GetDimensions" => {
-                                if args.is_empty() {
+                                if args.len() != 1 {
                                     return Err(err(
                                         self.source_name,
                                         span,
                                         "X3013",
-                                        "Buffer.GetDimensions expects 1 output argument",
+                                        format!(
+                                            "Buffer.GetDimensions expects 1 output argument, got {}",
+                                            args.len()
+                                        ),
                                     ));
                                 }
                                 self.spv.caps.insert(CAP_IMAGE_QUERY);
@@ -14745,12 +14774,15 @@ impl<'a> Compiler<'a> {
                         };
                         match method {
                             "GetDimensions" => {
-                                if args.is_empty() {
+                                if args.len() != 1 {
                                     return Err(err(
                                         self.source_name,
                                         span,
                                         "X3013",
-                                        "ByteAddressBuffer.GetDimensions expects 1 output argument (dim)",
+                                        format!(
+                                            "ByteAddressBuffer.GetDimensions expects 1 output argument (dim), got {}",
+                                            args.len()
+                                        ),
                                     ));
                                 }
                                 let arr_len = self.spv.alloc();
