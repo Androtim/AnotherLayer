@@ -9072,3 +9072,81 @@ fn entry475_multibyte_utf8_strict_and_latin1_roundtrip() {
         assert_eq!(used_def, 1);
     }
 }
+
+#[test]
+fn entry527_get_file_information_by_handle_returns_stable_file_index() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry527_file_id_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path_a = dir.join("alpha.bin");
+    let path_b = dir.join("beta.bin");
+    fs::write(&path_a, b"zstd identity verification payload").unwrap();
+    fs::write(&path_b, b"distinct file content").unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let open_read = |name: &str| {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            hle_create_file_w(
+                wide.as_ptr(),
+                0x8000_0000, // GENERIC_READ
+                7,           // FILE_SHARE_READ | WRITE | DELETE
+                ptr::null_mut(),
+                3, // OPEN_EXISTING
+                0x80,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    let h_a1 = open_read("alpha.bin");
+    let h_a2 = open_read("alpha.bin");
+    let h_b = open_read("beta.bin");
+    assert_ne!(h_a1, INVALID_HANDLE_VAL);
+    assert_ne!(h_a2, INVALID_HANDLE_VAL);
+    assert_ne!(h_b, INVALID_HANDLE_VAL);
+    assert_ne!(h_a1, h_a2);
+
+    let read_id = |h: *mut c_void| -> (u32, u32, u32) {
+        let mut info = [0u8; 52];
+        let ok = unsafe { hle_get_file_information_by_handle(h, info.as_mut_ptr()) };
+        assert_eq!(ok, 1);
+        let vol = u32::from_le_bytes(info[28..32].try_into().unwrap());
+        let idx_hi = u32::from_le_bytes(info[44..48].try_into().unwrap());
+        let idx_lo = u32::from_le_bytes(info[48..52].try_into().unwrap());
+        (vol, idx_hi, idx_lo)
+    };
+
+    let id_a1 = read_id(h_a1);
+    let id_a2 = read_id(h_a2);
+    let id_b = read_id(h_b);
+
+    assert_eq!(id_a1, id_a2, "same file opened twice must share identity");
+    assert_ne!(id_a1, id_b, "distinct files must have distinct file index");
+
+    unsafe {
+        let _ = hle_close_handle(h_a1);
+        let _ = hle_close_handle(h_a2);
+        let _ = hle_close_handle(h_b);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

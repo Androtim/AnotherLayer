@@ -8866,7 +8866,9 @@ unsafe extern "win64" fn hle_get_file_information_by_handle(
     buf[32..36].copy_from_slice(&((meta.len() >> 32) as u32).to_le_bytes());
     buf[36..40].copy_from_slice(&(meta.len() as u32).to_le_bytes());
     buf[40..44].copy_from_slice(&1u32.to_le_bytes()); // nNumberOfLinks
-    buf[48..52].copy_from_slice(&(h as u32).to_le_bytes());
+    let fid = host_file_id_u64(&meta, h);
+    buf[44..48].copy_from_slice(&((fid >> 32) as u32).to_le_bytes()); // nFileIndexHigh
+    buf[48..52].copy_from_slice(&(fid as u32).to_le_bytes()); // nFileIndexLow
     set_last_error(0);
     1
 }
