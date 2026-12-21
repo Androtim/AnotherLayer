@@ -528,7 +528,7 @@ fn entry540_rule_b_copy_object_and_vector_shuffle_hygiene() {
         let c_f1 = b.alloc();
         let c_v2 = b.alloc();
         let c_v3 = b.alloc();
-        let r_cpy = b.alloc();
+        let r_copy = b.alloc();
         let r_shuf = b.alloc();
 
         push_inst(&mut b.types_consts_globals, OP_TYPE_FLOAT, &[t_f32, 32]);
@@ -569,11 +569,11 @@ fn entry540_rule_b_copy_object_and_vector_shuffle_hygiene() {
             &[t_void, entry_id, 0, t_fn_void],
         );
         push_inst(&mut b.functions, OP_LABEL, &[lbl]);
-        push_inst(&mut b.functions, OP_COPY_OBJECT, &[t_v2f, r_cpy, c_v2]);
+        push_inst(&mut b.functions, OP_COPY_OBJECT, &[t_v2f, r_copy, c_v2]);
         push_inst(
             &mut b.functions,
             OP_VECTOR_SHUFFLE,
-            &[t_v4f, r_shuf, r_cpy, c_v3, 0, 4, 0xFFFF_FFFF, 2],
+            &[t_v4f, r_shuf, r_copy, c_v3, 0, 4, 0xFFFF_FFFF, 2],
         );
         push_inst(&mut b.functions, OP_RETURN, &[]);
         push_inst(&mut b.functions, OP_FUNCTION_END, &[]);
