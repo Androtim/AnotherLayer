@@ -5275,52 +5275,110 @@ impl VulkanDevice {
         wait_sems: &[(VkSemaphore, u64, VkFlags)],
         signal_sems: &[(VkSemaphore, u64)],
     ) -> Result<(), AlError> {
-        let wait_handles: Vec<VkSemaphore> = wait_sems.iter().map(|&(s, _, _)| s).collect();
-        let wait_vals: Vec<u64> = wait_sems.iter().map(|&(_, v, _)| v).collect();
-        let wait_stages: Vec<VkFlags> = wait_sems.iter().map(|&(_, _, st)| st).collect();
-        let sig_handles: Vec<VkSemaphore> = signal_sems.iter().map(|&(s, _)| s).collect();
-        let sig_vals: Vec<u64> = signal_sems.iter().map(|&(_, v)| v).collect();
+        const INLINE_SEMS: usize = 8;
+        let res = if wait_sems.len() <= INLINE_SEMS && signal_sems.len() <= INLINE_SEMS {
+            let mut wait_handles = [VK_NULL_HANDLE; INLINE_SEMS];
+            let mut wait_vals = [0u64; INLINE_SEMS];
+            let mut wait_stages = [0 as VkFlags; INLINE_SEMS];
+            for (i, &(s, v, st)) in wait_sems.iter().enumerate() {
+                wait_handles[i] = s;
+                wait_vals[i] = v;
+                wait_stages[i] = st;
+            }
+            let mut sig_handles = [VK_NULL_HANDLE; INLINE_SEMS];
+            let mut sig_vals = [0u64; INLINE_SEMS];
+            for (i, &(s, v)) in signal_sems.iter().enumerate() {
+                sig_handles[i] = s;
+                sig_vals[i] = v;
+            }
+            let tl_info = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_value_count: wait_sems.len() as u32,
+                p_wait_semaphore_values: if wait_sems.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_vals.as_ptr()
+                },
+                signal_semaphore_value_count: signal_sems.len() as u32,
+                p_signal_semaphore_values: if signal_sems.is_empty() {
+                    ptr::null()
+                } else {
+                    sig_vals.as_ptr()
+                },
+            };
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_info).cast(),
+                wait_semaphore_count: wait_sems.len() as u32,
+                p_wait_semaphores: if wait_sems.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_handles.as_ptr()
+                },
+                p_wait_dst_stage_mask: if wait_sems.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_stages.as_ptr()
+                },
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: signal_sems.len() as u32,
+                p_signal_semaphores: if signal_sems.is_empty() {
+                    ptr::null()
+                } else {
+                    sig_handles.as_ptr()
+                },
+            };
+            unsafe { (self.device_fns.queue_submit)(queue, 1, &submit, VK_NULL_HANDLE) }
+        } else {
+            let wait_handles: Vec<VkSemaphore> = wait_sems.iter().map(|&(s, _, _)| s).collect();
+            let wait_vals: Vec<u64> = wait_sems.iter().map(|&(_, v, _)| v).collect();
+            let wait_stages: Vec<VkFlags> = wait_sems.iter().map(|&(_, _, st)| st).collect();
+            let sig_handles: Vec<VkSemaphore> = signal_sems.iter().map(|&(s, _)| s).collect();
+            let sig_vals: Vec<u64> = signal_sems.iter().map(|&(_, v)| v).collect();
 
-        let tl_info = VkTimelineSemaphoreSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-            p_next: ptr::null(),
-            wait_semaphore_value_count: wait_vals.len() as u32,
-            p_wait_semaphore_values: if wait_vals.is_empty() {
-                ptr::null()
-            } else {
-                wait_vals.as_ptr()
-            },
-            signal_semaphore_value_count: sig_vals.len() as u32,
-            p_signal_semaphore_values: if sig_vals.is_empty() {
-                ptr::null()
-            } else {
-                sig_vals.as_ptr()
-            },
+            let tl_info = VkTimelineSemaphoreSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_value_count: wait_vals.len() as u32,
+                p_wait_semaphore_values: if wait_vals.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_vals.as_ptr()
+                },
+                signal_semaphore_value_count: sig_vals.len() as u32,
+                p_signal_semaphore_values: if sig_vals.is_empty() {
+                    ptr::null()
+                } else {
+                    sig_vals.as_ptr()
+                },
+            };
+            let submit = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: (&raw const tl_info).cast(),
+                wait_semaphore_count: wait_handles.len() as u32,
+                p_wait_semaphores: if wait_handles.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_handles.as_ptr()
+                },
+                p_wait_dst_stage_mask: if wait_stages.is_empty() {
+                    ptr::null()
+                } else {
+                    wait_stages.as_ptr()
+                },
+                command_buffer_count: 1,
+                p_command_buffers: &cmd,
+                signal_semaphore_count: sig_handles.len() as u32,
+                p_signal_semaphores: if sig_handles.is_empty() {
+                    ptr::null()
+                } else {
+                    sig_handles.as_ptr()
+                },
+            };
+            unsafe { (self.device_fns.queue_submit)(queue, 1, &submit, VK_NULL_HANDLE) }
         };
-        let submit = VkSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            p_next: (&raw const tl_info).cast(),
-            wait_semaphore_count: wait_handles.len() as u32,
-            p_wait_semaphores: if wait_handles.is_empty() {
-                ptr::null()
-            } else {
-                wait_handles.as_ptr()
-            },
-            p_wait_dst_stage_mask: if wait_stages.is_empty() {
-                ptr::null()
-            } else {
-                wait_stages.as_ptr()
-            },
-            command_buffer_count: 1,
-            p_command_buffers: &cmd,
-            signal_semaphore_count: sig_handles.len() as u32,
-            p_signal_semaphores: if sig_handles.is_empty() {
-                ptr::null()
-            } else {
-                sig_handles.as_ptr()
-            },
-        };
-        let res = unsafe { (self.device_fns.queue_submit)(queue, 1, &submit, VK_NULL_HANDLE) };
         if res != VK_SUCCESS {
             return Err(AlError::new(
                 ErrorKind::BackendFailure,

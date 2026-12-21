@@ -274,23 +274,27 @@ impl D3d12VkExecutor {
         {
             return;
         }
-        let completed = [
-            self.vk_dev
-                .timeline_semaphore_value(self.exec_tracker_sems[0])
-                .unwrap_or(0),
-            self.vk_dev
-                .timeline_semaphore_value(self.exec_tracker_sems[1])
-                .unwrap_or(0),
-            self.vk_dev
-                .timeline_semaphore_value(self.exec_tracker_sems[2])
-                .unwrap_or(0),
-        ];
+        for slot in 0..3 {
+            if self.exec_tracker_seqs[slot] > self.last_completed_tracker_seqs[slot] {
+                let val = self
+                    .vk_dev
+                    .timeline_semaphore_value(self.exec_tracker_sems[slot])
+                    .unwrap_or(0);
+                if val > self.last_completed_tracker_seqs[slot] {
+                    self.last_completed_tracker_seqs[slot] = val;
+                }
+            }
+        }
+        let completed = self.last_completed_tracker_seqs;
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
-        let mut remaining = Vec::with_capacity(self.pending_submits.len());
         let mut overflow_chunks = Vec::new();
-        for sub in self.pending_submits.drain(..) {
-            if sub.completion_val <= completed[sub.queue_slot] {
+        let mut idx = 0usize;
+        while idx < self.pending_submits.len() {
+            let done = self.pending_submits[idx].completion_val
+                <= completed[self.pending_submits[idx].queue_slot];
+            if done {
+                let sub = self.pending_submits.remove(idx);
                 for sec in sub.secondary_cmds {
                     self.vk_dev.free_cmd_in_pool(sub.pool, sec);
                 }
@@ -337,31 +341,33 @@ impl D3d12VkExecutor {
                     }
                 }
             } else {
-                remaining.push(sub);
+                idx += 1;
             }
         }
-        self.pending_submits = remaining;
         for chunk in overflow_chunks {
             self.destroy_inline_ubo_chunk(chunk);
         }
         let has_deferred = !self.deferred_shared_submits.is_empty();
         if !self.pending_res_destroys.is_empty() {
-            let pending = std::mem::take(&mut self.pending_res_destroys);
-            let mut keep = Vec::with_capacity(pending.len());
-            for entry in pending {
-                let ready = (!entry.blocked_by_deferred || !has_deferred)
-                    && completed[0] >= entry.retire_seqs[0]
-                    && completed[1] >= entry.retire_seqs[1]
-                    && completed[2] >= entry.retire_seqs[2];
+            let mut d_idx = 0usize;
+            while d_idx < self.pending_res_destroys.len() {
+                let entry_ref = &self.pending_res_destroys[d_idx];
+                let ready = (!entry_ref.blocked_by_deferred || !has_deferred)
+                    && completed[0] >= entry_ref.retire_seqs[0]
+                    && completed[1] >= entry_ref.retire_seqs[1]
+                    && completed[2] >= entry_ref.retire_seqs[2];
                 if ready {
+                    let entry = self.pending_res_destroys.swap_remove(d_idx);
                     self.destroy_pending_resource_entry(entry);
                 } else {
-                    keep.push(entry);
+                    d_idx += 1;
                 }
             }
-            self.pending_res_destroys = keep;
         }
         for backing in self.slab_pool.reclaim_completed(completed, has_deferred) {
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.ensure_res_slab_frees += 1;
+            }
             self.free_slab_backing(backing);
         }
         if !self.in_flight_upload_ranges.is_empty() {
@@ -672,25 +678,9 @@ impl D3d12VkExecutor {
     }
 
     fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<u64, AlError> {
+        const INLINE_FENCES: usize = 8;
         let queue_slot = queue_kind_slot(op.queue);
         let (vk_queue, pool, wait_stage) = self.resolve_queue(op.queue);
-        // Deduplicate wait fences by keeping the highest requested value per fence ID.
-        let mut dedup_waits: BTreeMap<u64, u64> = BTreeMap::new();
-        for &(fid, val) in &op.wait_fences {
-            dedup_waits
-                .entry(fid)
-                .and_modify(|v| *v = (*v).max(val))
-                .or_insert(val);
-        }
-        let mut wait_pairs = Vec::with_capacity(dedup_waits.len() + op.extra_wait_sems.len());
-        for (fid, val) in dedup_waits {
-            let &(sem, _) = self.fences.get(&fid).ok_or_else(|| {
-                AlError::invalid_input("rhi::d3d12_vk_exec", format!("unknown wait fence {fid}"))
-            })?;
-            wait_pairs.push((sem, val, wait_stage));
-        }
-        wait_pairs.extend_from_slice(&op.extra_wait_sems);
-
         let tracker_val = self.exec_tracker_seqs[queue_slot] + 1;
         let cleanup_op = |this: &Self, op: DeferredQueueOp| {
             let dfns = this.vk_dev.device_fns();
@@ -728,42 +718,149 @@ impl D3d12VkExecutor {
             }
         };
 
-        // Deduplicate signal fences by keeping the highest requested value per fence ID so
-        // pSignalSemaphores never repeats the same semaphore (VUID-vkQueueSubmit-pSignalSemaphores-03262).
-        let mut dedup_signals: BTreeMap<u64, u64> = BTreeMap::new();
-        for &(fid, val) in &op.signal_fences {
-            dedup_signals
-                .entry(fid)
-                .and_modify(|v| *v = (*v).max(val))
-                .or_insert(val);
-        }
-        let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
-        let mut signaled_user_fences: Vec<(u64, u64)> = Vec::new();
-        for (fid, val) in dedup_signals {
-            let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
-                cleanup_op(self, op);
-                return Err(AlError::invalid_input(
-                    "rhi::d3d12_vk_exec",
-                    format!("unknown signal fence {fid}"),
-                ));
-            };
-            let cur = self
-                .vk_dev
-                .timeline_semaphore_value(sem)
-                .unwrap_or(0)
-                .max(last_submitted);
-            if val > cur {
-                signal_pairs.push((sem, val));
-                signaled_user_fences.push((fid, val));
-            }
-        }
+        let use_inline = op.wait_fences.len() + op.extra_wait_sems.len() <= INLINE_FENCES
+            && op.signal_fences.len() < INLINE_FENCES;
 
-        if let Err(e) =
-            self.vk_dev
-                .submit_queue_timeline(vk_queue, op.cmd, &wait_pairs, &signal_pairs)
-        {
-            cleanup_op(self, op);
-            return Err(e);
+        let mut inline_sig_fences = [(0u64, 0u64); INLINE_FENCES];
+        let mut inline_sig_fence_len = 0usize;
+        let mut heap_sig_fences: Vec<(u64, u64)> = Vec::new();
+
+        if use_inline {
+            let mut dedup_waits = [(0u64, 0u64); INLINE_FENCES];
+            let mut dedup_wait_len = 0usize;
+            for &(fid, val) in &op.wait_fences {
+                if let Some(slot) = dedup_waits[..dedup_wait_len]
+                    .iter_mut()
+                    .find(|(id, _)| *id == fid)
+                {
+                    slot.1 = slot.1.max(val);
+                } else {
+                    dedup_waits[dedup_wait_len] = (fid, val);
+                    dedup_wait_len += 1;
+                }
+            }
+            let mut wait_pairs = [(VK_NULL_HANDLE, 0u64, 0 as VkFlags); INLINE_FENCES];
+            let mut wait_len = 0usize;
+            for &(fid, val) in &dedup_waits[..dedup_wait_len] {
+                let Some(&(sem, _)) = self.fences.get(&fid) else {
+                    cleanup_op(self, op);
+                    return Err(AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        format!("unknown wait fence {fid}"),
+                    ));
+                };
+                wait_pairs[wait_len] = (sem, val, wait_stage);
+                wait_len += 1;
+            }
+            for &extra in &op.extra_wait_sems {
+                wait_pairs[wait_len] = extra;
+                wait_len += 1;
+            }
+
+            let mut dedup_signals = [(0u64, 0u64); INLINE_FENCES];
+            let mut dedup_sig_len = 0usize;
+            for &(fid, val) in &op.signal_fences {
+                if let Some(slot) = dedup_signals[..dedup_sig_len]
+                    .iter_mut()
+                    .find(|(id, _)| *id == fid)
+                {
+                    slot.1 = slot.1.max(val);
+                } else {
+                    dedup_signals[dedup_sig_len] = (fid, val);
+                    dedup_sig_len += 1;
+                }
+            }
+            let mut signal_pairs = [(VK_NULL_HANDLE, 0u64); INLINE_FENCES];
+            signal_pairs[0] = (self.exec_tracker_sems[queue_slot], tracker_val);
+            let mut sig_len = 1usize;
+            for &(fid, val) in &dedup_signals[..dedup_sig_len] {
+                let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
+                    cleanup_op(self, op);
+                    return Err(AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        format!("unknown signal fence {fid}"),
+                    ));
+                };
+                let cur = self
+                    .vk_dev
+                    .timeline_semaphore_value(sem)
+                    .unwrap_or(0)
+                    .max(last_submitted);
+                if val > cur {
+                    signal_pairs[sig_len] = (sem, val);
+                    sig_len += 1;
+                    inline_sig_fences[inline_sig_fence_len] = (fid, val);
+                    inline_sig_fence_len += 1;
+                }
+            }
+
+            if let Err(e) = self.vk_dev.submit_queue_timeline(
+                vk_queue,
+                op.cmd,
+                &wait_pairs[..wait_len],
+                &signal_pairs[..sig_len],
+            ) {
+                cleanup_op(self, op);
+                return Err(e);
+            }
+        } else {
+            // Fallback for >8 wait/signal semaphores: deduplicate with BTreeMap.
+            let mut dedup_waits: BTreeMap<u64, u64> = BTreeMap::new();
+            for &(fid, val) in &op.wait_fences {
+                dedup_waits
+                    .entry(fid)
+                    .and_modify(|v| *v = (*v).max(val))
+                    .or_insert(val);
+            }
+            let mut wait_pairs = Vec::with_capacity(dedup_waits.len() + op.extra_wait_sems.len());
+            for (fid, val) in dedup_waits {
+                let Some(&(sem, _)) = self.fences.get(&fid) else {
+                    cleanup_op(self, op);
+                    return Err(AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        format!("unknown wait fence {fid}"),
+                    ));
+                };
+                wait_pairs.push((sem, val, wait_stage));
+            }
+            wait_pairs.extend_from_slice(&op.extra_wait_sems);
+
+            // Deduplicate signal fences by keeping the highest requested value per fence ID so
+            // pSignalSemaphores never repeats the same semaphore (VUID-vkQueueSubmit-pSignalSemaphores-03262).
+            let mut dedup_signals: BTreeMap<u64, u64> = BTreeMap::new();
+            for &(fid, val) in &op.signal_fences {
+                dedup_signals
+                    .entry(fid)
+                    .and_modify(|v| *v = (*v).max(val))
+                    .or_insert(val);
+            }
+            let mut signal_pairs = vec![(self.exec_tracker_sems[queue_slot], tracker_val)];
+            for (fid, val) in dedup_signals {
+                let Some(&(sem, last_submitted)) = self.fences.get(&fid) else {
+                    cleanup_op(self, op);
+                    return Err(AlError::invalid_input(
+                        "rhi::d3d12_vk_exec",
+                        format!("unknown signal fence {fid}"),
+                    ));
+                };
+                let cur = self
+                    .vk_dev
+                    .timeline_semaphore_value(sem)
+                    .unwrap_or(0)
+                    .max(last_submitted);
+                if val > cur {
+                    signal_pairs.push((sem, val));
+                    heap_sig_fences.push((fid, val));
+                }
+            }
+
+            if let Err(e) =
+                self.vk_dev
+                    .submit_queue_timeline(vk_queue, op.cmd, &wait_pairs, &signal_pairs)
+            {
+                cleanup_op(self, op);
+                return Err(e);
+            }
         }
         self.exec_tracker_seqs[queue_slot] = tracker_val;
         let still_has_deferred = !self.deferred_shared_submits.is_empty();
@@ -777,7 +874,12 @@ impl D3d12VkExecutor {
         }
         self.slab_pool
             .on_deferred_submit(queue_slot, tracker_val, still_has_deferred);
-        for (fid, val) in signaled_user_fences {
+        let signaled_slice: &[(u64, u64)] = if use_inline {
+            &inline_sig_fences[..inline_sig_fence_len]
+        } else {
+            &heap_sig_fences
+        };
+        for &(fid, val) in signaled_slice {
             if let Some(entry) = self.fences.get_mut(&fid) {
                 entry.1 = entry.1.max(val);
             }

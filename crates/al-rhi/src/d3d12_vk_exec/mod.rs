@@ -93,7 +93,7 @@ use ffi::{
 use memory::{
     GpuBufferRes, GpuHeapRes, GpuImageRes, InlineUboChunk, PendingResourceDestroy, SlabBlockKey,
     SlabPool, SparseImageState, VkSlabBacking, COMMITTED_SLAB_BYTES,
-    COMMITTED_SLAB_MAX_ALLOC_BYTES,
+    COMMITTED_SLAB_MAX_ALLOC_BYTES, DEFAULT_SLAB_RECYCLE_CAP,
 };
 use pipelines::{
     CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey,
@@ -130,6 +130,7 @@ pub struct D3d12VkExecutor {
     // VUID-vkQueueSubmit-pSignalSemaphores-03262.
     exec_tracker_sems: [VkSemaphore; 3],
     exec_tracker_seqs: [u64; 3],
+    last_completed_tracker_seqs: [u64; 3],
     pending_submits: Vec<PendingTimelineSubmit>,
     deferred_shared_submits: Vec<DeferredQueueOp>,
     in_flight_upload_ranges: HashMap<u64, Vec<submit::InFlightUploadRange>>,
@@ -314,6 +315,7 @@ impl D3d12VkExecutor {
             transfer_command_pool,
             exec_tracker_sems,
             exec_tracker_seqs: [0; 3],
+            last_completed_tracker_seqs: [0; 3],
             pending_submits: Vec::new(),
             deferred_shared_submits: Vec::new(),
             in_flight_upload_ranges: HashMap::new(),
@@ -325,7 +327,11 @@ impl D3d12VkExecutor {
             placed_fallback_count: 0,
             buffers: BTreeMap::new(),
             images: BTreeMap::new(),
-            slab_pool: SlabPool::new(COMMITTED_SLAB_BYTES, COMMITTED_SLAB_MAX_ALLOC_BYTES),
+            slab_pool: SlabPool::with_recycle_cap(
+                COMMITTED_SLAB_BYTES,
+                COMMITTED_SLAB_MAX_ALLOC_BYTES,
+                DEFAULT_SLAB_RECYCLE_CAP,
+            ),
             pending_res_destroys: Vec::new(),
             res_allocated_bytes: BTreeMap::new(),
             evicted_resources: BTreeSet::new(),
@@ -443,11 +449,43 @@ impl D3d12VkExecutor {
             .clamp(0.0, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP as f64) as usize
     }
 
+    /// Computes a smooth, scale-invariant standby recycled slab cap in
+    /// `[0, DEFAULT_SLAB_RECYCLE_CAP]` from live VRAM budget actuators.
+    #[must_use]
+    pub fn adaptive_slab_recycle_cap(
+        actuators: &crate::BudgetActuators,
+        snapshot: &crate::MemoryBudgetSnapshot,
+    ) -> usize {
+        if snapshot.is_oversubscribed() {
+            return 0;
+        }
+        let hr = f64::from(snapshot.headroom_ratio());
+        let edge0 = 0.05;
+        let edge1 = 0.30;
+        let t = ((hr - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        let headroom_scale = t * t * (3.0 - 2.0 * t);
+        let pressure_scale =
+            (1.0 - f64::from(actuators.idle_pool_retire_aggressiveness)).clamp(0.0, 1.0);
+        let retention = (headroom_scale * pressure_scale).clamp(0.0, 1.0);
+        ((DEFAULT_SLAB_RECYCLE_CAP as f64) * retention)
+            .round()
+            .clamp(0.0, DEFAULT_SLAB_RECYCLE_CAP as f64) as usize
+    }
+
+    /// Returns `(recycled_slab_count, recycled_slab_bytes)` currently held in standby for fast reuse.
+    #[must_use]
+    pub fn recycled_slab_stats(&self) -> (usize, u64) {
+        (
+            self.slab_pool.recycled_slab_count(),
+            self.slab_pool.recycled_slab_bytes(),
+        )
+    }
+
     /// Non-stalling closed-loop memory trim driven by live `VK_EXT_memory_budget` headroom.
     ///
     /// Flushes timeline-fence-completed deferred destructions and reclaimable slabs immediately
-    /// without calling `vkDeviceWaitIdle`, smoothly adjusts `inline_ubo_free_chunk_cap`, and
-    /// releases excess idle inline-UBO / staging chunks back to the OS.
+    /// without calling `vkDeviceWaitIdle`, smoothly adjusts `inline_ubo_free_chunk_cap` and standby
+    /// recycled slab retention, and releases excess idle chunks/slabs back to the OS.
     pub fn trim_pools_under_pressure(
         &mut self,
         actuators: &crate::BudgetActuators,
@@ -456,20 +494,34 @@ impl D3d12VkExecutor {
         let pending_before = self.pending_res_destroys.len();
         let slabs_before = self.slab_pool.active_slab_count();
         let slab_bytes_before = self.slab_pool.resident_slab_bytes();
+        let recycled_before = self.slab_pool.recycled_slab_count();
+        let recycled_bytes_before = self.slab_pool.recycled_slab_bytes();
 
         // Always retire already-completed GPU work first (non-stalling).
         self.retire_completed_submissions();
 
-        let destroyed_pending_resources =
-            pending_before.saturating_sub(self.pending_res_destroys.len());
-        let reclaimed_slab_count = slabs_before.saturating_sub(self.slab_pool.active_slab_count());
-        let reclaimed_slab_bytes =
-            slab_bytes_before.saturating_sub(self.slab_pool.resident_slab_bytes());
-
         if snapshot.is_valid() {
             self.inline_ubo_free_chunk_cap =
                 Self::adaptive_inline_ubo_free_cap(actuators, snapshot);
+            let new_slab_cap = Self::adaptive_slab_recycle_cap(actuators, snapshot);
+            for backing in self.slab_pool.set_recycle_cap_and_trim(new_slab_cap) {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_slab_frees += 1;
+                }
+                self.free_slab_backing(backing);
+            }
         }
+
+        let destroyed_pending_resources =
+            pending_before.saturating_sub(self.pending_res_destroys.len());
+        let reclaimed_slab_count = slabs_before
+            .saturating_sub(self.slab_pool.active_slab_count())
+            .saturating_add(recycled_before.saturating_sub(self.slab_pool.recycled_slab_count()));
+        let reclaimed_slab_bytes = slab_bytes_before
+            .saturating_sub(self.slab_pool.resident_slab_bytes())
+            .saturating_add(
+                recycled_bytes_before.saturating_sub(self.slab_pool.recycled_slab_bytes()),
+            );
 
         let mut trimmed_inline_ubo_chunks = 0usize;
         let mut trimmed_inline_ubo_bytes = 0u64;

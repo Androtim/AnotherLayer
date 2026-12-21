@@ -623,11 +623,21 @@ struct PendingSlabRetire {
     blocked_by_deferred: bool,
 }
 
-/// General fullest-slab-first, best-fit, fence-gated slab suballocator.
+struct RecycledSlab<K, B> {
+    key: K,
+    backing: B,
+    size_bytes: u64,
+}
+
+/// General fullest-slab-first, best-fit, fence-gated slab suballocator with bounded
+/// standby slab recycling to avoid repeated `vkAllocateMemory`/`vkFreeMemory` WDDM churn.
 pub(super) struct SlabPool<K, B> {
     slab_bytes: u64,
     max_alloc_bytes: u64,
     slabs: BTreeMap<u64, SlabBlock<K, B>>,
+    recycled_slabs: Vec<RecycledSlab<K, B>>,
+    max_recycled_slabs: usize,
+    recycled_slab_bytes: u64,
     allocs_by_res: BTreeMap<u64, (u64, u64, u64)>,
     pending_retires: Vec<PendingSlabRetire>,
     next_slab_id: u64,
@@ -636,17 +646,108 @@ pub(super) struct SlabPool<K, B> {
 }
 
 impl<K: Eq + Copy, B> SlabPool<K, B> {
+    #[cfg(test)]
     pub fn new(slab_bytes: u64, max_alloc_bytes: u64) -> Self {
+        Self::with_recycle_cap(slab_bytes, max_alloc_bytes, 0)
+    }
+
+    pub fn with_recycle_cap(
+        slab_bytes: u64,
+        max_alloc_bytes: u64,
+        max_recycled_slabs: usize,
+    ) -> Self {
         Self {
             slab_bytes,
             max_alloc_bytes,
             slabs: BTreeMap::new(),
+            recycled_slabs: Vec::new(),
+            max_recycled_slabs,
+            recycled_slab_bytes: 0,
             allocs_by_res: BTreeMap::new(),
             pending_retires: Vec::new(),
             next_slab_id: 1,
             resident_slab_bytes: 0,
             live_alloc_bytes: 0,
         }
+    }
+
+    pub fn recycled_slab_count(&self) -> usize {
+        self.recycled_slabs.len()
+    }
+
+    pub const fn recycled_slab_bytes(&self) -> u64 {
+        self.recycled_slab_bytes
+    }
+
+    pub fn take_recycled_slab(&mut self, key: K, min_size: u64) -> Option<(B, u64)> {
+        let mut best_idx: Option<(usize, u64)> = None;
+        for (idx, slab) in self.recycled_slabs.iter().enumerate().rev() {
+            if slab.key == key
+                && slab.size_bytes >= min_size
+                && best_idx.map_or(true, |(_, best_sz)| slab.size_bytes < best_sz)
+            {
+                best_idx = Some((idx, slab.size_bytes));
+                if slab.size_bytes == min_size {
+                    break;
+                }
+            }
+        }
+        let (idx, _) = best_idx?;
+        let recycled = self.recycled_slabs.remove(idx);
+        self.recycled_slab_bytes = self.recycled_slab_bytes.saturating_sub(recycled.size_bytes);
+        Some((recycled.backing, recycled.size_bytes))
+    }
+
+    fn park_or_return_empty_slab(
+        &mut self,
+        removed: SlabBlock<K, B>,
+        allow_recycle: bool,
+    ) -> Option<B> {
+        if allow_recycle && self.max_recycled_slabs > 0 {
+            if self.recycled_slabs.len() < self.max_recycled_slabs {
+                self.recycled_slab_bytes =
+                    self.recycled_slab_bytes.saturating_add(removed.size_bytes);
+                self.recycled_slabs.push(RecycledSlab {
+                    key: removed.key,
+                    backing: removed.backing,
+                    size_bytes: removed.size_bytes,
+                });
+                return None;
+            }
+            if !self.recycled_slabs.is_empty() {
+                let evicted = self.recycled_slabs.remove(0);
+                self.recycled_slab_bytes = self
+                    .recycled_slab_bytes
+                    .saturating_sub(evicted.size_bytes)
+                    .saturating_add(removed.size_bytes);
+                self.recycled_slabs.push(RecycledSlab {
+                    key: removed.key,
+                    backing: removed.backing,
+                    size_bytes: removed.size_bytes,
+                });
+                return Some(evicted.backing);
+            }
+        }
+        Some(removed.backing)
+    }
+
+    pub fn set_recycle_cap_and_trim(&mut self, new_cap: usize) -> Vec<B> {
+        self.max_recycled_slabs = new_cap;
+        if self.recycled_slabs.len() <= new_cap {
+            return Vec::new();
+        }
+        let excess_count = self.recycled_slabs.len() - new_cap;
+        let mut freed = Vec::with_capacity(excess_count);
+        for removed in self.recycled_slabs.drain(0..excess_count) {
+            self.recycled_slab_bytes = self.recycled_slab_bytes.saturating_sub(removed.size_bytes);
+            freed.push(removed.backing);
+        }
+        freed
+    }
+
+    pub fn drain_recycled_backings(&mut self) -> Vec<B> {
+        self.recycled_slab_bytes = 0;
+        self.recycled_slabs.drain(..).map(|r| r.backing).collect()
     }
 
     pub const fn slab_bytes(&self) -> u64 {
@@ -743,7 +844,12 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
         (sid, aligned, backing_ref)
     }
 
+    #[cfg(test)]
     pub fn free_immediate(&mut self, res_id: u64) -> Option<B> {
+        self.free_immediate_with_recycle(res_id, true)
+    }
+
+    pub fn free_immediate_with_recycle(&mut self, res_id: u64, allow_recycle: bool) -> Option<B> {
         let (slab_id, off, len) = self.allocs_by_res.remove(&res_id)?;
         self.live_alloc_bytes = self.live_alloc_bytes.saturating_sub(len);
         let mut empty_slab = false;
@@ -756,7 +862,7 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
             if let Some(removed) = self.slabs.remove(&slab_id) {
                 self.resident_slab_bytes =
                     self.resident_slab_bytes.saturating_sub(removed.size_bytes);
-                return Some(removed.backing);
+                return self.park_or_return_empty_slab(removed, allow_recycle);
             }
         }
         None
@@ -790,9 +896,11 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
         if self.pending_retires.is_empty() {
             return Vec::new();
         }
-        let mut remaining = Vec::with_capacity(self.pending_retires.len());
         let mut freed_backings = Vec::new();
-        for p in self.pending_retires.drain(..) {
+        let mut write_idx = 0usize;
+        let len = self.pending_retires.len();
+        for read_idx in 0..len {
+            let p = self.pending_retires[read_idx];
             let ready = (!p.blocked_by_deferred || !has_deferred_submits)
                 && completed[0] >= p.retire_seqs[0]
                 && completed[1] >= p.retire_seqs[1]
@@ -808,14 +916,19 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
                     if let Some(removed) = self.slabs.remove(&p.slab_id) {
                         self.resident_slab_bytes =
                             self.resident_slab_bytes.saturating_sub(removed.size_bytes);
-                        freed_backings.push(removed.backing);
+                        if let Some(backing) = self.park_or_return_empty_slab(removed, true) {
+                            freed_backings.push(backing);
+                        }
                     }
                 }
             } else {
-                remaining.push(p);
+                if write_idx != read_idx {
+                    self.pending_retires[write_idx] = p;
+                }
+                write_idx += 1;
             }
         }
-        self.pending_retires = remaining;
+        self.pending_retires.truncate(write_idx);
         freed_backings
     }
 
@@ -843,8 +956,11 @@ impl<K: Eq + Copy, B> SlabPool<K, B> {
         self.pending_retires.clear();
         self.live_alloc_bytes = 0;
         self.resident_slab_bytes = 0;
+        self.recycled_slab_bytes = 0;
         let slabs = std::mem::take(&mut self.slabs);
-        slabs.into_values().map(|s| s.backing).collect()
+        let mut backings: Vec<B> = slabs.into_values().map(|s| s.backing).collect();
+        backings.extend(self.recycled_slabs.drain(..).map(|r| r.backing));
+        backings
     }
 
     #[cfg(test)]
@@ -1164,6 +1280,7 @@ where
 
 pub(super) const COMMITTED_SLAB_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const COMMITTED_SLAB_MAX_ALLOC_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const DEFAULT_SLAB_RECYCLE_CAP: usize = 6;
 
 const MAX_ENUMERATED_TILES: usize = 1_048_576;
 
@@ -1886,7 +2003,14 @@ impl D3d12VkExecutor {
         let mut freed = 0u64;
         if self.pending_submits.is_empty() && self.deferred_shared_submits.is_empty() {
             for &rid in res_ids {
-                freed = freed.saturating_add(self.release_exec_resource_inner(rid, false));
+                freed =
+                    freed.saturating_add(self.release_exec_resource_inner_ex(rid, false, false));
+            }
+            for backing in self.slab_pool.drain_recycled_backings() {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_slab_frees += 1;
+                }
+                self.free_slab_backing(backing);
             }
         } else {
             for &rid in res_ids {
@@ -1984,14 +2108,12 @@ impl D3d12VkExecutor {
         let align = reqs.alignment.max(1);
         let size = reqs.size.max(1);
         if size <= self.slab_pool.max_alloc_bytes() {
-            if self.slab_pool.pending_retire_count() > 0 || !self.pending_res_destroys.is_empty() {
-                self.retire_completed_submissions();
-            }
             let key = SlabBlockKey {
                 memory_type_index: mem_idx,
                 bda,
                 host_visible,
             };
+            let slab_size = self.slab_pool.slab_bytes().max(size);
             if let Some((slab_id, r_idx, aligned)) =
                 self.slab_pool.find_best_placement(key, size, align)
             {
@@ -2006,13 +2128,102 @@ impl D3d12VkExecutor {
                         0
                     };
                     self.res_allocated_bytes.insert(res_id, size);
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.ensure_res_slab_hits += 1;
+                    }
                     return Ok((mem, aligned, false, mapped_addr));
                 }
             }
-            let slab_size = self.slab_pool.slab_bytes().max(size);
+            if let Some((recycled_backing, recycled_size)) =
+                self.slab_pool.take_recycled_slab(key, slab_size)
+            {
+                let (_, aligned, backing) = self.slab_pool.insert_slab_and_alloc(
+                    res_id,
+                    key,
+                    recycled_backing,
+                    recycled_size,
+                    size,
+                    align,
+                );
+                let mem = backing.memory;
+                let mapped_addr = if backing.mapped_addr != 0 {
+                    backing.mapped_addr + aligned as usize
+                } else {
+                    0
+                };
+                self.res_allocated_bytes.insert(res_id, size);
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_slab_recycles += 1;
+                }
+                return Ok((mem, aligned, false, mapped_addr));
+            }
+            if self.slab_pool.pending_retire_count() > 0 || !self.pending_res_destroys.is_empty() {
+                self.retire_completed_submissions();
+                if let Some((slab_id, r_idx, aligned)) =
+                    self.slab_pool.find_best_placement(key, size, align)
+                {
+                    if let Some(backing) = self
+                        .slab_pool
+                        .alloc_in_existing(res_id, slab_id, r_idx, aligned, size)
+                    {
+                        let mem = backing.memory;
+                        let mapped_addr = if backing.mapped_addr != 0 {
+                            backing.mapped_addr + aligned as usize
+                        } else {
+                            0
+                        };
+                        self.res_allocated_bytes.insert(res_id, size);
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.ensure_res_slab_hits += 1;
+                        }
+                        return Ok((mem, aligned, false, mapped_addr));
+                    }
+                }
+                if let Some((recycled_backing, recycled_size)) =
+                    self.slab_pool.take_recycled_slab(key, slab_size)
+                {
+                    let (_, aligned, backing) = self.slab_pool.insert_slab_and_alloc(
+                        res_id,
+                        key,
+                        recycled_backing,
+                        recycled_size,
+                        size,
+                        align,
+                    );
+                    let mem = backing.memory;
+                    let mapped_addr = if backing.mapped_addr != 0 {
+                        backing.mapped_addr + aligned as usize
+                    } else {
+                        0
+                    };
+                    self.res_allocated_bytes.insert(res_id, size);
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.ensure_res_slab_recycles += 1;
+                    }
+                    return Ok((mem, aligned, false, mapped_addr));
+                }
+            }
             let mut slab_mem: VkDeviceMemory = 0;
-            let alloc_res =
+            let t_alloc = self.profiler.is_some().then(std::time::Instant::now);
+            let mut alloc_res =
                 self.allocate_vk_memory(slab_size, mem_idx, p_next, 0.75, &mut slab_mem);
+            if (alloc_res == VK_ERROR_OUT_OF_DEVICE_MEMORY
+                || alloc_res == VK_ERROR_OUT_OF_HOST_MEMORY)
+                && self.slab_pool.recycled_slab_count() > 0
+            {
+                for backing in self.slab_pool.drain_recycled_backings() {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.ensure_res_slab_frees += 1;
+                    }
+                    self.free_slab_backing(backing);
+                }
+                alloc_res =
+                    self.allocate_vk_memory(slab_size, mem_idx, p_next, 0.75, &mut slab_mem);
+            }
+            if let (Some(t), Some(prof)) = (t_alloc, self.profiler.as_mut()) {
+                prof.counters.cpu_ensure_res_vk_alloc_ns += t.elapsed().as_nanos() as u64;
+                prof.counters.ensure_res_slab_allocs += 1;
+            }
             if alloc_res == VK_SUCCESS {
                 let mut slab_mapped_addr = 0usize;
                 let mut map_ok = true;
@@ -2111,6 +2322,7 @@ impl D3d12VkExecutor {
         // Closed-loop proactive drain guard: if rapid resolution-switch churn leaves large
         // unreleased dedicated memory queued behind older in-flight fences, retire the oldest
         // unblocked submission before piling up another dedicated allocation.
+        let t_drain = self.profiler.is_some().then(std::time::Instant::now);
         let max_drain_iters = self.pending_res_destroys.len();
         for _ in 0..max_drain_iters {
             let pending_bytes = self.pending_dedicated_destroy_bytes();
@@ -2131,21 +2343,45 @@ impl D3d12VkExecutor {
             ) {
                 break;
             }
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.ensure_res_drain_waits += 1;
+            }
             if !self.wait_oldest_pending_destroy_submission()? {
                 break;
             }
         }
+        if let (Some(t), Some(prof)) = (t_drain, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_res_drain_ns += t.elapsed().as_nanos() as u64;
+        }
         let mut memory: VkDeviceMemory = 0;
+        let t_alloc = self.profiler.is_some().then(std::time::Instant::now);
         let mut res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
+        if let (Some(t), Some(prof)) = (t_alloc, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_res_vk_alloc_ns += t.elapsed().as_nanos() as u64;
+            prof.counters.ensure_res_dedicated_allocs += 1;
+        }
         if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY || res == VK_ERROR_OUT_OF_HOST_MEMORY)
             && (!self.pending_res_destroys.is_empty()
                 || !self.pending_submits.is_empty()
-                || self.slab_pool.pending_retire_count() > 0)
+                || self.slab_pool.pending_retire_count() > 0
+                || self.slab_pool.recycled_slab_count() > 0)
         {
-            // Drain in-flight submissions so queued destroys and empty slabs return memory
-            // to the driver, then retry the allocation once.
+            // Drain standby recycled slabs and in-flight submissions so queued destroys and
+            // empty slabs return memory to the driver, then retry the allocation once.
+            for backing in self.slab_pool.drain_recycled_backings() {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_slab_frees += 1;
+                }
+                self.free_slab_backing(backing);
+            }
             let _ = self.wait_all_pending_submissions();
             self.retire_completed_submissions();
+            for backing in self.slab_pool.drain_recycled_backings() {
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_slab_frees += 1;
+                }
+                self.free_slab_backing(backing);
+            }
             res = self.allocate_vk_memory(size, mem_idx, p_next, priority, &mut memory);
         }
         if res != VK_SUCCESS {
@@ -2160,6 +2396,15 @@ impl D3d12VkExecutor {
     }
 
     fn release_exec_resource_inner(&mut self, res_id: u64, drop_sparse_meta: bool) -> u64 {
+        self.release_exec_resource_inner_ex(res_id, drop_sparse_meta, true)
+    }
+
+    fn release_exec_resource_inner_ex(
+        &mut self,
+        res_id: u64,
+        drop_sparse_meta: bool,
+        allow_slab_recycle: bool,
+    ) -> u64 {
         let dev = self.vk_dev.vk_device();
         let mut freed = 0u64;
         if let Some(b) = self.buffers.remove(&res_id) {
@@ -2190,7 +2435,13 @@ impl D3d12VkExecutor {
         if let Some(bytes) = self.res_allocated_bytes.remove(&res_id) {
             freed = freed.saturating_add(bytes);
         }
-        if let Some(empty_backing) = self.slab_pool.free_immediate(res_id) {
+        if let Some(empty_backing) = self
+            .slab_pool
+            .free_immediate_with_recycle(res_id, allow_slab_recycle)
+        {
+            if let Some(prof) = self.profiler.as_mut() {
+                prof.counters.ensure_res_slab_frees += 1;
+            }
             self.free_slab_backing(empty_backing);
         }
         if drop_sparse_meta {
@@ -3025,7 +3276,11 @@ impl D3d12VkExecutor {
         if old_owner.is_some_and(|qf| qf != self.vk_dev.graphics_queue_family()) {
             let _ = self.wait_all_pending_submissions();
         }
+        let t_obj = self.profiler.is_some().then(std::time::Instant::now);
         let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+        if let (Some(t), Some(prof)) = (t_obj, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_res_vk_obj_ns += t.elapsed().as_nanos() as u64;
+        }
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
         let mem_idx = match self.vk_dev.find_memory_type(
@@ -3287,7 +3542,11 @@ impl D3d12VkExecutor {
                 self.placed_fallback_count += 1;
             }
         }
+        let t_obj = self.profiler.is_some().then(std::time::Instant::now);
         let alloc = self.alloc_raw_texture_with_flags(params, 0)?;
+        if let (Some(t), Some(prof)) = (t_obj, self.profiler.as_mut()) {
+            prof.counters.cpu_ensure_res_vk_obj_ns += t.elapsed().as_nanos() as u64;
+        }
         let img = alloc.image;
         let mem_idx = match self.vk_dev.find_memory_type(
             alloc.reqs.memory_type_bits,
@@ -3403,7 +3662,7 @@ impl D3d12VkExecutor {
     }
 
     pub(super) fn ensure_resource(&mut self, spec: &D3d12ExecResourceSpec) -> Result<(), AlError> {
-        if self.evicted_resources.contains(&spec.id) {
+        if !self.evicted_resources.is_empty() && self.evicted_resources.contains(&spec.id) {
             return Ok(());
         }
         match &spec.kind {
@@ -3413,7 +3672,13 @@ impl D3d12VkExecutor {
                 is_readback,
             } => {
                 if self.buffers.contains_key(&spec.id) {
+                    if let Some(prof) = self.profiler.as_mut() {
+                        prof.counters.ensure_res_hits += 1;
+                    }
                     return Ok(());
+                }
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_buf_creates += 1;
                 }
                 let alloc_bytes = (*size_bytes).max(256);
                 let mut host_visible = *is_upload || *is_readback;
@@ -3421,7 +3686,11 @@ impl D3d12VkExecutor {
                 let dev = self.vk_dev.vk_device();
                 if let Some((heap_id, heap_offset)) = spec.placed_heap {
                     if let Some(heap) = self.heaps.get(&heap_id) {
+                        let t_obj = self.profiler.is_some().then(std::time::Instant::now);
                         let (buf, reqs) = self.alloc_raw_buffer(alloc_bytes)?;
+                        if let (Some(t), Some(prof)) = (t_obj, self.profiler.as_mut()) {
+                            prof.counters.cpu_ensure_res_vk_obj_ns += t.elapsed().as_nanos() as u64;
+                        }
                         let compat = (reqs.memory_type_bits & (1u32 << heap.memory_type_index))
                             != 0
                             && (heap_offset % reqs.alignment.max(1) == 0)
@@ -3462,7 +3731,11 @@ impl D3d12VkExecutor {
                         self.placed_fallback_count += 1;
                     }
                 }
+                let t_obj = self.profiler.is_some().then(std::time::Instant::now);
                 let (buf, reqs) = self.alloc_raw_buffer(alloc_bytes)?;
+                if let (Some(t), Some(prof)) = (t_obj, self.profiler.as_mut()) {
+                    prof.counters.cpu_ensure_res_vk_obj_ns += t.elapsed().as_nanos() as u64;
+                }
                 let req_props = if host_visible {
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 } else {
@@ -3582,7 +3855,7 @@ impl D3d12VkExecutor {
                 params.depth_or_array_size = d_eff;
                 params.sample_count = sc;
                 params.mip_levels = mips;
-                if self.uav_image_ids.contains(&spec.id) {
+                if !self.uav_image_ids.is_empty() && self.uav_image_ids.contains(&spec.id) {
                     params.is_uav = true;
                 }
                 let dxgi_format = params.dxgi_format;
@@ -3610,12 +3883,18 @@ impl D3d12VkExecutor {
                         && existing.sample_count == sc
                         && existing.dxgi_format == dxgi_format
                     {
+                        if let Some(prof) = self.profiler.as_mut() {
+                            prof.counters.ensure_res_hits += 1;
+                        }
                         if params.is_uav && !existing.has_storage_usage {
                             return self.promote_image_to_storage_usage(spec.id);
                         }
                         return Ok(());
                     }
                     self.destroy_resource(spec.id);
+                }
+                if let Some(prof) = self.profiler.as_mut() {
+                    prof.counters.ensure_res_img_creates += 1;
                 }
                 self.create_committed_image_resource(spec.id, params, spec.placed_heap)?;
             }
