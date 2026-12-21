@@ -5562,15 +5562,32 @@ fn entry56_depth_bounds_pso_cache_residency_and_reserved_com_work() {
             f_stream_omitted(dev, &sdesc_no_dsv, &IID_IUNKNOWN, &mut omitted_nodsv_pso),
             S_OK
         );
+        // Subobject 17 (SAMPLE_DESC) places DXGI_SAMPLE_DESC at offset 4 on Win64.
+        let mut msaa_stream = [0u8; 16];
+        msaa_stream[0..4].copy_from_slice(&17u32.to_le_bytes()); // SAMPLE_DESC
+        msaa_stream[4..8].copy_from_slice(&4u32.to_le_bytes()); // Count = 4
+        msaa_stream[8..12].copy_from_slice(&0u32.to_le_bytes()); // Quality = 0
+        let sdesc_msaa = D3d12PipelineStateStreamDesc {
+            size_in_bytes: msaa_stream.len(),
+            p_pipeline_state_subobject_stream: msaa_stream.as_ptr() as u64,
+        };
+        let mut msaa_pso = ptr::null_mut();
+        assert_eq!(
+            f_stream_omitted(dev, &sdesc_msaa, &IID_IUNKNOWN, &mut msaa_pso),
+            S_OK
+        );
         {
             let st = bridge.state.lock().unwrap();
             let p_with = st.psos.get(&(*omitted_dsv_pso).id).unwrap();
             assert!(p_with.depth_enable && p_with.depth_write);
             let p_without = st.psos.get(&(*omitted_nodsv_pso).id).unwrap();
             assert!(!p_without.depth_enable && !p_without.depth_write);
+            let p_msaa = st.psos.get(&(*msaa_pso).id).unwrap();
+            assert_eq!(p_msaa.sample_count, 4);
         }
 
         for o in [
+            msaa_pso,
             omitted_nodsv_pso,
             omitted_dsv_pso,
             r2,

@@ -12342,8 +12342,10 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
                 8
             }
             17 => {
-                if off + 16 <= limit {
-                    let sd = ptr::read_unaligned(base.add(off + 8).cast::<DxgiSampleDesc>());
+                // DXGI_SAMPLE_DESC has 4-byte alignment so it starts at offset 4 inside the
+                // alignas(void*) subobject struct (offset 8 was reading `Quality` as `Count`).
+                if off + 12 <= limit {
+                    let sd = ptr::read_unaligned(base.add(off + 4).cast::<DxgiSampleDesc>());
                     pso_sample_count = sd.count.max(1);
                 }
                 16
