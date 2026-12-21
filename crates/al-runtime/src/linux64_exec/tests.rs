@@ -9150,3 +9150,59 @@ fn entry527_get_file_information_by_handle_returns_stable_file_index() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry530_create_io_completion_port_accepts_live_winsock_socket() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry530_iocp_sock_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let port = unsafe { hle_create_io_completion_port(INVALID_HANDLE_VAL, ptr::null_mut(), 0, 1) };
+    assert!(!port.is_null(), "IOCP creation must succeed");
+
+    // Live Winsock socket handle must associate with the IOCP port.
+    env.winsock
+        .wsa_startup(0x0202, &env.recorder)
+        .expect("wsa_startup must succeed");
+    let sock = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_ne!(sock, u64::MAX);
+    let assoc = unsafe {
+        hle_create_io_completion_port(sock as usize as *mut c_void, port, sock as usize, 0)
+    };
+    assert_eq!(
+        assoc, port,
+        "CreateIoCompletionPort must accept live Winsock socket handle"
+    );
+
+    // Bogus non-socket handle must still fail with ERROR_INVALID_HANDLE (6).
+    let bad = unsafe { hle_create_io_completion_port(0xDEAD_BEEFusize as *mut c_void, port, 0, 0) };
+    assert!(bad.is_null());
+    assert_eq!(get_last_error(), ERROR_INVALID_HANDLE);
+
+    let _ = env.winsock.closesocket(sock, &env.recorder);
+    let _ = env.winsock.wsa_cleanup(&env.recorder);
+    unsafe {
+        let _ = hle_close_handle(port);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

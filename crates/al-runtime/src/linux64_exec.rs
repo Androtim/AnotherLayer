@@ -8204,7 +8204,8 @@ unsafe extern "win64" fn hle_create_io_completion_port(
                 .named_pipes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&fh_u64);
+                .contains_key(&fh_u64)
+            || env.winsock.socket_family(fh_u64).is_some();
         if !known {
             set_last_error(ERROR_INVALID_HANDLE);
             return ptr::null_mut();

@@ -3871,6 +3871,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "_ultoa"),
     ("msvcrt.dll", "_ui64toa"),
     ("msvcrt.dll", "_strrev"),
+    ("msvcrt.dll", "_wcsrev"),
+    ("ucrtbase.dll", "_wcsrev"),
     ("msvcrt.dll", "difftime"),
     ("msvcrt.dll", "wcsstr"),
     ("msvcrt.dll", "_wfullpath"),

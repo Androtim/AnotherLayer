@@ -73,6 +73,7 @@ const FILE_STANDARD_INFORMATION: u32 = 5;
 const FILE_ACCESS_INFORMATION: u32 = 8;
 const FILE_POSITION_INFORMATION: u32 = 14;
 const FILE_MODE_INFORMATION: u32 = 16;
+const FILE_ALL_INFORMATION: u32 = 18;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -2709,6 +2710,56 @@ batch4_abi_fn!(pub hle_nt_query_information_file(
             unsafe { *io_status_block = [0, 4] };
             NTSTATUS_SUCCESS
         }
+        FILE_ALL_INFORMATION => {
+            // Fixed header is 100 bytes (Basic 40 + Standard 24 + Internal 8 + Ea 4
+            // + Access 4 + Position 8 + Mode 4 + Alignment 4 + NameLength 4).
+            const ALL_HEADER_LEN: usize = 100;
+            let cap = length as usize;
+            if cap < ALL_HEADER_LEN {
+                // SAFETY: `io_status_block` is writable.
+                unsafe { *io_status_block = [STATUS_INFO_LENGTH_MISMATCH as i64 as u64, 0] };
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let write_len = cap.min(104);
+            // SAFETY: Caller supplies at least `write_len` writable bytes in `file_information`.
+            let buf = unsafe { std::slice::from_raw_parts_mut(file_information, write_len) };
+            buf.fill(0);
+            let attrs = if meta.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            let alloc_sz = meta.size.div_ceil(4096).saturating_mul(4096);
+            let access = if meta.access_mask != 0 {
+                meta.access_mask
+            } else {
+                0x0012_019F
+            };
+            // BasicInformation [0..40]
+            buf[0..8].copy_from_slice(&meta.created_100ns.to_le_bytes());
+            buf[8..16].copy_from_slice(&meta.accessed_100ns.to_le_bytes());
+            buf[16..24].copy_from_slice(&meta.modified_100ns.to_le_bytes());
+            buf[24..32].copy_from_slice(&meta.modified_100ns.to_le_bytes());
+            buf[32..36].copy_from_slice(&attrs.to_le_bytes());
+            // StandardInformation [40..64]
+            buf[40..48].copy_from_slice(&alloc_sz.to_le_bytes());
+            buf[48..56].copy_from_slice(&meta.size.to_le_bytes());
+            buf[56..60].copy_from_slice(&1u32.to_le_bytes());
+            buf[60] = u8::from(meta.delete_on_close);
+            buf[61] = u8::from(meta.is_dir);
+            // InternalInformation [64..72]
+            buf[64..72].copy_from_slice(&h.to_le_bytes());
+            // AccessInformation [76..80]
+            buf[76..80].copy_from_slice(&access.to_le_bytes());
+            // PositionInformation [80..88]
+            buf[80..88].copy_from_slice(&meta.cursor.to_le_bytes());
+            // ModeInformation [88..92]
+            buf[88..92].copy_from_slice(&meta.mode_flags.to_le_bytes());
+            // AlignmentInformation [92..96] = 0, NameInformation.FileNameLength [96..100] = 0
+            // SAFETY: `io_status_block` is writable.
+            unsafe { *io_status_block = [0, ALL_HEADER_LEN as u64] };
+            NTSTATUS_SUCCESS
+        }
         _ => {
             // SAFETY: `io_status_block` is writable.
             unsafe { *io_status_block = [NTSTATUS_NOT_IMPLEMENTED as i64 as u64, 0] };
@@ -3501,6 +3552,42 @@ mod tests {
                 NTSTATUS_SUCCESS
             );
             assert_eq!(u64::from_le_bytes(eof_info), 5000);
+
+            let mut all_info = [0u8; 104];
+            assert_eq!(
+                hle_nt_query_information_file(
+                    test_h as usize as *mut c_void,
+                    &mut iosb,
+                    all_info.as_mut_ptr(),
+                    all_info.len() as u32,
+                    FILE_ALL_INFORMATION,
+                ),
+                NTSTATUS_SUCCESS
+            );
+            assert_eq!(iosb[1], 100);
+            assert_eq!(
+                u64::from_le_bytes(all_info[48..56].try_into().unwrap()),
+                5000
+            );
+            assert_eq!(u32::from_le_bytes(all_info[56..60].try_into().unwrap()), 1);
+            assert_eq!(
+                u64::from_le_bytes(all_info[64..72].try_into().unwrap()),
+                test_h
+            );
+            assert_eq!(
+                u64::from_le_bytes(all_info[80..88].try_into().unwrap()),
+                128
+            );
+            assert_eq!(
+                hle_nt_query_information_file(
+                    test_h as usize as *mut c_void,
+                    &mut iosb,
+                    all_info.as_mut_ptr(),
+                    64,
+                    FILE_ALL_INFORMATION,
+                ),
+                STATUS_INFO_LENGTH_MISMATCH
+            );
 
             assert_eq!(
                 hle_nt_query_information_file(

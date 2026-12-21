@@ -1304,6 +1304,31 @@ gui_abi_fn!(pub hle_strrev(s: *mut u8) -> *mut u8 {
     s
 });
 
+gui_abi_fn!(pub hle_wcsrev(s: *mut u16) -> *mut u16 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(UCRTBASE_DLL, "_wcsrev", HleCallDisposition::Handled);
+    if !is_valid_mut_ptr(s) {
+        return s;
+    }
+    unsafe {
+        let mut len = 0usize;
+        while len < MAX_CSTR_LEN && ptr::read_unaligned(s.add(len)) != 0 {
+            len += 1;
+        }
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo + 1 < hi {
+            hi -= 1;
+            let a = ptr::read_unaligned(s.add(lo));
+            let b = ptr::read_unaligned(s.add(hi));
+            ptr::write_unaligned(s.add(lo), b);
+            ptr::write_unaligned(s.add(hi), a);
+            lo += 1;
+        }
+    }
+    s
+});
+
 gui_abi_fn!(pub hle_difftime(time1: i64, time0: i64) -> f64 {
     let st = &default_os_ext().gui_apps_ext;
     st.record_call(MSVCRT_DLL, "difftime", HleCallDisposition::Handled);
@@ -2560,6 +2585,7 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             | "_ultoa"
             | "_ui64toa"
             | "_strrev"
+            | "_wcsrev"
             | "difftime"
             | "wcsstr"
             | "_wfullpath"
@@ -2690,6 +2716,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (MSVCRT_DLL | UCRTBASE_DLL, "_ultoa") => hle_ultoa as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_ui64toa") => hle_ui64toa as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_strrev") => hle_strrev as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_wcsrev") => hle_wcsrev as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "difftime") => hle_difftime as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "wcsstr") => hle_wcsstr as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wfullpath") => hle_wfullpath as *const () as usize,
@@ -3021,6 +3048,15 @@ mod tests {
             hle_strrev(rev.as_mut_ptr());
             assert_eq!(&rev, b"dcba\0");
 
+            let mut wrev: Vec<u16> = "ab12Z\0".encode_utf16().collect();
+            let wret = hle_wcsrev(wrev.as_mut_ptr());
+            assert_eq!(wret, wrev.as_mut_ptr());
+            assert_eq!(wrev, "Z21ba\0".encode_utf16().collect::<Vec<u16>>());
+            let mut wempty = [0u16];
+            assert_eq!(hle_wcsrev(wempty.as_mut_ptr()), wempty.as_mut_ptr());
+            assert_eq!(wempty, [0u16]);
+            assert!(hle_wcsrev(ptr::null_mut()).is_null());
+
             assert!((hle_difftime(100, 40) - 60.0).abs() < f64::EPSILON);
 
             let hay: Vec<u16> = "alpha beta\0".encode_utf16().collect();
@@ -3172,6 +3208,8 @@ mod tests {
             ("msvcrt.dll", "_ultoa"),
             ("msvcrt.dll", "_ui64toa"),
             ("msvcrt.dll", "_strrev"),
+            ("msvcrt.dll", "_wcsrev"),
+            ("ucrtbase.dll", "_wcsrev"),
             ("msvcrt.dll", "difftime"),
             ("msvcrt.dll", "wcsstr"),
             ("msvcrt.dll", "_wfullpath"),
@@ -3228,7 +3266,7 @@ mod tests {
             ("user32.dll", "GetWindowDC"),
             ("user32.dll", "MapWindowPoints"),
         ];
-        assert_eq!(all.len(), 79);
+        assert_eq!(all.len(), 81);
         for (dll, sym) in all {
             assert_eq!(
                 classify_export(dll, sym),
