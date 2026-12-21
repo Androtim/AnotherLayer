@@ -36,20 +36,20 @@ use crate::enhanced_barriers::{
     VkImageSubresourceRange as Sync2SubresourceRange, VkPipelineStageFlags2,
 };
 use crate::vulkan::{
-    FnWaitSemaphores, VkBuffer, VkClearColorValue, VkClearValue, VkCommandBuffer, VkCommandPool,
-    VkExtent2D, VkFlags, VkImageSubresourceLayers, VkImageSubresourceRange, VkPipeline, VkQueue,
-    VkRect2D, VkRenderingAttachmentInfo, VkRenderingInfo, VkSemaphore, VkSemaphoreWaitInfo,
-    VkViewport, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
-    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    FnWaitSemaphores, VkBuffer, VkClearColorValue, VkClearValue, VkCommandBuffer,
+    VkCommandBufferBeginInfo, VkCommandPool, VkExtent2D, VkFlags, VkImageSubresourceLayers,
+    VkImageSubresourceRange, VkPipeline, VkQueue, VkRect2D, VkRenderingAttachmentInfo,
+    VkRenderingInfo, VkSemaphore, VkSemaphoreWaitInfo, VkViewport, VK_ATTACHMENT_LOAD_OP_CLEAR,
+    VK_ATTACHMENT_STORE_OP_STORE, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TYPE_3D,
     VK_NULL_HANDLE, VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
     VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, VK_SHARING_MODE_CONCURRENT,
     VK_SHARING_MODE_EXCLUSIVE, VK_STENCIL_FACE_FRONT_AND_BACK,
-    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL, VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
-    VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+    VK_STRUCTURE_TYPE_RENDERING_INFO_VAL, VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -94,6 +94,85 @@ pub(super) struct InFlightUploadRange {
     pub end: u64,
     pub queue_slot: usize,
     pub timeline_val: u64,
+}
+
+const FREE_CMD_RECYCLE_CAP: usize = 32;
+
+/// Reusable scratch storage retained across `record_commands` calls to avoid
+/// per-batch heap allocations and frees on the hot recording path.
+#[derive(Default)]
+pub(super) struct RecordCmdScratch {
+    cur_rtvs: Vec<D3d12ExecRenderTarget>,
+    cur_rtv_format_overrides: Vec<Option<u32>>,
+    deferred_occlusion_begins: Vec<(u64, u32, u32)>,
+    active_occlusion_queries: Vec<(u64, u32, u32)>,
+    cur_viewports: Vec<[f32; 6]>,
+    cur_scissors: Vec<[i32; 4]>,
+    cur_vbs: BTreeMap<u32, (u64, u64, u32)>,
+    clear_staging_cache: BTreeMap<(u64, [u32; 4], u32), VkBuffer>,
+    last_vps: Vec<[u32; 6]>,
+    last_scs: Vec<[i32; 4]>,
+    vk_vps_scratch: Vec<VkViewport>,
+    vk_scs_scratch: Vec<VkRect2D>,
+    vp_keys_scratch: Vec<[u32; 6]>,
+    sc_keys_scratch: Vec<[i32; 4]>,
+    desc_scratch: DescriptorWriteScratch,
+    dset_cache: BatchDsetCache,
+    last_bound_vbs: BTreeMap<u32, (VkBuffer, u64)>,
+    pending_rtv_clears: BTreeMap<ClearSubresourceKey, [f32; 4]>,
+    pending_dsv_clears: BTreeMap<ClearSubresourceKey, PendingDsvClear>,
+    pending_discards: BTreeSet<ClearSubresourceKey>,
+    srv_ids_scratch: Vec<u64>,
+    uav_ids_scratch: Vec<u64>,
+    srv_only_scratch: Vec<u64>,
+    buf_hazards_scratch: Vec<(u64, bool)>,
+    rt_formats_scratch: Vec<u32>,
+    rt_infos_scratch: Vec<VkRenderingAttachmentInfo>,
+    stride_scratch: Vec<(u32, u32)>,
+    hoisted_barrier_cmds: HashSet<usize>,
+    barrier_batch_scratch: TranslatedBarrierBatch,
+    barrier_sub_batch_scratch: TranslatedBarrierBatch,
+    pre_pass_hoist_scratch: PrePassHoist,
+    hoist_rt_ids_scratch: HashSet<u64>,
+    hoist_touched_ids_scratch: HashSet<u64>,
+}
+
+impl RecordCmdScratch {
+    fn clear(&mut self) {
+        self.cur_rtvs.clear();
+        self.cur_rtv_format_overrides.clear();
+        self.deferred_occlusion_begins.clear();
+        self.active_occlusion_queries.clear();
+        self.cur_viewports.clear();
+        self.cur_scissors.clear();
+        self.cur_vbs.clear();
+        self.clear_staging_cache.clear();
+        self.last_vps.clear();
+        self.last_scs.clear();
+        self.vk_vps_scratch.clear();
+        self.vk_scs_scratch.clear();
+        self.vp_keys_scratch.clear();
+        self.sc_keys_scratch.clear();
+        self.desc_scratch.clear();
+        self.dset_cache.clear();
+        self.last_bound_vbs.clear();
+        self.pending_rtv_clears.clear();
+        self.pending_dsv_clears.clear();
+        self.pending_discards.clear();
+        self.srv_ids_scratch.clear();
+        self.uav_ids_scratch.clear();
+        self.srv_only_scratch.clear();
+        self.buf_hazards_scratch.clear();
+        self.rt_formats_scratch.clear();
+        self.rt_infos_scratch.clear();
+        self.stride_scratch.clear();
+        self.hoisted_barrier_cmds.clear();
+        self.barrier_batch_scratch.clear();
+        self.barrier_sub_batch_scratch.clear();
+        self.pre_pass_hoist_scratch.clear();
+        self.hoist_rt_ids_scratch.clear();
+        self.hoist_touched_ids_scratch.clear();
+    }
 }
 
 pub(super) struct PendingTimelineSubmit {
@@ -266,6 +345,56 @@ impl D3d12VkExecutor {
         self.sharing_mode_params()
     }
 
+    pub(super) fn acquire_primary_cmd(
+        &mut self,
+        queue_slot: usize,
+        pool: VkCommandPool,
+    ) -> Result<VkCommandBuffer, AlError> {
+        if queue_slot < 3 && self.free_cmds[queue_slot].0 == pool {
+            if let Some(cmd) = self.free_cmds[queue_slot].1.pop() {
+                let begin_info = VkCommandBufferBeginInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                    p_next: ptr::null(),
+                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                    p_inheritance_info: ptr::null(),
+                };
+                // All executor command pools use VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                // so vkBeginCommandBuffer implicitly resets the recycled primary command buffer.
+                let res =
+                    unsafe { (self.vk_dev.device_fns().begin_command_buffer)(cmd, &begin_info) };
+                if res == VK_SUCCESS {
+                    return Ok(cmd);
+                }
+                self.vk_dev.free_cmd_in_pool(pool, cmd);
+                return Err(AlError::new(
+                    ErrorKind::BackendFailure,
+                    "rhi::d3d12_vk_exec",
+                    format!("vkBeginCommandBuffer(recycled) failed: {res}"),
+                ));
+            }
+        }
+        self.vk_dev.alloc_and_begin_cmd_in_pool(pool)
+    }
+
+    pub(super) fn recycle_or_free_primary_cmd(
+        &mut self,
+        queue_slot: usize,
+        pool: VkCommandPool,
+        cmd: VkCommandBuffer,
+    ) {
+        if queue_slot < 3 && pool != 0 {
+            let slot = &mut self.free_cmds[queue_slot];
+            if slot.0 == 0 {
+                slot.0 = pool;
+            }
+            if slot.0 == pool && slot.1.len() < FREE_CMD_RECYCLE_CAP {
+                slot.1.push(cmd);
+                return;
+            }
+        }
+        self.vk_dev.free_cmd_in_pool(pool, cmd);
+    }
+
     pub(super) fn retire_completed_submissions(&mut self) {
         if self.pending_submits.is_empty()
             && self.pending_res_destroys.is_empty()
@@ -298,7 +427,19 @@ impl D3d12VkExecutor {
                 for sec in sub.secondary_cmds {
                     self.vk_dev.free_cmd_in_pool(sub.pool, sec);
                 }
-                self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                if sub.queue_slot < 3 && sub.pool != 0 {
+                    let slot = &mut self.free_cmds[sub.queue_slot];
+                    if slot.0 == 0 {
+                        slot.0 = sub.pool;
+                    }
+                    if slot.0 == sub.pool && slot.1.len() < FREE_CMD_RECYCLE_CAP {
+                        slot.1.push(sub.cmd);
+                    } else {
+                        self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                    }
+                } else {
+                    self.vk_dev.free_cmd_in_pool(sub.pool, sub.cmd);
+                }
                 if sub.desc_pool != VK_NULL_HANDLE {
                     unsafe {
                         (self.fns.destroy_descriptor_pool)(dev, sub.desc_pool, ptr::null());
@@ -969,7 +1110,8 @@ impl D3d12VkExecutor {
             }
         }
 
-        let cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
+        let queue_slot = queue_kind_slot(queue);
+        let cmd = self.acquire_primary_cmd(queue_slot, pool)?;
         let res = unsafe { (self.vk_dev.device_fns().end_command_buffer)(cmd) };
         if res != VK_SUCCESS {
             self.vk_dev.free_cmd_in_pool(pool, cmd);
@@ -1017,7 +1159,7 @@ impl D3d12VkExecutor {
             let prev_slot = queue_kind_slot(prev_kind);
             let (prev_vk_queue, prev_pool, _) = self.resolve_queue(prev_kind);
             let (_, prev_caps) = self.enhanced_barrier_queue_and_caps(prev_kind);
-            let rel_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(prev_pool)?;
+            let rel_cmd = self.acquire_primary_cmd(prev_slot, prev_pool)?;
             let mut rel_batch = TranslatedBarrierBatch::default();
             for q in items {
                 let (src_stage, src_access) =
@@ -1107,7 +1249,8 @@ impl D3d12VkExecutor {
             }
         }
 
-        let vk_cmd = self.vk_dev.alloc_and_begin_cmd_in_pool(pool)?;
+        let queue_slot = queue_kind_slot(queue_kind);
+        let vk_cmd = self.acquire_primary_cmd(queue_slot, pool)?;
         let prof_on = self.profiler.is_some();
         let mut prof_rec = if prof_on {
             let ts_bits = self.queue_timestamp_valid_bits(queue_kind);
@@ -1148,7 +1291,7 @@ impl D3d12VkExecutor {
                     for sec in secondary_cmds {
                         self.vk_dev.free_cmd_in_pool(pool, sec);
                     }
-                    self.vk_dev.free_cmd_in_pool(pool, vk_cmd);
+                    self.recycle_or_free_primary_cmd(queue_slot, pool, vk_cmd);
                     return Err(e);
                 }
             };
@@ -1841,6 +1984,35 @@ impl D3d12VkExecutor {
         secondary_cmds: &mut Vec<VkCommandBuffer>,
         prof_rec: &mut Option<ProfBatchRecorder>,
     ) -> Result<RecordedBatchSummary, AlError> {
+        let mut sc = std::mem::take(&mut self.record_scratch);
+        sc.clear();
+        let res = self.record_commands_inner(
+            vk_cmd,
+            queue_kind,
+            cmd_pool,
+            batch_pool,
+            commands,
+            secondary_cmds,
+            prof_rec,
+            &mut sc,
+        );
+        sc.clear();
+        self.record_scratch = sc;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_commands_inner(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        cmd_pool: VkCommandPool,
+        batch_pool: &mut super::descriptors::BatchDescPoolState,
+        commands: &[D3d12ExecCommand],
+        secondary_cmds: &mut Vec<VkCommandBuffer>,
+        prof_rec: &mut Option<ProfBatchRecorder>,
+        sc: &mut RecordCmdScratch,
+    ) -> Result<RecordedBatchSummary, AlError> {
         let prof_on = self.profiler.is_some();
         let mut vk_barriers = 0usize;
         let mut draw_calls = 0usize;
@@ -1853,16 +2025,16 @@ impl D3d12VkExecutor {
         let mut pending_query_resolves = Vec::new();
         let mut wrote_gpu_work = false;
 
-        let mut cur_rtvs: Vec<D3d12ExecRenderTarget> = Vec::new();
-        let mut cur_rtv_format_overrides: Vec<Option<u32>> = Vec::new();
+        let mut cur_rtvs = std::mem::take(&mut sc.cur_rtvs);
+        let mut cur_rtv_format_overrides = std::mem::take(&mut sc.cur_rtv_format_overrides);
         let mut cur_dsv: Option<D3d12ExecRenderTarget> = None;
         let mut in_render_pass = false;
         let mut cur_pass_view_mask: u32 = 0;
-        let mut deferred_occlusion_begins: Vec<(u64, u32, u32)> = Vec::new();
-        let mut active_occlusion_queries: Vec<(u64, u32, u32)> = Vec::new();
+        let mut deferred_occlusion_begins = std::mem::take(&mut sc.deferred_occlusion_begins);
+        let mut active_occlusion_queries = std::mem::take(&mut sc.active_occlusion_queries);
         let mut cur_predication: Option<(u64, u64, u32)> = None;
-        let mut cur_viewports: Vec<[f32; 6]> = Vec::new();
-        let mut cur_scissors: Vec<[i32; 4]> = Vec::new();
+        let mut cur_viewports = std::mem::take(&mut sc.cur_viewports);
+        let mut cur_scissors = std::mem::take(&mut sc.cur_scissors);
         let mut cur_shading_rate: (u32, u32, [u32; 2]) = (1, 1, [0, 0]);
         let mut cur_shading_rate_image: Option<u64> = None;
         let mut cur_depth_bounds: (f32, f32) = (0.0, 1.0);
@@ -1871,21 +2043,21 @@ impl D3d12VkExecutor {
         let mut cur_stencil_ref: u32 = 0;
         let mut cur_blend_factor: [f32; 4] = [1.0; 4];
         let mut cur_topology: u32 = 4; // TRIANGLELIST
-        let mut cur_vbs: BTreeMap<u32, (u64, u64, u32)> = BTreeMap::new();
+        let mut cur_vbs = std::mem::take(&mut sc.cur_vbs);
         let mut cur_ib: Option<(u64, u64, u32)> = None;
-        let mut clear_staging_cache: BTreeMap<(u64, [u32; 4], u32), VkBuffer> = BTreeMap::new();
+        let mut clear_staging_cache = std::mem::take(&mut sc.clear_staging_cache);
         let (eb_queue, eb_caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
         let mut enhanced_translator =
             crate::enhanced_barriers::EnhancedBarrierTranslator::new(eb_queue, eb_caps);
 
         let mut last_gfx_pipe: VkPipeline = VK_NULL_HANDLE;
         let mut last_cmp_pipe: VkPipeline = VK_NULL_HANDLE;
-        let mut last_vps: Vec<[u32; 6]> = Vec::with_capacity(16);
-        let mut last_scs: Vec<[i32; 4]> = Vec::with_capacity(16);
-        let mut vk_vps_scratch: Vec<VkViewport> = Vec::with_capacity(16);
-        let mut vk_scs_scratch: Vec<VkRect2D> = Vec::with_capacity(16);
-        let mut vp_keys_scratch: Vec<[u32; 6]> = Vec::with_capacity(16);
-        let mut sc_keys_scratch: Vec<[i32; 4]> = Vec::with_capacity(16);
+        let mut last_vps = std::mem::take(&mut sc.last_vps);
+        let mut last_scs = std::mem::take(&mut sc.last_scs);
+        let mut vk_vps_scratch = std::mem::take(&mut sc.vk_vps_scratch);
+        let mut vk_scs_scratch = std::mem::take(&mut sc.vk_scs_scratch);
+        let mut vp_keys_scratch = std::mem::take(&mut sc.vp_keys_scratch);
+        let mut sc_keys_scratch = std::mem::take(&mut sc.sc_keys_scratch);
         let max_active_viewports: usize = if self.vk_dev.supports_multi_viewport() {
             (self.vk_dev.max_viewports() as usize).clamp(1, 16)
         } else {
@@ -1909,29 +2081,28 @@ impl D3d12VkExecutor {
             crate::vulkan::VkPipelineLayout,
             &[D3d12ExecBoundSlot],
         )> = None;
-        let mut desc_scratch = DescriptorWriteScratch::default();
-        let mut dset_cache = BatchDsetCache::default();
-        let mut last_bound_vbs: BTreeMap<u32, (VkBuffer, u64)> = BTreeMap::new();
+        let mut desc_scratch = std::mem::take(&mut sc.desc_scratch);
+        let mut dset_cache = std::mem::take(&mut sc.dset_cache);
+        let mut last_bound_vbs = std::mem::take(&mut sc.last_bound_vbs);
         let mut last_bound_ib: Option<(VkBuffer, u64, u32)> = None;
 
         let mut pending_qfots: Vec<PendingImageQfot> = Vec::new();
-        let mut pending_rtv_clears: BTreeMap<ClearSubresourceKey, [f32; 4]> = BTreeMap::new();
-        let mut pending_dsv_clears: BTreeMap<ClearSubresourceKey, PendingDsvClear> =
-            BTreeMap::new();
-        let mut pending_discards: BTreeSet<ClearSubresourceKey> = BTreeSet::new();
-        let mut srv_ids_scratch: Vec<u64> = Vec::with_capacity(16);
-        let mut uav_ids_scratch: Vec<u64> = Vec::with_capacity(8);
-        let mut srv_only_scratch: Vec<u64> = Vec::with_capacity(16);
-        let mut buf_hazards_scratch: Vec<(u64, bool)> = Vec::with_capacity(16);
-        let mut rt_formats_scratch: Vec<u32> = Vec::with_capacity(8);
-        let mut rt_infos_scratch: Vec<VkRenderingAttachmentInfo> = Vec::with_capacity(8);
-        let mut stride_scratch: Vec<(u32, u32)> = Vec::with_capacity(8);
-        let mut hoisted_barrier_cmds: HashSet<usize> = HashSet::new();
-        let mut barrier_batch_scratch = TranslatedBarrierBatch::default();
-        let mut barrier_sub_batch_scratch = TranslatedBarrierBatch::default();
-        let mut pre_pass_hoist_scratch = PrePassHoist::default();
-        let mut hoist_rt_ids_scratch: HashSet<u64> = HashSet::with_capacity(8);
-        let mut hoist_touched_ids_scratch: HashSet<u64> = HashSet::with_capacity(32);
+        let mut pending_rtv_clears = std::mem::take(&mut sc.pending_rtv_clears);
+        let mut pending_dsv_clears = std::mem::take(&mut sc.pending_dsv_clears);
+        let mut pending_discards = std::mem::take(&mut sc.pending_discards);
+        let mut srv_ids_scratch = std::mem::take(&mut sc.srv_ids_scratch);
+        let mut uav_ids_scratch = std::mem::take(&mut sc.uav_ids_scratch);
+        let mut srv_only_scratch = std::mem::take(&mut sc.srv_only_scratch);
+        let mut buf_hazards_scratch = std::mem::take(&mut sc.buf_hazards_scratch);
+        let mut rt_formats_scratch = std::mem::take(&mut sc.rt_formats_scratch);
+        let mut rt_infos_scratch = std::mem::take(&mut sc.rt_infos_scratch);
+        let mut stride_scratch = std::mem::take(&mut sc.stride_scratch);
+        let mut hoisted_barrier_cmds = std::mem::take(&mut sc.hoisted_barrier_cmds);
+        let mut barrier_batch_scratch = std::mem::take(&mut sc.barrier_batch_scratch);
+        let mut barrier_sub_batch_scratch = std::mem::take(&mut sc.barrier_sub_batch_scratch);
+        let mut pre_pass_hoist_scratch = std::mem::take(&mut sc.pre_pass_hoist_scratch);
+        let mut hoist_rt_ids_scratch = std::mem::take(&mut sc.hoist_rt_ids_scratch);
+        let mut hoist_touched_ids_scratch = std::mem::take(&mut sc.hoist_touched_ids_scratch);
 
         let cur_qf = self.resolve_queue_family(queue_kind);
         let mut cmd_idx = 0usize;
@@ -5873,16 +6044,22 @@ impl D3d12VkExecutor {
                         | D3d12ExecCommand::DrawIndexedIndirect { .. } => cur_ib.map(|(_, _, f)| f),
                         _ => None,
                     };
-                    let (pipe, pipe_layout, set_layout, binding_defs, uses_push_descriptor) = self
-                        .get_or_create_graphics_pipeline_sorted(
-                            *pso_id,
-                            &stride_scratch,
-                            cur_topology,
-                            &rt_formats_scratch,
-                            depth_format,
-                            att_sample_count.max(1),
-                            cur_ib_fmt,
-                        )?;
+                    let (
+                        pipe,
+                        pipe_layout,
+                        set_layout,
+                        binding_defs,
+                        uses_push_descriptor,
+                        pso_meta,
+                    ) = self.get_or_create_graphics_pipeline_sorted(
+                        *pso_id,
+                        &stride_scratch,
+                        cur_topology,
+                        &rt_formats_scratch,
+                        depth_format,
+                        att_sample_count.max(1),
+                        cur_ib_fmt,
+                    )?;
                     if let (Some(t), Some(prof)) = (t_pso0, self.profiler.as_mut()) {
                         prof.counters.cpu_pso_lookup_ns += t.elapsed().as_nanos() as u64;
                     }
@@ -5968,39 +6145,30 @@ impl D3d12VkExecutor {
                                 pipe_layout,
                                 bindings,
                             );
-                        let (
-                            pso_db,
-                            pso_slope_db,
-                            pso_uses_depth_bounds,
-                            gfx_storage_kinds,
-                            gfx_binding_counts,
-                        ) = match self.gfx_pso_data.get(pso_id) {
-                            Some(d) => {
-                                let kinds = if !desc_hit
-                                    && !binding_defs.is_empty()
-                                    && !d.layout.storage_image_kinds.is_empty()
-                                {
-                                    Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
-                                } else {
-                                    None
-                                };
-                                let counts = if !desc_hit
-                                    && !binding_defs.is_empty()
-                                    && !d.layout.binding_counts.is_empty()
-                                {
-                                    Some(std::sync::Arc::clone(&d.layout.binding_counts))
-                                } else {
-                                    None
-                                };
-                                (
-                                    d.spec.depth_bias as f32,
-                                    d.spec.slope_scaled_depth_bias,
-                                    d.spec.depth_bounds_test_enable,
-                                    kinds,
-                                    counts,
-                                )
+                        let pso_db = pso_meta.depth_bias;
+                        let pso_slope_db = pso_meta.slope_scaled_depth_bias;
+                        let pso_uses_depth_bounds = pso_meta.depth_bounds_test_enable;
+                        let need_extra_layout = !desc_hit
+                            && !binding_defs.is_empty()
+                            && (pso_meta.has_storage_image_kinds || pso_meta.has_binding_counts);
+                        let (gfx_storage_kinds, gfx_binding_counts) = if need_extra_layout {
+                            match self.gfx_pso_data.get(pso_id) {
+                                Some(d) => (
+                                    if pso_meta.has_storage_image_kinds {
+                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
+                                    } else {
+                                        None
+                                    },
+                                    if pso_meta.has_binding_counts {
+                                        Some(std::sync::Arc::clone(&d.layout.binding_counts))
+                                    } else {
+                                        None
+                                    },
+                                ),
+                                None => (None, None),
                             }
-                            None => (0.0, 0.0, false, None, None),
+                        } else {
+                            (None, None)
                         };
                         let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                         let (db_const, db_clamp, db_slope) = sanitize_depth_bias(
@@ -6516,6 +6684,39 @@ impl D3d12VkExecutor {
                 &mut vk_barriers,
             );
         }
+        sc.cur_rtvs = cur_rtvs;
+        sc.cur_rtv_format_overrides = cur_rtv_format_overrides;
+        sc.deferred_occlusion_begins = deferred_occlusion_begins;
+        sc.active_occlusion_queries = active_occlusion_queries;
+        sc.cur_viewports = cur_viewports;
+        sc.cur_scissors = cur_scissors;
+        sc.cur_vbs = cur_vbs;
+        sc.clear_staging_cache = clear_staging_cache;
+        sc.last_vps = last_vps;
+        sc.last_scs = last_scs;
+        sc.vk_vps_scratch = vk_vps_scratch;
+        sc.vk_scs_scratch = vk_scs_scratch;
+        sc.vp_keys_scratch = vp_keys_scratch;
+        sc.sc_keys_scratch = sc_keys_scratch;
+        sc.desc_scratch = desc_scratch;
+        sc.dset_cache = dset_cache;
+        sc.last_bound_vbs = last_bound_vbs;
+        sc.pending_rtv_clears = pending_rtv_clears;
+        sc.pending_dsv_clears = pending_dsv_clears;
+        sc.pending_discards = pending_discards;
+        sc.srv_ids_scratch = srv_ids_scratch;
+        sc.uav_ids_scratch = uav_ids_scratch;
+        sc.srv_only_scratch = srv_only_scratch;
+        sc.buf_hazards_scratch = buf_hazards_scratch;
+        sc.rt_formats_scratch = rt_formats_scratch;
+        sc.rt_infos_scratch = rt_infos_scratch;
+        sc.stride_scratch = stride_scratch;
+        sc.hoisted_barrier_cmds = hoisted_barrier_cmds;
+        sc.barrier_batch_scratch = barrier_batch_scratch;
+        sc.barrier_sub_batch_scratch = barrier_sub_batch_scratch;
+        sc.pre_pass_hoist_scratch = pre_pass_hoist_scratch;
+        sc.hoist_rt_ids_scratch = hoist_rt_ids_scratch;
+        sc.hoist_touched_ids_scratch = hoist_touched_ids_scratch;
         Ok((
             draw_calls,
             compute_dispatches,
@@ -7132,16 +7333,22 @@ impl D3d12VkExecutor {
                             }
                             _ => None,
                         };
-                        let (pipe, pipe_layout, set_layout, binding_defs, uses_push_descriptor) =
-                            self.get_or_create_graphics_pipeline_sorted(
-                                *pso_id,
-                                &stride_scratch,
-                                *cur_topology,
-                                &rt_formats,
-                                depth_format,
-                                samples,
-                                cur_ib_fmt,
-                            )?;
+                        let (
+                            pipe,
+                            pipe_layout,
+                            set_layout,
+                            binding_defs,
+                            uses_push_descriptor,
+                            pso_meta,
+                        ) = self.get_or_create_graphics_pipeline_sorted(
+                            *pso_id,
+                            &stride_scratch,
+                            *cur_topology,
+                            &rt_formats,
+                            depth_format,
+                            samples,
+                            cur_ib_fmt,
+                        )?;
                         let with_count_fns = self
                             .fns
                             .cmd_set_viewport_with_count
@@ -7209,39 +7416,33 @@ impl D3d12VkExecutor {
                                     pipe_layout,
                                     bindings,
                                 );
-                            let (
-                                pso_db,
-                                pso_slope_db,
-                                pso_uses_depth_bounds,
-                                gfx_storage_kinds,
-                                gfx_binding_counts,
-                            ) = match self.gfx_pso_data.get(pso_id) {
-                                Some(d) => {
-                                    let kinds = if !sec_desc_hit
-                                        && !binding_defs.is_empty()
-                                        && !d.layout.storage_image_kinds.is_empty()
-                                    {
-                                        Some(std::sync::Arc::clone(&d.layout.storage_image_kinds))
-                                    } else {
-                                        None
-                                    };
-                                    let counts = if !sec_desc_hit
-                                        && !binding_defs.is_empty()
-                                        && !d.layout.binding_counts.is_empty()
-                                    {
-                                        Some(std::sync::Arc::clone(&d.layout.binding_counts))
-                                    } else {
-                                        None
-                                    };
-                                    (
-                                        d.spec.depth_bias as f32,
-                                        d.spec.slope_scaled_depth_bias,
-                                        d.spec.depth_bounds_test_enable,
-                                        kinds,
-                                        counts,
-                                    )
+                            let pso_db = pso_meta.depth_bias;
+                            let pso_slope_db = pso_meta.slope_scaled_depth_bias;
+                            let pso_uses_depth_bounds = pso_meta.depth_bounds_test_enable;
+                            let need_extra_layout = !sec_desc_hit
+                                && !binding_defs.is_empty()
+                                && (pso_meta.has_storage_image_kinds
+                                    || pso_meta.has_binding_counts);
+                            let (gfx_storage_kinds, gfx_binding_counts) = if need_extra_layout {
+                                match self.gfx_pso_data.get(pso_id) {
+                                    Some(d) => (
+                                        if pso_meta.has_storage_image_kinds {
+                                            Some(std::sync::Arc::clone(
+                                                &d.layout.storage_image_kinds,
+                                            ))
+                                        } else {
+                                            None
+                                        },
+                                        if pso_meta.has_binding_counts {
+                                            Some(std::sync::Arc::clone(&d.layout.binding_counts))
+                                        } else {
+                                            None
+                                        },
+                                    ),
+                                    None => (None, None),
                                 }
-                                None => (0.0, 0.0, false, None, None),
+                            } else {
+                                (None, None)
                             };
                             let raw_bias = cur_depth_bias.unwrap_or((pso_db, 0.0, pso_slope_db));
                             let (db_const, db_clamp, db_slope) = sanitize_depth_bias(

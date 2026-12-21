@@ -104,8 +104,9 @@ use timestamps::GpuQueryHeapRes;
 
 use crate::pso_prewarm::{PipelineKey, PrewarmConfig, PsoPrewarmer, WarmupManifest};
 use crate::vulkan::{
-    VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore, VkShaderModule, VulkanDevice,
-    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_NULL_HANDLE, VK_SUCCESS,
+    VkCommandBuffer, VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore,
+    VkShaderModule, VulkanDevice, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_NULL_HANDLE,
+    VK_SUCCESS,
 };
 use crate::wsi_presenter::{
     CapturedSwapchainRgba8, LiveSwapchainConfig, LiveSwapchainMetrics, LiveSwapchainSourceImage,
@@ -124,6 +125,8 @@ pub struct D3d12VkExecutor {
     fns: D3d12VkFns,
     queue_family_indices: Vec<u32>,
     transfer_command_pool: VkCommandPool,
+    free_cmds: [(VkCommandPool, Vec<VkCommandBuffer>); 3],
+    record_scratch: submit::RecordCmdScratch,
     // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkTimelineSemaphoreSubmitInfo.html
     // One timeline semaphore per queue kind (Direct=0, Compute=1, Copy=2) so out-of-order
     // cross-queue completions never retire in-flight resources from another queue or violate
@@ -154,7 +157,7 @@ pub struct D3d12VkExecutor {
     buffer_views: BTreeMap<(u64, u32, u64, u64), ffi::VkBufferView>,
     gfx_pso_ext: BTreeMap<u64, D3d12ExecGraphicsPsoExt>,
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
-    gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
+    gfx_pipelines: HashMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
     shader_module_cache: HashMap<ShaderModuleCacheKey, VkShaderModule>,
     shader_module_cache_hits: u64,
@@ -313,6 +316,8 @@ impl D3d12VkExecutor {
             fns,
             queue_family_indices,
             transfer_command_pool,
+            free_cmds: [(0, Vec::new()), (0, Vec::new()), (0, Vec::new())],
+            record_scratch: submit::RecordCmdScratch::default(),
             exec_tracker_sems,
             exec_tracker_seqs: [0; 3],
             last_completed_tracker_seqs: [0; 3],
@@ -342,7 +347,7 @@ impl D3d12VkExecutor {
             buffer_views: BTreeMap::new(),
             gfx_pso_ext: BTreeMap::new(),
             gfx_pso_data: BTreeMap::new(),
-            gfx_pipelines: BTreeMap::new(),
+            gfx_pipelines: HashMap::new(),
             cmp_pipelines: BTreeMap::new(),
             shader_module_cache: HashMap::new(),
             shader_module_cache_hits: 0,
@@ -1743,6 +1748,12 @@ impl Drop for D3d12VkExecutor {
                 if sem != VK_NULL_HANDLE {
                     self.vk_dev.destroy_semaphore_raw(sem);
                 }
+            }
+            for (pool, cmds) in &mut self.free_cmds {
+                for cmd in cmds.drain(..) {
+                    self.vk_dev.free_cmd_in_pool(*pool, cmd);
+                }
+                *pool = 0;
             }
             if self.transfer_command_pool != 0 {
                 (dfns.destroy_command_pool)(dev, self.transfer_command_pool, ptr::null());
@@ -4971,9 +4982,9 @@ float4 PSMain() : SV_TARGET { return tint; }
                 let pkey = pipelines::gfx_pipeline_prewarm_key(
                     &GfxPipelineKey {
                         pso_id: 6200,
-                        strides: vec![(0, 40)],
+                        strides: pipelines::InlineKeyList::from_slice(&[(0, 40)]),
                         topology: 4,
-                        rt_formats: vec![37],
+                        rt_formats: pipelines::InlineKeyList::from_slice(&[37]),
                         depth_format: 0,
                         sample_count: 1,
                         primitive_restart_enable: false,

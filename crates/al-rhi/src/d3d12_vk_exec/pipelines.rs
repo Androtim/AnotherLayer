@@ -67,15 +67,86 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone)]
+pub(super) enum InlineKeyList<T: Copy, const N: usize> {
+    Inline { len: u8, data: [T; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> InlineKeyList<T, N> {
+    pub(super) fn from_slice(src: &[T]) -> Self {
+        if src.len() <= N {
+            let mut data = [T::default(); N];
+            data[..src.len()].copy_from_slice(src);
+            Self::Inline {
+                len: src.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, data } => &data[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> std::ops::Deref for InlineKeyList<T, N> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq for InlineKeyList<T, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Default + Eq, const N: usize> Eq for InlineKeyList<T, N> {}
+
+impl<T: Copy + Default + PartialOrd, const N: usize> PartialOrd for InlineKeyList<T, N> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        self.as_slice().partial_cmp(other.as_slice())
+    }
+}
+
+impl<T: Copy + Default + Ord, const N: usize> Ord for InlineKeyList<T, N> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T: Copy + Default + std::hash::Hash, const N: usize> std::hash::Hash for InlineKeyList<T, N> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct GfxPipelineKey {
     pub pso_id: u64,
-    pub strides: Vec<(u32, u32)>,
+    pub strides: InlineKeyList<(u32, u32), 4>,
     pub topology: u32,
-    pub rt_formats: Vec<u32>,
+    pub rt_formats: InlineKeyList<u32, 8>,
     pub depth_format: u32,
     pub sample_count: u32,
     pub primitive_restart_enable: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GfxPipelineMeta {
+    pub depth_bias: f32,
+    pub slope_scaled_depth_bias: f32,
+    pub depth_bounds_test_enable: bool,
+    pub has_storage_image_kinds: bool,
+    pub has_binding_counts: bool,
 }
 
 pub(super) struct CachedComputePipe {
@@ -102,6 +173,7 @@ pub(super) type ResolvedGfxPipeline = (
     VkDescriptorSetLayout,
     Arc<[(u32, u32, u32)]>,
     bool,
+    GfxPipelineMeta,
 );
 
 #[derive(Clone)]
@@ -740,13 +812,13 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V3");
     data.extend_from_slice(&key.pso_id.to_le_bytes());
     data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
-    for &(slot, stride) in &key.strides {
+    for &(slot, stride) in key.strides.as_slice() {
         data.extend_from_slice(&slot.to_le_bytes());
         data.extend_from_slice(&stride.to_le_bytes());
     }
     data.extend_from_slice(&key.topology.to_le_bytes());
     data.extend_from_slice(&(key.rt_formats.len() as u32).to_le_bytes());
-    for &f in &key.rt_formats {
+    for &f in key.rt_formats.as_slice() {
         data.extend_from_slice(&f.to_le_bytes());
     }
     data.extend_from_slice(&key.depth_format.to_le_bytes());
@@ -1820,7 +1892,7 @@ impl D3d12VkExecutor {
             };
             let gkey = GfxPipelineKey {
                 pso_id: spec.id,
-                strides: Vec::new(),
+                strides: InlineKeyList::from_slice(&[]),
                 topology: if spec.ms_spirv.is_some() {
                     0
                 } else if pso_data.hs_mod.is_some() || pso_data.ds_mod.is_some() {
@@ -1832,7 +1904,7 @@ impl D3d12VkExecutor {
                 } else {
                     4
                 },
-                rt_formats: rt_formats.clone(),
+                rt_formats: InlineKeyList::from_slice(&rt_formats),
                 depth_format,
                 sample_count: eff_samples,
                 primitive_restart_enable: false,
@@ -1909,9 +1981,9 @@ impl D3d12VkExecutor {
         };
         let key = GfxPipelineKey {
             pso_id,
-            strides: strides_vec,
+            strides: InlineKeyList::from_slice(&strides_vec),
             topology: if is_mesh { 0 } else { d3d_topology },
-            rt_formats: rt_formats.to_vec(),
+            rt_formats: InlineKeyList::from_slice(rt_formats),
             depth_format,
             sample_count: eff_samples,
             primitive_restart_enable: false,
@@ -1936,7 +2008,7 @@ impl D3d12VkExecutor {
             ps_mod: pso_data.ps_mod,
             vb_strides: vb_strides.clone(),
             d3d_topology: key.topology,
-            rt_formats: key.rt_formats,
+            rt_formats: rt_formats.to_vec(),
             depth_format,
             eff_samples,
             primitive_restart_enable: false,
@@ -1999,9 +2071,9 @@ impl D3d12VkExecutor {
         };
         let key = GfxPipelineKey {
             pso_id,
-            strides: eff_strides.to_vec(),
+            strides: InlineKeyList::from_slice(eff_strides),
             topology: eff_topo,
-            rt_formats: rt_formats.to_vec(),
+            rt_formats: InlineKeyList::from_slice(rt_formats),
             depth_format,
             sample_count: eff_samples,
             primitive_restart_enable,
@@ -2010,6 +2082,13 @@ impl D3d12VkExecutor {
         let set_layout = pso_data.layout.set_layout;
         let binding_defs = Arc::clone(&pso_data.layout.binding_defs);
         let uses_push_descriptor = pso_data.layout.uses_push_descriptor;
+        let pso_meta = GfxPipelineMeta {
+            depth_bias: pso_data.spec.depth_bias as f32,
+            slope_scaled_depth_bias: pso_data.spec.slope_scaled_depth_bias,
+            depth_bounds_test_enable: pso_data.spec.depth_bounds_test_enable,
+            has_storage_image_kinds: !pso_data.layout.storage_image_kinds.is_empty(),
+            has_binding_counts: !pso_data.layout.binding_counts.is_empty(),
+        };
         if let Some(&pipe) = self.gfx_pipelines.get(&key) {
             return Ok((
                 pipe,
@@ -2017,6 +2096,7 @@ impl D3d12VkExecutor {
                 set_layout,
                 binding_defs,
                 uses_push_descriptor,
+                pso_meta,
             ));
         }
         let mut vb_strides = BTreeMap::new();
@@ -2124,6 +2204,7 @@ impl D3d12VkExecutor {
             set_layout,
             binding_defs,
             uses_push_descriptor,
+            pso_meta,
         ))
     }
 

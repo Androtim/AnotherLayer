@@ -877,6 +877,18 @@ pub(super) struct DescriptorWriteScratch {
     pub writes: Vec<VkWriteDescriptorSet>,
 }
 
+impl DescriptorWriteScratch {
+    pub(super) fn clear(&mut self) {
+        self.infos.clear();
+        self.buf_infos.clear();
+        self.img_infos.clear();
+        self.texel_bufs.clear();
+        self.accel_handles.clear();
+        self.accel_writes.clear();
+        self.writes.clear();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BatchDsetCache {
     arena: Vec<(u32, u32, u32, ResolvedDescInfo)>,
@@ -884,6 +896,11 @@ pub(super) struct BatchDsetCache {
 }
 
 impl BatchDsetCache {
+    pub(super) fn clear(&mut self) {
+        self.arena.clear();
+        self.buckets.clear();
+    }
+
     fn hash_key(
         set_layout: VkDescriptorSetLayout,
         infos: &[(u32, u32, u32, ResolvedDescInfo)],

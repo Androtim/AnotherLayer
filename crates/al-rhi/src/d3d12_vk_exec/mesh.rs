@@ -1045,7 +1045,9 @@ mod tests {
             decode_pipeline_cache_blob, decode_spirv_blob, encode_pipeline_cache_blob,
             encode_spirv_blob, infer_shader_stage_tag, PipelineCacheDeviceKey,
         };
-        use crate::d3d12_vk_exec::pipelines::{gfx_pipeline_prewarm_key, GfxPipelineKey};
+        use crate::d3d12_vk_exec::pipelines::{
+            gfx_pipeline_prewarm_key, GfxPipelineKey, InlineKeyList,
+        };
         use crate::d3d12_vk_exec::types::{D3d12ExecStencilOpDesc, D3d12ShaderContainerKind};
         use al_shader::{CompiledDxbcShader, ShaderStage, SpirvCompileResult};
 
@@ -1091,9 +1093,9 @@ mod tests {
         };
         let key_1x = GfxPipelineKey {
             pso_id: 9001,
-            strides: Vec::new(),
+            strides: InlineKeyList::from_slice(&[]),
             topology: 0,
-            rt_formats: vec![28],
+            rt_formats: InlineKeyList::from_slice(&[28]),
             depth_format: 0,
             sample_count: 1,
             primitive_restart_enable: false,
