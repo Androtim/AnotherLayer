@@ -6933,6 +6933,7 @@ mod tests {
         let v_in = spv.alloc();
         let v_out = spv.alloc();
         spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+        spv.push(OP_EXECUTION_MODE, &[f_main, 17, 1, 1, 1]); // LocalSize 1,1,1
 
         let t_void = spv.alloc();
         let t_f32 = spv.alloc();
@@ -6997,6 +6998,7 @@ mod tests {
         let v_in = spv.alloc();
         let v_out = spv.alloc();
         spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+        spv.push(OP_EXECUTION_MODE, &[f_main, 17, 1, 1, 1]); // LocalSize 1,1,1
 
         let t_void = spv.alloc();
         let t_f32 = spv.alloc();
@@ -7057,6 +7059,7 @@ mod tests {
         let v_u = spv.alloc();
         let v_out = spv.alloc();
         spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+        spv.push(OP_EXECUTION_MODE, &[f_main, 17, 1, 1, 1]); // LocalSize 1,1,1
         spv.push(OP_DECORATE, &[v_u, 34, 0]); // DescriptorSet 0
         spv.push(OP_DECORATE, &[v_u, 33, 0]); // Binding 0
 
@@ -7133,6 +7136,7 @@ mod tests {
         let f_main = spv.alloc();
         let v_out = spv.alloc();
         spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_out]);
+        spv.push(OP_EXECUTION_MODE, &[f_main, 17, 1, 1, 1]); // LocalSize 1,1,1
 
         let t_void = spv.alloc();
         let t_bool = spv.alloc();

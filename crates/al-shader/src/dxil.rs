@@ -613,6 +613,7 @@ const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
+const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
@@ -6162,7 +6163,11 @@ impl<'a> DxilSpirvCtx<'a> {
             }
         }
         if dim == 3 && arrayed == 1 {
-            self.spv.cap(CAP_SAMPLED_CUBE_ARRAY);
+            if is_uav {
+                self.spv.cap(CAP_IMAGE_CUBE_ARRAY);
+            } else {
+                self.spv.cap(CAP_SAMPLED_CUBE_ARRAY);
+            }
         }
         if ms == 1 && arrayed == 1 {
             self.spv.cap(CAP_IMAGE_MS_ARRAY);
@@ -22471,6 +22476,7 @@ mod spv16_spec_audit_tests {
         );
         assert_eq!(CAP_SAMPLED_1D, 43, "Capability::Sampled1D");
         assert_eq!(CAP_IMAGE_1D, 44, "Capability::Image1D");
+        assert_eq!(CAP_IMAGE_CUBE_ARRAY, 34, "Capability::ImageCubeArray");
         assert_eq!(CAP_SAMPLED_CUBE_ARRAY, 45, "Capability::SampledCubeArray");
         assert_eq!(CAP_IMAGE_MS_ARRAY, 48, "Capability::ImageMSArray");
         assert_eq!(CAP_MIN_LOD, 42, "Capability::MinLod");

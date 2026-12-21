@@ -31,6 +31,7 @@ const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
+const OP_EXECUTION_MODE_ID: u16 = 331;
 const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_VOID: u16 = 19;
 const OP_TYPE_BOOL: u16 = 20;
@@ -133,6 +134,7 @@ const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
+const OP_UNREACHABLE: u16 = 255;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpImageSparseSampleImplicitLod
 const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
 const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
@@ -227,6 +229,7 @@ const OP_TRACE_RAY_KHR: u16 = 4445;
 const OP_EXECUTE_CALLABLE_KHR: u16 = 4446;
 const OP_IGNORE_INTERSECTION_KHR: u16 = 4448;
 const OP_TERMINATE_RAY_KHR: u16 = 4449;
+const OP_TERMINATE_INVOCATION: u16 = 4416;
 const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
 const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
 const OP_RAY_QUERY_TERMINATE_KHR: u16 = 4474;
@@ -335,6 +338,7 @@ const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
 const EXEC_MODE_DEPTH_GREATER: u32 = 14;
 const EXEC_MODE_DEPTH_LESS: u32 = 15;
 const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+const EXEC_MODE_LOCAL_SIZE_ID: u32 = 38;
 const EXEC_MODE_TRIANGLES: u32 = 22;
 const EXEC_MODE_QUADS: u32 = 24;
 const EXEC_MODE_ISOLINES: u32 = 25;
@@ -376,6 +380,7 @@ const BUILTIN_SAMPLE_ID: u32 = 18;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const BUILTIN_FRAG_DEPTH: u32 = 22;
 const BUILTIN_HELPER_INVOCATION: u32 = 23;
+const BUILTIN_WORKGROUP_SIZE: u32 = 25;
 const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 const BUILTIN_SUBGROUP_SIZE: u32 = 36;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
@@ -3158,7 +3163,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_entry_point = false;
     let mut has_origin_upper_left = false;
     let mut has_early_fragment_tests = false;
-    let mut has_local_size = false;
+    let mut has_workgroup_size_builtin = false;
+    let mut local_size_fns: BTreeSet<u32> = BTreeSet::new();
+    let mut entry_points: Vec<(u32, u32)> = Vec::new();
     let mut has_output_vertices = false;
     let mut output_vertices_count: Option<u32> = None;
     let mut has_tess_domain_mode = false;
@@ -3199,6 +3206,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_merge: Option<PendingMerge> = None;
     let mut in_function = false;
     let mut in_block = false;
+    let mut saw_block_in_fn = false;
     let mut cur_fn_ret_ty: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
@@ -3265,6 +3273,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
         let ops = &words[idx + 1..idx + wc];
         instruction_count += 1;
+
+        if saw_block_in_fn && !in_block && !matches!(op, OP_LABEL | OP_FUNCTION_END) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "non-label instruction (opcode {op}) appears after block terminator before next OpLabel or OpFunctionEnd"
+                ),
+            ));
+        }
 
         if let Some(merge_kind) = pending_merge.take() {
             match merge_kind {
@@ -3553,6 +3570,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     && ops.get(2).copied() == Some(BUILTIN_HELPER_INVOCATION)
                 {
                     uses_helper_invocation_builtin = true;
+                } else if ops.get(1).copied() == Some(DEC_BUILTIN)
+                    && ops.get(2).copied() == Some(BUILTIN_WORKGROUP_SIZE)
+                {
+                    has_workgroup_size_builtin = true;
                 } else if ops.get(1).copied() == Some(DEC_BUILTIN)
                     && ops.get(2).copied() == Some(3)
                 {
@@ -3937,6 +3958,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "OpEntryPoint name literal is not null-terminated",
                     ));
                 };
+                entry_points.push((ops[0], fn_id));
                 pending_entry_point_checks.push((fn_id, ops[iface_start..].to_vec()));
             }
             OP_EXECUTION_MODE => {
@@ -3953,7 +3975,25 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 } else if ops.get(1).copied() == Some(EXEC_MODE_STENCIL_REF_REPLACING_EXT) {
                     has_stencil_ref_replacing = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE) {
-                    has_local_size = true;
+                    if ops.len() != 5 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpExecutionMode LocalSize requires 5 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    if ops[2] == 0 || ops[3] == 0 || ops[4] == 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpExecutionMode LocalSize dimensions must be non-zero (got {}, {}, {})",
+                                ops[2], ops[3], ops[4]
+                            ),
+                        ));
+                    }
+                    local_size_fns.insert(ops[0]);
                 } else if ops.get(1).copied() == Some(EXEC_MODE_OUTPUT_VERTICES) {
                     if ops.len() < 3 || ops[2] == 0 {
                         return Err(AlError::parse(
@@ -4004,6 +4044,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_deriv_group_quads_mode = true;
                 } else if ops.get(1).copied() == Some(EXEC_MODE_DERIVATIVE_GROUP_LINEAR_KHR) {
                     has_deriv_group_linear_mode = true;
+                }
+            }
+            OP_EXECUTION_MODE_ID => {
+                if ops.get(1).copied() == Some(EXEC_MODE_LOCAL_SIZE_ID) {
+                    if ops.len() != 5 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpExecutionModeId LocalSizeId requires 5 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    for &dim_id in &ops[2..5] {
+                        pending_defined_id_refs.push(("LocalSizeId dimension", dim_id));
+                    }
+                    local_size_fns.insert(ops[0]);
                 }
             }
             OP_DPDX | OP_DPDY | OP_FWIDTH => {
@@ -5138,23 +5195,36 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     declared_functions.insert(ops[1], (ops[0], ops[3]));
                 }
                 in_function = true;
+                saw_block_in_fn = false;
                 fn_labels.clear();
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
             }
             OP_LABEL => {
-                if !in_function || in_block {
-                    return Err(AlError::parse("shader::spirv", "malformed OpLabel block"));
+                if !in_function {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpLabel outside OpFunction",
+                    ));
+                }
+                if in_block {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "unterminated block before OpLabel",
+                    ));
                 }
                 if let Some(&lbl) = ops.first() {
                     fn_labels.insert(lbl);
                 }
                 in_block = true;
+                saw_block_in_fn = true;
             }
             OP_BRANCH
             | OP_BRANCH_CONDITIONAL
             | OP_SWITCH
             | OP_KILL
+            | OP_TERMINATE_INVOCATION
+            | OP_UNREACHABLE
             | OP_RETURN
             | OP_RETURN_VALUE
             | OP_IGNORE_INTERSECTION_KHR
@@ -5164,6 +5234,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     return Err(AlError::parse("shader::spirv", "terminator outside block"));
                 }
                 match op {
+                    OP_TERMINATE_INVOCATION | OP_UNREACHABLE => {
+                        if !ops.is_empty() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpTerminateInvocation/OpUnreachable take 0 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                    }
                     OP_BRANCH => {
                         if ops.len() != 1 {
                             return Err(AlError::parse(
@@ -5269,6 +5350,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 cur_fn_ret_ty = None;
                 in_function = false;
+                saw_block_in_fn = false;
             }
             _ => {}
         }
@@ -6723,11 +6805,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpSetMeshOutputsEXT is only valid in MeshEXT execution model",
         ));
     }
-    if has_entry_point && is_mesh_model && !has_local_size {
-        return Err(AlError::parse(
-            "shader::spirv",
-            "TaskEXT/MeshEXT OpEntryPoint requires OpExecutionMode LocalSize",
-        ));
+    for &(ep_model, ep_fn_id) in &entry_points {
+        if matches!(
+            ep_model,
+            EXEC_MODEL_GL_COMPUTE | EXEC_MODEL_MESH_EXT | EXEC_MODEL_TASK_EXT
+        ) && !local_size_fns.contains(&ep_fn_id)
+            && !has_workgroup_size_builtin
+        {
+            let model_name = match ep_model {
+                EXEC_MODEL_GL_COMPUTE => "GLCompute",
+                EXEC_MODEL_MESH_EXT => "MeshEXT",
+                EXEC_MODEL_TASK_EXT => "TaskEXT",
+                _ => "compute/mesh",
+            };
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{model_name} OpEntryPoint %{ep_fn_id} requires OpExecutionMode LocalSize, OpExecutionModeId LocalSizeId, or BuiltIn WorkgroupSize"
+                ),
+            ));
+        }
     }
     if has_entry_point
         && execution_model == EXEC_MODEL_MESH_EXT
@@ -12994,6 +13091,14 @@ mod spv16_spec_audit_tests {
         assert_eq!(OP_SWITCH, 251, "Opcode::OpSwitch");
         assert_eq!(OP_KILL, 252, "Opcode::OpKill");
         assert_eq!(OP_RETURN, 253, "Opcode::OpReturn");
+        assert_eq!(OP_UNREACHABLE, 255, "Opcode::OpUnreachable");
+        assert_eq!(OP_EXECUTION_MODE_ID, 331, "Opcode::OpExecutionModeId");
+        assert_eq!(
+            OP_TERMINATE_INVOCATION, 4416,
+            "Opcode::OpTerminateInvocation"
+        );
+        assert_eq!(EXEC_MODE_LOCAL_SIZE_ID, 38, "ExecutionMode::LocalSizeId");
+        assert_eq!(BUILTIN_WORKGROUP_SIZE, 25, "BuiltIn::WorkgroupSize");
         assert_eq!(OP_EMIT_MESH_TASKS_EXT, 5294, "Opcode::OpEmitMeshTasksEXT");
         assert_eq!(OP_SET_MESH_OUTPUTS_EXT, 5295, "Opcode::OpSetMeshOutputsEXT");
         assert_eq!(

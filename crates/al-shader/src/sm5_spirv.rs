@@ -258,6 +258,7 @@ const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
 const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_CLIP_DISTANCE: u32 = 32;
 const CAP_CULL_DISTANCE: u32 = 33;
+const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_MIN_LOD: u32 = 42;
@@ -3596,7 +3597,11 @@ impl<'a> LowerCtx<'a> {
             _ => {}
         }
         if spv_dim == 3 && arrayed == 1 {
-            self.b.cap(CAP_SAMPLED_CUBE_ARRAY);
+            if is_uav {
+                self.b.cap(CAP_IMAGE_CUBE_ARRAY);
+            } else {
+                self.b.cap(CAP_SAMPLED_CUBE_ARRAY);
+            }
         }
         if ms == 1 && arrayed == 1 {
             self.b.cap(CAP_IMAGE_MS_ARRAY);
@@ -17975,6 +17980,7 @@ mod spv16_spec_audit_tests {
         assert_eq!(DEC_SPEC_ID, 1, "Decoration::SpecId");
         assert_eq!(CAP_SAMPLED_1D, 43, "Capability::Sampled1D");
         assert_eq!(CAP_IMAGE_1D, 44, "Capability::Image1D");
+        assert_eq!(CAP_IMAGE_CUBE_ARRAY, 34, "Capability::ImageCubeArray");
         assert_eq!(CAP_SAMPLED_CUBE_ARRAY, 45, "Capability::SampledCubeArray");
         assert_eq!(CAP_SAMPLED_BUFFER, 46, "Capability::SampledBuffer");
         assert_eq!(CAP_IMAGE_BUFFER, 47, "Capability::ImageBuffer");
