@@ -40,9 +40,11 @@ const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
+const OP_LOAD: u16 = 61;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_LABEL: u16 = 248;
@@ -91,6 +93,7 @@ const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_UNIFORM_CONSTANT: u32 = 0;
+const SC_RAY_PAYLOAD_KHR: u32 = 5338;
 
 const EXEC_MODEL_VERTEX: u32 = 0;
 const EXEC_MODEL_GL_COMPUTE: u32 = 5;
@@ -397,7 +400,7 @@ fn entry492_validate_spirv_capability_hygiene_pos_and_neg() {
             push_spv_inst(&mut s, OP_EXTENSION, &encode_spv_str("SPV_KHR_ray_tracing"));
         }
         push_spv_inst(&mut s, OP_MEMORY_MODEL, &[0, 1]);
-        append_ep(&mut s, EXEC_MODEL_RAY_GENERATION_KHR, 10, &[12]);
+        append_ep(&mut s, EXEC_MODEL_RAY_GENERATION_KHR, 10, &[12, 15]);
         push_spv_inst(&mut s, OP_DECORATE, &[12, DEC_DESCRIPTOR_SET, 0]);
         push_spv_inst(&mut s, OP_DECORATE, &[12, DEC_BINDING, 0]);
         push_spv_inst(&mut s, OP_TYPE_VOID, &[1]);
@@ -407,15 +410,19 @@ fn entry492_validate_spirv_capability_hygiene_pos_and_neg() {
         push_spv_inst(&mut s, OP_TYPE_VECTOR, &[5, 4, 3]);
         push_spv_inst(&mut s, OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[6]);
         push_spv_inst(&mut s, OP_TYPE_POINTER, &[7, SC_UNIFORM_CONSTANT, 6]);
+        push_spv_inst(&mut s, OP_TYPE_POINTER, &[14, SC_RAY_PAYLOAD_KHR, 4]);
         push_spv_inst(&mut s, OP_CONSTANT, &[3, 8, 0]);
         push_spv_inst(&mut s, OP_CONSTANT, &[4, 9, 1.0f32.to_bits()]);
+        push_spv_inst(&mut s, OP_CONSTANT_COMPOSITE, &[5, 13, 9, 9, 9]);
         push_spv_inst(&mut s, OP_VARIABLE, &[7, 12, SC_UNIFORM_CONSTANT]);
+        push_spv_inst(&mut s, OP_VARIABLE, &[14, 15, SC_RAY_PAYLOAD_KHR]);
         push_spv_inst(&mut s, OP_FUNCTION, &[1, 10, 0, 2]);
         push_spv_inst(&mut s, OP_LABEL, &[11]);
+        push_spv_inst(&mut s, OP_LOAD, &[6, 16, 12]);
         push_spv_inst(
             &mut s,
             OP_TRACE_RAY_KHR,
-            &[12, 8, 8, 8, 8, 8, 9, 9, 9, 9, 8],
+            &[16, 8, 8, 8, 8, 8, 13, 9, 13, 9, 15],
         );
         push_spv_inst(&mut s, OP_RETURN, &[]);
         push_spv_inst(&mut s, OP_FUNCTION_END, &[]);

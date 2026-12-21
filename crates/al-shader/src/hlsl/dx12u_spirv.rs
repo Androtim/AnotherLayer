@@ -383,12 +383,17 @@ const GLSL_S_SIGN: u32 = 7;
 const GLSL_FLOOR: u32 = 8;
 const GLSL_CEIL: u32 = 9;
 const GLSL_FRACT: u32 = 10;
+const GLSL_RADIANS: u32 = 11;
+const GLSL_DEGREES: u32 = 12;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
 const GLSL_TAN: u32 = 15;
 const GLSL_ASIN: u32 = 16;
 const GLSL_ACOS: u32 = 17;
 const GLSL_ATAN: u32 = 18;
+const GLSL_SINH: u32 = 19;
+const GLSL_COSH: u32 = 20;
+const GLSL_TANH: u32 = 21;
 const GLSL_ATAN2: u32 = 25;
 const GLSL_POW: u32 = 26;
 const GLSL_EXP: u32 = 27;
@@ -11350,8 +11355,9 @@ impl<'a> Compiler<'a> {
                 let ec = self.coerce_val(e, &it, args[1].span)?;
                 self.emit_glsl(GLSL_LDEXP, ft, &[xc.id, ec.id])
             }
-            "sqrt" | "rsqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
-            | "exp2" | "log" | "log2" | "floor" | "ceil" | "round" | "trunc" | "frac" | "sign" => {
+            "sqrt" | "rsqrt" | "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos"
+            | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "exp2" | "log" | "log2" | "floor"
+            | "ceil" | "round" | "trunc" | "frac" | "sign" => {
                 let x = self.emit_expr(&args[0])?;
                 let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
                 let preserve_f64 = x.ty.scalar_kind() == Some(ScalarTy::Double)
@@ -11369,12 +11375,17 @@ impl<'a> Compiler<'a> {
                 let op = match name {
                     "sqrt" => GLSL_SQRT,
                     "rsqrt" => GLSL_INVERSE_SQRT,
+                    "radians" => GLSL_RADIANS,
+                    "degrees" => GLSL_DEGREES,
                     "sin" => GLSL_SIN,
                     "cos" => GLSL_COS,
                     "tan" => GLSL_TAN,
                     "asin" => GLSL_ASIN,
                     "acos" => GLSL_ACOS,
                     "atan" => GLSL_ATAN,
+                    "sinh" => GLSL_SINH,
+                    "cosh" => GLSL_COSH,
+                    "tanh" => GLSL_TANH,
                     "exp" => GLSL_EXP,
                     "exp2" => GLSL_EXP2,
                     "log" => GLSL_LOG,

@@ -358,6 +358,9 @@ const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
 const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_RAY_PAYLOAD_KHR: u32 = 5338;
+const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
+const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
 pub const EXEC_MODEL_VERTEX: u32 = 0;
 pub const EXEC_MODEL_TESSELLATION_CONTROL: u32 = 1;
@@ -437,14 +440,64 @@ const BUILTIN_FRAG_STENCIL_REF_EXT: u32 = 5014;
 const BUILTIN_BARY_COORD_KHR: u32 = 5286;
 const BUILTIN_CULL_PRIMITIVE_EXT: u32 = 5299;
 
-// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html (Sqrt = 31, InverseSqrt = 32)
+// Spec: https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html
+const GLSL_STD_450_ROUND: u32 = 1;
+const GLSL_STD_450_ROUND_EVEN: u32 = 2;
+const GLSL_STD_450_TRUNC: u32 = 3;
+const GLSL_STD_450_FABS: u32 = 4;
+const GLSL_STD_450_SABS: u32 = 5;
+const GLSL_STD_450_FSIGN: u32 = 6;
+const GLSL_STD_450_SSIGN: u32 = 7;
+const GLSL_STD_450_FLOOR: u32 = 8;
+const GLSL_STD_450_CEIL: u32 = 9;
+const GLSL_STD_450_FRACT: u32 = 10;
+const GLSL_STD_450_RADIANS: u32 = 11;
+const GLSL_STD_450_DEGREES: u32 = 12;
+const GLSL_STD_450_SIN: u32 = 13;
+const GLSL_STD_450_COS: u32 = 14;
+const GLSL_STD_450_TAN: u32 = 15;
+const GLSL_STD_450_ASIN: u32 = 16;
+const GLSL_STD_450_ACOS: u32 = 17;
+const GLSL_STD_450_ATAN: u32 = 18;
+const GLSL_STD_450_SINH: u32 = 19;
+const GLSL_STD_450_COSH: u32 = 20;
+const GLSL_STD_450_TANH: u32 = 21;
+const GLSL_STD_450_POW: u32 = 26;
+const GLSL_STD_450_EXP: u32 = 27;
+const GLSL_STD_450_LOG: u32 = 28;
+const GLSL_STD_450_EXP2: u32 = 29;
+const GLSL_STD_450_LOG2: u32 = 30;
 const GLSL_STD_450_SQRT: u32 = 31;
 const GLSL_STD_450_INVERSE_SQRT: u32 = 32;
+const GLSL_STD_450_DETERMINANT: u32 = 33;
+const GLSL_STD_450_MATRIX_INVERSE: u32 = 34;
+const GLSL_STD_450_MODF_STRUCT: u32 = 36;
 const GLSL_STD_450_FMIN: u32 = 37;
+const GLSL_STD_450_UMIN: u32 = 38;
+const GLSL_STD_450_SMIN: u32 = 39;
 const GLSL_STD_450_FMAX: u32 = 40;
+const GLSL_STD_450_UMAX: u32 = 41;
+const GLSL_STD_450_SMAX: u32 = 42;
+const GLSL_STD_450_FCLAMP: u32 = 43;
+const GLSL_STD_450_UCLAMP: u32 = 44;
+const GLSL_STD_450_SCLAMP: u32 = 45;
+const GLSL_STD_450_FMIX: u32 = 46;
+const GLSL_STD_450_STEP: u32 = 48;
+const GLSL_STD_450_SMOOTH_STEP: u32 = 49;
 const GLSL_STD_450_FMA: u32 = 50;
 const GLSL_STD_450_FREXP_STRUCT: u32 = 52;
 const GLSL_STD_450_LDEXP: u32 = 53;
+const GLSL_STD_450_PACK_HALF_2X16: u32 = 58;
+const GLSL_STD_450_UNPACK_HALF_2X16: u32 = 62;
+const GLSL_STD_450_LENGTH: u32 = 66;
+const GLSL_STD_450_DISTANCE: u32 = 67;
+const GLSL_STD_450_CROSS: u32 = 68;
+const GLSL_STD_450_NORMALIZE: u32 = 69;
+const GLSL_STD_450_REFLECT: u32 = 71;
+const GLSL_STD_450_REFRACT: u32 = 72;
+const GLSL_STD_450_FIND_I_LSB: u32 = 73;
+const GLSL_STD_450_FIND_S_MSB: u32 = 74;
+const GLSL_STD_450_FIND_U_MSB: u32 = 75;
 const GLSL_STD_450_INTERPOLATE_AT_CENTROID: u32 = 76;
 const GLSL_STD_450_INTERPOLATE_AT_SAMPLE: u32 = 77;
 const GLSL_STD_450_INTERPOLATE_AT_OFFSET: u32 = 78;
@@ -3162,6 +3215,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut struct_member_offsets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut struct_builtin_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut group_decorates: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut ext_inst_import_ids: BTreeSet<u32> = BTreeSet::new();
     let mut glsl_ext_ids: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sparse_image_ops = false;
     let mut uses_demote_ops = false;
@@ -3357,6 +3411,34 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         extra_int_id: Option<u32>,
         group_op: Option<u32>,
     }
+    let mut ray_query_types: BTreeSet<u32> = BTreeSet::new();
+    let mut accel_types: BTreeSet<u32> = BTreeSet::new();
+    struct TraceRayCheck {
+        ops: [u32; 11],
+    }
+    struct RayQueryCheck {
+        op: u16,
+        res_ty: Option<u32>,
+        res_id: Option<u32>,
+        rq_id: u32,
+        args: Vec<u32>,
+    }
+    struct MeshOpCheck {
+        op: u16,
+        counts: Vec<u32>,
+        payload: Option<u32>,
+    }
+    struct ExtInstCheck {
+        res_ty: u32,
+        res_id: u32,
+        set_id: u32,
+        inst: u32,
+        args: Vec<u32>,
+    }
+    let mut pending_trace_ray_checks: Vec<TraceRayCheck> = Vec::new();
+    let mut pending_ray_query_checks: Vec<RayQueryCheck> = Vec::new();
+    let mut pending_mesh_op_checks: Vec<MeshOpCheck> = Vec::new();
+    let mut pending_ext_inst_checks: Vec<ExtInstCheck> = Vec::new();
     let mut pending_atomic_checks: Vec<AtomicCheck> = Vec::new();
     let mut pending_barrier_checks: Vec<BarrierCheck> = Vec::new();
     let mut pending_gnu_checks: Vec<GroupNonUniformCheck> = Vec::new();
@@ -3426,21 +3508,44 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             block_saw_non_phi = true;
         }
 
-        if op == OP_EXT_INST_IMPORT && ops.len() >= 2 {
+        if op == OP_EXT_INST_IMPORT {
+            if ops.len() < 2 {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpExtInstImport requires result id and name string (got {} operands)",
+                        ops.len()
+                    ),
+                ));
+            }
+            ext_inst_import_ids.insert(ops[0]);
             if &ops[1..] == encode_spirv_string("GLSL.std.450").as_slice() {
                 glsl_ext_ids.insert(ops[0]);
             }
-        } else if op == OP_EXT_INST
-            && ops.len() >= 4
-            && glsl_ext_ids.contains(&ops[2])
-            && matches!(
-                ops[3],
-                GLSL_STD_450_INTERPOLATE_AT_CENTROID
-                    | GLSL_STD_450_INTERPOLATE_AT_SAMPLE
-                    | GLSL_STD_450_INTERPOLATE_AT_OFFSET
-            )
-        {
-            uses_interp_fn_ops = true;
+        } else if op == OP_EXT_INST {
+            if ops.len() < 4 {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpExtInst requires at least 4 operands (got {})", ops.len()),
+                ));
+            }
+            if glsl_ext_ids.contains(&ops[2])
+                && matches!(
+                    ops[3],
+                    GLSL_STD_450_INTERPOLATE_AT_CENTROID
+                        | GLSL_STD_450_INTERPOLATE_AT_SAMPLE
+                        | GLSL_STD_450_INTERPOLATE_AT_OFFSET
+                )
+            {
+                uses_interp_fn_ops = true;
+            }
+            pending_ext_inst_checks.push(ExtInstCheck {
+                res_ty: ops[0],
+                res_id: ops[1],
+                set_id: ops[2],
+                inst: ops[3],
+                args: ops[4..].to_vec(),
+            });
         }
 
         match op {
@@ -4366,6 +4471,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_EMIT_VERTEX | OP_END_PRIMITIVE => {
                 uses_geometry_ops = true;
+                if !ops.is_empty() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpEmitVertex/OpEndPrimitive take 0 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
             }
             OP_EMIT_STREAM_VERTEX | OP_END_STREAM_PRIMITIVE => {
                 uses_geometry_ops = true;
@@ -4402,6 +4516,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
+                pending_mesh_op_checks.push(MeshOpCheck {
+                    op,
+                    counts: vec![ops[0], ops[1], ops[2]],
+                    payload: ops.get(3).copied(),
+                });
             }
             OP_SET_MESH_OUTPUTS_EXT => {
                 uses_mesh_shader_ops = true;
@@ -4415,16 +4534,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
+                pending_mesh_op_checks.push(MeshOpCheck {
+                    op,
+                    counts: vec![ops[0], ops[1]],
+                    payload: None,
+                });
             }
             OP_TYPE_RAY_QUERY_KHR => {
                 uses_ray_query = true;
                 has_ray_query_type = true;
+                if let Some(&tid) = ops.first() {
+                    ray_query_types.insert(tid);
+                }
             }
             OP_RAY_QUERY_INITIALIZE_KHR => {
                 uses_ray_query = true;
                 uses_ray_query_init = true;
                 uses_ray_query_runtime_op = true;
-                if ops.len() < 8 {
+                if ops.len() != 8 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
@@ -4433,11 +4560,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
+                pending_ray_query_checks.push(RayQueryCheck {
+                    op,
+                    res_ty: None,
+                    res_id: None,
+                    rq_id: ops[0],
+                    args: ops[1..].to_vec(),
+                });
             }
             OP_RAY_QUERY_PROCEED_KHR => {
                 uses_ray_query = true;
                 uses_ray_query_runtime_op = true;
-                if ops.len() < 3 {
+                if ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
@@ -4446,16 +4580,33 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
+                pending_ray_query_checks.push(RayQueryCheck {
+                    op,
+                    res_ty: Some(ops[0]),
+                    res_id: Some(ops[1]),
+                    rq_id: ops[2],
+                    args: Vec::new(),
+                });
             }
             OP_RAY_QUERY_TERMINATE_KHR | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR => {
                 uses_ray_query = true;
                 uses_ray_query_runtime_op = true;
-                if ops.is_empty() {
+                if ops.len() != 1 {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        "RayQuery terminate/confirm requires 1 operand",
+                        format!(
+                            "RayQuery terminate/confirm requires 1 operand (got {})",
+                            ops.len()
+                        ),
                     ));
                 }
+                pending_ray_query_checks.push(RayQueryCheck {
+                    op,
+                    res_ty: None,
+                    res_id: None,
+                    rq_id: ops[0],
+                    args: Vec::new(),
+                });
             }
             OP_RAY_QUERY_GENERATE_INTERSECTION_KHR => {
                 uses_ray_query = true;
@@ -4498,7 +4649,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_RAY_QUERY_GET_INTERSECTION_WORLD_TO_OBJECT_KHR => {
                 uses_ray_query = true;
                 uses_ray_query_runtime_op = true;
-                if ops.len() < 4 {
+                let exact_four = matches!(
+                    op,
+                    OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+                        | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+                        | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR
+                );
+                if (exact_four && ops.len() != 4) || ops.len() < 4 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
@@ -4506,6 +4663,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ops.len()
                         ),
                     ));
+                }
+                if exact_four {
+                    pending_ray_query_checks.push(RayQueryCheck {
+                        op,
+                        res_ty: Some(ops[0]),
+                        res_id: Some(ops[1]),
+                        rq_id: ops[2],
+                        args: vec![ops[3]],
+                    });
                 }
             }
             OP_RAY_QUERY_GET_INTERSECTION_CANDIDATE_AABB_OPAQUE_KHR => {
@@ -4523,6 +4689,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_TYPE_ACCELERATION_STRUCTURE_KHR => {
                 uses_accel_type = true;
+                if let Some(&tid) = ops.first() {
+                    accel_types.insert(tid);
+                }
             }
             OP_TRACE_RAY_KHR => {
                 uses_ray_tracing = true;
@@ -4532,6 +4701,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         format!("OpTraceRayKHR requires 11 operands (got {})", ops.len()),
                     ));
                 }
+                let trace_ops: [u32; 11] = ops.try_into().expect("checked 11 operands");
+                pending_trace_ray_checks.push(TraceRayCheck { ops: trace_ops });
             }
             OP_REPORT_INTERSECTION_KHR => {
                 uses_ray_tracing = true;
@@ -5771,8 +5942,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                     }
                 }
-                OP_ATOMIC_STORE | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {
+                OP_ATOMIC_STORE
+                | OP_CONTROL_BARRIER
+                | OP_MEMORY_BARRIER
+                | OP_TRACE_RAY_KHR
+                | OP_RAY_QUERY_INITIALIZE_KHR
+                | OP_RAY_QUERY_TERMINATE_KHR
+                | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
+                | OP_EMIT_MESH_TASKS_EXT
+                | OP_SET_MESH_OUTPUTS_EXT => {
                     for &oid in ops {
+                        pending_defined_id_refs.push(("operand", oid));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, oid));
+                        }
+                    }
+                }
+                OP_RAY_QUERY_PROCEED_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+                | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    for &oid in ops.iter().skip(2) {
                         pending_defined_id_refs.push(("operand", oid));
                         if in_block {
                             cur_block_uses.push((op, instruction_count, oid));
@@ -7460,6 +7653,743 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ),
                         ));
                     }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Entry #518 Rule A: Ray-tracing, RayQuery, and Mesh/Task instruction type hygiene.
+    let is_scalar_i32_any = |ty_id: u32| -> bool { int_types.get(&ty_id).copied() == Some(32) };
+    let is_scalar_f32 = |ty_id: u32| -> bool { float_types.get(&ty_id).copied() == Some(32) };
+    let is_vec_f32 = |ty_id: u32, want_len: u32| -> bool {
+        vec_types
+            .get(&ty_id)
+            .is_some_and(|&(elem_ty, len)| len == want_len && is_scalar_f32(elem_ty))
+    };
+    let require_rq_ptr = |op_name: &str, rq_id: u32| -> Result<(), AlError> {
+        let rq_ty = require_id_type(&format!("{op_name} RayQuery"), rq_id)?;
+        let Some(&(_, pointee_ty)) = pointer_types.get(&rq_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} RayQuery operand %{rq_id} has non-pointer type %{rq_ty} (expected OpTypePointer to OpTypeRayQueryKHR)"
+                ),
+            ));
+        };
+        if !ray_query_types.contains(&pointee_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} RayQuery operand %{rq_id} pointee type %{pointee_ty} must be OpTypeRayQueryKHR"
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for tr in pending_trace_ray_checks {
+        let [accel_id, flags_id, cull_id, sbt_off_id, sbt_stride_id, miss_id, origin_id, tmin_id, dir_id, tmax_id, payload_id] =
+            tr.ops;
+        let accel_ty = require_id_type("OpTraceRayKHR Accel", accel_id)?;
+        if !accel_types.contains(&accel_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTraceRayKHR Accel operand %{accel_id} type %{accel_ty} must be OpTypeAccelerationStructureKHR"
+                ),
+            ));
+        }
+        for (label, id) in [
+            ("RayFlags", flags_id),
+            ("CullMask", cull_id),
+            ("SBTOffset", sbt_off_id),
+            ("SBTStride", sbt_stride_id),
+            ("MissIndex", miss_id),
+        ] {
+            let ty = require_id_type(&format!("OpTraceRayKHR {label}"), id)?;
+            if !is_scalar_i32_any(ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTraceRayKHR {label} operand %{id} type %{ty} must be scalar 32-bit integer"
+                    ),
+                ));
+            }
+        }
+        for (label, id) in [("RayOrigin", origin_id), ("RayDirection", dir_id)] {
+            let ty = require_id_type(&format!("OpTraceRayKHR {label}"), id)?;
+            if !is_vec_f32(ty, 3) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpTraceRayKHR {label} operand %{id} type %{ty} must be vec3 of f32"),
+                ));
+            }
+        }
+        for (label, id) in [("Tmin", tmin_id), ("Tmax", tmax_id)] {
+            let ty = require_id_type(&format!("OpTraceRayKHR {label}"), id)?;
+            if !is_scalar_f32(ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpTraceRayKHR {label} operand %{id} type %{ty} must be scalar f32"),
+                ));
+            }
+        }
+        let payload_ty = require_id_type("OpTraceRayKHR Payload", payload_id)?;
+        let Some(&(payload_sc, _)) = pointer_types.get(&payload_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTraceRayKHR Payload operand %{payload_id} type %{payload_ty} must be OpTypePointer"
+                ),
+            ));
+        };
+        if !matches!(payload_sc, SC_RAY_PAYLOAD_KHR | SC_INCOMING_RAY_PAYLOAD_KHR) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTraceRayKHR Payload operand %{payload_id} must use RayPayloadKHR (5338) or IncomingRayPayloadKHR (5342) storage class (got {payload_sc})"
+                ),
+            ));
+        }
+    }
+    for rq in pending_ray_query_checks {
+        let op_name = match rq.op {
+            OP_RAY_QUERY_INITIALIZE_KHR => "OpRayQueryInitializeKHR",
+            OP_RAY_QUERY_TERMINATE_KHR => "OpRayQueryTerminateKHR",
+            OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR => "OpRayQueryConfirmIntersectionKHR",
+            OP_RAY_QUERY_PROCEED_KHR => "OpRayQueryProceedKHR",
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR => "OpRayQueryGetIntersectionTypeKHR",
+            OP_RAY_QUERY_GET_INTERSECTION_T_KHR => "OpRayQueryGetIntersectionTKHR",
+            OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR => {
+                "OpRayQueryGetIntersectionBarycentricsKHR"
+            }
+            _ => "OpRayQueryKHR",
+        };
+        if let Some(res_ty) = rq.res_ty {
+            require_defined_id("result type", res_ty)?;
+        }
+        require_rq_ptr(op_name, rq.rq_id)?;
+        match rq.op {
+            OP_RAY_QUERY_INITIALIZE_KHR => {
+                let accel_id = rq.args[0];
+                let flags_id = rq.args[1];
+                let cull_id = rq.args[2];
+                let origin_id = rq.args[3];
+                let tmin_id = rq.args[4];
+                let dir_id = rq.args[5];
+                let tmax_id = rq.args[6];
+                let accel_ty = require_id_type("OpRayQueryInitializeKHR Accel", accel_id)?;
+                if !accel_types.contains(&accel_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryInitializeKHR Accel operand %{accel_id} type %{accel_ty} must be OpTypeAccelerationStructureKHR"
+                        ),
+                    ));
+                }
+                for (label, id) in [("RayFlags", flags_id), ("CullMask", cull_id)] {
+                    let ty = require_id_type(&format!("OpRayQueryInitializeKHR {label}"), id)?;
+                    if !is_scalar_i32_any(ty) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpRayQueryInitializeKHR {label} operand %{id} type %{ty} must be scalar 32-bit integer"
+                            ),
+                        ));
+                    }
+                }
+                for (label, id) in [("RayOrigin", origin_id), ("RayDirection", dir_id)] {
+                    let ty = require_id_type(&format!("OpRayQueryInitializeKHR {label}"), id)?;
+                    if !is_vec_f32(ty, 3) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpRayQueryInitializeKHR {label} operand %{id} type %{ty} must be vec3 of f32"
+                            ),
+                        ));
+                    }
+                }
+                for (label, id) in [("TMin", tmin_id), ("TMax", tmax_id)] {
+                    let ty = require_id_type(&format!("OpRayQueryInitializeKHR {label}"), id)?;
+                    if !is_scalar_f32(ty) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpRayQueryInitializeKHR {label} operand %{id} type %{ty} must be scalar f32"
+                            ),
+                        ));
+                    }
+                }
+            }
+            OP_RAY_QUERY_PROCEED_KHR => {
+                let res_ty = rq.res_ty.expect("proceed result type");
+                let res_id = rq.res_id.expect("proceed result id");
+                if !bool_types.contains(&res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpRayQueryProceedKHR %{res_id} result type %{res_ty} must be scalar OpTypeBool"
+                        ),
+                    ));
+                }
+            }
+            OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_T_KHR
+            | OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR => {
+                let res_ty = rq.res_ty.expect("intersection result type");
+                let res_id = rq.res_id.expect("intersection result id");
+                let inter_id = rq.args[0];
+                let inter_ty = require_id_type(&format!("{op_name} Intersection"), inter_id)?;
+                if !is_scalar_i32_any(inter_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} Intersection operand %{inter_id} type %{inter_ty} must be scalar 32-bit integer"
+                        ),
+                    ));
+                }
+                let ok_res = match rq.op {
+                    OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR => is_scalar_i32_any(res_ty),
+                    OP_RAY_QUERY_GET_INTERSECTION_T_KHR => is_scalar_f32(res_ty),
+                    OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR => is_vec_f32(res_ty, 2),
+                    _ => true,
+                };
+                if !ok_res {
+                    let expected = match rq.op {
+                        OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR => "scalar 32-bit integer",
+                        OP_RAY_QUERY_GET_INTERSECTION_T_KHR => "scalar f32",
+                        OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR => "vec2 of f32",
+                        _ => "valid type",
+                    };
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("{op_name} %{res_id} result type %{res_ty} must be {expected}"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for mc in pending_mesh_op_checks {
+        let op_name = if mc.op == OP_EMIT_MESH_TASKS_EXT {
+            "OpEmitMeshTasksEXT"
+        } else {
+            "OpSetMeshOutputsEXT"
+        };
+        for (i, &cnt_id) in mc.counts.iter().enumerate() {
+            let cnt_ty = require_id_type(&format!("{op_name} count[{i}]"), cnt_id)?;
+            if !is_scalar_i32_any(cnt_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} count operand[{i}] %{cnt_id} type %{cnt_ty} must be scalar 32-bit integer"
+                    ),
+                ));
+            }
+        }
+        if let Some(payload_id) = mc.payload {
+            let payload_ty = require_id_type("OpEmitMeshTasksEXT Payload", payload_id)?;
+            let Some(&(payload_sc, _)) = pointer_types.get(&payload_ty) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpEmitMeshTasksEXT Payload operand %{payload_id} type %{payload_ty} must be OpTypePointer"
+                    ),
+                ));
+            };
+            if payload_sc != SC_TASK_PAYLOAD_WORKGROUP_EXT {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpEmitMeshTasksEXT Payload operand %{payload_id} must use TaskPayloadWorkgroupEXT (5402) storage class (got {payload_sc})"
+                    ),
+                ));
+            }
+        }
+    }
+    // Entry #518 Rule B: OpExtInst Set declaration and GLSL.std.450 opcode/arity/type hygiene.
+    for ec in pending_ext_inst_checks {
+        require_defined_id("result type", ec.res_ty)?;
+        if !ext_inst_import_ids.contains(&ec.set_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpExtInst %{} Set operand %{} does not refer to a declared OpExtInstImport",
+                    ec.res_id, ec.set_id
+                ),
+            ));
+        }
+        if !glsl_ext_ids.contains(&ec.set_id) {
+            continue;
+        }
+        let check_arity = |want: usize| -> Result<(), AlError> {
+            if ec.args.len() != want {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "GLSL.std.450 opcode {} %{} requires {} operand(s) (got {})",
+                        ec.inst,
+                        ec.res_id,
+                        want,
+                        ec.args.len()
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        let is_square_float_matrix = |ty_id: u32| -> Option<u32> {
+            let &(col_ty, cols) = matrix_types.get(&ty_id)?;
+            let &(elem_ty, rows) = vec_types.get(&col_ty)?;
+            (rows == cols && float_types.contains_key(&elem_ty)).then_some(elem_ty)
+        };
+        match ec.inst {
+            GLSL_STD_450_ROUND
+            | GLSL_STD_450_ROUND_EVEN
+            | GLSL_STD_450_TRUNC
+            | GLSL_STD_450_FABS
+            | GLSL_STD_450_FSIGN
+            | GLSL_STD_450_FLOOR
+            | GLSL_STD_450_CEIL
+            | GLSL_STD_450_FRACT
+            | GLSL_STD_450_RADIANS
+            | GLSL_STD_450_DEGREES
+            | GLSL_STD_450_SIN
+            | GLSL_STD_450_COS
+            | GLSL_STD_450_TAN
+            | GLSL_STD_450_ASIN
+            | GLSL_STD_450_ACOS
+            | GLSL_STD_450_ATAN
+            | GLSL_STD_450_SINH
+            | GLSL_STD_450_COSH
+            | GLSL_STD_450_TANH
+            | GLSL_STD_450_EXP
+            | GLSL_STD_450_LOG
+            | GLSL_STD_450_EXP2
+            | GLSL_STD_450_LOG2
+            | GLSL_STD_450_SQRT
+            | GLSL_STD_450_INVERSE_SQRT
+            | GLSL_STD_450_NORMALIZE => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 unary float arg0", ec.args[0])?;
+                if !matches!(numeric_shape(ec.res_ty), Some((true, _, _))) || a0_ty != ec.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires matching scalar/vector float result and operand (res %{}, arg0 %{a0_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_SABS | GLSL_STD_450_SSIGN => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 unary int arg0", ec.args[0])?;
+                let (Some((false, rw, rc)), Some((false, aw, ac))) =
+                    (numeric_shape(ec.res_ty), numeric_shape(a0_ty))
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires scalar/vector integer result and operand (res %{}, arg0 %{a0_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if rw != aw || rc != ac {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} integer shape mismatch (res {rc}x{rw}, arg0 {ac}x{aw})",
+                            ec.inst, ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_FIND_I_LSB | GLSL_STD_450_FIND_S_MSB | GLSL_STD_450_FIND_U_MSB => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 Find* arg0", ec.args[0])?;
+                let (Some((false, 32, rc)), Some((false, 32, ac))) =
+                    (numeric_shape(ec.res_ty), numeric_shape(a0_ty))
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires scalar/vector 32-bit integer result and operand (res %{}, arg0 %{a0_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if rc != ac {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} component count mismatch (res {rc}, arg0 {ac})",
+                            ec.inst, ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_POW | GLSL_STD_450_FMIN | GLSL_STD_450_FMAX | GLSL_STD_450_STEP
+            | GLSL_STD_450_REFLECT => {
+                check_arity(2)?;
+                let a0_ty = require_id_type("GLSL.std.450 binary float arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 binary float arg1", ec.args[1])?;
+                if !matches!(numeric_shape(ec.res_ty), Some((true, _, _)))
+                    || a0_ty != ec.res_ty
+                    || a1_ty != ec.res_ty
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires matching scalar/vector float result and operands (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_UMIN | GLSL_STD_450_SMIN | GLSL_STD_450_UMAX | GLSL_STD_450_SMAX => {
+                check_arity(2)?;
+                let a0_ty = require_id_type("GLSL.std.450 binary int arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 binary int arg1", ec.args[1])?;
+                let (Some((false, rw, rc)), Some((false, w0, c0)), Some((false, w1, c1))) = (
+                    numeric_shape(ec.res_ty),
+                    numeric_shape(a0_ty),
+                    numeric_shape(a1_ty),
+                ) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires scalar/vector integer result and operands (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if rw != w0 || rw != w1 || rc != c0 || rc != c1 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} integer shape mismatch (res {rc}x{rw}, arg0 {c0}x{w0}, arg1 {c1}x{w1})",
+                            ec.inst, ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_FCLAMP
+            | GLSL_STD_450_FMIX
+            | GLSL_STD_450_SMOOTH_STEP
+            | GLSL_STD_450_FMA => {
+                check_arity(3)?;
+                let a0_ty = require_id_type("GLSL.std.450 ternary float arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 ternary float arg1", ec.args[1])?;
+                let a2_ty = require_id_type("GLSL.std.450 ternary float arg2", ec.args[2])?;
+                if !matches!(numeric_shape(ec.res_ty), Some((true, _, _)))
+                    || a0_ty != ec.res_ty
+                    || a1_ty != ec.res_ty
+                    || a2_ty != ec.res_ty
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires matching scalar/vector float result and operands (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty}, arg2 %{a2_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_UCLAMP | GLSL_STD_450_SCLAMP => {
+                check_arity(3)?;
+                let a0_ty = require_id_type("GLSL.std.450 ternary int arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 ternary int arg1", ec.args[1])?;
+                let a2_ty = require_id_type("GLSL.std.450 ternary int arg2", ec.args[2])?;
+                let (
+                    Some((false, rw, rc)),
+                    Some((false, w0, c0)),
+                    Some((false, w1, c1)),
+                    Some((false, w2, c2)),
+                ) = (
+                    numeric_shape(ec.res_ty),
+                    numeric_shape(a0_ty),
+                    numeric_shape(a1_ty),
+                    numeric_shape(a2_ty),
+                )
+                else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} requires scalar/vector integer result and operands (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty}, arg2 %{a2_ty})",
+                            ec.inst, ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if rw != w0 || rw != w1 || rw != w2 || rc != c0 || rc != c1 || rc != c2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 opcode {} %{} integer shape mismatch",
+                            ec.inst, ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_DETERMINANT => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 Determinant arg0", ec.args[0])?;
+                let Some(elem_ty) = is_square_float_matrix(a0_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Determinant %{} operand type %{a0_ty} must be a square float matrix",
+                            ec.res_id
+                        ),
+                    ));
+                };
+                if ec.res_ty != elem_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Determinant %{} result type %{} must match matrix scalar float element type %{elem_ty}",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_MATRIX_INVERSE => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 MatrixInverse arg0", ec.args[0])?;
+                if is_square_float_matrix(a0_ty).is_none() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 MatrixInverse %{} operand type %{a0_ty} must be a square float matrix",
+                            ec.res_id
+                        ),
+                    ));
+                }
+                if ec.res_ty != a0_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 MatrixInverse %{} result type %{} must match operand matrix type %{a0_ty}",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_LENGTH => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 Length arg0", ec.args[0])?;
+                let Some((true, w, _)) = numeric_shape(a0_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Length %{} operand type %{a0_ty} must be scalar/vector float",
+                            ec.res_id
+                        ),
+                    ));
+                };
+                if float_types.get(&ec.res_ty).copied() != Some(w) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Length %{} result type %{} must be scalar {w}-bit float",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_DISTANCE => {
+                check_arity(2)?;
+                let a0_ty = require_id_type("GLSL.std.450 Distance arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 Distance arg1", ec.args[1])?;
+                let Some((true, w, _)) = numeric_shape(a0_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Distance %{} operand types %{a0_ty}, %{a1_ty} must be matching scalar/vector float",
+                            ec.res_id
+                        ),
+                    ));
+                };
+                if a0_ty != a1_ty || float_types.get(&ec.res_ty).copied() != Some(w) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Distance %{} requires matching float operands and scalar {w}-bit float result (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_CROSS => {
+                check_arity(2)?;
+                let a0_ty = require_id_type("GLSL.std.450 Cross arg0", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 Cross arg1", ec.args[1])?;
+                if !matches!(numeric_shape(ec.res_ty), Some((true, _, 3)))
+                    || a0_ty != ec.res_ty
+                    || a1_ty != ec.res_ty
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Cross %{} requires matching 3-component float vectors (res %{}, arg0 %{a0_ty}, arg1 %{a1_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_REFRACT => {
+                check_arity(3)?;
+                let a0_ty = require_id_type("GLSL.std.450 Refract I", ec.args[0])?;
+                let a1_ty = require_id_type("GLSL.std.450 Refract N", ec.args[1])?;
+                let a2_ty = require_id_type("GLSL.std.450 Refract eta", ec.args[2])?;
+                let Some((true, w, _)) = numeric_shape(ec.res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Refract %{} result type %{} must be scalar/vector float",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if a0_ty != ec.res_ty || a1_ty != ec.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Refract %{} I/N operand types (%{a0_ty}, %{a1_ty}) must match result type %{}",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+                if float_types.get(&a2_ty).copied() != Some(w) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Refract %{} eta operand type %{a2_ty} must be scalar {w}-bit float",
+                            ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_LDEXP => {
+                check_arity(2)?;
+                let x_ty = require_id_type("GLSL.std.450 Ldexp x", ec.args[0])?;
+                let exp_ty = require_id_type("GLSL.std.450 Ldexp exp", ec.args[1])?;
+                let Some((true, _, xc)) = numeric_shape(x_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Ldexp %{} x operand type %{x_ty} must be scalar/vector float",
+                            ec.res_id
+                        ),
+                    ));
+                };
+                if ec.res_ty != x_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Ldexp %{} result type %{} must match x operand type %{x_ty}",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+                if !matches!(numeric_shape(exp_ty), Some((false, _, ec_c)) if ec_c == xc) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 Ldexp %{} exp operand type %{exp_ty} must be scalar/vector int with {xc} component(s)",
+                            ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_PACK_HALF_2X16 => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 PackHalf2x16 arg0", ec.args[0])?;
+                if !is_scalar_i32_any(ec.res_ty) || !is_vec_f32(a0_ty, 2) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 PackHalf2x16 %{} requires vec2<f32> operand and scalar 32-bit int result (res %{}, arg0 %{a0_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_UNPACK_HALF_2X16 => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 UnpackHalf2x16 arg0", ec.args[0])?;
+                if !is_vec_f32(ec.res_ty, 2) || !is_scalar_i32_any(a0_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 UnpackHalf2x16 %{} requires scalar 32-bit int operand and vec2<f32> result (res %{}, arg0 %{a0_ty})",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_MODF_STRUCT => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 ModfStruct arg0", ec.args[0])?;
+                if !matches!(numeric_shape(a0_ty), Some((true, _, _))) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 ModfStruct %{} operand type %{a0_ty} must be scalar/vector float",
+                            ec.res_id
+                        ),
+                    ));
+                }
+                let Some(members) = struct_member_types.get(&ec.res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 ModfStruct %{} result type %{} must be OpTypeStruct",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if members.len() != 2 || members[0] != a0_ty || members[1] != a0_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 ModfStruct %{} result struct must have 2 members matching operand type %{a0_ty}",
+                            ec.res_id
+                        ),
+                    ));
+                }
+            }
+            GLSL_STD_450_FREXP_STRUCT => {
+                check_arity(1)?;
+                let a0_ty = require_id_type("GLSL.std.450 FrexpStruct arg0", ec.args[0])?;
+                let Some((true, _, xc)) = numeric_shape(a0_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 FrexpStruct %{} operand type %{a0_ty} must be scalar/vector float",
+                            ec.res_id
+                        ),
+                    ));
+                };
+                let Some(members) = struct_member_types.get(&ec.res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 FrexpStruct %{} result type %{} must be OpTypeStruct",
+                            ec.res_id, ec.res_ty
+                        ),
+                    ));
+                };
+                if members.len() != 2
+                    || members[0] != a0_ty
+                    || !matches!(numeric_shape(members[1]), Some((false, 32, ec_c)) if ec_c == xc)
+                {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GLSL.std.450 FrexpStruct %{} result struct must be {{ %{a0_ty}, i32x{xc} }}",
+                            ec.res_id
+                        ),
+                    ));
                 }
             }
             _ => {}
@@ -13548,27 +14478,79 @@ mod tests {
 
     #[test]
     fn validate_spirv_enforces_ray_query_capability_extension_and_structure() {
-        let valid_rq = build_minimal_compute_spv(
-            &[CAP_RAY_QUERY_KHR],
-            &["SPV_KHR_ray_query"],
-            true,
-            true,
-            |sw, bool_t, u32_t, _, _| {
-                let rq_var = sw.alloc_id();
-                let accel = sw.alloc_id();
-                let flags = sw.alloc_id();
-                let origin = sw.alloc_id();
-                let tmin = sw.alloc_id();
-                let dir = sw.alloc_id();
-                let tmax = sw.alloc_id();
-                let proceeded = sw.alloc_id();
-                sw.emit(
-                    OP_RAY_QUERY_INITIALIZE_KHR,
-                    &[rq_var, accel, flags, u32_t, origin, tmin, dir, tmax],
-                );
-                sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
-            },
-        );
+        let valid_rq = {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            sw.emit(OP_CAPABILITY, &[CAP_RAY_QUERY_KHR]);
+            sw.emit(OP_EXTENSION, &encode_spirv_string("SPV_KHR_ray_query"));
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let fn_id = sw.alloc_id();
+            let as_var = sw.alloc_id();
+            sw.emit(OP_ENTRY_POINT, &{
+                let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+                ops.extend(encode_spirv_string("main"));
+                ops.push(as_var);
+                ops
+            });
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 32, 1, 1]);
+            sw.emit(OP_DECORATE, &[as_var, DEC_DESCRIPTOR_SET, 0]);
+            sw.emit(OP_DECORATE, &[as_var, DEC_BINDING, 0]);
+            let void_t = sw.alloc_id();
+            let bool_t = sw.alloc_id();
+            let u32_t = sw.alloc_id();
+            let f32_t = sw.alloc_id();
+            let vec3_t = sw.alloc_id();
+            let rq_t = sw.alloc_id();
+            let as_t = sw.alloc_id();
+            let ptr_fn_rq_t = sw.alloc_id();
+            let ptr_uc_as_t = sw.alloc_id();
+            let fn_t = sw.alloc_id();
+            let c0_u32 = sw.alloc_id();
+            let c_mask = sw.alloc_id();
+            let c0_f32 = sw.alloc_id();
+            let c1_f32 = sw.alloc_id();
+            let c_orig = sw.alloc_id();
+            let c_dir = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let rq_var = sw.alloc_id();
+            let accel = sw.alloc_id();
+            let proceeded = sw.alloc_id();
+            sw.emit(OP_TYPE_VOID, &[void_t]);
+            sw.emit(OP_TYPE_BOOL, &[bool_t]);
+            sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+            sw.emit(OP_TYPE_FLOAT, &[f32_t, 32]);
+            sw.emit(OP_TYPE_VECTOR, &[vec3_t, f32_t, 3]);
+            sw.emit(OP_TYPE_RAY_QUERY_KHR, &[rq_t]);
+            sw.emit(OP_TYPE_ACCELERATION_STRUCTURE_KHR, &[as_t]);
+            sw.emit(OP_TYPE_POINTER, &[ptr_fn_rq_t, SC_FUNCTION, rq_t]);
+            sw.emit(OP_TYPE_POINTER, &[ptr_uc_as_t, SC_UNIFORM_CONSTANT, as_t]);
+            sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+            sw.emit(OP_CONSTANT, &[u32_t, c0_u32, 0]);
+            sw.emit(OP_CONSTANT, &[u32_t, c_mask, 0xFF]);
+            sw.emit(OP_CONSTANT, &[f32_t, c0_f32, 0.0f32.to_bits()]);
+            sw.emit(OP_CONSTANT, &[f32_t, c1_f32, 1.0f32.to_bits()]);
+            sw.emit(
+                OP_CONSTANT_COMPOSITE,
+                &[vec3_t, c_orig, c0_f32, c0_f32, c0_f32],
+            );
+            sw.emit(
+                OP_CONSTANT_COMPOSITE,
+                &[vec3_t, c_dir, c0_f32, c0_f32, c1_f32],
+            );
+            sw.emit(OP_VARIABLE, &[ptr_uc_as_t, as_var, SC_UNIFORM_CONSTANT]);
+            sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            sw.emit(OP_VARIABLE, &[ptr_fn_rq_t, rq_var, SC_FUNCTION]);
+            sw.emit(OP_LOAD, &[as_t, accel, as_var]);
+            sw.emit(
+                OP_RAY_QUERY_INITIALIZE_KHR,
+                &[rq_var, accel, c0_u32, c_mask, c_orig, c0_f32, c_dir, c1_f32],
+            );
+            sw.emit(OP_RAY_QUERY_PROCEED_KHR, &[bool_t, proceeded, rq_var]);
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            sw.finish_with_header()
+        };
         let report = validate_spirv(&valid_rq).expect("valid ray-query SPIR-V passes");
         assert!(report.uses_ray_query);
 
