@@ -686,8 +686,26 @@ struct InRegInfo {
     interp_mode: u8, // D3D10_SB_INTERPOLATION_MODE: 1=const, 2=lin, 3=lin_centroid, 4=nopersp, 5=nopersp_centroid, 6=lin_sample, 7=nopersp_sample
     mask: u8,
     component_type: u32,
-    tess_factor_outer_idx: Option<u32>,
-    tess_factor_inner_idx: Option<u32>,
+    tess_factor_comps: [Option<(bool, u32)>; 4],
+    has_non_tess_patch_input: bool,
+}
+
+impl InRegInfo {
+    fn has_outer_tess_factor(&self) -> bool {
+        self.tess_factor_comps
+            .iter()
+            .any(|c| matches!(c, Some((false, _))))
+    }
+
+    fn has_inner_tess_factor(&self) -> bool {
+        self.tess_factor_comps
+            .iter()
+            .any(|c| matches!(c, Some((true, _))))
+    }
+
+    fn is_tess_factor_only(&self) -> bool {
+        self.tess_factor_comps.iter().any(Option::is_some) && !self.has_non_tess_patch_input
+    }
 }
 
 impl Default for InRegInfo {
@@ -709,8 +727,8 @@ impl Default for InRegInfo {
             interp_mode: 0,
             mask: 0,
             component_type: 3,
-            tess_factor_outer_idx: None,
-            tess_factor_inner_idx: None,
+            tess_factor_comps: [None; 4],
+            has_non_tess_patch_input: false,
         }
     }
 }
@@ -725,8 +743,61 @@ struct OutRegInfo {
     is_cull_dist: bool,
     clip_cull_mask: u8,
     mask: u8,
-    tess_factor_outer_idx: Option<u32>,
-    tess_factor_inner_idx: Option<u32>,
+    tess_factor_comps: [Option<(bool, u32)>; 4],
+    has_non_tess_patch_output: bool,
+}
+
+impl OutRegInfo {
+    fn has_inner_tess_factor(&self) -> bool {
+        self.tess_factor_comps
+            .iter()
+            .any(|c| matches!(c, Some((true, _))))
+    }
+
+    fn is_tess_factor_only(&self) -> bool {
+        self.tess_factor_comps.iter().any(Option::is_some) && !self.has_non_tess_patch_output
+    }
+}
+
+/// Maps an SM5 `SHEX` `D3D10_SB_NAME` tessellation factor token (`11..=22`) to `(is_inner, idx)`.
+fn tess_factor_from_sb_name(sv: u32) -> Option<(bool, u32)> {
+    match sv {
+        11 => Some((false, 0)), // finalQuadUeq0EdgeTessFactor
+        12 => Some((false, 1)), // finalQuadVeq0EdgeTessFactor
+        13 => Some((false, 2)), // finalQuadUeq1EdgeTessFactor
+        14 => Some((false, 3)), // finalQuadVeq1EdgeTessFactor
+        15 => Some((true, 0)),  // finalQuadUInsideTessFactor
+        16 => Some((true, 1)),  // finalQuadVInsideTessFactor
+        17 => Some((false, 0)), // finalTriUeq0EdgeTessFactor
+        18 => Some((false, 1)), // finalTriVeq0EdgeTessFactor
+        19 => Some((false, 2)), // finalTriWeq0EdgeTessFactor
+        20 => Some((true, 0)),  // finalTriInsideTessFactor
+        21 => Some((false, 0)), // finalLineDetailTessFactor
+        22 => Some((false, 1)), // finalLineDensityTessFactor
+        _ => None,
+    }
+}
+
+fn assign_tess_factor_comps(slots: &mut [Option<(bool, u32)>; 4], write_mask: u8, sv: u32) -> bool {
+    let Some((is_inner, base_idx)) = tess_factor_from_sb_name(sv) else {
+        return false;
+    };
+    let mask = if write_mask == 0 {
+        0x1
+    } else {
+        write_mask & 0xF
+    };
+    let max_idx = if is_inner { 1u32 } else { 3u32 };
+    let mut offset = 0u32;
+    for (comp, slot) in slots.iter_mut().enumerate() {
+        if (mask & (1u8 << comp)) != 0 {
+            if slot.is_none() {
+                *slot = Some((is_inner, base_idx.saturating_add(offset).min(max_idx)));
+            }
+            offset = offset.saturating_add(1);
+        }
+    }
+    true
 }
 
 fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<ProgramDecls, AlError> {
@@ -834,10 +905,6 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut ds_patch_const_in_regs: BTreeMap<u32, InRegInfo> = BTreeMap::new();
     let mut hs_patch_const_out_regs: BTreeMap<u32, OutRegInfo> = BTreeMap::new();
     let mut hs_in_patch_phase = false;
-    let mut next_in_outer = 0u32;
-    let mut next_in_inner = 0u32;
-    let mut next_out_outer = 0u32;
-    let mut next_out_inner = 0u32;
 
     for sig in &container.input_signature {
         if sig.system_value_type == 66 || sig.semantic_name.eq_ignore_ascii_case("SV_Coverage") {
@@ -1373,10 +1440,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             let e = input_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
                         }
-                        Sm5RegType::InputPatchConstant => {
+                        Sm5RegType::InputPatchConstant if stage == ShaderStage::Domain => {
                             let reg = op.indices.first().copied().unwrap_or(0);
                             let e = ds_patch_const_in_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
+                            e.has_non_tess_patch_input = true;
                         }
                         Sm5RegType::GsInstanceId => {
                             if insn.opcode != Sm5Opcode::DclInput || declares_gs_instance_id {
@@ -1510,23 +1578,16 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                                 e.is_sys_pos = true;
                             }
                         }
-                        Sm5RegType::InputPatchConstant => {
+                        Sm5RegType::InputPatchConstant if stage == ShaderStage::Domain => {
                             let reg = op.indices.first().copied().unwrap_or(0);
                             let e = ds_patch_const_in_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(1);
-                            // Spec: D3D12TokenizedProgramFormat.hpp D3D10_SB_NAME (SHEX tokens):
-                            // Outer: quad edges (11..=14), tri edges (17..=19), line detail/density (21, 22).
-                            // Inner: quad inside (15, 16), tri inside (20).
-                            if matches!(sv, 11..=14 | 17..=19 | 21 | 22)
-                                && e.tess_factor_outer_idx.is_none()
-                            {
-                                e.tess_factor_outer_idx = Some(next_in_outer.min(3));
-                                next_in_outer = next_in_outer.saturating_add(1);
-                            } else if matches!(sv, 15 | 16 | 20)
-                                && e.tess_factor_inner_idx.is_none()
-                            {
-                                e.tess_factor_inner_idx = Some(next_in_inner.min(1));
-                                next_in_inner = next_in_inner.saturating_add(1);
+                            if !assign_tess_factor_comps(
+                                &mut e.tess_factor_comps,
+                                op.write_mask,
+                                sv,
+                            ) {
+                                e.has_non_tess_patch_input = true;
                             }
                         }
                         _ => {}
@@ -1568,6 +1629,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             if stage == ShaderStage::Hull && hs_in_patch_phase {
                                 let e = hs_patch_const_out_regs.entry(reg).or_default();
                                 e.mask |= op.write_mask.max(0xF);
+                                e.has_non_tess_patch_output = true;
                             } else {
                                 let e = output_regs.entry(reg).or_default();
                                 e.mask |= op.write_mask.max(0xF);
@@ -1592,19 +1654,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         {
                             let e = hs_patch_const_out_regs.entry(reg).or_default();
                             e.mask |= op.write_mask.max(0xF);
-                            // Spec: D3D12TokenizedProgramFormat.hpp D3D10_SB_NAME (SHEX tokens):
-                            // Outer: quad edges (11..=14), tri edges (17..=19), line detail/density (21, 22).
-                            // Inner: quad inside (15, 16), tri inside (20).
-                            if matches!(sv, 11..=14 | 17..=19 | 21 | 22)
-                                && e.tess_factor_outer_idx.is_none()
-                            {
-                                e.tess_factor_outer_idx = Some(next_out_outer.min(3));
-                                next_out_outer = next_out_outer.saturating_add(1);
-                            } else if matches!(sv, 15 | 16 | 20)
-                                && e.tess_factor_inner_idx.is_none()
-                            {
-                                e.tess_factor_inner_idx = Some(next_out_inner.min(1));
-                                next_out_inner = next_out_inner.saturating_add(1);
+                            if !assign_tess_factor_comps(
+                                &mut e.tess_factor_comps,
+                                op.write_mask,
+                                sv,
+                            ) {
+                                e.has_non_tess_patch_output = true;
                             }
                         } else {
                             let e = output_regs.entry(reg).or_default();
@@ -4443,7 +4498,7 @@ impl<'a> LowerCtx<'a> {
                     .decls
                     .hs_patch_const_out_regs
                     .values()
-                    .any(|o| o.tess_factor_inner_idx.is_some())
+                    .any(OutRegInfo::has_inner_tess_factor)
             {
                 let c2 = self.const_u32(2);
                 let t_arr2_f32 = self.b.alloc();
@@ -4496,7 +4551,7 @@ impl<'a> LowerCtx<'a> {
                 .decls
                 .ds_patch_const_in_regs
                 .values()
-                .any(|i| i.tess_factor_outer_idx.is_some())
+                .any(InRegInfo::has_outer_tess_factor)
             {
                 let c4 = self.const_u32(4);
                 let t_arr4_f32 = self.b.alloc();
@@ -4522,7 +4577,7 @@ impl<'a> LowerCtx<'a> {
                 .decls
                 .ds_patch_const_in_regs
                 .values()
-                .any(|i| i.tess_factor_inner_idx.is_some())
+                .any(InRegInfo::has_inner_tess_factor)
             {
                 let c2 = self.const_u32(2);
                 let t_arr2_f32 = self.b.alloc();
@@ -4551,7 +4606,7 @@ impl<'a> LowerCtx<'a> {
                 .map(|(&k, v)| (k, v.clone()))
                 .collect();
             for (reg, info) in pc_regs {
-                if info.tess_factor_outer_idx.is_some() || info.tess_factor_inner_idx.is_some() {
+                if info.is_tess_factor_only() {
                     continue;
                 }
                 let v = self.b.alloc();
@@ -5067,7 +5122,7 @@ impl<'a> LowerCtx<'a> {
                 .map(|(&k, v)| (k, v.clone()))
                 .collect();
             for (reg, info) in pc_outs {
-                if info.tess_factor_outer_idx.is_some() || info.tess_factor_inner_idx.is_some() {
+                if info.is_tess_factor_only() {
                     continue;
                 }
                 let v = self.b.alloc();
@@ -6323,6 +6378,10 @@ impl<'a> LowerCtx<'a> {
             Sm5RegType::Output => {
                 let reg = op.indices.first().copied().unwrap_or(0);
                 if self.stage == ShaderStage::Hull && self.in_hs_patch_phase {
+                    if let Some(rel_op) = op.rel_index.as_deref() {
+                        let val = self.read_hs_patch_reg_dyn(reg, rel_op, comp)?;
+                        return Ok(CachedLane::from_u32(val));
+                    }
                     let Some(&ptr) = self.o_patch_vars.get(&reg) else {
                         return Ok(CachedLane::from_const_bits(0));
                     };
@@ -6443,31 +6502,24 @@ impl<'a> LowerCtx<'a> {
             }
             Sm5RegType::InputPatchConstant => {
                 let reg = op.indices.first().copied().unwrap_or(0);
-                let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
-                if let Some(info) = self.decls.ds_patch_const_in_regs.get(&reg) {
-                    if let Some(outer_idx) = info.tess_factor_outer_idx {
-                        if let Some(v_outer) = self.tess_level_outer_var {
-                            let ci = self.const_u32(outer_idx.min(3));
-                            let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[v_outer, ci]);
-                            let f = self.load(self.t_f32, elem);
-                            return Ok(CachedLane::from_f32(f));
-                        }
-                    } else if let Some(inner_idx) = info.tess_factor_inner_idx {
-                        if let Some(v_inner) = self.tess_level_inner_var {
-                            let ci = self.const_u32(inner_idx.min(1));
-                            let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[v_inner, ci]);
-                            let f = self.load(self.t_f32, elem);
-                            return Ok(CachedLane::from_f32(f));
-                        }
+                if self.stage == ShaderStage::Hull {
+                    if let Some(rel_op) = op.rel_index.as_deref() {
+                        let val = self.read_hs_patch_reg_dyn(reg, rel_op, comp)?;
+                        return Ok(CachedLane::from_u32(val));
                     }
+                    let Some(&ptr) = self.o_patch_vars.get(&reg) else {
+                        return Ok(CachedLane::from_const_bits(0));
+                    };
+                    let uv = self.load(self.t_v4u32, ptr);
+                    let elem = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[uv, comp as u32]);
+                    return Ok(CachedLane::from_u32(elem));
                 }
-                if let Some(&pc_var) = self.ds_in_patch_vars.get(&reg) {
-                    let comp_id = self.const_u32(comp as u32);
-                    let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[pc_var, comp_id]);
-                    let f = self.load(self.t_f32, elem);
-                    return Ok(CachedLane::from_f32(f));
+                if let Some(rel_op) = op.rel_index.as_deref() {
+                    let val = self.read_ds_patch_reg_dyn(reg, rel_op, comp)?;
+                    return Ok(CachedLane::from_f32(val));
                 }
-                Ok(CachedLane::from_const_bits(0))
+                let f = self.read_ds_patch_reg_static(reg, comp);
+                Ok(CachedLane::from_f32(f))
             }
             Sm5RegType::Immediate32 => Ok(CachedLane::from_const_bits(op.imm32[comp])),
             Sm5RegType::Input => {
@@ -6952,13 +7004,42 @@ impl<'a> LowerCtx<'a> {
             Sm5RegType::Output => {
                 let reg = dst.indices.first().copied().unwrap_or(0);
                 if self.stage == ShaderStage::Hull && self.in_hs_patch_phase {
+                    let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
+                    if let Some(rel_op) = dst.rel_index.as_deref() {
+                        let dyn_reg = self.eval_dyn_reg_index(reg, rel_op)?;
+                        let mut vals = [0u32; 4];
+                        for (i, &lane) in lanes.iter().enumerate() {
+                            if (mask & (1 << i)) == 0 {
+                                continue;
+                            }
+                            let mut l = lane;
+                            vals[i] = self.resolve_lane_id(&mut l, RegValKind::U32Raw);
+                        }
+                        let targets: Vec<(u32, u32)> =
+                            self.o_patch_vars.iter().map(|(&k, &v)| (k, v)).collect();
+                        for (k, ptr) in targets {
+                            let ck = self.const_u32(k);
+                            let is_match = self.emit(OP_I_EQUAL, self.t_bool, &[dyn_reg, ck]);
+                            for (i, &val) in vals.iter().enumerate() {
+                                if (mask & (1 << i)) == 0 {
+                                    continue;
+                                }
+                                let ci = self.const_u32(i as u32);
+                                let elem = self.emit(OP_ACCESS_CHAIN, ptr_fn_u32, &[ptr, ci]);
+                                let old_val = self.load(self.t_u32, elem);
+                                let new_val =
+                                    self.emit(OP_SELECT, self.t_u32, &[is_match, val, old_val]);
+                                self.emit_void(OP_STORE, &[elem, new_val]);
+                            }
+                        }
+                        return Ok(());
+                    }
                     let Some(&ptr) = self.o_patch_vars.get(&reg) else {
                         return Err(AlError::parse(
                             "shader::dxbc",
                             format!("undeclared HS patch-constant output o{reg}"),
                         ));
                     };
-                    let ptr_fn_u32 = self.ptr_type(SC_FUNCTION, self.t_u32);
                     for (i, &lane) in lanes.iter().enumerate() {
                         if (mask & (1 << i)) == 0 {
                             continue;
@@ -7198,6 +7279,90 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn eval_dyn_reg_index(&mut self, base_imm: u32, rel_op: &Sm5Operand) -> Result<u32, AlError> {
+        let rel_comp = if rel_op.num_components <= 1 {
+            0usize
+        } else {
+            usize::from(rel_op.swizzle[0] & 3)
+        };
+        let mut rl = self.read_src_comp_lane(rel_op, rel_comp)?;
+        let rv = self.resolve_lane_id(&mut rl, RegValKind::U32Raw);
+        self.write_back_src_lane_cache(rel_op, rel_comp, rl);
+        if base_imm != 0 {
+            let b = self.const_u32(base_imm);
+            Ok(self.emit(OP_I_ADD, self.t_u32, &[rv, b]))
+        } else {
+            Ok(rv)
+        }
+    }
+
+    fn read_hs_patch_reg_dyn(
+        &mut self,
+        base_imm: u32,
+        rel_op: &Sm5Operand,
+        comp: usize,
+    ) -> Result<u32, AlError> {
+        let dyn_reg = self.eval_dyn_reg_index(base_imm, rel_op)?;
+        let mut acc = self.const_u32(0);
+        let targets: Vec<(u32, u32)> = self.o_patch_vars.iter().map(|(&k, &v)| (k, v)).collect();
+        for (k, ptr) in targets {
+            let uv = self.load(self.t_v4u32, ptr);
+            let elem = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[uv, comp as u32]);
+            let ck = self.const_u32(k);
+            let is_match = self.emit(OP_I_EQUAL, self.t_bool, &[dyn_reg, ck]);
+            acc = self.emit(OP_SELECT, self.t_u32, &[is_match, elem, acc]);
+        }
+        Ok(acc)
+    }
+
+    fn read_ds_patch_reg_static(&mut self, reg: u32, comp: usize) -> u32 {
+        let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+        if let Some(info) = self.decls.ds_patch_const_in_regs.get(&reg) {
+            if let Some(Some((is_inner, tf_idx))) = info.tess_factor_comps.get(comp) {
+                let target = if *is_inner {
+                    self.tess_level_inner_var
+                } else {
+                    self.tess_level_outer_var
+                };
+                if let Some(v_tf) = target {
+                    let ci = self.const_u32((*tf_idx).min(if *is_inner { 1 } else { 3 }));
+                    let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[v_tf, ci]);
+                    return self.load(self.t_f32, elem);
+                }
+            }
+        }
+        if let Some(&pc_var) = self.ds_in_patch_vars.get(&reg) {
+            let comp_id = self.const_u32(comp as u32);
+            let elem = self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[pc_var, comp_id]);
+            return self.load(self.t_f32, elem);
+        }
+        self.const_f32_as_f32(0.0)
+    }
+
+    fn read_ds_patch_reg_dyn(
+        &mut self,
+        base_imm: u32,
+        rel_op: &Sm5Operand,
+        comp: usize,
+    ) -> Result<u32, AlError> {
+        let dyn_reg = self.eval_dyn_reg_index(base_imm, rel_op)?;
+        let mut regs: Vec<u32> = self.decls.ds_patch_const_in_regs.keys().copied().collect();
+        for &k in self.ds_in_patch_vars.keys() {
+            if !regs.contains(&k) {
+                regs.push(k);
+            }
+        }
+        regs.sort_unstable();
+        let mut acc = self.const_f32_as_f32(0.0);
+        for k in regs {
+            let val = self.read_ds_patch_reg_static(k, comp);
+            let ck = self.const_u32(k);
+            let is_match = self.emit(OP_I_EQUAL, self.t_bool, &[dyn_reg, ck]);
+            acc = self.emit(OP_SELECT, self.t_f32, &[is_match, val, acc]);
+        }
+        Ok(acc)
+    }
+
     fn emit_hs_patch_outputs(&mut self) -> Result<(), AlError> {
         let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
         let regs: Vec<u32> = self.o_patch_vars.keys().copied().collect();
@@ -7206,21 +7371,19 @@ impl<'a> LowerCtx<'a> {
             let uv = self.load(self.t_v4u32, shadow_ptr);
             let fv = self.bitcast(self.t_v4f32, uv);
             if let Some(info) = self.decls.hs_patch_const_out_regs.get(&reg) {
-                if let Some(outer_idx) = info.tess_factor_outer_idx {
-                    if let Some(v_outer) = self.tess_level_outer_var {
-                        let s0 = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, 0]);
-                        let ci = self.const_u32(outer_idx.min(3));
-                        let dst_ptr = self.emit(OP_ACCESS_CHAIN, ptr_out_f32, &[v_outer, ci]);
-                        self.emit_void(OP_STORE, &[dst_ptr, s0]);
-                        continue;
-                    }
-                } else if let Some(inner_idx) = info.tess_factor_inner_idx {
-                    if let Some(v_inner) = self.tess_level_inner_var {
-                        let s0 = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, 0]);
-                        let ci = self.const_u32(inner_idx.min(1));
-                        let dst_ptr = self.emit(OP_ACCESS_CHAIN, ptr_out_f32, &[v_inner, ci]);
-                        self.emit_void(OP_STORE, &[dst_ptr, s0]);
-                        continue;
+                for comp in 0..4usize {
+                    if let Some((is_inner, tf_idx)) = info.tess_factor_comps[comp] {
+                        let target = if is_inner {
+                            self.tess_level_inner_var
+                        } else {
+                            self.tess_level_outer_var
+                        };
+                        if let Some(v_tf) = target {
+                            let s = self.emit(OP_COMPOSITE_EXTRACT, self.t_f32, &[fv, comp as u32]);
+                            let ci = self.const_u32(tf_idx.min(if is_inner { 1 } else { 3 }));
+                            let dst_ptr = self.emit(OP_ACCESS_CHAIN, ptr_out_f32, &[v_tf, ci]);
+                            self.emit_void(OP_STORE, &[dst_ptr, s]);
+                        }
                     }
                 }
             }
@@ -7390,7 +7553,6 @@ impl<'a> LowerCtx<'a> {
                         self.cur_phase_exit_lbl = Some(p_exit);
                         self.lower_phase_body(&p_body)?;
                         if !self.cur_terminated {
-                            self.emit_hs_patch_outputs()?;
                             self.invalidate_reg_cache();
                             self.emit_void(OP_BRANCH, &[p_exit]);
                         } else {
@@ -7413,7 +7575,6 @@ impl<'a> LowerCtx<'a> {
                 self.cur_phase_exit_lbl = Some(p_exit);
                 self.lower_phase_body(&p_body)?;
                 if !self.cur_terminated {
-                    self.emit_hs_patch_outputs()?;
                     self.invalidate_reg_cache();
                     self.emit_void(OP_BRANCH, &[p_exit]);
                 } else {
@@ -7424,6 +7585,7 @@ impl<'a> LowerCtx<'a> {
                 self.cur_phase_exit_lbl = None;
             }
 
+            self.emit_hs_patch_outputs()?;
             self.in_hs_patch_phase = false;
             self.emit_void(OP_BRANCH, &[merge_lbl]);
             self.emit_void(OP_LABEL, &[merge_lbl]);
@@ -8011,7 +8173,9 @@ impl<'a> LowerCtx<'a> {
                 // `if`/`loop`/`switch` remain valid structured SPIR-V without jumping past merges.
                 if self.stage == ShaderStage::Hull {
                     if self.in_hs_patch_phase {
-                        self.emit_hs_patch_outputs()?;
+                        if !cf_stack.is_empty() || self.cur_phase_exit_lbl.is_none() {
+                            self.emit_hs_patch_outputs()?;
+                        }
                     } else {
                         self.emit_hs_cp_outputs()?;
                     }

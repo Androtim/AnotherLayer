@@ -930,11 +930,15 @@ pub fn parse_sm5_hull_metadata(program: &Sm5Program) -> Result<HullShaderMetadat
         }
 
         for op in &insn.operands {
-            match reg_raw_of(op.reg_type) {
-                SM5_REG_OUTPUT_CONTROL_POINT_ID => reads_output_control_point_id = true,
-                SM5_REG_INPUT_FORK_INSTANCE_ID => reads_fork_instance_id = true,
-                SM5_REG_INPUT_JOIN_INSTANCE_ID => reads_join_instance_id = true,
-                _ => {}
+            let mut cur = Some(op);
+            while let Some(o) = cur {
+                match reg_raw_of(o.reg_type) {
+                    SM5_REG_OUTPUT_CONTROL_POINT_ID => reads_output_control_point_id = true,
+                    SM5_REG_INPUT_FORK_INSTANCE_ID => reads_fork_instance_id = true,
+                    SM5_REG_INPUT_JOIN_INSTANCE_ID => reads_join_instance_id = true,
+                    _ => {}
+                }
+                cur = o.rel_index.as_deref();
             }
         }
     }
@@ -1059,11 +1063,15 @@ pub fn parse_sm5_domain_metadata(program: &Sm5Program) -> Result<DomainShaderMet
         }
 
         for op in &insn.operands {
-            match reg_raw_of(op.reg_type) {
-                SM5_REG_INPUT_DOMAIN_POINT => reads_domain_point = true,
-                SM5_REG_INPUT_PRIMITIVE_ID => reads_primitive_id = true,
-                SM5_REG_INPUT_PATCH_CONSTANT => reads_patch_constants = true,
-                _ => {}
+            let mut cur = Some(op);
+            while let Some(o) = cur {
+                match reg_raw_of(o.reg_type) {
+                    SM5_REG_INPUT_DOMAIN_POINT => reads_domain_point = true,
+                    SM5_REG_INPUT_PRIMITIVE_ID => reads_primitive_id = true,
+                    SM5_REG_INPUT_PATCH_CONSTANT => reads_patch_constants = true,
+                    _ => {}
+                }
+                cur = o.rel_index.as_deref();
             }
         }
     }

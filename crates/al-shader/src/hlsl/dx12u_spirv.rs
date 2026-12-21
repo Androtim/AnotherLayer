@@ -2504,7 +2504,7 @@ impl<'a> Compiler<'a> {
                         self.spv.caps.insert(CAP_STORAGE_BUFFER_16BIT_ACCESS);
                     }
                     let (stride, elem_align) = self.std430_size_align(elem);
-                    let stride = align_up(stride.max(4), elem_align.max(4));
+                    let stride = align_up(stride.max(2), elem_align.max(2));
                     let rt_arr = self.spv.t_rt_arr(elem_spv, stride);
                     let block = self.spv.alloc();
                     push_inst(
@@ -4000,10 +4000,14 @@ impl<'a> Compiler<'a> {
     fn std430_size_align(&self, ty: &Ty) -> (u32, u32) {
         match ty {
             Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => (8, 8),
+            Ty::Scalar(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) => (2, 2),
             Ty::Scalar(_) => (4, 4),
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 2) => (16, 16),
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 3) => (24, 32),
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 4) => (32, 32),
+            Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, 2) => (4, 4),
+            Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, 3) => (6, 8),
+            Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, 4) => (8, 8),
             Ty::Vec(_, 2) => (8, 8),
             Ty::Vec(_, 3) => (12, 16),
             Ty::Vec(_, 4) => (16, 16),
@@ -4023,15 +4027,21 @@ impl<'a> Compiler<'a> {
             }
             Ty::Struct(name) => {
                 let mut off = 0u32;
-                let mut max_a = 4u32;
+                let mut max_a = 2u32;
+                let mut has_fields = false;
                 if let Some(s) = self.structs.get(name) {
+                    has_fields = !s.fields.is_empty();
                     for f in &s.fields {
                         let (fs, fa) = self.std430_size_align(&f.ty);
                         max_a = max_a.max(fa);
                         off = align_up(off, fa) + fs;
                     }
                 }
-                (align_up(off.max(4), max_a), max_a)
+                if !has_fields {
+                    (4, 4)
+                } else {
+                    (align_up(off, max_a), max_a)
+                }
             }
             _ => (16, 16),
         }
@@ -4071,7 +4081,7 @@ impl<'a> Compiler<'a> {
                     }
                     StructLayout::Storage => {
                         let (sz, al) = self.std430_size_align(elem);
-                        Some(align_up(sz.max(4), al))
+                        Some(align_up(sz.max(2), al.max(2)))
                     }
                     StructLayout::None => None,
                 };
@@ -4763,7 +4773,7 @@ impl<'a> Compiler<'a> {
                     self.spv.caps.insert(CAP_STORAGE_BUFFER_16BIT_ACCESS);
                 }
                 let (stride, elem_align) = self.std430_size_align(elem);
-                let stride = align_up(stride.max(4), elem_align.max(4));
+                let stride = align_up(stride.max(2), elem_align.max(2));
                 let inner_rt = self.spv.t_rt_arr(elem_spv, stride);
                 let block = self.spv.alloc();
                 push_inst(
