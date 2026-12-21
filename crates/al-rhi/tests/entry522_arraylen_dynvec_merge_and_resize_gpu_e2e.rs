@@ -118,22 +118,8 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
 
     float4 v = gA + float4((float)lane * 0.125, -0.25, 0.5, 0.75);
     float picked = v[idx];
-    // NOTE: Direct dynamic vector write `v[idx] = ...` currently hits a pre-existing
-    // bug in `crates/al-shader/src/hlsl/lower.rs:8106-8119` (`.unwrap_or(0)` overwrites
-    // lane 0 for every non-constant index; same pattern for `Ty::Mat` row writes at
-    // lines 8089-8105). Use explicit lane selection here until al-shader Entry #523 fixes it,
-    // while `entry522_direct_spirv_dynvec_and_linalg_gpu_e2e` executes OpVectorInsertDynamic
-    // and OpVectorExtractDynamic directly on Vulkan.
     float updated = picked + gB.x;
-    if (idx == 0u) {
-        v.x = updated;
-    } else if (idx == 1u) {
-        v.y = updated;
-    } else if (idx == 2u) {
-        v.z = updated;
-    } else {
-        v.w = updated;
-    }
+    v[idx] = updated;
 
     float2x3 m = float2x3(v.xyz, gB.xyz);
     float3x2 mt = transpose(m);
@@ -218,22 +204,8 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target0 {
 
     float4 v = gA + float4((float)lane * 0.125, -0.25, 0.5, 0.75);
     float picked = v[idx];
-    // NOTE: Direct dynamic vector write `v[idx] = ...` currently hits a pre-existing
-    // bug in `crates/al-shader/src/hlsl/lower.rs:8106-8119` (`.unwrap_or(0)` overwrites
-    // lane 0 for every non-constant index; same pattern for `Ty::Mat` row writes at
-    // lines 8089-8105). Use explicit lane selection here until al-shader Entry #523 fixes it,
-    // while `entry522_direct_spirv_dynvec_and_linalg_gpu_e2e` executes OpVectorInsertDynamic
-    // and OpVectorExtractDynamic directly on Vulkan.
     float updated = picked + gB.x;
-    if (idx == 0u) {
-        v.x = updated;
-    } else if (idx == 1u) {
-        v.y = updated;
-    } else if (idx == 2u) {
-        v.z = updated;
-    } else {
-        v.w = updated;
-    }
+    v[idx] = updated;
 
     float2x3 m = float2x3(v.xyz, gB.xyz);
     float3x2 mt = transpose(m);
