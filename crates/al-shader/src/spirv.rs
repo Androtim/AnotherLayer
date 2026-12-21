@@ -150,8 +150,23 @@ const OP_EMIT_STREAM_VERTEX: u16 = 220;
 const OP_END_STREAM_PRIMITIVE: u16 = 221;
 const OP_CONTROL_BARRIER: u16 = 224;
 const OP_MEMORY_BARRIER: u16 = 225;
+const OP_ATOMIC_LOAD: u16 = 227;
+const OP_ATOMIC_STORE: u16 = 228;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_I_INCREMENT: u16 = 232;
+const OP_ATOMIC_I_DECREMENT: u16 = 233;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAtomicIAdd
 const OP_ATOMIC_I_ADD: u16 = 234;
+const OP_ATOMIC_I_SUB: u16 = 235;
+const OP_ATOMIC_S_MIN: u16 = 236;
+const OP_ATOMIC_U_MIN: u16 = 237;
+const OP_ATOMIC_S_MAX: u16 = 238;
+const OP_ATOMIC_U_MAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+const OP_ATOMIC_F_ADD_EXT: u16 = 6035;
 const OP_PHI: u16 = 245;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
@@ -312,7 +327,9 @@ const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+const CAP_INT64_IMAGE_EXT: u32 = 5016;
 const CAP_SHADER_LAYER: u32 = 69;
 const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
 const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
@@ -339,6 +356,7 @@ const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
+const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
 
 pub const EXEC_MODEL_VERTEX: u32 = 0;
@@ -3098,6 +3116,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_int16_cap = false;
     let mut has_int64_cap = false;
     let mut has_int64_atomics_cap = false;
+    let mut has_int64_image_ext_cap = false;
     let mut has_min_lod_cap = false;
     let mut has_sparse_residency_cap = false;
     let mut has_demote_cap = false;
@@ -3188,12 +3207,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_group_non_uniform_arithmetic_cap = false;
     let mut has_group_non_uniform_ballot_cap = false;
     let mut has_group_non_uniform_shuffle_cap = false;
+    let mut has_group_non_uniform_shuffle_relative_cap = false;
     let mut has_group_non_uniform_quad_cap = false;
     let mut uses_sg_elect = false;
     let mut uses_sg_vote = false;
     let mut uses_sg_arithmetic = false;
     let mut uses_sg_ballot = false;
     let mut uses_sg_shuffle = false;
+    let mut uses_sg_shuffle_relative = false;
     let mut uses_sg_quad = false;
     let mut has_ray_tracing_cap = false;
     let mut has_ray_tracing_ext = false;
@@ -3311,7 +3332,34 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_matrix_mul_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
-    let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
+    struct AtomicCheck {
+        op: u16,
+        res_ty: Option<u32>,
+        ptr_id: u32,
+        scope_id: u32,
+        sem_id: u32,
+        unequal_sem_id: Option<u32>,
+        val_id: Option<u32>,
+        comp_id: Option<u32>,
+    }
+    struct BarrierCheck {
+        op: u16,
+        exec_scope_id: Option<u32>,
+        mem_scope_id: u32,
+        sem_id: u32,
+    }
+    struct GroupNonUniformCheck {
+        op: u16,
+        res_ty: u32,
+        res_id: u32,
+        exec_scope_id: u32,
+        val_id: Option<u32>,
+        extra_int_id: Option<u32>,
+        group_op: Option<u32>,
+    }
+    let mut pending_atomic_checks: Vec<AtomicCheck> = Vec::new();
+    let mut pending_barrier_checks: Vec<BarrierCheck> = Vec::new();
+    let mut pending_gnu_checks: Vec<GroupNonUniformCheck> = Vec::new();
     let mut pending_bitfield_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut cull_prim_vars: BTreeSet<u32> = BTreeSet::new();
     let mut per_prim_vars: BTreeSet<u32> = BTreeSet::new();
@@ -3418,6 +3466,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_int64_cap = true;
                     } else if cap == CAP_INT64_ATOMICS {
                         has_int64_atomics_cap = true;
+                    } else if cap == CAP_INT64_IMAGE_EXT {
+                        has_int64_image_ext_cap = true;
                     } else if cap == CAP_SPARSE_RESIDENCY {
                         has_sparse_residency_cap = true;
                     } else if cap == CAP_DEMOTE_TO_HELPER_INVOCATION {
@@ -3469,6 +3519,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         || cap == CAP_GROUP_NON_UNIFORM_ARITHMETIC
                         || cap == CAP_GROUP_NON_UNIFORM_BALLOT
                         || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE
+                        || cap == CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE
                         || cap == CAP_GROUP_NON_UNIFORM_QUAD
                     {
                         uses_subgroup_ops = true;
@@ -3481,6 +3532,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             CAP_GROUP_NON_UNIFORM_BALLOT => has_group_non_uniform_ballot_cap = true,
                             CAP_GROUP_NON_UNIFORM_SHUFFLE => {
                                 has_group_non_uniform_shuffle_cap = true
+                            }
+                            CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE => {
+                                has_group_non_uniform_shuffle_relative_cap = true
                             }
                             CAP_GROUP_NON_UNIFORM_QUAD => has_group_non_uniform_quad_cap = true,
                             _ => {}
@@ -4080,6 +4134,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         format!("OpControlBarrier requires 3 operands (got {})", ops.len()),
                     ));
                 }
+                pending_barrier_checks.push(BarrierCheck {
+                    op,
+                    exec_scope_id: Some(ops[0]),
+                    mem_scope_id: ops[1],
+                    sem_id: ops[2],
+                });
             }
             OP_MEMORY_BARRIER => {
                 if ops.len() != 2 {
@@ -4088,6 +4148,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         format!("OpMemoryBarrier requires 2 operands (got {})", ops.len()),
                     ));
                 }
+                pending_barrier_checks.push(BarrierCheck {
+                    op,
+                    exec_scope_id: None,
+                    mem_scope_id: ops[0],
+                    sem_id: ops[1],
+                });
             }
             OP_VARIABLE => {
                 if ops.len() < 3 {
@@ -4502,8 +4568,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_GROUP_NON_UNIFORM_ELECT => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformElect requires 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
                 uses_subgroup_ops = true;
                 uses_sg_elect = true;
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id: None,
+                    extra_int_id: None,
+                    group_op: None,
+                });
             }
             OP_VECTOR_TIMES_MATRIX | OP_MATRIX_TIMES_VECTOR | OP_MATRIX_TIMES_MATRIX => {
                 if ops.len() != 4 {
@@ -4557,17 +4641,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_GROUP_NON_UNIFORM_ALL
             | OP_GROUP_NON_UNIFORM_ANY
             | OP_GROUP_NON_UNIFORM_ALL_EQUAL => {
-                if ops.len() < 4 {
+                if ops.len() != 4 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "GroupNonUniform vote opcode {op} requires at least 4 operands (got {})",
+                            "GroupNonUniform vote opcode {op} requires 4 operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
                 uses_subgroup_ops = true;
                 uses_sg_vote = true;
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id: Some(ops[3]),
+                    extra_int_id: None,
+                    group_op: None,
+                });
             }
             OP_GROUP_NON_UNIFORM_BROADCAST
             | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
@@ -4577,23 +4670,42 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
             | OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB
             | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB => {
-                let min_ops = match op {
+                let req_ops = match op {
                     OP_GROUP_NON_UNIFORM_BROADCAST
                     | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT
                     | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => 5,
                     _ => 4,
                 };
-                if ops.len() < min_ops {
+                if ops.len() != req_ops {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "GroupNonUniform ballot opcode {op} requires at least {min_ops} operands (got {})",
+                            "GroupNonUniform ballot opcode {op} requires {req_ops} operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
                 uses_subgroup_ops = true;
                 uses_sg_ballot = true;
+                let (val_id, extra_int_id, group_op) = match op {
+                    OP_GROUP_NON_UNIFORM_BROADCAST
+                    | OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT => {
+                        (Some(ops[3]), Some(ops[4]), None)
+                    }
+                    OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                        (Some(ops[4]), None, Some(ops[3]))
+                    }
+                    _ => (Some(ops[3]), None, None),
+                };
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id,
+                    extra_int_id,
+                    group_op,
+                });
             }
             156 | 157 | 204 | 205 => {
                 // OpIsNan, OpIsInf, OpBitReverse, OpBitCount: (ResultType, ResultId, Operand)
@@ -4637,17 +4749,33 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
             | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
             | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
-                if ops.len() < 5 {
+                if ops.len() != 5 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "GroupNonUniform shuffle opcode {op} requires at least 5 operands (got {})",
+                            "GroupNonUniform shuffle opcode {op} requires 5 operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
                 uses_subgroup_ops = true;
-                uses_sg_shuffle = true;
+                if matches!(
+                    op,
+                    OP_GROUP_NON_UNIFORM_SHUFFLE_UP | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+                ) {
+                    uses_sg_shuffle_relative = true;
+                } else {
+                    uses_sg_shuffle = true;
+                }
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id: Some(ops[3]),
+                    extra_int_id: Some(ops[4]),
+                    group_op: None,
+                });
             }
             OP_GROUP_NON_UNIFORM_I_ADD
             | OP_GROUP_NON_UNIFORM_F_ADD
@@ -4662,21 +4790,48 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_GROUP_NON_UNIFORM_BITWISE_AND
             | OP_GROUP_NON_UNIFORM_BITWISE_OR
             | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
-                uses_subgroup_ops = true;
-                uses_sg_arithmetic = true;
-            }
-            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
-                if ops.len() < 5 {
+                if ops.len() != 5 && ops.len() != 6 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "GroupNonUniform quad opcode {op} requires at least 5 operands (got {})",
+                            "GroupNonUniform arithmetic opcode {op} requires 5 or 6 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                uses_subgroup_ops = true;
+                uses_sg_arithmetic = true;
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id: Some(ops[4]),
+                    extra_int_id: ops.get(5).copied(),
+                    group_op: Some(ops[3]),
+                });
+            }
+            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
+                if ops.len() != 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform quad opcode {op} requires 5 operands (got {})",
                             ops.len()
                         ),
                     ));
                 }
                 uses_subgroup_ops = true;
                 uses_sg_quad = true;
+                pending_gnu_checks.push(GroupNonUniformCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    exec_scope_id: ops[2],
+                    val_id: Some(ops[3]),
+                    extra_int_id: Some(ops[4]),
+                    group_op: None,
+                });
             }
             OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
@@ -4970,28 +5125,72 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     is_proj: false,
                 });
             }
-            229 // OpAtomicExchange
+            OP_ATOMIC_LOAD | OP_ATOMIC_I_INCREMENT | OP_ATOMIC_I_DECREMENT => {
+                if ops.len() != 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("atomic opcode {op} requires 5 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_atomic_checks.push(AtomicCheck {
+                    op,
+                    res_ty: Some(ops[0]),
+                    ptr_id: ops[2],
+                    scope_id: ops[3],
+                    sem_id: ops[4],
+                    unequal_sem_id: None,
+                    val_id: None,
+                    comp_id: None,
+                });
+            }
+            OP_ATOMIC_STORE => {
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpAtomicStore requires 4 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_atomic_checks.push(AtomicCheck {
+                    op,
+                    res_ty: None,
+                    ptr_id: ops[0],
+                    scope_id: ops[1],
+                    sem_id: ops[2],
+                    unequal_sem_id: None,
+                    val_id: Some(ops[3]),
+                    comp_id: None,
+                });
+            }
+            OP_ATOMIC_EXCHANGE
             | OP_ATOMIC_I_ADD
-            | 235 // OpAtomicISub
-            | 236 // OpAtomicSMin
-            | 237 // OpAtomicUMin
-            | 238 // OpAtomicSMax
-            | 239 // OpAtomicUMax
-            | 240 // OpAtomicAnd
-            | 241 // OpAtomicOr
-            | 242 // OpAtomicXor
-            => {
-                if ops.len() < 6 {
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_F_ADD_EXT => {
+                if ops.len() != 6 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!("atomic opcode {op} requires 6 operands (got {})", ops.len()),
                     ));
                 }
-                pending_atomic_checks.push((op, ops[0], ops[2]));
+                pending_atomic_checks.push(AtomicCheck {
+                    op,
+                    res_ty: Some(ops[0]),
+                    ptr_id: ops[2],
+                    scope_id: ops[3],
+                    sem_id: ops[4],
+                    unequal_sem_id: None,
+                    val_id: Some(ops[5]),
+                    comp_id: None,
+                });
             }
-            230 // OpAtomicCompareExchange
-            => {
-                if ops.len() < 8 {
+            OP_ATOMIC_COMPARE_EXCHANGE => {
+                if ops.len() != 8 {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
@@ -5000,7 +5199,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
-                pending_atomic_checks.push((op, ops[0], ops[2]));
+                pending_atomic_checks.push(AtomicCheck {
+                    op,
+                    res_ty: Some(ops[0]),
+                    ptr_id: ops[2],
+                    scope_id: ops[3],
+                    sem_id: ops[4],
+                    unequal_sem_id: Some(ops[5]),
+                    val_id: Some(ops[6]),
+                    comp_id: Some(ops[7]),
+                });
             }
             OP_SELECTION_MERGE => {
                 if !in_block || ops.len() < 2 {
@@ -5204,17 +5412,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 213 // OpDPdxCoarse
             | 214 // OpDPdyCoarse
             | 215 // OpFwidthCoarse
-            | 229 // OpAtomicExchange
-            | 230 // OpAtomicCompareExchange
+            | OP_ATOMIC_LOAD
+            | OP_ATOMIC_EXCHANGE
+            | OP_ATOMIC_COMPARE_EXCHANGE
+            | OP_ATOMIC_I_INCREMENT
+            | OP_ATOMIC_I_DECREMENT
             | OP_ATOMIC_I_ADD
-            | 235 // OpAtomicISub
-            | 236 // OpAtomicSMin
-            | 237 // OpAtomicUMin
-            | 238 // OpAtomicSMax
-            | 239 // OpAtomicUMax
-            | 240 // OpAtomicAnd
-            | 241 // OpAtomicOr
-            | 242 // OpAtomicXor
+            | OP_ATOMIC_I_SUB
+            | OP_ATOMIC_S_MIN
+            | OP_ATOMIC_U_MIN
+            | OP_ATOMIC_S_MAX
+            | OP_ATOMIC_U_MAX
+            | OP_ATOMIC_AND
+            | OP_ATOMIC_OR
+            | OP_ATOMIC_XOR
+            | OP_ATOMIC_F_ADD_EXT
             | OP_PHI
             | OP_EXT_INST
             | OP_GROUP_NON_UNIFORM_ELECT
@@ -5306,17 +5518,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
                 | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
                 | OP_GROUP_NON_UNIFORM_QUAD_SWAP
-                | 229 // OpAtomicExchange
-                | 230 // OpAtomicCompareExchange
+                | OP_ATOMIC_LOAD
+                | OP_ATOMIC_EXCHANGE
+                | OP_ATOMIC_COMPARE_EXCHANGE
+                | OP_ATOMIC_I_INCREMENT
+                | OP_ATOMIC_I_DECREMENT
                 | OP_ATOMIC_I_ADD
-                | 235 // OpAtomicISub
-                | 236 // OpAtomicSMin
-                | 237 // OpAtomicUMin
-                | 238 // OpAtomicSMax
-                | 239 // OpAtomicUMax
-                | 240 // OpAtomicAnd
-                | 241 // OpAtomicOr
-                | 242 // OpAtomicXor
+                | OP_ATOMIC_I_SUB
+                | OP_ATOMIC_S_MIN
+                | OP_ATOMIC_U_MIN
+                | OP_ATOMIC_S_MAX
+                | OP_ATOMIC_U_MAX
+                | OP_ATOMIC_AND
+                | OP_ATOMIC_OR
+                | OP_ATOMIC_XOR
+                | OP_ATOMIC_F_ADD_EXT
                 => {
                     if let Some(&ty_id) = ops.first() {
                         pending_defined_id_refs.push(("result type", ty_id));
@@ -5552,6 +5768,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         pending_defined_id_refs.push(("operand", val_id));
                         if in_block {
                             cur_block_uses.push((op, instruction_count, val_id));
+                        }
+                    }
+                }
+                OP_ATOMIC_STORE | OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {
+                    for &oid in ops {
+                        pending_defined_id_refs.push(("operand", oid));
+                        if in_block {
+                            cur_block_uses.push((op, instruction_count, oid));
                         }
                     }
                 }
@@ -6494,28 +6718,6 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "OpCapability Int64Atomics requires OpCapability Int64",
         ));
     }
-    for (atom_op, res_ty, ptr_id) in pending_atomic_checks {
-        if let Some(&ptr_ty) = id_types.get(&ptr_id) {
-            if let Some(&(_, pointee_ty)) = pointer_types.get(&ptr_ty) {
-                if pointee_ty != res_ty {
-                    return Err(AlError::parse(
-                        "shader::spirv",
-                        format!(
-                            "atomic opcode {atom_op} result type %{res_ty} does not match pointer pointee type %{pointee_ty}"
-                        ),
-                    ));
-                }
-            }
-        }
-        if int_types.get(&res_ty) == Some(&64) && !(has_int64_cap && has_int64_atomics_cap) {
-            return Err(AlError::parse(
-                "shader::spirv",
-                format!(
-                    "64-bit integer atomic opcode {atom_op} requires OpCapability Int64 and OpCapability Int64Atomics"
-                ),
-            ));
-        }
-    }
     for (bf_op, off_id, cnt_id) in pending_bitfield_checks {
         let op_name = match bf_op {
             OP_BIT_FIELD_INSERT => "OpBitFieldInsert",
@@ -6580,6 +6782,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         || uses_sg_arithmetic
         || uses_sg_ballot
         || uses_sg_shuffle
+        || uses_sg_shuffle_relative
         || uses_sg_quad;
     if uses_any_sg_instr && version < 0x0001_0300 {
         return Err(AlError::parse(
@@ -6617,6 +6820,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "GroupNonUniform shuffle instructions require OpCapability GroupNonUniformShuffle",
+        ));
+    }
+    if uses_sg_shuffle_relative && !has_group_non_uniform_shuffle_relative_cap {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "GroupNonUniform relative shuffle instructions (ShuffleUp/ShuffleDown) require OpCapability GroupNonUniformShuffleRelative",
         ));
     }
     if uses_sg_quad && !has_group_non_uniform_quad_cap {
@@ -6724,6 +6933,537 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             _ => raw,
         };
         int_const_vals.insert(cid, (val, is_neg));
+    }
+    // Entry #515 Rule A: OpAtomic* pointer, scope, semantics, value, and capability hygiene.
+    for ac in pending_atomic_checks {
+        if let Some(res_ty) = ac.res_ty {
+            require_defined_id("result type", res_ty)?;
+        }
+        let ptr_ty = require_id_type(&format!("atomic opcode {} pointer", ac.op), ac.ptr_id)?;
+        let Some(&(ptr_sc, pointee_ty)) = pointer_types.get(&ptr_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {} pointer operand %{} has non-pointer type %{ptr_ty} (expected OpTypePointer)",
+                    ac.op, ac.ptr_id
+                ),
+            ));
+        };
+        let is_scalar_int = int_types.contains_key(&pointee_ty);
+        let is_scalar_float = float_types.contains_key(&pointee_ty);
+        match ac.op {
+            OP_ATOMIC_F_ADD_EXT => {
+                if !is_scalar_float {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpAtomicFAddEXT pointer pointee type %{pointee_ty} must be scalar OpTypeFloat"
+                        ),
+                    ));
+                }
+            }
+            OP_ATOMIC_LOAD | OP_ATOMIC_STORE | OP_ATOMIC_EXCHANGE => {
+                if !is_scalar_int && !is_scalar_float {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "atomic opcode {} pointer pointee type %{pointee_ty} must be scalar OpTypeInt or OpTypeFloat",
+                            ac.op
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                if !is_scalar_int {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "atomic opcode {} pointer pointee type %{pointee_ty} must be scalar OpTypeInt",
+                            ac.op
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(res_ty) = ac.res_ty {
+            if pointee_ty != res_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "atomic opcode {} result type %{res_ty} does not match pointer pointee type %{pointee_ty}",
+                        ac.op
+                    ),
+                ));
+            }
+        }
+        require_defined_id("operand", ac.scope_id)?;
+        if !int_const_vals.contains_key(&ac.scope_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {} Scope operand %{} must be a scalar integer OpConstant",
+                    ac.op, ac.scope_id
+                ),
+            ));
+        }
+        require_defined_id("operand", ac.sem_id)?;
+        if !int_const_vals.contains_key(&ac.sem_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "atomic opcode {} Semantics operand %{} must be a scalar integer OpConstant",
+                    ac.op, ac.sem_id
+                ),
+            ));
+        }
+        if let Some(unequal_id) = ac.unequal_sem_id {
+            require_defined_id("operand", unequal_id)?;
+            if !int_const_vals.contains_key(&unequal_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpAtomicCompareExchange Unequal semantics operand %{unequal_id} must be a scalar integer OpConstant"
+                    ),
+                ));
+            }
+        }
+        if let Some(val_id) = ac.val_id {
+            let val_ty = require_id_type(&format!("atomic opcode {} value", ac.op), val_id)?;
+            if val_ty != pointee_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "atomic opcode {} Value operand %{val_id} type %{val_ty} does not match pointer pointee type %{pointee_ty}",
+                        ac.op
+                    ),
+                ));
+            }
+        }
+        if let Some(comp_id) = ac.comp_id {
+            let comp_ty = require_id_type("OpAtomicCompareExchange Comparator", comp_id)?;
+            if comp_ty != pointee_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpAtomicCompareExchange Comparator operand %{comp_id} type %{comp_ty} does not match pointer pointee type %{pointee_ty}"
+                    ),
+                ));
+            }
+        }
+        if int_types.get(&pointee_ty) == Some(&64) {
+            if !(has_int64_cap && has_int64_atomics_cap) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "64-bit integer atomic opcode {} requires OpCapability Int64 and OpCapability Int64Atomics",
+                        ac.op
+                    ),
+                ));
+            }
+            if ptr_sc == SC_IMAGE && !has_int64_image_ext_cap {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "64-bit integer Image atomic opcode {} requires OpCapability Int64ImageEXT",
+                        ac.op
+                    ),
+                ));
+            }
+        }
+    }
+    // Entry #515 Rule B: barrier scope/semantics and GroupNonUniform scope/type hygiene.
+    let require_barrier_scope = |op_name: &str,
+                                 label: &str,
+                                 scope_id: u32|
+     -> Result<(), AlError> {
+        require_defined_id("operand", scope_id)?;
+        let Some(&(val, is_neg)) = int_const_vals.get(&scope_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} {label} operand %{scope_id} must be a scalar integer OpConstant"
+                ),
+            ));
+        };
+        if is_neg || !(1..=4).contains(&val) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} {label} operand %{scope_id} value {val} (negative={is_neg}) must be in 1..=4"
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for bc in pending_barrier_checks {
+        let op_name = if bc.op == OP_CONTROL_BARRIER {
+            "OpControlBarrier"
+        } else {
+            "OpMemoryBarrier"
+        };
+        if let Some(exec_id) = bc.exec_scope_id {
+            require_barrier_scope(op_name, "Execution scope", exec_id)?;
+        }
+        require_barrier_scope(op_name, "Memory scope", bc.mem_scope_id)?;
+        require_defined_id("operand", bc.sem_id)?;
+        if !int_const_vals.contains_key(&bc.sem_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} Semantics operand %{} must be a scalar integer OpConstant",
+                    bc.sem_id
+                ),
+            ));
+        }
+    }
+    let is_uvec4 = |ty_id: u32| -> bool {
+        vec_types.get(&ty_id).is_some_and(|&(elem_ty, len)| {
+            len == 4
+                && int_types.get(&elem_ty).copied() == Some(32)
+                && int_signedness.get(&elem_ty).copied() == Some(0)
+        })
+    };
+    let is_scalar_u32 = |ty_id: u32| -> bool {
+        int_types.get(&ty_id).copied() == Some(32) && int_signedness.get(&ty_id).copied() == Some(0)
+    };
+    for gnu in pending_gnu_checks {
+        require_defined_id("result type", gnu.res_ty)?;
+        require_defined_id("operand", gnu.exec_scope_id)?;
+        let Some(&(scope_val, scope_neg)) = int_const_vals.get(&gnu.exec_scope_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "GroupNonUniform opcode {} %{} Execution scope %{} must be a scalar integer OpConstant equal to Subgroup (3)",
+                    gnu.op, gnu.res_id, gnu.exec_scope_id
+                ),
+            ));
+        };
+        if scope_neg || scope_val != u64::from(SCOPE_SUBGROUP) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "GroupNonUniform opcode {} %{} Execution scope %{} must be Subgroup (3), got {scope_val} (negative={scope_neg})",
+                    gnu.op, gnu.res_id, gnu.exec_scope_id
+                ),
+            ));
+        }
+        match gnu.op {
+            OP_GROUP_NON_UNIFORM_ELECT => {
+                if !bool_types.contains(&gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformElect %{} result type %{} must be scalar OpTypeBool",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_ALL | OP_GROUP_NON_UNIFORM_ANY => {
+                if !bool_types.contains(&gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform vote opcode {} %{} result type %{} must be scalar OpTypeBool",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("vote predicate");
+                let val_ty = require_id_type("GroupNonUniform predicate", val_id)?;
+                if !bool_types.contains(&val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform vote opcode {} %{} predicate %{val_id} must be scalar OpTypeBool (got type %{val_ty})",
+                            gnu.op, gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_ALL_EQUAL => {
+                if !bool_types.contains(&gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformAllEqual %{} result type %{} must be scalar OpTypeBool",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("AllEqual value");
+                let val_ty = require_id_type("OpGroupNonUniformAllEqual value", val_id)?;
+                if bool_shape(val_ty).is_none() && numeric_shape(val_ty).is_none() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformAllEqual %{} value %{val_id} type %{val_ty} must be scalar/vector bool, int, or float",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BALLOT => {
+                if !is_uvec4(gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallot %{} result type %{} must be uvec4 (OpTypeVector of 4 unsigned 32-bit ints)",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("Ballot predicate");
+                let val_ty = require_id_type("OpGroupNonUniformBallot predicate", val_id)?;
+                if !bool_types.contains(&val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallot %{} predicate %{val_id} must be scalar OpTypeBool (got type %{val_ty})",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_INVERSE_BALLOT => {
+                if !bool_types.contains(&gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformInverseBallot %{} result type %{} must be scalar OpTypeBool",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("InverseBallot value");
+                let val_ty = require_id_type("OpGroupNonUniformInverseBallot value", val_id)?;
+                if !is_uvec4(val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformInverseBallot %{} value %{val_id} must be uvec4 (got type %{val_ty})",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BALLOT_BIT_EXTRACT => {
+                if !bool_types.contains(&gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitExtract %{} result type %{} must be scalar OpTypeBool",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("BallotBitExtract value");
+                let val_ty = require_id_type("OpGroupNonUniformBallotBitExtract value", val_id)?;
+                if !is_uvec4(val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitExtract %{} value %{val_id} must be uvec4 (got type %{val_ty})",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+                let idx_id = gnu.extra_int_id.expect("BallotBitExtract index");
+                let idx_ty = require_id_type("OpGroupNonUniformBallotBitExtract index", idx_id)?;
+                if !int_types.contains_key(&idx_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitExtract %{} index %{idx_id} must be scalar OpTypeInt (got type %{idx_ty})",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+                if !is_scalar_u32(gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitCount %{} result type %{} must be scalar 32-bit unsigned int",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let group_op = gnu.group_op.expect("BallotBitCount GroupOperation");
+                if group_op > 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitCount %{} GroupOperation {group_op} must be 0 (Reduce), 1 (InclusiveScan), or 2 (ExclusiveScan)",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("BallotBitCount value");
+                let val_ty = require_id_type("OpGroupNonUniformBallotBitCount value", val_id)?;
+                if !is_uvec4(val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBallotBitCount %{} value %{val_id} must be uvec4 (got type %{val_ty})",
+                            gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BALLOT_FIND_LSB | OP_GROUP_NON_UNIFORM_BALLOT_FIND_MSB => {
+                if !is_scalar_u32(gnu.res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform ballot find opcode {} %{} result type %{} must be scalar 32-bit unsigned int",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("BallotFind value");
+                let val_ty = require_id_type("GroupNonUniform ballot find value", val_id)?;
+                if !is_uvec4(val_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform ballot find opcode {} %{} value %{val_id} must be uvec4 (got type %{val_ty})",
+                            gnu.op, gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => {
+                let val_id = gnu.val_id.expect("BroadcastFirst value");
+                let val_ty = require_id_type("OpGroupNonUniformBroadcastFirst value", val_id)?;
+                if val_ty != gnu.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpGroupNonUniformBroadcastFirst %{} value %{val_id} type %{val_ty} does not match result type %{}",
+                            gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_BROADCAST
+            | OP_GROUP_NON_UNIFORM_SHUFFLE
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_XOR
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_UP
+            | OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN
+            | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+            | OP_GROUP_NON_UNIFORM_QUAD_SWAP => {
+                let val_id = gnu.val_id.expect("GroupNonUniform value");
+                let val_ty =
+                    require_id_type(&format!("GroupNonUniform opcode {} value", gnu.op), val_id)?;
+                if val_ty != gnu.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform opcode {} %{} value %{val_id} type %{val_ty} does not match result type %{}",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let lane_id = gnu.extra_int_id.expect("GroupNonUniform int arg");
+                let lane_ty = require_id_type(
+                    &format!("GroupNonUniform opcode {} int operand", gnu.op),
+                    lane_id,
+                )?;
+                if !int_types.contains_key(&lane_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform opcode {} %{} integer operand %{lane_id} must be scalar OpTypeInt (got type %{lane_ty})",
+                            gnu.op, gnu.res_id
+                        ),
+                    ));
+                }
+            }
+            OP_GROUP_NON_UNIFORM_F_ADD
+            | OP_GROUP_NON_UNIFORM_F_MUL
+            | OP_GROUP_NON_UNIFORM_F_MIN
+            | OP_GROUP_NON_UNIFORM_F_MAX => {
+                if !matches!(numeric_shape(gnu.res_ty), Some((true, _, _))) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform float arithmetic opcode {} %{} result type %{} must be scalar or vector float",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("GroupNonUniform float value");
+                let val_ty =
+                    require_id_type(&format!("GroupNonUniform opcode {} value", gnu.op), val_id)?;
+                if val_ty != gnu.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform opcode {} %{} value %{val_id} type %{val_ty} does not match result type %{}",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                if let Some(cluster_id) = gnu.extra_int_id {
+                    let cluster_ty = require_id_type("GroupNonUniform ClusterSize", cluster_id)?;
+                    if !int_types.contains_key(&cluster_ty) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "GroupNonUniform opcode {} %{} ClusterSize %{cluster_id} must be scalar OpTypeInt",
+                                gnu.op, gnu.res_id
+                            ),
+                        ));
+                    }
+                }
+            }
+            OP_GROUP_NON_UNIFORM_I_ADD
+            | OP_GROUP_NON_UNIFORM_I_MUL
+            | OP_GROUP_NON_UNIFORM_S_MIN
+            | OP_GROUP_NON_UNIFORM_U_MIN
+            | OP_GROUP_NON_UNIFORM_S_MAX
+            | OP_GROUP_NON_UNIFORM_U_MAX
+            | OP_GROUP_NON_UNIFORM_BITWISE_AND
+            | OP_GROUP_NON_UNIFORM_BITWISE_OR
+            | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
+                if !matches!(numeric_shape(gnu.res_ty), Some((false, _, _))) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform integer arithmetic/bitwise opcode {} %{} result type %{} must be scalar or vector int",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                let val_id = gnu.val_id.expect("GroupNonUniform int value");
+                let val_ty =
+                    require_id_type(&format!("GroupNonUniform opcode {} value", gnu.op), val_id)?;
+                if val_ty != gnu.res_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "GroupNonUniform opcode {} %{} value %{val_id} type %{val_ty} does not match result type %{}",
+                            gnu.op, gnu.res_id, gnu.res_ty
+                        ),
+                    ));
+                }
+                if let Some(cluster_id) = gnu.extra_int_id {
+                    let cluster_ty = require_id_type("GroupNonUniform ClusterSize", cluster_id)?;
+                    if !int_types.contains_key(&cluster_ty) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "GroupNonUniform opcode {} %{} ClusterSize %{cluster_id} must be scalar OpTypeInt",
+                                gnu.op, gnu.res_id
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     for (ac_op, res_ty, res_id, base_id, indices) in pending_access_chain_checks {
         let op_name = if ac_op == OP_IN_BOUNDS_ACCESS_CHAIN {
@@ -13914,7 +14654,7 @@ mod tests {
         assert!(validate_spirv(&out)
             .unwrap_err()
             .message()
-            .contains("requires at least 5 operands"));
+            .contains("requires 5 operands"));
     }
 
     #[test]

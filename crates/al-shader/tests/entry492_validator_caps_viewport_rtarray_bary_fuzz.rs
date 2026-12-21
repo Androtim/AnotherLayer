@@ -75,6 +75,7 @@ const CAP_MULTI_VIEWPORT: u32 = 57;
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+const CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE: u32 = 66;
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 const CAP_SHADER_LAYER: u32 = 69;
 const CAP_SHADER_VIEWPORT_INDEX: u32 = 70;
@@ -544,14 +545,14 @@ fn entry492_validate_spirv_capability_hygiene_pos_and_neg() {
         (
             OP_GROUP_NON_UNIFORM_SHUFFLE_UP,
             &[3, 12, 7, 7, 7],
-            CAP_GROUP_NON_UNIFORM_SHUFFLE,
-            "GroupNonUniformShuffle",
+            CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE,
+            "GroupNonUniformShuffleRelative",
         ),
         (
             OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
             &[3, 12, 7, 7, 7],
-            CAP_GROUP_NON_UNIFORM_SHUFFLE,
-            "GroupNonUniformShuffle",
+            CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE,
+            "GroupNonUniformShuffleRelative",
         ),
         (
             OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
