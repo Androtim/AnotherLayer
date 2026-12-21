@@ -7,6 +7,8 @@ pub(super) const RIGHT_ALT: u16 = 0xe038;
 const LEVEL_THREE_SHIFT: u32 = 0xfe03;
 type KeyVisitor = unsafe extern "C" fn(Ptr, u32, Ptr);
 type Level = (u32, u32);
+// An absent probe differs from a real NoAction, which contributes zero.
+type FocusMasks = [Option<u32>; 6];
 
 #[derive(Clone, Copy)]
 struct AltProbe {
@@ -23,7 +25,7 @@ struct Sample {
     level_mask: u32,
     held_alt_mask: u32,
     shift_codes: [Option<u32>; 2],
-    ordinary_alt: [u32; 2],
+    ctrl_codes: [Option<u32>; 2],
     shift_actions: [Option<ShiftAction>; 2],
 }
 
@@ -36,7 +38,7 @@ struct ShiftAction {
 pub(super) struct Projection {
     generation: u64,
     cache: RefCell<VecDeque<(u32, Option<Sample>)>>,
-    focus_modifiers: RefCell<BTreeMap<u32, [u32; 3]>>,
+    focus_modifiers: RefCell<BTreeMap<u32, FocusMasks>>,
     #[cfg(test)]
     pub(super) builds: std::cell::Cell<usize>,
     count: LookupMap,
@@ -119,20 +121,9 @@ impl Projection {
         // SAFETY: this reads the live client state. Latched and locked
         // modifiers can select a level, but do not identify a held key action.
         let depressed = unsafe { (self.serialize_mods)(map.state, DEPRESSED_MODS) };
-        let candidates = [
-            (sample.alt_code, sample.held_alt_mask),
-            (
-                sample.shift_codes[0],
-                sample.shift_actions[0].map_or(0, |a| a.after_alt),
-            ),
-            (
-                sample.shift_codes[1],
-                sample.shift_actions[1].map_or(0, |a| a.after_alt),
-            ),
-        ];
         let held = |code| codes.clone().any(|key| key == code);
+        let possible = |mask| depressed & mask == mask;
         let supplied_by_others = |code| {
-            let mut cached = self.focus_modifiers.borrow_mut();
             codes
                 .clone()
                 .filter(|&key| key != code)
@@ -141,40 +132,36 @@ impl Projection {
                     if unsafe { (map.name)(map.keymap, key) }.is_null() {
                         return bits;
                     }
-                    let masks = cached.get(&key).copied().unwrap_or_else(|| {
-                        let masks = self.probe_focus_modifiers(map, key, sample.shift_codes);
-                        if cached.len() < 256 {
-                            cached.insert(key, masks);
-                        }
-                        masks
-                    });
-                    // A composite action is possible only if every one of
-                    // its bits is depressed. Keep alternatives separate
-                    // until this test, even when they share a selector.
-                    let alternate = candidates
-                        .iter()
-                        .filter_map(|&(code, mask)| (code == Some(key)).then_some(mask));
-                    masks
+                    // Test whole actions before combining their contributions.
+                    // A composite action needs every bit in the snapshot.
+                    self.focus_masks(map, key, &sample)
                         .into_iter()
-                        .chain(alternate)
-                        .filter(|&mask| depressed & mask == mask)
+                        .flatten()
+                        .filter(|&mask| possible(mask))
                         .fold(bits, |bits, mask| bits | mask)
                 })
         };
         let mut actions = HeldActions::default();
-        if let (Some(alt), mask) = candidates[0] {
-            if mask != 0 && depressed & mask == mask && held(alt) {
-                let other = supplied_by_others(alt);
-                // A retained ordinary Alt action can explain a bit that no
-                // other held key supplies. Do not assign another key's
-                // selector to right Alt just because both bits are set.
-                let ordinary = sample
-                    .ordinary_alt
-                    .into_iter()
-                    .any(|m| depressed & m == m && m & !mask & !other != 0);
-                if !ordinary && other & mask != mask {
-                    actions.0[0] = Some(alt);
-                }
+        let mask = sample.held_alt_mask;
+        if let Some(alt) = sample
+            .alt_code
+            .filter(|&key| mask != 0 && possible(mask) && held(key))
+        {
+            let other = supplied_by_others(alt);
+            // Two keys can hold the same selector. Reject AltGr only if
+            // an ordinary right Alt action also fits and either accounts
+            // for a unique bit or leaves no selector bit unexplained.
+            let ordinary = self
+                .focus_masks(map, alt, &sample)
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    m != mask
+                        && possible(m)
+                        && (m & !mask & !other != 0 || (other | m) & mask == mask)
+                });
+            if !ordinary {
+                actions.0[0] = Some(alt);
             }
         }
         for (i, action) in sample.shift_actions.into_iter().enumerate() {
@@ -182,7 +169,7 @@ impl Projection {
                 continue;
             };
             let mask = action.after_alt;
-            if !held(code) || depressed & mask != mask {
+            if !held(code) || !possible(mask) {
                 continue;
             }
             // An alternate NoAction depresses no bits at all. The absence
@@ -197,33 +184,39 @@ impl Projection {
         actions
     }
 
-    fn probe_focus_modifiers(&self, map: &Map, code: u32, shifts: [Option<u32>; 2]) -> [u32; 3] {
-        // Keep the masks for a fresh press and for a press after either
-        // Shift. The other key can retain its action after Shift goes up.
-        std::array::from_fn(|i| {
-            let shift = match i {
-                0 => None,
-                _ => match shifts[i - 1] {
-                    Some(key) if key != code => Some(key),
-                    _ => return 0,
-                },
-            };
-            let Some(server) = self.state(map) else {
-                return 0;
-            };
-            // SAFETY: this probe owns a fresh state on this keymap. Remove
-            // the Shift make before reading the other key's contribution.
+    fn focus_masks(&self, map: &Map, code: u32, sample: &Sample) -> FocusMasks {
+        let mut cache = self.focus_modifiers.borrow_mut();
+        if let Some(masks) = cache.get(&code) {
+            return *masks;
+        }
+        // A key can retain its action after the modifier that selected it
+        // goes up. Probe each side of Shift and Ctrl, and right Alt.
+        let [ls, rs] = sample.shift_codes;
+        let [lc, rc] = sample.ctrl_codes;
+        let prefixes = [None, ls, rs, lc, rc, sample.alt_code];
+        let masks = std::array::from_fn(|i| {
+            let prefix = prefixes[i];
+            if i != 0 && (prefix.is_none() || prefix == Some(code)) {
+                return None;
+            }
+            let server = self.state(map)?;
+            // SAFETY: the isolated state and both keycodes belong to this
+            // map. Release the prefix before reading the retained action.
             unsafe {
-                if let Some(shift) = shift {
-                    (self.update_key)(server.0, shift, 1);
+                if let Some(key) = prefix {
+                    (self.update_key)(server.0, key, 1);
                 }
                 (self.update_key)(server.0, code, 1);
-                if let Some(shift) = shift {
-                    (self.update_key)(server.0, shift, 0);
+                if let Some(key) = prefix {
+                    (self.update_key)(server.0, key, 0);
                 }
-                (self.serialize_mods)(server.0, DEPRESSED_MODS)
+                Some((self.serialize_mods)(server.0, DEPRESSED_MODS))
             }
-        })
+        });
+        if cache.len() < 256 {
+            cache.insert(code, masks);
+        }
+        masks
     }
 
     fn sample(&self, map: &Map) -> Option<Sample> {
@@ -279,7 +272,7 @@ impl Projection {
             };
             if !KeyboardProfile::is_printable_scan(scan)
                 && Projection::fixed_vk(scan).is_none()
-                && !matches!(scan, 42 | 54 | RIGHT_ALT)
+                && !matches!(scan, 29 | 0xe01d | 42 | 54 | RIGHT_ALT)
             {
                 return;
             }
@@ -469,7 +462,6 @@ impl Projection {
         // modifier. Probe each side on a fresh server state. Only unusual
         // actions need their own character table.
         let mut shift_actions = [None; 2];
-        let mut ordinary_alt = [0; 2];
         if let (Some(mask), Some(alt)) = (held_mask, code(RIGHT_ALT)) {
             use keyboard::HeldShift;
             for (slot, scan) in [42, 54].into_iter().enumerate() {
@@ -477,20 +469,13 @@ impl Projection {
                 let Some(server) = self.state(map) else {
                     continue;
                 };
-                // Measure Shift alone and the action retained by right Alt
-                // if Shift was released outside the window. Keep this probe
-                // separate from the opposite order below.
                 let Some(first) = self.state(map) else {
                     continue;
                 };
                 // SAFETY: this isolated server state uses the same keymap.
                 let alone = unsafe {
                     (self.update_key)(first.0, key, 1);
-                    let alone = (self.serialize_mods)(first.0, DEPRESSED_MODS);
-                    (self.update_key)(first.0, alt, 1);
-                    (self.update_key)(first.0, key, 0);
-                    ordinary_alt[slot] = (self.serialize_mods)(first.0, DEPRESSED_MODS);
-                    alone
+                    (self.serialize_mods)(first.0, DEPRESSED_MODS)
                 };
                 // SAFETY: Both states belong to this map. Use the actual
                 // action only if the Shift key selects the same group and
@@ -553,7 +538,7 @@ impl Projection {
             level_mask: altgr.map_or(0, |probe| probe.mask),
             held_alt_mask: held_mask.unwrap_or(0),
             shift_codes: [code(42), code(54)],
-            ordinary_alt,
+            ctrl_codes: [code(29), code(0xe01d)],
             shift_actions,
         })
     }

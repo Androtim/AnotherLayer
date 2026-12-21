@@ -591,40 +591,44 @@ mod tests {
         }
     }
 
+    const ALTGR_MENU: &str = r#"type="ONE_LEVEL", [ ISO_Level3_Shift ],
+        actions[Group1]=[ SetMods(modifiers=Mod5) ]"#;
+
+    fn right_alt_keymap_available() -> bool {
+        xkb::Library::open(c"libxkbcommon.so.0").is_some()
+            && std::path::Path::new("/usr/share/X11/xkb/symbols/pl").exists()
+    }
+
+    fn right_alt_keymap(menu: &str) -> String {
+        format!(
+            r#"xkb_keymap {{
+                xkb_keycodes {{ include "evdev" }};
+                xkb_types {{
+                    include "complete"
+                    type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
+                }};
+                xkb_compatibility {{ include "complete" }};
+                xkb_symbols {{
+                    include "pc+pl"
+                    replace key <RALT> {{ type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+                        actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] }};
+                    replace key <MENU> {{ {menu} }};
+                }};
+            }};"#
+        )
+    }
+
     #[test]
     fn xcb_focus_snapshot_preserves_right_alt_action() {
-        if xkb::Library::open(c"libxkbcommon.so.0").is_none()
-            || !std::path::Path::new("/usr/share/X11/xkb/symbols/pl").exists()
-        {
+        if !right_alt_keymap_available() {
             return;
         }
-        let source = |menu| {
-            format!(
-                r#"xkb_keymap {{
-                    xkb_keycodes {{ include "evdev" }};
-                    xkb_types {{
-                        include "complete"
-                        type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
-                    }};
-                    xkb_compatibility {{ include "complete" }};
-                    xkb_symbols {{
-                        include "pc+pl"
-                        replace key <RALT> {{ type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
-                            actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] }};
-                        replace key <MENU> {{ {menu} }};
-                    }};
-                }};"#
-            )
-        };
-        let fixed = source(
-            r#"type="ONE_LEVEL", [ ISO_Level3_Shift ],
-                actions[Group1]=[ SetMods(modifiers=Mod5) ]"#,
-        );
-        let gated = source(
+        let fixed = right_alt_keymap(ALTGR_MENU);
+        let gated = right_alt_keymap(
             r#"type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
                 actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ]"#,
         );
-        let composite = source(
+        let composite = right_alt_keymap(
             r#"type="TWO_LEVEL", [ Menu, ISO_Level3_Shift ],
                 actions[Group1]=[ NoAction(), SetMods(modifiers=Mod4+Mod5) ]"#,
         );
@@ -672,6 +676,45 @@ mod tests {
                 [InputUpdate::Keyboard(key, None)] if *key == alt.release()
             ));
         }
+    }
+
+    fn check_right_alt_after_menu_release(menu: &str, mask: u32) {
+        if !right_alt_keymap_available() {
+            return;
+        }
+        let mut x = snapshot_test_input(&right_alt_keymap(menu), mask, &[108, 135]);
+        let alt = x.held[&108];
+        assert_eq!((alt.action, alt.altgr), (KeyAction::Held, true));
+
+        x.update_masks([128, 0, 0, 0]);
+        x.event(&event(XCB_KEY_RELEASE, 135, 1));
+        x.finish_poll();
+        assert!(!x.held.contains_key(&135));
+        assert_eq!(x.held[&108], alt);
+        x.event(&event(XCB_KEY_PRESS, 46, 2));
+        assert_eq!(x.held[&46].text, Some('ł'));
+
+        x.pending_keys.clear();
+        x.event(&event(XCB_KEY_RELEASE, 108, 3));
+        x.finish_poll();
+        assert!(matches!(
+            x.pending_keys.as_slice(),
+            [InputUpdate::Keyboard(key, None)] if *key == alt.release()
+        ));
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_second_selector() {
+        check_right_alt_after_menu_release(ALTGR_MENU, 128);
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_menu_mod1() {
+        check_right_alt_after_menu_release(
+            r#"type="CTRL_MENU", [ Menu, Alt_L ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod1) ]"#,
+            136,
+        );
     }
 
     #[test]

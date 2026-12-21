@@ -703,6 +703,24 @@ fn polish_shift_selects_alt() -> TestKeyboard {
     TestKeyboard::with_symbols("pl", POLISH_SHIFT_SELECTS_ALT)
 }
 
+fn polish_with_menu(menu: &str) -> TestKeyboard {
+    TestKeyboard::from_keymap(&format!(
+        r#"xkb_keymap {{
+            xkb_keycodes {{ include "evdev" }};
+            xkb_types {{
+                include "complete"
+                type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
+            }};
+            xkb_compatibility {{ include "complete" }};
+            xkb_symbols {{
+                include "pc+pl"
+                {POLISH_SHIFT_SELECTS_ALT}
+                replace key <MENU> {{ {menu} }};
+            }};
+        }};"#
+    ))
+}
+
 #[test]
 fn keyboard_xkb_right_alt_action_depends_on_press_order() {
     run_keyboard(|env, hwnd| {
@@ -822,22 +840,10 @@ fn keyboard_xkb_focus_distinguishes_selector_from_gated_menu() {
         for held in [[100, 127], [127, 100]] {
             run_keyboard(|env, hwnd| {
                 let _window = VirtualKeyboardWindow::register(env, hwnd);
-                let mut host = TestKeyboard::from_keymap(&format!(
-                    r#"xkb_keymap {{
-                        xkb_keycodes {{ include "evdev" }};
-                        xkb_types {{
-                            include "complete"
-                            type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
-                        }};
-                        xkb_compatibility {{ include "complete" }};
-                        xkb_symbols {{
-                            include "pc+pl"
-                            {POLISH_SHIFT_SELECTS_ALT}
-                            replace key <MENU> {{ type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
-                                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ] }};
-                        }};
-                    }};"#
-                ));
+                let mut host = polish_with_menu(
+                    r#"type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
+                        actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ]"#,
+                );
                 host.enter_held(hwnd, [mask, 0, 0, 0], &held);
                 pump_virtual_hwnd_events(env);
                 assert!(get(hwnd, PM_REMOVE).is_none());
@@ -859,6 +865,63 @@ fn keyboard_xkb_focus_distinguishes_selector_from_gated_menu() {
             });
         }
     }
+}
+
+fn check_altgr_while_releasing_menu(menu: &str, mask: u32) {
+    for held in [[100, 127], [127, 100]] {
+        run_keyboard(|env, hwnd| {
+            let _window = VirtualKeyboardWindow::register(env, hwnd);
+            let api = Exports::resolve();
+            let mut host = polish_with_menu(menu);
+            host.enter_held(hwnd, [mask, 0, 0, 0], &held);
+            pump_virtual_hwnd_events(env);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+            assert_focus_modifier(0x5D, true, true);
+
+            let compare_l = |host: &mut TestKeyboard, mask| {
+                assert_focus_modifier(17, true, false);
+                assert_focus_modifier(165, true, true);
+                let masks = [mask, 0, 0, 0];
+                send(host, env, hwnd, masks, &[(38, true)]);
+                text(hwnd, &take(hwnd, 0x100, 76, 38), 0x102, 'ł');
+                send(host, env, hwnd, masks, &[(38, false)]);
+                take(hwnd, 0x101, 76, 38);
+                text(hwnd, &api.post_key(hwnd, 76, 38), 0x102, 'ł');
+                assert!(get(hwnd, PM_REMOVE).is_none());
+            };
+            compare_l(&mut host, mask);
+            send(&mut host, env, hwnd, [MOD5, 0, 0, 0], &[(127, false)]);
+            take(hwnd, 0x101, 0x5D, 0x15D);
+            assert_focus_modifier(0x5D, false, false);
+            compare_l(&mut host, MOD5);
+
+            send(&mut host, env, hwnd, [0; 4], &[(100, false)]);
+            take(hwnd, 0x101, 17, 29);
+            take(hwnd, 0x105, 18, 0x138);
+            assert_focus_modifier(17, false, false);
+            assert_focus_modifier(165, false, false);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+        });
+    }
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_altgr_alongside_fixed_menu_selector() {
+    check_altgr_while_releasing_menu(
+        r#"type="ONE_LEVEL", [ ISO_Level3_Shift ],
+            actions[Group1]=[ SetMods(modifiers=Mod5) ]"#,
+        MOD5,
+    );
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_altgr_alongside_menu_mod1() {
+    // MENU retains Mod1 from a Ctrl-selected action after Ctrl goes up.
+    check_altgr_while_releasing_menu(
+        r#"type="CTRL_MENU", [ Menu, Alt_L ],
+            actions[Group1]=[ NoAction(), SetMods(modifiers=Mod1) ]"#,
+        MOD1 | MOD5,
+    );
 }
 
 fn shift_mod3_keymap(selector: &str, action: &str, menu: &str) -> TestKeyboard {

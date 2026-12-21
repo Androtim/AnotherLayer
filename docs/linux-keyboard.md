@@ -207,8 +207,10 @@ and [X11](https://xorg.freedesktop.org/archive/current/doc/xproto/x11protocol.ht
 report the held keys without their press order. The bridge compares
 those keys and the depressed XKB modifiers with the actions it measured
 for right Alt and each Shift key. A lock or latch alone cannot establish
-which key caused a modifier. If another held key can account for the
-selector, the bridge avoids adding a synthetic Ctrl for right Alt.
+which key caused a modifier. Two held keys can select the same level.
+The bridge tests whether ordinary right Alt can explain the modifiers
+before it decides whether to add a synthetic Ctrl. It also accounts
+for actions that a key retains after you release Shift, Ctrl or AltGr.
 
 For example, a custom map can assign ordinary Alt to Shift+right Alt.
 If you release Shift before the window gains focus, a posted L still
