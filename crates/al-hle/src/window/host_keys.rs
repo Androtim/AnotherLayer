@@ -454,8 +454,13 @@ impl WindowRuntime {
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
         let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
         if right_alt_make {
-            // Keep the action of the make even after Shift or the group changes.
-            keyboard.right_alt_level = level_layout && (layout.profile.is_none() || key.altgr);
+            // A restored press can carry a newer group's profile. Keep the
+            // original action here. Keyboard::state gates Ctrl on the active group.
+            keyboard.right_alt_level = if layout.profile.is_some() {
+                key.altgr
+            } else {
+                level_layout
+            };
         }
         let synth = if up && key.vkey == 165 {
             keyboard.owes_ctrl

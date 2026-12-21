@@ -833,3 +833,116 @@ fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
         }
     });
 }
+
+#[test]
+fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
+    const MOD3: u32 = 1 << 5;
+    const MOD1: u32 = 1 << 3;
+    let mut results = Vec::new();
+    for (selector, overflow) in [(true, false), (false, false), (false, true), (true, true)] {
+        run_keyboard(|env, hwnd| {
+            let _window = VirtualKeyboardWindow::register(env, hwnd);
+            let api = Exports::resolve();
+            let mut host = TestKeyboard::from_keymap(
+                r#"xkb_keymap {
+                xkb_keycodes {
+                    minimum=8; maximum=255;
+                    <AC01>=38; <AC02>=39; <LFSH>=50; <RALT>=108;
+                };
+                xkb_types {
+                    type "ONE" { modifiers=None; };
+                    type "EXTRA" {
+                        modifiers=Shift+Mod3;
+                        map[Shift]=Level2;
+                        map[Mod3]=Level3;
+                        map[Shift+Mod3]=Level4;
+                    };
+                };
+                xkb_compatibility {
+                    interpret Shift_L { action=SetMods(modifiers=Shift); };
+                    interpret ISO_Level3_Shift { action=SetMods(modifiers=Mod3); };
+                };
+                xkb_symbols {
+                    name[Group1]="Custom";
+                    name[Group2]="Custom";
+                    key <AC01> { type="EXTRA", [a,A,NoSymbol,U2603] };
+                    key <AC02> { type="ONE", [s] };
+                    key <LFSH> { type="ONE", [Shift_L] };
+                    key <RALT> { type="ONE", symbols[Group1]=[ISO_Level3_Shift],
+                        symbols[Group2]=[Alt_R], actions[Group2]=[SetMods(modifiers=Mod1)] };
+                };
+            };"#,
+            );
+            let mask = if selector { MOD3 } else { MOD1 };
+            let first = [0, 0, 0, u32::from(!selector)];
+            send(&mut host, env, hwnd, first, &[]);
+            assert_eq!(host.profile().altgr, selector);
+            host.send(hwnd, first, &[(100, true)]);
+            host.send(hwnd, [mask, 0, 0, 1], &[]);
+            assert!(!host.profile().altgr);
+            if overflow {
+                // Fill up the queue. The next layout event restores right Alt
+                // with a profile where it no longer selects the third level.
+                let count = if selector { 4095 } else { 4096 };
+                let taps: Vec<_> = (0..count).flat_map(|_| [(31, true), (31, false)]).collect();
+                host.send(hwnd, [mask, 0, 0, 1], &taps);
+            }
+            send(&mut host, env, hwnd, [mask, 0, 0, 0], &[]);
+            assert!(host.profile().altgr);
+            while get(hwnd, PM_REMOVE).is_some() {}
+            // SAFETY: Query the active guest and post VK_A to the test window.
+            let ctrl = unsafe { hle_get_key_state(17) } < 0;
+            assert!(unsafe { hle_get_key_state(165) } < 0);
+            let translated = |key: Win64Msg| {
+                // SAFETY: The guest just retrieved this key message.
+                assert_ne!(unsafe { hle_translate_message(&key) }, 0);
+                get(hwnd, PM_REMOVE).map(|m| m.w_param)
+            };
+            unsafe { assert_ne!((api.post)(hwnd as _, 0x100, 65, 0x1e0001), 0) };
+            let posted = translated(take(hwnd, 0x100, 65, 30));
+            send(&mut host, env, hwnd, [mask, 0, 0, 0], &[(30, true)]);
+            let physical = get(hwnd, PM_REMOVE).unwrap();
+            assert_eq!(physical.w_param, 65);
+            let physical_msg = physical.message;
+            let live = translated(physical);
+            send(
+                &mut host,
+                env,
+                hwnd,
+                [mask, 0, 0, 0],
+                &[(30, false), (100, false)],
+            );
+            let mut releases = Vec::new();
+            while let Some(m) = get(hwnd, PM_REMOVE) {
+                releases.push(m.w_param);
+            }
+            eprintln!("selector={selector} overflow={overflow} ctrl={ctrl} posted={posted:?} physical={live:?} msg={physical_msg:#x} releases={releases:?}");
+            assert!(unsafe { hle_get_key_state(165) } >= 0);
+            assert!(unsafe { hle_get_key_state(17) } >= 0);
+            results.push((
+                selector,
+                overflow,
+                ctrl,
+                posted,
+                live,
+                physical_msg,
+                releases,
+            ));
+        });
+    }
+    for (selector, overflow, ctrl, posted, live, msg, releases) in results {
+        let expected = (!selector).then_some(97);
+        assert_eq!(live, expected);
+        assert_eq!(posted, expected, "selector={selector} overflow={overflow}");
+        assert_eq!(ctrl, selector);
+        assert_eq!(msg, if selector { 0x100 } else { 0x104 });
+        assert_eq!(
+            releases,
+            if selector {
+                vec![65, 17, 18]
+            } else {
+                vec![65, 18]
+            }
+        );
+    }
+}
