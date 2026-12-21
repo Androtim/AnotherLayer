@@ -9600,6 +9600,31 @@ mod dual_src_blend_tests {
         ));
     }
 
+    fn make_synthetic_d3d11_device_and_ctx(
+        label: &str,
+    ) -> (*mut D3d11ComObject, *mut D3d11ComObject) {
+        use crate::SimulatedRhiDevice;
+        use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_rhi::GraphicsDevice;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            label,
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+        let state = D3d11DeviceState::new(bridge, 1, 0xB000, 0, 1);
+        let dev = alloc_obj(D3d11Payload::Device(Arc::clone(&state)));
+        let ctx = alloc_obj(D3d11Payload::DeviceContext(Arc::clone(&state)));
+        (dev, ctx)
+    }
+
     #[test]
     fn entry501_d3d11_update_subresource_preserves_row_zero_and_offsets() {
         // Row offset for y=0 must be 0 (not 1 via dxgi_format_row_count's .max(1)).
@@ -9610,25 +9635,7 @@ mod dual_src_blend_tests {
         assert_eq!(dxgi_format_row_offset(71, 8), 2);
         assert_eq!(dxgi_format_row_count(28, 1), 1);
 
-        let mut dev_raw: *mut c_void = ptr::null_mut();
-        let mut ctx_raw: *mut c_void = ptr::null_mut();
-        let hr = unsafe {
-            d3d11_create_device_impl(
-                ptr::null_mut(),
-                1,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                0,
-                7,
-                &mut dev_raw,
-                ptr::null_mut(),
-                &mut ctx_raw,
-            )
-        };
-        assert_eq!(hr, S_OK);
-        let dev = dev_raw.cast::<D3d11ComObject>();
-        let ctx = ctx_raw.cast::<D3d11ComObject>();
+        let (dev, ctx) = make_synthetic_d3d11_device_and_ctx("d3d11-entry501-row0-test");
         assert!(!dev.is_null() && !ctx.is_null());
 
         let td = D3d11Texture2dDesc {
@@ -9726,25 +9733,7 @@ mod dual_src_blend_tests {
 
     #[test]
     fn entry503_d3d11_om_uav_binding_and_keep_sentinels() {
-        let mut dev_raw: *mut c_void = ptr::null_mut();
-        let mut ctx_raw: *mut c_void = ptr::null_mut();
-        let hr = unsafe {
-            d3d11_create_device_impl(
-                ptr::null_mut(),
-                1,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                0,
-                7,
-                &mut dev_raw,
-                ptr::null_mut(),
-                &mut ctx_raw,
-            )
-        };
-        assert_eq!(hr, S_OK);
-        let dev = dev_raw.cast::<D3d11ComObject>();
-        let ctx = ctx_raw.cast::<D3d11ComObject>();
+        let (dev, ctx) = make_synthetic_d3d11_device_and_ctx("d3d11-entry503-om-uav-test");
         assert_eq!(
             unsafe { *(*ctx).lp_vtbl.add(34) },
             cx_om_rt_uav as *const () as *const c_void
