@@ -10475,18 +10475,36 @@ impl<'a> Compiler<'a> {
                 push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[wg, sem]);
                 Ok(void_val)
             }
+            "DeviceMemoryBarrierWithGroupSync" => {
+                let wg = self.spv.const_u32(SCOPE_WORKGROUP);
+                let dev = self.spv.const_u32(SCOPE_DEVICE);
+                let sem = self
+                    .spv
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM | MEM_SEM_IMAGE_MEM);
+                push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[wg, dev, sem]);
+                Ok(void_val)
+            }
             "AllMemoryBarrierWithGroupSync" => {
                 let wg = self.spv.const_u32(SCOPE_WORKGROUP);
+                let dev = self.spv.const_u32(SCOPE_DEVICE);
                 let sem = self.spv.const_u32(
                     MEM_SEM_ACQUIRE_RELEASE
                         | MEM_SEM_WORKGROUP_MEM
                         | MEM_SEM_UNIFORM_MEM
                         | MEM_SEM_IMAGE_MEM,
                 );
-                push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[wg, wg, sem]);
+                push_inst(&mut self.fn_body, OP_CONTROL_BARRIER, &[wg, dev, sem]);
                 Ok(void_val)
             }
-            "AllMemoryBarrier" | "DeviceMemoryBarrier" => {
+            "DeviceMemoryBarrier" => {
+                let dev = self.spv.const_u32(SCOPE_DEVICE);
+                let sem = self
+                    .spv
+                    .const_u32(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_UNIFORM_MEM | MEM_SEM_IMAGE_MEM);
+                push_inst(&mut self.fn_body, OP_MEMORY_BARRIER, &[dev, sem]);
+                Ok(void_val)
+            }
+            "AllMemoryBarrier" => {
                 let dev = self.spv.const_u32(SCOPE_DEVICE);
                 let sem = self.spv.const_u32(
                     MEM_SEM_ACQUIRE_RELEASE

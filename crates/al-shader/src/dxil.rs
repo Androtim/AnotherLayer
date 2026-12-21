@@ -781,6 +781,7 @@ const GROUP_OP_EXCLUSIVE_SCAN: u32 = 2;
 const SEMANTICS_ACQUIRE_RELEASE: u32 = 0x0008;
 const SEMANTICS_UNIFORM_MEMORY: u32 = 0x0040;
 const SEMANTICS_WORKGROUP_MEMORY: u32 = 0x0100;
+const SEMANTICS_IMAGE_MEMORY: u32 = 0x0800;
 const SEMANTICS_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
 const IMAGE_OPERAND_BIAS: u32 = 0x01;
 const IMAGE_OPERAND_LOD: u32 = 0x02;
@@ -16702,7 +16703,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         sem_bits |= SEMANTICS_WORKGROUP_MEMORY;
                     }
                     if uav_global || uav_group {
-                        sem_bits |= SEMANTICS_UNIFORM_MEMORY;
+                        sem_bits |= SEMANTICS_UNIFORM_MEMORY | SEMANTICS_IMAGE_MEMORY;
                     }
                     if sem_bits != 0 {
                         sem_bits |= SEMANTICS_ACQUIRE_RELEASE;
@@ -22782,6 +22783,10 @@ mod spv16_spec_audit_tests {
         assert_eq!(
             SEMANTICS_WORKGROUP_MEMORY, 0x0100,
             "MemorySemantics::WorkgroupMemory"
+        );
+        assert_eq!(
+            SEMANTICS_IMAGE_MEMORY, 0x0800,
+            "MemorySemantics::ImageMemory"
         );
         assert_eq!(
             SEMANTICS_ACQUIRE_RELEASE_WORKGROUP, 0x0108,

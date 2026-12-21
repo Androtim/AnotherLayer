@@ -9328,7 +9328,7 @@ fn entry293_dxil_compute_groupshared_atomic_rmw_cmpxchg_and_barriers_validate() 
     assert!(ctrl_barriers.contains(&(
         Some(SCOPE_WORKGROUP),
         Some(SCOPE_DEVICE),
-        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY),
+        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY | SEMANTICS_IMAGE_MEMORY),
     )));
     let mem_barriers: Vec<(Option<u32>, Option<u32>)> = insts
         .iter()
@@ -9342,7 +9342,12 @@ fn entry293_dxil_compute_groupshared_atomic_rmw_cmpxchg_and_barriers_validate() 
         .collect();
     assert!(mem_barriers.contains(&(
         Some(SCOPE_DEVICE),
-        Some(SEMANTICS_ACQUIRE_RELEASE | SEMANTICS_UNIFORM_MEMORY | SEMANTICS_WORKGROUP_MEMORY),
+        Some(
+            SEMANTICS_ACQUIRE_RELEASE
+                | SEMANTICS_UNIFORM_MEMORY
+                | SEMANTICS_WORKGROUP_MEMORY
+                | SEMANTICS_IMAGE_MEMORY
+        ),
     )));
 }
 

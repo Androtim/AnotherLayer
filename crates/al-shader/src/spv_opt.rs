@@ -6181,6 +6181,16 @@ fn compact_module(m: &mut SpvModule) -> usize {
         }
     });
     let removed_tc = before_tg.saturating_sub(m.types_globals.len());
+    let mut live_dec_groups: BTreeSet<u32> = BTreeSet::new();
+    for d in &m.decorations {
+        if matches!(d.op, OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE)
+            && d.ops.iter().skip(1).any(|id| used_ids.contains(id))
+        {
+            if let Some(&grp) = d.ops.first() {
+                live_dec_groups.insert(grp);
+            }
+        }
+    }
     m.decorations.retain(|d| {
         if d.op == OP_DECORATION_GROUP {
             return true;
@@ -6188,7 +6198,9 @@ fn compact_module(m: &mut SpvModule) -> usize {
         if matches!(d.op, OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE) {
             return d.ops.iter().skip(1).any(|id| used_ids.contains(id));
         }
-        d.ops.first().is_some_and(|id| used_ids.contains(id))
+        d.ops
+            .first()
+            .is_some_and(|id| used_ids.contains(id) || live_dec_groups.contains(id))
     });
     m.debug.retain(|d| {
         if matches!(d.op, OP_NAME | OP_MEMBER_NAME) {
@@ -7045,6 +7057,8 @@ mod tests {
         let v_u = spv.alloc();
         let v_out = spv.alloc();
         spv.push(OP_ENTRY_POINT, &[5, f_main, 0x6E69_616D, v_in, v_out]);
+        spv.push(OP_DECORATE, &[v_u, 34, 0]); // DescriptorSet 0
+        spv.push(OP_DECORATE, &[v_u, 33, 0]); // Binding 0
 
         let t_void = spv.alloc();
         let t_bool = spv.alloc();

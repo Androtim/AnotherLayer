@@ -70,6 +70,7 @@ const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_GROUP_DECORATE: u16 = 74;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
@@ -347,6 +348,7 @@ const EXEC_MODE_STENCIL_REF_REPLACING_EXT: u32 = 5027;
 const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 
 const DEC_BLOCK: u32 = 2;
+const DEC_BUFFER_BLOCK: u32 = 3;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
 const DEC_NO_PERSPECTIVE: u32 = 13;
@@ -3085,6 +3087,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut layer_vars: BTreeSet<u32> = BTreeSet::new();
     let mut viewport_index_vars: BTreeSet<u32> = BTreeSet::new();
     let mut var_ptr_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut descriptor_vars: Vec<(u32, u32)> = Vec::new();
+    let mut descriptor_set_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut binding_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut block_structs: BTreeSet<u32> = BTreeSet::new();
+    let mut builtin_structs: BTreeSet<u32> = BTreeSet::new();
+    let mut struct_member_offsets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut struct_builtin_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut group_decorates: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut glsl_ext_ids: BTreeSet<u32> = BTreeSet::new();
     let mut uses_sparse_image_ops = false;
     let mut uses_demote_ops = false;
@@ -3435,6 +3445,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_DECORATE => {
+                if ops.get(1).copied() == Some(DEC_BUILTIN) {
+                    if let Some(&target_id) = ops.first() {
+                        builtin_structs.insert(target_id);
+                    }
+                }
                 if ops.get(1).copied() == Some(DEC_INDEX) && ops.len() != 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -3443,6 +3458,32 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ops.len()
                         ),
                     ));
+                } else if ops.get(1).copied() == Some(DEC_DESCRIPTOR_SET) {
+                    if ops.len() != 3 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpDecorate DescriptorSet requires 3 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    descriptor_set_vars.insert(ops[0]);
+                } else if ops.get(1).copied() == Some(DEC_BINDING) {
+                    if ops.len() != 3 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpDecorate Binding requires 3 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    binding_vars.insert(ops[0]);
+                } else if matches!(ops.get(1).copied(), Some(DEC_BLOCK | DEC_BUFFER_BLOCK)) {
+                    if let Some(&target_id) = ops.first() {
+                        block_structs.insert(target_id);
+                    }
                 } else if ops.get(1).copied() == Some(DEC_NON_UNIFORM) {
                     uses_non_uniform_descriptors = true;
                     uses_bindless_descriptors = true;
@@ -3553,6 +3594,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_MEMBER_DECORATE => {
+                if ops.get(2).copied() == Some(DEC_OFFSET) {
+                    if ops.len() != 4 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpMemberDecorate Offset requires 4 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    struct_member_offsets
+                        .entry(ops[0])
+                        .or_default()
+                        .insert(ops[1]);
+                } else if ops.get(2).copied() == Some(DEC_BUILTIN) {
+                    if let (Some(&struct_id), Some(&member_idx)) = (ops.first(), ops.get(1)) {
+                        struct_builtin_members
+                            .entry(struct_id)
+                            .or_default()
+                            .insert(member_idx);
+                    }
+                }
                 if ops.get(2).copied() == Some(DEC_BUILTIN)
                     && ops.get(3).copied() == Some(BUILTIN_LAYER)
                 {
@@ -3577,6 +3640,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     )
                 {
                     uses_tess_builtin = true;
+                }
+            }
+            OP_GROUP_DECORATE => {
+                if ops.len() >= 2 {
+                    group_decorates.push((ops[0], ops[1..].to_vec()));
                 }
             }
             OP_TYPE_VOID => {
@@ -3823,6 +3891,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_VARIABLE => {
                 if ops.len() >= 3 {
                     var_ptr_types.insert(ops[1], (ops[0], ops[2]));
+                    if !in_function
+                        && matches!(ops[2], SC_UNIFORM_CONSTANT | SC_UNIFORM | SC_STORAGE_BUFFER)
+                    {
+                        descriptor_vars.push((ops[1], ops[2]));
+                    }
                 }
                 if let Some(&sc) = ops.get(2) {
                     if sc == SC_UNIFORM {
@@ -6849,6 +6922,80 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
+            }
+        }
+    }
+
+    for (grp_id, targets) in group_decorates {
+        let has_set = descriptor_set_vars.contains(&grp_id);
+        let has_bind = binding_vars.contains(&grp_id);
+        let is_block = block_structs.contains(&grp_id);
+        let is_builtin = builtin_structs.contains(&grp_id);
+        for target in targets {
+            if has_set {
+                descriptor_set_vars.insert(target);
+            }
+            if has_bind {
+                binding_vars.insert(target);
+            }
+            if is_block {
+                block_structs.insert(target);
+            }
+            if is_builtin {
+                builtin_structs.insert(target);
+            }
+        }
+    }
+    for (var_id, sc) in descriptor_vars {
+        let sc_name = match sc {
+            SC_UNIFORM_CONSTANT => "UniformConstant",
+            SC_UNIFORM => "Uniform",
+            SC_STORAGE_BUFFER => "StorageBuffer",
+            _ => "descriptor",
+        };
+        if !descriptor_set_vars.contains(&var_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "module-scope {sc_name} OpVariable %{var_id} is missing OpDecorate DescriptorSet"
+                ),
+            ));
+        }
+        if !binding_vars.contains(&var_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "module-scope {sc_name} OpVariable %{var_id} is missing OpDecorate Binding"
+                ),
+            ));
+        }
+    }
+    for struct_id in block_structs {
+        if builtin_structs.contains(&struct_id) {
+            continue;
+        }
+        let Some(members) = struct_member_types.get(&struct_id) else {
+            continue;
+        };
+        let offsets = struct_member_offsets.get(&struct_id);
+        let builtin_members = struct_builtin_members.get(&struct_id);
+        // Skip BuiltIn-decorated interface blocks (such as gl_PerVertex).
+        if builtin_members.is_some_and(|bm| !bm.is_empty())
+            && (0..members.len() as u32).all(|m| builtin_members.is_some_and(|bm| bm.contains(&m)))
+        {
+            continue;
+        }
+        for member_idx in 0..members.len() as u32 {
+            if builtin_members.is_some_and(|bm| bm.contains(&member_idx)) {
+                continue;
+            }
+            if !offsets.is_some_and(|o| o.contains(&member_idx)) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "Block/BufferBlock OpTypeStruct %{struct_id} member {member_idx} is missing OpMemberDecorate Offset"
+                    ),
+                ));
             }
         }
     }
@@ -12375,6 +12522,8 @@ mod tests {
             ep.extend_from_slice(&encode_spirv_string("main"));
             sw.emit(OP_ENTRY_POINT, &ep);
             sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_ORIGIN_UPPER_LEFT]);
+            sw.emit(OP_DECORATE, &[var_si, DEC_DESCRIPTOR_SET, 0]);
+            sw.emit(OP_DECORATE, &[var_si, DEC_BINDING, 0]);
             sw.emit(OP_TYPE_VOID, &[t_void]);
             sw.emit(OP_TYPE_FUNCTION, &[t_fn, t_void]);
             sw.emit(OP_TYPE_FLOAT, &[t_f32, 32]);

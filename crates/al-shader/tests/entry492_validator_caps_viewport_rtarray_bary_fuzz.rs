@@ -397,6 +397,8 @@ fn entry492_validate_spirv_capability_hygiene_pos_and_neg() {
         }
         push_spv_inst(&mut s, OP_MEMORY_MODEL, &[0, 1]);
         append_ep(&mut s, EXEC_MODEL_RAY_GENERATION_KHR, 10, &[12]);
+        push_spv_inst(&mut s, OP_DECORATE, &[12, DEC_DESCRIPTOR_SET, 0]);
+        push_spv_inst(&mut s, OP_DECORATE, &[12, DEC_BINDING, 0]);
         push_spv_inst(&mut s, OP_TYPE_VOID, &[1]);
         push_spv_inst(&mut s, OP_TYPE_FUNCTION, &[2, 1]);
         push_spv_inst(&mut s, OP_TYPE_INT, &[3, 32, 0]);
