@@ -3170,7 +3170,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut struct_member_types: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut buffer_var_types: Vec<(u32, u32)> = Vec::new();
     let mut id_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut fn_types: BTreeMap<u32, (u32, Vec<u32>)> = BTreeMap::new();
+    let mut declared_functions: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut pending_store_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_load_checks: Vec<(u32, u32, u32)> = Vec::new();
+    struct PhiCheck {
+        res_ty: u32,
+        res_id: u32,
+        pairs: Vec<(u32, u32)>,
+    }
+    let mut pending_phi_checks: Vec<PhiCheck> = Vec::new();
+    let mut pending_fn_call_checks: Vec<(u32, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_convert_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
@@ -3560,6 +3570,48 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     pointer_types.insert(ops[0], (ops[1], ops[2]));
                 }
             }
+            OP_TYPE_FUNCTION => {
+                if ops.len() >= 2 {
+                    fn_types.insert(ops[0], (ops[1], ops[2..].to_vec()));
+                }
+            }
+            OP_FUNCTION_CALL => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpFunctionCall requires at least 3 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_fn_call_checks.push((ops[0], ops[1], ops[2], ops[3..].to_vec()));
+            }
+            OP_PHI => {
+                if !in_block {
+                    return Err(AlError::parse("shader::spirv", "OpPhi outside block"));
+                }
+                if ops.len() < 2 || (ops.len() - 2) % 2 != 0 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpPhi requires ResultType, ResultId, and (value, block) pairs (got {} operands)",
+                            ops.len()
+                        ),
+                    ));
+                }
+                let mut pairs = Vec::with_capacity((ops.len() - 2) / 2);
+                let mut pi = 2usize;
+                while pi + 1 < ops.len() {
+                    let val_id = ops[pi];
+                    let blk_id = ops[pi + 1];
+                    fn_label_refs.push(("OpPhi incoming block", blk_id));
+                    pairs.push((val_id, blk_id));
+                    pi += 2;
+                }
+                pending_phi_checks.push(PhiCheck {
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    pairs,
+                });
+            }
             OP_F_CONVERT | OP_S_CONVERT | OP_U_CONVERT => {
                 if ops.len() != 3 {
                     return Err(AlError::parse(
@@ -3631,10 +3683,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     indices: ops[4..].to_vec(),
                 });
             }
-            OP_STORE => {
-                if ops.len() >= 2 {
-                    pending_store_checks.push((ops[0], ops[1]));
+            OP_LOAD => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpLoad requires at least 3 operands (got {})", ops.len()),
+                    ));
                 }
+                pending_load_checks.push((ops[0], ops[1], ops[2]));
+            }
+            OP_STORE => {
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpStore requires at least 2 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_store_checks.push((ops[0], ops[1]));
             }
             OP_CONTROL_BARRIER => {
                 if ops.len() != 3 {
@@ -4372,6 +4437,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_COMPOSITE_EXTRACT
             | OP_COMPOSITE_INSERT
             | OP_COPY_OBJECT
+            | 84 // OpTranspose
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -4417,9 +4483,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_F_DIV
             | 137 // OpUMod
             | 138 // OpSRem
+            | 139 // OpSMod
             | 140 // OpFRem
+            | 141 // OpFMod
+            | 142 // OpVectorTimesScalar
+            | 143 // OpMatrixTimesScalar
+            | 144 // OpVectorTimesMatrix
+            | 145 // OpMatrixTimesVector
+            | 146 // OpMatrixTimesMatrix
+            | 147 // OpOuterProduct
+            | 148 // OpDot
             | 151 // OpUMulExtended
             | 152 // OpSMulExtended
+            | 154 // OpAny
+            | 155 // OpAll
             | 156 // OpIsNan
             | 157 // OpIsInf
             | 164 // OpLogicalEqual
@@ -4464,10 +4541,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 205 // OpBitCount
             | 207 // OpDPdx
             | 208 // OpDPdy
+            | 209 // OpFwidth
             | 210 // OpDPdxFine
             | 211 // OpDPdyFine
+            | 212 // OpFwidthFine
             | 213 // OpDPdxCoarse
             | 214 // OpDPdyCoarse
+            | 215 // OpFwidthCoarse
             | 229 // OpAtomicExchange
             | 230 // OpAtomicCompareExchange
             | OP_ATOMIC_I_ADD
@@ -4548,6 +4628,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_FUNCTION => {
                 if in_function {
                     return Err(AlError::parse("shader::spirv", "nested OpFunction"));
+                }
+                if ops.len() >= 4 {
+                    declared_functions.insert(ops[1], (ops[0], ops[3]));
                 }
                 in_function = true;
                 fn_labels.clear();
@@ -5450,15 +5533,54 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
         }
     }
+    for (res_ty, res_id, ptr_id) in pending_load_checks {
+        let Some(&ptr_ty) = id_types.get(&ptr_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpLoad %{res_id} pointer operand %{ptr_id} has unknown type (expected OpTypePointer)"
+                ),
+            ));
+        };
+        let Some(&(_, pointee_ty)) = pointer_types.get(&ptr_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpLoad %{res_id} pointer operand %{ptr_id} has non-pointer type %{ptr_ty} (expected OpTypePointer)"
+                ),
+            ));
+        };
+        if pointee_ty != res_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpLoad %{res_id} type mismatch on pointer %{ptr_id}: pointer pointee type is %{pointee_ty}, result type is %{res_ty}"
+                ),
+            ));
+        }
+    }
     for (ptr_id, val_id) in pending_store_checks {
         let Some(&ptr_ty) = id_types.get(&ptr_id) else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpStore pointer operand %{ptr_id} has unknown type (expected OpTypePointer)"
+                ),
+            ));
         };
         let Some(&(sc, pointee_ty)) = pointer_types.get(&ptr_ty) else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpStore pointer operand %{ptr_id} has non-pointer type %{ptr_ty} (expected OpTypePointer)"
+                ),
+            ));
         };
         let Some(&val_ty) = id_types.get(&val_id) else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpStore value operand %{val_id} on pointer %{ptr_id} has unknown type"),
+            ));
         };
         if pointee_ty != val_ty {
             let ctx = if sc == SC_OUTPUT {
@@ -5472,6 +5594,85 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "OpStore type mismatch on {ctx} %{ptr_id}: pointer expects type %{pointee_ty}, value has type %{val_ty}"
                 ),
             ));
+        }
+    }
+    for PhiCheck {
+        res_ty,
+        res_id,
+        pairs,
+    } in pending_phi_checks
+    {
+        for (val_id, blk_id) in pairs {
+            let Some(&val_ty) = id_types.get(&val_id) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpPhi %{res_id} incoming value %{val_id} from block %{blk_id} has unknown type"
+                    ),
+                ));
+            };
+            if val_ty != res_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpPhi %{res_id} type mismatch: result type is %{res_ty}, incoming value %{val_id} from block %{blk_id} has type %{val_ty}"
+                    ),
+                ));
+            }
+        }
+    }
+    for (res_ty, res_id, callee_id, args) in pending_fn_call_checks {
+        let Some(&(decl_ret_ty, fn_ty_id)) = declared_functions.get(&callee_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunctionCall %{res_id} callee %{callee_id} is not a declared OpFunction"
+                ),
+            ));
+        };
+        let Some((fn_ret_ty, param_types)) = fn_types.get(&fn_ty_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunctionCall %{res_id} callee %{callee_id} references unknown OpTypeFunction %{fn_ty_id}"
+                ),
+            ));
+        };
+        if res_ty != decl_ret_ty || res_ty != *fn_ret_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunctionCall %{res_id} return type mismatch for callee %{callee_id}: call expects %{res_ty}, function returns %{decl_ret_ty} (type says %{fn_ret_ty})"
+                ),
+            ));
+        }
+        if args.len() != param_types.len() {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunctionCall %{res_id} argument count mismatch for callee %{callee_id}: expected {}, got {}",
+                    param_types.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for (arg_idx, (&arg_id, &param_ty)) in args.iter().zip(param_types.iter()).enumerate() {
+            let Some(&arg_ty) = id_types.get(&arg_id) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpFunctionCall %{res_id} arg[{arg_idx}] %{arg_id} for callee %{callee_id} has unknown type"
+                    ),
+                ));
+            };
+            if arg_ty != param_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpFunctionCall %{res_id} arg[{arg_idx}] type mismatch for callee %{callee_id}: expected %{param_ty}, got %{arg_ty}"
+                    ),
+                ));
+            }
         }
     }
     let is_tess_model = matches!(

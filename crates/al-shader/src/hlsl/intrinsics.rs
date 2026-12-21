@@ -5777,11 +5777,16 @@ fn emit_interlocked(
                     ));
                 }
             }
-            if !matches!(elem_ty, Ty::Scalar(ScalarTy::Int | ScalarTy::Uint)) {
+            if !matches!(
+                elem_ty,
+                Ty::Scalar(ScalarTy::Int | ScalarTy::Uint | ScalarTy::Int64 | ScalarTy::Uint64)
+            ) {
                 return Err(l.err(
                     args[0].span,
                     "X3025",
-                    format!("`{name}` on typed UAV requires scalar int or uint element type"),
+                    format!(
+                        "`{name}` on typed UAV requires scalar int, uint, int64_t, or uint64_t element type"
+                    ),
                 ));
             }
             (

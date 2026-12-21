@@ -600,6 +600,11 @@ const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_INT64_IMAGE_EXT: u32 = 5016;
+const IMAGE_FORMAT_R32I: u32 = 24;
+const IMAGE_FORMAT_R32UI: u32 = 33;
+const IMAGE_FORMAT_R64UI: u32 = 40;
+const IMAGE_FORMAT_R64I: u32 = 41;
 const CAP_INT16: u32 = 22;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
@@ -6099,10 +6104,12 @@ impl<'a> DxilSpirvCtx<'a> {
         id
     }
 
-    fn elem_comp_ty(&self, elem_type: u32) -> (u8, u32) {
+    fn elem_comp_ty(&mut self, elem_type: u32) -> (u8, u32) {
         match elem_type {
             4 => (1, self.t_i32),
             5 => (2, self.t_u32),
+            6 => (3, self.ensure_i64_type()),
+            7 => (4, self.ensure_u64_type()),
             _ => (0, self.t_f32),
         }
     }
@@ -6144,6 +6151,14 @@ impl<'a> DxilSpirvCtx<'a> {
         if is_uav && img_fmt == 0 {
             self.spv.cap(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
             self.spv.cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
+        }
+        if img_fmt == IMAGE_FORMAT_R64UI
+            || img_fmt == IMAGE_FORMAT_R64I
+            || matches!(elem_type, 6 | 7)
+        {
+            self.spv.cap(CAP_INT64);
+            self.spv.cap(CAP_INT64_IMAGE_EXT);
+            self.spv.ext("SPV_EXT_shader_image_int64");
         }
         let sampled = if is_uav { 2 } else { 1 };
         // Use Depth=2 ("no indication") for sampled images so both normal Sample and Dref SampleCmp ops validate cleanly.
@@ -6809,7 +6824,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let uav_img_slots = std::mem::take(&mut slots.uav_img_slots);
         let uav_counter_slots = std::mem::take(&mut slots.uav_counter_slots);
         let mut scan_handles: BTreeMap<usize, (DxilResClass, u32, u32)> = BTreeMap::new();
-        let mut atomic_uav_imgs: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut atomic_uav_imgs: BTreeMap<(u32, u32), bool> = BTreeMap::new();
 
         let mut uses_tid = false;
         let mut uses_gid = false;
@@ -7020,7 +7035,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         if let Some(&(DxilResClass::Uav, space, reg)) =
                             args.get(1).and_then(|id| scan_handles.get(id))
                         {
-                            atomic_uav_imgs.insert((space, reg));
+                            let is_i64 = self.is_int64_llvm_ty(*ret_ty);
+                            let entry = atomic_uav_imgs.entry((space, reg)).or_insert(false);
+                            *entry |= is_i64;
                         }
                     }
                     if matches!(
@@ -7411,11 +7428,14 @@ impl<'a> DxilSpirvCtx<'a> {
         // Storage Image UAVs (u# RWTexture*)
         let _ = uses_tex_store;
         for (key, (shape, elem_type)) in uav_img_slots {
-            let is_atomic = atomic_uav_imgs.contains(&key);
-            let (eff_elem, img_fmt) = if is_atomic {
-                let et = if elem_type == 4 { 4 } else { 5 };
-                let fmt = if et == 4 { 24 } else { 33 };
-                (et, fmt)
+            let (eff_elem, img_fmt) = if let Some(&has_i64_atom) = atomic_uav_imgs.get(&key) {
+                match elem_type {
+                    6 => (6, IMAGE_FORMAT_R64I),
+                    7 => (7, IMAGE_FORMAT_R64UI),
+                    _ if has_i64_atom => (7, IMAGE_FORMAT_R64UI),
+                    4 => (4, IMAGE_FORMAT_R32I),
+                    _ => (5, IMAGE_FORMAT_R32UI),
+                }
             } else {
                 (elem_type, 0)
             };
@@ -8176,17 +8196,22 @@ impl<'a> DxilSpirvCtx<'a> {
                     || pc.sys_val_kind == 14
                     || pc.semantic_name.eq_ignore_ascii_case("SV_TESSFACTOR")
                     || pc.semantic_name.eq_ignore_ascii_case("SV_INSIDETESSFACTOR");
-                if !is_tf && created_pc.insert(pc.start_row) {
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_out_v4f32, v, SC_OUTPUT],
-                    );
-                    self.spv.dec(v, DEC_LOCATION, &[pc.start_row]);
-                    self.spv.dec(v, DEC_PATCH, &[]);
-                    self.hs_out_patch_vars.insert(pc.start_row, v);
-                    iface_vars.push(v);
+                if !is_tf {
+                    for r in 0..pc.rows.max(1) {
+                        let loc = pc.start_row.saturating_add(r);
+                        if created_pc.insert(loc) {
+                            let v = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.types_globals,
+                                OP_VARIABLE,
+                                &[ptr_out_v4f32, v, SC_OUTPUT],
+                            );
+                            self.spv.dec(v, DEC_LOCATION, &[loc]);
+                            self.spv.dec(v, DEC_PATCH, &[]);
+                            self.hs_out_patch_vars.insert(loc, v);
+                            iface_vars.push(v);
+                        }
+                    }
                 }
             }
         } else if is_ds {
@@ -8245,17 +8270,22 @@ impl<'a> DxilSpirvCtx<'a> {
                     || pc.sys_val_kind == 14
                     || pc.semantic_name.eq_ignore_ascii_case("SV_TESSFACTOR")
                     || pc.semantic_name.eq_ignore_ascii_case("SV_INSIDETESSFACTOR");
-                if !is_tf && created_pc.insert(pc.start_row) {
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_in_v4f32, v, SC_INPUT],
-                    );
-                    self.spv.dec(v, DEC_LOCATION, &[pc.start_row]);
-                    self.spv.dec(v, DEC_PATCH, &[]);
-                    self.ds_in_patch_vars.insert(pc.start_row, v);
-                    iface_vars.push(v);
+                if !is_tf {
+                    for r in 0..pc.rows.max(1) {
+                        let loc = pc.start_row.saturating_add(r);
+                        if created_pc.insert(loc) {
+                            let v = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.types_globals,
+                                OP_VARIABLE,
+                                &[ptr_in_v4f32, v, SC_INPUT],
+                            );
+                            self.spv.dec(v, DEC_LOCATION, &[loc]);
+                            self.spv.dec(v, DEC_PATCH, &[]);
+                            self.ds_in_patch_vars.insert(loc, v);
+                            iface_vars.push(v);
+                        }
+                    }
                 }
             }
         }
@@ -8264,7 +8294,15 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.spv.cap(CAP_GEOMETRY_STREAMS);
                 self.gs_use_streams = true;
             }
-            if (uses_gs_instance_id || self.module.gs_state.is_some_and(|g| g.instance_count > 1))
+            let gs_sig_uses_inv = self.module.inputs.iter().any(|s| {
+                s.sys_val_kind == 8 || s.semantic_name.eq_ignore_ascii_case("SV_GSINSTANCEID")
+            });
+            let gs_sig_uses_pid = self.module.inputs.iter().any(|s| {
+                s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
+            });
+            if (uses_gs_instance_id
+                || gs_sig_uses_inv
+                || self.module.gs_state.is_some_and(|g| g.instance_count > 1))
                 && self.in_invocation_id.is_none()
             {
                 let v_inv = self.spv.alloc();
@@ -8277,7 +8315,7 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.in_invocation_id = Some(v_inv);
                 iface_vars.push(v_inv);
             }
-            if uses_prim_id && self.in_primitive_id.is_none() {
+            if (uses_prim_id || gs_sig_uses_pid) && self.in_primitive_id.is_none() {
                 let v_pid = self.spv.alloc();
                 SpvEmitter::inst(
                     &mut self.spv.types_globals,
@@ -11673,6 +11711,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         .get(1)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
+                    let row_const = args
+                        .get(2)
+                        .and_then(|&a| self.resolve_const_u32(a, func_values));
                     let col = args
                         .get(3)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -11686,8 +11727,16 @@ impl<'a> DxilSpirvCtx<'a> {
                     let is_vid = sig.is_some_and(|s| {
                         s.sys_val_kind == 6 || s.semantic_name.eq_ignore_ascii_case("SV_VERTEXID")
                     });
+                    let is_prim_id_sig = sig.is_some_and(|s| {
+                        s.sys_val_kind == 7
+                            || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
+                    });
                     let is_iid = sig.is_some_and(|s| {
                         s.sys_val_kind == 8 || s.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID")
+                    });
+                    let is_gs_inv_sig = sig.is_some_and(|s| {
+                        s.sys_val_kind == 8
+                            || s.semantic_name.eq_ignore_ascii_case("SV_GSINSTANCEID")
                     });
                     let is_front_face = sig.is_some_and(|s| {
                         s.sys_val_kind == 9
@@ -11704,7 +11753,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 23
                             || s.semantic_name.eq_ignore_ascii_case("SV_BARYCENTRICS")
                     });
-                    let loc = sig.map_or(sig_id, |s| s.start_row);
+                    let base_row = sig.map_or(sig_id, |s| s.start_row);
+                    let row_count = sig.map_or(1, |s| s.rows.max(1));
+                    let loc = base_row.saturating_add(row_const.unwrap_or(0));
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
 
                     let val = if self.module.stage == ShaderStage::Vertex && is_vid {
@@ -11723,37 +11774,132 @@ impl<'a> DxilSpirvCtx<'a> {
                         } else {
                             self.const_u32(0)
                         }
+                    } else if self.module.stage == ShaderStage::Geometry && is_gs_inv_sig {
+                        if let Some(var_id) = self.in_invocation_id {
+                            let u = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
+                            self.bitcast_to(spv_ty, u, self.t_u32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
+                    } else if self.module.stage == ShaderStage::Geometry && is_prim_id_sig {
+                        if let Some(var_id) = self.in_primitive_id.or(self.in_prim_id) {
+                            let u = self.spv.alloc();
+                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_u32, u, var_id]);
+                            self.bitcast_to(spv_ty, u, self.t_u32)
+                        } else {
+                            let cu = self.const_u32(0);
+                            self.bitcast_to(spv_ty, cu, self.t_u32)
+                        }
                     } else if matches!(
                         self.module.stage,
                         ShaderStage::Geometry | ShaderStage::Hull | ShaderStage::Domain
                     ) {
-                        let var_opt = if is_pos {
-                            self.in_pos_var
+                        let max_verts = if self.module.stage == ShaderStage::Geometry {
+                            self.gs_input_vertex_count()
                         } else {
-                            self.in_loc_vars.get(&loc).copied()
+                            self.in_cp_arr_len
                         };
-                        if let Some(var_id) = var_opt {
-                            let (vtx_u, _) = self.resolve_val_scalar(
-                                args.get(4).copied().unwrap_or(0),
-                                func_values,
-                                Some(self.t_u32),
-                            );
-                            let ptr_in_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
-                            let elem_ptr = self.spv.alloc();
-                            if is_pos {
+                        let (vtx_raw, _) = self.resolve_val_scalar(
+                            args.get(4).copied().unwrap_or(0),
+                            func_values,
+                            Some(self.t_u32),
+                        );
+                        let max_v_c = self.const_u32(max_verts.saturating_sub(1));
+                        let vtx_u = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_EXT_INST,
+                            &[
+                                self.t_u32,
+                                vtx_u,
+                                self.glsl_id,
+                                GLSL_U_MIN,
+                                vtx_raw,
+                                max_v_c,
+                            ],
+                        );
+                        let ptr_in_v4 = self.ptr_type(SC_INPUT, self.t_v4f32);
+                        if is_pos {
+                            if let Some(var_id) = self.in_pos_var {
                                 let c0 = self.const_u32(0);
+                                let elem_ptr = self.spv.alloc();
                                 SpvEmitter::inst(
                                     &mut self.spv.body,
                                     OP_ACCESS_CHAIN,
                                     &[ptr_in_v4, elem_ptr, var_id, vtx_u, c0],
                                 );
-                            } else {
+                                let v4 = self.spv.alloc();
                                 SpvEmitter::inst(
                                     &mut self.spv.body,
-                                    OP_ACCESS_CHAIN,
-                                    &[ptr_in_v4, elem_ptr, var_id, vtx_u],
+                                    OP_LOAD,
+                                    &[self.t_v4f32, v4, elem_ptr],
                                 );
+                                let sc = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[self.t_f32, sc, v4, col_eff],
+                                );
+                                self.bitcast_to(spv_ty, sc, self.t_f32)
+                            } else {
+                                let cu = self.const_u32(0);
+                                self.bitcast_to(spv_ty, cu, self.t_u32)
                             }
+                        } else if row_const.is_none() && row_count > 1 {
+                            let (row_u, _) = self.resolve_val_scalar(
+                                args.get(2).copied().unwrap_or(0),
+                                func_values,
+                                Some(self.t_u32),
+                            );
+                            let mut acc = self.const_f32_global(0);
+                            for r in 0..row_count {
+                                if let Some(&var_id) =
+                                    self.in_loc_vars.get(&base_row.saturating_add(r))
+                                {
+                                    let elem_ptr = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_in_v4, elem_ptr, var_id, vtx_u],
+                                    );
+                                    let v4 = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_v4f32, v4, elem_ptr],
+                                    );
+                                    let sc = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[self.t_f32, sc, v4, col_eff],
+                                    );
+                                    let rc = self.const_u32(r);
+                                    let eq = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_I_EQUAL,
+                                        &[self.t_bool, eq, row_u, rc],
+                                    );
+                                    let sel = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SELECT,
+                                        &[self.t_f32, sel, eq, sc, acc],
+                                    );
+                                    acc = sel;
+                                }
+                            }
+                            self.bitcast_to(spv_ty, acc, self.t_f32)
+                        } else if let Some(&var_id) = self.in_loc_vars.get(&loc) {
+                            let elem_ptr = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_in_v4, elem_ptr, var_id, vtx_u],
+                            );
                             let v4 = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
@@ -11879,6 +12025,9 @@ impl<'a> DxilSpirvCtx<'a> {
                     .get(1)
                     .and_then(|&a| self.resolve_const_u32(a, func_values))
                     .unwrap_or(0);
+                let row_const = args
+                    .get(2)
+                    .and_then(|&a| self.resolve_const_u32(a, func_values));
                 let col = args
                     .get(3)
                     .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -11901,7 +12050,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 let is_stencil_out = sig.is_some_and(|s| {
                     s.sys_val_kind == 69 || s.semantic_name.eq_ignore_ascii_case("SV_STENCILREF")
                 });
-                let loc = sig.map_or(sig_id, |s| s.start_row);
+                let base_row = sig.map_or(sig_id, |s| s.start_row);
+                let row_count = sig.map_or(1, |s| s.rows.max(1));
+                let loc = base_row.saturating_add(row_const.unwrap_or(0));
                 let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
 
                 let (v_f, _) = self.resolve_val_scalar(val_arg, func_values, Some(self.t_f32));
@@ -11956,6 +12107,47 @@ impl<'a> DxilSpirvCtx<'a> {
                                 &[ptr_out_f32, elem_ptr, pos_var, inv_u, c0, col_c],
                             );
                             SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[elem_ptr, v_f]);
+                        }
+                    } else if row_const.is_none() && row_count > 1 {
+                        let (row_u, _) = self.resolve_val_scalar(
+                            args.get(2).copied().unwrap_or(0),
+                            func_values,
+                            Some(self.t_u32),
+                        );
+                        for r in 0..row_count {
+                            if let Some(&out_var) =
+                                self.out_loc_vars.get(&base_row.saturating_add(r))
+                            {
+                                let rc = self.const_u32(r);
+                                let eq = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_EQUAL,
+                                    &[self.t_bool, eq, row_u, rc],
+                                );
+                                let then_lbl = self.spv.alloc();
+                                let merge_lbl = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECTION_MERGE,
+                                    &[merge_lbl, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BRANCH_CONDITIONAL,
+                                    &[eq, then_lbl, merge_lbl],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[then_lbl]);
+                                let ep = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_out_f32, ep, out_var, inv_u, col_c],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[merge_lbl]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[merge_lbl]);
+                            }
                         }
                     } else if let Some(&out_var) = self.out_loc_vars.get(&loc) {
                         SpvEmitter::inst(
@@ -16480,10 +16672,9 @@ impl<'a> DxilSpirvCtx<'a> {
                         .get(1)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
                         .unwrap_or(0);
-                    let row = args
+                    let row_const = args
                         .get(2)
-                        .and_then(|&a| self.resolve_const_u32(a, func_values))
-                        .unwrap_or(0);
+                        .and_then(|&a| self.resolve_const_u32(a, func_values));
                     let col = args
                         .get(3)
                         .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -16499,15 +16690,34 @@ impl<'a> DxilSpirvCtx<'a> {
                         s.sys_val_kind == 14
                             || s.semantic_name.eq_ignore_ascii_case("SV_INSIDETESSFACTOR")
                     });
-                    let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                    let is_hs = self.module.stage == ShaderStage::Hull;
+                    let sc_patch = if is_hs { SC_OUTPUT } else { SC_INPUT };
+                    let ptr_f32 = self.ptr_type(sc_patch, self.t_f32);
                     let val = if is_outer {
                         if let Some(v_o) = self.tess_level_outer_var {
-                            let ci = self.const_u32(row.min(3));
+                            let ci = match row_const {
+                                Some(r) => self.const_u32(r.min(3)),
+                                None => {
+                                    let (row_u, _) = self.resolve_val_scalar(
+                                        args.get(2).copied().unwrap_or(0),
+                                        func_values,
+                                        Some(self.t_u32),
+                                    );
+                                    let c3 = self.const_u32(3);
+                                    let clamped = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_EXT_INST,
+                                        &[self.t_u32, clamped, self.glsl_id, GLSL_U_MIN, row_u, c3],
+                                    );
+                                    clamped
+                                }
+                            };
                             let ep = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
                                 OP_ACCESS_CHAIN,
-                                &[ptr_in_f32, ep, v_o, ci],
+                                &[ptr_f32, ep, v_o, ci],
                             );
                             let f = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
@@ -16518,12 +16728,29 @@ impl<'a> DxilSpirvCtx<'a> {
                         }
                     } else if is_inner {
                         if let Some(v_i) = self.tess_level_inner_var {
-                            let ci = self.const_u32(row.min(1));
+                            let ci = match row_const {
+                                Some(r) => self.const_u32(r.min(1)),
+                                None => {
+                                    let (row_u, _) = self.resolve_val_scalar(
+                                        args.get(2).copied().unwrap_or(0),
+                                        func_values,
+                                        Some(self.t_u32),
+                                    );
+                                    let c1 = self.const_u32(1);
+                                    let clamped = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_EXT_INST,
+                                        &[self.t_u32, clamped, self.glsl_id, GLSL_U_MIN, row_u, c1],
+                                    );
+                                    clamped
+                                }
+                            };
                             let ep = self.spv.alloc();
                             SpvEmitter::inst(
                                 &mut self.spv.body,
                                 OP_ACCESS_CHAIN,
-                                &[ptr_in_f32, ep, v_i, ci],
+                                &[ptr_f32, ep, v_i, ci],
                             );
                             let f = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
@@ -16533,22 +16760,78 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.bitcast_to(spv_ty, z, self.t_f32)
                         }
                     } else {
-                        let loc = sig.map_or(sig_id, |s| s.start_row.saturating_add(row));
+                        let base_row = sig.map_or(sig_id, |s| s.start_row);
+                        let row_count = sig.map_or(1, |s| s.rows.max(1));
                         let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
-                        if let Some(&pv) = self.ds_in_patch_vars.get(&loc) {
-                            let ci = self.const_u32(col_eff);
-                            let ep = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_in_f32, ep, pv, ci],
+                        let ci = self.const_u32(col_eff);
+                        if row_const.is_none() && row_count > 1 {
+                            let (row_u, _) = self.resolve_val_scalar(
+                                args.get(2).copied().unwrap_or(0),
+                                func_values,
+                                Some(self.t_u32),
                             );
-                            let f = self.spv.alloc();
-                            SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
-                            self.bitcast_to(spv_ty, f, self.t_f32)
+                            let mut acc = self.const_f32_global(0);
+                            for r in 0..row_count {
+                                let pv_opt = if is_hs {
+                                    self.hs_out_patch_vars
+                                        .get(&base_row.saturating_add(r))
+                                        .copied()
+                                } else {
+                                    self.ds_in_patch_vars
+                                        .get(&base_row.saturating_add(r))
+                                        .copied()
+                                };
+                                if let Some(pv) = pv_opt {
+                                    let ep = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_ACCESS_CHAIN,
+                                        &[ptr_f32, ep, pv, ci],
+                                    );
+                                    let f = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_LOAD,
+                                        &[self.t_f32, f, ep],
+                                    );
+                                    let rc = self.const_u32(r);
+                                    let eq = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_I_EQUAL,
+                                        &[self.t_bool, eq, row_u, rc],
+                                    );
+                                    let sel = self.spv.alloc();
+                                    SpvEmitter::inst(
+                                        &mut self.spv.body,
+                                        OP_SELECT,
+                                        &[self.t_f32, sel, eq, f, acc],
+                                    );
+                                    acc = sel;
+                                }
+                            }
+                            self.bitcast_to(spv_ty, acc, self.t_f32)
                         } else {
-                            let z = self.const_f32_global(0);
-                            self.bitcast_to(spv_ty, z, self.t_f32)
+                            let loc = base_row.saturating_add(row_const.unwrap_or(0));
+                            let pv_opt = if is_hs {
+                                self.hs_out_patch_vars.get(&loc).copied()
+                            } else {
+                                self.ds_in_patch_vars.get(&loc).copied()
+                            };
+                            if let Some(pv) = pv_opt {
+                                let ep = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_f32, ep, pv, ci],
+                                );
+                                let f = self.spv.alloc();
+                                SpvEmitter::inst(&mut self.spv.body, OP_LOAD, &[self.t_f32, f, ep]);
+                                self.bitcast_to(spv_ty, f, self.t_f32)
+                            } else {
+                                let z = self.const_f32_global(0);
+                                self.bitcast_to(spv_ty, z, self.t_f32)
+                            }
                         }
                     };
                     self.val_map.insert(
@@ -16566,10 +16849,9 @@ impl<'a> DxilSpirvCtx<'a> {
                     .get(1)
                     .and_then(|&a| self.resolve_const_u32(a, func_values))
                     .unwrap_or(0);
-                let row = args
+                let row_const = args
                     .get(2)
-                    .and_then(|&a| self.resolve_const_u32(a, func_values))
-                    .unwrap_or(0);
+                    .and_then(|&a| self.resolve_const_u32(a, func_values));
                 let col = args
                     .get(3)
                     .and_then(|&a| self.resolve_const_u32(a, func_values))
@@ -16588,7 +16870,24 @@ impl<'a> DxilSpirvCtx<'a> {
                 let ptr_out_f32 = self.ptr_type(SC_OUTPUT, self.t_f32);
                 if is_outer {
                     if let Some(v_o) = self.tess_level_outer_var {
-                        let ci = self.const_u32(row.min(3));
+                        let ci = match row_const {
+                            Some(r) => self.const_u32(r.min(3)),
+                            None => {
+                                let (row_u, _) = self.resolve_val_scalar(
+                                    args.get(2).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_u32),
+                                );
+                                let c3 = self.const_u32(3);
+                                let clamped = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_EXT_INST,
+                                    &[self.t_u32, clamped, self.glsl_id, GLSL_U_MIN, row_u, c3],
+                                );
+                                clamped
+                            }
+                        };
                         let ep = self.spv.alloc();
                         SpvEmitter::inst(
                             &mut self.spv.body,
@@ -16599,7 +16898,24 @@ impl<'a> DxilSpirvCtx<'a> {
                     }
                 } else if is_inner {
                     if let Some(v_i) = self.tess_level_inner_var {
-                        let ci = self.const_u32(row.min(1));
+                        let ci = match row_const {
+                            Some(r) => self.const_u32(r.min(1)),
+                            None => {
+                                let (row_u, _) = self.resolve_val_scalar(
+                                    args.get(2).copied().unwrap_or(0),
+                                    func_values,
+                                    Some(self.t_u32),
+                                );
+                                let c1 = self.const_u32(1);
+                                let clamped = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_EXT_INST,
+                                    &[self.t_u32, clamped, self.glsl_id, GLSL_U_MIN, row_u, c1],
+                                );
+                                clamped
+                            }
+                        };
                         let ep = self.spv.alloc();
                         SpvEmitter::inst(
                             &mut self.spv.body,
@@ -16609,17 +16925,62 @@ impl<'a> DxilSpirvCtx<'a> {
                         SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
                     }
                 } else {
-                    let loc = sig.map_or(sig_id, |s| s.start_row.saturating_add(row));
+                    let base_row = sig.map_or(sig_id, |s| s.start_row);
+                    let row_count = sig.map_or(1, |s| s.rows.max(1));
                     let col_eff = sig.map_or(col, |s| (s.start_col + col).min(3));
-                    if let Some(&pv) = self.hs_out_patch_vars.get(&loc) {
-                        let ci = self.const_u32(col_eff);
-                        let ep = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_out_f32, ep, pv, ci],
+                    let ci = self.const_u32(col_eff);
+                    if row_const.is_none() && row_count > 1 {
+                        let (row_u, _) = self.resolve_val_scalar(
+                            args.get(2).copied().unwrap_or(0),
+                            func_values,
+                            Some(self.t_u32),
                         );
-                        SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
+                        for r in 0..row_count {
+                            if let Some(&pv) =
+                                self.hs_out_patch_vars.get(&base_row.saturating_add(r))
+                            {
+                                let rc = self.const_u32(r);
+                                let eq = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_I_EQUAL,
+                                    &[self.t_bool, eq, row_u, rc],
+                                );
+                                let then_lbl = self.spv.alloc();
+                                let merge_lbl = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_SELECTION_MERGE,
+                                    &[merge_lbl, 0],
+                                );
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_BRANCH_CONDITIONAL,
+                                    &[eq, then_lbl, merge_lbl],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[then_lbl]);
+                                let ep = self.spv.alloc();
+                                SpvEmitter::inst(
+                                    &mut self.spv.body,
+                                    OP_ACCESS_CHAIN,
+                                    &[ptr_out_f32, ep, pv, ci],
+                                );
+                                SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_BRANCH, &[merge_lbl]);
+                                SpvEmitter::inst(&mut self.spv.body, OP_LABEL, &[merge_lbl]);
+                            }
+                        }
+                    } else {
+                        let loc = base_row.saturating_add(row_const.unwrap_or(0));
+                        if let Some(&pv) = self.hs_out_patch_vars.get(&loc) {
+                            let ep = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_out_f32, ep, pv, ci],
+                            );
+                            SpvEmitter::inst(&mut self.spv.body, OP_STORE, &[ep, v_f]);
+                        }
                     }
                 }
                 self.body_ops += 1;

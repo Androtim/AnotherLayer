@@ -166,8 +166,8 @@ pub(crate) fn sm5_res_ret_info(elem_ty: &Ty, norm: NormKind) -> (u32, u32) {
     let code = match (norm, elem_ty.scalar_kind().unwrap_or(ScalarTy::Float)) {
         (NormKind::Unorm, ScalarTy::Float) => 1u32, // D3D10_RETURN_TYPE_UNORM
         (NormKind::Snorm, ScalarTy::Float) => 2u32, // D3D10_RETURN_TYPE_SNORM
-        (_, ScalarTy::Int | ScalarTy::Int16) => 3u32,
-        (_, ScalarTy::Uint | ScalarTy::Uint16) => 4u32,
+        (_, ScalarTy::Int | ScalarTy::Int16 | ScalarTy::Int64) => 3u32,
+        (_, ScalarTy::Uint | ScalarTy::Uint16 | ScalarTy::Uint64) => 4u32,
         _ => 5u32,
     };
     let word = code | (code << 4) | (code << 8) | (code << 12);

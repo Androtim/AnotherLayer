@@ -248,6 +248,9 @@ const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_INT64_IMAGE_EXT: u32 = 5016;
+const IMAGE_FORMAT_R64UI: u32 = 40;
+const IMAGE_FORMAT_R64I: u32 = 41;
 const CAP_INT16: u32 = 22;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
@@ -609,7 +612,9 @@ struct ProgramDecls {
     uav_typed: BTreeMap<(u32, u32), Sm5TexDecl>,
     uav_img_arrays: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)>, // sym_id -> (space, lo, hi, decl)
     atomic_uav_imgs: BTreeSet<(u32, u32)>,
+    atomic64_uav_imgs: BTreeSet<(u32, u32)>,
     atomic_uav_img_arrays: BTreeSet<u32>,
+    atomic64_uav_img_arrays: BTreeSet<u32>,
     coherent_uavs: BTreeSet<(u32, u32)>,
     coherent_uav_arrays: BTreeSet<u32>,
     force_early_depth_stencil: bool,
@@ -835,7 +840,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uav_typed = BTreeMap::new();
     let mut uav_img_arrays_all: BTreeMap<u32, (u32, u32, u32, Sm5TexDecl)> = BTreeMap::new();
     let mut atomic_uav_imgs = BTreeSet::new();
+    let mut atomic64_uav_imgs = BTreeSet::new();
     let mut atomic_uav_img_arrays = BTreeSet::new();
+    let mut atomic64_uav_img_arrays = BTreeSet::new();
     let mut coherent_uavs = BTreeSet::new();
     let mut coherent_uav_arrays = BTreeSet::new();
     let mut force_early_depth_stencil = false;
@@ -2002,7 +2009,20 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     match s_res.reg_type {
                         Sm5RegType::UnorderedAccessView => {
                             let key = LowerCtx::resolve_res_key(is_sm51, &uav_id_space, s_res);
-                            uav_buf_u64_keys.insert(key);
+                            if uav_typed.contains_key(&key) {
+                                atomic_uav_imgs.insert(key);
+                                atomic64_uav_imgs.insert(key);
+                            } else {
+                                uav_buf_u64_keys.insert(key);
+                            }
+                            if is_sm51 {
+                                if let Some(&sym_id) = s_res.indices.first() {
+                                    if uav_img_arrays_all.contains_key(&sym_id) {
+                                        atomic_uav_img_arrays.insert(sym_id);
+                                        atomic64_uav_img_arrays.insert(sym_id);
+                                    }
+                                }
+                            }
                         }
                         Sm5RegType::ThreadGroupSharedMemory => {
                             let slot = s_res.indices.first().copied().unwrap_or(0);
@@ -2331,7 +2351,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uav_typed,
         uav_img_arrays,
         atomic_uav_imgs,
+        atomic64_uav_imgs,
         atomic_uav_img_arrays,
+        atomic64_uav_img_arrays,
         coherent_uavs,
         coherent_uav_arrays,
         force_early_depth_stencil,
@@ -3505,7 +3527,19 @@ impl<'a> LowerCtx<'a> {
             self.b.cap(CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT);
             self.b.cap(CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
         }
-        let (comp_ty, _) = self.ret_vec4_ty(ret);
+        let comp_ty = if img_fmt == IMAGE_FORMAT_R64I {
+            self.b.cap(CAP_INT64);
+            self.b.cap(CAP_INT64_IMAGE_EXT);
+            self.b.ext("SPV_EXT_shader_image_int64");
+            self.ensure_i64_type()
+        } else if img_fmt == IMAGE_FORMAT_R64UI {
+            self.b.cap(CAP_INT64);
+            self.b.cap(CAP_INT64_IMAGE_EXT);
+            self.b.ext("SPV_EXT_shader_image_int64");
+            self.ensure_u64_type()
+        } else {
+            self.ret_vec4_ty(ret).0
+        };
         let sampled = if is_uav { 2 } else { 1 };
         // Use Depth=2 ("no indication") for sampled non-buffer images so both normal Sample and Dref SampleCmp ops validate cleanly.
         let depth_op = if is_uav || spv_dim == 5 { 0 } else { 2 };
@@ -3816,7 +3850,13 @@ impl<'a> LowerCtx<'a> {
             self.decls.uav_typed.iter().map(|(&k, &v)| (k, v)).collect();
         for (key, decl) in typed_uavs {
             let img_fmt = if self.decls.atomic_uav_imgs.contains(&key) {
-                if decl.ret == Sm5RetKind::S32 {
+                if self.decls.atomic64_uav_imgs.contains(&key) {
+                    if decl.ret == Sm5RetKind::S32 {
+                        IMAGE_FORMAT_R64I
+                    } else {
+                        IMAGE_FORMAT_R64UI
+                    }
+                } else if decl.ret == Sm5RetKind::S32 {
                     24 // ImageFormat::R32i
                 } else {
                     33 // ImageFormat::R32ui
@@ -3871,7 +3911,13 @@ impl<'a> LowerCtx<'a> {
                 .collect();
             for (sym_id, (_space, lo, hi, decl)) in img_arrs {
                 let img_fmt = if self.decls.atomic_uav_img_arrays.contains(&sym_id) {
-                    if decl.ret == Sm5RetKind::S32 {
+                    if self.decls.atomic64_uav_img_arrays.contains(&sym_id) {
+                        if decl.ret == Sm5RetKind::S32 {
+                            IMAGE_FORMAT_R64I
+                        } else {
+                            IMAGE_FORMAT_R64UI
+                        }
+                    } else if decl.ret == Sm5RetKind::S32 {
                         24 // ImageFormat::R32i
                     } else {
                         33 // ImageFormat::R32ui
@@ -5960,7 +6006,10 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        if self.stage == ShaderStage::Geometry {
+        if matches!(
+            self.stage,
+            ShaderStage::Geometry | ShaderStage::Hull | ShaderStage::Domain
+        ) {
             let c0 = self.const_u32(0);
             let c_vtx = self.const_u32(vtx);
             if self
@@ -12833,20 +12882,30 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::Atomic64CmpStore => {
                 let is_cmp = insn.opcode == Sm5Opcode::Atomic64CmpStore;
                 let (s_res, s_addr, s_val) = ops3(insn)?;
-                let (ptr_id, scope_id) = self.resolve_atomic64_ptr(s_res, s_addr)?;
+                let (ptr_id, scope_id, elem_ty) = self.resolve_atomic64_ptr(s_res, s_addr)?;
                 let t_u64 = self.ensure_u64_type();
                 let sem_id = self.const_u32(SEMANTICS_RELAXED);
                 let v0_pair = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x3)?;
-                let v0 = self.pack_u64(v0_pair[0], v0_pair[1]);
+                let v0_raw = self.pack_u64(v0_pair[0], v0_pair[1]);
+                let v0 = if elem_ty == t_u64 {
+                    v0_raw
+                } else {
+                    self.bitcast(elem_ty, v0_raw)
+                };
                 if is_cmp {
                     let s_new = insn.operands.get(3).ok_or_else(|| {
                         AlError::parse("shader::dxbc", "atomic64_cmp_store missing value operand")
                     })?;
                     let vnew_pair = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x3)?;
-                    let v_new = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    let vnew_raw = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    let v_new = if elem_ty == t_u64 {
+                        vnew_raw
+                    } else {
+                        self.bitcast(elem_ty, vnew_raw)
+                    };
                     self.emit(
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        t_u64,
+                        elem_ty,
                         &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
                     );
                 } else {
@@ -12861,7 +12920,7 @@ impl<'a> LowerCtx<'a> {
                         Sm5Opcode::Atomic64Umax => OP_ATOMIC_U_MAX,
                         _ => unreachable!(),
                     };
-                    self.emit(spv_op, t_u64, &[ptr_id, scope_id, sem_id, v0]);
+                    self.emit(spv_op, elem_ty, &[ptr_id, scope_id, sem_id, v0]);
                 }
             }
 
@@ -12877,12 +12936,17 @@ impl<'a> LowerCtx<'a> {
             | Sm5Opcode::ImmAtomic64Umax => {
                 let is_cmp = insn.opcode == Sm5Opcode::ImmAtomic64CmpExch;
                 let (dst, s_res, s_addr, s_val) = ops4(insn)?;
-                let (ptr_id, scope_id) = self.resolve_atomic64_ptr(s_res, s_addr)?;
+                let (ptr_id, scope_id, elem_ty) = self.resolve_atomic64_ptr(s_res, s_addr)?;
                 let t_u64 = self.ensure_u64_type();
                 let sem_id = self.const_u32(SEMANTICS_RELAXED);
                 let v0_pair = self.eval_src_masked(s_val, RegValKind::U32Raw, 0x3)?;
-                let v0 = self.pack_u64(v0_pair[0], v0_pair[1]);
-                let old64 = if is_cmp {
+                let v0_raw = self.pack_u64(v0_pair[0], v0_pair[1]);
+                let v0 = if elem_ty == t_u64 {
+                    v0_raw
+                } else {
+                    self.bitcast(elem_ty, v0_raw)
+                };
+                let old64_raw = if is_cmp {
                     let s_new = insn.operands.get(4).ok_or_else(|| {
                         AlError::parse(
                             "shader::dxbc",
@@ -12890,10 +12954,15 @@ impl<'a> LowerCtx<'a> {
                         )
                     })?;
                     let vnew_pair = self.eval_src_masked(s_new, RegValKind::U32Raw, 0x3)?;
-                    let v_new = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    let vnew_raw = self.pack_u64(vnew_pair[0], vnew_pair[1]);
+                    let v_new = if elem_ty == t_u64 {
+                        vnew_raw
+                    } else {
+                        self.bitcast(elem_ty, vnew_raw)
+                    };
                     self.emit(
                         OP_ATOMIC_COMPARE_EXCHANGE,
-                        t_u64,
+                        elem_ty,
                         &[ptr_id, scope_id, sem_id, sem_id, v_new, v0],
                     )
                 } else {
@@ -12909,7 +12978,12 @@ impl<'a> LowerCtx<'a> {
                         Sm5Opcode::ImmAtomic64Umax => OP_ATOMIC_U_MAX,
                         _ => unreachable!(),
                     };
-                    self.emit(spv_op, t_u64, &[ptr_id, scope_id, sem_id, v0])
+                    self.emit(spv_op, elem_ty, &[ptr_id, scope_id, sem_id, v0])
+                };
+                let old64 = if elem_ty == t_u64 {
+                    old64_raw
+                } else {
+                    self.bitcast(t_u64, old64_raw)
                 };
                 let (lo, hi) = self.unpack_u64(old64);
                 self.write_dst(dst, [lo, hi, lo, hi], RegValKind::U32Raw, false)?;
@@ -13841,7 +13915,7 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         s_res: &Sm5Operand,
         s_addr: &Sm5Operand,
-    ) -> Result<(u32, u32), AlError> {
+    ) -> Result<(u32, u32, u32), AlError> {
         let t_u64 = self.ensure_u64_type();
         let c0 = self.const_u32(0);
         let c3 = self.const_u32(3);
@@ -13849,33 +13923,66 @@ impl<'a> LowerCtx<'a> {
             Sm5RegType::UnorderedAccessView => {
                 let key =
                     Self::resolve_res_key(self.decls.is_sm51, &self.decls.uav_id_space, s_res);
-                let &(var64, stride_words) = self.uav_buf_u64_vars.get(&key).ok_or_else(|| {
-                    AlError::parse(
-                        "shader::dxbc",
-                        format!("missing u64 UAV buffer view for u{} space {}", key.1, key.0),
-                    )
-                })?;
-                let is_raw = self.decls.raw_uavs.contains(&key);
-                let elem64_idx = if is_raw {
-                    let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
-                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c3])
-                } else {
-                    let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
-                    let c2 = self.const_u32(2);
-                    let base_words = if stride_words == 1 {
-                        addr_c[0]
+                if let Some(&(var64, stride_words)) = self.uav_buf_u64_vars.get(&key) {
+                    let is_raw = self.decls.raw_uavs.contains(&key);
+                    let elem64_idx = if is_raw {
+                        let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                        self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c3])
                     } else {
-                        let cs = self.const_u32(stride_words);
-                        self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs])
+                        let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
+                        let c2 = self.const_u32(2);
+                        let base_words = if stride_words == 1 {
+                            addr_c[0]
+                        } else {
+                            let cs = self.const_u32(stride_words);
+                            self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs])
+                        };
+                        let woff = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[addr_c[1], c2]);
+                        let total_words = self.emit(OP_I_ADD, self.t_u32, &[base_words, woff]);
+                        let c1 = self.const_u32(1);
+                        self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[total_words, c1])
                     };
-                    let woff = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[addr_c[1], c2]);
-                    let total_words = self.emit(OP_I_ADD, self.t_u32, &[base_words, woff]);
-                    let c1 = self.const_u32(1);
-                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[total_words, c1])
-                };
-                let ptr_u64 = self.ptr_type(SC_STORAGE_BUFFER, t_u64);
-                let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var64, c0, elem64_idx]);
-                Ok((ptr, self.const_u32(SCOPE_DEVICE)))
+                    let ptr_u64 = self.ptr_type(SC_STORAGE_BUFFER, t_u64);
+                    let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var64, c0, elem64_idx]);
+                    Ok((ptr, self.const_u32(SCOPE_DEVICE), t_u64))
+                } else {
+                    let (img_ptr_var, decl) = if let Some(&(v, _, d)) = self.uav_img_vars.get(&key)
+                    {
+                        (v, d)
+                    } else if let Some(&(arr_var, t_img, d, lo)) = s_res
+                        .indices
+                        .first()
+                        .and_then(|sym| self.uav_img_arr_vars.get(sym))
+                    {
+                        let (idx_u32, is_dyn) = self.resolve_array_elem_idx(s_res, lo)?;
+                        let ptr_img = self.ptr_type(SC_UNIFORM_CONSTANT, t_img);
+                        let p = self.emit(OP_ACCESS_CHAIN, ptr_img, &[arr_var, idx_u32]);
+                        if is_dyn {
+                            self.b.dec(p, DEC_NON_UNIFORM, &[]);
+                        }
+                        (p, d)
+                    } else {
+                        return Err(AlError::parse(
+                            "shader::dxbc",
+                            format!("missing u64 UAV view for u{} space {}", key.1, key.0),
+                        ));
+                    };
+                    let coord_c =
+                        self.eval_src_masked(s_addr, RegValKind::S32, int_coord_mask(decl.dim))?;
+                    let coord = self.build_int_coord(decl.dim, coord_c);
+                    let elem_ty = if decl.ret == Sm5RetKind::S32 {
+                        self.ensure_i64_type()
+                    } else {
+                        self.ensure_u64_type()
+                    };
+                    let ptr_img_texel = self.ptr_type(11 /* Image */, elem_ty);
+                    let ptr = self.emit(
+                        OP_IMAGE_TEXEL_POINTER,
+                        ptr_img_texel,
+                        &[img_ptr_var, coord, c0],
+                    );
+                    Ok((ptr, self.const_u32(SCOPE_DEVICE), elem_ty))
+                }
             }
             Sm5RegType::ThreadGroupSharedMemory => {
                 let slot = s_res.indices.first().copied().unwrap_or(0);
@@ -13905,7 +14012,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let ptr_u64 = self.ptr_type(SC_WORKGROUP, t_u64);
                 let ptr = self.emit(OP_ACCESS_CHAIN, ptr_u64, &[var64, elem64_idx]);
-                Ok((ptr, self.const_u32(SCOPE_WORKGROUP)))
+                Ok((ptr, self.const_u32(SCOPE_WORKGROUP), t_u64))
             }
             other => Err(AlError::parse(
                 "shader::dxbc",

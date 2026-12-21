@@ -31,6 +31,7 @@ const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_INT64_IMAGE_EXT: u32 = 5016;
 const CAP_INT16: u32 = 22;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
@@ -164,6 +165,8 @@ const IMAGE_FORMAT_RGBA32I: u32 = 17;
 const IMAGE_FORMAT_RGBA32UI: u32 = 22;
 const IMAGE_FORMAT_R32I: u32 = 24;
 const IMAGE_FORMAT_R32UI: u32 = 33;
+const IMAGE_FORMAT_R64UI: u32 = 40;
+const IMAGE_FORMAT_R64I: u32 = 41;
 
 const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
@@ -752,6 +755,11 @@ impl SpvBuilder {
         if ms == 1 && arrayed == 1 {
             self.caps.insert(CAP_IMAGE_MS_ARRAY);
         }
+        if fmt == IMAGE_FORMAT_R64UI || fmt == IMAGE_FORMAT_R64I {
+            self.caps.insert(CAP_INT64);
+            self.caps.insert(CAP_INT64_IMAGE_EXT);
+            self.exts.insert("SPV_EXT_shader_image_int64".to_owned());
+        }
         let id = self.alloc();
         push_inst(
             &mut self.types_globals,
@@ -1094,12 +1102,28 @@ fn rw_image_format(elem_ty: &Ty) -> u32 {
     match elem_ty {
         Ty::Scalar(ScalarTy::Uint) => IMAGE_FORMAT_R32UI,
         Ty::Scalar(ScalarTy::Int) => IMAGE_FORMAT_R32I,
+        Ty::Scalar(ScalarTy::Uint64) => IMAGE_FORMAT_R64UI,
+        Ty::Scalar(ScalarTy::Int64) => IMAGE_FORMAT_R64I,
         Ty::Scalar(ScalarTy::Float) => IMAGE_FORMAT_R32F,
         _ => match elem_ty.scalar_kind().unwrap_or(ScalarTy::Float) {
             ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
             ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
             _ => IMAGE_FORMAT_RGBA32F,
         },
+    }
+}
+
+fn rw_image_format_for_dim(elem_ty: &Ty, dim: u32) -> u32 {
+    if dim == DIM_BUFFER {
+        match elem_ty.scalar_kind().unwrap_or(ScalarTy::Float) {
+            ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+            ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+            ScalarTy::Uint64 => IMAGE_FORMAT_R64UI,
+            ScalarTy::Int64 => IMAGE_FORMAT_R64I,
+            _ => IMAGE_FORMAT_RGBA32F,
+        }
+    } else {
+        rw_image_format(elem_ty)
     }
 }
 
@@ -7264,9 +7288,13 @@ impl<'a> Compiler<'a> {
                 let v4_ty = Ty::Vec(sk, 4);
                 let v4_spv = self.spv_type(&v4_ty, false)?;
                 let st = self.scalar_spv(sk);
-                let img_spv = self
-                    .spv
-                    .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
+                let img_spv = self.spv.t_image(
+                    st,
+                    *dim,
+                    *arrayed,
+                    2,
+                    rw_image_format_for_dim(elem_ty, *dim),
+                );
                 let img_val = self.emit_load_res(img_spv, *img_var);
                 let out = self.spv.alloc();
                 push_inst(
@@ -7889,9 +7917,13 @@ impl<'a> Compiler<'a> {
                 let v4_ty = Ty::Vec(sk, 4);
                 let v4_spv = self.spv_type(&v4_ty, false)?;
                 let st = self.scalar_spv(sk);
-                let img_spv = self
-                    .spv
-                    .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
+                let img_spv = self.spv.t_image(
+                    st,
+                    *dim,
+                    *arrayed,
+                    2,
+                    rw_image_format_for_dim(elem_ty, *dim),
+                );
                 let img_val = self.emit_load_res(img_spv, *img_var);
                 let write_id = if let Some(comps) = mask {
                     let cur = self.spv.alloc();
@@ -10522,14 +10554,19 @@ impl<'a> Compiler<'a> {
                             }
                         }
                         let sk = match elem_ty {
-                            Ty::Scalar(s @ (ScalarTy::Int | ScalarTy::Uint)) => s,
+                            Ty::Scalar(
+                                s @ (ScalarTy::Int
+                                | ScalarTy::Uint
+                                | ScalarTy::Int64
+                                | ScalarTy::Uint64),
+                            ) => s,
                             _ => {
                                 return Err(err(
                                     self.source_name,
                                     args[0].span,
                                     "X3025",
                                     format!(
-                                        "`{name}` on typed UAV requires scalar int or uint element type"
+                                        "`{name}` on typed UAV requires scalar int, uint, int64_t, or uint64_t element type"
                                     ),
                                 ));
                             }
