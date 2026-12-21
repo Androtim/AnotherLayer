@@ -91,6 +91,9 @@ const OP_F_SUB: u16 = 131;
 const OP_I_MUL: u16 = 132;
 const OP_F_MUL: u16 = 133;
 const OP_F_DIV: u16 = 136;
+const OP_VECTOR_TIMES_MATRIX: u16 = 144;
+const OP_MATRIX_TIMES_VECTOR: u16 = 145;
+const OP_MATRIX_TIMES_MATRIX: u16 = 146;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -262,6 +265,7 @@ const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_GEOMETRY_STREAMS: u32 = 54;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_VECTOR16: u32 = 7;
 const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
@@ -3062,6 +3066,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut has_geometry_cap = false;
     let mut has_geometry_streams_cap = false;
     let mut has_tessellation_cap = false;
+    let mut has_vector16_cap = false;
     let mut has_float16_cap = false;
     let mut has_float64_cap = false;
     let mut has_int16_cap = false;
@@ -3254,6 +3259,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_entry_point_checks: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut pending_vector_shuffle_checks: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_constant_composite_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_vec_type_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut pending_mat_type_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut pending_matrix_mul_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
@@ -3336,6 +3345,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         has_geometry_streams_cap = true;
                     } else if cap == CAP_TESSELLATION {
                         has_tessellation_cap = true;
+                    } else if cap == CAP_VECTOR16 {
+                        has_vector16_cap = true;
                     } else if cap == CAP_FLOAT16 {
                         has_float16_cap = true;
                     } else if cap == CAP_FLOAT64 {
@@ -3702,14 +3713,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_TYPE_VECTOR => {
-                if ops.len() >= 3 {
-                    vec_types.insert(ops[0], (ops[1], ops[2]));
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpTypeVector requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
                 }
+                vec_types.insert(ops[0], (ops[1], ops[2]));
+                pending_vec_type_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_TYPE_MATRIX => {
-                if ops.len() >= 3 {
-                    matrix_types.insert(ops[0], (ops[1], ops[2]));
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpTypeMatrix requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
                 }
+                matrix_types.insert(ops[0], (ops[1], ops[2]));
+                pending_mat_type_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY => {
                 if ops.len() >= 2 {
@@ -4278,12 +4305,38 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 uses_subgroup_ops = true;
                 uses_sg_elect = true;
             }
+            OP_VECTOR_TIMES_MATRIX | OP_MATRIX_TIMES_VECTOR | OP_MATRIX_TIMES_MATRIX => {
+                if ops.len() != 4 {
+                    let name = match op {
+                        OP_VECTOR_TIMES_MATRIX => "OpVectorTimesMatrix",
+                        OP_MATRIX_TIMES_VECTOR => "OpMatrixTimesVector",
+                        _ => "OpMatrixTimesMatrix",
+                    };
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("{name} requires exactly 4 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_matrix_mul_checks.push((op, ops[0], ops[1], ops[2], ops[3]));
+            }
             OP_CONSTANT
             | OP_CONSTANT_COMPOSITE
             | OP_CONSTANT_NULL
             | OP_SPEC_CONSTANT
             | 51 // OpSpecConstantComposite
             => {
+                if op == OP_CONSTANT_COMPOSITE {
+                    if ops.len() < 2 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpConstantComposite requires at least 2 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    pending_constant_composite_checks.push((ops[0], ops[1], ops[2..].to_vec()));
+                }
                 if ops.len() >= 2 {
                     const_ids.insert(ops[1]);
                     if matches!(op, OP_CONSTANT | OP_SPEC_CONSTANT) {
@@ -4703,6 +4756,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_CONSTANT_COMPOSITE
             | OP_CONSTANT_NULL
             | OP_SPEC_CONSTANT
+            | 48 // OpSpecConstantTrue
+            | 49 // OpSpecConstantFalse
+            | 51 // OpSpecConstantComposite
+            | 52 // OpSpecConstantOp
             | OP_FUNCTION
             | OP_VARIABLE
             | 60 // OpImageTexelPointer
@@ -6414,6 +6471,336 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "OpCompositeConstruct %{res_id} result type %{res_ty} must be a composite type (vector, matrix, struct, or array)"
                 ),
             ));
+        }
+    }
+    for (vec_ty, comp_ty, comp_count) in pending_vec_type_checks {
+        let is_scalar = bool_types.contains(&comp_ty)
+            || int_types.contains_key(&comp_ty)
+            || float_types.contains_key(&comp_ty);
+        if !is_scalar {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeVector %{vec_ty} component type %{comp_ty} must be a scalar type (OpTypeBool, OpTypeInt, or OpTypeFloat)"
+                ),
+            ));
+        }
+        let valid_width =
+            (2..=4).contains(&comp_count) || (has_vector16_cap && matches!(comp_count, 8 | 16));
+        if !valid_width {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeVector %{vec_ty} component count {comp_count} must be 2..=4 (or 8/16 with Vector16 capability)"
+                ),
+            ));
+        }
+    }
+    for (mat_ty, col_ty, col_count) in pending_mat_type_checks {
+        let Some(&(elem_ty, _)) = vec_types.get(&col_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeMatrix %{mat_ty} column type %{col_ty} must be an OpTypeVector of OpTypeFloat"
+                ),
+            ));
+        };
+        if !float_types.contains_key(&elem_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeMatrix %{mat_ty} column vector %{col_ty} component type %{elem_ty} must be OpTypeFloat"
+                ),
+            ));
+        }
+        if !(2..=4).contains(&col_count) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeMatrix %{mat_ty} column count {col_count} must be 2..=4"),
+            ));
+        }
+    }
+    for (res_ty, res_id, constituents) in pending_constant_composite_checks {
+        if let Some(&(elem_ty, vec_len)) = vec_types.get(&res_ty) {
+            if constituents.len() as u32 != vec_len {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeVector %{res_ty} width {vec_len}",
+                        constituents.len()
+                    ),
+                ));
+            }
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != elem_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeVector element type %{elem_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(&(col_ty, col_count)) = matrix_types.get(&res_ty) {
+            if constituents.len() as u32 != col_count {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeMatrix %{res_ty} column count {col_count}",
+                        constituents.len()
+                    ),
+                ));
+            }
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != col_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeMatrix column type %{col_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(members) = struct_member_types.get(&res_ty) {
+            if constituents.len() != members.len() {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeStruct %{res_ty} member count {}",
+                        constituents.len(),
+                        members.len()
+                    ),
+                ));
+            }
+            for (ci, (&cid, &expected_ty)) in constituents.iter().zip(members.iter()).enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != expected_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeStruct member[{ci}] type %{expected_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(&elem_ty) = array_elem_types.get(&res_ty) {
+            if let Some(&len_const_id) = array_length_ids.get(&res_ty) {
+                if let Some(&(arr_len, len_neg)) = int_const_vals.get(&len_const_id) {
+                    if !len_neg && constituents.len() as u64 != arr_len {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpConstantComposite %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
+                                constituents.len()
+                            ),
+                        ));
+                    }
+                }
+            }
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != elem_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeArray element type %{elem_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpConstantComposite %{res_id} result type %{res_ty} must be a composite type (vector, matrix, struct, or array)"
+                ),
+            ));
+        }
+    }
+    let float_vec_dims = |ty_id: u32| -> Option<(u32, u32)> {
+        let &(elem_ty, len) = vec_types.get(&ty_id)?;
+        if float_types.contains_key(&elem_ty) {
+            Some((elem_ty, len))
+        } else {
+            None
+        }
+    };
+    let float_mat_dims = |ty_id: u32| -> Option<(u32, u32, u32)> {
+        let &(col_ty, cols) = matrix_types.get(&ty_id)?;
+        let (elem_ty, rows) = float_vec_dims(col_ty)?;
+        Some((elem_ty, rows, cols))
+    };
+    for (op, res_ty, res_id, lhs_id, rhs_id) in pending_matrix_mul_checks {
+        let Some(&lhs_ty) = id_types.get(&lhs_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("matrix multiply opcode {op} %{res_id} lhs %{lhs_id} has unknown type"),
+            ));
+        };
+        let Some(&rhs_ty) = id_types.get(&rhs_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("matrix multiply opcode {op} %{res_id} rhs %{rhs_id} has unknown type"),
+            ));
+        };
+        match op {
+            OP_MATRIX_TIMES_VECTOR => {
+                let Some((m_elem, rows, cols)) = float_mat_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesVector %{res_id} matrix operand %{lhs_id} type %{lhs_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                let Some((v_elem, v_len)) = float_vec_dims(rhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesVector %{res_id} vector operand %{rhs_id} type %{rhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                let Some((r_elem, r_len)) = float_vec_dims(res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesVector %{res_id} result type %{res_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                if m_elem != v_elem || m_elem != r_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesVector %{res_id} float component type mismatch (mat %{m_elem}, vec %{v_elem}, res %{r_elem})"
+                        ),
+                    ));
+                }
+                if v_len != cols || r_len != rows {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesVector %{res_id} dimension mismatch: ({rows}x{cols}) * vec{v_len} -> vec{r_len}"
+                        ),
+                    ));
+                }
+            }
+            OP_VECTOR_TIMES_MATRIX => {
+                let Some((v_elem, v_len)) = float_vec_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesMatrix %{res_id} vector operand %{lhs_id} type %{lhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                let Some((m_elem, rows, cols)) = float_mat_dims(rhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesMatrix %{res_id} matrix operand %{rhs_id} type %{rhs_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                let Some((r_elem, r_len)) = float_vec_dims(res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesMatrix %{res_id} result type %{res_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                if v_elem != m_elem || v_elem != r_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesMatrix %{res_id} float component type mismatch (vec %{v_elem}, mat %{m_elem}, res %{r_elem})"
+                        ),
+                    ));
+                }
+                if v_len != rows || r_len != cols {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesMatrix %{res_id} dimension mismatch: vec{v_len} * ({rows}x{cols}) -> vec{r_len}"
+                        ),
+                    ));
+                }
+            }
+            OP_MATRIX_TIMES_MATRIX => {
+                let Some((l_elem, l_rows, l_cols)) = float_mat_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesMatrix %{res_id} left operand %{lhs_id} type %{lhs_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                let Some((r_elem, r_rows, r_cols)) = float_mat_dims(rhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesMatrix %{res_id} right operand %{rhs_id} type %{rhs_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                let Some((res_elem, res_rows, res_cols)) = float_mat_dims(res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesMatrix %{res_id} result type %{res_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                if l_elem != r_elem || l_elem != res_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesMatrix %{res_id} float component type mismatch (lhs %{l_elem}, rhs %{r_elem}, res %{res_elem})"
+                        ),
+                    ));
+                }
+                if l_cols != r_rows || res_rows != l_rows || res_cols != r_cols {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesMatrix %{res_id} dimension mismatch: ({l_rows}x{l_cols}) * ({r_rows}x{r_cols}) -> ({res_rows}x{res_cols})"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     for (res_ty, res_id, ptr_id) in pending_load_checks {
@@ -13048,6 +13435,10 @@ mod spv16_spec_audit_tests {
         assert_eq!(OP_I_MUL, 132, "Opcode::OpIMul");
         assert_eq!(OP_F_MUL, 133, "Opcode::OpFMul");
         assert_eq!(OP_F_DIV, 136, "Opcode::OpFDiv");
+        assert_eq!(OP_VECTOR_TIMES_MATRIX, 144, "Opcode::OpVectorTimesMatrix");
+        assert_eq!(OP_MATRIX_TIMES_VECTOR, 145, "Opcode::OpMatrixTimesVector");
+        assert_eq!(OP_MATRIX_TIMES_MATRIX, 146, "Opcode::OpMatrixTimesMatrix");
+        assert_eq!(CAP_VECTOR16, 7, "Capability::Vector16");
         assert_eq!(OP_SELECT, 169, "Opcode::OpSelect");
         assert_eq!(OP_I_EQUAL, 170, "Opcode::OpIEqual");
         assert_eq!(OP_I_NOT_EQUAL, 171, "Opcode::OpINotEqual");

@@ -269,7 +269,7 @@ const OP_S_DIV: u16 = 135;
 const OP_F_DIV: u16 = 136;
 const OP_U_MOD: u16 = 137;
 const OP_S_MOD: u16 = 138;
-const OP_F_MOD: u16 = 141;
+const OP_F_REM: u16 = 140;
 const OP_VECTOR_TIMES_SCALAR: u16 = 142;
 const OP_MATRIX_TIMES_SCALAR: u16 = 143;
 const OP_VECTOR_TIMES_MATRIX: u16 = 144;
@@ -3966,19 +3966,24 @@ impl<'a> Compiler<'a> {
             let m_id = self.spv_type_layout(ty, StructLayout::Uniform)?;
             member_spv.push(m_id);
             self.spv.member_dec(struct_id, midx, DEC_OFFSET, &[m_off]);
-            if let Ty::Mat { row_major, .. } = unwrap_array_ty(ty) {
-                self.spv
-                    .member_dec(struct_id, midx, DEC_MATRIX_STRIDE, &[16]);
-                self.spv.member_dec(
-                    struct_id,
-                    midx,
-                    if *row_major {
-                        DEC_ROW_MAJOR
-                    } else {
-                        DEC_COL_MAJOR
-                    },
-                    &[],
-                );
+            if let Ty::Mat {
+                elem, row_major, ..
+            } = unwrap_array_ty(ty)
+            {
+                if matches!(elem, ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double) {
+                    self.spv
+                        .member_dec(struct_id, midx, DEC_MATRIX_STRIDE, &[16]);
+                    self.spv.member_dec(
+                        struct_id,
+                        midx,
+                        if *row_major {
+                            DEC_ROW_MAJOR
+                        } else {
+                            DEC_COL_MAJOR
+                        },
+                        &[],
+                    );
+                }
             }
             return Ok(UniformMemberLayout::Direct(midx));
         }
@@ -4094,7 +4099,17 @@ impl<'a> Compiler<'a> {
             } => {
                 let sc = self.scalar_spv(*elem);
                 let col_ty = self.spv.t_vec(sc, *rows);
-                Ok(self.spv.t_mat(col_ty, *cols))
+                if matches!(elem, ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double) {
+                    Ok(self.spv.t_mat(col_ty, *cols))
+                } else {
+                    // SPIR-V OpTypeMatrix requires a floating-point column vector; represent
+                    // integer/bool matrices as arrays of column vectors.
+                    let stride = match layout {
+                        StructLayout::None => None,
+                        StructLayout::Uniform | StructLayout::Storage => Some(16),
+                    };
+                    Ok(self.spv.t_arr(col_ty, u32::from(*cols), stride))
+                }
             }
             Ty::Array(elem, n) => {
                 let es = self.spv_type_layout(elem, layout)?;
@@ -4152,19 +4167,27 @@ impl<'a> Compiler<'a> {
                             let (sz, al) = self.std430_size_align(&f.ty);
                             off = align_up(off, al);
                             self.spv.member_dec(id, idx as u32, DEC_OFFSET, &[off]);
-                            if let Ty::Mat { row_major, .. } = unwrap_array_ty(&f.ty) {
-                                self.spv
-                                    .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
-                                self.spv.member_dec(
-                                    id,
-                                    idx as u32,
-                                    if *row_major {
-                                        DEC_ROW_MAJOR
-                                    } else {
-                                        DEC_COL_MAJOR
-                                    },
-                                    &[],
-                                );
+                            if let Ty::Mat {
+                                elem, row_major, ..
+                            } = unwrap_array_ty(&f.ty)
+                            {
+                                if matches!(
+                                    elem,
+                                    ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double
+                                ) {
+                                    self.spv
+                                        .member_dec(id, idx as u32, DEC_MATRIX_STRIDE, &[16]);
+                                    self.spv.member_dec(
+                                        id,
+                                        idx as u32,
+                                        if *row_major {
+                                            DEC_ROW_MAJOR
+                                        } else {
+                                            DEC_COL_MAJOR
+                                        },
+                                        &[],
+                                    );
+                                }
                             }
                             off += sz;
                         }
@@ -8512,39 +8535,83 @@ impl<'a> Compiler<'a> {
     ) -> Result<Val, HlslCompileError> {
         // Matrix/vector multiply support.
         if op == BinaryOp::Mul {
+            let is_fp_scalar =
+                |s: ScalarTy| matches!(s, ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double);
+            let mat_mul_scalar = |a: ScalarTy, b: ScalarTy| -> ScalarTy {
+                let cs = common_scalar(a, b);
+                if is_fp_scalar(cs) {
+                    cs
+                } else {
+                    ScalarTy::Float
+                }
+            };
             if let (
                 Ty::Mat {
                     elem, rows, cols, ..
                 },
-                Ty::Vec(_, _),
+                Ty::Vec(vs, vn),
             ) = (&l.ty, &r.ty)
             {
-                let rv = self.coerce_val(r, &Ty::Vec(*elem, *cols), span)?;
-                let out_ty = Ty::Vec(*elem, *rows);
+                let (elem, rows, cols, vs, vn) = (*elem, *rows, *cols, *vs, *vn);
+                if vn != cols {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("incompatible matrix-vector multiply dimensions: {rows}x{cols} * vec{vn}"),
+                    ));
+                }
+                let out_elem = mat_mul_scalar(elem, vs);
+                let l_ty = Ty::Mat {
+                    elem: out_elem,
+                    rows,
+                    cols,
+                    row_major: false,
+                };
+                let lc = self.coerce_val(l, &l_ty, span)?;
+                let rv = self.coerce_val(r, &Ty::Vec(out_elem, cols), span)?;
+                let out_ty = Ty::Vec(out_elem, rows);
                 let out_spv = self.spv_type(&out_ty, false)?;
                 let id = self.spv.alloc();
                 push_inst(
                     &mut self.fn_body,
                     OP_MATRIX_TIMES_VECTOR,
-                    &[out_spv, id, l.id, rv.id],
+                    &[out_spv, id, lc.id, rv.id],
                 );
                 return Ok(Val { id, ty: out_ty });
             }
             if let (
-                Ty::Vec(_, _),
+                Ty::Vec(vs, vn),
                 Ty::Mat {
                     elem, rows, cols, ..
                 },
             ) = (&l.ty, &r.ty)
             {
-                let lv = self.coerce_val(l, &Ty::Vec(*elem, *rows), span)?;
-                let out_ty = Ty::Vec(*elem, *cols);
+                let (vs, vn, elem, rows, cols) = (*vs, *vn, *elem, *rows, *cols);
+                if vn != rows {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("incompatible vector-matrix multiply dimensions: vec{vn} * {rows}x{cols}"),
+                    ));
+                }
+                let out_elem = mat_mul_scalar(vs, elem);
+                let lv = self.coerce_val(l, &Ty::Vec(out_elem, rows), span)?;
+                let r_ty = Ty::Mat {
+                    elem: out_elem,
+                    rows,
+                    cols,
+                    row_major: false,
+                };
+                let rc = self.coerce_val(r, &r_ty, span)?;
+                let out_ty = Ty::Vec(out_elem, cols);
                 let out_spv = self.spv_type(&out_ty, false)?;
                 let id = self.spv.alloc();
                 push_inst(
                     &mut self.fn_body,
                     OP_VECTOR_TIMES_MATRIX,
-                    &[out_spv, id, lv.id, r.id],
+                    &[out_spv, id, lv.id, rc.id],
                 );
                 return Ok(Val { id, ty: out_ty });
             }
@@ -8572,7 +8639,7 @@ impl<'a> Compiler<'a> {
                         format!("incompatible matrix multiply dimensions: {r1}x{c1} * {r2}x{c2}"),
                     ));
                 }
-                let out_elem = common_scalar(s1, s2);
+                let out_elem = mat_mul_scalar(s1, s2);
                 let l_ty = Ty::Mat {
                     elem: out_elem,
                     rows: r1,
@@ -8602,26 +8669,94 @@ impl<'a> Compiler<'a> {
                 );
                 return Ok(Val { id, ty: out_ty });
             }
-            if let (Ty::Mat { elem, .. }, Ty::Scalar(_)) = (&l.ty, &r.ty) {
-                let rv = self.coerce_val(r, &Ty::Scalar(*elem), span)?;
-                let out_spv = self.spv_type(&l.ty, false)?;
+            if let (
+                Ty::Mat {
+                    elem, rows, cols, ..
+                },
+                Ty::Scalar(_),
+            ) = (&l.ty, &r.ty)
+            {
+                let (elem, rows, cols) = (*elem, *rows, *cols);
+                if is_fp_scalar(elem) {
+                    let rv = self.coerce_val(r, &Ty::Scalar(elem), span)?;
+                    let out_spv = self.spv_type(&l.ty, false)?;
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_MATRIX_TIMES_SCALAR,
+                        &[out_spv, id, l.id, rv.id],
+                    );
+                    return Ok(Val { id, ty: l.ty });
+                }
+                let rv = self.coerce_val(r, &Ty::Vec(elem, rows), span)?;
+                let col_spv = self.spv_type(&Ty::Vec(elem, rows), false)?;
+                let mat_spv = self.spv_type(&l.ty, false)?;
+                let mul_op = if elem == ScalarTy::Bool {
+                    OP_LOGICAL_AND
+                } else {
+                    OP_I_MUL
+                };
+                let mut col_ids = Vec::with_capacity(usize::from(cols));
+                for c in 0..u32::from(cols) {
+                    let lc = self.spv.alloc();
+                    let dc = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[col_spv, lc, l.id, c],
+                    );
+                    push_inst(&mut self.fn_body, mul_op, &[col_spv, dc, lc, rv.id]);
+                    col_ids.push(dc);
+                }
                 let id = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_MATRIX_TIMES_SCALAR,
-                    &[out_spv, id, l.id, rv.id],
-                );
+                let mut ops = vec![mat_spv, id];
+                ops.extend_from_slice(&col_ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
                 return Ok(Val { id, ty: l.ty });
             }
-            if let (Ty::Scalar(_), Ty::Mat { elem, .. }) = (&l.ty, &r.ty) {
-                let lv = self.coerce_val(l, &Ty::Scalar(*elem), span)?;
-                let out_spv = self.spv_type(&r.ty, false)?;
+            if let (
+                Ty::Scalar(_),
+                Ty::Mat {
+                    elem, rows, cols, ..
+                },
+            ) = (&l.ty, &r.ty)
+            {
+                let (elem, rows, cols) = (*elem, *rows, *cols);
+                if is_fp_scalar(elem) {
+                    let lv = self.coerce_val(l, &Ty::Scalar(elem), span)?;
+                    let out_spv = self.spv_type(&r.ty, false)?;
+                    let id = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_MATRIX_TIMES_SCALAR,
+                        &[out_spv, id, r.id, lv.id],
+                    );
+                    return Ok(Val { id, ty: r.ty });
+                }
+                let lv = self.coerce_val(l, &Ty::Vec(elem, rows), span)?;
+                let col_spv = self.spv_type(&Ty::Vec(elem, rows), false)?;
+                let mat_spv = self.spv_type(&r.ty, false)?;
+                let mul_op = if elem == ScalarTy::Bool {
+                    OP_LOGICAL_AND
+                } else {
+                    OP_I_MUL
+                };
+                let mut col_ids = Vec::with_capacity(usize::from(cols));
+                for c in 0..u32::from(cols) {
+                    let rc = self.spv.alloc();
+                    let dc = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[col_spv, rc, r.id, c],
+                    );
+                    push_inst(&mut self.fn_body, mul_op, &[col_spv, dc, lv.id, rc]);
+                    col_ids.push(dc);
+                }
                 let id = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_MATRIX_TIMES_SCALAR,
-                    &[out_spv, id, r.id, lv.id],
-                );
+                let mut ops = vec![mat_spv, id];
+                ops.extend_from_slice(&col_ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
                 return Ok(Val { id, ty: r.ty });
             }
             if let (Ty::Vec(es, _), Ty::Scalar(_)) = (&l.ty, &r.ty) {
@@ -8742,7 +8877,7 @@ impl<'a> Compiler<'a> {
                 }
                 BinaryOp::Rem => {
                     if is_fp {
-                        OP_F_MOD
+                        OP_F_REM
                     } else if is_signed {
                         OP_S_MOD
                     } else {
@@ -8842,7 +8977,7 @@ impl<'a> Compiler<'a> {
                 _ => OP_U_DIV,
             },
             BinaryOp::Rem => match cs {
-                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_MOD,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_REM,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_MOD,
                 _ => OP_U_MOD,
             },
@@ -10855,7 +10990,10 @@ impl<'a> Compiler<'a> {
                 let a = self.emit_expr(&args[0])?;
                 let b = self.emit_expr(&args[1])?;
                 let x = self.emit_expr(&args[2])?;
-                let n = vec_elem_ty(&x.ty).map_or(1, |p| p.1);
+                let n = vec_elem_ty(&a.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1))
+                    .max(vec_elem_ty(&x.ty).map_or(1, |p| p.1));
                 let rt = make_vec_ty(ScalarTy::Float, n);
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
@@ -10927,7 +11065,9 @@ impl<'a> Compiler<'a> {
             "reflect" => {
                 let i = self.emit_expr(&args[0])?;
                 let nrm = self.emit_expr(&args[1])?;
-                let n = vec_elem_ty(&i.ty).map_or(1, |p| p.1);
+                let n = vec_elem_ty(&i.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&nrm.ty).map_or(1, |p| p.1));
                 let vt = make_vec_ty(ScalarTy::Float, n);
                 let ic = self.coerce_val(i, &vt, args[0].span)?;
                 let nc = self.coerce_val(nrm, &vt, args[1].span)?;
@@ -10937,7 +11077,9 @@ impl<'a> Compiler<'a> {
                 let i = self.emit_expr(&args[0])?;
                 let nrm = self.emit_expr(&args[1])?;
                 let eta = self.emit_expr(&args[2])?;
-                let n = vec_elem_ty(&i.ty).map_or(1, |p| p.1);
+                let n = vec_elem_ty(&i.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&nrm.ty).map_or(1, |p| p.1));
                 let vt = make_vec_ty(ScalarTy::Float, n);
                 let ic = self.coerce_val(i, &vt, args[0].span)?;
                 let nc = self.coerce_val(nrm, &vt, args[1].span)?;
@@ -11031,6 +11173,61 @@ impl<'a> Compiler<'a> {
                 let c_lv = self.emit_lvalue(&args[2])?;
                 self.store_lvalue(&c_lv, c_val, args[2].span)?;
                 Ok(void_val)
+            }
+            "fmod" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`fmod` expects 2 arguments (x, y)",
+                    ));
+                }
+                let x = self.emit_expr(&args[0])?;
+                let y = self.emit_expr(&args[1])?;
+                let fsk = if x.ty.scalar_kind() == Some(ScalarTy::Double)
+                    || y.ty.scalar_kind() == Some(ScalarTy::Double)
+                {
+                    ScalarTy::Double
+                } else {
+                    ScalarTy::Float
+                };
+                if let (
+                    Ty::Mat {
+                        rows: r1, cols: c1, ..
+                    },
+                    Ty::Mat {
+                        rows: r2, cols: c2, ..
+                    },
+                ) = (&x.ty, &y.ty)
+                {
+                    if r1 != r2 || c1 != c2 {
+                        return Err(err(
+                            self.source_name,
+                            span,
+                            "X3017",
+                            format!(
+                                "incompatible matrix dimensions for fmod: {r1}x{c1} and {r2}x{c2}"
+                            ),
+                        ));
+                    }
+                    let mt = Ty::Mat {
+                        elem: fsk,
+                        rows: *r1,
+                        cols: *c1,
+                        row_major: false,
+                    };
+                    let xc = self.coerce_val(x, &mt, args[0].span)?;
+                    let yc = self.coerce_val(y, &mt, args[1].span)?;
+                    return self.emit_binary(BinaryOp::Rem, xc, yc, span);
+                }
+                let n = vec_elem_ty(&x.ty)
+                    .map_or(1, |p| p.1)
+                    .max(vec_elem_ty(&y.ty).map_or(1, |p| p.1));
+                let rt = make_vec_ty(fsk, n);
+                let xc = self.coerce_val(x, &rt, args[0].span)?;
+                let yc = self.coerce_val(y, &rt, args[1].span)?;
+                self.emit_binary(BinaryOp::Rem, xc, yc, span)
             }
             "modf" => {
                 if args.len() != 2 {
