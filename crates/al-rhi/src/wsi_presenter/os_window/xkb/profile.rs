@@ -36,7 +36,7 @@ struct ShiftAction {
 pub(super) struct Projection {
     generation: u64,
     cache: RefCell<VecDeque<(u32, Option<Sample>)>>,
-    focus_modifiers: RefCell<BTreeMap<u32, u32>>,
+    focus_modifiers: RefCell<BTreeMap<u32, [u32; 3]>>,
     #[cfg(test)]
     pub(super) builds: std::cell::Cell<usize>,
     count: LookupMap,
@@ -141,16 +141,24 @@ impl Projection {
                     if unsafe { (map.name)(map.keymap, key) }.is_null() {
                         return bits;
                     }
-                    let base = cached.get(&key).copied().unwrap_or_else(|| {
-                        let mask = self.probe_focus_modifiers(map, key, sample.shift_codes);
+                    let masks = cached.get(&key).copied().unwrap_or_else(|| {
+                        let masks = self.probe_focus_modifiers(map, key, sample.shift_codes);
                         if cached.len() < 256 {
-                            cached.insert(key, mask);
+                            cached.insert(key, masks);
                         }
-                        mask
+                        masks
                     });
-                    candidates.iter().fold(bits | base, |bits, &(code, mask)| {
-                        bits | if code == Some(key) { mask } else { 0 }
-                    })
+                    // A composite action is possible only if every one of
+                    // its bits is depressed. Keep alternatives separate
+                    // until this test, even when they share a selector.
+                    let alternate = candidates
+                        .iter()
+                        .filter_map(|&(code, mask)| (code == Some(key)).then_some(mask));
+                    masks
+                        .into_iter()
+                        .chain(alternate)
+                        .filter(|&mask| depressed & mask == mask)
+                        .fold(bits, |bits, mask| bits | mask)
                 })
         };
         let mut actions = HeldActions::default();
@@ -189,32 +197,33 @@ impl Projection {
         actions
     }
 
-    fn probe_focus_modifiers(&self, map: &Map, code: u32, shifts: [Option<u32>; 2]) -> u32 {
-        // Only sample other codes actually present in a snapshot and cache
-        // their possible contribution on this map. A key can retain its
-        // shifted action after the physical Shift has been released.
-        std::iter::once(None)
-            .chain(shifts.into_iter().flatten().map(Some))
-            .fold(0, |bits, shift| {
-                if shift == Some(code) {
-                    return bits;
+    fn probe_focus_modifiers(&self, map: &Map, code: u32, shifts: [Option<u32>; 2]) -> [u32; 3] {
+        // Keep the masks for a fresh press and for a press after either
+        // Shift. The other key can retain its action after Shift goes up.
+        std::array::from_fn(|i| {
+            let shift = match i {
+                0 => None,
+                _ => match shifts[i - 1] {
+                    Some(key) if key != code => Some(key),
+                    _ => return 0,
+                },
+            };
+            let Some(server) = self.state(map) else {
+                return 0;
+            };
+            // SAFETY: this probe owns a fresh state on this keymap. Remove
+            // the Shift make before reading the other key's contribution.
+            unsafe {
+                if let Some(shift) = shift {
+                    (self.update_key)(server.0, shift, 1);
                 }
-                let Some(server) = self.state(map) else {
-                    return bits;
-                };
-                // SAFETY: this probe owns a fresh state on this keymap. Remove
-                // the Shift make before reading the other key's contribution.
-                unsafe {
-                    if let Some(shift) = shift {
-                        (self.update_key)(server.0, shift, 1);
-                    }
-                    (self.update_key)(server.0, code, 1);
-                    if let Some(shift) = shift {
-                        (self.update_key)(server.0, shift, 0);
-                    }
-                    bits | (self.serialize_mods)(server.0, DEPRESSED_MODS)
+                (self.update_key)(server.0, code, 1);
+                if let Some(shift) = shift {
+                    (self.update_key)(server.0, shift, 0);
                 }
-            })
+                (self.serialize_mods)(server.0, DEPRESSED_MODS)
+            }
+        })
     }
 
     fn sample(&self, map: &Map) -> Option<Sample> {
@@ -519,7 +528,10 @@ impl Projection {
                     };
                     let symbols = std::array::from_fn(|i| {
                         let locked = [0, caps, num_lock, caps | num_lock][i & 3];
-                        let depressed = if i < 4 { remaining } else { observed };
+                        let held = if i & 4 == 0 { remaining } else { observed };
+                        // An ordinary Shift on the other side can coexist
+                        // with this key's retained custom action.
+                        let depressed = if i & 8 == 0 { held } else { held | shift };
                         // SAFETY: Only mutate the isolated query state.
                         unsafe { (map.update)(query.0, depressed, 0, locked, 0, 0, group) };
                         map.symbol(query.0, key).filter(|(ch, _)| {

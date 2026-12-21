@@ -562,22 +562,30 @@ mod tests {
                     }};
                 }};"#
             );
+            let composite =
+                source.replace("SetMods(modifiers=Mod4)", "SetMods(modifiers=Mod3+Mod4)");
             // Shift first with both keys held, and AltGr first with just
             // Shift left down after AltGr was released outside the window.
-            for (mask, keys, alternate, letters) in [
-                (33, &[code, 108][..], false, ['😀', 's']),
-                (64, &[code][..], true, ['a', '☂']),
+            let shifted = [Some('😀'), Some('s')];
+            for (source, mask, keys, alternate, letters) in [
+                (&source, 33, &[code, 108][..], false, shifted),
+                (&source, 64, &[code][..], true, [Some('a'), Some('☂')]),
+                (&composite, 33, &[code, 108][..], false, shifted),
+                (&composite, 96, &[code][..], true, [None, Some('☂')]),
             ] {
-                let mut x = snapshot_test_input(&source, mask, keys);
+                let mut x = snapshot_test_input(source, mask, keys);
                 let shift = x.held[&code];
                 assert_eq!(
                     (shift.vkey, shift.action, shift.altgr),
                     (vk, KeyAction::Held, alternate),
                     "{name} at mask {mask}"
                 );
+                if keys.contains(&108) {
+                    assert!(x.held[&108].altgr, "{name} at mask {mask}");
+                }
                 for (key, letter) in [(38, letters[0]), (39, letters[1])] {
                     x.event(&event(XCB_KEY_PRESS, key, 1));
-                    assert_eq!(x.held[&key].text, Some(letter));
+                    assert_eq!(x.held[&key].text, letter);
                 }
             }
         }
@@ -616,6 +624,10 @@ mod tests {
             r#"type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
                 actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ]"#,
         );
+        let composite = source(
+            r#"type="TWO_LEVEL", [ Menu, ISO_Level3_Shift ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod4+Mod5) ]"#,
+        );
         for (source, mask, keys, selector, letter) in [
             (&fixed, 8, &[108][..], false, Some('l')),
             (&fixed, 129, &[50, 108][..], true, Some('Ł')),
@@ -630,6 +642,9 @@ mod tests {
             // cases right Alt is the source of Mod5.
             (&gated, 128, &[108, 135][..], true, Some('ł')),
             (&gated, 136, &[64, 108][..], true, Some('ł')),
+            // Menu can supply Mod5 only together with Mod4.
+            (&composite, 128, &[108, 135][..], true, Some('ł')),
+            (&composite, 200, &[108, 135][..], false, Some('ł')),
         ] {
             let mut x = snapshot_test_input(source, mask, keys);
             let alt = x.held[&108];

@@ -5,13 +5,11 @@ type Symbols = [Option<(char, bool)>; 8];
 type Row = (u16, u16, Symbols);
 type FixedRow = (u16, [Option<(char, bool)>; 16]);
 
-type HeldRow = (u16, Symbols);
-
 #[derive(Debug)]
 pub(super) enum HeldShift {
     Normal,
     Unknown,
-    Alternate(Vec<HeldRow>),
+    Alternate(Vec<FixedRow>),
 }
 
 /// Immutable projection of one host keyboard group onto Windows scan codes,
@@ -137,8 +135,9 @@ impl KeyboardProfile {
         num_lock: bool,
         selector: bool,
         shift_after_alt: [bool; 2],
+        both_shifts: bool,
     ) -> Option<Option<(char, bool)>> {
-        for (down, action) in shift_after_alt.into_iter().zip(&self.after_alt) {
+        for (i, (down, action)) in shift_after_alt.into_iter().zip(&self.after_alt).enumerate() {
             if !down {
                 continue;
             }
@@ -146,12 +145,16 @@ impl KeyboardProfile {
                 HeldShift::Normal => {}
                 HeldShift::Unknown => return Some(None),
                 HeldShift::Alternate(rows) => {
-                    // A second held Shift can select another action again.
-                    if shift_after_alt == [true, true] {
+                    // Combining two custom actions is ambiguous. A second
+                    // ordinary Shift has its own bit in the symbol table.
+                    if shift_after_alt[1 - i] && !matches!(self.after_alt[1 - i], HeldShift::Normal)
+                    {
                         return Some(None);
                     }
-                    let index =
-                        usize::from(caps) | usize::from(num_lock) << 1 | usize::from(selector) << 2;
+                    let index = usize::from(caps)
+                        | usize::from(num_lock) << 1
+                        | usize::from(selector) << 2
+                        | usize::from(both_shifts) << 3;
                     return Some(
                         rows.iter()
                             .find(|row| row.0 == vk)

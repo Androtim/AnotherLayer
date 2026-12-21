@@ -137,9 +137,14 @@ impl Layout {
             // A posted key can distinguish ordinary right Alt from a level
             // selector. A caller-supplied state only has Win32 modifier bits.
             let num = state[144] & 1 != 0;
-            if let Some(symbol) =
-                profile.held_shift_symbol(key, caps, num, right_alt == Some(true), shift_after_alt)
-            {
+            if let Some(symbol) = profile.held_shift_symbol(
+                key,
+                caps,
+                num,
+                right_alt == Some(true),
+                shift_after_alt,
+                state[160] & state[161] & 128 != 0,
+            ) {
                 return symbol;
             }
             if right_alt == Some(true) {
