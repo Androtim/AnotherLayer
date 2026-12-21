@@ -1108,6 +1108,15 @@ impl D3d12VkExecutor {
         img.pending_write_access2 = 0;
     }
 
+    pub(super) fn mark_buffer_read_stage2(&mut self, resource_id: u64, read_stage2: u64) {
+        if read_stage2 == 0 {
+            return;
+        }
+        if let Some(buf) = self.buffers.get_mut(&resource_id) {
+            buf.pending_read_stage2 |= read_stage2;
+        }
+    }
+
     pub(super) fn queue_buffer_hazard_into_batch(
         &mut self,
         batch: &mut TranslatedBarrierBatch,
@@ -1118,13 +1127,19 @@ impl D3d12VkExecutor {
         let Some(buf) = self.buffers.get_mut(&resource_id) else {
             return;
         };
-        if buf.pending_write_stage2 == 0 {
+        let dst_is_write = dst_access.has_write();
+        let src_stage_bits = if dst_is_write {
+            buf.pending_write_stage2 | buf.pending_read_stage2
+        } else {
+            buf.pending_write_stage2
+        };
+        if src_stage_bits == 0 {
             return;
         }
         batch.buffer_barriers.push(VkBufferMemoryBarrier2 {
             s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
             p_next: ptr::null(),
-            src_stage_mask: VkPipelineStageFlags2(buf.pending_write_stage2),
+            src_stage_mask: VkPipelineStageFlags2(src_stage_bits),
             src_access_mask: VkAccessFlags2(buf.pending_write_access2),
             dst_stage_mask: dst_stage,
             dst_access_mask: dst_access,
@@ -1136,6 +1151,9 @@ impl D3d12VkExecutor {
         });
         buf.pending_write_stage2 = 0;
         buf.pending_write_access2 = 0;
+        if dst_is_write {
+            buf.pending_read_stage2 = 0;
+        }
     }
 
     pub(super) fn queue_legacy_barrier_into_batch(
@@ -1298,11 +1316,13 @@ impl D3d12VkExecutor {
             );
         } else if let Some(buf) = self.buffers.get_mut(&resource_id) {
             let is_uav = (before & 0x0000_0008) != 0 && (after & 0x0000_0008) != 0;
-            if before == after && !is_uav && buf.pending_write_stage2 == 0 {
+            let after_has_write = d3d12_legacy_state_has_write(after);
+            let war_pending = after_has_write && buf.pending_read_stage2 != 0;
+            if before == after && !is_uav && buf.pending_write_stage2 == 0 && !war_pending {
                 return;
             }
             if !d3d12_legacy_state_has_write(before)
-                && !d3d12_legacy_state_has_write(after)
+                && !after_has_write
                 && buf.pending_write_stage2 == 0
             {
                 return;
@@ -1312,6 +1332,9 @@ impl D3d12VkExecutor {
             if buf.pending_write_stage2 != 0 {
                 src_stage |= VkPipelineStageFlags2(buf.pending_write_stage2);
                 src_access |= VkAccessFlags2(buf.pending_write_access2);
+            }
+            if war_pending {
+                src_stage |= VkPipelineStageFlags2(buf.pending_read_stage2);
             }
             if is_uav {
                 src_access |= VkAccessFlags2::SHADER_WRITE_BIT;
@@ -1333,6 +1356,9 @@ impl D3d12VkExecutor {
             });
             buf.pending_write_stage2 = 0;
             buf.pending_write_access2 = 0;
+            if after_has_write {
+                buf.pending_read_stage2 = 0;
+            }
         }
     }
 
@@ -1412,6 +1438,7 @@ impl D3d12VkExecutor {
                     };
                     buf.pending_write_stage2 = 0;
                     buf.pending_write_access2 = 0;
+                    buf.pending_read_stage2 = 0;
                     descs.push(EnhancedBarrierDesc::Buffer {
                         sync_before: D3d12BarrierSync(bb.sync_before),
                         sync_after: D3d12BarrierSync(bb.sync_after),

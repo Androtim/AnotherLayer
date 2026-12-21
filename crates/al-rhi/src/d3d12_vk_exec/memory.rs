@@ -73,6 +73,7 @@ pub(super) struct GpuBufferRes {
     pub mapped_addr: usize,
     pub pending_write_stage2: u64,
     pub pending_write_access2: u64,
+    pub pending_read_stage2: u64,
 }
 
 pub(super) struct InlineUboChunk {
@@ -2311,6 +2312,7 @@ impl D3d12VkExecutor {
                 mapped_addr: 0,
                 pending_write_stage2: 0,
                 pending_write_access2: 0,
+                pending_read_stage2: 0,
             },
         );
         Ok(tiling)
@@ -3426,6 +3428,7 @@ impl D3d12VkExecutor {
                                     mapped_addr,
                                     pending_write_stage2: 0,
                                     pending_write_access2: 0,
+                                    pending_read_stage2: 0,
                                 },
                             );
                             return Ok(());
@@ -3537,6 +3540,7 @@ impl D3d12VkExecutor {
                         mapped_addr,
                         pending_write_stage2: 0,
                         pending_write_access2: 0,
+                        pending_read_stage2: 0,
                     },
                 );
             }
@@ -4118,6 +4122,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
         Ok(buf)
     }
@@ -4147,6 +4152,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
         Ok(buf)
     }
@@ -4254,6 +4260,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
         Ok((buf, alloc_bytes))
     }
@@ -4282,6 +4289,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
         Ok((buf, alloc_bytes))
     }

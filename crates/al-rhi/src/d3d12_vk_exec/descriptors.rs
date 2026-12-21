@@ -1225,6 +1225,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
 
         let img_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;

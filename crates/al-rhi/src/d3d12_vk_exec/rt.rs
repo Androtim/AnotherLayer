@@ -1679,6 +1679,7 @@ impl D3d12VkExecutor {
             mapped_addr: 0,
             pending_write_stage2: 0,
             pending_write_access2: 0,
+            pending_read_stage2: 0,
         });
         Ok(buf)
     }
@@ -1827,6 +1828,7 @@ impl D3d12VkExecutor {
                 if let Some(b) = self.buffers.get_mut(id) {
                     b.pending_write_stage2 = 0;
                     b.pending_write_access2 = 0;
+                    b.pending_read_stage2 = 0;
                 }
             }
             *vk_barriers += 1;

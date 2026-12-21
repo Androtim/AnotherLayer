@@ -1578,6 +1578,7 @@ impl D3d12VkExecutor {
         let mut wrote_gpu_work = false;
 
         let mut cur_rtvs: Vec<D3d12ExecRenderTarget> = Vec::new();
+        let mut cur_rtv_format_overrides: Vec<Option<u32>> = Vec::new();
         let mut cur_dsv: Option<D3d12ExecRenderTarget> = None;
         let mut in_render_pass = false;
         let mut cur_pass_view_mask: u32 = 0;
@@ -1915,6 +1916,23 @@ impl D3d12VkExecutor {
                         cur_dsv = *dsv;
                     }
                 }
+                D3d12ExecCommand::SetRenderTargetFormatOverrides { rtv_dxgi_formats } => {
+                    if *rtv_dxgi_formats != cur_rtv_format_overrides {
+                        if in_render_pass {
+                            if let Some(prof) = self.profiler.as_mut() {
+                                prof.counters.render_pass_breaks_by_rt += 1;
+                            }
+                            self.end_render_pass_and_prof(
+                                vk_cmd,
+                                &mut in_render_pass,
+                                &mut active_occlusion_queries,
+                                prof_rec,
+                            );
+                        }
+                        rp_broken_continuation = false;
+                        cur_rtv_format_overrides.clone_from(rtv_dxgi_formats);
+                    }
+                }
                 D3d12ExecCommand::SetViewports(vps) => {
                     if in_render_pass
                         && cur_rtvs.is_empty()
@@ -2047,6 +2065,7 @@ impl D3d12VkExecutor {
                         if let Some(after_buf) = self.buffers.get_mut(&target_id) {
                             after_buf.pending_write_stage2 = 0;
                             after_buf.pending_write_access2 = 0;
+                            after_buf.pending_read_stage2 = 0;
                         }
                     }
                     last_gfx_dset_key = None;
@@ -2890,6 +2909,21 @@ impl D3d12VkExecutor {
                                             VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
                                         d.pending_write_access2 =
                                             VkAccessFlags2::SHADER_WRITE_BIT.0;
+                                        d.pending_read_stage2 = 0;
+                                    }
+                                    if *src_id != *dst_id {
+                                        self.mark_buffer_read_stage2(
+                                            *src_id,
+                                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0,
+                                        );
+                                    }
+                                    if let Some((pred_id, _, _)) = cur_predication {
+                                        if pred_id != *dst_id {
+                                            self.mark_buffer_read_stage2(
+                                                pred_id,
+                                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT.0,
+                                            );
+                                        }
                                     }
                                 } else {
                                     let region = [*src_offset, *dst_offset, copy_sz];
@@ -2903,6 +2937,13 @@ impl D3d12VkExecutor {
                                             VkPipelineStageFlags2::TRANSFER_BIT.0;
                                         d.pending_write_access2 =
                                             VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                        d.pending_read_stage2 = 0;
+                                    }
+                                    if *src_id != *dst_id {
+                                        self.mark_buffer_read_stage2(
+                                            *src_id,
+                                            VkPipelineStageFlags2::TRANSFER_BIT.0,
+                                        );
                                     }
                                 }
                                 wrote_gpu_work = true;
@@ -2948,6 +2989,15 @@ impl D3d12VkExecutor {
                                             VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
                                         d.pending_write_access2 =
                                             VkAccessFlags2::SHADER_WRITE_BIT.0;
+                                        d.pending_read_stage2 = 0;
+                                    }
+                                    if let Some((pred_id, _, _)) = cur_predication {
+                                        if pred_id != *dst_id {
+                                            self.mark_buffer_read_stage2(
+                                                pred_id,
+                                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT.0,
+                                            );
+                                        }
                                     }
                                 } else {
                                     let r_from_bounce = [0, *dst_offset, copy_sz];
@@ -2965,6 +3015,7 @@ impl D3d12VkExecutor {
                                             VkPipelineStageFlags2::TRANSFER_BIT.0;
                                         d.pending_write_access2 =
                                             VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                        d.pending_read_stage2 = 0;
                                     }
                                 }
                                 wrote_gpu_work = true;
@@ -3157,6 +3208,10 @@ impl D3d12VkExecutor {
                                 img.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
                                 img.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
                             }
+                            self.mark_buffer_read_stage2(
+                                *src_buf_id,
+                                VkPipelineStageFlags2::TRANSFER_BIT.0,
+                            );
                             wrote_gpu_work = true;
                         }
                     }
@@ -3326,6 +3381,7 @@ impl D3d12VkExecutor {
                             if let Some(d) = self.buffers.get_mut(dst_buf_id) {
                                 d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
                                 d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                d.pending_read_stage2 = 0;
                             }
                             wrote_gpu_work = true;
                         }
@@ -3997,6 +4053,13 @@ impl D3d12VkExecutor {
                             unsafe { end_cr(vk_cmd) };
                         }
                         self.mark_compute_uav_writes(bindings);
+                        if let Some(cid) = count_buf_id.filter(|&id| id != 0) {
+                            let indirect_read_stage = (VkPipelineStageFlags2::COMPUTE_SHADER_BIT
+                                | VkPipelineStageFlags2::DRAW_INDIRECT_BIT)
+                                .0;
+                            self.mark_buffer_read_stage2(*arg_buf_id, indirect_read_stage);
+                            self.mark_buffer_read_stage2(cid, indirect_read_stage);
+                        }
                         compute_dispatches += 1;
                         wrote_gpu_work = true;
                     }
@@ -4711,10 +4774,10 @@ impl D3d12VkExecutor {
                     for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
                         buf_hazards_scratch.push((id, is_uav));
                     });
-                    let mut need_buf_bar = buf_hazards_scratch.iter().any(|&(id, _)| {
-                        self.buffers
-                            .get(&id)
-                            .is_some_and(|b| b.pending_write_stage2 != 0)
+                    let mut need_buf_bar = buf_hazards_scratch.iter().any(|&(id, is_uav)| {
+                        self.buffers.get(&id).is_some_and(|b| {
+                            b.pending_write_stage2 != 0 || (is_uav && b.pending_read_stage2 != 0)
+                        })
                     });
                     if !need_buf_bar
                         && !matches!(
@@ -5134,9 +5197,9 @@ impl D3d12VkExecutor {
                         }
                     }
 
-                    for rtv in &cur_rtvs {
+                    for (rtv_idx, rtv) in cur_rtvs.iter().enumerate() {
                         let rtv_id = rtv.resource_id;
-                        let (fmt, w, h, base, bl, lc, sc_cnt) = {
+                        let (base_fmt, is_mutable, w, h, base, bl, lc, sc_cnt) = {
                             let img = self.images.get(&rtv_id).ok_or_else(|| {
                                 AlError::invalid_input(
                                     "rhi::d3d12_vk_exec",
@@ -5158,18 +5221,46 @@ impl D3d12VkExecutor {
                             } else {
                                 rtv.array_size.min(avail).max(1)
                             };
-                            (img.vk_format, mw, mh, base, bl, lc, img.sample_count)
+                            (
+                                img.vk_format,
+                                img.is_mutable,
+                                mw,
+                                mh,
+                                base,
+                                bl,
+                                lc,
+                                img.sample_count,
+                            )
                         };
+                        let override_vk_fmt = cur_rtv_format_overrides
+                            .get(rtv_idx)
+                            .copied()
+                            .flatten()
+                            .filter(|&dxgi| dxgi != 0)
+                            .map(|dxgi| super::ffi::dxgi_to_vk_image_format(dxgi, false))
+                            .filter(|&vk| is_mutable && vk != base_fmt && lc == 1);
+                        let fmt = override_vk_fmt.unwrap_or(base_fmt);
                         att_sample_count = att_sample_count.max(sc_cnt);
-                        let view = self.get_or_create_layered_view_for_id(
-                            rtv_id,
-                            base,
-                            1,
-                            bl,
-                            lc,
-                            lc > 1,
-                            false,
-                        )?;
+                        let view = if override_vk_fmt.is_some() {
+                            self.get_or_create_color_view_with_format_for_id(
+                                rtv_id,
+                                base,
+                                1,
+                                bl,
+                                lc,
+                                override_vk_fmt,
+                            )?
+                        } else {
+                            self.get_or_create_layered_view_for_id(
+                                rtv_id,
+                                base,
+                                1,
+                                bl,
+                                lc,
+                                lc > 1,
+                                false,
+                            )?
+                        };
                         area_w = area_w.min(w);
                         area_h = area_h.min(h);
                         min_att_layers = min_att_layers.min(lc);
@@ -5964,6 +6055,65 @@ impl D3d12VkExecutor {
                         }
                     }
                     self.mark_shader_uav_writes(bindings, gfx_uav_stage.0);
+                    if !matches!(
+                        command,
+                        D3d12ExecCommand::DispatchMesh { .. }
+                            | D3d12ExecCommand::DispatchMeshIndirect { .. }
+                    ) {
+                        for &(vb_id, _, _) in cur_vbs.values() {
+                            self.mark_buffer_read_stage2(
+                                vb_id,
+                                VkPipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT_BIT.0,
+                            );
+                        }
+                    }
+                    if matches!(
+                        command,
+                        D3d12ExecCommand::DrawIndexedInstanced { .. }
+                            | D3d12ExecCommand::DrawIndexedIndirect { .. }
+                    ) {
+                        if let Some((ib_id, _, _)) = cur_ib {
+                            self.mark_buffer_read_stage2(
+                                ib_id,
+                                VkPipelineStageFlags2::INDEX_INPUT_BIT.0,
+                            );
+                        }
+                    }
+                    if self.vk_dev.supports_conditional_rendering() {
+                        if let Some((pred_id, _, _)) = cur_predication {
+                            self.mark_buffer_read_stage2(
+                                pred_id,
+                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT.0,
+                            );
+                        }
+                    }
+                    if let D3d12ExecCommand::DrawIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    }
+                    | D3d12ExecCommand::DrawIndexedIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    }
+                    | D3d12ExecCommand::DispatchMeshIndirect {
+                        arg_buf_id,
+                        count_buf_id,
+                        ..
+                    } = command
+                    {
+                        self.mark_buffer_read_stage2(
+                            *arg_buf_id,
+                            VkPipelineStageFlags2::DRAW_INDIRECT_BIT.0,
+                        );
+                        if let Some(cid) = count_buf_id {
+                            self.mark_buffer_read_stage2(
+                                *cid,
+                                VkPipelineStageFlags2::DRAW_INDIRECT_BIT.0,
+                            );
+                        }
+                    }
                     if let Some(prof) = self.profiler.as_mut() {
                         prof.counters.draws += 1;
                     }
@@ -5994,6 +6144,7 @@ impl D3d12VkExecutor {
                                 batch_pool,
                                 &flat_cmds,
                                 &cur_rtvs,
+                                &cur_rtv_format_overrides,
                                 cur_dsv,
                                 &mut cur_viewports,
                                 &mut cur_scissors,
@@ -6106,6 +6257,7 @@ impl D3d12VkExecutor {
         batch_pool: &mut super::descriptors::BatchDescPoolState,
         flat_cmds: &[&D3d12ExecCommand],
         cur_rtvs: &[D3d12ExecRenderTarget],
+        cur_rtv_format_overrides: &[Option<u32>],
         cur_dsv: Option<D3d12ExecRenderTarget>,
         cur_viewports: &mut Vec<[f32; 6]>,
         cur_scissors: &mut Vec<[i32; 4]>,
@@ -6286,7 +6438,7 @@ impl D3d12VkExecutor {
             }
         }
         let mut seen_bufs: HashSet<u64> = HashSet::new();
-        for (bid, is_uav) in buf_hazards {
+        for &(bid, is_uav) in &buf_hazards {
             if seen_bufs.insert(bid) {
                 if is_uav {
                     self.queue_buffer_hazard_into_batch(
@@ -6322,9 +6474,9 @@ impl D3d12VkExecutor {
         let mut min_att_layers = u32::MAX;
         let mut att_sample_count = 0u32;
 
-        for rtv in cur_rtvs {
+        for (rtv_idx, rtv) in cur_rtvs.iter().enumerate() {
             let rtv_id = rtv.resource_id;
-            let (fmt, w, h, base, bl, lc, sc_cnt) = {
+            let (base_fmt, is_mutable, w, h, base, bl, lc, sc_cnt) = {
                 let img = self.images.get(&rtv_id).ok_or_else(|| {
                     AlError::invalid_input(
                         "rhi::d3d12_vk_exec",
@@ -6346,11 +6498,38 @@ impl D3d12VkExecutor {
                 } else {
                     rtv.array_size.min(avail).max(1)
                 };
-                (img.vk_format, mw, mh, base, bl, lc, img.sample_count)
+                (
+                    img.vk_format,
+                    img.is_mutable,
+                    mw,
+                    mh,
+                    base,
+                    bl,
+                    lc,
+                    img.sample_count,
+                )
             };
+            let override_vk_fmt = cur_rtv_format_overrides
+                .get(rtv_idx)
+                .copied()
+                .flatten()
+                .filter(|&dxgi| dxgi != 0)
+                .map(|dxgi| super::ffi::dxgi_to_vk_image_format(dxgi, false))
+                .filter(|&vk| is_mutable && vk != base_fmt && lc == 1);
+            let fmt = override_vk_fmt.unwrap_or(base_fmt);
             att_sample_count = att_sample_count.max(sc_cnt);
-            let view =
-                self.get_or_create_layered_view_for_id(rtv_id, base, 1, bl, lc, lc > 1, false)?;
+            let view = if override_vk_fmt.is_some() {
+                self.get_or_create_color_view_with_format_for_id(
+                    rtv_id,
+                    base,
+                    1,
+                    bl,
+                    lc,
+                    override_vk_fmt,
+                )?
+            } else {
+                self.get_or_create_layered_view_for_id(rtv_id, base, 1, bl, lc, lc > 1, false)?
+            };
             area_w = area_w.min(w);
             area_h = area_h.min(h);
             min_att_layers = min_att_layers.min(lc);
@@ -7150,6 +7329,26 @@ impl D3d12VkExecutor {
                 }
             }
         }
+        let bundle_read_stage = (VkPipelineStageFlags2::VERTEX_INPUT_BIT
+            | VkPipelineStageFlags2::INDEX_INPUT_BIT
+            | VkPipelineStageFlags2::DRAW_INDIRECT_BIT
+            | VkPipelineStageFlags2::VERTEX_SHADER_BIT
+            | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT)
+            .0;
+        let bundle_write_stage = (VkPipelineStageFlags2::VERTEX_SHADER_BIT
+            | VkPipelineStageFlags2::FRAGMENT_SHADER_BIT)
+            .0;
+        for &(bid, is_uav) in &buf_hazards {
+            if let Some(buf) = self.buffers.get_mut(&bid) {
+                if is_uav {
+                    buf.pending_write_stage2 |= bundle_write_stage;
+                    buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
+                    buf.pending_read_stage2 = 0;
+                } else {
+                    buf.pending_read_stage2 |= bundle_read_stage;
+                }
+            }
+        }
         if let Some(prof) = self.profiler.as_mut() {
             prof.counters.render_passes += 1;
             prof.counters.draws += bundle_draws as u64;
@@ -7270,6 +7469,7 @@ impl D3d12VkExecutor {
                 VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
                 VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
             );
+            self.mark_buffer_read_stage2(aid, VkPipelineStageFlags2::DRAW_INDIRECT_BIT.0);
         }
         if self.vk_dev.supports_conditional_rendering() {
             if let Some(pid) = pred_buf_id {
@@ -7278,6 +7478,10 @@ impl D3d12VkExecutor {
                     pid,
                     VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
                     VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                );
+                self.mark_buffer_read_stage2(
+                    pid,
+                    VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT.0,
                 );
             }
         }
@@ -7375,10 +7579,13 @@ impl D3d12VkExecutor {
         });
         let buffers = &mut self.buffers;
         for_each_srv_and_uav_buffer_ids(bindings, |id, is_uav| {
-            if is_uav {
-                if let Some(buf) = buffers.get_mut(&id) {
+            if let Some(buf) = buffers.get_mut(&id) {
+                if is_uav {
                     buf.pending_write_stage2 |= stage_mask;
                     buf.pending_write_access2 |= VkAccessFlags2::SHADER_WRITE_BIT.0;
+                    buf.pending_read_stage2 = 0;
+                } else {
+                    buf.pending_read_stage2 |= stage_mask;
                 }
             }
         });
@@ -7596,6 +7803,7 @@ impl D3d12VkExecutor {
                 if let Some(b) = self.buffers.get_mut(&dst_id) {
                     b.pending_write_stage2 |= VkPipelineStageFlags2::TRANSFER_BIT.0;
                     b.pending_write_access2 |= VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                    b.pending_read_stage2 = 0;
                 }
                 *wrote_gpu_work = true;
                 return Ok(());
@@ -7609,6 +7817,7 @@ impl D3d12VkExecutor {
         if let Some(b) = self.buffers.get_mut(&dst_id) {
             b.pending_write_stage2 |= VkPipelineStageFlags2::TRANSFER_BIT.0;
             b.pending_write_access2 |= VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+            b.pending_read_stage2 = 0;
         }
         *wrote_gpu_work = true;
         Ok(())

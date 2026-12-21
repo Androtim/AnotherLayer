@@ -1429,6 +1429,12 @@ pub enum D3d12ExecCommand {
         rtvs: Vec<D3d12ExecRenderTarget>,
         dsv: Option<D3d12ExecRenderTarget>,
     },
+    /// Optional per-slot DXGI format overrides applied to subsequent `SetRenderTargets` / draw
+    /// passes (for example, binding a `DXGI_FORMAT_B8G8R8A8_UNORM_SRGB` RTV view over a mutable
+    /// `B8G8R8A8_TYPELESS` target) without altering [`D3d12ExecRenderTarget`].
+    SetRenderTargetFormatOverrides {
+        rtv_dxgi_formats: Vec<Option<u32>>,
+    },
     SetViewports(Vec<[f32; 6]>),
     SetScissors(Vec<[i32; 4]>),
     SetShadingRate {
