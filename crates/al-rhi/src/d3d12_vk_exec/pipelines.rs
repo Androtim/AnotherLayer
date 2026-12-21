@@ -33,12 +33,12 @@ use crate::vulkan::{
     VkPipelineRasterizationConservativeStateCreateInfoEXT,
     VkPipelineRasterizationDepthClipStateCreateInfoEXT, VkPipelineRasterizationStateCreateInfo,
     VkPipelineRenderingCreateInfo, VkPipelineShaderStageCreateInfo,
-    VkPipelineTessellationStateCreateInfo, VkPipelineVertexInputStateCreateInfo,
-    VkPipelineViewportStateCreateInfo, VkShaderModule, VkShaderModuleCreateInfo,
-    VkSpecializationInfo, VkSpecializationMapEntry, VkStencilOpState,
+    VkPipelineTessellationStateCreateInfo, VkPipelineVertexInputDivisorStateCreateInfoEXT,
+    VkPipelineVertexInputStateCreateInfo, VkPipelineViewportStateCreateInfo, VkShaderModule,
+    VkShaderModuleCreateInfo, VkSpecializationInfo, VkSpecializationMapEntry, VkStencilOpState,
     VkVertexInputAttributeDescription, VkVertexInputBindingDescription,
-    VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-    VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    VkVertexInputBindingDivisorDescriptionEXT, VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+    VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
     VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR, VK_DYNAMIC_STATE_LINE_WIDTH,
     VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
     VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_VIEWPORT,
@@ -57,6 +57,7 @@ use crate::vulkan::{
     VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS, VK_VERTEX_INPUT_RATE_INSTANCE,
@@ -148,6 +149,8 @@ pub(super) struct ExecGfxPsoCompiler {
     pub fill_mode_non_solid_supported: bool,
     pub sample_rate_shading_supported: bool,
     pub logic_op_supported: bool,
+    pub vertex_divisor_supported: bool,
+    pub vertex_zero_divisor_supported: bool,
 }
 
 // SAFETY: `VkDevice`, `VkPipelineCache`, and `create_graphics_pipelines` remain live until after
@@ -178,6 +181,8 @@ impl PsoCompiler for ExecGfxPsoCompiler {
             self.fill_mode_non_solid_supported,
             self.sample_rate_shading_supported,
             self.logic_op_supported,
+            self.vertex_divisor_supported,
+            self.vertex_zero_divisor_supported,
             &desc.spec,
             &desc.ext,
             desc.pipe_layout,
@@ -631,6 +636,8 @@ fn compile_graphics_pipeline_raw(
     fill_mode_non_solid_supported: bool,
     sample_rate_shading_supported: bool,
     logic_op_supported: bool,
+    vertex_divisor_supported: bool,
+    vertex_zero_divisor_supported: bool,
     spec: &D3d12ExecGraphicsPsoSpec,
     ext: &D3d12ExecGraphicsPsoExt,
     pipe_layout: VkPipelineLayout,
@@ -705,12 +712,27 @@ fn compile_graphics_pipeline_raw(
     }
     let has_tess = !is_mesh && (hs_mod.is_some() || ds_mod.is_some());
 
-    let (binding_descs, attr_descs) =
-        build_vertex_input_descs(&spec.input_elements, &spec.vs_inputs, vb_strides);
+    let (binding_descs, attr_descs, divisor_descs) = build_vertex_input_descs_with_divisors(
+        &spec.input_elements,
+        &spec.vs_inputs,
+        vb_strides,
+        vertex_zero_divisor_supported,
+    );
+    let divisor_ci = (vertex_divisor_supported && !divisor_descs.is_empty()).then_some(
+        VkPipelineVertexInputDivisorStateCreateInfoEXT {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
+            p_next: ptr::null(),
+            vertex_binding_divisor_count: divisor_descs.len() as u32,
+            p_vertex_binding_divisors: divisor_descs.as_ptr(),
+        },
+    );
+    let vi_p_next = divisor_ci.as_ref().map_or(ptr::null(), |d| {
+        (d as *const VkPipelineVertexInputDivisorStateCreateInfoEXT).cast::<c_void>()
+    });
 
     let vi = VkPipelineVertexInputStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO_VAL,
-        p_next: ptr::null(),
+        p_next: vi_p_next,
         flags: 0,
         vertex_binding_description_count: binding_descs.len() as u32,
         p_vertex_binding_descriptions: if binding_descs.is_empty() {
@@ -1004,20 +1026,24 @@ fn compile_graphics_pipeline_raw(
     Ok(pipeline)
 }
 
-/// Builds Vulkan vertex binding and attribute descriptions from D3D12 input elements,
-/// preserving `PER_INSTANCE_DATA` vs `PER_VERTEX_DATA` input rates per slot.
-pub(super) fn build_vertex_input_descs(
+/// Builds Vulkan vertex binding, attribute, and per-instance divisor descriptions from D3D12
+/// input elements, preserving `PER_INSTANCE_DATA` vs `PER_VERTEX_DATA` input rates and
+/// `instance_data_step_rate` divisors per slot.
+pub(super) fn build_vertex_input_descs_with_divisors(
     input_elements: &[D3d12ExecInputElement],
     vs_inputs: &[(String, u32, u32)],
     vb_strides: &BTreeMap<u32, u32>,
+    zero_divisor_supported: bool,
 ) -> (
     Vec<VkVertexInputBindingDescription>,
     Vec<VkVertexInputAttributeDescription>,
+    Vec<VkVertexInputBindingDivisorDescriptionEXT>,
 ) {
     let mut running_offsets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut attr_descs = Vec::new();
     let mut used_slots = BTreeSet::new();
     let mut slot_per_instance: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut slot_step_rate: BTreeMap<u32, u32> = BTreeMap::new();
     for elem in input_elements {
         let offset = if elem.aligned_byte_offset == u32::MAX {
             *running_offsets.get(&elem.input_slot).unwrap_or(&0)
@@ -1029,6 +1055,9 @@ pub(super) fn build_vertex_input_descs(
         used_slots.insert(elem.input_slot);
         if elem.input_slot_class == 1 {
             slot_per_instance.insert(elem.input_slot, true);
+            slot_step_rate
+                .entry(elem.input_slot)
+                .or_insert(elem.instance_data_step_rate);
         }
         let loc = vs_inputs
             .iter()
@@ -1046,12 +1075,21 @@ pub(super) fn build_vertex_input_descs(
         }
     }
     let mut binding_descs = Vec::new();
+    let mut divisor_descs = Vec::new();
     for &slot in &used_slots {
         let stride = vb_strides
             .get(&slot)
             .copied()
             .unwrap_or_else(|| running_offsets.get(&slot).copied().unwrap_or(16));
-        let input_rate = if slot_per_instance.get(&slot).copied().unwrap_or(false) {
+        let is_instance = slot_per_instance.get(&slot).copied().unwrap_or(false);
+        let input_rate = if is_instance {
+            let step_rate = slot_step_rate.get(&slot).copied().unwrap_or(1);
+            if step_rate > 1 || (step_rate == 0 && zero_divisor_supported) {
+                divisor_descs.push(VkVertexInputBindingDivisorDescriptionEXT {
+                    binding: slot,
+                    divisor: step_rate,
+                });
+            }
             VK_VERTEX_INPUT_RATE_INSTANCE
         } else {
             VK_VERTEX_INPUT_RATE_VERTEX
@@ -1062,7 +1100,21 @@ pub(super) fn build_vertex_input_descs(
             input_rate,
         });
     }
-    (binding_descs, attr_descs)
+    (binding_descs, attr_descs, divisor_descs)
+}
+
+#[cfg(test)]
+pub(super) fn build_vertex_input_descs(
+    input_elements: &[D3d12ExecInputElement],
+    vs_inputs: &[(String, u32, u32)],
+    vb_strides: &BTreeMap<u32, u32>,
+) -> (
+    Vec<VkVertexInputBindingDescription>,
+    Vec<VkVertexInputAttributeDescription>,
+) {
+    let (bindings, attrs, _) =
+        build_vertex_input_descs_with_divisors(input_elements, vs_inputs, vb_strides, false);
+    (bindings, attrs)
 }
 
 impl D3d12VkExecutor {
@@ -1768,6 +1820,8 @@ impl D3d12VkExecutor {
                     self.vk_dev.supports_fill_mode_non_solid(),
                     self.vk_dev.supports_sample_rate_shading(),
                     self.vk_dev.supports_logic_op(),
+                    self.vk_dev.supports_vertex_attribute_divisor(),
+                    self.vk_dev.supports_vertex_attribute_zero_divisor(),
                     &pso_data.spec,
                     &pso_data.ext,
                     pipe_layout,
@@ -1805,6 +1859,8 @@ impl D3d12VkExecutor {
                 self.vk_dev.supports_fill_mode_non_solid(),
                 self.vk_dev.supports_sample_rate_shading(),
                 self.vk_dev.supports_logic_op(),
+                self.vk_dev.supports_vertex_attribute_divisor(),
+                self.vk_dev.supports_vertex_attribute_zero_divisor(),
                 &pso_data.spec,
                 &pso_data.ext,
                 pipe_layout,

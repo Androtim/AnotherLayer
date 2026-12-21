@@ -222,6 +222,12 @@ pub(crate) const VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT: u32 = 2;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthClipEnableFeaturesEXT.html
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT: u32 =
     1_000_102_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineVertexInputDivisorStateCreateInfoEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT: u32 =
+    1_000_190_001;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: u32 =
+    1_000_190_002;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR.html
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR: u32 =
     1_000_203_000;
@@ -862,6 +868,32 @@ pub(crate) struct VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR {
     pub(crate) fragment_shader_barycentric: VkBool32,
 }
 
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) vertex_attribute_instance_rate_divisor: VkBool32,
+    pub(crate) vertex_attribute_instance_rate_zero_divisor: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkVertexInputBindingDivisorDescriptionEXT.html
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VkVertexInputBindingDivisorDescriptionEXT {
+    pub(crate) binding: u32,
+    pub(crate) divisor: u32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineVertexInputDivisorStateCreateInfoEXT.html
+#[repr(C)]
+pub(crate) struct VkPipelineVertexInputDivisorStateCreateInfoEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *const c_void,
+    pub(crate) vertex_binding_divisor_count: u32,
+    pub(crate) p_vertex_binding_divisors: *const VkVertexInputBindingDivisorDescriptionEXT,
+}
+
 const _: () = assert!(size_of::<VkPipelineTessellationStateCreateInfo>() == 24);
 const _: () = assert!(size_of::<VkPipelineRasterizationConservativeStateCreateInfoEXT>() == 32);
 const _: () = assert!(size_of::<VkPhysicalDeviceConservativeRasterizationPropertiesEXT>() == 56);
@@ -869,6 +901,9 @@ const _: () = assert!(size_of::<VkPhysicalDeviceDepthClipEnableFeaturesEXT>() ==
 const _: () = assert!(size_of::<VkPipelineRasterizationDepthClipStateCreateInfoEXT>() == 24);
 const _: () = assert!(size_of::<VkPhysicalDeviceDepthStencilResolveProperties>() == 32);
 const _: () = assert!(size_of::<VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR>() == 24);
+const _: () = assert!(size_of::<VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT>() == 24);
+const _: () = assert!(size_of::<VkVertexInputBindingDivisorDescriptionEXT>() == 8);
+const _: () = assert!(size_of::<VkPipelineVertexInputDivisorStateCreateInfoEXT>() == 32);
 
 #[repr(C)]
 pub(crate) struct VkPhysicalDeviceFragmentShadingRatePropertiesKHR {
@@ -1925,6 +1960,10 @@ pub struct VulkanAdapterInfo {
     pub shader_storage_image_multisample: bool,
     pub fragment_shader_barycentric: bool,
     pub shader_stencil_export: bool,
+    pub vertex_attribute_divisor_khr: bool,
+    pub vertex_attribute_divisor_ext: bool,
+    pub vertex_attribute_instance_rate_divisor: bool,
+    pub vertex_attribute_instance_rate_zero_divisor: bool,
     pub supported_depth_resolve_modes: u32,
     pub supported_stencil_resolve_modes: u32,
     pub depth_stencil_independent_resolve_none: bool,
@@ -2222,8 +2261,12 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut div_feats: VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT = unsafe { zeroed() };
+    div_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+
     let mut bary_feats: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR = unsafe { zeroed() };
     bary_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+    bary_feats.p_next = (&raw mut div_feats).cast();
 
     let mut depth_clip_feats: VkPhysicalDeviceDepthClipEnableFeaturesEXT = unsafe { zeroed() };
     depth_clip_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
@@ -2410,6 +2453,14 @@ pub(crate) fn inspect_physical_device(
     let fragment_shader_barycentric = has_ext("VK_KHR_fragment_shader_barycentric")
         && bary_feats.fragment_shader_barycentric == VK_TRUE;
     let shader_stencil_export = has_ext("VK_EXT_shader_stencil_export");
+    let vertex_attribute_divisor_khr = has_ext("VK_KHR_vertex_attribute_divisor");
+    let vertex_attribute_divisor_ext = has_ext("VK_EXT_vertex_attribute_divisor");
+    let has_vertex_divisor_support =
+        vertex_attribute_divisor_khr || vertex_attribute_divisor_ext || is_vk14_or_newer;
+    let vertex_attribute_instance_rate_divisor =
+        has_vertex_divisor_support && div_feats.vertex_attribute_instance_rate_divisor == VK_TRUE;
+    let vertex_attribute_instance_rate_zero_divisor = has_vertex_divisor_support
+        && div_feats.vertex_attribute_instance_rate_zero_divisor == VK_TRUE;
     let depth_bounds = feats2.features.features[14] == VK_TRUE;
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
     let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
@@ -2632,6 +2683,10 @@ pub(crate) fn inspect_physical_device(
         shader_storage_image_multisample,
         fragment_shader_barycentric,
         shader_stencil_export,
+        vertex_attribute_divisor_khr,
+        vertex_attribute_divisor_ext,
+        vertex_attribute_instance_rate_divisor,
+        vertex_attribute_instance_rate_zero_divisor,
         supported_depth_resolve_modes: ds_resolve_props.supported_depth_resolve_modes,
         supported_stencil_resolve_modes: ds_resolve_props.supported_stencil_resolve_modes,
         depth_stencil_independent_resolve_none: ds_resolve_props.independent_resolve_none
@@ -2863,6 +2918,8 @@ pub struct VulkanDevice {
     shader_cull_distance_enabled: bool,
     fragment_shader_barycentric_enabled: bool,
     shader_stencil_export_enabled: bool,
+    vertex_attribute_divisor_enabled: bool,
+    vertex_attribute_zero_divisor_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -2993,6 +3050,8 @@ struct InitializedDevice {
     shader_cull_distance_enabled: bool,
     fragment_shader_barycentric_enabled: bool,
     shader_stencil_export_enabled: bool,
+    vertex_attribute_divisor_enabled: bool,
+    vertex_attribute_zero_divisor_enabled: bool,
     depth_bias_clamp_enabled: bool,
     wide_lines_enabled: bool,
     shader_float16_enabled: bool,
@@ -3189,6 +3248,8 @@ impl VulkanDevice {
             shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
+            vertex_attribute_divisor_enabled,
+            vertex_attribute_zero_divisor_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3306,6 +3367,8 @@ impl VulkanDevice {
             shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
+            vertex_attribute_divisor_enabled,
+            vertex_attribute_zero_divisor_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -3481,6 +3544,21 @@ impl VulkanDevice {
         if shader_stencil_export_enabled {
             ext_names.push(c"VK_EXT_shader_stencil_export".as_ptr().cast());
         }
+        let mut div_enable: VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT = unsafe { zeroed() };
+        div_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+        let vertex_attribute_divisor_enabled = adapter_info.vertex_attribute_instance_rate_divisor;
+        let vertex_attribute_zero_divisor_enabled =
+            adapter_info.vertex_attribute_instance_rate_zero_divisor;
+        if vertex_attribute_divisor_enabled {
+            div_enable.vertex_attribute_instance_rate_divisor = VK_TRUE;
+            div_enable.vertex_attribute_instance_rate_zero_divisor =
+                VkBool32::from(vertex_attribute_zero_divisor_enabled);
+            if adapter_info.vertex_attribute_divisor_khr {
+                ext_names.push(c"VK_KHR_vertex_attribute_divisor".as_ptr().cast());
+            } else if adapter_info.vertex_attribute_divisor_ext {
+                ext_names.push(c"VK_EXT_vertex_attribute_divisor".as_ptr().cast());
+            }
+        }
 
         let mut cond_enable: VkPhysicalDeviceConditionalRenderingFeaturesEXT = unsafe { zeroed() };
         cond_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -3555,6 +3633,10 @@ impl VulkanDevice {
         if depth_clip_enable_enabled {
             depth_clip_enable_chain.p_next = vk13_next;
             vk13_next = (&raw mut depth_clip_enable_chain).cast();
+        }
+        if vertex_attribute_divisor_enabled {
+            div_enable.p_next = vk13_next;
+            vk13_next = (&raw mut div_enable).cast();
         }
         if fragment_shader_barycentric_enabled {
             bary_enable.p_next = vk13_next;
@@ -3970,6 +4052,8 @@ impl VulkanDevice {
             shader_cull_distance_enabled,
             fragment_shader_barycentric_enabled,
             shader_stencil_export_enabled,
+            vertex_attribute_divisor_enabled,
+            vertex_attribute_zero_divisor_enabled,
             depth_bias_clamp_enabled,
             wide_lines_enabled,
             shader_float16_enabled,
@@ -4149,6 +4233,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_fill_mode_non_solid(&self) -> bool {
         self.fill_mode_non_solid_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_vertex_attribute_divisor(&self) -> bool {
+        self.vertex_attribute_divisor_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_vertex_attribute_zero_divisor(&self) -> bool {
+        self.vertex_attribute_zero_divisor_enabled
     }
 
     #[must_use]

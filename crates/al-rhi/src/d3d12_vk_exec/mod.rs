@@ -276,6 +276,8 @@ impl D3d12VkExecutor {
             fill_mode_non_solid_supported: vk_dev.supports_fill_mode_non_solid(),
             sample_rate_shading_supported: vk_dev.supports_sample_rate_shading(),
             logic_op_supported: vk_dev.supports_logic_op(),
+            vertex_divisor_supported: vk_dev.supports_vertex_attribute_divisor(),
+            vertex_zero_divisor_supported: vk_dev.supports_vertex_attribute_zero_divisor(),
         });
         let prewarmer = Arc::new(PsoPrewarmer::new(
             prewarm_compiler,
@@ -2374,6 +2376,82 @@ mod tests {
         assert_eq!(attrs.len(), 2);
         assert_eq!(attrs[1].location, 1);
         assert_eq!(attrs[1].binding, 1);
+
+        let div_elements = vec![
+            D3d12ExecInputElement {
+                semantic_name: "POSITION".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 6,
+                input_slot: 0,
+                aligned_byte_offset: 0,
+                input_slot_class: 0,
+                instance_data_step_rate: 0,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "COLOR".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 28,
+                input_slot: 1,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 1,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 0,
+                dxgi_format: 37,
+                input_slot: 2,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 2,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 1,
+                dxgi_format: 42,
+                input_slot: 2,
+                aligned_byte_offset: 4,
+                input_slot_class: 1,
+                instance_data_step_rate: 2,
+            },
+            D3d12ExecInputElement {
+                semantic_name: "TEXCOORD".to_owned(),
+                semantic_index: 2,
+                dxgi_format: 42,
+                input_slot: 3,
+                aligned_byte_offset: 0,
+                input_slot_class: 1,
+                instance_data_step_rate: 0,
+            },
+        ];
+        let div_vs = vec![
+            ("POSITION".to_owned(), 0, 0),
+            ("COLOR".to_owned(), 0, 1),
+            ("TEXCOORD".to_owned(), 0, 2),
+            ("TEXCOORD".to_owned(), 1, 3),
+            ("TEXCOORD".to_owned(), 2, 4),
+        ];
+        let (_, _, divs_no_zero) = super::pipelines::build_vertex_input_descs_with_divisors(
+            &div_elements,
+            &div_vs,
+            &BTreeMap::new(),
+            false,
+        );
+        assert_eq!(divs_no_zero.len(), 1);
+        assert_eq!(divs_no_zero[0].binding, 2);
+        assert_eq!(divs_no_zero[0].divisor, 2);
+
+        let (_, _, divs_with_zero) = super::pipelines::build_vertex_input_descs_with_divisors(
+            &div_elements,
+            &div_vs,
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(divs_with_zero.len(), 2);
+        assert_eq!(divs_with_zero[0].binding, 2);
+        assert_eq!(divs_with_zero[0].divisor, 2);
+        assert_eq!(divs_with_zero[1].binding, 3);
+        assert_eq!(divs_with_zero[1].divisor, 0);
     }
 
     #[test]
