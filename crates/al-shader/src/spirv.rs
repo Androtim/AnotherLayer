@@ -25,6 +25,12 @@ pub const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 
 // SPIR-V opcodes
 const OP_UNDEF: u16 = 1;
+const OP_SOURCE_CONTINUED: u16 = 2;
+const OP_SOURCE: u16 = 3;
+const OP_SOURCE_EXTENSION: u16 = 4;
+const OP_NAME: u16 = 5;
+const OP_MEMBER_NAME: u16 = 6;
+const OP_STRING: u16 = 7;
 const OP_LINE: u16 = 8;
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
@@ -46,14 +52,26 @@ const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 const OP_TYPE_STRUCT: u16 = 30;
+const OP_TYPE_OPAQUE: u16 = 31;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
+const OP_TYPE_EVENT: u16 = 34;
+const OP_TYPE_DEVICE_EVENT: u16 = 35;
+const OP_TYPE_RESERVE_ID: u16 = 36;
+const OP_TYPE_QUEUE: u16 = 37;
+const OP_TYPE_PIPE: u16 = 38;
+const OP_TYPE_FORWARD_POINTER: u16 = 39;
 const OP_CONSTANT_TRUE: u16 = 41;
 const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
+const OP_CONSTANT_SAMPLER: u16 = 45;
 const OP_CONSTANT_NULL: u16 = 46;
+const OP_SPEC_CONSTANT_TRUE: u16 = 48;
+const OP_SPEC_CONSTANT_FALSE: u16 = 49;
 const OP_SPEC_CONSTANT: u16 = 50;
+const OP_SPEC_CONSTANT_COMPOSITE: u16 = 51;
+const OP_SPEC_CONSTANT_OP: u16 = 52;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
@@ -75,7 +93,13 @@ const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_DECORATION_GROUP: u16 = 73;
 const OP_GROUP_DECORATE: u16 = 74;
+const OP_GROUP_MEMBER_DECORATE: u16 = 75;
+const OP_MODULE_PROCESSED: u16 = 330;
+const OP_DECORATE_ID: u16 = 332;
+const OP_DECORATE_STRING: u16 = 5632;
+const OP_MEMBER_DECORATE_STRING: u16 = 5633;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_SAMPLED_IMAGE: u16 = 86;
@@ -379,7 +403,10 @@ const SC_FUNCTION: u32 = 7;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
+const SC_CALLABLE_DATA_KHR: u32 = 5328;
+const SC_INCOMING_CALLABLE_DATA_KHR: u32 = 5329;
 const SC_RAY_PAYLOAD_KHR: u32 = 5338;
+const SC_HIT_ATTRIBUTE_KHR: u32 = 5339;
 const SC_INCOMING_RAY_PAYLOAD_KHR: u32 = 5342;
 const SC_TASK_PAYLOAD_WORKGROUP_EXT: u32 = 5402;
 
@@ -3239,6 +3266,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut descriptor_set_vars: BTreeSet<u32> = BTreeSet::new();
     let mut binding_vars: BTreeSet<u32> = BTreeSet::new();
     let mut block_structs: BTreeSet<u32> = BTreeSet::new();
+    let mut decoration_groups: BTreeSet<u32> = BTreeSet::new();
+    let mut member_decorate_targets: Vec<(u32, u32)> = Vec::new();
+    let mut array_stride_targets: BTreeSet<u32> = BTreeSet::new();
+    let mut location_deco_targets: BTreeSet<u32> = BTreeSet::new();
     let mut builtin_structs: BTreeSet<u32> = BTreeSet::new();
     let mut struct_member_offsets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut struct_builtin_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
@@ -3504,6 +3535,66 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut builtin_var_decos: Vec<(u32, u32)> = Vec::new();
     let mut cull_prim_vars: BTreeSet<u32> = BTreeSet::new();
     let mut per_prim_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut max_section: u8 = 0;
+    let mut memory_model_count: usize = 0;
+
+    let section_of = |op: u16, in_fn: bool| -> Option<(u8, &'static str)> {
+        match op {
+            OP_CAPABILITY => Some((1, "OpCapability")),
+            OP_EXTENSION => Some((2, "OpExtension")),
+            OP_EXT_INST_IMPORT => Some((3, "OpExtInstImport")),
+            OP_MEMORY_MODEL => Some((4, "OpMemoryModel")),
+            OP_ENTRY_POINT => Some((5, "OpEntryPoint")),
+            OP_EXECUTION_MODE | OP_EXECUTION_MODE_ID => Some((6, "OpExecutionMode/Id")),
+            OP_STRING | OP_SOURCE_EXTENSION | OP_SOURCE | OP_SOURCE_CONTINUED | OP_NAME
+            | OP_MEMBER_NAME | OP_MODULE_PROCESSED => Some((7, "Debug")),
+            OP_DECORATE
+            | OP_MEMBER_DECORATE
+            | OP_DECORATION_GROUP
+            | OP_GROUP_DECORATE
+            | OP_GROUP_MEMBER_DECORATE
+            | OP_DECORATE_ID
+            | OP_DECORATE_STRING
+            | OP_MEMBER_DECORATE_STRING => Some((8, "Annotation")),
+            OP_TYPE_VOID
+            | OP_TYPE_BOOL
+            | OP_TYPE_INT
+            | OP_TYPE_FLOAT
+            | OP_TYPE_VECTOR
+            | OP_TYPE_MATRIX
+            | OP_TYPE_IMAGE
+            | OP_TYPE_SAMPLER
+            | OP_TYPE_SAMPLED_IMAGE
+            | OP_TYPE_ARRAY
+            | OP_TYPE_RUNTIME_ARRAY
+            | OP_TYPE_STRUCT
+            | OP_TYPE_OPAQUE
+            | OP_TYPE_POINTER
+            | OP_TYPE_FUNCTION
+            | OP_TYPE_EVENT
+            | OP_TYPE_DEVICE_EVENT
+            | OP_TYPE_RESERVE_ID
+            | OP_TYPE_QUEUE
+            | OP_TYPE_PIPE
+            | OP_TYPE_FORWARD_POINTER
+            | OP_TYPE_RAY_QUERY_KHR
+            | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_CONSTANT
+            | OP_CONSTANT_COMPOSITE
+            | OP_CONSTANT_SAMPLER
+            | OP_CONSTANT_NULL
+            | OP_SPEC_CONSTANT_TRUE
+            | OP_SPEC_CONSTANT_FALSE
+            | OP_SPEC_CONSTANT
+            | OP_SPEC_CONSTANT_COMPOSITE
+            | OP_SPEC_CONSTANT_OP => Some((9, "Type/Constant")),
+            OP_UNDEF | OP_VARIABLE if !in_fn => Some((9, "Global Variable/Undef")),
+            OP_FUNCTION => Some((10, "OpFunction")),
+            _ => None,
+        }
+    };
 
     while idx < words.len() {
         let word0 = words[idx];
@@ -3517,6 +3608,26 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
         let ops = &words[idx + 1..idx + wc];
         instruction_count += 1;
+
+        if let Some((sec, sec_name)) = section_of(op, in_function) {
+            if in_function && sec < 10 {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "SPIR-V section ordering violation: {sec_name} (opcode {op}, section {sec}) cannot appear inside OpFunction"
+                    ),
+                ));
+            }
+            if sec < max_section {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "SPIR-V section ordering violation: {sec_name} (opcode {op}, section {sec}) appears after section {max_section}"
+                    ),
+                ));
+            }
+            max_section = sec;
+        }
 
         if in_function && !in_block {
             if !saw_block_in_fn {
@@ -3765,6 +3876,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     has_frag_bary_ext = true;
                 }
             }
+            OP_MEMORY_MODEL => {
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMemoryModel requires exactly 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                memory_model_count += 1;
+                if memory_model_count > 1 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "SPIR-V module must contain exactly one OpMemoryModel instruction",
+                    ));
+                }
+            }
             OP_DECORATE => {
                 if ops.get(1).copied() == Some(DEC_BUILTIN) {
                     if let Some(&target_id) = ops.first() {
@@ -3782,6 +3911,37 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ops.len()
                         ),
                     ));
+                } else if ops.get(1).copied() == Some(DEC_ARRAY_STRIDE) {
+                    if ops.len() != 3 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpDecorate ArrayStride requires 3 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    if ops[2] == 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpDecorate ArrayStride on %{} must be positive (got 0)",
+                                ops[0]
+                            ),
+                        ));
+                    }
+                    array_stride_targets.insert(ops[0]);
+                } else if ops.get(1).copied() == Some(DEC_LOCATION) {
+                    if ops.len() != 3 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpDecorate Location requires 3 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    location_deco_targets.insert(ops[0]);
                 } else if ops.get(1).copied() == Some(DEC_DESCRIPTOR_SET) {
                     if ops.len() != 3 {
                         return Err(AlError::parse(
@@ -3922,6 +4082,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_MEMBER_DECORATE => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMemberDecorate requires at least 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                member_decorate_targets.push((ops[0], ops[1]));
                 if ops.get(2).copied() == Some(DEC_OFFSET) {
                     if ops.len() != 4 {
                         return Err(AlError::parse(
@@ -3969,6 +4139,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 {
                     uses_tess_builtin = true;
                 }
+            }
+            OP_DECORATION_GROUP => {
+                if ops.len() != 1 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDecorationGroup requires exactly 1 operand (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                decoration_groups.insert(ops[0]);
             }
             OP_GROUP_DECORATE => {
                 if ops.len() >= 2 {
@@ -5675,6 +5857,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_TYPE_FUNCTION
             | OP_TYPE_RAY_QUERY_KHR
             | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+            | OP_DECORATION_GROUP
             | OP_LABEL => ops.first().copied(),
             OP_UNDEF
             | OP_CONSTANT_TRUE
@@ -6590,6 +6773,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         return Err(AlError::parse(
             "shader::spirv",
             "unclosed OpFunction/OpLabel",
+        ));
+    }
+    if memory_model_count == 0 {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "SPIR-V module is missing required OpMemoryModel instruction",
+        ));
+    }
+    if !has_entry_point {
+        return Err(AlError::parse(
+            "shader::spirv",
+            "SPIR-V module must contain at least one OpEntryPoint instruction",
         ));
     }
     if !has_shader_cap {
@@ -11143,6 +11338,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         let has_bind = binding_vars.contains(&grp_id);
         let is_block = block_structs.contains(&grp_id);
         let is_builtin = builtin_structs.contains(&grp_id);
+        let has_array_stride = array_stride_targets.contains(&grp_id);
+        let has_location = location_deco_targets.contains(&grp_id);
         for target in targets {
             if has_set {
                 descriptor_set_vars.insert(target);
@@ -11155,6 +11352,107 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             if is_builtin {
                 builtin_structs.insert(target);
+            }
+            if has_array_stride {
+                array_stride_targets.insert(target);
+            }
+            if has_location {
+                location_deco_targets.insert(target);
+            }
+        }
+    }
+    for (struct_id, member_idx) in member_decorate_targets {
+        let Some(members) = struct_member_types.get(&struct_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpMemberDecorate target %{struct_id} is not a declared OpTypeStruct"),
+            ));
+        };
+        if (member_idx as usize) >= members.len() {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpMemberDecorate member index {member_idx} out of bounds for OpTypeStruct %{struct_id} ({} members)",
+                    members.len()
+                ),
+            ));
+        }
+    }
+    for target_id in array_stride_targets {
+        if decoration_groups.contains(&target_id) {
+            continue;
+        }
+        if !(array_elem_types.contains_key(&target_id)
+            || runtime_array_types.contains(&target_id)
+            || pointer_types.contains_key(&target_id))
+        {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpDecorate ArrayStride target %{target_id} must be OpTypeArray, OpTypeRuntimeArray, or OpTypePointer"
+                ),
+            ));
+        }
+    }
+    for (deco_name, targets) in [
+        ("DescriptorSet", &descriptor_set_vars),
+        ("Binding", &binding_vars),
+    ] {
+        for &target_id in targets {
+            if decoration_groups.contains(&target_id) {
+                continue;
+            }
+            match var_ptr_types.get(&target_id) {
+                Some(&(_, sc)) if sc != SC_FUNCTION => {}
+                Some(_) => {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDecorate {deco_name} target %{target_id} cannot be a StorageClass Function OpVariable"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDecorate {deco_name} target %{target_id} must be a module-scope OpVariable"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for target_id in location_deco_targets {
+        if decoration_groups.contains(&target_id) {
+            continue;
+        }
+        match var_ptr_types.get(&target_id) {
+            Some(&(
+                _,
+                SC_INPUT
+                | SC_OUTPUT
+                | SC_RAY_PAYLOAD_KHR
+                | SC_INCOMING_RAY_PAYLOAD_KHR
+                | SC_CALLABLE_DATA_KHR
+                | SC_INCOMING_CALLABLE_DATA_KHR
+                | SC_HIT_ATTRIBUTE_KHR,
+            )) => {}
+            Some(&(_, sc)) => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpDecorate Location target %{target_id} has invalid storage class {sc} (expected Input, Output, RayPayloadKHR, IncomingRayPayloadKHR, CallableDataKHR, IncomingCallableDataKHR, or HitAttributeKHR)"
+                    ),
+                ));
+            }
+            None => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpDecorate Location target %{target_id} must be a module-scope OpVariable"
+                    ),
+                ));
             }
         }
     }
@@ -11183,12 +11481,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
     }
     for struct_id in block_structs {
-        if builtin_structs.contains(&struct_id) {
+        if decoration_groups.contains(&struct_id) {
             continue;
         }
         let Some(members) = struct_member_types.get(&struct_id) else {
-            continue;
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpDecorate Block/BufferBlock target %{struct_id} is not a declared OpTypeStruct"
+                ),
+            ));
         };
+        if builtin_structs.contains(&struct_id) {
+            continue;
+        }
         let offsets = struct_member_offsets.get(&struct_id);
         let builtin_members = struct_builtin_members.get(&struct_id);
         // Skip BuiltIn-decorated interface blocks (such as gl_PerVertex).
@@ -15766,8 +16072,49 @@ mod tests {
 
     #[test]
     fn validate_spirv_enforces_subgroup_capability_consistency() {
+        let build_sg = |caps: &[u32],
+                        emit_body: fn(&mut SpirvWriter, u32, u32, u32, u32, u32, u32)|
+         -> Vec<u32> {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            for &c in caps {
+                sw.emit(OP_CAPABILITY, &[c]);
+            }
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let fn_id = sw.alloc_id();
+            sw.emit(OP_ENTRY_POINT, &{
+                let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+                ops.extend(encode_spirv_string("main"));
+                ops
+            });
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 32, 1, 1]);
+            let void_t = sw.alloc_id();
+            let bool_t = sw.alloc_id();
+            let u32_t = sw.alloc_id();
+            let u32x4_t = sw.alloc_id();
+            let fn_t = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let scope = sw.alloc_id();
+            let b_val = sw.alloc_id();
+            let u_val = sw.alloc_id();
+            sw.emit(OP_TYPE_VOID, &[void_t]);
+            sw.emit(OP_TYPE_BOOL, &[bool_t]);
+            sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+            sw.emit(OP_TYPE_VECTOR, &[u32x4_t, u32_t, 4]);
+            sw.emit(OP_CONSTANT, &[u32_t, scope, 3]);
+            sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+            sw.emit(OP_CONSTANT, &[u32_t, u_val, 1]);
+            sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+            sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            emit_body(&mut sw, bool_t, u32_t, u32x4_t, scope, b_val, u_val);
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            sw.finish_with_header()
+        };
+
         // Valid subgroup module containing Ballot + Arithmetic + Quad + Vote + Shuffle.
-        let valid_sg = build_minimal_compute_spv(
+        let valid_sg = build_sg(
             &[
                 CAP_GROUP_NON_UNIFORM,
                 CAP_GROUP_NON_UNIFORM_VOTE,
@@ -15776,19 +16123,12 @@ mod tests {
                 CAP_GROUP_NON_UNIFORM_SHUFFLE,
                 CAP_GROUP_NON_UNIFORM_QUAD,
             ],
-            &[],
-            false,
-            false,
-            |sw, bool_t, u32_t, u32x4_t, scope| {
-                let b_val = sw.alloc_id();
-                let u_val = sw.alloc_id();
+            |sw, bool_t, u32_t, u32x4_t, scope, b_val, u_val| {
                 let ballot_res = sw.alloc_id();
                 let add_res = sw.alloc_id();
                 let quad_res = sw.alloc_id();
                 let all_res = sw.alloc_id();
                 let shuf_res = sw.alloc_id();
-                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
-                sw.emit(OP_CONSTANT, &[u32_t, u_val, 1]);
                 sw.emit(
                     OP_GROUP_NON_UNIFORM_BALLOT,
                     &[u32x4_t, ballot_res, scope, b_val],
@@ -15812,15 +16152,10 @@ mod tests {
         assert!(report.uses_subgroup_ops);
 
         // Missing base GroupNonUniform capability.
-        let missing_base = build_minimal_compute_spv(
+        let missing_base = build_sg(
             &[CAP_GROUP_NON_UNIFORM_BALLOT],
-            &[],
-            false,
-            false,
-            |sw, bool_t, _, u32x4_t, scope| {
-                let b_val = sw.alloc_id();
+            |sw, _, _, u32x4_t, scope, b_val, _| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
                 sw.emit(OP_GROUP_NON_UNIFORM_BALLOT, &[u32x4_t, res, scope, b_val]);
             },
         );
@@ -15830,15 +16165,10 @@ mod tests {
             .contains("GroupNonUniform"));
 
         // Missing GroupNonUniformBallot.
-        let missing_ballot = build_minimal_compute_spv(
+        let missing_ballot = build_sg(
             &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, bool_t, _, u32x4_t, scope| {
-                let b_val = sw.alloc_id();
+            |sw, _, _, u32x4_t, scope, b_val, _| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
                 sw.emit(OP_GROUP_NON_UNIFORM_BALLOT, &[u32x4_t, res, scope, b_val]);
             },
         );
@@ -15848,16 +16178,11 @@ mod tests {
             .contains("GroupNonUniformBallot"));
 
         // Missing GroupNonUniformArithmetic.
-        let missing_arith = build_minimal_compute_spv(
+        let missing_arith = build_sg(
             &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, _, u32_t, _, scope| {
-                let v = sw.alloc_id();
+            |sw, _, u32_t, _, scope, _, u_val| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT, &[u32_t, v, 2]);
-                sw.emit(OP_GROUP_NON_UNIFORM_I_ADD, &[u32_t, res, scope, 0, v]);
+                sw.emit(OP_GROUP_NON_UNIFORM_I_ADD, &[u32_t, res, scope, 0, u_val]);
             },
         );
         assert!(validate_spirv(&missing_arith)
@@ -15866,16 +16191,14 @@ mod tests {
             .contains("GroupNonUniformArithmetic"));
 
         // Missing GroupNonUniformQuad.
-        let missing_quad = build_minimal_compute_spv(
+        let missing_quad = build_sg(
             &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, _, u32_t, _, scope| {
-                let v = sw.alloc_id();
+            |sw, _, u32_t, _, scope, _, u_val| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT, &[u32_t, v, 1]);
-                sw.emit(OP_GROUP_NON_UNIFORM_QUAD_SWAP, &[u32_t, res, scope, v, v]);
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                    &[u32_t, res, scope, u_val, u_val],
+                );
             },
         );
         assert!(validate_spirv(&missing_quad)
@@ -15884,15 +16207,10 @@ mod tests {
             .contains("GroupNonUniformQuad"));
 
         // Missing GroupNonUniformVote.
-        let missing_vote = build_minimal_compute_spv(
+        let missing_vote = build_sg(
             &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, bool_t, _, _, scope| {
-                let b_val = sw.alloc_id();
+            |sw, bool_t, _, _, scope, b_val, _| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
                 sw.emit(OP_GROUP_NON_UNIFORM_ALL, &[bool_t, res, scope, b_val]);
             },
         );
@@ -15902,16 +16220,14 @@ mod tests {
             .contains("GroupNonUniformVote"));
 
         // Missing GroupNonUniformShuffle.
-        let missing_shuffle = build_minimal_compute_spv(
+        let missing_shuffle = build_sg(
             &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, _, u32_t, _, scope| {
-                let v = sw.alloc_id();
+            |sw, _, u32_t, _, scope, _, u_val| {
                 let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT, &[u32_t, v, 0]);
-                sw.emit(OP_GROUP_NON_UNIFORM_SHUFFLE, &[u32_t, res, scope, v, v]);
+                sw.emit(
+                    OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    &[u32_t, res, scope, u_val, u_val],
+                );
             },
         );
         assert!(validate_spirv(&missing_shuffle)
@@ -15927,18 +16243,39 @@ mod tests {
 
     #[test]
     fn entry271_validate_spirv_all_equal_and_ray_query_extended_ops() {
-        let missing_vote_eq = build_minimal_compute_spv(
-            &[CAP_GROUP_NON_UNIFORM],
-            &[],
-            false,
-            false,
-            |sw, bool_t, _, _, scope| {
-                let b_val = sw.alloc_id();
-                let res = sw.alloc_id();
-                sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
-                sw.emit(OP_GROUP_NON_UNIFORM_ALL_EQUAL, &[bool_t, res, scope, b_val]);
-            },
-        );
+        let missing_vote_eq = {
+            let mut sw = SpirvWriter::new();
+            sw.emit(OP_CAPABILITY, &[CAP_SHADER]);
+            sw.emit(OP_CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+            sw.emit(OP_MEMORY_MODEL, &[0, 1]);
+            let fn_id = sw.alloc_id();
+            sw.emit(OP_ENTRY_POINT, &{
+                let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+                ops.extend(encode_spirv_string("main"));
+                ops
+            });
+            sw.emit(OP_EXECUTION_MODE, &[fn_id, EXEC_MODE_LOCAL_SIZE, 32, 1, 1]);
+            let void_t = sw.alloc_id();
+            let bool_t = sw.alloc_id();
+            let u32_t = sw.alloc_id();
+            let fn_t = sw.alloc_id();
+            let entry_lbl = sw.alloc_id();
+            let scope = sw.alloc_id();
+            let b_val = sw.alloc_id();
+            let res = sw.alloc_id();
+            sw.emit(OP_TYPE_VOID, &[void_t]);
+            sw.emit(OP_TYPE_BOOL, &[bool_t]);
+            sw.emit(OP_TYPE_INT, &[u32_t, 32, 0]);
+            sw.emit(OP_CONSTANT, &[u32_t, scope, 3]);
+            sw.emit(OP_CONSTANT_TRUE, &[bool_t, b_val]);
+            sw.emit(OP_TYPE_FUNCTION, &[fn_t, void_t]);
+            sw.emit(OP_FUNCTION, &[void_t, fn_id, 0, fn_t]);
+            sw.emit(OP_LABEL, &[entry_lbl]);
+            sw.emit(OP_GROUP_NON_UNIFORM_ALL_EQUAL, &[bool_t, res, scope, b_val]);
+            sw.emit(OP_RETURN, &[]);
+            sw.emit(OP_FUNCTION_END, &[]);
+            sw.finish_with_header()
+        };
         assert!(validate_spirv(&missing_vote_eq)
             .unwrap_err()
             .message()

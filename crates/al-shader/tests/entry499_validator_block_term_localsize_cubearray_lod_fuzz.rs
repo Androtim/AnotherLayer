@@ -331,8 +331,7 @@ fn entry499_validator_block_termination_pos_and_neg() {
     let neg_after_ret = build_frag_with_body(|w, _, t_u32, _, c_zero, _| {
         push_spv_inst(w, OP_LABEL, &[10]);
         push_spv_inst(w, OP_RETURN, &[]);
-        push_spv_inst(w, OP_CONSTANT, &[t_u32, 12, 1]);
-        let _ = c_zero;
+        push_spv_inst(w, 83, &[t_u32, 12, c_zero]); // OpCopyObject after terminator
     });
     assert!(validate_spirv(&neg_after_ret)
         .unwrap_err()

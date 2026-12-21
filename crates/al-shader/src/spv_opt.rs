@@ -6691,6 +6691,10 @@ mod tests {
         let t_fn_ptr = spv.alloc();
         let t_fn = spv.alloc();
 
+        spv.push(OP_DECORATE, &[t_rta, 6, 4]); // ArrayStride 4
+        spv.push(OP_DECORATE, &[t_struct, 2]); // Block
+        spv.push(OP_MEMBER_DECORATE, &[t_struct, 0, 35, 0]); // Offset 0
+
         spv.push(OP_TYPE_VOID, &[t_void]);
         spv.push(OP_TYPE_BOOL, &[t_bool]);
         spv.push(OP_TYPE_INT, &[t_u32, 32, 0]);
@@ -6701,10 +6705,6 @@ mod tests {
         spv.push(OP_TYPE_POINTER, &[t_elem_ptr, SC_STORAGE_BUFFER, t_u32]);
         spv.push(OP_TYPE_POINTER, &[t_fn_ptr, SC_FUNCTION, t_u32]);
         spv.push(OP_TYPE_FUNCTION, &[t_fn, t_void]);
-
-        spv.push(OP_DECORATE, &[t_rta, 6, 4]); // ArrayStride 4
-        spv.push(OP_DECORATE, &[t_struct, 2]); // Block
-        spv.push(OP_MEMBER_DECORATE, &[t_struct, 0, 35, 0]); // Offset 0
 
         let c_0 = spv.alloc();
         let c_1 = spv.alloc();

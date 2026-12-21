@@ -1196,6 +1196,7 @@ fn entry333_ray_query_all_17_getters_survive_spv_opt_and_trace_ray_validation() 
     spv.cap(CAP_SHADER);
     spv.cap(CAP_RAY_QUERY_KHR);
     spv.ext("SPV_KHR_ray_query");
+    SpvEmitter::inst(&mut spv.memory_model, OP_MEMORY_MODEL, &[0, 1]);
     let t_void = spv.alloc();
     SpvEmitter::inst(&mut spv.types_globals, OP_TYPE_VOID, &[t_void]);
     let t_bool = spv.alloc();
