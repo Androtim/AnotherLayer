@@ -2482,7 +2482,25 @@ const fn build_pctype_table() -> [u16; 257] {
 
 static PCTYPE_TABLE: [u16; 257] = build_pctype_table();
 static SYS_NERR_VAL: i32 = 132;
-static LOCINFO_STUB: SyncStaticCell<[u8; 512]> = SyncStaticCell::new([0u8; 512]);
+// Public prefix of UCRT `__crt_locale_data_public` so inline `isdigit_l` / `isctype`
+// macros read a valid C-locale table instead of dereferencing NULL.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CrtLocinfoPublic {
+    locale_pctype: *const u16,
+    locale_mb_cur_max: i32,
+    locale_lc_codepage: u32,
+    _reserved: [u8; 496],
+}
+
+const _: () = assert!(size_of::<CrtLocinfoPublic>() == 512);
+
+static LOCINFO_STUB: SyncStaticCell<CrtLocinfoPublic> = SyncStaticCell::new(CrtLocinfoPublic {
+    locale_pctype: PCTYPE_TABLE.as_ptr().wrapping_add(1),
+    locale_mb_cur_max: 1,
+    locale_lc_codepage: 0,
+    _reserved: [0u8; 496],
+});
 static MBCINFO_STUB: SyncStaticCell<[u8; 512]> = SyncStaticCell::new([0u8; 512]);
 static DEFAULT_LOCALE_DATA: SyncStaticCell<CrtLocaleData> = SyncStaticCell::new(CrtLocaleData {
     locinfo: LOCINFO_STUB.0.get().cast(),
@@ -5715,6 +5733,16 @@ mod tests {
             let pctype = hle_crt_pctype_func();
             assert_ne!(*pctype.add(usize::from(b'A')) & 0x0001, 0);
             assert_ne!(*pctype.add(usize::from(b'9')) & 0x0004, 0);
+            let loc = hle_crt_create_locale(0, c"C".as_ptr().cast::<u8>()).cast::<CrtLocaleData>();
+            assert!(!loc.is_null());
+            let locinfo = (*loc).locinfo.cast::<CrtLocinfoPublic>();
+            assert!(!locinfo.is_null());
+            assert_eq!((*locinfo).locale_pctype, pctype);
+            assert_eq!((*locinfo).locale_mb_cur_max, 1);
+            assert_eq!((*locinfo).locale_lc_codepage, 0);
+            assert_ne!(*(*locinfo).locale_pctype.add(usize::from(b'1')) & 0x0004, 0);
+            assert_ne!(*(*locinfo).locale_pctype.add(usize::from(b'z')) & 0x0002, 0);
+            hle_crt_free_locale(loc.cast::<c_void>());
             assert_eq!(hle_crt_lround(41.6), 42);
             assert_eq!(hle_crt_rint(2.5), 2.0);
             assert_eq!(hle_crt_rotl64(1, 3), 8);
