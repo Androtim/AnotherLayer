@@ -131,6 +131,7 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_RETURN_VALUE: u16 = 254;
 // Spec: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpImageSparseSampleImplicitLod
 const OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD: u16 = 305;
 const OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD: u16 = 306;
@@ -3066,6 +3067,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_is_helper_invocation_ext = false;
     let mut uses_helper_invocation_builtin = false;
     let mut bool_types: BTreeSet<u32> = BTreeSet::new();
+    let mut void_types: BTreeSet<u32> = BTreeSet::new();
     let mut pending_sparse_struct_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_sparse_resident_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_is_helper_checks: Vec<u32> = Vec::new();
@@ -3157,8 +3159,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut expect_merge_terminator = false;
     let mut in_function = false;
     let mut in_block = false;
+    let mut cur_fn_ret_ty: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
+    let mut fn_switch_tails: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut pending_branch_cond_checks: Vec<u32> = Vec::new();
+    let mut pending_switch_checks: Vec<u32> = Vec::new();
+    let mut pending_return_checks: Vec<(Option<u32>, Option<u32>)> = Vec::new();
     let mut pointer_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut float_types: BTreeMap<u32, u32> = BTreeMap::new();
     let mut int_types: BTreeMap<u32, u32> = BTreeMap::new();
@@ -3509,6 +3516,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     )
                 {
                     uses_tess_builtin = true;
+                }
+            }
+            OP_TYPE_VOID => {
+                if let Some(&tid) = ops.first() {
+                    void_types.insert(tid);
                 }
             }
             OP_TYPE_BOOL => {
@@ -4629,12 +4641,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if in_function {
                     return Err(AlError::parse("shader::spirv", "nested OpFunction"));
                 }
+                cur_fn_ret_ty = ops.first().copied();
                 if ops.len() >= 4 {
                     declared_functions.insert(ops[1], (ops[0], ops[3]));
                 }
                 in_function = true;
                 fn_labels.clear();
                 fn_label_refs.clear();
+                fn_switch_tails.clear();
             }
             OP_LABEL => {
                 if !in_function || in_block {
@@ -4650,6 +4664,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_SWITCH
             | OP_KILL
             | OP_RETURN
+            | OP_RETURN_VALUE
             | OP_IGNORE_INTERSECTION_KHR
             | OP_TERMINATE_RAY_KHR
             | OP_EMIT_MESH_TASKS_EXT => {
@@ -4658,23 +4673,64 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 match op {
                     OP_BRANCH => {
-                        if let Some(&t) = ops.first() {
-                            fn_label_refs.push(("OpBranch", t));
+                        if ops.len() != 1 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpBranch requires 1 target label operand (got {})",
+                                    ops.len()
+                                ),
+                            ));
                         }
+                        fn_label_refs.push(("OpBranch", ops[0]));
                     }
                     OP_BRANCH_CONDITIONAL => {
-                        if ops.len() >= 3 {
-                            fn_label_refs.push(("OpBranchConditional true", ops[1]));
-                            fn_label_refs.push(("OpBranchConditional false", ops[2]));
+                        if ops.len() != 3 && ops.len() != 5 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpBranchConditional requires 3 or 5 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_branch_cond_checks.push(ops[0]);
+                        fn_label_refs.push(("OpBranchConditional true", ops[1]));
+                        fn_label_refs.push(("OpBranchConditional false", ops[2]));
+                    }
+                    OP_SWITCH => {
+                        if ops.len() < 2 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpSwitch requires selector and default label operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_switch_checks.push(ops[0]);
+                        fn_label_refs.push(("OpSwitch default", ops[1]));
+                        if ops.len() > 2 {
+                            fn_switch_tails.push((ops[0], ops[2..].to_vec()));
                         }
                     }
-                    OP_SWITCH if ops.len() >= 2 => {
-                        fn_label_refs.push(("OpSwitch default", ops[1]));
-                        let mut i = 3usize;
-                        while i < ops.len() {
-                            fn_label_refs.push(("OpSwitch case", ops[i]));
-                            i += 2;
+                    OP_RETURN => {
+                        if !ops.is_empty() {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("OpReturn takes 0 operands (got {})", ops.len()),
+                            ));
                         }
+                        pending_return_checks.push((cur_fn_ret_ty, None));
+                    }
+                    OP_RETURN_VALUE => {
+                        if ops.len() != 1 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!("OpReturnValue requires 1 operand (got {})", ops.len()),
+                            ));
+                        }
+                        pending_return_checks.push((cur_fn_ret_ty, Some(ops[0])));
                     }
                     _ => {}
                 }
@@ -4687,6 +4743,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "unterminated block at OpFunctionEnd",
                     ));
                 }
+                for (sel_id, tail) in fn_switch_tails.drain(..) {
+                    let width = id_types
+                        .get(&sel_id)
+                        .and_then(|ty| int_types.get(ty))
+                        .copied()
+                        .unwrap_or(32);
+                    let pair_words = if width > 32 { 3usize } else { 2usize };
+                    if tail.len() % pair_words != 0 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpSwitch selector %{sel_id} ({width}-bit) has malformed literal/label tail length {}",
+                                tail.len()
+                            ),
+                        ));
+                    }
+                    let mut i = pair_words - 1;
+                    while i < tail.len() {
+                        fn_label_refs.push(("OpSwitch case", tail[i]));
+                        i += pair_words;
+                    }
+                }
                 for (kind, target) in fn_label_refs.drain(..) {
                     if target == 0 || target >= bound || !fn_labels.contains(&target) {
                         return Err(AlError::parse(
@@ -4697,6 +4775,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
+                cur_fn_ret_ty = None;
                 in_function = false;
             }
             _ => {}
@@ -5672,6 +5751,80 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "OpFunctionCall %{res_id} arg[{arg_idx}] type mismatch for callee %{callee_id}: expected %{param_ty}, got %{arg_ty}"
                     ),
                 ));
+            }
+        }
+    }
+    for cond_id in pending_branch_cond_checks {
+        let Some(&cond_ty) = id_types.get(&cond_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpBranchConditional condition %{cond_id} has unknown type (expected OpTypeBool)"
+                ),
+            ));
+        };
+        if !bool_types.contains(&cond_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpBranchConditional condition %{cond_id} must have OpTypeBool (got type %{cond_ty})"
+                ),
+            ));
+        }
+    }
+    for sel_id in pending_switch_checks {
+        let Some(&sel_ty) = id_types.get(&sel_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpSwitch selector %{sel_id} has unknown type (expected OpTypeInt)"),
+            ));
+        };
+        if !int_types.contains_key(&sel_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpSwitch selector %{sel_id} must have OpTypeInt (got type %{sel_ty})"),
+            ));
+        }
+    }
+    for (fn_ret_ty_opt, val_opt) in pending_return_checks {
+        let Some(fn_ret_ty) = fn_ret_ty_opt else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                "OpReturn/OpReturnValue missing enclosing function return type",
+            ));
+        };
+        match val_opt {
+            None => {
+                if !void_types.contains(&fn_ret_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpReturn is only valid in OpTypeVoid functions (enclosing function returns type %{fn_ret_ty})"
+                        ),
+                    ));
+                }
+            }
+            Some(val_id) => {
+                if void_types.contains(&fn_ret_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpReturnValue %{val_id} is invalid in OpTypeVoid function"),
+                    ));
+                }
+                let Some(&val_ty) = id_types.get(&val_id) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpReturnValue operand %{val_id} has unknown type"),
+                    ));
+                };
+                if val_ty != fn_ret_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpReturnValue type mismatch: enclosing function returns %{fn_ret_ty}, value %{val_id} has type %{val_ty}"
+                        ),
+                    ));
+                }
             }
         }
     }

@@ -609,7 +609,7 @@ fn entry478_validate_spirv_store_load_phi_and_fncall_strict() {
     push_spv_inst(&mut good, OP_FUNCTION_PARAMETER, &[3, 21]);
     push_spv_inst(&mut good, OP_FUNCTION_PARAMETER, &[2, 22]);
     push_spv_inst(&mut good, OP_LABEL, &[23]);
-    push_spv_inst(&mut good, OP_RETURN, &[]);
+    push_spv_inst(&mut good, 254 /* OpReturnValue */, &[9]);
     push_spv_inst(&mut good, OP_FUNCTION_END, &[]);
 
     push_spv_inst(&mut good, OP_FUNCTION, &[1, 11, 0, 5]);

@@ -1466,7 +1466,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             uses_coverage_in = true;
                         }
                         Sm5RegType::Input => {
-                            let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                            let reg = if matches!(stage, ShaderStage::Geometry | ShaderStage::Hull)
+                                && op.indices.len() >= 2
+                            {
                                 op.indices[1]
                             } else {
                                 op.indices.first().copied().unwrap_or(0)
@@ -1496,7 +1498,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::DclInputSgv | Sm5Opcode::DclInputPsSgv => {
                 if let Some(op) = insn.operands.first() {
                     if op.reg_type == Sm5RegType::Input {
-                        let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                        let reg = if matches!(stage, ShaderStage::Geometry | ShaderStage::Hull)
+                            && op.indices.len() >= 2
+                        {
                             op.indices[1]
                         } else {
                             op.indices.first().copied().unwrap_or(0)
@@ -1540,7 +1544,9 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     let sv = insn.scalar_args.first().copied().unwrap_or(0);
                     match op.reg_type {
                         Sm5RegType::Input => {
-                            let reg = if stage == ShaderStage::Geometry && op.indices.len() >= 2 {
+                            let reg = if matches!(stage, ShaderStage::Geometry | ShaderStage::Hull)
+                                && op.indices.len() >= 2
+                            {
                                 op.indices[1]
                             } else {
                                 op.indices.first().copied().unwrap_or(0)
@@ -1633,19 +1639,29 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         Sm5RegType::OutputStencilRef => uses_stencil_ref_out = true,
                         Sm5RegType::Output => {
                             let reg = op.indices.first().copied().unwrap_or(0);
+                            let mask = if op.write_mask == 0 {
+                                0xF
+                            } else {
+                                op.write_mask & 0xF
+                            };
                             if stage == ShaderStage::Hull && hs_in_patch_phase {
                                 let e = hs_patch_const_out_regs.entry(reg).or_default();
-                                e.mask |= op.write_mask.max(0xF);
+                                e.mask |= mask;
                                 e.has_non_tess_patch_output = true;
                             } else {
                                 let e = output_regs.entry(reg).or_default();
-                                e.mask |= op.write_mask.max(0xF);
+                                e.mask |= mask;
                             }
                         }
                         Sm5RegType::OutputControlPoint => {
                             let reg = op.indices.get(1).copied().unwrap_or(0);
+                            let mask = if op.write_mask == 0 {
+                                0xF
+                            } else {
+                                op.write_mask & 0xF
+                            };
                             let e = output_regs.entry(reg).or_default();
-                            e.mask |= op.write_mask.max(0xF);
+                            e.mask |= mask;
                         }
                         _ => {}
                     }
@@ -1656,11 +1672,16 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                     let sv = insn.scalar_args.first().copied().unwrap_or(0);
                     if op.reg_type == Sm5RegType::Output {
                         let reg = op.indices.first().copied().unwrap_or(0);
+                        let mask = if op.write_mask == 0 {
+                            0xF
+                        } else {
+                            op.write_mask & 0xF
+                        };
                         if stage == ShaderStage::Hull
                             && (hs_in_patch_phase || matches!(sv, 11..=22))
                         {
                             let e = hs_patch_const_out_regs.entry(reg).or_default();
-                            e.mask |= op.write_mask.max(0xF);
+                            e.mask |= mask;
                             if !assign_tess_factor_comps(
                                 &mut e.tess_factor_comps,
                                 op.write_mask,
@@ -1670,23 +1691,15 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                             }
                         } else {
                             let e = output_regs.entry(reg).or_default();
-                            e.mask |= op.write_mask.max(0xF);
+                            e.mask |= mask;
                             if sv == 1 {
                                 e.is_sys_pos = true;
                             } else if sv == 2 {
                                 e.is_clip_dist = true;
-                                e.clip_cull_mask |= if op.write_mask == 0 {
-                                    0xF
-                                } else {
-                                    op.write_mask & 0xF
-                                };
+                                e.clip_cull_mask |= mask;
                             } else if sv == 3 {
                                 e.is_cull_dist = true;
-                                e.clip_cull_mask |= if op.write_mask == 0 {
-                                    0xF
-                                } else {
-                                    op.write_mask & 0xF
-                                };
+                                e.clip_cull_mask |= mask;
                             } else if sv == 4 {
                                 e.is_layer = true;
                             } else if sv == 5 {
@@ -1697,8 +1710,13 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                         }
                     } else if op.reg_type == Sm5RegType::OutputControlPoint {
                         let reg = op.indices.get(1).copied().unwrap_or(0);
+                        let mask = if op.write_mask == 0 {
+                            0xF
+                        } else {
+                            op.write_mask & 0xF
+                        };
                         let e = output_regs.entry(reg).or_default();
-                        e.mask |= op.write_mask.max(0xF);
+                        e.mask |= mask;
                         if sv == 1 {
                             e.is_sys_pos = true;
                         }
@@ -6572,6 +6590,40 @@ impl<'a> LowerCtx<'a> {
             }
             Sm5RegType::Immediate32 => Ok(CachedLane::from_const_bits(op.imm32[comp])),
             Sm5RegType::Input => {
+                if self.stage == ShaderStage::Hull && op.indices.len() >= 2 {
+                    let cp_imm = op.indices[0];
+                    let reg = op.indices[1];
+                    let cp_idx = self.resolve_cp_index_id(
+                        cp_imm,
+                        op.rel_index.as_deref(),
+                        self.in_cp_arr_len,
+                    )?;
+                    let is_pos = self
+                        .decls
+                        .input_regs
+                        .get(&reg)
+                        .is_some_and(|i| i.is_sys_pos);
+                    let ptr_in_f32 = self.ptr_type(SC_INPUT, self.t_f32);
+                    let comp_id = self.const_u32(comp as u32);
+                    if is_pos {
+                        if let Some(pos_var) = self.in_pos_var {
+                            let c0 = self.const_u32(0);
+                            let elem = self.emit(
+                                OP_ACCESS_CHAIN,
+                                ptr_in_f32,
+                                &[pos_var, cp_idx, c0, comp_id],
+                            );
+                            let f = self.load(self.t_f32, elem);
+                            return Ok(CachedLane::from_f32(f));
+                        }
+                    } else if let Some(&(loc_var, _)) = self.in_loc_vars.get(&reg) {
+                        let elem =
+                            self.emit(OP_ACCESS_CHAIN, ptr_in_f32, &[loc_var, cp_idx, comp_id]);
+                        let f = self.load(self.t_f32, elem);
+                        return Ok(CachedLane::from_f32(f));
+                    }
+                    return Ok(CachedLane::from_const_bits(0));
+                }
                 let (vtx, reg) = if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
                     (op.indices[0], op.indices[1])
                 } else {
@@ -6832,6 +6884,11 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             Sm5RegType::Input => {
+                if (self.stage == ShaderStage::Hull && op.indices.len() >= 2)
+                    || op.rel_index.is_some()
+                {
+                    return;
+                }
                 let (vtx, reg) = if self.stage == ShaderStage::Geometry && op.indices.len() >= 2 {
                     (op.indices[0], op.indices[1])
                 } else {

@@ -7944,7 +7944,7 @@ pub(crate) fn eval_method_call(
                 Ok(out)
             }
             "GetDimensions" => {
-                let stride = l.byte_size_for(&elem).max(4);
+                let stride = l.byte_size_for(&elem).max(2);
                 emit_bufinfo_get_dimensions(
                     l,
                     &ResTarget {
@@ -8021,7 +8021,7 @@ pub(crate) fn eval_method_call(
                 })
             }
             "GetDimensions" => {
-                let stride = l.byte_size_for(&elem).max(4);
+                let stride = l.byte_size_for(&elem).max(2);
                 emit_bufinfo_get_dimensions(
                     l,
                     &ResTarget {
@@ -8068,7 +8068,7 @@ pub(crate) fn eval_method_call(
                 })
             }
             "GetDimensions" => {
-                let stride = l.byte_size_for(&elem).max(4);
+                let stride = l.byte_size_for(&elem).max(2);
                 emit_bufinfo_get_dimensions(
                     l,
                     &ResTarget {
@@ -8110,7 +8110,7 @@ pub(crate) fn eval_method_call(
                 Ok(out)
             }
             "GetDimensions" => {
-                let stride = l.byte_size_for(&elem).max(4);
+                let stride = l.byte_size_for(&elem).max(2);
                 emit_bufinfo_get_dimensions(
                     l,
                     &ResTarget {

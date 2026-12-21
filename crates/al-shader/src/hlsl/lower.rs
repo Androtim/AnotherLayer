@@ -600,12 +600,19 @@ impl<'a> Lowerer<'a> {
         match ty {
             Ty::Scalar(ScalarTy::Void) => 0,
             Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => 8,
+            Ty::Scalar(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) => 2,
             Ty::Scalar(_) => 4,
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => u32::from(*n) * 8,
+            Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, n) => u32::from(*n) * 2,
             Ty::Vec(_, n) => u32::from(*n) * 4,
             Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
             Ty::Struct(name) => self.struct_layouts.get(name).map_or(4, |l| l.stride_bytes),
-            Ty::Array(elem, len) => self.byte_size_for(elem) * (*len as u32),
+            Ty::Array(elem, len) => {
+                let es = self.byte_size_for(elem);
+                let ea = compute_scalar_align(elem, &self.struct_layouts);
+                let stride = (es + (ea - 1)) & !(ea - 1);
+                stride * (*len as u32)
+            }
             _ => 4,
         }
     }
@@ -756,7 +763,7 @@ impl<'a> Lowerer<'a> {
                 let mut field_order = Vec::new();
                 let mut off = 0u32;
                 let mut max_end = 0u32;
-                let mut struct_align = 4u32;
+                let mut struct_align = 2u32;
                 for f in &combined_fields {
                     let field_ty = if let Some(len) = f.array_len {
                         Ty::Array(Box::new(f.ty.clone()), len)
@@ -770,8 +777,7 @@ impl<'a> Lowerer<'a> {
                     } else {
                         (off + (fa - 1)) & !(fa - 1)
                     };
-                    let sz = compute_byte_size(&f.ty, &struct_layouts)
-                        * (f.array_len.unwrap_or(1) as u32);
+                    let sz = compute_byte_size(&field_ty, &struct_layouts);
                     fields.insert(
                         f.name.clone(),
                         StructFieldLayout {
@@ -783,8 +789,11 @@ impl<'a> Lowerer<'a> {
                     off = field_off + sz;
                     max_end = max_end.max(off);
                 }
-                let stride_bytes =
-                    ((max_end.max(4) + (struct_align - 1)) & !(struct_align - 1)).max(4);
+                let stride_bytes = if combined_fields.is_empty() {
+                    4
+                } else {
+                    ((max_end.max(2) + (struct_align - 1)) & !(struct_align - 1)).max(2)
+                };
                 flattened_fields.insert(name.clone(), combined_fields);
                 struct_layouts.insert(
                     name,
@@ -2226,7 +2235,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 Ty::StructuredBuffer(elem_ty) => {
-                    let stride = self.byte_size_for(elem_ty).max(4);
+                    let stride = self.byte_size_for(elem_ty).max(2);
                     if is_sm51 {
                         self.sm5.emit_decl_words(
                             u32::from(OP_DCL_RESOURCE_STRUCTURED),
@@ -2244,7 +2253,7 @@ impl<'a> Lowerer<'a> {
                 Ty::RwStructuredBuffer(elem_ty)
                 | Ty::AppendStructuredBuffer(elem_ty)
                 | Ty::ConsumeStructuredBuffer(elem_ty) => {
-                    let stride = self.byte_size_for(elem_ty).max(4);
+                    let stride = self.byte_size_for(elem_ty).max(2);
                     let coh_flag = if res.globally_coherent { 1u32 << 16 } else { 0 };
                     if is_sm51 {
                         self.sm5.emit_decl_words(
@@ -12589,6 +12598,9 @@ fn compute_scalar_align(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u3
     match ty {
         Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64)
         | Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, _) => 8,
+        Ty::Scalar(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) => 2,
+        Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, 2) => 4,
+        Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, _) => 8,
         Ty::Struct(s) => layouts.get(s).map_or(4, |l| {
             l.fields
                 .values()
@@ -12605,12 +12617,19 @@ fn compute_byte_size(ty: &Ty, layouts: &BTreeMap<String, StructLayout>) -> u32 {
     match ty {
         Ty::Scalar(ScalarTy::Void) => 0,
         Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => 8,
+        Ty::Scalar(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) => 2,
         Ty::Scalar(_) => 4,
         Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => u32::from(*n) * 8,
+        Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, n) => u32::from(*n) * 2,
         Ty::Vec(_, n) => u32::from(*n) * 4,
         Ty::Mat { rows, cols, .. } => u32::from(*rows) * u32::from(*cols) * 4,
         Ty::Struct(s) => layouts.get(s).map_or(4, |l| l.stride_bytes),
-        Ty::Array(elem, len) => compute_byte_size(elem, layouts) * (*len as u32),
+        Ty::Array(elem, len) => {
+            let es = compute_byte_size(elem, layouts);
+            let ea = compute_scalar_align(elem, layouts);
+            let stride = (es + (ea - 1)) & !(ea - 1);
+            stride * (*len as u32)
+        }
         _ => 4,
     }
 }
