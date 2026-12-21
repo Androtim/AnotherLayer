@@ -11565,13 +11565,48 @@ impl<'a> Compiler<'a> {
                     )?;
                     return Ok(void_val);
                 }
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("`{name}` expects 1 argument"),
+                    ));
+                }
                 let x = self.emit_expr(&args[0])?;
-                if x.ty.scalar_kind() == Some(ScalarTy::Double) {
+                let Some(sk) = x.ty.scalar_kind() else {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("cannot 1-argument bitcast type `{:?}` with `{name}`", x.ty),
+                    ));
+                };
+                if sk == ScalarTy::Double {
                     return Err(err(
                         self.source_name,
                         span,
                         "X3013",
                         "cannot 1-argument bitcast `double`; use `asuint(d, out lo, out hi)`",
+                    ));
+                }
+                if matches!(x.ty, Ty::Mat { .. }) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!("cannot bitcast matrix type `{:?}` with `{name}`", x.ty),
+                    ));
+                }
+                if !matches!(sk, ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        format!(
+                            "cannot 1-argument bitcast non-32-bit type `{:?}` with `{name}`",
+                            x.ty
+                        ),
                     ));
                 }
                 let target_s = match name {
@@ -14743,6 +14778,16 @@ impl<'a> Compiler<'a> {
                                 return Ok(void_val);
                             }
                             "Load" | "Load2" | "Load3" | "Load4" => {
+                                if args.len() != 1 {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        format!(
+                                            "ByteAddressBuffer.{method} expects 1 argument (byteOffset)"
+                                        ),
+                                    ));
+                                }
                                 let n = match method {
                                     "Load" => 1u8,
                                     "Load2" => 2,
@@ -14774,6 +14819,16 @@ impl<'a> Compiler<'a> {
                                 });
                             }
                             "Store" | "Store2" | "Store3" | "Store4" if rw => {
+                                if args.len() != 2 {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        format!(
+                                            "RWByteAddressBuffer.{method} expects 2 arguments (byteOffset, value)"
+                                        ),
+                                    ));
+                                }
                                 let n = match method {
                                     "Store" => 1u8,
                                     "Store2" => 2,

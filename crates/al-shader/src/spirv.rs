@@ -3457,6 +3457,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_composite_checks: Vec<CompositeCheck> = Vec::new();
     let mut pending_entry_point_checks: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut pending_vector_shuffle_checks: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_copy_object_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut declared_type_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut pending_type_pointer_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_type_function_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_type_struct_checks: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut pending_type_image_checks: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut pending_type_sampled_image_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_constant_composite_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_scalar_const_checks: Vec<(u16, u32, u32, usize)> = Vec::new();
@@ -4243,17 +4250,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             OP_TYPE_STRUCT => {
                 if !ops.is_empty() {
-                    struct_member_types.insert(ops[0], ops[1..].to_vec());
+                    let members = ops[1..].to_vec();
+                    pending_type_struct_checks.push((ops[0], members.clone()));
+                    struct_member_types.insert(ops[0], members);
                 }
             }
             OP_TYPE_POINTER => {
                 if ops.len() >= 3 {
                     pointer_types.insert(ops[0], (ops[1], ops[2]));
+                    pending_type_pointer_checks.push((ops[0], ops[2]));
                 }
             }
             OP_TYPE_FUNCTION => {
                 if ops.len() >= 2 {
-                    fn_types.insert(ops[0], (ops[1], ops[2..].to_vec()));
+                    let params = ops[2..].to_vec();
+                    pending_type_function_checks.push((ops[0], ops[1], params.clone()));
+                    fn_types.insert(ops[0], (ops[1], params));
                 }
             }
             OP_FUNCTION_CALL => {
@@ -4479,6 +4491,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ops[3],
                     ops[4..].to_vec(),
                 ));
+            }
+            OP_COPY_OBJECT => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCopyObject requires exactly 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_copy_object_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_COMPOSITE_CONSTRUCT => {
                 if ops.len() < 2 {
@@ -5560,10 +5584,30 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     if let Some(&ty_id) = ops.first() {
                         image_or_sampler_types.insert(ty_id);
                     }
-                    if op == OP_TYPE_IMAGE && ops.len() >= 8 {
+                    if op == OP_TYPE_IMAGE {
+                        if ops.len() < 8 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpTypeImage requires at least 8 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
                         image_types.insert(ops[0], (ops[2], ops[4], ops[1]));
-                    } else if op == OP_TYPE_SAMPLED_IMAGE && ops.len() >= 2 {
+                        pending_type_image_checks.push((ops[0], ops[1], ops[2], ops[6]));
+                    } else if op == OP_TYPE_SAMPLED_IMAGE {
+                        if ops.len() != 2 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpTypeSampledImage requires exactly 2 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
                         sampled_image_types.insert(ops[0], ops[1]);
+                        pending_type_sampled_image_checks.push((ops[0], ops[1]));
                     }
                 }
                 match op {
@@ -5907,6 +5951,38 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_merge = Some(PendingMerge::Loop);
             }
             _ => {}
+        }
+
+        // Track all declared type IDs (excluding OpTypeForwardPointer, which
+        // only forward-declares a pointer ID defined later by OpTypePointer).
+        if matches!(
+            op,
+            OP_TYPE_VOID
+                | OP_TYPE_BOOL
+                | OP_TYPE_INT
+                | OP_TYPE_FLOAT
+                | OP_TYPE_VECTOR
+                | OP_TYPE_MATRIX
+                | OP_TYPE_IMAGE
+                | OP_TYPE_SAMPLER
+                | OP_TYPE_SAMPLED_IMAGE
+                | OP_TYPE_ARRAY
+                | OP_TYPE_RUNTIME_ARRAY
+                | OP_TYPE_STRUCT
+                | OP_TYPE_OPAQUE
+                | OP_TYPE_POINTER
+                | OP_TYPE_FUNCTION
+                | OP_TYPE_EVENT
+                | OP_TYPE_DEVICE_EVENT
+                | OP_TYPE_RESERVE_ID
+                | OP_TYPE_QUEUE
+                | OP_TYPE_PIPE
+                | OP_TYPE_RAY_QUERY_KHR
+                | OP_TYPE_ACCELERATION_STRUCTURE_KHR
+        ) {
+            if let Some(&tid) = ops.first() {
+                declared_type_ids.insert(tid);
+            }
         }
 
         // Check result ID uniqueness & bound for ops with result IDs.
@@ -9541,6 +9617,142 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ),
                 ));
             }
+        }
+    }
+    for (ptr_ty, pointee_ty) in pending_type_pointer_checks {
+        if !declared_type_ids.contains(&pointee_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypePointer %{ptr_ty} pointee type %{pointee_ty} is not a declared type"
+                ),
+            ));
+        }
+        if fn_types.contains_key(&pointee_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypePointer %{ptr_ty} pointee type %{pointee_ty} cannot be OpTypeFunction"
+                ),
+            ));
+        }
+    }
+    for (fn_ty, ret_ty, param_tys) in pending_type_function_checks {
+        if !declared_type_ids.contains(&ret_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeFunction %{fn_ty} return type %{ret_ty} is not a declared type"),
+            ));
+        }
+        if fn_types.contains_key(&ret_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeFunction %{fn_ty} return type %{ret_ty} cannot be OpTypeFunction"),
+            ));
+        }
+        for (pi, &param_ty) in param_tys.iter().enumerate() {
+            if !declared_type_ids.contains(&param_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeFunction %{fn_ty} parameter[{pi}] type %{param_ty} is not a declared type"
+                    ),
+                ));
+            }
+            if fn_types.contains_key(&param_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeFunction %{fn_ty} parameter[{pi}] type %{param_ty} cannot be OpTypeFunction"
+                    ),
+                ));
+            }
+        }
+    }
+    for (struct_ty, member_tys) in pending_type_struct_checks {
+        let member_count = member_tys.len();
+        for (mi, &member_ty) in member_tys.iter().enumerate() {
+            if !declared_type_ids.contains(&member_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeStruct %{struct_ty} member[{mi}] type %{member_ty} is not a declared type"
+                    ),
+                ));
+            }
+            if void_types.contains(&member_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeStruct %{struct_ty} member[{mi}] type %{member_ty} cannot be OpTypeVoid"
+                    ),
+                ));
+            }
+            if fn_types.contains_key(&member_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeStruct %{struct_ty} member[{mi}] type %{member_ty} cannot be OpTypeFunction"
+                    ),
+                ));
+            }
+            if runtime_array_types.contains(&member_ty) && mi + 1 != member_count {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpTypeStruct %{struct_ty} member[{mi}] OpTypeRuntimeArray %{member_ty} must be the last member"
+                    ),
+                ));
+            }
+        }
+    }
+    for (img_ty, sampled_ty, dim, sampled) in pending_type_image_checks {
+        let valid_sampled_ty = float_types.contains_key(&sampled_ty)
+            || int_types.contains_key(&sampled_ty)
+            || void_types.contains(&sampled_ty);
+        if !valid_sampled_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeImage %{img_ty} SampledType %{sampled_ty} must be OpTypeFloat, OpTypeInt, or OpTypeVoid"
+                ),
+            ));
+        }
+        if dim > 6 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeImage %{img_ty} has invalid Dim {dim} (expected 0..=6)"),
+            ));
+        }
+        if sampled > 2 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeImage %{img_ty} has invalid Sampled value {sampled} (expected 0, 1, or 2)"),
+            ));
+        }
+    }
+    for (si_ty, img_ty) in pending_type_sampled_image_checks {
+        if !image_types.contains_key(&img_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeSampledImage %{si_ty} wrapped type %{img_ty} must be OpTypeImage"),
+            ));
+        }
+    }
+    for (res_ty, res_id, operand_id) in pending_copy_object_checks {
+        let Some(&op_ty) = id_types.get(&operand_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpCopyObject %{res_id} operand %{operand_id} has unknown type"),
+            ));
+        };
+        if op_ty != res_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyObject %{res_id} result type %{res_ty} does not match operand %{operand_id} type %{op_ty}"
+                ),
+            ));
         }
     }
     for (res_ty, res_id, vec1_id, vec2_id, selectors) in pending_vector_shuffle_checks {
