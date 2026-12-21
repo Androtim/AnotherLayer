@@ -24,7 +24,7 @@ use super::types::{
     D3d12ExecStripCutValue,
 };
 use super::D3d12VkExecutor;
-use crate::pso_prewarm::{PipelineKey, PrewarmPriority, PsoCompiler};
+use crate::pso_prewarm::{PipelineKey, PrewarmPriority, PrewarmSubmitStatus, PsoCompiler};
 use crate::vulkan::{
     FnCreateGraphicsPipelines, VkDevice, VkGraphicsPipelineCreateInfo, VkPipeline,
     VkPipelineColorBlendAttachmentState, VkPipelineColorBlendStateCreateInfo,
@@ -739,7 +739,7 @@ pub(super) fn gfx_pipeline_prewarm_key(
     ext: &D3d12ExecGraphicsPsoExt,
 ) -> PipelineKey {
     let mut data = Vec::with_capacity(64 + key.strides.len() * 8 + key.rt_formats.len() * 4);
-    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V2");
+    data.extend_from_slice(b"AL-GFX-PSO-PREWARM-V3");
     data.extend_from_slice(&key.pso_id.to_le_bytes());
     data.extend_from_slice(&(key.strides.len() as u32).to_le_bytes());
     for &(slot, stride) in &key.strides {
@@ -754,20 +754,20 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(&key.depth_format.to_le_bytes());
     data.extend_from_slice(&key.sample_count.to_le_bytes());
     data.extend_from_slice(&(spec.vs_spirv.len() as u32).to_le_bytes());
-    for &w in spec.vs_spirv.iter().take(16) {
+    for &w in &spec.vs_spirv {
         data.extend_from_slice(&w.to_le_bytes());
     }
     if let Some(hs) = &ext.hull_spirv {
         data.extend_from_slice(b"HS");
         data.extend_from_slice(&(hs.len() as u32).to_le_bytes());
-        for &w in hs.iter().take(16) {
+        for &w in hs {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
     if let Some(ds) = &ext.domain_spirv {
         data.extend_from_slice(b"DS");
         data.extend_from_slice(&(ds.len() as u32).to_le_bytes());
-        for &w in ds.iter().take(16) {
+        for &w in ds {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
@@ -783,27 +783,27 @@ pub(super) fn gfx_pipeline_prewarm_key(
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
-        for &w in gs.iter().take(16) {
+        for &w in gs {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
     if let Some(as_words) = &spec.as_spirv {
         data.extend_from_slice(b"AS");
         data.extend_from_slice(&(as_words.len() as u32).to_le_bytes());
-        for &w in as_words.iter().take(16) {
+        for &w in as_words {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
     if let Some(ms_words) = &spec.ms_spirv {
         data.extend_from_slice(b"MS");
         data.extend_from_slice(&(ms_words.len() as u32).to_le_bytes());
-        for &w in ms_words.iter().take(16) {
+        for &w in ms_words {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
     if let Some(ps) = &spec.ps_spirv {
         data.extend_from_slice(&(ps.len() as u32).to_le_bytes());
-        for &w in ps.iter().take(16) {
+        for &w in ps {
             data.extend_from_slice(&w.to_le_bytes());
         }
     }
@@ -1827,7 +1827,7 @@ impl D3d12VkExecutor {
                 primitive_restart_enable: false,
             };
             let pkey = gfx_pipeline_prewarm_key(&gkey, spec, &ext);
-            if self.prewarm_submitted.insert(pkey) {
+            if !self.prewarm_submitted.contains(&pkey) {
                 let desc = ExecGfxPrewarmDesc {
                     spec: spec.clone(),
                     ext: ext.clone(),
@@ -1851,8 +1851,14 @@ impl D3d12VkExecutor {
                 } else {
                     PrewarmPriority::Background
                 };
-                let _ = self.prewarmer.submit(pkey, desc, priority);
-                self.lock_cache_stats().pso_prewarm_submitted += 1;
+                let outcome = self.prewarmer.submit(pkey, desc, priority);
+                if outcome.status != PrewarmSubmitStatus::RejectedShutdown {
+                    self.prewarm_submitted.insert(pkey);
+                    self.prewarm_pso_keys.entry(spec.id).or_default().push(pkey);
+                }
+                if outcome.status == PrewarmSubmitStatus::Enqueued {
+                    self.lock_cache_stats().pso_prewarm_submitted += 1;
+                }
             }
         }
         self.gfx_pso_data.insert(spec.id, pso_data);
@@ -1903,7 +1909,7 @@ impl D3d12VkExecutor {
             return Ok(false);
         }
         let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec, &pso_data.ext);
-        if !self.prewarm_submitted.insert(pkey) {
+        if self.prewarm_submitted.contains(&pkey) {
             return Ok(false);
         }
         let desc = ExecGfxPrewarmDesc {
@@ -1924,11 +1930,22 @@ impl D3d12VkExecutor {
             eff_samples,
             primitive_restart_enable: false,
         };
-        let _ = self
-            .prewarmer
-            .submit(pkey, desc, PrewarmPriority::Background);
-        self.lock_cache_stats().pso_prewarm_submitted += 1;
-        Ok(true)
+        let priority = if self.prewarm_manifest_keys.contains(&pkey) {
+            PrewarmPriority::Normal
+        } else {
+            PrewarmPriority::Background
+        };
+        let outcome = self.prewarmer.submit(pkey, desc, priority);
+        if outcome.status != PrewarmSubmitStatus::RejectedShutdown {
+            self.prewarm_submitted.insert(pkey);
+            self.prewarm_pso_keys.entry(pso_id).or_default().push(pkey);
+        }
+        if outcome.status == PrewarmSubmitStatus::Enqueued {
+            self.lock_cache_stats().pso_prewarm_submitted += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1998,8 +2015,11 @@ impl D3d12VkExecutor {
 
         let pkey = gfx_pipeline_prewarm_key(&key, &pso_data.spec, &pso_data.ext);
         let pipeline = if self.prewarm_submitted.contains(&pkey) {
-            let was_ready = matches!(self.prewarmer.try_get(pkey), Some(Ok(_)));
-            match self.prewarmer.wait_urgent(pkey) {
+            let (was_ready, prewarm_res) = match self.prewarmer.try_get(pkey) {
+                Some(res) => (true, res),
+                None => (false, self.prewarmer.wait_urgent(pkey)),
+            };
+            match prewarm_res {
                 Ok(pipe) => {
                     self.prewarm_consumed.insert(pkey);
                     if was_ready {
@@ -2038,7 +2058,7 @@ impl D3d12VkExecutor {
                     pso_data.ms_mod,
                     pso_data.ps_mod,
                     &vb_strides,
-                    d3d_topology,
+                    eff_topo,
                     rt_formats,
                     depth_format,
                     eff_samples,
@@ -2077,7 +2097,7 @@ impl D3d12VkExecutor {
                 pso_data.ms_mod,
                 pso_data.ps_mod,
                 &vb_strides,
-                d3d_topology,
+                eff_topo,
                 rt_formats,
                 depth_format,
                 eff_samples,

@@ -177,6 +177,7 @@ pub struct D3d12VkExecutor {
     prewarm_manifest_keys: BTreeSet<PipelineKey>,
     prewarm_submitted: BTreeSet<PipelineKey>,
     prewarm_consumed: BTreeSet<PipelineKey>,
+    prewarm_pso_keys: BTreeMap<u64, Vec<PipelineKey>>,
     pipelines_compiled_since_flush: usize,
     start_instant: Instant,
     profiler: Option<profile::RhiProfiler>,
@@ -358,6 +359,7 @@ impl D3d12VkExecutor {
             prewarm_manifest_keys,
             prewarm_submitted: BTreeSet::new(),
             prewarm_consumed: BTreeSet::new(),
+            prewarm_pso_keys: BTreeMap::new(),
             pipelines_compiled_since_flush: 0,
             start_instant: Instant::now(),
             profiler,
@@ -828,12 +830,31 @@ impl D3d12VkExecutor {
     }
 
     fn invalidate_graphics_pso(&mut self, pso_id: u64) {
-        if !self.gfx_pso_data.contains_key(&pso_id) {
+        let pkeys = self.prewarm_pso_keys.remove(&pso_id);
+        let has_pso_data = self.gfx_pso_data.contains_key(&pso_id);
+        if !has_pso_data && pkeys.is_none() {
             return;
         }
         let _ = self.wait_all_pending_submissions();
         let dfns = self.vk_dev.device_fns();
         let dev = self.vk_dev.vk_device();
+        // Wait for background prewarm workers before destroying pipe_layout/set_layout
+        // or invalidating cached prewarm handles belonging to this PSO ID.
+        if let Some(pkeys) = pkeys {
+            self.prewarmer.wait_idle();
+            for pkey in pkeys {
+                let was_consumed = self.prewarm_consumed.remove(&pkey);
+                self.prewarm_submitted.remove(&pkey);
+                if !was_consumed {
+                    if let Some(Ok(pipe)) = self.prewarmer.try_get(pkey) {
+                        unsafe {
+                            (dfns.destroy_pipeline)(dev, pipe, ptr::null());
+                        }
+                    }
+                }
+                let _ = self.prewarmer.invalidate(pkey);
+            }
+        }
         let keys_to_remove: Vec<GfxPipelineKey> = self
             .gfx_pipelines
             .keys()
