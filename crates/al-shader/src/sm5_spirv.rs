@@ -3013,6 +3013,7 @@ fn int_coord_mask(dim: Sm5ResDim) -> u8 {
     match dim {
         Sm5ResDim::Buffer | Sm5ResDim::Tex1D => 0x1,
         Sm5ResDim::Tex2D | Sm5ResDim::Tex2DMS | Sm5ResDim::Tex1DArray => 0x3,
+        Sm5ResDim::TexCubeArray => 0xF,
         _ => 0x7,
     }
 }
@@ -14503,10 +14504,10 @@ impl<'a> LowerCtx<'a> {
             Sm5ResDim::Tex3D
             | Sm5ResDim::TexCube
             | Sm5ResDim::Tex2DArray
-            | Sm5ResDim::Tex2DMSArray
-            | Sm5ResDim::TexCubeArray => {
+            | Sm5ResDim::Tex2DMSArray => {
                 self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v3i32, &[c[0], c[1], c[2]])
             }
+            Sm5ResDim::TexCubeArray => self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4i32, &c),
         }
     }
 

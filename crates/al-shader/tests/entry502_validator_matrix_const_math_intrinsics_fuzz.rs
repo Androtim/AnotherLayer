@@ -1160,7 +1160,7 @@ cbuffer FuzzMats : register(b0) {
                     "{decls}\nstruct Pay {{ uint v; }};\ngroupshared Pay gPay;\n[numthreads(1, 1, 1)]\nvoid ASMain(uint gtid : SV_GroupIndex) {{\n    {body}\n    gPay.v = (uint)(acc.x + acc.y + (float)gtid);\n    DispatchMesh(1, 1, 1, gPay);\n}}\n"
                 ),
                 _ => format!(
-                    "{decls}\nRWTexture2D<float4> gOut : register(u0);\n[shader(\"raygeneration\")]\nvoid RayGenMain() {{\n    uint2 p = DispatchRaysIndex().xy;\n    {body}\n    gOut[p] = acc;\n}}\n"
+                    "{decls}\nRWTexture2D<float4> gOut : register(u0);\n[shader(\"raygeneration\")]\nvoid RayGenMain() {{\n    uint2 px = DispatchRaysIndex().xy;\n    {body}\n    gOut[px] = acc;\n}}\n"
                 ),
             };
             let label = format!("e502_fuzz_{target}_{case_idx}");

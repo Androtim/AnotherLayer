@@ -25,6 +25,7 @@ pub const SPIRV_VERSION_1_5: u32 = 0x0001_0500;
 
 // SPIR-V opcodes
 const OP_UNDEF: u16 = 1;
+const OP_LINE: u16 = 8;
 const OP_EXTENSION: u16 = 10;
 const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
@@ -79,7 +80,14 @@ const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
 const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u16 = 90;
+const OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD: u16 = 91;
+const OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD: u16 = 92;
+const OP_IMAGE_FETCH: u16 = 95;
 const OP_IMAGE_GATHER: u16 = 96;
+const OP_IMAGE_DREF_GATHER: u16 = 97;
+const OP_IMAGE_READ: u16 = 98;
+const OP_IMAGE_WRITE: u16 = 99;
+const OP_IMAGE: u16 = 100;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
@@ -147,6 +155,7 @@ const OP_IMAGE_SPARSE_FETCH: u16 = 313;
 const OP_IMAGE_SPARSE_GATHER: u16 = 314;
 const OP_IMAGE_SPARSE_DREF_GATHER: u16 = 315;
 const OP_IMAGE_SPARSE_TEXELS_RESIDENT: u16 = 316;
+const OP_NO_LINE: u16 = 317;
 const OP_IMAGE_SPARSE_READ: u16 = 320;
 const OP_EMIT_MESH_TASKS_EXT: u16 = 5294;
 const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
@@ -3097,6 +3106,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut layer_vars: BTreeSet<u32> = BTreeSet::new();
     let mut viewport_index_vars: BTreeSet<u32> = BTreeSet::new();
     let mut var_ptr_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut pending_var_ptr_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut image_types: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
+    let mut sampled_image_types: BTreeMap<u32, u32> = BTreeMap::new();
+    struct ImageCoordCheck {
+        op: u16,
+        img_id: u32,
+        coord_id: u32,
+        dref_id: Option<u32>,
+        is_sample: bool,
+        is_proj: bool,
+    }
+    let mut pending_image_coord_checks: Vec<ImageCoordCheck> = Vec::new();
     let mut descriptor_vars: Vec<(u32, u32)> = Vec::new();
     let mut descriptor_set_vars: BTreeSet<u32> = BTreeSet::new();
     let mut binding_vars: BTreeSet<u32> = BTreeSet::new();
@@ -3212,6 +3233,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut in_function = false;
     let mut in_block = false;
     let mut saw_block_in_fn = false;
+    let mut fn_block_index = 0usize;
+    let mut fn_entry_saw_non_var = false;
     let mut cur_fn_ret_ty: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
@@ -3315,6 +3338,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
             }
+        }
+
+        if in_function
+            && in_block
+            && fn_block_index == 1
+            && !matches!(op, OP_LABEL | OP_VARIABLE | OP_LINE | OP_NO_LINE)
+        {
+            fn_entry_saw_non_var = true;
         }
 
         if op == OP_EXT_INST_IMPORT && ops.len() >= 2 {
@@ -3937,28 +3968,75 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_VARIABLE => {
-                if ops.len() >= 3 {
-                    var_ptr_types.insert(ops[1], (ops[0], ops[2]));
-                    if !in_function
-                        && matches!(ops[2], SC_UNIFORM_CONSTANT | SC_UNIFORM | SC_STORAGE_BUFFER)
-                    {
-                        descriptor_vars.push((ops[1], ops[2]));
-                    }
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVariable requires at least 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
                 }
-                if let Some(&sc) = ops.get(2) {
-                    if sc == SC_UNIFORM {
-                        uses_uniform_buffers = true;
+                let ptr_ty = ops[0];
+                let var_id = ops[1];
+                let sc = ops[2];
+                var_ptr_types.insert(var_id, (ptr_ty, sc));
+                pending_var_ptr_checks.push((var_id, ptr_ty, sc));
+                if sc == SC_FUNCTION {
+                    if !in_function {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpVariable %{var_id} with StorageClass Function must appear inside an OpFunction"
+                            ),
+                        ));
                     }
-                    if matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER) {
-                        if let Some(&ptr_ty) = ops.first() {
-                            buffer_var_types.push((ptr_ty, sc));
-                        }
+                    if !in_block {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpVariable %{var_id} with StorageClass Function must appear inside the entry block"
+                            ),
+                        ));
                     }
-                    if matches!(sc, SC_UNIFORM_CONSTANT | SC_STORAGE_BUFFER | SC_UNIFORM) {
-                        if let Some(&(_, pointee)) = ops.first().and_then(|pt| pointer_types.get(pt))
-                        {
-                            desc_var_pointees.push(pointee);
-                        }
+                    if fn_block_index != 1 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpVariable %{var_id} with StorageClass Function must appear in the function entry block (found in block #{fn_block_index})"
+                            ),
+                        ));
+                    }
+                    if fn_entry_saw_non_var {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpVariable %{var_id} with StorageClass Function must appear before any non-OpVariable instruction in the entry block (ignoring OpLine/OpNoLine)"
+                            ),
+                        ));
+                    }
+                } else if in_function {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVariable %{var_id} inside a function must use StorageClass Function (got {sc})"
+                        ),
+                    ));
+                }
+                if !in_function
+                    && matches!(sc, SC_UNIFORM_CONSTANT | SC_UNIFORM | SC_STORAGE_BUFFER)
+                {
+                    descriptor_vars.push((var_id, sc));
+                }
+                if sc == SC_UNIFORM {
+                    uses_uniform_buffers = true;
+                }
+                if matches!(sc, SC_UNIFORM | SC_STORAGE_BUFFER) {
+                    buffer_var_types.push((ptr_ty, sc));
+                }
+                if matches!(sc, SC_UNIFORM_CONSTANT | SC_STORAGE_BUFFER | SC_UNIFORM) {
+                    if let Some(&(_, pointee)) = pointer_types.get(&ptr_ty) {
+                        desc_var_pointees.push(pointee);
                     }
                 }
             }
@@ -4561,8 +4639,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
             | OP_IMAGE_GATHER
-            | 97 // OpImageDrefGather
+            | OP_IMAGE_DREF_GATHER
             | 105 // OpImageQueryLod
             | 106 // OpImageQueryLevels
             | 107 // OpImageQuerySamples
@@ -4575,13 +4655,81 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     if let Some(&ty_id) = ops.first() {
                         image_or_sampler_types.insert(ty_id);
                     }
+                    if op == OP_TYPE_IMAGE && ops.len() >= 8 {
+                        image_types.insert(ops[0], (ops[2], ops[4], ops[1]));
+                    } else if op == OP_TYPE_SAMPLED_IMAGE && ops.len() >= 2 {
+                        sampled_image_types.insert(ops[0], ops[1]);
+                    }
+                }
+                match op {
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD => {
+                        if ops.len() < 4 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image sample opcode {op} requires at least 4 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: None,
+                            is_sample: true,
+                            is_proj: false,
+                        });
+                    }
+                    OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD => {
+                        if ops.len() < 5 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image sample dref opcode {op} requires at least 5 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: Some(ops[4]),
+                            is_sample: true,
+                            is_proj: false,
+                        });
+                    }
+                    OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => {
+                        if ops.len() < 4 {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "image sample proj opcode {op} requires at least 4 operands (got {})",
+                                    ops.len()
+                                ),
+                            ));
+                        }
+                        pending_image_coord_checks.push(ImageCoordCheck {
+                            op,
+                            img_id: ops[2],
+                            coord_id: ops[3],
+                            dref_id: None,
+                            is_sample: true,
+                            is_proj: true,
+                        });
+                    }
+                    _ => {}
                 }
                 let mask_idx = match op {
-                    OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD => Some(4),
+                    OP_IMAGE_SAMPLE_IMPLICIT_LOD
+                    | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+                    | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+                    | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => Some(4),
                     OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
                     | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
                     | OP_IMAGE_GATHER
-                    | 97 => Some(5),
+                    | OP_IMAGE_DREF_GATHER => Some(5),
                     _ => None,
                 };
                 if let Some(mi) = mask_idx {
@@ -4661,6 +4809,44 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                     }
                 }
+            }
+            OP_IMAGE_FETCH | OP_IMAGE_READ => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "image fetch/read opcode {op} requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_image_coord_checks.push(ImageCoordCheck {
+                    op,
+                    img_id: ops[2],
+                    coord_id: ops[3],
+                    dref_id: None,
+                    is_sample: false,
+                    is_proj: false,
+                });
+            }
+            OP_IMAGE_WRITE => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpImageWrite requires at least 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_image_coord_checks.push(ImageCoordCheck {
+                    op,
+                    img_id: ops[0],
+                    coord_id: ops[1],
+                    dref_id: None,
+                    is_sample: false,
+                    is_proj: false,
+                });
             }
             229 // OpAtomicExchange
             | OP_ATOMIC_I_ADD
@@ -4782,6 +4968,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD
+            | OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_EXPLICIT_LOD
             | OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD
@@ -4793,9 +4981,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_IMAGE_SPARSE_READ
             | OP_IS_HELPER_INVOCATION_EXT
             | OP_IMAGE_GATHER
-            | 97 // OpImageDrefGather
-            | 95 // OpImageFetch
-            | 98 // OpImageRead
+            | OP_IMAGE_DREF_GATHER
+            | OP_IMAGE_FETCH
+            | OP_IMAGE_READ
+            | OP_IMAGE
             | 103 // OpImageQuerySizeLod
             | 104 // OpImageQuerySize
             | 105 // OpImageQueryLod
@@ -5253,6 +5442,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 in_function = true;
                 saw_block_in_fn = false;
+                fn_block_index = 0;
+                fn_entry_saw_non_var = false;
                 fn_labels.clear();
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
@@ -5275,6 +5466,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 in_block = true;
                 saw_block_in_fn = true;
+                fn_block_index += 1;
+                if fn_block_index == 1 {
+                    fn_entry_saw_non_var = false;
+                }
             }
             OP_BRANCH
             | OP_BRANCH_CONDITIONAL
@@ -5408,6 +5603,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 cur_fn_ret_ty = None;
                 in_function = false;
                 saw_block_in_fn = false;
+                fn_block_index = 0;
+                fn_entry_saw_non_var = false;
             }
             _ => {}
         }
@@ -6801,6 +6998,152 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             _ => {}
+        }
+    }
+    for (var_id, ptr_ty, sc) in pending_var_ptr_checks {
+        let Some(&(ptr_sc, _pointee_ty)) = pointer_types.get(&ptr_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpVariable %{var_id} result type %{ptr_ty} must be OpTypePointer"),
+            ));
+        };
+        if ptr_sc != sc {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVariable %{var_id} storage class {sc} does not match result OpTypePointer %{ptr_ty} storage class {ptr_sc}"
+                ),
+            ));
+        }
+    }
+    for ImageCoordCheck {
+        op,
+        img_id,
+        coord_id,
+        dref_id,
+        is_sample,
+        is_proj,
+    } in pending_image_coord_checks
+    {
+        let op_name = match op {
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD => "OpImageSampleImplicitLod",
+            OP_IMAGE_SAMPLE_EXPLICIT_LOD => "OpImageSampleExplicitLod",
+            OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD => "OpImageSampleDrefImplicitLod",
+            OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD => "OpImageSampleDrefExplicitLod",
+            OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD => "OpImageSampleProjImplicitLod",
+            OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD => "OpImageSampleProjExplicitLod",
+            OP_IMAGE_FETCH => "OpImageFetch",
+            OP_IMAGE_READ => "OpImageRead",
+            OP_IMAGE_WRITE => "OpImageWrite",
+            _ => "image op",
+        };
+        let Some(&operand_ty) = id_types.get(&img_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} image operand %{img_id} has unknown type"),
+            ));
+        };
+        let img_ty = if is_sample {
+            let Some(&underlying) = sampled_image_types.get(&operand_ty) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} sampled image operand %{img_id} has type %{operand_ty} (expected OpTypeSampledImage)"
+                    ),
+                ));
+            };
+            underlying
+        } else {
+            operand_ty
+        };
+        let Some(&(dim, arrayed, _sampled_ty)) = image_types.get(&img_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} image operand %{img_id} does not resolve to OpTypeImage (got type %{img_ty})"
+                ),
+            ));
+        };
+        let base_dim = match dim {
+            0 | 5 => 1u32,     // 1D, Buffer
+            1 | 4 | 6 => 2u32, // 2D, Rect, SubpassData
+            2 | 3 => 3u32,     // 3D, Cube
+            _ => {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("{op_name} OpTypeImage %{img_ty} has invalid Dim {dim}"),
+                ));
+            }
+        };
+        if arrayed > 1 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} OpTypeImage %{img_ty} has invalid Arrayed flag {arrayed}"),
+            ));
+        }
+        let expected_comps = base_dim + u32::from(arrayed == 1) + u32::from(is_proj);
+        let Some(&coord_ty) = id_types.get(&coord_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} coordinate operand %{coord_id} has unknown type"),
+            ));
+        };
+        let (comp_ty, comp_count) = if let Some(&(ct, len)) = vec_types.get(&coord_ty) {
+            (ct, len)
+        } else {
+            (coord_ty, 1u32)
+        };
+        if is_sample {
+            if !float_types.contains_key(&comp_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} coordinate %{coord_id} component type %{comp_ty} must be OpTypeFloat"
+                    ),
+                ));
+            }
+        } else if !int_types.contains_key(&comp_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} coordinate %{coord_id} component type %{comp_ty} must be OpTypeInt"
+                ),
+            ));
+        }
+        if comp_count != expected_comps {
+            let dim_name = match dim {
+                0 => "1D",
+                1 => "2D",
+                2 => "3D",
+                3 => "Cube",
+                4 => "Rect",
+                5 => "Buffer",
+                6 => "SubpassData",
+                _ => "Unknown",
+            };
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} coordinate %{coord_id} has {comp_count} component(s), expected {expected_comps} for Dim={dim_name} Arrayed={arrayed} Proj={}",
+                    u8::from(is_proj)
+                ),
+            ));
+        }
+        if let Some(dref) = dref_id {
+            let Some(&dref_ty) = id_types.get(&dref) else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("{op_name} Dref operand %{dref} has unknown type"),
+                ));
+            };
+            if !float_types.contains_key(&dref_ty) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} Dref operand %{dref} type %{dref_ty} must be scalar OpTypeFloat"
+                    ),
+                ));
+            }
         }
     }
     for (res_ty, res_id, ptr_id) in pending_load_checks {
@@ -13350,6 +13693,8 @@ mod spv16_spec_audit_tests {
     #[test]
     fn spirv_constants_match_khronos_spv16_spec() {
         assert_eq!(OP_UNDEF, 1, "Opcode::OpUndef");
+        assert_eq!(OP_LINE, 8, "Opcode::OpLine");
+        assert_eq!(OP_NO_LINE, 317, "Opcode::OpNoLine");
         assert_eq!(OP_EXTENSION, 10, "Opcode::OpExtension");
         assert_eq!(OP_EXT_INST_IMPORT, 11, "Opcode::OpExtInstImport");
         assert_eq!(OP_EXT_INST, 12, "Opcode::OpExtInst");
@@ -13423,7 +13768,20 @@ mod spv16_spec_audit_tests {
             OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, 90,
             "Opcode::OpImageSampleDrefExplicitLod"
         );
+        assert_eq!(
+            OP_IMAGE_SAMPLE_PROJ_IMPLICIT_LOD, 91,
+            "Opcode::OpImageSampleProjImplicitLod"
+        );
+        assert_eq!(
+            OP_IMAGE_SAMPLE_PROJ_EXPLICIT_LOD, 92,
+            "Opcode::OpImageSampleProjExplicitLod"
+        );
+        assert_eq!(OP_IMAGE_FETCH, 95, "Opcode::OpImageFetch");
         assert_eq!(OP_IMAGE_GATHER, 96, "Opcode::OpImageGather");
+        assert_eq!(OP_IMAGE_DREF_GATHER, 97, "Opcode::OpImageDrefGather");
+        assert_eq!(OP_IMAGE_READ, 98, "Opcode::OpImageRead");
+        assert_eq!(OP_IMAGE_WRITE, 99, "Opcode::OpImageWrite");
+        assert_eq!(OP_IMAGE, 100, "Opcode::OpImage");
         assert_eq!(OP_CONVERT_F_TO_U, 109, "Opcode::OpConvertFToU");
         assert_eq!(OP_CONVERT_U_TO_F, 112, "Opcode::OpConvertUToF");
         assert_eq!(OP_U_CONVERT, 113, "Opcode::OpUConvert");

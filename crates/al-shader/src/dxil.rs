@@ -615,6 +615,8 @@ const CAP_SAMPLED_1D: u32 = 43;
 const CAP_IMAGE_1D: u32 = 44;
 const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
 const CAP_SAMPLED_CUBE_ARRAY: u32 = 45;
+const CAP_SAMPLED_BUFFER: u32 = 46;
+const CAP_IMAGE_BUFFER: u32 = 47;
 const CAP_IMAGE_MS_ARRAY: u32 = 48;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_MIN_LOD: u32 = 42;
@@ -6137,7 +6139,7 @@ impl<'a> DxilSpirvCtx<'a> {
     fn get_image_type(&mut self, elem_type: u32, shape: u32, is_uav: bool, img_fmt: u32) -> u32 {
         let (comp_kind, comp_ty) = self.elem_comp_ty(elem_type);
         let norm_shape = match shape {
-            1..=9 => shape,
+            1..=10 => shape,
             _ => 2,
         };
         let key = (comp_kind, norm_shape, is_uav, img_fmt);
@@ -6153,6 +6155,7 @@ impl<'a> DxilSpirvCtx<'a> {
             4 => (2, 0, 0),
             5 => (3, 0, 0),
             9 => (3, 1, 0),
+            10 => (5, 0, 0),
             _ => (1, 0, 0),
         };
         if dim == 0 {
@@ -6160,6 +6163,13 @@ impl<'a> DxilSpirvCtx<'a> {
                 self.spv.cap(CAP_IMAGE_1D);
             } else {
                 self.spv.cap(CAP_SAMPLED_1D);
+            }
+        }
+        if dim == 5 {
+            if is_uav {
+                self.spv.cap(CAP_IMAGE_BUFFER);
+            } else {
+                self.spv.cap(CAP_SAMPLED_BUFFER);
             }
         }
         if dim == 3 && arrayed == 1 {
@@ -11389,6 +11399,7 @@ impl<'a> DxilSpirvCtx<'a> {
         let dims = match shape {
             1 | 10 => 1usize,
             6 | 2 | 3 => 2usize,
+            9 => 4usize,
             _ => 3usize,
         };
         let offset_dims = match shape {
@@ -11397,7 +11408,7 @@ impl<'a> DxilSpirvCtx<'a> {
             4 => 3usize,
             _ => 0usize,
         };
-        let mut ids = [0u32; 3];
+        let mut ids = [0u32; 4];
         for (i, slot) in ids.iter_mut().enumerate().take(dims) {
             let mut c = self
                 .resolve_val_scalar(
@@ -22478,6 +22489,8 @@ mod spv16_spec_audit_tests {
         assert_eq!(CAP_IMAGE_1D, 44, "Capability::Image1D");
         assert_eq!(CAP_IMAGE_CUBE_ARRAY, 34, "Capability::ImageCubeArray");
         assert_eq!(CAP_SAMPLED_CUBE_ARRAY, 45, "Capability::SampledCubeArray");
+        assert_eq!(CAP_SAMPLED_BUFFER, 46, "Capability::SampledBuffer");
+        assert_eq!(CAP_IMAGE_BUFFER, 47, "Capability::ImageBuffer");
         assert_eq!(CAP_IMAGE_MS_ARRAY, 48, "Capability::ImageMSArray");
         assert_eq!(CAP_MIN_LOD, 42, "Capability::MinLod");
         assert_eq!(CAP_IMAGE_QUERY, 50, "Capability::ImageQuery");

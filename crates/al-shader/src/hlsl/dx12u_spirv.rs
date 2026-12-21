@@ -5241,6 +5241,26 @@ impl<'a> Compiler<'a> {
         Ok(Val { id, ty: dst_ty })
     }
 
+    fn coerce_image_coord(
+        &mut self,
+        v: Val,
+        target: &Ty,
+        span: Span,
+    ) -> Result<Val, HlslCompileError> {
+        if vec_elem_ty(&v.ty).is_none() {
+            return Err(err(
+                self.source_name,
+                span,
+                "X3017",
+                format!(
+                    "cannot convert image coordinate of type `{:?}` to `{:?}`",
+                    v.ty, target
+                ),
+            ));
+        }
+        self.coerce_val(v, target, span)
+    }
+
     fn coerce_val(&mut self, v: Val, target: &Ty, _span: Span) -> Result<Val, HlslCompileError> {
         if &v.ty == target {
             return Ok(v);
@@ -6788,7 +6808,7 @@ impl<'a> Compiler<'a> {
                             } else {
                                 Ty::Vec(ScalarTy::Int, coord_comps)
                             };
-                            let ci = self.coerce_val(cv, &coord_ty, idx_expr.span)?;
+                            let ci = self.coerce_image_coord(cv, &coord_ty, idx_expr.span)?;
                             return Ok(LValue::ImageElem {
                                 img_var: var_id,
                                 elem_ty,
@@ -6804,8 +6824,11 @@ impl<'a> Compiler<'a> {
                             rw: true,
                         } => {
                             let cv = self.emit_expr(idx_expr)?;
-                            let ci =
-                                self.coerce_val(cv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
+                            let ci = self.coerce_image_coord(
+                                cv,
+                                &Ty::Scalar(ScalarTy::Int),
+                                idx_expr.span,
+                            )?;
                             return Ok(LValue::ImageElem {
                                 img_var: var_id,
                                 elem_ty,
@@ -8289,7 +8312,8 @@ impl<'a> Compiler<'a> {
                     } = res
                     {
                         let iv = self.emit_expr(idx_expr)?;
-                        let ci = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
+                        let ci =
+                            self.coerce_image_coord(iv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
                         let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                         let st = self.scalar_spv(sk);
                         let img_spv = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
@@ -13525,7 +13549,8 @@ impl<'a> Compiler<'a> {
                                 let is_cmp = matches!(method, "SampleCmp" | "SampleCmpLevelZero");
                                 let samp_var = self.resolve_sampler_var(&args[0], method)?;
                                 let uv = self.emit_expr(&args[1])?;
-                                let uvc = self.coerce_val(uv, &samp_coord_ty, args[1].span)?;
+                                let uvc =
+                                    self.coerce_image_coord(uv, &samp_coord_ty, args[1].span)?;
                                 let img_v = self.emit_load_res(img_spv, var_id);
                                 let samp_ty = self.spv.t_sampler();
                                 let samp_v = self.emit_load_res(samp_ty, samp_var);
@@ -13589,7 +13614,7 @@ impl<'a> Compiler<'a> {
                                     };
                                     if is_cmp {
                                         let dref = self.emit_expr(&args[2])?;
-                                        let drefc = self.coerce_val(
+                                        let drefc = self.coerce_image_coord(
                                             dref,
                                             &Ty::Scalar(ScalarTy::Float),
                                             args[2].span,
@@ -13761,7 +13786,7 @@ impl<'a> Compiler<'a> {
                                         ));
                                     }
                                     let dref = self.emit_expr(&args[2])?;
-                                    let drefc = self.coerce_val(
+                                    let drefc = self.coerce_image_coord(
                                         dref,
                                         &Ty::Scalar(ScalarTy::Float),
                                         args[2].span,
@@ -14180,7 +14205,8 @@ impl<'a> Compiler<'a> {
                                     let c_comps = tex_size_comps(dim, arrayed);
                                     let coord_ty = make_vec_ty(ScalarTy::Int, c_comps);
                                     let cv = self.emit_expr(&args[0])?;
-                                    let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
+                                    let ci =
+                                        self.coerce_image_coord(cv, &coord_ty, args[0].span)?;
                                     let sv = self.emit_expr(&args[1])?;
                                     let si = self
                                         .coerce_val(sv, &Ty::Scalar(ScalarTy::Int), args[1].span)?
@@ -14211,7 +14237,7 @@ impl<'a> Compiler<'a> {
                                     let c_comps = tex_size_comps(dim, arrayed);
                                     let full_ty = make_vec_ty(ScalarTy::Int, c_comps + 1);
                                     let cv = self.emit_expr(&args[0])?;
-                                    let ci = self.coerce_val(cv, &full_ty, args[0].span)?;
+                                    let ci = self.coerce_image_coord(cv, &full_ty, args[0].span)?;
                                     let coord = if c_comps == 1 {
                                         let x = self.spv.alloc();
                                         push_inst(
@@ -14438,7 +14464,7 @@ impl<'a> Compiler<'a> {
                             let img_v = self.emit_load_res(img_spv, var_id);
                             let coord_ty = make_vec_ty(ScalarTy::Int, coord_comps);
                             let cv = self.emit_expr(&args[0])?;
-                            let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
+                            let ci = self.coerce_image_coord(cv, &coord_ty, args[0].span)?;
                             let out = self.spv.alloc();
                             push_inst(
                                 &mut self.fn_body,
@@ -14524,8 +14550,11 @@ impl<'a> Compiler<'a> {
                                     ));
                                 }
                                 let iv = self.emit_expr(&args[0])?;
-                                let ci =
-                                    self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
+                                let ci = self.coerce_image_coord(
+                                    iv,
+                                    &Ty::Scalar(ScalarTy::Int),
+                                    args[0].span,
+                                )?;
                                 let img_v = self.emit_load_res(img_spv, var_id);
                                 let out = self.spv.alloc();
                                 let opc = if rw { OP_IMAGE_READ } else { OP_IMAGE_FETCH };
