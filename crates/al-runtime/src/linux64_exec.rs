@@ -4509,6 +4509,26 @@ unsafe extern "win64" fn hle_create_file_mapping_a(
     hle_create_file_mapping_w(file, sec_attrs, protect, max_high, max_low, ptr::null())
 }
 
+unsafe extern "win64" fn hle_create_file_mapping_from_app(
+    file: *mut c_void,
+    sec_attrs: *mut c_void,
+    page_protection: u32,
+    maximum_size: u64,
+    name: *const u16,
+) -> *mut c_void {
+    hle_create_file_mapping2(
+        file,
+        sec_attrs,
+        0,
+        page_protection,
+        0,
+        maximum_size,
+        name,
+        ptr::null_mut(),
+        0,
+    )
+}
+
 unsafe extern "win64" fn hle_map_view_of_file3(
     mapping: *mut c_void,
     _process: *mut c_void,
@@ -4702,6 +4722,32 @@ unsafe extern "win64" fn hle_map_view_of_file(
         INVALID_HANDLE_VAL,
         ptr::null_mut(),
         offset,
+        bytes_to_map,
+        0,
+        prot,
+        ptr::null_mut(),
+        0,
+    )
+}
+
+unsafe extern "win64" fn hle_map_view_of_file_from_app(
+    mapping: *mut c_void,
+    desired_access: u32,
+    file_offset: u64,
+    bytes_to_map: usize,
+) -> *mut c_void {
+    let prot = if (desired_access & 0x0002) != 0 {
+        PAGE_READWRITE
+    } else if (desired_access & 0x0020) != 0 {
+        0x20
+    } else {
+        0x02
+    };
+    hle_map_view_of_file3(
+        mapping,
+        INVALID_HANDLE_VAL,
+        ptr::null_mut(),
+        file_offset,
         bytes_to_map,
         0,
         prot,

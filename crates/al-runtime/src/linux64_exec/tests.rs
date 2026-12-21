@@ -9258,3 +9258,139 @@ fn entry534_cancel_io_ex_and_pipe_symbol_lookup() {
     let _ = env.winsock.wsa_cleanup(&env.recorder);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry539_from_app_mapping_and_wsa_accept() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry539_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    // 1. All three Wave 49 imports must resolve cleanly in the PE64 symbol table.
+    assert!(hle_target_addr_for_symbol("kernel32.dll", "CreateFileMappingFromApp").is_some());
+    assert!(hle_target_addr_for_symbol("kernel32.dll", "MapViewOfFileFromApp").is_some());
+    assert!(hle_target_addr_for_symbol("ws2_32.dll", "WSAAccept").is_some());
+
+    // 2. CreateFileMappingFromApp + MapViewOfFileFromApp anonymous roundtrip.
+    unsafe {
+        let hmap = hle_create_file_mapping_from_app(
+            INVALID_HANDLE_VAL,
+            ptr::null_mut(),
+            PAGE_READWRITE,
+            65536,
+            ptr::null(),
+        );
+        assert!(!hmap.is_null());
+        let view = hle_map_view_of_file_from_app(hmap, 0x0002 | 0x0004, 0, 65536);
+        assert!(!view.is_null());
+        let bytes = std::slice::from_raw_parts_mut(view as *mut u8, 16);
+        bytes.copy_from_slice(b"Wave49MappingOK!");
+        assert_eq!(&bytes[..], b"Wave49MappingOK!");
+        assert_eq!(hle_unmap_view_of_file(view), 1);
+        assert_eq!(hle_close_handle(hmap), 1);
+
+        // Invalid mapping handle must fail cleanly.
+        assert!(
+            hle_map_view_of_file_from_app(0xDEAD_BEEFusize as *mut c_void, 0x0004, 0, 4096)
+                .is_null()
+        );
+    }
+
+    // 3. WSAAccept over loopback with null condition, CF_ACCEPT, and CF_REJECT.
+    unsafe extern "win64" fn cond_accept(
+        caller_id: *const symbol_table::WsaBufEntry539,
+        _caller_data: *const symbol_table::WsaBufEntry539,
+        _sqos: *mut c_void,
+        _gqos: *mut c_void,
+        _callee_id: *const symbol_table::WsaBufEntry539,
+        _callee_data: *const symbol_table::WsaBufEntry539,
+        _g: *mut u32,
+        data: usize,
+    ) -> i32 {
+        assert!(!caller_id.is_null() && (*caller_id).len >= 16);
+        data as i32
+    }
+
+    env.winsock
+        .wsa_startup(0x0202, &env.recorder)
+        .expect("wsa_startup");
+    let listener = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_ne!(listener, u64::MAX);
+    let bind_addr = al_hle::winsock_sandbox::SandboxSockAddr::ipv4([127, 0, 0, 1], 0);
+    assert_eq!(env.winsock.bind(listener, bind_addr, &env.recorder), 0);
+    assert_eq!(env.winsock.listen(listener, 4, &env.recorder), 0);
+    let bound = env.winsock.bound_addr(listener).expect("bound addr");
+
+    // Null condition (CF_ACCEPT default)
+    let c1 = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_eq!(env.winsock.connect(c1, bound, &env.recorder), 0);
+    let mut sa_buf = [0u8; 32];
+    let mut sa_len = sa_buf.len() as i32;
+    let a1 = unsafe {
+        symbol_table::hle_ws2_wsa_accept_entry539(
+            listener as usize,
+            sa_buf.as_mut_ptr(),
+            &mut sa_len,
+            0,
+            0,
+        )
+    };
+    assert_ne!(a1, INVALID_SOCKET as usize);
+    let _ = env.winsock.closesocket(a1 as u64, &env.recorder);
+    let _ = env.winsock.closesocket(c1, &env.recorder);
+
+    // Explicit CF_REJECT (1) must close accepted socket and set WSAECONNREFUSED (10061).
+    let c2 = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_eq!(env.winsock.connect(c2, bound, &env.recorder), 0);
+    let a2 = unsafe {
+        symbol_table::hle_ws2_wsa_accept_entry539(
+            listener as usize,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            cond_accept as *const () as usize,
+            1,
+        )
+    };
+    assert_eq!(a2, INVALID_SOCKET as usize);
+    assert_eq!(env.winsock.get_last_error(), 10061);
+    let _ = env.winsock.closesocket(c2, &env.recorder);
+
+    // Explicit CF_ACCEPT (0) succeeds with peer sockaddr populated into scratch.
+    let c3 = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_eq!(env.winsock.connect(c3, bound, &env.recorder), 0);
+    let a3 = unsafe {
+        symbol_table::hle_ws2_wsa_accept_entry539(
+            listener as usize,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            cond_accept as *const () as usize,
+            0,
+        )
+    };
+    assert_ne!(a3, INVALID_SOCKET as usize);
+    let _ = env.winsock.closesocket(a3 as u64, &env.recorder);
+    let _ = env.winsock.closesocket(c3, &env.recorder);
+
+    let _ = env.winsock.closesocket(listener, &env.recorder);
+    let _ = env.winsock.wsa_cleanup(&env.recorder);
+    let _ = fs::remove_dir_all(&dir);
+}

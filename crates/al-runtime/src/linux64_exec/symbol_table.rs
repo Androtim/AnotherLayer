@@ -59,6 +59,85 @@ unsafe extern "win64" fn hle_ws2_accept_entry336(s: usize, addr: *mut u8, len: *
     hle_ws2_accept(s, addr, len)
 }
 
+#[repr(C)]
+pub(super) struct WsaBufEntry539 {
+    pub(super) len: u32,
+    pub(super) buf: *mut u8,
+}
+
+type LpConditionProcEntry539 = unsafe extern "win64" fn(
+    lp_caller_id: *const WsaBufEntry539,
+    lp_caller_data: *const WsaBufEntry539,
+    lp_sqos: *mut c_void,
+    lp_gqos: *mut c_void,
+    lp_callee_id: *const WsaBufEntry539,
+    lp_callee_data: *const WsaBufEntry539,
+    g: *mut u32,
+    dw_callback_data: usize,
+) -> i32;
+
+pub(super) unsafe extern "win64" fn hle_ws2_wsa_accept_entry539(
+    s: usize,
+    addr: *mut u8,
+    len: *mut i32,
+    lpfn_condition: usize,
+    callback_data: usize,
+) -> usize {
+    let mut peer_scratch = [0u8; 128];
+    let mut peer_len = peer_scratch.len() as i32;
+    let use_scratch = lpfn_condition != 0 && (addr.is_null() || len.is_null());
+    let out_addr = if use_scratch {
+        peer_scratch.as_mut_ptr()
+    } else {
+        addr
+    };
+    let out_len = if use_scratch { &mut peer_len } else { len };
+    let accepted = hle_ws2_accept_entry336(s, out_addr, out_len);
+    if accepted == INVALID_SOCKET as usize || lpfn_condition == 0 {
+        return accepted;
+    }
+    let caller_len = if !out_len.is_null() && *out_len > 0 {
+        (*out_len as u32).min(128)
+    } else {
+        0
+    };
+    let caller_id = WsaBufEntry539 {
+        len: caller_len,
+        buf: out_addr,
+    };
+    let empty_buf = WsaBufEntry539 {
+        len: 0,
+        buf: ptr::null_mut(),
+    };
+    let mut group: u32 = 0;
+    let cond_fn: LpConditionProcEntry539 = std::mem::transmute(lpfn_condition);
+    let decision = cond_fn(
+        &caller_id,
+        &empty_buf,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        &empty_buf,
+        &empty_buf,
+        &mut group,
+        callback_data,
+    );
+    const CF_ACCEPT: i32 = 0;
+    const CF_REJECT: i32 = 1;
+    if decision == CF_ACCEPT {
+        return accepted;
+    }
+    let _ = hle_ws2_closesocket(accepted);
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let wsa_err = if decision == CF_REJECT {
+            10061 // WSAECONNREFUSED
+        } else {
+            11002 // WSATRY_AGAIN (CF_DEFER)
+        };
+        env.winsock.set_last_error(wsa_err);
+    }
+    INVALID_SOCKET as usize
+}
+
 unsafe extern "win64" fn hle_ws2_getsockname_entry336(
     s: usize,
     addr: *mut u8,
@@ -799,11 +878,17 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingA") => {
             hle_create_file_mapping_a as *const () as usize
         }
+        ("kernel32.dll" | "kernelbase.dll", "CreateFileMappingFromApp") => {
+            hle_create_file_mapping_from_app as *const () as usize
+        }
         ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile3") => {
             hle_map_view_of_file3 as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "MapViewOfFile") => {
             hle_map_view_of_file as *const () as usize
+        }
+        ("kernel32.dll" | "kernelbase.dll", "MapViewOfFileFromApp") => {
+            hle_map_view_of_file_from_app as *const () as usize
         }
         ("kernel32.dll" | "kernelbase.dll", "UnmapViewOfFile") => {
             hle_unmap_view_of_file as *const () as usize
@@ -1507,6 +1592,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("ws2_32.dll" | "wsock32.dll", "connect") => hle_ws2_connect_entry336 as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "listen") => hle_ws2_listen as *const () as usize,
         ("ws2_32.dll" | "wsock32.dll", "accept") => hle_ws2_accept_entry336 as *const () as usize,
+        ("ws2_32.dll" | "wsock32.dll", "WSAAccept") => {
+            hle_ws2_wsa_accept_entry539 as *const () as usize
+        }
         ("ws2_32.dll" | "wsock32.dll", "getsockname") => {
             hle_ws2_getsockname_entry336 as *const () as usize
         }
@@ -2277,6 +2365,7 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ws2_32.dll", "connect"),
     ("ws2_32.dll", "listen"),
     ("ws2_32.dll", "accept"),
+    ("ws2_32.dll", "WSAAccept"),
     ("ws2_32.dll", "getpeername"),
     ("ws2_32.dll", "getsockname"),
     ("ws2_32.dll", "getsockopt"),
@@ -3470,6 +3559,8 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("kernel32.dll", "GetDiskFreeSpaceA"),
     ("kernel32.dll", "LockFile"),
     ("kernel32.dll", "MapViewOfFileEx"),
+    ("kernel32.dll", "CreateFileMappingFromApp"),
+    ("kernel32.dll", "MapViewOfFileFromApp"),
     ("kernel32.dll", "GetSystemDefaultLangID"),
     ("ws2_32.dll", "GetNameInfoW"),
     ("ws2_32.dll", "WSASendMsg"),
