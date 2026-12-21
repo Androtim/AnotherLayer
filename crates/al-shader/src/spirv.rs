@@ -59,8 +59,10 @@ const OP_FUNCTION_END: u16 = 56;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
 const OP_STORE: u16 = 62;
+const OP_COPY_MEMORY: u16 = 63;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+const OP_ARRAY_LENGTH: u16 = 68;
 const OP_FUNCTION_PARAMETER: u16 = 55;
 const OP_FUNCTION_CALL: u16 = 57;
 const OP_VECTOR_EXTRACT_DYNAMIC: u16 = 77;
@@ -68,6 +70,7 @@ const OP_VECTOR_INSERT_DYNAMIC: u16 = 78;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_COPY_OBJECT: u16 = 83;
+const OP_TRANSPOSE: u16 = 84;
 const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
 const OP_DECORATE: u16 = 71;
@@ -108,9 +111,13 @@ const OP_S_REM: u16 = 138;
 const OP_S_MOD: u16 = 139;
 const OP_F_REM: u16 = 140;
 const OP_F_MOD: u16 = 141;
+const OP_VECTOR_TIMES_SCALAR: u16 = 142;
+const OP_MATRIX_TIMES_SCALAR: u16 = 143;
 const OP_VECTOR_TIMES_MATRIX: u16 = 144;
 const OP_MATRIX_TIMES_VECTOR: u16 = 145;
 const OP_MATRIX_TIMES_MATRIX: u16 = 146;
+const OP_OUTER_PRODUCT: u16 = 147;
+const OP_DOT: u16 = 148;
 const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
@@ -3312,6 +3319,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut uses_bindless_descriptors = false;
     let mut uses_non_uniform_descriptors = false;
     let mut runtime_array_elem_types: Vec<(u32, u32)> = Vec::new();
+    let mut runtime_array_types: BTreeSet<u32> = BTreeSet::new();
     let mut image_or_sampler_types: BTreeSet<u32> = BTreeSet::new();
     let mut desc_var_pointees: Vec<u32> = Vec::new();
     #[derive(Clone, Copy)]
@@ -3331,7 +3339,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut cur_block_defs: BTreeMap<u32, usize> = BTreeMap::new();
     let mut cur_block_uses: Vec<(u16, usize, u32)> = Vec::new();
     let mut cur_fn_ret_ty: Option<u32> = None;
+    let mut cur_block_label: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
+    let mut fn_merge_targets = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
     let mut fn_switch_tails: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut pending_defined_id_refs: Vec<(&'static str, u32)> = Vec::new();
@@ -3353,6 +3363,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut declared_functions: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut pending_store_checks: Vec<(u32, u32)> = Vec::new();
     let mut pending_load_checks: Vec<(u32, u32, u32)> = Vec::new();
+    let mut pending_copy_memory_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_array_length_checks: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut pending_vec_extract_dyn_checks: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut pending_vec_insert_dyn_checks: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+    let mut pending_transpose_checks: Vec<(u32, u32, u32)> = Vec::new();
     struct PhiCheck {
         res_ty: u32,
         res_id: u32,
@@ -3965,6 +3980,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         array_length_ids.insert(ops[0], ops[2]);
                     }
                     if op == OP_TYPE_RUNTIME_ARRAY {
+                        runtime_array_types.insert(ops[0]);
                         runtime_array_elem_types.push((ops[0], ops[1]));
                     }
                 }
@@ -4231,6 +4247,60 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
                 pending_store_checks.push((ops[0], ops[1]));
+            }
+            OP_COPY_MEMORY => {
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCopyMemory requires at least 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_copy_memory_checks.push((ops[0], ops[1]));
+            }
+            OP_ARRAY_LENGTH => {
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpArrayLength requires 4 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_array_length_checks.push((ops[0], ops[1], ops[2], ops[3]));
+            }
+            OP_VECTOR_EXTRACT_DYNAMIC => {
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorExtractDynamic requires 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_vec_extract_dyn_checks.push((ops[0], ops[1], ops[2], ops[3]));
+            }
+            OP_VECTOR_INSERT_DYNAMIC => {
+                if ops.len() != 5 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorInsertDynamic requires 5 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_vec_insert_dyn_checks.push((ops[0], ops[1], ops[2], ops[3], ops[4]));
+            }
+            OP_TRANSPOSE => {
+                if ops.len() != 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpTranspose requires 3 operands (got {})", ops.len()),
+                    ));
+                }
+                pending_transpose_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_CONTROL_BARRIER => {
                 if ops.len() != 3 {
@@ -4760,12 +4830,22 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     group_op: None,
                 });
             }
-            OP_VECTOR_TIMES_MATRIX | OP_MATRIX_TIMES_VECTOR | OP_MATRIX_TIMES_MATRIX => {
+            OP_VECTOR_TIMES_SCALAR
+            | OP_MATRIX_TIMES_SCALAR
+            | OP_VECTOR_TIMES_MATRIX
+            | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX
+            | OP_OUTER_PRODUCT
+            | OP_DOT => {
                 if ops.len() != 4 {
                     let name = match op {
+                        OP_VECTOR_TIMES_SCALAR => "OpVectorTimesScalar",
+                        OP_MATRIX_TIMES_SCALAR => "OpMatrixTimesScalar",
                         OP_VECTOR_TIMES_MATRIX => "OpVectorTimesMatrix",
                         OP_MATRIX_TIMES_VECTOR => "OpMatrixTimesVector",
-                        _ => "OpMatrixTimesMatrix",
+                        OP_MATRIX_TIMES_MATRIX => "OpMatrixTimesMatrix",
+                        OP_OUTER_PRODUCT => "OpOuterProduct",
+                        _ => "OpDot",
                     };
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -5382,10 +5462,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 });
             }
             OP_SELECTION_MERGE => {
-                if !in_block || ops.len() < 2 {
+                if !in_block || ops.len() != 2 {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        "malformed OpSelectionMerge outside block or missing merge target",
+                        "malformed OpSelectionMerge outside block or wrong operand count (expected 2)",
+                    ));
+                }
+                if cur_block_label == Some(ops[0]) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpSelectionMerge merge target %{0} must be distinct from header block %{0}",
+                            ops[0]
+                        ),
+                    ));
+                }
+                if !fn_merge_targets.insert(ops[0]) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpSelectionMerge merge target %{} is already targeted by another merge header in the same function",
+                            ops[0]
+                        ),
                     ));
                 }
                 fn_label_refs.push(("OpSelectionMerge", ops[0]));
@@ -5405,6 +5503,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         format!(
                             "OpLoopMerge merge target %{0} and continue target %{1} must be distinct OpLabel IDs",
                             ops[0], ops[1]
+                        ),
+                    ));
+                }
+                if cur_block_label == Some(ops[0]) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpLoopMerge merge target %{0} must be distinct from header block %{0}",
+                            ops[0]
+                        ),
+                    ));
+                }
+                if !fn_merge_targets.insert(ops[0]) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpLoopMerge merge target %{} is already targeted by another merge header in the same function",
+                            ops[0]
                         ),
                     ));
                 }
@@ -5450,7 +5566,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_FUNCTION
             | OP_VARIABLE
             | 60 // OpImageTexelPointer
-            | 68 // OpArrayLength
+            | OP_ARRAY_LENGTH
             | OP_LOAD
             | OP_ACCESS_CHAIN
             | OP_IN_BOUNDS_ACCESS_CHAIN
@@ -5463,7 +5579,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_COMPOSITE_EXTRACT
             | OP_COMPOSITE_INSERT
             | OP_COPY_OBJECT
-            | 84 // OpTranspose
+            | OP_TRANSPOSE
             | OP_SAMPLED_IMAGE
             | OP_IMAGE_SAMPLE_IMPLICIT_LOD
             | OP_IMAGE_SAMPLE_EXPLICIT_LOD
@@ -5519,13 +5635,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 139 // OpSMod
             | 140 // OpFRem
             | 141 // OpFMod
-            | 142 // OpVectorTimesScalar
-            | 143 // OpMatrixTimesScalar
-            | 144 // OpVectorTimesMatrix
-            | 145 // OpMatrixTimesVector
-            | 146 // OpMatrixTimesMatrix
-            | 147 // OpOuterProduct
-            | 148 // OpDot
+            | OP_VECTOR_TIMES_SCALAR
+            | OP_MATRIX_TIMES_SCALAR
+            | OP_VECTOR_TIMES_MATRIX
+            | OP_MATRIX_TIMES_VECTOR
+            | OP_MATRIX_TIMES_MATRIX
+            | OP_OUTER_PRODUCT
+            | OP_DOT
             | 149 // OpIAddCarry
             | 150 // OpISubBorrow
             | 151 // OpUMulExtended
@@ -5720,7 +5836,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | OP_COMPOSITE_CONSTRUCT
                 | OP_COPY_OBJECT
                 | OP_VECTOR_EXTRACT_DYNAMIC
-                | 84 // OpTranspose
+                | OP_TRANSPOSE
                 | OP_CONVERT_F_TO_U
                 | 110 // OpConvertFToS
                 | 111 // OpConvertSToF
@@ -5749,13 +5865,13 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | 139 // OpSMod
                 | 140 // OpFRem
                 | 141 // OpFMod
-                | 142 // OpVectorTimesScalar
-                | 143 // OpMatrixTimesScalar
-                | 144 // OpVectorTimesMatrix
-                | 145 // OpMatrixTimesVector
-                | 146 // OpMatrixTimesMatrix
-                | 147 // OpOuterProduct
-                | 148 // OpDot
+                | OP_VECTOR_TIMES_SCALAR
+                | OP_MATRIX_TIMES_SCALAR
+                | OP_VECTOR_TIMES_MATRIX
+                | OP_MATRIX_TIMES_VECTOR
+                | OP_MATRIX_TIMES_MATRIX
+                | OP_OUTER_PRODUCT
+                | OP_DOT
                 | 149 // OpIAddCarry
                 | 150 // OpISubBorrow
                 | 151 // OpUMulExtended
@@ -5836,8 +5952,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                     }
                 }
-                OP_COMPOSITE_EXTRACT | 68 // OpArrayLength
-                => {
+                OP_COMPOSITE_EXTRACT | OP_ARRAY_LENGTH => {
                     if let Some(&ty_id) = ops.first() {
                         pending_defined_id_refs.push(("result type", ty_id));
                     }
@@ -5928,7 +6043,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                     }
                 }
-                OP_STORE => {
+                OP_STORE | OP_COPY_MEMORY => {
                     if let Some(&ptr_id) = ops.first() {
                         pending_defined_id_refs.push(("operand", ptr_id));
                         if in_block {
@@ -6069,7 +6184,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 block_saw_non_phi = false;
                 cur_block_defs.clear();
                 cur_block_uses.clear();
+                cur_block_label = None;
                 fn_labels.clear();
+                fn_merge_targets.clear();
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
             }
@@ -6088,6 +6205,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 if let Some(&lbl) = ops.first() {
                     fn_labels.insert(lbl);
+                    cur_block_label = Some(lbl);
                 }
                 in_block = true;
                 saw_block_in_fn = true;
@@ -6200,6 +6318,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
                 cur_block_defs.clear();
+                cur_block_label = None;
                 in_block = false;
             }
             OP_FUNCTION_END => {
@@ -6242,6 +6361,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
                 cur_fn_ret_ty = None;
+                cur_block_label = None;
                 in_function = false;
                 saw_block_in_fn = false;
                 fn_block_index = 0;
@@ -6249,6 +6369,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 block_saw_non_phi = false;
                 cur_block_defs.clear();
                 cur_block_uses.clear();
+                fn_merge_targets.clear();
             }
             _ => {}
         }
@@ -9142,6 +9263,134 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             ));
         };
         match op {
+            OP_VECTOR_TIMES_SCALAR => {
+                let Some((v_elem, _v_len)) = float_vec_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesScalar %{res_id} vector operand %{lhs_id} type %{lhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                if !float_types.contains_key(&rhs_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesScalar %{res_id} scalar operand %{rhs_id} type %{rhs_ty} must be a scalar OpTypeFloat"
+                        ),
+                    ));
+                }
+                if res_ty != lhs_ty || rhs_ty != v_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorTimesScalar %{res_id} type mismatch: vec %{lhs_ty} (elem %{v_elem}) * scalar %{rhs_ty} -> res %{res_ty}"
+                        ),
+                    ));
+                }
+            }
+            OP_MATRIX_TIMES_SCALAR => {
+                let Some((m_elem, _rows, _cols)) = float_mat_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesScalar %{res_id} matrix operand %{lhs_id} type %{lhs_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                if !float_types.contains_key(&rhs_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesScalar %{res_id} scalar operand %{rhs_id} type %{rhs_ty} must be a scalar OpTypeFloat"
+                        ),
+                    ));
+                }
+                if res_ty != lhs_ty || rhs_ty != m_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpMatrixTimesScalar %{res_id} type mismatch: mat %{lhs_ty} (elem %{m_elem}) * scalar %{rhs_ty} -> res %{res_ty}"
+                        ),
+                    ));
+                }
+            }
+            OP_OUTER_PRODUCT => {
+                let Some((v1_elem, v1_len)) = float_vec_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpOuterProduct %{res_id} first vector operand %{lhs_id} type %{lhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                let Some((v2_elem, v2_len)) = float_vec_dims(rhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpOuterProduct %{res_id} second vector operand %{rhs_id} type %{rhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                let Some((r_elem, r_rows, r_cols)) = float_mat_dims(res_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpOuterProduct %{res_id} result type %{res_ty} must be a float OpTypeMatrix"
+                        ),
+                    ));
+                };
+                if v1_elem != v2_elem || v1_elem != r_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpOuterProduct %{res_id} float component type mismatch (v1 %{v1_elem}, v2 %{v2_elem}, res %{r_elem})"
+                        ),
+                    ));
+                }
+                if r_rows != v1_len || r_cols != v2_len {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpOuterProduct %{res_id} dimension mismatch: outer(vec{v1_len}, vec{v2_len}) -> ({r_rows}x{r_cols})"
+                        ),
+                    ));
+                }
+            }
+            OP_DOT => {
+                let Some((v1_elem, v1_len)) = float_vec_dims(lhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDot %{res_id} first vector operand %{lhs_id} type %{lhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                let Some((v2_elem, v2_len)) = float_vec_dims(rhs_ty) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDot %{res_id} second vector operand %{rhs_id} type %{rhs_ty} must be a float OpTypeVector"
+                        ),
+                    ));
+                };
+                if !float_types.contains_key(&res_ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDot %{res_id} result type %{res_ty} must be a scalar OpTypeFloat"
+                        ),
+                    ));
+                }
+                if lhs_ty != rhs_ty || v1_elem != v2_elem || v1_len != v2_len || res_ty != v1_elem {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpDot %{res_id} type mismatch: dot(vec{v1_len} elem %{v1_elem}, vec{v2_len} elem %{v2_elem}) -> %{res_ty}"
+                        ),
+                    ));
+                }
+            }
             OP_MATRIX_TIMES_VECTOR => {
                 let Some((m_elem, rows, cols)) = float_mat_dims(lhs_ty) else {
                     return Err(AlError::parse(
@@ -9269,6 +9518,228 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             _ => {}
+        }
+    }
+    for (res_ty, res_id, mat_id) in pending_transpose_checks {
+        let Some(&mat_ty) = id_types.get(&mat_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTranspose %{res_id} matrix operand %{mat_id} has unknown type"),
+            ));
+        };
+        let Some((m_elem, m_rows, m_cols)) = float_mat_dims(mat_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTranspose %{res_id} matrix operand %{mat_id} type %{mat_ty} must be a float OpTypeMatrix"
+                ),
+            ));
+        };
+        let Some((r_elem, r_rows, r_cols)) = float_mat_dims(res_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTranspose %{res_id} result type %{res_ty} must be a float OpTypeMatrix"),
+            ));
+        };
+        if r_elem != m_elem || r_rows != m_cols || r_cols != m_rows {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTranspose %{res_id} mismatch: transpose({m_rows}x{m_cols} elem %{m_elem}) -> ({r_rows}x{r_cols} elem %{r_elem})"
+                ),
+            ));
+        }
+    }
+    for (target_id, src_id) in pending_copy_memory_checks {
+        let Some(&target_ty) = id_types.get(&target_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyMemory target operand %{target_id} has unknown type (expected OpTypePointer)"
+                ),
+            ));
+        };
+        let Some(&(_, target_pointee)) = pointer_types.get(&target_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyMemory target operand %{target_id} has non-pointer type %{target_ty} (expected OpTypePointer)"
+                ),
+            ));
+        };
+        let Some(&src_ty) = id_types.get(&src_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyMemory source operand %{src_id} has unknown type (expected OpTypePointer)"
+                ),
+            ));
+        };
+        let Some(&(_, src_pointee)) = pointer_types.get(&src_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyMemory source operand %{src_id} has non-pointer type %{src_ty} (expected OpTypePointer)"
+                ),
+            ));
+        };
+        if target_pointee != src_pointee {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCopyMemory pointee type mismatch: target %{target_id} points to %{target_pointee}, source %{src_id} points to %{src_pointee}"
+                ),
+            ));
+        }
+    }
+    for (res_ty, res_id, struct_ptr_id, member_idx) in pending_array_length_checks {
+        if int_types.get(&res_ty) != Some(&32) || int_signedness.get(&res_ty) != Some(&0) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} result type %{res_ty} must be scalar 32-bit unsigned OpTypeInt"
+                ),
+            ));
+        }
+        let Some(&ptr_ty) = id_types.get(&struct_ptr_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} structure operand %{struct_ptr_id} has unknown type (expected OpTypePointer to OpTypeStruct)"
+                ),
+            ));
+        };
+        let Some(&(_, struct_ty)) = pointer_types.get(&ptr_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} structure operand %{struct_ptr_id} has non-pointer type %{ptr_ty} (expected OpTypePointer)"
+                ),
+            ));
+        };
+        let Some(members) = struct_member_types.get(&struct_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} structure operand %{struct_ptr_id} points to non-struct type %{struct_ty}"
+                ),
+            ));
+        };
+        if members.is_empty() || member_idx as usize != members.len() - 1 {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} member index {member_idx} must be the last member of struct %{struct_ty} (member count {})",
+                    members.len()
+                ),
+            ));
+        }
+        let last_member_ty = members[member_idx as usize];
+        if !runtime_array_types.contains(&last_member_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpArrayLength %{res_id} struct %{struct_ty} member {member_idx} type %{last_member_ty} must be OpTypeRuntimeArray"
+                ),
+            ));
+        }
+    }
+    for (res_ty, res_id, vec_id, idx_id) in pending_vec_extract_dyn_checks {
+        let Some(&vec_ty) = id_types.get(&vec_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorExtractDynamic %{res_id} vector operand %{vec_id} has unknown type"
+                ),
+            ));
+        };
+        let Some(&(comp_ty, _)) = vec_types.get(&vec_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorExtractDynamic %{res_id} vector operand %{vec_id} type %{vec_ty} must be OpTypeVector"
+                ),
+            ));
+        };
+        let Some(&idx_ty) = id_types.get(&idx_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorExtractDynamic %{res_id} index operand %{idx_id} has unknown type"
+                ),
+            ));
+        };
+        if !int_types.contains_key(&idx_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorExtractDynamic %{res_id} index operand %{idx_id} type %{idx_ty} must be scalar OpTypeInt"
+                ),
+            ));
+        }
+        if res_ty != comp_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorExtractDynamic %{res_id} result type %{res_ty} must match vector %{vec_id} component type %{comp_ty}"
+                ),
+            ));
+        }
+    }
+    for (res_ty, res_id, vec_id, comp_id, idx_id) in pending_vec_insert_dyn_checks {
+        let Some(&vec_ty) = id_types.get(&vec_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} vector operand %{vec_id} has unknown type"
+                ),
+            ));
+        };
+        let Some(&(comp_ty, _)) = vec_types.get(&vec_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} vector operand %{vec_id} type %{vec_ty} must be OpTypeVector"
+                ),
+            ));
+        };
+        let Some(&comp_val_ty) = id_types.get(&comp_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} component operand %{comp_id} has unknown type"
+                ),
+            ));
+        };
+        if comp_val_ty != comp_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} component operand %{comp_id} type %{comp_val_ty} must match vector component type %{comp_ty}"
+                ),
+            ));
+        }
+        let Some(&idx_ty) = id_types.get(&idx_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpVectorInsertDynamic %{res_id} index operand %{idx_id} has unknown type"),
+            ));
+        };
+        if !int_types.contains_key(&idx_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} index operand %{idx_id} type %{idx_ty} must be scalar OpTypeInt"
+                ),
+            ));
+        }
+        if res_ty != vec_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorInsertDynamic %{res_id} result type %{res_ty} must match vector type %{vec_ty}"
+                ),
+            ));
         }
     }
     for (var_id, ptr_ty, sc) in pending_var_ptr_checks {
