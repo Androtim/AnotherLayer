@@ -473,8 +473,11 @@ pub(crate) struct VkPhysicalDevicePropertiesHeader {
     min_texel_buffer_offset_alignment: u64,
     min_uniform_buffer_offset_alignment: u64,
     min_storage_buffer_offset_alignment: u64,
-    // Offset 336..420 inside VkPhysicalDeviceLimits: 21x u32/i32/f32 (84 B).
-    _limits_before_ts: [u32; 21],
+    // Offset 336..420 inside VkPhysicalDeviceLimits: 10 u32s + color/depth sample counts + 9 u32s.
+    _limits_before_fb_samples: [u32; 10],
+    framebuffer_color_sample_counts: u32,
+    framebuffer_depth_sample_counts: u32,
+    _limits_after_fb_samples: [u32; 9],
     timestamp_compute_and_graphics: VkBool32,
     timestamp_period: f32,
     // Remaining VkPhysicalDeviceLimits + VkPhysicalDeviceSparseProperties bytes (824 total).
@@ -516,6 +519,18 @@ const _: () = assert!(
         VkPhysicalDevicePropertiesHeader,
         min_storage_buffer_offset_alignment
     ) == 624
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        framebuffer_color_sample_counts
+    ) == 672
+);
+const _: () = assert!(
+    std::mem::offset_of!(
+        VkPhysicalDevicePropertiesHeader,
+        framebuffer_depth_sample_counts
+    ) == 676
 );
 const _: () = assert!(
     std::mem::offset_of!(
@@ -1956,6 +1971,8 @@ pub struct VulkanAdapterInfo {
     pub depth_clip_enable: bool,
     pub fill_mode_non_solid: bool,
     pub sample_rate_shading: bool,
+    pub framebuffer_color_sample_counts: u32,
+    pub framebuffer_depth_sample_counts: u32,
     pub logic_op: bool,
     pub shader_storage_image_multisample: bool,
     pub fragment_shader_barycentric: bool,
@@ -2679,6 +2696,8 @@ pub(crate) fn inspect_physical_device(
         depth_clip_enable,
         fill_mode_non_solid,
         sample_rate_shading,
+        framebuffer_color_sample_counts: props2.properties.framebuffer_color_sample_counts,
+        framebuffer_depth_sample_counts: props2.properties.framebuffer_depth_sample_counts,
         logic_op,
         shader_storage_image_multisample,
         fragment_shader_barycentric,

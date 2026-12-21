@@ -10,13 +10,13 @@ use super::descriptors::{
     BatchDsetCache, DescriptorWriteScratch,
 };
 use super::ffi::{
-    d3d12_resolve_mode_to_vk, encode_dxgi_clear_texel, fill_buffer_uniform_word,
-    resolve_conditional_rendering_params, vk_format_has_stencil, VkClearAttachment,
-    VkClearDepthStencilValue, VkClearRect, VkConditionalRenderingBeginInfoEXT, VkDescriptorPool,
-    VkImageCopy, VkImageResolve, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_LOAD,
-    VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-    VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_RESOLVE_MODE_NONE,
+    clear_color_value_for_vk_format, d3d12_resolve_mode_to_vk, encode_dxgi_clear_texel,
+    fill_buffer_uniform_word, resolve_conditional_rendering_params, vk_format_has_stencil,
+    VkClearAttachment, VkClearDepthStencilValue, VkClearRect, VkConditionalRenderingBeginInfoEXT,
+    VkDescriptorPool, VkImageCopy, VkImageResolve, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+    VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_ASPECT_STENCIL_BIT,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_RESOLVE_MODE_NONE,
     VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::{GpuBufferRes, InlineUboChunk};
@@ -975,7 +975,11 @@ impl D3d12VkExecutor {
         color: [f32; 4],
         wrote_gpu_work: &mut bool,
     ) {
-        let Some(img_handle) = self.images.get(&resource_id).map(|i| i.image) else {
+        let Some((img_handle, vk_format)) = self
+            .images
+            .get(&resource_id)
+            .map(|i| (i.image, i.vk_format))
+        else {
             return;
         };
         let mut batch = TranslatedBarrierBatch::default();
@@ -996,7 +1000,7 @@ impl D3d12VkExecutor {
             base_array_layer: bl,
             layer_count: lc,
         };
-        let cv = VkClearColorValue { float32: color };
+        let cv = clear_color_value_for_vk_format(vk_format, color);
         unsafe {
             (self.vk_dev.device_fns().cmd_clear_color_image)(
                 vk_cmd,
@@ -2265,9 +2269,20 @@ impl D3d12VkExecutor {
                         } else {
                             (*array_size).min(avail).max(1)
                         };
-                        (img.image, base, mw, mh, is_3d, max_layers, bl, lc)
+                        (
+                            img.image,
+                            img.vk_format,
+                            base,
+                            mw,
+                            mh,
+                            is_3d,
+                            max_layers,
+                            bl,
+                            lc,
+                        )
                     });
-                    if let Some((_img_handle, base, mw, mh, is_3d, max_layers, bl, lc)) = clear_dims
+                    if let Some((_img_handle, vk_format, base, mw, mh, is_3d, max_layers, bl, lc)) =
+                        clear_dims
                     {
                         pending_discards.retain(|&(rid, m, first_l, cnt)| {
                             rid != *resource_id
@@ -2349,7 +2364,7 @@ impl D3d12VkExecutor {
                                     load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
                                     store_op: VK_ATTACHMENT_STORE_OP_STORE,
                                     clear_value: VkClearValue {
-                                        color: VkClearColorValue { float32: *color },
+                                        color: clear_color_value_for_vk_format(vk_format, *color),
                                     },
                                 };
                                 let ri = VkRenderingInfo {
@@ -2371,7 +2386,7 @@ impl D3d12VkExecutor {
                                     aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                                     color_attachment: 0,
                                     clear_value: VkClearValue {
-                                        color: VkClearColorValue { float32: *color },
+                                        color: clear_color_value_for_vk_format(vk_format, *color),
                                     },
                                 };
                                 unsafe {
@@ -2449,7 +2464,9 @@ impl D3d12VkExecutor {
                                         load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
                                         store_op: VK_ATTACHMENT_STORE_OP_STORE,
                                         clear_value: VkClearValue {
-                                            color: VkClearColorValue { float32: *color },
+                                            color: clear_color_value_for_vk_format(
+                                                vk_format, *color,
+                                            ),
                                         },
                                     };
                                     let ri = VkRenderingInfo {
@@ -2535,7 +2552,9 @@ impl D3d12VkExecutor {
                                         load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
                                         store_op: VK_ATTACHMENT_STORE_OP_STORE,
                                         clear_value: VkClearValue {
-                                            color: VkClearColorValue { float32: *color },
+                                            color: clear_color_value_for_vk_format(
+                                                vk_format, *color,
+                                            ),
                                         },
                                     };
                                     let ri = VkRenderingInfo {
@@ -2557,7 +2576,9 @@ impl D3d12VkExecutor {
                                         aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
                                         color_attachment: 0,
                                         clear_value: VkClearValue {
-                                            color: VkClearColorValue { float32: *color },
+                                            color: clear_color_value_for_vk_format(
+                                                vk_format, *color,
+                                            ),
                                         },
                                     };
                                     unsafe {
@@ -4833,7 +4854,7 @@ impl D3d12VkExecutor {
                             load_op,
                             store_op: VK_ATTACHMENT_STORE_OP_STORE,
                             clear_value: VkClearValue {
-                                color: VkClearColorValue { float32: clear_col },
+                                color: clear_color_value_for_vk_format(fmt, clear_col),
                             },
                         });
                     }
@@ -6005,7 +6026,7 @@ impl D3d12VkExecutor {
                 load_op,
                 store_op: VK_ATTACHMENT_STORE_OP_STORE,
                 clear_value: VkClearValue {
-                    color: VkClearColorValue { float32: clear_col },
+                    color: clear_color_value_for_vk_format(fmt, clear_col),
                 },
             });
         }

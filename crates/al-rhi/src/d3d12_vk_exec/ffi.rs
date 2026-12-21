@@ -946,23 +946,95 @@ pub(super) const fn vk_format_has_stencil(vk_format: u32) -> bool {
     matches!(vk_format, 127..=130)
 }
 
+/// Returns `true` for unsigned integer color Vulkan formats.
+pub(super) const fn vk_format_is_uint(vk_format: u32) -> bool {
+    matches!(
+        vk_format,
+        13 // R8_UINT
+            | 20 // R8G8_UINT
+            | 41 // R8G8B8A8_UINT
+            | 68 // A2B10G10R10_UINT_PACK32
+            | 74 // R16_UINT
+            | 81 // R16G16_UINT
+            | 95 // R16G16B16A16_UINT
+            | 98 // R32_UINT
+            | 101 // R32G32_UINT
+            | 104 // R32G32B32_UINT
+            | 107 // R32G32B32A32_UINT
+    )
+}
+
+/// Returns `true` for signed integer color Vulkan formats.
+pub(super) const fn vk_format_is_sint(vk_format: u32) -> bool {
+    matches!(
+        vk_format,
+        14 // R8_SINT
+            | 21 // R8G8_SINT
+            | 42 // R8G8B8A8_SINT
+            | 69 // A2B10G10R10_SINT_PACK32
+            | 75 // R16_SINT
+            | 82 // R16G16_SINT
+            | 96 // R16G16B16A16_SINT
+            | 99 // R32_SINT
+            | 102 // R32G32_SINT
+            | 105 // R32G32B32_SINT
+            | 108 // R32G32B32A32_SINT
+    )
+}
+
 /// Returns `true` for integer color Vulkan formats that do not support color blending
 /// (`VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT` is absent in Vulkan core).
 pub(super) const fn vk_format_is_integer(vk_format: u32) -> bool {
-    matches!(
-        vk_format,
-        13 | 14 // R8_UINT, R8_SINT
-            | 20 | 21 // R8G8_UINT, R8G8_SINT
-            | 41 | 42 // R8G8B8A8_UINT, R8G8B8A8_SINT
-            | 68 | 69 // A2B10G10R10_UINT_PACK32, A2B10G10R10_SINT_PACK32
-            | 74 | 75 // R16_UINT, R16_SINT
-            | 81 | 82 // R16G16_UINT, R16G16_SINT
-            | 95 | 96 // R16G16B16A16_UINT, R16G16B16A16_SINT
-            | 98 | 99 // R32_UINT, R32_SINT
-            | 101 | 102 // R32G32_UINT, R32G32_SINT
-            | 104 | 105 // R32G32B32_UINT, R32G32B32_SINT
-            | 107 | 108 // R32G32B32A32_UINT, R32G32B32A32_SINT
-    )
+    vk_format_is_uint(vk_format) || vk_format_is_sint(vk_format)
+}
+
+/// Converts a D3D12 `ClearRenderTargetView` RGBA float array into a `VkClearColorValue`
+/// matching the target Vulkan attachment format (`uint32`, `int32`, or `float32`).
+pub(super) fn clear_color_value_for_vk_format(
+    vk_format: u32,
+    color: [f32; 4],
+) -> crate::vulkan::VkClearColorValue {
+    if vk_format_is_uint(vk_format) {
+        let to_u = |v: f32| -> u32 {
+            if !v.is_finite() || v <= 0.0 {
+                0
+            } else if v >= u32::MAX as f32 {
+                u32::MAX
+            } else {
+                v as u32
+            }
+        };
+        crate::vulkan::VkClearColorValue {
+            uint32: [
+                to_u(color[0]),
+                to_u(color[1]),
+                to_u(color[2]),
+                to_u(color[3]),
+            ],
+        }
+    } else if vk_format_is_sint(vk_format) {
+        let to_i = |v: f32| -> i32 {
+            if !v.is_finite() {
+                0
+            } else if v <= i32::MIN as f32 {
+                i32::MIN
+            } else if v >= i32::MAX as f32 {
+                i32::MAX
+            } else {
+                v as i32
+            }
+        };
+        crate::vulkan::VkClearColorValue {
+            int32: [
+                to_i(color[0]),
+                to_i(color[1]),
+                to_i(color[2]),
+                to_i(color[3]),
+            ],
+        }
+    } else {
+        crate::vulkan::VkClearColorValue { float32: color }
+    }
 }
 
 pub(super) const fn d3d12_stencil_op_to_vk(op: u32) -> u32 {

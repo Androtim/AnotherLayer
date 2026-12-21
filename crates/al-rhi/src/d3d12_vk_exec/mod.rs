@@ -981,7 +981,7 @@ impl D3d12VkExecutor {
                         before,
                         after,
                     } => {
-                        if ((*before | *after) & 0x8) != 0 {
+                        if *resource_id != 0 && ((*before | *after) & 0x8) != 0 {
                             let newly_seen = uav_image_ids.insert(*resource_id);
                             if newly_seen
                                 || images

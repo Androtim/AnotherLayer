@@ -1150,6 +1150,27 @@ impl D3d12VkExecutor {
         let cur_qf = self.resolve_queue_family(queue_kind);
         let (_, caps) = self.enhanced_barrier_queue_and_caps(queue_kind);
 
+        // D3D12 wildcard UAV barrier (pResource == NULL, encoded as resource_id == 0).
+        if resource_id == 0 && (before & 0x0000_0008) != 0 && (after & 0x0000_0008) != 0 {
+            let (src_stage, mut src_access) =
+                d3d12_legacy_state_stage_access2(before, queue_kind, false, false, caps);
+            let (dst_stage, dst_access) =
+                d3d12_legacy_state_stage_access2(after, queue_kind, false, false, caps);
+            // Force SHADER_WRITE_BIT in src_access so coalesce() never drops a wildcard UAV barrier.
+            src_access |= VkAccessFlags2::SHADER_WRITE_BIT;
+            batch
+                .memory_barriers
+                .push(crate::enhanced_barriers::VkMemoryBarrier2 {
+                    s_type: crate::enhanced_barriers::VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    p_next: ptr::null(),
+                    src_stage_mask: src_stage,
+                    src_access_mask: src_access,
+                    dst_stage_mask: dst_stage,
+                    dst_access_mask: dst_access,
+                });
+            return;
+        }
+
         if let Some(img) = self.images.get_mut(&resource_id) {
             if after == 0 {
                 // D3D12_RESOURCE_STATE_COMMON / PRESENT: preserve current optimal image layout.
