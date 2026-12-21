@@ -28,6 +28,7 @@ use crate::d3d12_com::{
 };
 use al_core::{FlightRecorder, HleCallDisposition, HostCpuFeatures, ProvenanceMetadata, RunKind};
 use al_rhi::{
+    d3d12_vk_exec::{DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET},
     D3d12ExecBoundSlot, D3d12ExecCommand, D3d12ExecComputePsoSpec, D3d12ExecGraphicsPsoSpec,
     D3d12ExecInputElement, D3d12ExecRenderTarget, D3d12ExecResolvedBinding, D3d12ExecResourceKind,
     D3d12ExecResourceSpec, D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, GraphicsDevice,
@@ -218,6 +219,24 @@ pub const IID_ID3D11_PIXEL_SHADER: Guid = Guid::new(
     0x51dc,
     0x4f33,
     [0x93, 0xd4, 0xdb, 0x7c, 0x91, 0x25, 0xae, 0x8c],
+);
+pub const IID_ID3D11_GEOMETRY_SHADER: Guid = Guid::new(
+    0x3832_5b96,
+    0xeffb,
+    0x4022,
+    [0xba, 0x02, 0x2e, 0x79, 0x5b, 0x70, 0x27, 0x5c],
+);
+pub const IID_ID3D11_HULL_SHADER: Guid = Guid::new(
+    0x8e5c_6061,
+    0x628a,
+    0x4c8e,
+    [0x82, 0x64, 0xbb, 0xe4, 0x5c, 0xb3, 0xd5, 0xdd],
+);
+pub const IID_ID3D11_DOMAIN_SHADER: Guid = Guid::new(
+    0xf582_c508,
+    0x0f36,
+    0x490c,
+    [0x99, 0x77, 0x31, 0xee, 0xce, 0x26, 0x8c, 0xfa],
 );
 pub const IID_ID3D11_COMPUTE_SHADER: Guid = Guid::new(
     0x4f5b_196e,
@@ -966,10 +985,13 @@ struct D3d11InputLayoutEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct GfxPsoCacheKey {
     vs_id: u64,
+    hs_id: u64,
+    ds_id: u64,
+    gs_id: u64,
     ps_id: u64,
     layout_id: u64,
     blend_id: u64,
-    ds_id: u64,
+    ds_id_state: u64,
     rs_id: u64,
     num_rts: u32,
     rtv_formats: [u32; 8],
@@ -1016,15 +1038,27 @@ struct ImmediateContextState {
     index_buffer: Option<(u64, u32, u32)>, // (res_id, format, offset)
     topology: u32,
     vs_id: Option<u64>,
+    hs_id: Option<u64>,
+    ds_id: Option<u64>,
+    gs_id: Option<u64>,
     ps_id: Option<u64>,
     cs_id: Option<u64>,
     vs_cbvs: [Option<BoundBufferSlot>; 14],
+    hs_cbvs: [Option<BoundBufferSlot>; 14],
+    ds_cbvs: [Option<BoundBufferSlot>; 14],
+    gs_cbvs: [Option<BoundBufferSlot>; 14],
     ps_cbvs: [Option<BoundBufferSlot>; 14],
     cs_cbvs: [Option<BoundBufferSlot>; 14],
     vs_srvs: [Option<u64>; 128],
+    hs_srvs: [Option<u64>; 128],
+    ds_srvs: [Option<u64>; 128],
+    gs_srvs: [Option<u64>; 128],
     ps_srvs: [Option<u64>; 128],
     cs_srvs: [Option<u64>; 128],
     vs_samplers: [Option<u64>; 16],
+    hs_samplers: [Option<u64>; 16],
+    ds_samplers: [Option<u64>; 16],
+    gs_samplers: [Option<u64>; 16],
     ps_samplers: [Option<u64>; 16],
     cs_samplers: [Option<u64>; 16],
     cs_uavs: [Option<u64>; 64],
@@ -1049,15 +1083,27 @@ impl Default for ImmediateContextState {
             index_buffer: None,
             topology: 4,
             vs_id: None,
+            hs_id: None,
+            ds_id: None,
+            gs_id: None,
             ps_id: None,
             cs_id: None,
             vs_cbvs: [None; 14],
+            hs_cbvs: [None; 14],
+            ds_cbvs: [None; 14],
+            gs_cbvs: [None; 14],
             ps_cbvs: [None; 14],
             cs_cbvs: [None; 14],
             vs_srvs: [None; 128],
+            hs_srvs: [None; 128],
+            ds_srvs: [None; 128],
+            gs_srvs: [None; 128],
             ps_srvs: [None; 128],
             cs_srvs: [None; 128],
             vs_samplers: [None; 16],
+            hs_samplers: [None; 16],
+            ds_samplers: [None; 16],
+            gs_samplers: [None; 16],
             ps_samplers: [None; 16],
             cs_samplers: [None; 16],
             cs_uavs: [None; 64],
@@ -1079,6 +1125,7 @@ struct PendingBatch {
     commands: Vec<D3d12ExecCommand>,
     referenced_res_ids: BTreeSet<u64>,
     pending_gfx_psos: BTreeMap<u64, D3d12ExecGraphicsPsoSpec>,
+    pending_gfx_pso_tess: BTreeMap<u64, (Vec<u32>, Vec<u32>, u32)>,
     pending_cmp_psos: BTreeMap<u64, D3d12ExecComputePsoSpec>,
     scratch_uploads: Vec<(u64, Vec<u8>, u64)>, // (scratch_buf_id, data, scratch_size)
     scratch_textures: Vec<D3d12ExecResourceSpec>, // temporary GPU textures (e.g. GenerateMips)
@@ -1120,6 +1167,9 @@ struct D3d11Inner {
     resources: BTreeMap<u64, D3d11ResourceEntry>,
     views: BTreeMap<u64, D3d11ViewEntry>,
     vs_shaders: BTreeMap<u64, D3d11ShaderEntry>,
+    hs_shaders: BTreeMap<u64, D3d11ShaderEntry>,
+    ds_shaders: BTreeMap<u64, D3d11ShaderEntry>,
+    gs_shaders: BTreeMap<u64, D3d11ShaderEntry>,
     ps_shaders: BTreeMap<u64, D3d11ShaderEntry>,
     cs_shaders: BTreeMap<u64, D3d11ShaderEntry>,
     input_layouts: BTreeMap<u64, D3d11InputLayoutEntry>,
@@ -1176,6 +1226,9 @@ impl D3d11DeviceState {
                 resources: BTreeMap::new(),
                 views: BTreeMap::new(),
                 vs_shaders: BTreeMap::new(),
+                hs_shaders: BTreeMap::new(),
+                ds_shaders: BTreeMap::new(),
+                gs_shaders: BTreeMap::new(),
                 ps_shaders: BTreeMap::new(),
                 cs_shaders: BTreeMap::new(),
                 input_layouts: BTreeMap::new(),
@@ -1318,7 +1371,7 @@ impl D3d11DeviceState {
     /// Flushes all pending D3D11 immediate-context commands synchronously to `D3d12VkExecutor`.
     pub fn flush_immediate_context(&self) {
         self.flushes_executed.fetch_add(1, Ordering::Relaxed);
-        let (resources, uploads, gfx_psos, cmp_psos, commands, scratch_ids) = {
+        let (resources, uploads, gfx_psos, gfx_pso_tess, cmp_psos, commands, scratch_ids) = {
             let mut inner = self
                 .inner
                 .lock()
@@ -1377,6 +1430,9 @@ impl D3d11DeviceState {
             let gfx_psos: Vec<_> = std::mem::take(&mut inner.pending.pending_gfx_psos)
                 .into_values()
                 .collect();
+            let gfx_pso_tess: Vec<_> = std::mem::take(&mut inner.pending.pending_gfx_pso_tess)
+                .into_iter()
+                .collect();
             let cmp_psos: Vec<_> = std::mem::take(&mut inner.pending.pending_cmp_psos)
                 .into_values()
                 .collect();
@@ -1384,6 +1440,7 @@ impl D3d11DeviceState {
                 resources,
                 direct_uploads,
                 gfx_psos,
+                gfx_pso_tess,
                 cmp_psos,
                 upload_cmds,
                 scratch_ids,
@@ -1392,6 +1449,10 @@ impl D3d11DeviceState {
 
         if !self.bridge.vk_device_available() {
             return;
+        }
+        for (pso_id, (hs_spv, ds_spv, patch_cp)) in gfx_pso_tess {
+            self.bridge
+                .set_d3d11_graphics_pso_tessellation(pso_id, hs_spv, ds_spv, patch_cp);
         }
         let upload_refs: Vec<(u64, &[u8])> = uploads
             .iter()
@@ -1739,6 +1800,18 @@ enum D3d11Payload {
         state: Arc<D3d11DeviceState>,
         id: u64,
     },
+    HullShader {
+        state: Arc<D3d11DeviceState>,
+        id: u64,
+    },
+    DomainShader {
+        state: Arc<D3d11DeviceState>,
+        id: u64,
+    },
+    GeometryShader {
+        state: Arc<D3d11DeviceState>,
+        id: u64,
+    },
     PixelShader {
         state: Arc<D3d11DeviceState>,
         id: u64,
@@ -1791,6 +1864,9 @@ impl D3d11Payload {
             | Self::Dsv { state, .. }
             | Self::Uav { state, .. }
             | Self::VertexShader { state, .. }
+            | Self::HullShader { state, .. }
+            | Self::DomainShader { state, .. }
+            | Self::GeometryShader { state, .. }
             | Self::PixelShader { state, .. }
             | Self::ComputeShader { state, .. }
             | Self::InputLayout { state, .. }
@@ -1819,6 +1895,9 @@ impl D3d11Payload {
             | Self::Dsv { id, .. }
             | Self::Uav { id, .. }
             | Self::VertexShader { id, .. }
+            | Self::HullShader { id, .. }
+            | Self::DomainShader { id, .. }
+            | Self::GeometryShader { id, .. }
             | Self::PixelShader { id, .. }
             | Self::ComputeShader { id, .. }
             | Self::InputLayout { id, .. }
@@ -1952,6 +2031,15 @@ fn supports_iid(payload: &D3d11Payload, iid: &Guid) -> bool {
         }
         D3d11Payload::VertexShader { .. } => {
             *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_VERTEX_SHADER
+        }
+        D3d11Payload::HullShader { .. } => {
+            *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_HULL_SHADER
+        }
+        D3d11Payload::DomainShader { .. } => {
+            *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_DOMAIN_SHADER
+        }
+        D3d11Payload::GeometryShader { .. } => {
+            *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_GEOMETRY_SHADER
         }
         D3d11Payload::PixelShader { .. } => {
             *iid == IID_ID3D11_DEVICE_CHILD || *iid == IID_ID3D11_PIXEL_SHADER
@@ -3436,7 +3524,7 @@ unsafe fn compile_stage_shader(
     p_bytecode: *const c_void,
     bytecode_len: usize,
     tag: &str,
-    shift_ps: bool,
+    binding_offset: u32,
 ) -> Result<(u64, D3d11ShaderEntry), i32> {
     if !is_valid_ptr(p_bytecode) || bytecode_len < 4 {
         return Err(E_INVALIDARG);
@@ -3454,10 +3542,9 @@ unsafe fn compile_stage_shader(
             }
             E_INVALIDARG
         })?;
-    let offset = if shift_ps { PS_SPIRV_BINDING_OFFSET } else { 0 };
-    let shifted_ps_words = if shift_ps {
+    let shifted_ps_words = if binding_offset != 0 {
         let mut words = compiled.spirv.words.clone();
-        al_shader::shift_spirv_bindings(&mut words, PS_SPIRV_BINDING_OFFSET);
+        al_shader::shift_spirv_bindings(&mut words, binding_offset);
         Some(Arc::new(words))
     } else {
         None
@@ -3469,7 +3556,7 @@ unsafe fn compile_stage_shader(
             kind: binding_kind_code(b.kind),
             register: b.register,
             space: b.space,
-            spirv_binding: b.spirv_binding.saturating_add(offset),
+            spirv_binding: b.spirv_binding.saturating_add(binding_offset),
         })
         .collect();
     Ok((
@@ -3478,7 +3565,7 @@ unsafe fn compile_stage_shader(
             compiled: Arc::new(compiled),
             shifted_ps_words,
             shifted_ps_dual_src_words: None,
-            raw_bytecode: if shift_ps {
+            raw_bytecode: if binding_offset == PS_SPIRV_BINDING_OFFSET {
                 Some(Arc::from(bytes))
             } else {
                 None
@@ -3502,7 +3589,7 @@ unsafe fn dev_create_vs_impl(
         return E_INVALIDARG;
     };
     let s = Arc::clone(obj.payload.state());
-    let (id, entry) = match compile_stage_shader(&s, p_bytecode, bytecode_len, "vs", false) {
+    let (id, entry) = match compile_stage_shader(&s, p_bytecode, bytecode_len, "vs", 0) {
         Ok(v) => v,
         Err(hr) => return hr,
     };
@@ -3514,6 +3601,99 @@ unsafe fn dev_create_vs_impl(
     s.record_call("ID3D11Device::CreateVertexShader");
     if is_valid_mut_ptr(pp_vs) {
         *pp_vs = alloc_obj(D3d11Payload::VertexShader { state: s, id }).cast();
+    }
+    S_OK
+}
+
+unsafe fn dev_create_gs_impl(
+    this: *mut D3d11ComObject,
+    p_bytecode: *const c_void,
+    bytecode_len: usize,
+    _p_linkage: *mut c_void,
+    pp_gs: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_gs) {
+        *pp_gs = ptr::null_mut();
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let s = Arc::clone(obj.payload.state());
+    let (id, entry) =
+        match compile_stage_shader(&s, p_bytecode, bytecode_len, "gs", GS_SPIRV_BINDING_OFFSET) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+    s.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .gs_shaders
+        .insert(id, entry);
+    s.record_call("ID3D11Device::CreateGeometryShader");
+    if is_valid_mut_ptr(pp_gs) {
+        *pp_gs = alloc_obj(D3d11Payload::GeometryShader { state: s, id }).cast();
+    }
+    S_OK
+}
+
+unsafe fn dev_create_hs_impl(
+    this: *mut D3d11ComObject,
+    p_bytecode: *const c_void,
+    bytecode_len: usize,
+    _p_linkage: *mut c_void,
+    pp_hs: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_hs) {
+        *pp_hs = ptr::null_mut();
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let s = Arc::clone(obj.payload.state());
+    let (id, entry) =
+        match compile_stage_shader(&s, p_bytecode, bytecode_len, "hs", HS_SPIRV_BINDING_OFFSET) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+    s.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .hs_shaders
+        .insert(id, entry);
+    s.record_call("ID3D11Device::CreateHullShader");
+    if is_valid_mut_ptr(pp_hs) {
+        *pp_hs = alloc_obj(D3d11Payload::HullShader { state: s, id }).cast();
+    }
+    S_OK
+}
+
+unsafe fn dev_create_domain_shader_impl(
+    this: *mut D3d11ComObject,
+    p_bytecode: *const c_void,
+    bytecode_len: usize,
+    _p_linkage: *mut c_void,
+    pp_ds: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(pp_ds) {
+        *pp_ds = ptr::null_mut();
+    }
+    let Some(obj) = valid_obj(this) else {
+        return E_INVALIDARG;
+    };
+    let s = Arc::clone(obj.payload.state());
+    let (id, entry) =
+        match compile_stage_shader(&s, p_bytecode, bytecode_len, "ds", DS_SPIRV_BINDING_OFFSET) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+    s.inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ds_shaders
+        .insert(id, entry);
+    s.record_call("ID3D11Device::CreateDomainShader");
+    if is_valid_mut_ptr(pp_ds) {
+        *pp_ds = alloc_obj(D3d11Payload::DomainShader { state: s, id }).cast();
     }
     S_OK
 }
@@ -3532,10 +3712,11 @@ unsafe fn dev_create_ps_impl(
         return E_INVALIDARG;
     };
     let s = Arc::clone(obj.payload.state());
-    let (id, entry) = match compile_stage_shader(&s, p_bytecode, bytecode_len, "ps", true) {
-        Ok(v) => v,
-        Err(hr) => return hr,
-    };
+    let (id, entry) =
+        match compile_stage_shader(&s, p_bytecode, bytecode_len, "ps", PS_SPIRV_BINDING_OFFSET) {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
     s.inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3562,7 +3743,7 @@ unsafe fn dev_create_cs_impl(
         return E_INVALIDARG;
     };
     let s = Arc::clone(obj.payload.state());
-    let (id, entry) = match compile_stage_shader(&s, p_bytecode, bytecode_len, "cs", false) {
+    let (id, entry) = match compile_stage_shader(&s, p_bytecode, bytecode_len, "cs", 0) {
         Ok(v) => v,
         Err(hr) => return hr,
     };
@@ -4311,10 +4492,13 @@ fn ensure_gfx_pso_and_emit_draw(
     let Some(vs_id) = ctx.vs_id else {
         return;
     };
+    let hs_id = ctx.hs_id.unwrap_or(0);
+    let ds_id = ctx.ds_id.unwrap_or(0);
+    let gs_id = ctx.gs_id.unwrap_or(0);
     let ps_id = ctx.ps_id.unwrap_or(0);
     let layout_id = ctx.input_layout_id.unwrap_or(0);
     let blend_id = ctx.blend_state_id.unwrap_or(0);
-    let ds_id = ctx.ds_state_id.unwrap_or(0);
+    let ds_state_id = ctx.ds_state_id.unwrap_or(0);
     let rs_id = ctx.rs_state_id.unwrap_or(0);
 
     let mut rtv_formats = [0u32; 8];
@@ -4382,10 +4566,13 @@ fn ensure_gfx_pso_and_emit_draw(
 
     let key = GfxPsoCacheKey {
         vs_id,
+        hs_id,
+        ds_id,
+        gs_id,
         ps_id,
         layout_id,
         blend_id,
-        ds_id,
+        ds_id_state: ds_state_id,
         rs_id,
         num_rts,
         rtv_formats,
@@ -4399,12 +4586,36 @@ fn ensure_gfx_pso_and_emit_draw(
         let Some(vs_entry) = inner.vs_shaders.get(&vs_id).cloned() else {
             return;
         };
+        let hs_entry = if hs_id != 0 {
+            inner.hs_shaders.get(&hs_id).cloned()
+        } else {
+            None
+        };
+        let ds_entry = if ds_id != 0 {
+            inner.ds_shaders.get(&ds_id).cloned()
+        } else {
+            None
+        };
+        let gs_entry = if gs_id != 0 {
+            inner.gs_shaders.get(&gs_id).cloned()
+        } else {
+            None
+        };
         let ps_entry = if ps_id != 0 {
             inner.ps_shaders.get(&ps_id).cloned()
         } else {
             None
         };
         let mut combined_bindings = vs_entry.bindings.clone();
+        if let Some(ref hs) = hs_entry {
+            combined_bindings.extend(hs.bindings.iter().copied());
+        }
+        if let Some(ref ds) = ds_entry {
+            combined_bindings.extend(ds.bindings.iter().copied());
+        }
+        if let Some(ref gs) = gs_entry {
+            combined_bindings.extend(gs.bindings.iter().copied());
+        }
         if let Some(ref ps) = ps_entry {
             combined_bindings.extend(ps.bindings.iter().copied());
         }
@@ -4426,7 +4637,7 @@ fn ensure_gfx_pso_and_emit_draw(
         let bl = inner.blends.get(&blend_id).copied().unwrap_or_default();
         let ds = inner
             .depth_stencils
-            .get(&ds_id)
+            .get(&ds_state_id)
             .copied()
             .unwrap_or_default();
 
@@ -4494,11 +4705,19 @@ fn ensure_gfx_pso_and_emit_draw(
             None
         };
 
+        let gs_spirv = gs_entry
+            .as_ref()
+            .and_then(|g| g.shifted_ps_words.as_ref().map(|w| (**w).clone()));
+        let tess_pair = hs_entry.as_ref().zip(ds_entry.as_ref()).and_then(|(h, d)| {
+            let hs_words = h.shifted_ps_words.as_ref().map(|w| (**w).clone())?;
+            let ds_words = d.shifted_ps_words.as_ref().map(|w| (**w).clone())?;
+            Some((hs_words, ds_words, 0u32))
+        });
         let new_id = state.alloc_id();
         let spec = D3d12ExecGraphicsPsoSpec {
             id: new_id,
             vs_spirv: vs_entry.compiled.spirv.words.clone(),
-            gs_spirv: None,
+            gs_spirv,
             as_spirv: None,
             ms_spirv: None,
             ps_spirv,
@@ -4546,12 +4765,30 @@ fn ensure_gfx_pso_and_emit_draw(
         };
         pso_cache.insert(key, new_id);
         pending.pending_gfx_psos.insert(new_id, spec);
+        if let Some(tp) = tess_pair {
+            pending.pending_gfx_pso_tess.insert(new_id, tp);
+        }
         new_id
     };
 
     let vs_bindings = inner
         .vs_shaders
         .get(&vs_id)
+        .map(|s| s.bindings.clone())
+        .unwrap_or_default();
+    let hs_bindings = inner
+        .hs_shaders
+        .get(&hs_id)
+        .map(|s| s.bindings.clone())
+        .unwrap_or_default();
+    let ds_bindings = inner
+        .ds_shaders
+        .get(&ds_id)
+        .map(|s| s.bindings.clone())
+        .unwrap_or_default();
+    let gs_bindings = inner
+        .gs_shaders
+        .get(&gs_id)
         .map(|s| s.bindings.clone())
         .unwrap_or_default();
     let ps_bindings = inner
@@ -4577,6 +4814,63 @@ fn ensure_gfx_pso_and_emit_draw(
         None,
         &mut bound_slots,
     );
+    if !hs_bindings.is_empty() {
+        let hs_cbvs = ctx.hs_cbvs;
+        let hs_srvs = ctx.hs_srvs;
+        let hs_samps = ctx.hs_samplers;
+        collect_bound_slots_for_stage(
+            &mut inner.resources,
+            &inner.views,
+            &inner.samplers,
+            pending,
+            dirty_gpu.as_deref_mut(),
+            &hs_bindings,
+            1,
+            &hs_cbvs,
+            &hs_srvs,
+            &hs_samps,
+            None,
+            &mut bound_slots,
+        );
+    }
+    if !ds_bindings.is_empty() {
+        let ds_cbvs = ctx.ds_cbvs;
+        let ds_srvs = ctx.ds_srvs;
+        let ds_samps = ctx.ds_samplers;
+        collect_bound_slots_for_stage(
+            &mut inner.resources,
+            &inner.views,
+            &inner.samplers,
+            pending,
+            dirty_gpu.as_deref_mut(),
+            &ds_bindings,
+            1,
+            &ds_cbvs,
+            &ds_srvs,
+            &ds_samps,
+            None,
+            &mut bound_slots,
+        );
+    }
+    if !gs_bindings.is_empty() {
+        let gs_cbvs = ctx.gs_cbvs;
+        let gs_srvs = ctx.gs_srvs;
+        let gs_samps = ctx.gs_samplers;
+        collect_bound_slots_for_stage(
+            &mut inner.resources,
+            &inner.views,
+            &inner.samplers,
+            pending,
+            dirty_gpu.as_deref_mut(),
+            &gs_bindings,
+            1,
+            &gs_cbvs,
+            &gs_srvs,
+            &gs_samps,
+            None,
+            &mut bound_slots,
+        );
+    }
     let ps_cbvs = ctx.ps_cbvs;
     let ps_srvs = ctx.ps_srvs;
     let ps_samps = ctx.ps_samplers;
@@ -5020,6 +5314,48 @@ unsafe fn ctx_vs_set_shader_impl(
     });
 }
 
+unsafe fn ctx_hs_set_shader_impl(
+    this: *mut D3d11ComObject,
+    p_hs: *mut D3d11ComObject,
+    _pp_inst: *const *mut c_void,
+    _num_inst: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    with_ctx_state_mut(obj, |ctx| {
+        ctx.hs_id = valid_obj(p_hs).map(|v| v.payload.object_id());
+    });
+}
+
+unsafe fn ctx_ds_set_shader_impl(
+    this: *mut D3d11ComObject,
+    p_ds: *mut D3d11ComObject,
+    _pp_inst: *const *mut c_void,
+    _num_inst: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    with_ctx_state_mut(obj, |ctx| {
+        ctx.ds_id = valid_obj(p_ds).map(|v| v.payload.object_id());
+    });
+}
+
+unsafe fn ctx_gs_set_shader_impl(
+    this: *mut D3d11ComObject,
+    p_gs: *mut D3d11ComObject,
+    _pp_inst: *const *mut c_void,
+    _num_inst: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    with_ctx_state_mut(obj, |ctx| {
+        ctx.gs_id = valid_obj(p_gs).map(|v| v.payload.object_id());
+    });
+}
+
 unsafe fn ctx_ps_set_shader_impl(
     this: *mut D3d11ComObject,
     p_ps: *mut D3d11ComObject,
@@ -5098,6 +5434,157 @@ unsafe fn set_obj_slots<const N: usize>(
         } else {
             None
         };
+    }
+}
+
+unsafe fn ctx_hs_set_cbvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.hs_cbvs, s, n, pp, ptr::null(), ptr::null());
+        });
+    }
+}
+unsafe fn ctx_ds_set_cbvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.ds_cbvs, s, n, pp, ptr::null(), ptr::null());
+        });
+    }
+}
+unsafe fn ctx_gs_set_cbvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.gs_cbvs, s, n, pp, ptr::null(), ptr::null());
+        });
+    }
+}
+unsafe fn ctx_hs_set_cbvs1_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+    pf: *const u32,
+    pn: *const u32,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.hs_cbvs, s, n, pp, pf, pn);
+        });
+    }
+}
+unsafe fn ctx_ds_set_cbvs1_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+    pf: *const u32,
+    pn: *const u32,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.ds_cbvs, s, n, pp, pf, pn);
+        });
+    }
+}
+unsafe fn ctx_gs_set_cbvs1_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+    pf: *const u32,
+    pn: *const u32,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_cbv_slots(&mut ctx.gs_cbvs, s, n, pp, pf, pn);
+        });
+    }
+}
+unsafe fn ctx_hs_set_srvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.hs_srvs, s, n, pp);
+        });
+    }
+}
+unsafe fn ctx_ds_set_srvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.ds_srvs, s, n, pp);
+        });
+    }
+}
+unsafe fn ctx_gs_set_srvs_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.gs_srvs, s, n, pp);
+        });
+    }
+}
+unsafe fn ctx_hs_set_samps_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.hs_samplers, s, n, pp);
+        });
+    }
+}
+unsafe fn ctx_ds_set_samps_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.ds_samplers, s, n, pp);
+        });
+    }
+}
+unsafe fn ctx_gs_set_samps_impl(
+    this: *mut D3d11ComObject,
+    s: u32,
+    n: u32,
+    pp: *const *mut D3d11ComObject,
+) {
+    if let Some(o) = valid_obj(this) {
+        with_ctx_state_mut(o, |ctx| {
+            set_obj_slots(&mut ctx.gs_samplers, s, n, pp);
+        });
     }
 }
 
@@ -6428,13 +6915,9 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
     let (pso_id, srv_binding_idx, samp_binding_idx) = if let Some(&cached) = gen_cache.get(&fmt) {
         cached
     } else {
-        let Ok((_, vs_entry)) = compile_stage_shader(
-            s,
-            vs_dxbc.as_ptr().cast(),
-            vs_dxbc.len(),
-            "genmips_vs",
-            false,
-        ) else {
+        let Ok((_, vs_entry)) =
+            compile_stage_shader(s, vs_dxbc.as_ptr().cast(), vs_dxbc.len(), "genmips_vs", 0)
+        else {
             return;
         };
         let Ok((_, ps_entry)) = compile_stage_shader(
@@ -6442,7 +6925,7 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
             ps_dxbc.as_ptr().cast(),
             ps_dxbc.len(),
             "genmips_ps",
-            true,
+            PS_SPIRV_BINDING_OFFSET,
         ) else {
             return;
         };
@@ -6726,6 +7209,13 @@ unsafe fn ctx_execute_command_list_impl(
             .entry(*pid)
             .or_insert_with(|| spec.clone());
     }
+    for (pid, tp) in &cl.pending.pending_gfx_pso_tess {
+        inner
+            .pending
+            .pending_gfx_pso_tess
+            .entry(*pid)
+            .or_insert_with(|| tp.clone());
+    }
     for (pid, spec) in &cl.pending.pending_cmp_psos {
         inner
             .pending
@@ -6995,6 +7485,9 @@ d11p_abi_fn!(dv_rtv(this: *mut D3d11ComObject, r: *mut D3d11ComObject, d: *const
 d11p_abi_fn!(dv_dsv(this: *mut D3d11ComObject, r: *mut D3d11ComObject, d: *const D3d11DepthStencilViewDesc, pp: *mut *mut c_void) -> i32 => dev_create_dsv_impl);
 d11p_abi_fn!(dv_il(this: *mut D3d11ComObject, e: *const D3d11InputElementDesc, n: u32, b: *const c_void, l: usize, pp: *mut *mut c_void) -> i32 => dev_create_input_layout_impl);
 d11p_abi_fn!(dv_vs(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_vs_impl);
+d11p_abi_fn!(dv_gs(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_gs_impl);
+d11p_abi_fn!(dv_hs(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_hs_impl);
+d11p_abi_fn!(dv_doms(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_domain_shader_impl);
 d11p_abi_fn!(dv_ps(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_ps_impl);
 d11p_abi_fn!(dv_cs(this: *mut D3d11ComObject, b: *const c_void, l: usize, c: *mut c_void, pp: *mut *mut c_void) -> i32 => dev_create_cs_impl);
 d11p_abi_fn!(dv_bl(this: *mut D3d11ComObject, d: *const D3d11BlendDesc, pp: *mut *mut c_void) -> i32 => dev_create_blend_impl);
@@ -7150,8 +7643,23 @@ d11p_abi_fn!(cx_fin_cl(t: *mut D3d11ComObject, r: i32, pp: *mut *mut c_void) -> 
 d11p_abi_fn!(cx_copy_sub1(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, dx: u32, dy: u32, dz: u32, s: *mut D3d11ComObject, ss: u32, b: *const D3d11Box, cf: u32) => ctx_copy_subresource_region1_impl);
 d11p_abi_fn!(cx_upd1(t: *mut D3d11ComObject, d: *mut D3d11ComObject, ds: u32, b: *const D3d11Box, p: *const c_void, rp: u32, dp: u32, cf: u32) => ctx_update_subresource1_impl);
 d11p_abi_fn!(cx_vs_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_vs_set_cbvs1_impl);
+d11p_abi_fn!(cx_hs_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_hs_set_cbvs1_impl);
+d11p_abi_fn!(cx_ds_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_ds_set_cbvs1_impl);
+d11p_abi_fn!(cx_gs_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_gs_set_cbvs1_impl);
 d11p_abi_fn!(cx_ps_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_ps_set_cbvs1_impl);
 d11p_abi_fn!(cx_cs_cb1(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject, pf: *const u32, pn: *const u32) => ctx_cs_set_cbvs1_impl);
+d11p_abi_fn!(cx_hs_sh(t: *mut D3d11ComObject, p: *mut D3d11ComObject, ci: *const *mut c_void, n: u32) => ctx_hs_set_shader_impl);
+d11p_abi_fn!(cx_hs_cb(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_hs_set_cbvs_impl);
+d11p_abi_fn!(cx_hs_srv(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_hs_set_srvs_impl);
+d11p_abi_fn!(cx_hs_sm(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_hs_set_samps_impl);
+d11p_abi_fn!(cx_ds_sh(t: *mut D3d11ComObject, p: *mut D3d11ComObject, ci: *const *mut c_void, n: u32) => ctx_ds_set_shader_impl);
+d11p_abi_fn!(cx_ds_cb(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_ds_set_cbvs_impl);
+d11p_abi_fn!(cx_ds_srv(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_ds_set_srvs_impl);
+d11p_abi_fn!(cx_ds_sm(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_ds_set_samps_impl);
+d11p_abi_fn!(cx_gs_sh(t: *mut D3d11ComObject, p: *mut D3d11ComObject, ci: *const *mut c_void, n: u32) => ctx_gs_set_shader_impl);
+d11p_abi_fn!(cx_gs_cb(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_gs_set_cbvs_impl);
+d11p_abi_fn!(cx_gs_srv(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_gs_set_srvs_impl);
+d11p_abi_fn!(cx_gs_sm(t: *mut D3d11ComObject, s: u32, n: u32, pp: *const *mut D3d11ComObject) => ctx_gs_set_samps_impl);
 
 #[repr(transparent)]
 struct VTable<const N: usize>([*const c_void; N]);
@@ -7204,11 +7712,11 @@ static VTBL_DEVICE1: VTable<69> = {
     t[10] = dv_dsv as *const () as *const c_void;
     t[11] = dv_il as *const () as *const c_void;
     t[12] = dv_vs as *const () as *const c_void;
-    t[13] = s_ni(); // CreateGeometryShader
+    t[13] = dv_gs as *const () as *const c_void; // CreateGeometryShader
     t[14] = s_ni(); // CreateGeometryShaderWithStreamOutput
     t[15] = dv_ps as *const () as *const c_void;
-    t[16] = s_ni(); // CreateHullShader
-    t[17] = s_ni(); // CreateDomainShader
+    t[16] = dv_hs as *const () as *const c_void; // CreateHullShader
+    t[17] = dv_doms as *const () as *const c_void; // CreateDomainShader
     t[18] = dv_cs as *const () as *const c_void;
     t[19] = s_ni(); // CreateClassLinkage
     t[20] = dv_bl as *const () as *const c_void;
@@ -7315,12 +7823,16 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[19] = cx_ia_ib as *const () as *const c_void;
     t[20] = cx_dr_ii as *const () as *const c_void;
     t[21] = cx_dr_i as *const () as *const c_void;
+    t[22] = cx_gs_cb as *const () as *const c_void;
+    t[23] = cx_gs_sh as *const () as *const c_void;
     t[24] = cx_ia_top as *const () as *const c_void;
     t[25] = cx_vs_srv as *const () as *const c_void;
     t[26] = cx_vs_sm as *const () as *const c_void;
     t[27] = cx_beg as *const () as *const c_void;
     t[28] = cx_end as *const () as *const c_void;
     t[29] = cx_gdata as *const () as *const c_void;
+    t[31] = cx_gs_srv as *const () as *const c_void;
+    t[32] = cx_gs_sm as *const () as *const c_void;
     t[33] = cx_om_rt as *const () as *const c_void;
     t[35] = cx_om_bl as *const () as *const c_void;
     t[36] = cx_om_ds as *const () as *const c_void;
@@ -7336,6 +7848,14 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[54] = cx_gen_mips as *const () as *const c_void;
     t[57] = cx_resolve as *const () as *const c_void;
     t[58] = cx_exec_cl as *const () as *const c_void;
+    t[59] = cx_hs_srv as *const () as *const c_void;
+    t[60] = cx_hs_sh as *const () as *const c_void;
+    t[61] = cx_hs_sm as *const () as *const c_void;
+    t[62] = cx_hs_cb as *const () as *const c_void;
+    t[63] = cx_ds_srv as *const () as *const c_void;
+    t[64] = cx_ds_sh as *const () as *const c_void;
+    t[65] = cx_ds_sm as *const () as *const c_void;
+    t[66] = cx_ds_cb as *const () as *const c_void;
     t[67] = cx_cs_srv as *const () as *const c_void;
     t[68] = cx_cs_uav as *const () as *const c_void;
     t[69] = cx_cs_sh as *const () as *const c_void;
@@ -7350,6 +7870,9 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[115] = cx_copy_sub1 as *const () as *const c_void;
     t[116] = cx_upd1 as *const () as *const c_void;
     t[119] = cx_vs_cb1 as *const () as *const c_void;
+    t[120] = cx_hs_cb1 as *const () as *const c_void;
+    t[121] = cx_ds_cb1 as *const () as *const c_void;
+    t[122] = cx_gs_cb1 as *const () as *const c_void;
     t[123] = cx_ps_cb1 as *const () as *const c_void;
     t[124] = cx_cs_cb1 as *const () as *const c_void;
     VTable(t)
@@ -7576,6 +8099,9 @@ fn vtable_for(payload: &D3d11Payload) -> *const *const c_void {
         D3d11Payload::Dsv { .. } => VTBL_DSV.0.as_ptr(),
         D3d11Payload::Uav { .. } => VTBL_UAV.0.as_ptr(),
         D3d11Payload::VertexShader { .. }
+        | D3d11Payload::HullShader { .. }
+        | D3d11Payload::DomainShader { .. }
+        | D3d11Payload::GeometryShader { .. }
         | D3d11Payload::PixelShader { .. }
         | D3d11Payload::ComputeShader { .. }
         | D3d11Payload::InputLayout { .. } => VTBL_DEVICE_CHILD.0.as_ptr(),
@@ -8030,5 +8556,30 @@ mod dual_src_blend_tests {
             .expect("dual-source ps should lower cleanly")
             .expect("dual-source ps should emit Index decorations");
         assert_eq!(collect_index_decorations(&words), vec![0, 1]);
+    }
+
+    #[test]
+    fn entry470_hs_ds_gs_vtables_and_iids_wired() {
+        assert_ne!(VTBL_DEVICE1.0[13], s_ni()); // CreateGeometryShader
+        assert_ne!(VTBL_DEVICE1.0[16], s_ni()); // CreateHullShader
+        assert_ne!(VTBL_DEVICE1.0[17], s_ni()); // CreateDomainShader
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[22], s_vd()); // GSSetConstantBuffers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[23], s_vd()); // GSSetShader
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[31], s_vd()); // GSSetShaderResources
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[32], s_vd()); // GSSetSamplers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[59], s_vd()); // HSSetShaderResources
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[60], s_vd()); // HSSetShader
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[61], s_vd()); // HSSetSamplers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[62], s_vd()); // HSSetConstantBuffers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[63], s_vd()); // DSSetShaderResources
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[64], s_vd()); // DSSetShader
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[65], s_vd()); // DSSetSamplers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[66], s_vd()); // DSSetConstantBuffers
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[120], s_vd()); // HSSetConstantBuffers1
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[121], s_vd()); // DSSetConstantBuffers1
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[122], s_vd()); // GSSetConstantBuffers1
+        assert_ne!(IID_ID3D11_GEOMETRY_SHADER, IID_ID3D11_VERTEX_SHADER);
+        assert_ne!(IID_ID3D11_HULL_SHADER, IID_ID3D11_DOMAIN_SHADER);
+        assert_ne!(IID_ID3D11_HULL_SHADER, IID_ID3D11_GEOMETRY_SHADER);
     }
 }

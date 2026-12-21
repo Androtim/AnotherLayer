@@ -2615,6 +2615,28 @@ impl D3D12ComBridge {
         )
     }
 
+    /// Registers hull (TCS) and domain (TES) SPIR-V stages for a lowered D3D11 graphics PSO.
+    pub(crate) fn set_d3d11_graphics_pso_tessellation(
+        &self,
+        pso_id: u64,
+        hull_spirv: Vec<u32>,
+        domain_spirv: Vec<u32>,
+        patch_control_points: u32,
+    ) {
+        let mut vk_guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(exec) = vk_guard.as_mut() {
+            exec.0.set_graphics_pso_tessellation(
+                pso_id,
+                hull_spirv,
+                domain_spirv,
+                patch_control_points,
+            );
+        }
+    }
+
     /// Releases a temporary resource from the shared `D3d12VkExecutor`.
     pub(crate) fn destroy_exec_resource(&self, res_id: u64) {
         let mut vk_guard = self
