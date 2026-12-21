@@ -86,6 +86,26 @@ and 4 preserve more side and prefix information than modes 1 and 0. Mode 2
 marks dead characters in bit 31. These tables cover selected US, German
 and French mappings. They cannot reconstruct an arbitrary host keymap.
 
+[VkKeyScanExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw)
+looks up a character in the built-in US, German or French keyboard tables
+and returns the virtual key and required modifiers. It accepts both the
+short language ID and the full standard handle for these profiles.
+A NULL handle uses the calling guest thread's active layout. The lookup
+skips the numeric keypad and returns -1 for an unsupported layout or
+an unmapped character.
+
+[GetKeyboardLayoutNameW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayoutnamew)
+writes the active profile's KLID to nine writable UTF-16 units, including
+the terminator. The names are `00000409` (US), `00000407` (German) and
+`0000040C` (French). An unknown active layout returns zero with
+`ERROR_NOT_FOUND`. A NULL pointer or an address below `0x10000` returns
+zero with `ERROR_INVALID_PARAMETER` first. Both failures precede any
+buffer write. Both queries preserve layout selection and pending accents.
+
+In AnotherLayer, call `GetLastError` when `GetKeyboardLayoutNameW` returns
+zero. A successful name query and every `VkKeyScanExW` call, including
+failures, preserve the previous error code.
+
 [GetKeyNameTextW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeynametextw)
 uses the active layout to label letter keys A–Z. Scan 0x15 gives Z in
 German and Y in US. Scan 0x10 gives A in French and Q in US. The German
@@ -346,6 +366,7 @@ the system XKB libraries and layout data available.
 cargo test --lib -p al-rhi linux_keyboard_
 cargo test --lib -p al-rhi xcb_
 cargo test --lib -p al-hle keyboard_
+cargo test -p al-hle --test keyboard_layout_queries
 cargo test --lib -p al-runtime keyboard_
 ```
 

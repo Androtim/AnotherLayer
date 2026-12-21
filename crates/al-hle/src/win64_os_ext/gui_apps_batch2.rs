@@ -1174,19 +1174,11 @@ b2_abi_fn!(pub hle_getenv_s(
     0
 });
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw
 b2_abi_fn!(pub hle_vk_key_scan_ex_w(ch: u16, dwhkl: *mut c_void) -> i16 {
-    let _ = dwhkl;
-    let c = char::from_u32(u32::from(ch)).unwrap_or('\0');
-    if c.is_ascii_lowercase() {
-        return c.to_ascii_uppercase() as i16;
-    }
-    if c.is_ascii_uppercase() {
-        return (c as i16) | 0x0100;
-    }
-    if c.is_ascii_digit() || matches!(c, ' ' | '\r' | '\t' | '\x08') {
-        return c as i16;
-    }
-    -1
+    default_os_ext()
+        .godot_user32_final_a_m
+        .vk_key_scan_ex(ch, dwhkl as usize)
 });
 
 b2_abi_fn!(pub hle_expm1f(x: f32) -> f32 {

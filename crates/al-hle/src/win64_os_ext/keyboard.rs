@@ -139,6 +139,10 @@ pub(crate) fn symbol(vk: u32, state: &[u8; 256], layout: u16) -> Option<(char, b
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanw
 pub(super) fn vk_key_scan(ch: u16, layout: u16) -> i16 {
+    scan_character(ch, layout, false)
+}
+
+fn scan_character(ch: u16, layout: u16, skip_keypad: bool) -> i16 {
     let Some(target) = char::from_u32(u32::from(ch)) else {
         return -1;
     };
@@ -155,7 +159,9 @@ pub(super) fn vk_key_scan(ch: u16, layout: u16) -> i16 {
             keys[m] = 0x80;
         }
         for vk in 0x08u32..=0xFE {
-            if matches!(vk, 0x10..=0x12 | 0x14 | 0x90 | 0x91 | 0xA0..=0xA5) {
+            if matches!(vk, 0x10..=0x12 | 0x14 | 0x90 | 0x91 | 0xA0..=0xA5)
+                || (skip_keypad && matches!(vk, 0x60..=0x6F))
+            {
                 continue;
             }
             if let Some((c, false)) = symbol(vk, &keys, layout) {
@@ -195,6 +201,27 @@ fn compose(accent: char, c: char) -> Option<char> {
 }
 
 impl GodotUser32FinalAMState {
+    // Spec: https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-language-pack-default-values?view=windows-11
+    // The modeled standard profiles use their LANGID as the KLID.
+    pub(super) fn standard_layout(&self, hkl: usize) -> Option<u16> {
+        let hkl = if hkl == 0 {
+            self.active_layout(self.current_tid())
+        } else {
+            hkl
+        };
+        match hkl {
+            0x0409 | 0x0409_0409 => Some(0x0409),
+            0x0407 | 0x0407_0407 => Some(0x0407),
+            0x040C | 0x040C_040C => Some(0x040C),
+            _ => None,
+        }
+    }
+
+    pub(super) fn vk_key_scan_ex(&self, ch: u16, hkl: usize) -> i16 {
+        self.standard_layout(hkl)
+            .map_or(-1, |layout| scan_character(ch, layout, true))
+    }
+
     // Caller must supply the validated 256-byte state and cch_buff writable units.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn unicode(
