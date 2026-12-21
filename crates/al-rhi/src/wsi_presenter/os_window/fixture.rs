@@ -34,6 +34,12 @@ impl TestKeyboard {
         Self(state)
     }
 
+    pub fn disable_projection(&mut self) {
+        self.0.map.as_mut().unwrap().disable_projection();
+        self.0.pending.clear();
+        self.0.signal(KeyAction::Layout);
+    }
+
     pub fn send(&mut self, hwnd: u64, masks: [u32; 4], keys: &[(u32, bool)]) {
         self.0.modifiers(masks);
         for &(code, down) in keys {

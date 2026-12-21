@@ -1282,7 +1282,6 @@ impl GodotUser32FinalAMState {
         let layout = super::keyboard::Layout::host(lang, level, profile);
         let id = layout.id();
         let hkl = layout.hkl;
-        let unprofiled_notice = layout_notice && layout.profile.is_none();
         let previous = self
             .host_layouts
             .lock()
@@ -1291,7 +1290,9 @@ impl GodotUser32FinalAMState {
         if previous.as_ref().map(|old| old.hkl) != Some(hkl) {
             self.register_keyboard_layout(hkl);
         }
-        if (unprofiled_notice || previous.as_ref().map(|old| old.id()) != Some(id))
+        // Queue compaction can collapse A -> B -> A into one layout notice.
+        // Lock updates alone must keep the active composition.
+        if (layout_notice || previous.as_ref().map(|old| old.id()) != Some(id))
             && self.selection(tid).is_none()
         {
             // Keep the old context alive through captured messages only.

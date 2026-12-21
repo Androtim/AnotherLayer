@@ -255,6 +255,11 @@ impl Map {
         self.projection.as_ref()?.profile(self)
     }
 
+    #[cfg(feature = "xkb-test")]
+    pub(super) fn disable_projection(&mut self) {
+        self.projection = None;
+    }
+
     pub(super) fn masks(&mut self, [d, l, k, group]: [u32; 4]) -> Option<KeyAction> {
         let before = (self.group(), self.locks(), self.level_three());
         // SAFETY: the compositor provides complete effective group and modifier masks.
@@ -352,6 +357,12 @@ impl Map {
         key.locks = self.locks();
         key.altgr = self.level_three();
         if let Some(code) = xcode {
+            if key.scan == profile::RIGHT_ALT {
+                key.altgr = self
+                    .projection
+                    .as_ref()
+                    .is_some_and(|p| p.right_alt_level_three(self, code));
+            }
             key.vkey = profile
                 .as_ref()
                 .and_then(|p| p.virtual_key(key.scan))

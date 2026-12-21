@@ -468,3 +468,154 @@ fn keyboard_xkb_guest_tid_selection_and_process_override() {
         text(hwnd, &take(hwnd, 0x100, u64::from(b'Q'), 16), 0x102, 'q');
     });
 }
+
+#[test]
+fn keyboard_xkb_overflow_group_round_trip_separates_accents() {
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let mut host = TestKeyboard::new("de+us:2");
+        send(&mut host, env, hwnd, [0; 4], &[(13, true)]);
+        text(hwnd, &take(hwnd, 0x100, 0xDD, 13), 0x103, '´');
+        send(&mut host, env, hwnd, [0; 4], &[(13, false)]);
+        take(hwnd, 0x101, 0xDD, 13);
+        // Keep this E in the guest queue with its original composition context.
+        send(&mut host, env, hwnd, [0; 4], &[(18, true), (18, false)]);
+
+        // Both Layout events and all complete taps are still in the RHI queue.
+        // The last E triggers compaction, leaving DE as the final group.
+        host.send(hwnd, [0, 0, 0, 1], &[]);
+        host.send(hwnd, [0; 4], &[]);
+        let taps: Vec<_> = (0..4095).flat_map(|_| [(30, true), (30, false)]).collect();
+        host.send(hwnd, [0; 4], &taps);
+        send(&mut host, env, hwnd, [0; 4], &[(18, true)]);
+
+        let old_e = take(hwnd, 0x100, 0x45, 18);
+        take(hwnd, 0x101, 0x45, 18);
+        let new_e = take(hwnd, 0x100, 0x45, 18);
+        // Translate the new E first, while the old accent is still pending.
+        text(hwnd, &new_e, 0x102, 'e');
+        text(hwnd, &old_e, 0x102, 'é');
+        assert!(get(hwnd, PM_REMOVE).is_none());
+    });
+}
+
+#[test]
+fn keyboard_xkb_reorder_changes_list_and_next_layout() {
+    use al_hle::win64_os_ext::godot_user32_final_a_m::HKL_NEXT;
+
+    const KLF_REORDER: u32 = 0x0008;
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        let addr = hle_target_addr_for_symbol("user32.dll", "GetKeyboardLayoutList").unwrap();
+        type ListFn = unsafe extern "win64" fn(i32, *mut *mut c_void) -> i32;
+        // SAFETY: The resolved export has the declared Win64 signature.
+        let list = unsafe { std::mem::transmute::<u64, ListFn>(addr) };
+        let check_list = |expected: &[usize]| {
+            let count = expected.len() as i32;
+            let mut list_out = [ptr::null_mut(); 3];
+            // SAFETY: Zero capacity queries the count. The other call can
+            // write up to three handles to the provided three-slot buffer.
+            unsafe {
+                assert_eq!(list(0, ptr::null_mut()), count);
+                assert_eq!(list(list_out.len() as i32, list_out.as_mut_ptr()), count);
+            }
+            assert_eq!(
+                list_out.map(|hkl| hkl as usize)[..expected.len()],
+                *expected
+            );
+        };
+
+        let mut host = TestKeyboard::new("gb");
+        send(&mut host, env, hwnd, [0; 4], &[]);
+        api.assert_layout(0);
+        check_list(&[US]);
+        // SAFETY: DE and FR are supported opaque HKLs. HKL_NEXT cycles the loaded list.
+        unsafe {
+            assert!((api.activate)(DE as _, 0).is_null());
+            assert_eq!((api.activate)(FR as _, 0) as usize, DE);
+            check_list(&[US, DE, FR]);
+            assert_eq!((api.activate)(DE as _, KLF_REORDER) as usize, FR);
+            check_list(&[DE, US, FR]);
+            assert_eq!((api.activate)(HKL_NEXT as _, 0) as usize, DE);
+        }
+        api.assert_layout(US);
+        check_list(&[DE, US, FR]);
+    });
+}
+
+#[test]
+fn keyboard_xkb_failed_projection_keeps_live_text_and_silence() {
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        let mut host = TestKeyboard::with_symbols("es", "replace key <AC01> { [ NoSymbol ] };");
+        host.disable_projection();
+        send(&mut host, env, hwnd, [0; 4], &[]);
+        api.assert_layout(0);
+        assert_eq!(api.unicode(65, 30, 0, 0), (0, [0xAAAA; 2]));
+        assert_eq!(api.unicode(65, 30, 0, US), (1, [97, 0xAAAA]));
+        // SAFETY: Post a VK_A down to the fixture window.
+        unsafe { assert_ne!((api.post)(hwnd as _, 0x100, 65, 0x1e0001), 0) };
+        let posted = take(hwnd, 0x100, 65, 30);
+        // SAFETY: PeekMessageW initialized the MSG.
+        unsafe { hle_translate_message(&posted) };
+        assert!(get(hwnd, PM_REMOVE).is_none());
+        send(&mut host, env, hwnd, [0; 4], &[(39, true)]);
+        text(hwnd, &take(hwnd, 0x100, 0xba, 39), 0x102, 'ñ');
+        send(&mut host, env, hwnd, [0; 4], &[(39, false)]);
+        take(hwnd, 0x101, 0xba, 39);
+        send(
+            &mut host,
+            env,
+            hwnd,
+            [12, 0, 0, 0],
+            &[(29, true), (56, true), (30, true)],
+        );
+        take(hwnd, 0x100, 17, 29);
+        take(hwnd, 0x100, 18, 56);
+        let silent = take(hwnd, 0x100, 65, 30);
+        // SAFETY: PeekMessageW initialized the MSG.
+        unsafe { hle_translate_message(&silent) };
+        assert!(get(hwnd, PM_REMOVE).is_none());
+        let mut replacement = TestKeyboard::new("es");
+        send(&mut replacement, env, hwnd, [0; 4], &[]);
+        assert_eq!(api.scan('ñ', 0), 0xba);
+    });
+}
+
+#[test]
+fn keyboard_xkb_right_alt_action_depends_on_press_order() {
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let mut host = TestKeyboard::with_symbols(
+            "pl",
+            r#"
+          replace key <RALT> { type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+            actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] };
+        "#,
+        );
+        send(&mut host, env, hwnd, [0; 4], &[(42, true)]);
+        take(hwnd, 0x100, 16, 42);
+        send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, true)]);
+        take(hwnd, 0x104, 18, 0x138);
+        send(
+            &mut host,
+            env,
+            hwnd,
+            [SHIFT, 0, 0, 0],
+            &[(100, false), (42, false)],
+        );
+        take(hwnd, 0x105, 18, 0x138);
+        take(hwnd, 0x101, 16, 42);
+        send(&mut host, env, hwnd, [0; 4], &[(100, true)]);
+        take(hwnd, 0x100, 17, 29);
+        take(hwnd, 0x100, 18, 0x138);
+        send(&mut host, env, hwnd, [MOD5, 0, 0, 0], &[(42, true)]);
+        take(hwnd, 0x100, 16, 42);
+        send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, false)]);
+        take(hwnd, 0x101, 17, 29);
+        take(hwnd, 0x105, 18, 0x138);
+        assert!(get(hwnd, PM_REMOVE).is_none());
+    });
+}

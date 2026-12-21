@@ -22,11 +22,13 @@ pub(crate) struct Layout {
     pub(crate) profile: Option<Arc<KeyboardProfile>>,
     pub(crate) explicit: bool,
     host_level: bool,
+    unprojected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LayoutId {
     Static(usize),
+    Unprojected,
     Host(u64),
 }
 
@@ -47,6 +49,7 @@ impl Layout {
             profile: None,
             explicit,
             host_level: false,
+            unprojected: false,
         }
     }
 
@@ -55,6 +58,7 @@ impl Layout {
         let canonical = usize::from(lang) * 0x10001;
         Self {
             hkl: standard_language(canonical).map_or(0, |_| canonical),
+            unprojected: lang == u16::MAX && profile.is_none(),
             profile,
             explicit: false,
             host_level: level,
@@ -66,11 +70,17 @@ impl Layout {
     }
 
     pub(crate) fn id(&self) -> LayoutId {
-        self.profile
-            .as_ref()
-            .map_or(LayoutId::Static(self.hkl), |profile| {
-                LayoutId::Host(profile.id())
-            })
+        if let Some(profile) = &self.profile {
+            LayoutId::Host(profile.id())
+        } else if self.unprojected {
+            LayoutId::Unprojected
+        } else {
+            LayoutId::Static(self.hkl)
+        }
+    }
+
+    pub(crate) fn uses_host_text(&self) -> bool {
+        self.profile.is_some() || self.unprojected
     }
 
     pub(crate) fn altgr(&self) -> bool {
@@ -106,24 +116,23 @@ impl Layout {
     }
 
     pub(crate) fn symbol(&self, vk: u32, state: &[u8; 256]) -> Option<(char, bool)> {
-        if let Some(profile) = &self.profile {
-            let key = u16::try_from(vk).ok()?;
-            if KeyboardProfile::is_printable_vk(key) {
-                let shift = held(state, 16, 160);
-                let ctrl = held(state, 17, 162);
-                let alt = held(state, 18, 164);
-                let altgr = profile.altgr && (ctrl && alt || state[165] & 128 != 0);
-                let symbol = profile.symbol(key, shift, state[20] & 1 != 0, altgr)??;
-                if ctrl && !alt && !altgr {
-                    // Ctrl-letter shortcuts retain their Win32 control characters.
-                    if symbol.1 {
-                        return None;
-                    }
-                    return super::godot_batch3::translate_vk_to_char(vk, state)
-                        .map(|c| (c, false));
+        let key = u16::try_from(vk).ok()?;
+        if KeyboardProfile::is_printable_vk(key) && self.uses_host_text() {
+            // A live XKB map remains authoritative if its optional projection fails.
+            let profile = self.profile.as_deref()?;
+            let shift = held(state, 16, 160);
+            let ctrl = held(state, 17, 162);
+            let alt = held(state, 18, 164);
+            let altgr = profile.altgr && (ctrl && alt || state[165] & 128 != 0);
+            let symbol = profile.symbol(key, shift, state[20] & 1 != 0, altgr)??;
+            if ctrl && !alt && !altgr {
+                // Ctrl-letter shortcuts retain their Win32 control characters.
+                if symbol.1 {
+                    return None;
                 }
-                return Some(symbol);
+                return super::godot_batch3::translate_vk_to_char(vk, state).map(|c| (c, false));
             }
+            return Some(symbol);
         }
         builtin_symbol(vk, state, self.language())
     }
@@ -475,6 +484,30 @@ fn keyboard_vk_key_scan_us_and_de() {
     assert_eq!(scan_character(b'0' as u16, &us, false), 0x0030);
     assert_eq!(scan_character(b'=' as u16, &de, false), 0x0130);
     assert_eq!(scan_character(0xD800, &us, false), -1);
+}
+
+#[test]
+fn keyboard_unprojected_map_preserves_live_text_authority() {
+    let unprojected = Layout::host(u16::MAX, false, None);
+    let no_map = Layout::host(0, false, None);
+    let selected = Layout::builtin(0x0409_0409, true);
+    let mut keys = [0; 256];
+    let vk = u32::from(b'A');
+
+    assert_ne!(unprojected.id(), no_map.id());
+    assert_eq!(unprojected.hkl, 0);
+    assert_eq!(unprojected.symbol(vk, &keys), None);
+    assert_eq!(no_map.symbol(vk, &keys), Some(('a', false)));
+    assert_eq!(selected.symbol(vk, &keys), Some(('a', false)));
+    assert_eq!(map(vk, 0, &unprojected), 0x1e);
+    assert_eq!(map(vk, 2, &unprojected), 0);
+    assert_eq!(scan_character(u16::from(b'a'), &unprojected, false), -1);
+    assert_eq!(unprojected.symbol(9, &keys), Some(('\t', false)));
+
+    keys[162] = 128;
+    keys[164] = 128;
+    assert_eq!(unprojected.symbol(vk, &keys), None);
+    assert_eq!(no_map.symbol(vk, &keys), Some(('a', false)));
 }
 
 #[test]

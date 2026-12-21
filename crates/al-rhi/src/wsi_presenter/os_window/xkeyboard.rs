@@ -274,6 +274,9 @@ impl Input {
             }
             key.scan = old.scan;
             key.vkey = old.vkey;
+            if key.vkey == 165 {
+                key.altgr = old.altgr;
+            }
             key.action = KeyAction::Repeat;
         } else {
             self.should_close |= action == KeyAction::Down && self.close_on_escape && scan == 1;

@@ -141,6 +141,62 @@ fn keyboard_xkb_altgr_requires_reachable_right_alt() {
 }
 
 #[test]
+fn keyboard_xkb_right_alt_make_uses_selected_action() {
+    let source = custom_source(false, "ISO_Level3_Shift", "SetMods(modifiers=Mod3)").replace(
+        "type=\"ONE\", [ISO_Level3_Shift]",
+        r#"type="LETTERS", symbols[Group1]=[ISO_Level3_Shift, Alt_R],
+           actions[Group1]=[SetMods(modifiers=Mod3), SetMods(modifiers=Mod1)]"#,
+    );
+    let mut map = map_from_text(&source, false).unwrap();
+    let projection = map.profile().unwrap();
+    assert!(projection.altgr);
+    assert_eq!(
+        projection.symbol(b'A'.into(), true, false, true),
+        Some(None)
+    );
+
+    assert!(key(&map, 0xe038, 108).altgr);
+    map.masks([1, 0, 0, 0]);
+    assert!(!key(&map, 0xe038, 108).altgr);
+    assert!(map.profile().unwrap().altgr);
+
+    map.masks([1 << 5 | 1, 0, 0, 0]);
+    let input = key(&map, 30, 38);
+    assert_eq!(input.text, Some('😀'));
+    assert!(input.altgr);
+    assert!(!key(&map, 0xe038, 108).altgr);
+}
+
+#[test]
+fn keyboard_xkb_right_alt_make_can_be_proven_in_only_one_order() {
+    let source = custom_source(false, "ISO_Level3_Shift", "SetMods(modifiers=Mod3)")
+        .replace(
+            "xkb_types {",
+            r#"xkb_types {
+                type "GATED_SHIFT" { modifiers=Mod3; map[Mod3]=Level2; };"#,
+        )
+        .replace(
+            "type=\"ONE\", [Shift_L]",
+            r#"type="GATED_SHIFT", symbols[Group1]=[Shift_L, Shift_L],
+               actions[Group1]=[SetMods(modifiers=Shift), SetMods(modifiers=Mod4)]"#,
+        )
+        .replace(
+            "type=\"ONE\", [ISO_Level3_Shift]",
+            r#"type="LETTERS", symbols[Group1]=[ISO_Level3_Shift, Multi_key],
+               actions[Group1]=[SetMods(modifiers=Mod3), SetMods(modifiers=Mod3)]"#,
+        );
+    let mut map = map_from_text(&source, false).unwrap();
+    let projection = map.profile().unwrap();
+    assert!(projection.altgr);
+    assert_eq!(
+        projection.symbol(b'A'.into(), true, false, true),
+        Some(None)
+    );
+    map.masks([1, 0, 0, 0]);
+    assert!(key(&map, 0xe038, 108).altgr);
+}
+
+#[test]
 fn keyboard_xkb_group_specific_selector_action_is_not_inherited() {
     let source = custom_source(false, "ISO_Level3_Shift", "SetMods(modifiers=Mod3)").replace(
         "type=\"ONE\", [ISO_Level3_Shift]",
@@ -211,9 +267,9 @@ fn keyboard_xkb_custom_projection_groups_and_reload() {
     assert!(Arc::ptr_eq(&map.profile().unwrap(), &first));
     assert_eq!(map.projection.as_ref().unwrap().builds.get(), 3);
 
-    let mut reloaded = custom_keys(false, "Alt_R", "SetMods(modifiers=Mod1)");
-    assert_ne!(reloaded.profile().unwrap().id(), first.id());
-    assert!(!reloaded.profile().unwrap().altgr);
+    let mut replacement = custom_keys(false, "Alt_R", "SetMods(modifiers=Mod1)");
+    assert_ne!(replacement.profile().unwrap().id(), first.id());
+    assert!(!replacement.profile().unwrap().altgr);
     assert!(first.altgr);
     let retired = Arc::downgrade(&first);
     drop(first);
@@ -221,9 +277,9 @@ fn keyboard_xkb_custom_projection_groups_and_reload() {
     assert!(retired.upgrade().is_none());
 
     // Loss of optional projection must leave native key text intact.
-    reloaded.projection = None;
-    assert!(reloaded.profile().is_none());
-    assert_eq!(key(&reloaded, 16, 24).text, Some('e'));
+    replacement.projection = None;
+    assert!(replacement.profile().is_none());
+    assert_eq!(key(&replacement, 16, 24).text, Some('e'));
     assert!(map_from_text("invalid keymap", false).is_err());
     assert!(custom_keys(false, "Alt_R", "NoAction()")
         .profile()

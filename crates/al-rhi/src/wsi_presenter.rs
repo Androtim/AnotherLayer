@@ -2343,7 +2343,10 @@ mod os_window {
                         let (order, state, profile) = current.unwrap_or((seq, key, profile));
                         key.layout = state.layout;
                         key.locks = state.locks;
-                        key.altgr = state.altgr;
+                        // Right Alt's action belongs to the original make.
+                        if key.vkey != 165 {
+                            key.altgr = state.altgr;
+                        }
                         trailing.push((order, Keyboard(key), profile.clone()));
                         continue;
                     }
@@ -4647,6 +4650,9 @@ mod os_window {
                     return;
                 }
                 key.vkey = old.vkey;
+                if key.vkey == 165 {
+                    key.altgr = old.altgr;
+                }
                 key.action = KeyAction::Repeat;
             } else {
                 self.held.insert(code, key);

@@ -96,7 +96,7 @@ fn compare(map: &Map, reference: &Map, group: u32) -> usize {
                 let depressed = level & 1 | if level >= 4 { alt.unwrap() } else { 0 };
                 (reference.update)(state, depressed, 0, level & 2, 0, 0, group);
                 let mut syms = ptr::null();
-                let count = symbols(state, code, &raw mut syms);
+                let count = symbols(state, code, ptr::addr_of_mut!(syms));
                 let expected = if count == 1 {
                     // SAFETY: exactly one borrowed symbol, valid until the next state update.
                     let sym = *syms;

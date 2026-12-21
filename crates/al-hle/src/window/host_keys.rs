@@ -440,7 +440,11 @@ impl WindowRuntime {
             && if up {
                 keyboard.owes_ctrl
             } else {
-                matches!(key.action, Down | Held) && level_layout && state[17] == 0
+                // An XKB key can switch from LevelThree to ordinary Alt under Shift.
+                matches!(key.action, Down | Held)
+                    && level_layout
+                    && (layout.profile.is_none() || key.altgr)
+                    && state[17] == 0
             };
         if synth {
             keyboard.owes_ctrl = !up;
@@ -476,8 +480,11 @@ impl WindowRuntime {
         let state = win.keyboard.state(level_layout);
         // Right Alt remains a level selector after a real Ctrl used
         // during its make has gone up. Keep modifier releases distinct.
-        let level =
-            state[165] != 0 && state[164] == 0 && level_layout && !matches!(key.vkey, 160..=165);
+        let level = state[165] != 0
+            && state[164] == 0
+            && level_layout
+            && (layout.profile.is_none() || key.altgr || win.keyboard.owes_ctrl)
+            && !matches!(key.vkey, 160..=165);
         let alt = !level
             && (state[18] != 0 || matches!(key.vkey, 164 | 165))
             && state[17] == 0
@@ -487,7 +494,7 @@ impl WindowRuntime {
         if up {
             key.text = None;
         } else if key.text.is_none() {
-            let fallback = if layout.profile.is_some() {
+            let fallback = if layout.uses_host_text() {
                 !KeyboardProfile::is_printable_scan(key.scan)
             } else {
                 layout.explicit

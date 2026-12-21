@@ -3,10 +3,25 @@ use std::cell::RefCell;
 
 const DEPRESSED_MODS: u32 = 1;
 const EFFECTIVE_MODS: u32 = 1 << 3;
-const RIGHT_ALT: u16 = 0xe038;
+pub(super) const RIGHT_ALT: u16 = 0xe038;
 const LEVEL_THREE_SHIFT: u32 = 0xfe03;
 type KeyVisitor = unsafe extern "C" fn(Ptr, u32, Ptr);
-type Sample = (Arc<KeyboardProfile>, u32);
+type Level = (u32, u32);
+
+#[derive(Clone, Copy)]
+struct AltProbe {
+    mask: u32,
+    level: Level,
+    both_orders: bool,
+}
+
+#[derive(Clone)]
+struct Sample {
+    profile: Arc<KeyboardProfile>,
+    alt_code: Option<u32>,
+    right_alt_levels: [Option<Level>; 2],
+    level_mask: u32,
+}
 
 pub(super) struct Projection {
     generation: u64,
@@ -58,13 +73,24 @@ impl Projection {
     }
 
     pub(super) fn profile(&self, map: &Map) -> Option<Arc<KeyboardProfile>> {
-        self.sample(map).map(|(profile, _)| profile)
+        self.sample(map).map(|sample| sample.profile)
     }
 
     pub(super) fn level_three(&self, map: &Map) -> bool {
-        let mask = self.sample(map).map_or(0, |(_, mask)| mask);
+        let mask = self.sample(map).map_or(0, |sample| sample.level_mask);
         // SAFETY: read the effective modifiers of the live client state.
         mask != 0 && unsafe { (self.serialize_mods)(map.state, EFFECTIVE_MODS) } & mask == mask
+    }
+
+    pub(super) fn right_alt_level_three(&self, map: &Map, code: u32) -> bool {
+        let Some(sample) = self.sample(map) else {
+            return false;
+        };
+        // SAFETY: this is a read of the live state before the make, using the
+        // physical keycode that was checked by the event-driven probes.
+        sample.alt_code == Some(code)
+            && unsafe { self.level(map.state, code) }
+                .is_some_and(|level| sample.right_alt_levels.contains(&Some(level)))
     }
 
     fn sample(&self, map: &Map) -> Option<Sample> {
@@ -74,6 +100,9 @@ impl Projection {
             return None;
         }
         let mut cache = self.cache.borrow_mut();
+        if let Some((_, profile)) = cache.back().filter(|(index, _)| *index == group) {
+            return profile.clone();
+        }
         let entry = if let Some(i) = cache.iter().position(|(idx, _)| *idx == group) {
             cache.remove(i).expect("existing profile entry")
         } else {
@@ -119,7 +148,7 @@ impl Projection {
         let query = self.state(map)?;
         let mut positions: Positions<'_> = (map, BTreeMap::new());
         // SAFETY: both keymap and callback data outlive synchronous iteration.
-        unsafe { (self.keys)(map.keymap, visit, (&raw mut positions).cast()) };
+        unsafe { (self.keys)(map.keymap, visit, ptr::addr_of_mut!(positions).cast()) };
         let code = |scan| positions.1.get(&scan).map(|&(_, code)| code);
 
         // SAFETY: modifier names and group labels are queried against the live
@@ -150,13 +179,19 @@ impl Projection {
                 if shift == 0 {
                     return None;
                 }
-                [42, 54]
-                    .into_iter()
-                    .filter_map(code)
-                    .find_map(|key| self.altgr(map, &query, target, alt, Some((shift, key))))
+                let mut verified = None;
+                for key in [42, 54].into_iter().filter_map(code) {
+                    if let Some(probe) = self.altgr(map, &query, target, alt, Some((shift, key))) {
+                        if probe.both_orders {
+                            return Some(probe);
+                        }
+                        verified = Some(probe);
+                    }
+                }
+                verified
             } else {
                 self.altgr(map, &query, target, alt, None)
-                    .filter(|mask| mask & (shift | caps | control) == 0)
+                    .filter(|probe| probe.mask & (shift | caps | control) == 0)
             }
         };
         let mut altgr = alt_for(0, false);
@@ -168,7 +203,7 @@ impl Projection {
             .filter(|&(&scan, _)| KeyboardProfile::is_printable_scan(scan))
             .map(|(&scan, &(_, code))| (scan, code, [None; 8]))
             .collect();
-        if let Some(mask) = altgr {
+        if let Some(AltProbe { mask, .. }) = altgr {
             // SAFETY: this is a dedicated client state. The serialized mask
             // came from the corresponding down/up probes on the same map.
             let named = unsafe {
@@ -189,20 +224,21 @@ impl Projection {
             };
             if !named
                 && !changes_level(0, mask)
-                && !shifted.is_some_and(|mask| changes_level(shift, mask))
+                && !shifted.is_some_and(|probe| changes_level(shift, probe.mask))
             {
                 altgr = None;
             }
         }
-        let level_three = altgr.map(|mask| {
+        let level_three = altgr.map(|base| {
             // Lock can select a different action on RAlt or Shift. If the
             // chosen action cannot be verified under Lock, leave it silent.
             [
-                Some(mask),
+                Some(base),
                 shifted,
                 (caps != 0).then(|| alt_for(caps, false)).flatten(),
                 (caps != 0).then(|| alt_for(caps, true)).flatten(),
             ]
+            .map(|probe| probe.filter(|p| p.both_orders).map(|p| p.mask))
         });
         for index in 0..8 {
             let shifted_state = index & 1 != 0;
@@ -238,10 +274,18 @@ impl Projection {
             altgr.is_some(),
             rows.into_iter().map(|(scan, _, symbols)| (scan, symbols)),
         );
-        Some((Arc::new(profile), altgr.unwrap_or(0)))
+        Some(Sample {
+            profile: Arc::new(profile),
+            alt_code: code(RIGHT_ALT),
+            right_alt_levels: [
+                altgr.map(|probe| probe.level),
+                altgr.and(shifted).map(|probe| probe.level),
+            ],
+            level_mask: altgr.map_or(0, |probe| probe.mask),
+        })
     }
 
-    unsafe fn level(&self, state: Ptr, key: u32) -> Option<(u32, u32)> {
+    unsafe fn level(&self, state: Ptr, key: u32) -> Option<Level> {
         // SAFETY: callers supply a live probe and a key from the same map.
         let layout = unsafe { (self.key_layout)(state, key) };
         if layout == u32::MAX {
@@ -259,7 +303,7 @@ impl Projection {
         (group, locked): (u32, u32),
         alt: u32,
         shift_key: Option<(u32, u32)>,
-    ) -> Option<u32> {
+    ) -> Option<AltProbe> {
         let shift = shift_key.map_or(0, |(mask, _)| mask);
         // The probe state is driven only by key events. A separate client
         // state checks that both modifier keys pick the same layout/level in
@@ -294,27 +338,21 @@ impl Projection {
             let initial = effective();
             press(alt);
             let alt_mask = mask();
-            if alt_mask == 0 || alt_mask & shift != 0 || effective().1 != initial.1 {
-                return None;
-            }
-            if let Some((_, key)) = shift_key {
-                let base = selector(query.0, key, alt_mask, 0, 0);
-                if base.0.is_none() || base != selector(query.0, key, alt_mask, group, locked) {
-                    return None;
-                }
-                press(key);
-            }
-            let combined = effective();
-            if mask() != alt_mask | shift || combined.1 != initial.1 {
-                return None;
-            }
-            if let Some((_, key)) = shift_key {
-                release(key);
-            }
+            let unshifted = effective();
             release(alt);
-            if effective() != initial {
+            if alt_mask == 0
+                || alt_mask & shift != 0
+                || unshifted.1 != initial.1
+                || effective() != initial
+            {
                 return None;
             }
+
+            // First prove the action selected when RAlt follows Shift.
+            // A live make can use this proof even if Alt-first would select
+            // another action for Shift, making mask 7 unsuitable for queries.
+            let expected = alt_mask | shift;
+            let mut combined = unshifted;
             if let Some((_, key)) = shift_key {
                 let base = selector(query.0, key, 0, 0, 0);
                 if base.0.is_none() || base != selector(query.0, key, 0, group, locked) {
@@ -325,7 +363,8 @@ impl Projection {
                     return None;
                 }
                 press(alt);
-                if mask() != alt_mask | shift || effective() != combined {
+                combined = effective();
+                if mask() != expected || combined.1 != initial.1 {
                     return None;
                 }
                 release(alt);
@@ -334,12 +373,34 @@ impl Projection {
                     return None;
                 }
             }
-            // Only project a complete mask that reproduces the pressed
-            // modifiers and keeps the desired group in the client state.
-            (map.update)(query.0, alt_mask | shift, 0, locked, 0, 0, group);
+
+            let level = selector(query.0, alt, shift, group, locked).0?;
+            (map.update)(query.0, expected, 0, locked, 0, 0, group);
             let projected = (self.serialize_mods)(query.0, EFFECTIVE_MODS);
-            ((projected ^ combined.0) & !locked == 0 && (map.group)(query.0, 1 << 7) == group)
-                .then_some(alt_mask | shift)
+            if (projected ^ combined.0) & !locked != 0 || (map.group)(query.0, 1 << 7) != group {
+                return None;
+            }
+
+            let both_orders = if let Some((_, key)) = shift_key {
+                let base = selector(query.0, key, alt_mask, 0, 0);
+                if base.0.is_none() || base != selector(query.0, key, alt_mask, group, locked) {
+                    false
+                } else {
+                    press(alt);
+                    press(key);
+                    let same = mask() == expected && effective() == combined;
+                    release(key);
+                    release(alt);
+                    same && effective() == initial
+                }
+            } else {
+                true
+            };
+            Some(AltProbe {
+                mask: expected,
+                level,
+                both_orders,
+            })
         }
     }
 }
