@@ -5,6 +5,9 @@ type Symbols = [Option<(char, bool)>; 8];
 type Row = (u16, u16, Symbols);
 type FixedRow = (u16, [Option<(char, bool)>; 16]);
 
+// Only the Linux XKB backend constructs these variants. All targets
+// compile the shared code that reads a keyboard profile.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 pub(super) enum HeldShift {
     Normal,
