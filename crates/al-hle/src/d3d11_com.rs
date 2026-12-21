@@ -710,6 +710,17 @@ fn dxgi_format_row_count(format: u32, height: u32) -> u32 {
     }
 }
 
+fn dxgi_format_row_offset(format: u32, y: u32) -> u32 {
+    if y == 0 {
+        0
+    } else {
+        match format {
+            70..=84 | 94..=99 => y / 4,
+            _ => y,
+        }
+    }
+}
+
 fn resolve_subresource_dims(
     width: u32,
     height: u32,
@@ -6114,7 +6125,7 @@ unsafe fn ctx_update_subresource_impl(
             } else {
                 src_depth_pitch as usize
             };
-            let y0 = dxgi_format_row_count(desc.format, by) as usize;
+            let y0 = dxgi_format_row_offset(desc.format, by) as usize;
             let x0_bytes = (bx as usize) * bpp;
             for z in 0..bd as usize {
                 for y in 0..rows {
@@ -6166,7 +6177,7 @@ unsafe fn ctx_update_subresource_impl(
                 src_row_pitch as usize
             };
             let rows = dxgi_format_row_count(desc.format, bh) as usize;
-            let y0 = dxgi_format_row_count(desc.format, by) as usize;
+            let y0 = dxgi_format_row_offset(desc.format, by) as usize;
             let x0_bytes = (bx as usize) * bpp;
             for y in 0..rows {
                 let s_ptr = p_src_data.cast::<u8>().add(y * src_rp);
@@ -9544,5 +9555,129 @@ mod dual_src_blend_tests {
                 size: 768
             }
         ));
+    }
+
+    #[test]
+    fn entry501_d3d11_update_subresource_preserves_row_zero_and_offsets() {
+        // Row offset for y=0 must be 0 (not 1 via dxgi_format_row_count's .max(1)).
+        assert_eq!(dxgi_format_row_offset(28, 0), 0);
+        assert_eq!(dxgi_format_row_offset(28, 3), 3);
+        assert_eq!(dxgi_format_row_offset(71, 0), 0);
+        assert_eq!(dxgi_format_row_offset(71, 4), 1);
+        assert_eq!(dxgi_format_row_offset(71, 8), 2);
+        assert_eq!(dxgi_format_row_count(28, 1), 1);
+
+        let mut dev_raw: *mut c_void = ptr::null_mut();
+        let mut ctx_raw: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            d3d11_create_device_impl(
+                ptr::null_mut(),
+                1,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                7,
+                &mut dev_raw,
+                ptr::null_mut(),
+                &mut ctx_raw,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+        assert!(!dev.is_null() && !ctx.is_null());
+
+        let td = D3d11Texture2dDesc {
+            width: 8,
+            height: 4,
+            mip_levels: 1,
+            array_size: 1,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: 0,
+            bind_flags: 0x8, // SRV
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut tex_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_texture2d_impl(dev, &td, ptr::null(), &mut tex_raw) },
+            S_OK
+        );
+        let tex = tex_raw.cast::<D3d11ComObject>();
+        let tex_id = unsafe { (*tex).payload.resource_id().unwrap() };
+
+        // Full 8x4 image where each row encodes its row index in R.
+        let mut src = [0u8; 8 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..8usize {
+                let off = (y * 8 + x) * 4;
+                src[off] = (y as u8) + 10;
+                src[off + 1] = x as u8;
+                src[off + 2] = 0x55;
+                src[off + 3] = 0xFF;
+            }
+        }
+        let full_box = D3d11Box {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: 8,
+            bottom: 4,
+            back: 1,
+        };
+        unsafe {
+            ctx_update_subresource_impl(ctx, tex, 0, &full_box, src.as_ptr().cast(), 8 * 4, 0);
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            let res = inner.resources.get(&tex_id).unwrap();
+            assert_eq!(&res.cpu_bytes[0..4], &[10, 0, 0x55, 0xFF]);
+            assert_eq!(&res.cpu_bytes[8 * 4..8 * 4 + 4], &[11, 0, 0x55, 0xFF]);
+            assert_eq!(
+                &res.cpu_bytes[3 * 8 * 4..3 * 8 * 4 + 4],
+                &[13, 0, 0x55, 0xFF]
+            );
+        }
+
+        // Partial update at top=2 must land on row 2 without shifting rows 0 or 1.
+        let patch = [0xAAu8, 0xBB, 0xCC, 0xFF].repeat(8);
+        let sub_box = D3d11Box {
+            left: 0,
+            top: 2,
+            front: 0,
+            right: 8,
+            bottom: 3,
+            back: 1,
+        };
+        unsafe {
+            ctx_update_subresource_impl(ctx, tex, 0, &sub_box, patch.as_ptr().cast(), 8 * 4, 0);
+        }
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let inner = st.inner.lock().unwrap();
+            let res = inner.resources.get(&tex_id).unwrap();
+            assert_eq!(&res.cpu_bytes[0..4], &[10, 0, 0x55, 0xFF]);
+            assert_eq!(&res.cpu_bytes[8 * 4..8 * 4 + 4], &[11, 0, 0x55, 0xFF]);
+            assert_eq!(
+                &res.cpu_bytes[2 * 8 * 4..2 * 8 * 4 + 4],
+                &[0xAA, 0xBB, 0xCC, 0xFF]
+            );
+            assert_eq!(
+                &res.cpu_bytes[3 * 8 * 4..3 * 8 * 4 + 4],
+                &[13, 0, 0x55, 0xFF]
+            );
+        }
+
+        unsafe {
+            release_impl(tex);
+            release_impl(ctx);
+            release_impl(dev);
+        }
     }
 }
