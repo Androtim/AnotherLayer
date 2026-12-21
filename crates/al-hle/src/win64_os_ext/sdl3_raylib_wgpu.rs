@@ -3696,6 +3696,7 @@ win64_abi_fn!(hle_wait_message() -> i32 {
         .sdl3_raylib_wgpu
         .record_call(USER32_DLL, "WaitMessage", HleCallDisposition::Stubbed);
     if !active_hooks().is_some_and(|h| (h.has_pending_messages)()) {
+        let _ = super::wgl_linux_bridge::maybe_close_idle_wait_message(false);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     1

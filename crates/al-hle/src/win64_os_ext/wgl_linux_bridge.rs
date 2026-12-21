@@ -30,7 +30,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
 #[cfg(target_arch = "x86_64")]
@@ -1062,6 +1062,8 @@ pub struct WglDiagnostics {
 }
 
 /// Shared state for the Win64 WGL-to-EGL bridge.
+const WGL_IDLE_WAIT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Debug)]
 pub struct WglBridgeState {
     next_hglrc: AtomicUsize,
@@ -1079,6 +1081,9 @@ pub struct WglBridgeState {
     capture_path: Mutex<Option<std::path::PathBuf>>,
     capture_swap_target: AtomicU64,
     auto_close_after_swaps: AtomicU64,
+    last_swap_hwnd: AtomicU64,
+    last_swap_at: Mutex<Option<std::time::Instant>>,
+    idle_close_sent: AtomicBool,
     last_captured: Mutex<Option<(u32, u32, u64)>>,
     recorder: RwLock<Option<std::sync::Arc<FlightRecorder>>>,
 }
@@ -1109,6 +1114,9 @@ impl WglBridgeState {
             capture_path: Mutex::new(None),
             capture_swap_target: AtomicU64::new(0),
             auto_close_after_swaps: AtomicU64::new(0),
+            last_swap_hwnd: AtomicU64::new(0),
+            last_swap_at: Mutex::new(None),
+            idle_close_sent: AtomicBool::new(false),
             last_captured: Mutex::new(None),
             recorder: RwLock::new(None),
         }
@@ -1255,6 +1263,11 @@ pub fn configure_capture_and_auto_close(
 ) {
     let st = state();
     st.session_swaps.store(0, Ordering::Relaxed);
+    st.last_swap_hwnd.store(0, Ordering::Relaxed);
+    *st.last_swap_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    st.idle_close_sent.store(false, Ordering::Relaxed);
     *st.last_captured
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1277,10 +1290,101 @@ pub fn reset_capture_and_auto_close() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     st.capture_swap_target.store(0, Ordering::Relaxed);
     st.auto_close_after_swaps.store(0, Ordering::Relaxed);
+    st.last_swap_hwnd.store(0, Ordering::Relaxed);
+    *st.last_swap_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    st.idle_close_sent.store(false, Ordering::Relaxed);
     *st.last_captured
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     st.session_swaps.store(0, Ordering::Relaxed);
+}
+
+#[must_use]
+fn should_capture_before_swap(
+    swaps: u64,
+    env_cap_swap: Option<u64>,
+    session_swaps: u64,
+    session_target: u64,
+    prev_capture_non_black: Option<u64>,
+) -> Option<bool> {
+    if env_cap_swap == Some(swaps) {
+        Some(false)
+    } else if session_target > 0
+        && (session_swaps == session_target
+            || session_swaps == 1
+            || prev_capture_non_black == Some(0))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+fn should_close_idle_wait(
+    auto_close: u64,
+    session_swaps: u64,
+    idle_close_sent: bool,
+    has_pending_messages: bool,
+    hwnd: u64,
+    elapsed: Option<std::time::Duration>,
+    timeout: std::time::Duration,
+) -> bool {
+    auto_close > 0
+        && session_swaps > 0
+        && session_swaps < auto_close
+        && !idle_close_sent
+        && !has_pending_messages
+        && hwnd != 0
+        && elapsed.is_some_and(|d| d >= timeout)
+}
+
+/// Posts `CloseRequested` for event-driven WGL windows that stay idle in
+/// `WaitMessage()` after presenting at least one frame under a finite frame limit.
+pub(super) fn maybe_close_idle_wait_message(has_pending_messages: bool) -> bool {
+    let st = state();
+    let auto_close = st.auto_close_after_swaps.load(Ordering::Relaxed);
+    let session_swaps = st.session_swaps.load(Ordering::Relaxed);
+    let sent = st.idle_close_sent.load(Ordering::Relaxed);
+    let hwnd = st.last_swap_hwnd.load(Ordering::Relaxed);
+    let elapsed = st
+        .last_swap_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .map(|t| t.elapsed());
+    if !should_close_idle_wait(
+        auto_close,
+        session_swaps,
+        sent,
+        has_pending_messages,
+        hwnd,
+        elapsed,
+        WGL_IDLE_WAIT_CLOSE_TIMEOUT,
+    ) {
+        return false;
+    }
+    if st
+        .idle_close_sent
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    st.pending_window_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(WglWindowEvent::CloseRequested { hwnd });
+    #[cfg(target_os = "linux")]
+    {
+        let ui = &super::default_os_ext().engine_ui;
+        if let Some(wins) = ui.active_windows() {
+            let rec = ui.active_recorder();
+            let _ = forward_pending_wgl_events(&wins, &rec);
+        }
+    }
+    true
 }
 
 /// Returns `(width, height, non_black_pixels)` if a WGL session capture was written.
@@ -2503,12 +2607,111 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
             .copied()
     };
     if let Some(hglrc) = target_hglrc {
-        let target = st
+        let (target, ctx_hwnd, dims) = st
             .contexts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&hglrc)
-            .map(|r| (r.egl_surface, r.use_surfaceless_backend));
+            .map_or((None, 0, None), |r| {
+                (
+                    Some((r.egl_surface, r.use_surfaceless_backend)),
+                    r.hwnd,
+                    Some((r.surface_w, r.surface_h)),
+                )
+            });
+        let hwnd = if ctx_hwnd != 0 {
+            ctx_hwnd
+        } else {
+            st.dc_to_hwnd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(hdc as usize))
+                .copied()
+                .unwrap_or(0)
+        };
+        let swaps = st.swap_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let session_swaps = st.session_swaps.fetch_add(1, Ordering::Relaxed) + 1;
+        let env_cap_path = wgl_trace_capture_enabled();
+        let env_cap_swap = env_cap_path.as_ref().map(|_| wgl_trace_capture_swap_index());
+        let session_target = st.capture_swap_target.load(Ordering::Relaxed);
+        let prev_non_black = st
+            .last_captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|(_, _, nb)| nb);
+        // Read back the rendered back buffer before eglSwapBuffers rotates it away.
+        // If swap #1 was an empty window-init swap, retry on subsequent swaps until
+        // a non-black frame or the target swap index is reached.
+        let cap_info = match should_capture_before_swap(
+            swaps,
+            env_cap_swap,
+            session_swaps,
+            session_target,
+            prev_non_black,
+        ) {
+            Some(false) => env_cap_path.map(|p| (p, false)),
+            Some(true) => st
+                .capture_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .map(|p| (p, true)),
+            None => None,
+        };
+        if let Some((cap_path, is_session_cap)) = cap_info {
+            if let Some((w, h)) = dims {
+                if let Some(rgba) = read_framebuffer_rgba_tight(w, h, true) {
+                    let non_zero = rgba.iter().any(|&b| b != 0);
+                    let mut non_uniform = false;
+                    if rgba.len() >= 4 {
+                        let first = &rgba[0..4];
+                        non_uniform = rgba.chunks_exact(4).any(|px| px != first);
+                    }
+                    let (wu, hu) = (w as usize, h as usize);
+                    if let Some(pixel_count) = wu.checked_mul(hu) {
+                        if let Some(expected_rgba) = pixel_count.checked_mul(4) {
+                            if rgba.len() >= expected_rgba {
+                                let mut xrgb = Vec::with_capacity(pixel_count);
+                                let mut non_black = 0u64;
+                                for y in (0..hu).rev() {
+                                    let row = &rgba[y * wu * 4..(y + 1) * wu * 4];
+                                    for px in row.chunks_exact(4) {
+                                        let val = (u32::from(px[0]) << 16)
+                                            | (u32::from(px[1]) << 8)
+                                            | u32::from(px[2]);
+                                        if val != 0 {
+                                            non_black += 1;
+                                        }
+                                        xrgb.push(val);
+                                    }
+                                }
+                                let res = super::gdi_framebuffer::write_capture_atomic(
+                                    &cap_path, w as u32, h as u32, &xrgb,
+                                );
+                                if is_session_cap && res.is_ok() {
+                                    *st.last_captured
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some((w as u32, h as u32, non_black));
+                                }
+                                if wgl_trace_enabled() {
+                                    match res {
+                                        Ok(()) => eprintln!(
+                                            "[wgl] captured frame #{swaps} {w}x{h} non_zero={non_zero} non_uniform={non_uniform} -> {}",
+                                            cap_path.display()
+                                        ),
+                                        Err(err) => eprintln!(
+                                            "[wgl] capture failed ({}): {err}",
+                                            cap_path.display()
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some((surf, use_sf)) = target {
             if surf != 0 {
@@ -2535,8 +2738,12 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = target;
-        let swaps = st.swap_count.fetch_add(1, Ordering::Relaxed) + 1;
-        let session_swaps = st.session_swaps.fetch_add(1, Ordering::Relaxed) + 1;
+        if hwnd != 0 {
+            st.last_swap_hwnd.store(hwnd, Ordering::Relaxed);
+        }
+        *st.last_swap_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
         if wgl_trace_enabled() && (swaps <= 5 || swaps % 60 == 0) {
             let resolved = st
                 .resolved_procs
@@ -2555,117 +2762,16 @@ wgl_abi_fn!(pub hle_gdi32_swap_buffers(hdc: *mut c_void) -> i32 {
                 hdc as usize
             );
         }
-        let env_cap = if swaps == wgl_trace_capture_swap_index() {
-            wgl_trace_capture_enabled().map(|p| (p, false))
-        } else {
-            None
-        };
-        let session_cap = {
-            let target = st.capture_swap_target.load(Ordering::Relaxed);
-            if target > 0 && session_swaps == target {
-                st.capture_path
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                    .map(|p| (p, true))
-            } else {
-                None
-            }
-        };
-        if let Some((cap_path, is_session_cap)) = env_cap.or(session_cap) {
-            let dims = st
-                .contexts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&hglrc)
-                .map(|r| (r.surface_w, r.surface_h));
-            if let Some((w, h)) = dims {
-                if let Some(rgba) = read_framebuffer_rgba_tight(w, h, true) {
-                    let non_zero = rgba.iter().any(|&b| b != 0);
-                    let mut non_uniform = false;
-                    if rgba.len() >= 4 {
-                        let first = &rgba[0..4];
-                        non_uniform = rgba.chunks_exact(4).any(|px| px != first);
-                    }
-                    let (wu, hu) = (w as usize, h as usize);
-                    let Some(pixel_count) = wu.checked_mul(hu) else {
-                        set_last_error(ERROR_SUCCESS);
-                        return 1;
-                    };
-                    let Some(expected_rgba) = pixel_count.checked_mul(4) else {
-                        set_last_error(ERROR_SUCCESS);
-                        return 1;
-                    };
-                    if rgba.len() < expected_rgba {
-                        set_last_error(ERROR_SUCCESS);
-                        return 1;
-                    }
-                    let mut xrgb = Vec::with_capacity(pixel_count);
-                    let mut non_black = 0u64;
-                    for y in (0..hu).rev() {
-                        let row = &rgba[y * wu * 4..(y + 1) * wu * 4];
-                        for px in row.chunks_exact(4) {
-                            let val = (u32::from(px[0]) << 16)
-                                | (u32::from(px[1]) << 8)
-                                | u32::from(px[2]);
-                            if val != 0 {
-                                non_black += 1;
-                            }
-                            xrgb.push(val);
-                        }
-                    }
-                    let res = super::gdi_framebuffer::write_capture_atomic(
-                        &cap_path, w as u32, h as u32, &xrgb,
-                    );
-                    if is_session_cap && res.is_ok() {
-                        *st.last_captured
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some((w as u32, h as u32, non_black));
-                    }
-                    if wgl_trace_enabled() {
-                        match res {
-                            Ok(()) => eprintln!(
-                                "[wgl] captured frame #{swaps} {w}x{h} non_zero={non_zero} non_uniform={non_uniform} -> {}",
-                                cap_path.display()
-                            ),
-                            Err(err) => eprintln!(
-                                "[wgl] capture failed ({}): {err}",
-                                cap_path.display()
-                            ),
-                        }
-                    }
-                }
-            }
-        }
         let auto_close = st.auto_close_after_swaps.load(Ordering::Relaxed);
-        if auto_close > 0 && session_swaps == auto_close {
-            let ctx_hwnd = st
-                .contexts
+        if auto_close > 0 && session_swaps == auto_close && hwnd != 0 {
+            st.pending_window_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&hglrc)
-                .map_or(0, |r| r.hwnd);
-            let hwnd = if ctx_hwnd != 0 {
-                ctx_hwnd
-            } else {
-                st.dc_to_hwnd
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&(hdc as usize))
-                    .copied()
-                    .unwrap_or(0)
-            };
-            if hwnd != 0 {
-                st.pending_window_events
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(WglWindowEvent::CloseRequested { hwnd });
-                let ui = &super::default_os_ext().engine_ui;
-                if let Some(wins) = ui.active_windows() {
-                    let rec = ui.active_recorder();
-                    let _ = forward_pending_wgl_events(&wins, &rec);
-                }
+                .push(WglWindowEvent::CloseRequested { hwnd });
+            let ui = &super::default_os_ext().engine_ui;
+            if let Some(wins) = ui.active_windows() {
+                let rec = ui.active_recorder();
+                let _ = forward_pending_wgl_events(&wins, &rec);
             }
         }
     }
@@ -4583,5 +4689,55 @@ mod tests {
         assert!(last_captured_frame().is_none());
         release_dc(fake_hdc as usize);
         notify_window_destroyed(hwnd);
+    }
+
+    #[test]
+    fn entry514_wgl_capture_trigger_and_idle_wait_close_policy() {
+        assert_eq!(
+            should_capture_before_swap(3, Some(3), 1, 5, None),
+            Some(false)
+        );
+        assert_eq!(should_capture_before_swap(1, None, 1, 5, None), Some(true));
+        assert_eq!(should_capture_before_swap(2, None, 2, 5, Some(100)), None);
+        assert_eq!(
+            should_capture_before_swap(2, None, 2, 5, Some(0)),
+            Some(true)
+        );
+        assert_eq!(
+            should_capture_before_swap(5, None, 5, 5, Some(100)),
+            Some(true)
+        );
+        assert_eq!(should_capture_before_swap(1, None, 1, 0, None), None);
+
+        let timeout = std::time::Duration::from_millis(500);
+        let past = Some(std::time::Duration::from_millis(600));
+        let early = Some(std::time::Duration::from_millis(100));
+        assert!(should_close_idle_wait(
+            5, 1, false, false, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            0, 1, false, false, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 0, false, false, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 5, false, false, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 1, true, false, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 1, false, true, 0x1234, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 1, false, false, 0, past, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 1, false, false, 0x1234, early, timeout
+        ));
+        assert!(!should_close_idle_wait(
+            5, 1, false, false, 0x1234, None, timeout
+        ));
     }
 }
