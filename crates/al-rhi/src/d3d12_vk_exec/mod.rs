@@ -151,6 +151,7 @@ pub struct D3d12VkExecutor {
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
     dispatch_count_preclamp: Option<indirect::DispatchCountPreclampPipe>,
+    predicated_copy_buffer: Option<indirect::PredicatedCopyBufferPipe>,
     inline_ubo_bufs: Vec<GpuBufferRes>,
     inline_ubo_active_chunks: Vec<InlineUboChunk>,
     inline_ubo_free_chunks: Vec<InlineUboChunk>,
@@ -328,6 +329,7 @@ impl D3d12VkExecutor {
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
             dispatch_count_preclamp: None,
+            predicated_copy_buffer: None,
             inline_ubo_bufs: Vec::new(),
             inline_ubo_active_chunks: Vec::new(),
             inline_ubo_free_chunks: Vec::new(),
@@ -1491,6 +1493,12 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_shader_module)(dev, pc.shader, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, pc.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, pc.set_layout, ptr::null());
+            }
+            if let Some(cp) = self.predicated_copy_buffer.take() {
+                (dfns.destroy_pipeline)(dev, cp.pipeline, ptr::null());
+                (dfns.destroy_shader_module)(dev, cp.shader, ptr::null());
+                (dfns.destroy_pipeline_layout)(dev, cp.pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, cp.set_layout, ptr::null());
             }
             for rp in self.rt_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, rp.pipeline, ptr::null());

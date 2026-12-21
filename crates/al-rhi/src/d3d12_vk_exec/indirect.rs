@@ -31,6 +31,13 @@ pub(super) struct DispatchCountPreclampPipe {
     pub pipeline: VkPipeline,
 }
 
+pub(super) struct PredicatedCopyBufferPipe {
+    pub set_layout: VkDescriptorSetLayout,
+    pub pipe_layout: VkPipelineLayout,
+    pub shader: VkShaderModule,
+    pub pipeline: VkPipeline,
+}
+
 /// Emits a small SPIR-V 1.3 compute shader that clamps GPU-driven `DispatchIndirect`
 /// arguments against `min(count_buf[count_word], max_count)` and zeroes out-of-range
 /// slots `(0, 0, 0)` so `vkCmdDispatchIndirect` runs strictly `count` active dispatches.
@@ -262,6 +269,275 @@ pub(super) fn build_dispatch_count_preclamp_spirv() -> Vec<u32> {
     w
 }
 
+/// Emits a small SPIR-V 1.3 compute shader that copies `[src_byte_off, src_byte_off + num_bytes)`
+/// into `[dst_byte_off, dst_byte_off + num_bytes)` word-by-word so `CopyBufferRegion` can be
+/// gated by `VK_EXT_conditional_rendering` (Vulkan excludes `vkCmdCopyBuffer` from predication).
+/// Each thread owns one destination 32-bit word and preserves out-of-range head/tail bytes with
+/// zero atomics and zero races.
+pub(super) fn build_predicated_copy_buffer_spirv() -> Vec<u32> {
+    let mut w = Vec::with_capacity(320);
+    fn push_op(w: &mut Vec<u32>, op: u16, ops: &[u32]) {
+        w.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+        w.extend_from_slice(ops);
+    }
+
+    // Header (patched bound below)
+    w.extend_from_slice(&[0x0723_0203, 0x0001_0300, 0, 0, 0]);
+
+    const ID_MAIN: u32 = 1;
+    const ID_VOID: u32 = 2;
+    const ID_FN_TY: u32 = 3;
+    const ID_BOOL: u32 = 4;
+    const ID_U32: u32 = 5;
+    const ID_V3U: u32 = 6;
+    const ID_PTR_IN_V3U: u32 = 7;
+    const ID_PTR_IN_U32: u32 = 8;
+    const ID_U32_ARR: u32 = 9;
+    const ID_SSBO_STRUCT: u32 = 10;
+    const ID_PTR_SSBO_STRUCT: u32 = 11;
+    const ID_PTR_SSBO_U32: u32 = 12;
+    const ID_UBO_STRUCT: u32 = 13;
+    const ID_PTR_UBO_STRUCT: u32 = 14;
+    const ID_PTR_UBO_U32: u32 = 15;
+    const ID_C0: u32 = 16;
+    const ID_C1: u32 = 17;
+    const ID_C2: u32 = 18;
+    const ID_C3: u32 = 19;
+    const ID_C4: u32 = 20;
+    const ID_CFF: u32 = 21;
+    const ID_GID: u32 = 22;
+    const ID_SRC: u32 = 23;
+    const ID_DST: u32 = 24;
+    const ID_PARAMS: u32 = 25;
+    const ID_C8: u32 = 26;
+    const ID_C16: u32 = 27;
+    const ID_C24: u32 = 28;
+    let mut next_id: u32 = 29;
+    let mut alloc_id = || -> u32 {
+        let id = next_id;
+        next_id += 1;
+        id
+    };
+
+    // Capability Shader, MemoryModel Logical GLSL450
+    push_op(&mut w, 17, &[1]);
+    push_op(&mut w, 14, &[0, 1]);
+    push_op(
+        &mut w,
+        15,
+        &[5, ID_MAIN, u32::from_le_bytes(*b"main"), 0, ID_GID],
+    );
+    push_op(&mut w, 16, &[ID_MAIN, 17, 64, 1, 1]);
+
+    // Decorations
+    push_op(&mut w, 71, &[ID_GID, 11, 28]); // BuiltIn GlobalInvocationId
+    push_op(&mut w, 71, &[ID_U32_ARR, 6, 4]); // ArrayStride 4
+    push_op(&mut w, 72, &[ID_SSBO_STRUCT, 0, 35, 0]); // Offset 0
+    push_op(&mut w, 71, &[ID_SSBO_STRUCT, 2]); // Block
+    push_op(&mut w, 71, &[ID_SRC, 34, 0]);
+    push_op(&mut w, 71, &[ID_SRC, 33, 0]);
+    push_op(&mut w, 71, &[ID_SRC, 24]); // NonWritable
+    push_op(&mut w, 71, &[ID_DST, 34, 0]);
+    push_op(&mut w, 71, &[ID_DST, 33, 1]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 0, 35, 0]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 1, 35, 4]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 2, 35, 8]);
+    push_op(&mut w, 72, &[ID_UBO_STRUCT, 3, 35, 12]);
+    push_op(&mut w, 71, &[ID_UBO_STRUCT, 2]); // Block
+    push_op(&mut w, 71, &[ID_PARAMS, 34, 0]);
+    push_op(&mut w, 71, &[ID_PARAMS, 33, 2]);
+
+    // Types
+    push_op(&mut w, 19, &[ID_VOID]);
+    push_op(&mut w, 33, &[ID_FN_TY, ID_VOID]);
+    push_op(&mut w, 20, &[ID_BOOL]);
+    push_op(&mut w, 21, &[ID_U32, 32, 0]);
+    push_op(&mut w, 23, &[ID_V3U, ID_U32, 3]);
+    push_op(&mut w, 32, &[ID_PTR_IN_V3U, 1, ID_V3U]);
+    push_op(&mut w, 32, &[ID_PTR_IN_U32, 1, ID_U32]);
+    push_op(&mut w, 29, &[ID_U32_ARR, ID_U32]);
+    push_op(&mut w, 30, &[ID_SSBO_STRUCT, ID_U32_ARR]);
+    push_op(&mut w, 32, &[ID_PTR_SSBO_STRUCT, 12, ID_SSBO_STRUCT]);
+    push_op(&mut w, 32, &[ID_PTR_SSBO_U32, 12, ID_U32]);
+    push_op(&mut w, 30, &[ID_UBO_STRUCT, ID_U32, ID_U32, ID_U32, ID_U32]);
+    push_op(&mut w, 32, &[ID_PTR_UBO_STRUCT, 2, ID_UBO_STRUCT]);
+    push_op(&mut w, 32, &[ID_PTR_UBO_U32, 2, ID_U32]);
+
+    // Constants
+    push_op(&mut w, 43, &[ID_U32, ID_C0, 0]);
+    push_op(&mut w, 43, &[ID_U32, ID_C1, 1]);
+    push_op(&mut w, 43, &[ID_U32, ID_C2, 2]);
+    push_op(&mut w, 43, &[ID_U32, ID_C3, 3]);
+    push_op(&mut w, 43, &[ID_U32, ID_C4, 4]);
+    push_op(&mut w, 43, &[ID_U32, ID_CFF, 0xFF]);
+    push_op(&mut w, 43, &[ID_U32, ID_C8, 8]);
+    push_op(&mut w, 43, &[ID_U32, ID_C16, 16]);
+    push_op(&mut w, 43, &[ID_U32, ID_C24, 24]);
+
+    // Global variables
+    push_op(&mut w, 59, &[ID_PTR_IN_V3U, ID_GID, 1]);
+    push_op(&mut w, 59, &[ID_PTR_SSBO_STRUCT, ID_SRC, 12]);
+    push_op(&mut w, 59, &[ID_PTR_SSBO_STRUCT, ID_DST, 12]);
+    push_op(&mut w, 59, &[ID_PTR_UBO_STRUCT, ID_PARAMS, 2]);
+
+    let lbl_entry = alloc_id();
+    let lbl_body = alloc_id();
+    let lbl_aligned = alloc_id();
+    let lbl_bytes = alloc_id();
+    let lbl_after = alloc_id();
+    let lbl_merge = alloc_id();
+
+    push_op(&mut w, 54, &[ID_VOID, ID_MAIN, 0, ID_FN_TY]);
+    push_op(&mut w, 248, &[lbl_entry]);
+
+    let p_tid = alloc_id();
+    let tid = alloc_id();
+    let p_wc = alloc_id();
+    let wc = alloc_id();
+    let oob = alloc_id();
+    push_op(&mut w, 65, &[ID_PTR_IN_U32, p_tid, ID_GID, ID_C0]);
+    push_op(&mut w, 61, &[ID_U32, tid, p_tid]);
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, p_wc, ID_PARAMS, ID_C3]);
+    push_op(&mut w, 61, &[ID_U32, wc, p_wc]);
+    push_op(&mut w, 174, &[ID_BOOL, oob, tid, wc]); // OpUGreaterThanEqual
+    push_op(&mut w, 247, &[lbl_merge, 0]);
+    push_op(&mut w, 250, &[oob, lbl_merge, lbl_body]);
+
+    push_op(&mut w, 248, &[lbl_body]);
+    let p_src_off = alloc_id();
+    let src_off = alloc_id();
+    let p_dst_off = alloc_id();
+    let dst_off = alloc_id();
+    let p_num_bytes = alloc_id();
+    let num_bytes = alloc_id();
+    let first_word = alloc_id();
+    let out_word_idx = alloc_id();
+    let or_sd = alloc_id();
+    let or_all = alloc_id();
+    let rem_mask = alloc_id();
+    let is_aligned = alloc_id();
+
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, p_src_off, ID_PARAMS, ID_C0]);
+    push_op(&mut w, 61, &[ID_U32, src_off, p_src_off]);
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, p_dst_off, ID_PARAMS, ID_C1]);
+    push_op(&mut w, 61, &[ID_U32, dst_off, p_dst_off]);
+    push_op(&mut w, 65, &[ID_PTR_UBO_U32, p_num_bytes, ID_PARAMS, ID_C2]);
+    push_op(&mut w, 61, &[ID_U32, num_bytes, p_num_bytes]);
+    push_op(&mut w, 194, &[ID_U32, first_word, dst_off, ID_C2]);
+    push_op(&mut w, 128, &[ID_U32, out_word_idx, first_word, tid]);
+
+    // Fast path when src_off, dst_off, and num_bytes are all 4-byte aligned.
+    push_op(&mut w, 197, &[ID_U32, or_sd, src_off, dst_off]);
+    push_op(&mut w, 197, &[ID_U32, or_all, or_sd, num_bytes]);
+    push_op(&mut w, 199, &[ID_U32, rem_mask, or_all, ID_C3]);
+    push_op(&mut w, 170, &[ID_BOOL, is_aligned, rem_mask, ID_C0]); // OpIEqual
+    push_op(&mut w, 247, &[lbl_after, 0]);
+    push_op(&mut w, 250, &[is_aligned, lbl_aligned, lbl_bytes]);
+
+    // Aligned 32-bit word copy
+    push_op(&mut w, 248, &[lbl_aligned]);
+    let src_first_word = alloc_id();
+    let in_word_idx = alloc_id();
+    let p_in = alloc_id();
+    let in_val = alloc_id();
+    let p_out_a = alloc_id();
+    push_op(&mut w, 194, &[ID_U32, src_first_word, src_off, ID_C2]);
+    push_op(&mut w, 128, &[ID_U32, in_word_idx, src_first_word, tid]);
+    push_op(
+        &mut w,
+        65,
+        &[ID_PTR_SSBO_U32, p_in, ID_SRC, ID_C0, in_word_idx],
+    );
+    push_op(&mut w, 61, &[ID_U32, in_val, p_in]);
+    push_op(
+        &mut w,
+        65,
+        &[ID_PTR_SSBO_U32, p_out_a, ID_DST, ID_C0, out_word_idx],
+    );
+    push_op(&mut w, 62, &[p_out_a, in_val]);
+    push_op(&mut w, 249, &[lbl_after]);
+
+    // Exact byte-granular copy (preserves unmodified head/tail bytes in dst[out_word_idx]).
+    push_op(&mut w, 248, &[lbl_bytes]);
+    let word_byte_base = alloc_id();
+    let dst_end = alloc_id();
+    let p_old_dst = alloc_id();
+    let old_dst = alloc_id();
+    push_op(&mut w, 196, &[ID_U32, word_byte_base, out_word_idx, ID_C2]);
+    push_op(&mut w, 128, &[ID_U32, dst_end, dst_off, num_bytes]);
+    push_op(
+        &mut w,
+        65,
+        &[ID_PTR_SSBO_U32, p_old_dst, ID_DST, ID_C0, out_word_idx],
+    );
+    push_op(&mut w, 61, &[ID_U32, old_dst, p_old_dst]);
+
+    let mut acc = ID_C0;
+    for (byte_c, shift_c) in [
+        (ID_C0, ID_C0),
+        (ID_C1, ID_C8),
+        (ID_C2, ID_C16),
+        (ID_C3, ID_C24),
+    ] {
+        let bp = alloc_id();
+        let in_lo = alloc_id();
+        let in_hi = alloc_id();
+        let in_rng = alloc_id();
+        let rel_b = alloc_id();
+        let sb = alloc_id();
+        let safe_sb = alloc_id();
+        let sb_word = alloc_id();
+        let sb_lane = alloc_id();
+        let sb_shift = alloc_id();
+        let p_sw = alloc_id();
+        let sw = alloc_id();
+        let sw_shr = alloc_id();
+        let src_byte = alloc_id();
+        let dst_shr = alloc_id();
+        let dst_byte = alloc_id();
+        let picked = alloc_id();
+        let placed = alloc_id();
+
+        push_op(&mut w, 128, &[ID_U32, bp, word_byte_base, byte_c]);
+        push_op(&mut w, 174, &[ID_BOOL, in_lo, bp, dst_off]); // bp >= dst_off
+        push_op(&mut w, 176, &[ID_BOOL, in_hi, bp, dst_end]); // bp < dst_end
+        push_op(&mut w, 167, &[ID_BOOL, in_rng, in_lo, in_hi]);
+        push_op(&mut w, 130, &[ID_U32, rel_b, bp, dst_off]);
+        push_op(&mut w, 128, &[ID_U32, sb, src_off, rel_b]);
+        push_op(&mut w, 169, &[ID_U32, safe_sb, in_rng, sb, src_off]);
+        push_op(&mut w, 194, &[ID_U32, sb_word, safe_sb, ID_C2]);
+        push_op(&mut w, 199, &[ID_U32, sb_lane, safe_sb, ID_C3]);
+        push_op(&mut w, 196, &[ID_U32, sb_shift, sb_lane, ID_C3]); // * 8
+        push_op(&mut w, 65, &[ID_PTR_SSBO_U32, p_sw, ID_SRC, ID_C0, sb_word]);
+        push_op(&mut w, 61, &[ID_U32, sw, p_sw]);
+        push_op(&mut w, 194, &[ID_U32, sw_shr, sw, sb_shift]);
+        push_op(&mut w, 199, &[ID_U32, src_byte, sw_shr, ID_CFF]);
+        push_op(&mut w, 194, &[ID_U32, dst_shr, old_dst, shift_c]);
+        push_op(&mut w, 199, &[ID_U32, dst_byte, dst_shr, ID_CFF]);
+        push_op(&mut w, 169, &[ID_U32, picked, in_rng, src_byte, dst_byte]);
+        push_op(&mut w, 196, &[ID_U32, placed, picked, shift_c]);
+        acc = if acc == ID_C0 {
+            placed
+        } else {
+            let next_acc = alloc_id();
+            push_op(&mut w, 197, &[ID_U32, next_acc, acc, placed]);
+            next_acc
+        };
+    }
+    push_op(&mut w, 62, &[p_old_dst, acc]);
+    push_op(&mut w, 249, &[lbl_after]);
+
+    push_op(&mut w, 248, &[lbl_after]);
+    push_op(&mut w, 249, &[lbl_merge]);
+
+    push_op(&mut w, 248, &[lbl_merge]);
+    push_op(&mut w, 253, &[]);
+    push_op(&mut w, 56, &[]);
+
+    w[3] = next_id;
+    w
+}
+
 impl D3d12VkExecutor {
     fn resolve_indirect_stride(stride: u32, min_stride: u32) -> Option<u32> {
         let eff = if stride == 0 { min_stride } else { stride };
@@ -414,6 +690,301 @@ impl D3d12VkExecutor {
             pipeline,
         });
         Ok((set_layout, pipe_layout, pipeline))
+    }
+
+    fn ensure_predicated_copy_buffer_pipe(
+        &mut self,
+    ) -> Result<(VkDescriptorSetLayout, VkPipelineLayout, VkPipeline), AlError> {
+        if let Some(cp) = &self.predicated_copy_buffer {
+            return Ok((cp.set_layout, cp.pipe_layout, cp.pipeline));
+        }
+        let dev = self.vk_dev.vk_device();
+        let bindings = [
+            VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+            VkDescriptorSetLayoutBinding {
+                binding: 2,
+                descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            },
+        ];
+        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: bindings.len() as u32,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.fns.create_descriptor_set_layout)(dev, &dsl_ci, ptr::null(), &mut set_layout)
+        };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateDescriptorSetLayout(predicated_copy_buffer) failed: {res}"),
+            ));
+        }
+        let pl_ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &set_layout,
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let mut pipe_layout: VkPipelineLayout = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.vk_dev.device_fns().create_pipeline_layout)(
+                dev,
+                &pl_ci,
+                ptr::null(),
+                &mut pipe_layout,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe { (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreatePipelineLayout(predicated_copy_buffer) failed: {res}"),
+            ));
+        }
+        let spv = build_predicated_copy_buffer_spirv();
+        let shader = match self.create_shader_module(&spv) {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    (self.vk_dev.device_fns().destroy_pipeline_layout)(
+                        dev,
+                        pipe_layout,
+                        ptr::null(),
+                    );
+                    (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+                }
+                return Err(e);
+            }
+        };
+        let ci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: shader,
+                p_name: c"main".as_ptr().cast(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: VK_NULL_HANDLE,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+        let res = unsafe {
+            (self.fns.create_compute_pipelines)(
+                dev,
+                self.pipeline_cache,
+                1,
+                &ci,
+                ptr::null(),
+                &mut pipeline,
+            )
+        };
+        if res != VK_SUCCESS {
+            unsafe {
+                (self.vk_dev.device_fns().destroy_shader_module)(dev, shader, ptr::null());
+                (self.vk_dev.device_fns().destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
+                (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateComputePipelines(predicated_copy_buffer) failed: {res}"),
+            ));
+        }
+        self.predicated_copy_buffer = Some(PredicatedCopyBufferPipe {
+            set_layout,
+            pipe_layout,
+            shader,
+            pipeline,
+        });
+        Ok((set_layout, pipe_layout, pipeline))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_predicated_copy_buffer(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        batch_pool: &mut BatchDescPoolState,
+        cur_predication: Option<(u64, u64, u32)>,
+        src_vk: VkBuffer,
+        src_size: u64,
+        src_offset: u64,
+        dst_vk: VkBuffer,
+        dst_size: u64,
+        dst_offset: u64,
+        copy_sz: u64,
+    ) -> Result<(), AlError> {
+        if copy_sz == 0 {
+            return Ok(());
+        }
+        const SSBO_ALIGN_MASK: u64 = 255;
+        const MAX_WORDS_PER_DISPATCH: u64 = 65_535 * 64;
+
+        let (set_layout, pipe_layout, pipeline) = self.ensure_predicated_copy_buffer_pipe()?;
+        let first_word = dst_offset >> 2;
+        let last_word = (dst_offset + copy_sz - 1) >> 2;
+        let total_words = last_word - first_word + 1;
+        let dst_end = dst_offset + copy_sz;
+
+        unsafe {
+            (self.vk_dev.device_fns().cmd_bind_pipeline)(
+                vk_cmd,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipeline,
+            );
+        }
+
+        let pred_active = self.begin_conditional_rendering_if_active(vk_cmd, cur_predication);
+        let mut word_cursor = first_word;
+        let mut remaining_words = total_words;
+        let mut rec_err: Option<AlError> = None;
+        while remaining_words > 0 {
+            let chunk_words = remaining_words.min(MAX_WORDS_PER_DISPATCH);
+            let chunk_word_end = word_cursor + chunk_words;
+            let chunk_dst_start = dst_offset.max(word_cursor << 2);
+            let chunk_dst_end = dst_end.min(chunk_word_end << 2);
+            let chunk_len = chunk_dst_end - chunk_dst_start;
+            let chunk_src_start = src_offset + (chunk_dst_start - dst_offset);
+
+            let src_aligned = chunk_src_start & !SSBO_ALIGN_MASK;
+            let dst_aligned = chunk_dst_start & !SSBO_ALIGN_MASK;
+            let src_rel = (chunk_src_start - src_aligned) as u32;
+            let dst_rel = (chunk_dst_start - dst_aligned) as u32;
+            let chunk_len_u32 = chunk_len as u32;
+            let chunk_words_u32 = chunk_words as u32;
+
+            let param_res =
+                self.alloc_inline_ubo_slice(&[src_rel, dst_rel, chunk_len_u32, chunk_words_u32]);
+            let (param_vk, param_off, param_range) = match param_res {
+                Ok(v) => v,
+                Err(e) => {
+                    rec_err = Some(e);
+                    break;
+                }
+            };
+            let dset = match self.alloc_single_descriptor_set(batch_pool, set_layout) {
+                Ok(d) => d,
+                Err(e) => {
+                    rec_err = Some(e);
+                    break;
+                }
+            };
+            let buf_infos = [
+                VkDescriptorBufferInfo {
+                    buffer: src_vk,
+                    offset: src_aligned,
+                    range: src_size.saturating_sub(src_aligned),
+                },
+                VkDescriptorBufferInfo {
+                    buffer: dst_vk,
+                    offset: dst_aligned,
+                    range: dst_size.saturating_sub(dst_aligned),
+                },
+                VkDescriptorBufferInfo {
+                    buffer: param_vk,
+                    offset: param_off,
+                    range: param_range.min(16),
+                },
+            ];
+            let writes = [
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: &buf_infos[0],
+                    p_texel_buffer_view: ptr::null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: 1,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: &buf_infos[1],
+                    p_texel_buffer_view: ptr::null(),
+                },
+                VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: dset,
+                    dst_binding: 2,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: &buf_infos[2],
+                    p_texel_buffer_view: ptr::null(),
+                },
+            ];
+            unsafe {
+                (self.fns.update_descriptor_sets)(
+                    self.vk_dev.vk_device(),
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+                (self.fns.cmd_bind_descriptor_sets)(
+                    vk_cmd,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_layout,
+                    0,
+                    1,
+                    &dset,
+                    0,
+                    ptr::null(),
+                );
+                (self.fns.cmd_dispatch)(vk_cmd, chunk_words_u32.div_ceil(64), 1, 1);
+            }
+
+            word_cursor = chunk_word_end;
+            remaining_words -= chunk_words;
+        }
+        if let Some(end_cr) = pred_active {
+            unsafe { end_cr(vk_cmd) };
+        }
+        if let Some(e) = rec_err {
+            return Err(e);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -2788,19 +2788,55 @@ impl D3d12VkExecutor {
                     if let Some(pr) = prof_rec.as_mut() {
                         pr.begin_span(self.fns.cmd_write_timestamp, vk_cmd, ProfSpanKind::Copy);
                     }
+                    let use_predicated_copy = queue_kind != D3d12ExecQueueKind::Copy
+                        && self.vk_dev.supports_conditional_rendering()
+                        && cur_predication.is_some_and(|(pred_id, pred_off, pred_op)| {
+                            self.buffers.get(&pred_id).is_some_and(|b| {
+                                resolve_conditional_rendering_params(
+                                    pred_off,
+                                    b.size_bytes,
+                                    pred_op,
+                                )
+                                .is_some()
+                            })
+                        });
                     let mut batch = TranslatedBarrierBatch::default();
-                    self.queue_buffer_hazard_into_batch(
-                        &mut batch,
-                        *src_id,
-                        VkPipelineStageFlags2::TRANSFER_BIT,
-                        VkAccessFlags2::TRANSFER_READ_BIT,
-                    );
-                    self.queue_buffer_hazard_into_batch(
-                        &mut batch,
-                        *dst_id,
-                        VkPipelineStageFlags2::TRANSFER_BIT,
-                        VkAccessFlags2::TRANSFER_WRITE_BIT,
-                    );
+                    if use_predicated_copy {
+                        if let Some((pred_id, _, _)) = cur_predication {
+                            self.queue_buffer_hazard_into_batch(
+                                &mut batch,
+                                pred_id,
+                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                                VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                            );
+                        }
+                        self.queue_buffer_hazard_into_batch(
+                            &mut batch,
+                            *src_id,
+                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT
+                                | VkPipelineStageFlags2::TRANSFER_BIT,
+                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::TRANSFER_READ_BIT,
+                        );
+                        self.queue_buffer_hazard_into_batch(
+                            &mut batch,
+                            *dst_id,
+                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            VkAccessFlags2::SHADER_READ_BIT | VkAccessFlags2::SHADER_WRITE_BIT,
+                        );
+                    } else {
+                        self.queue_buffer_hazard_into_batch(
+                            &mut batch,
+                            *src_id,
+                            VkPipelineStageFlags2::TRANSFER_BIT,
+                            VkAccessFlags2::TRANSFER_READ_BIT,
+                        );
+                        self.queue_buffer_hazard_into_batch(
+                            &mut batch,
+                            *dst_id,
+                            VkPipelineStageFlags2::TRANSFER_BIT,
+                            VkAccessFlags2::TRANSFER_WRITE_BIT,
+                        );
+                    }
                     self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, &mut vk_barriers);
                     let copy_info = if let (Some(dst), Some(src)) =
                         (self.buffers.get(dst_id), self.buffers.get(src_id))
@@ -2814,23 +2850,59 @@ impl D3d12VkExecutor {
                             *dst_offset,
                             copy_sz,
                         );
-                        Some((src.buffer, dst.buffer, copy_sz, plan))
+                        Some((
+                            src.buffer,
+                            src.size_bytes,
+                            dst.buffer,
+                            dst.size_bytes,
+                            copy_sz,
+                            plan,
+                        ))
                     } else {
                         None
                     };
-                    if let Some((src_vk, dst_vk, copy_sz, plan)) = copy_info {
+                    if let Some((src_vk, src_size, dst_vk, dst_size, copy_sz, plan)) = copy_info {
                         match plan {
                             BufferCopyPlan::NoOp => {}
                             BufferCopyPlan::Direct => {
-                                let region = [*src_offset, *dst_offset, copy_sz];
-                                unsafe {
-                                    (self.vk_dev.device_fns().cmd_copy_buffer)(
-                                        vk_cmd, src_vk, dst_vk, 1, &region,
-                                    );
-                                }
-                                if let Some(d) = self.buffers.get_mut(dst_id) {
-                                    d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
-                                    d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                if use_predicated_copy {
+                                    // Vulkan excludes vkCmdCopyBuffer from VK_EXT_conditional_rendering;
+                                    // dispatch a predicated compute copy so CopyBufferRegion honors
+                                    // D3D12 SetPredication faithfully.
+                                    self.record_predicated_copy_buffer(
+                                        vk_cmd,
+                                        batch_pool,
+                                        cur_predication,
+                                        src_vk,
+                                        src_size,
+                                        *src_offset,
+                                        dst_vk,
+                                        dst_size,
+                                        *dst_offset,
+                                        copy_sz,
+                                    )?;
+                                    last_cmp_pipe = VK_NULL_HANDLE;
+                                    last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                                    last_cmp_dset_key = None;
+                                    if let Some(d) = self.buffers.get_mut(dst_id) {
+                                        d.pending_write_stage2 =
+                                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
+                                        d.pending_write_access2 =
+                                            VkAccessFlags2::SHADER_WRITE_BIT.0;
+                                    }
+                                } else {
+                                    let region = [*src_offset, *dst_offset, copy_sz];
+                                    unsafe {
+                                        (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                            vk_cmd, src_vk, dst_vk, 1, &region,
+                                        );
+                                    }
+                                    if let Some(d) = self.buffers.get_mut(dst_id) {
+                                        d.pending_write_stage2 =
+                                            VkPipelineStageFlags2::TRANSFER_BIT.0;
+                                        d.pending_write_access2 =
+                                            VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                    }
                                 }
                                 wrote_gpu_work = true;
                             }
@@ -2854,19 +2926,45 @@ impl D3d12VkExecutor {
                                     queue_kind,
                                     &mut vk_barriers,
                                 );
-                                let r_from_bounce = [0, *dst_offset, copy_sz];
-                                unsafe {
-                                    (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                if use_predicated_copy {
+                                    self.record_predicated_copy_buffer(
                                         vk_cmd,
+                                        batch_pool,
+                                        cur_predication,
                                         bounce,
+                                        copy_sz.max(256),
+                                        0,
                                         dst_vk,
-                                        1,
-                                        &r_from_bounce,
-                                    );
-                                }
-                                if let Some(d) = self.buffers.get_mut(dst_id) {
-                                    d.pending_write_stage2 = VkPipelineStageFlags2::TRANSFER_BIT.0;
-                                    d.pending_write_access2 = VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                        dst_size,
+                                        *dst_offset,
+                                        copy_sz,
+                                    )?;
+                                    last_cmp_pipe = VK_NULL_HANDLE;
+                                    last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                                    last_cmp_dset_key = None;
+                                    if let Some(d) = self.buffers.get_mut(dst_id) {
+                                        d.pending_write_stage2 =
+                                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT.0;
+                                        d.pending_write_access2 =
+                                            VkAccessFlags2::SHADER_WRITE_BIT.0;
+                                    }
+                                } else {
+                                    let r_from_bounce = [0, *dst_offset, copy_sz];
+                                    unsafe {
+                                        (self.vk_dev.device_fns().cmd_copy_buffer)(
+                                            vk_cmd,
+                                            bounce,
+                                            dst_vk,
+                                            1,
+                                            &r_from_bounce,
+                                        );
+                                    }
+                                    if let Some(d) = self.buffers.get_mut(dst_id) {
+                                        d.pending_write_stage2 =
+                                            VkPipelineStageFlags2::TRANSFER_BIT.0;
+                                        d.pending_write_access2 =
+                                            VkAccessFlags2::TRANSFER_WRITE_BIT.0;
+                                    }
                                 }
                                 wrote_gpu_work = true;
                             }

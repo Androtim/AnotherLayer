@@ -4029,7 +4029,9 @@ impl D3d12VkExecutor {
         needed: u64,
     ) -> Result<VkBuffer, AlError> {
         let alloc_bytes = needed.max(256);
-        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        let usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         let preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         let fallback = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         let (buf, mem) =
