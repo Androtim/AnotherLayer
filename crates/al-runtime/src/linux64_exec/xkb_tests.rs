@@ -924,6 +924,17 @@ fn keyboard_xkb_focus_restores_altgr_alongside_menu_mod1() {
     );
 }
 
+#[test]
+fn keyboard_xkb_focus_keeps_menu_actions_mutually_exclusive() {
+    // Only Menu can supply Mod4. Its Mod5 action is on a different
+    // level, so right Alt must be the selector in this snapshot.
+    check_altgr_while_releasing_menu(
+        r#"type="CTRL_MENU", [ Alt_L, ISO_Level3_Shift ],
+            actions[Group1]=[ SetMods(modifiers=Mod1+Mod4), SetMods(modifiers=Mod5) ]"#,
+        MOD1 | MOD4 | MOD5,
+    );
+}
+
 fn shift_mod3_keymap(selector: &str, action: &str, menu: &str) -> TestKeyboard {
     TestKeyboard::from_keymap(&format!(
         r#"xkb_keymap {{

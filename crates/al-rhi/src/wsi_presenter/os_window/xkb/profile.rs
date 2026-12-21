@@ -121,67 +121,72 @@ impl Projection {
         // SAFETY: this reads the live client state. Latched and locked
         // modifiers can select a level, but do not identify a held key action.
         let depressed = unsafe { (self.serialize_mods)(map.state, DEPRESSED_MODS) };
-        let held = |code| codes.clone().any(|key| key == code);
-        let possible = |mask| depressed & mask == mask;
-        let supplied_by_others = |code| {
-            codes
-                .clone()
-                .filter(|&key| key != code)
-                .fold(0, |bits, key| {
-                    // SAFETY: this is a name lookup on the live keymap.
-                    if unsafe { (map.name)(map.keymap, key) }.is_null() {
-                        return bits;
-                    }
-                    // Test whole actions before combining their contributions.
-                    // A composite action needs every bit in the snapshot.
-                    self.focus_masks(map, key, &sample)
-                        .into_iter()
-                        .flatten()
-                        .filter(|&mask| possible(mask))
-                        .fold(bits, |bits, mask| bits | mask)
-                })
-        };
-        let mut actions = HeldActions::default();
-        let mask = sample.held_alt_mask;
-        if let Some(alt) = sample
-            .alt_code
-            .filter(|&key| mask != 0 && possible(mask) && held(key))
-        {
-            let other = supplied_by_others(alt);
-            // Two keys can hold the same selector. Reject AltGr only if
-            // an ordinary right Alt action also fits and either accounts
-            // for a unique bit or leaves no selector bit unexplained.
-            let ordinary = self
-                .focus_masks(map, alt, &sample)
-                .into_iter()
-                .flatten()
-                .any(|m| {
-                    m != mask
-                        && possible(m)
-                        && (m & !mask & !other != 0 || (other | m) & mask == mask)
-                });
-            if !ordinary {
-                actions.0[0] = Some(alt);
-            }
+        let mut roles = [None; 3];
+        if sample.held_alt_mask != 0 {
+            roles[0] = sample.alt_code.map(|key| (key, sample.held_alt_mask));
         }
         for (i, action) in sample.shift_actions.into_iter().enumerate() {
-            let (Some(code), Some(action)) = (sample.shift_codes[i], action) else {
-                continue;
-            };
-            let mask = action.after_alt;
-            if !held(code) || !possible(mask) {
-                continue;
-            }
-            // An alternate NoAction depresses no bits at all. The absence
-            // of the ordinary Shift modifier still distinguishes it.
-            let extra = mask & !action.alone;
-            if depressed & action.alone != action.alone
-                || (extra != 0 && extra & !supplied_by_others(code) != 0)
-            {
-                actions.0[i + 1] = Some(code);
+            if let Some(action) = action.filter(|a| a.alone != a.after_alt) {
+                // A custom NoAction can suppress Shift, so zero is meaningful.
+                roles[i + 1] = sample.shift_codes[i].map(|key| (key, action.after_alt));
             }
         }
-        actions
+        if !roles
+            .iter()
+            .flatten()
+            .any(|&(code, _)| codes.clone().any(|key| key == code))
+        {
+            return HeldActions::default();
+        }
+
+        // Each held key contributes exactly one action. For each reachable
+        // mask, retain only the roles common to every way of producing it.
+        // This distinguishes two selectors from two levels of the same key.
+        let mut reachable = BTreeMap::from([(0u32, 0u8)]);
+        let mut known = 0;
+        for key in codes {
+            // SAFETY: this is a name lookup on the live keymap.
+            if unsafe { (map.name)(map.keymap, key) }.is_null() {
+                continue;
+            }
+            let role = roles.iter().position(|r| r.is_some_and(|(k, _)| k == key));
+            let masks = self.focus_masks(map, key, &sample);
+            if role.is_none() && masks.iter().flatten().all(|&m| m == 0) {
+                continue;
+            }
+            let mut next = BTreeMap::new();
+            for mask in masks.into_iter().flatten() {
+                // A composite action needs every bit in the snapshot.
+                if depressed & mask != mask {
+                    continue;
+                }
+                known |= mask;
+                let active = role
+                    .filter(|&i| roles[i] == Some((key, mask)))
+                    .map_or(0, |i| 1u8 << i);
+                for (&prefix, &common) in &reachable {
+                    let flags = common | active;
+                    next.entry(prefix | mask)
+                        .and_modify(|prior| *prior &= flags)
+                        .or_insert(flags);
+                }
+            }
+            // Bound custom maps to the number of combinations of the eight
+            // core modifiers. Do not infer a key action on overflow.
+            if next.len() > 256 {
+                return HeldActions::default();
+            }
+            if !next.is_empty() {
+                reachable = next;
+            }
+        }
+        // Unmeasured modifier bits cannot identify a retained action.
+        let common = reachable.get(&known).copied().unwrap_or_default();
+        HeldActions(std::array::from_fn(|i| {
+            roles[i]
+                .filter(|_| common & (1 << i) != 0)
+                .map(|(key, _)| key)
+        }))
     }
 
     fn focus_masks(&self, map: &Map, code: u32, sample: &Sample) -> FocusMasks {

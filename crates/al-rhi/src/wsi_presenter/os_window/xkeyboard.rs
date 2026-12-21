@@ -718,6 +718,15 @@ mod tests {
     }
 
     #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_with_exclusive_menu_actions() {
+        check_right_alt_after_menu_release(
+            r#"type="CTRL_MENU", [ Alt_L, ISO_Level3_Shift ],
+                actions[Group1]=[ SetMods(modifiers=Mod1+Mod4), SetMods(modifiers=Mod5) ]"#,
+            200,
+        );
+    }
+
+    #[test]
     fn xcb_suppression_covers_the_server_keycode_range() {
         let mut x = Input {
             focused: true,
