@@ -1108,6 +1108,38 @@ fn keyboard_xkb_shift_action_after_altgr() {
                     send(&mut host, env, hwnd, [0; 4], &[(100, false)]);
                 }
                 while get(hwnd, PM_REMOVE).is_some() {}
+                // Compact the queue once or twice before the guest sees
+                // either modifier. Only Shift survives the completed Alt tap.
+                if alt_first {
+                    host.send(hwnd, [0; 4], &[(100, true)]);
+                    host.send(hwnd, [32, 0, 0, 0], &[(code, true)]);
+                } else {
+                    host.send(hwnd, [0; 4], &[(code, true)]);
+                    host.send(hwnd, [1, 0, 0, 0], &[(100, true)]);
+                }
+                host.send(hwnd, [mask, 0, 0, 0], &[(100, false)]);
+                let remaining = if alt_first { 64 } else { 1 };
+                let count = if alt_up_first { 4100 } else { 8200 };
+                let taps: Vec<_> = (0..count).flat_map(|_| [(31, true), (31, false)]).collect();
+                host.send(hwnd, [remaining, 0, 0, 0], &taps);
+                pump_virtual_hwnd_events(env);
+                let mut messages = 0;
+                while let Some(msg) = get(hwnd, PM_REMOVE) {
+                    assert_eq!(msg.w_param, 83);
+                    messages += 1;
+                }
+                assert!(messages < 64);
+                assert!(unsafe { hle_get_key_state(16) } < 0);
+                assert!(unsafe { hle_get_key_state(17) } >= 0);
+                assert!(unsafe { hle_get_key_state(165) } >= 0);
+                compare_keys(
+                    &mut host,
+                    remaining,
+                    Some(if alt_first { 'a' } else { 'A' }),
+                    other,
+                );
+                send(&mut host, env, hwnd, [0; 4], &[(code, false)]);
+                take(hwnd, 0x101, 16, code as u16);
                 // A new Shift press without AltGr is ordinary Shift again.
                 shift(&mut host, 0);
                 compare_keys(&mut host, 1, Some('A'), 's');

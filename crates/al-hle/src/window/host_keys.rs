@@ -460,7 +460,11 @@ impl WindowRuntime {
         // A Shift action lasts until its own release, even if right Alt
         // is released or pressed again first.
         if matches!(key.vkey, 160 | 161) && matches!(key.action, Down | Held | Up) {
-            keyboard.shift_after_alt[usize::from(key.vkey - 160)] = !up && keyboard.right_alt_level;
+            keyboard.shift_after_alt[usize::from(key.vkey - 160)] = match key.action {
+                Held if layout.profile.is_some() => key.altgr,
+                Up => false,
+                _ => keyboard.right_alt_level,
+            };
         }
         if right_alt_make {
             // A restored press can carry a newer group's profile. Keep the

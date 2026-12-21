@@ -2405,9 +2405,10 @@ mod os_window {
                         let (order, state, profile) = current.unwrap_or((seq, key, profile));
                         key.layout = state.layout;
                         key.locks = state.locks;
-                        // Only a profiled make identifies Right Alt's action.
+                        // A profiled make records the right Alt action and
+                        // whether it was active when each Shift went down.
                         // Legacy snapshots carry the current modifier mask.
-                        if key.vkey != 165 || profile.is_none() {
+                        if !matches!(key.vkey, 160 | 161 | 165) || profile.is_none() {
                             key.altgr = state.altgr;
                         }
                         trailing.push((order, Keyboard(key), profile.clone()));
@@ -2797,7 +2798,15 @@ mod os_window {
                     if !entry.visible || entry.width == 0 || entry.height == 0 {
                         continue;
                     }
-                    let key = *key;
+                    let mut key = *key;
+                    if matches!(key.vkey, 160 | 161)
+                        && key.action == KeyAction::Down
+                        && profile.is_some()
+                    {
+                        // A complete right Alt tap may disappear during
+                        // compaction. Save its action on the Shift make.
+                        key.altgr = entry.held.values().any(|k| k.vkey == 165 && k.altgr);
+                    }
                     entry.queue_with_profile(VirtualWindowEvent::Keyboard(key), profile.clone());
                     entry.keyboard_active = key.action != KeyAction::Reset;
                     match key.action {

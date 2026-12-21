@@ -413,8 +413,9 @@ These are per-window project limits. Applications should drain input regularly.
   still held. A whole tap can disappear, even a modifier press and release
   within a shortcut. The bridge keeps focus loss and the latest layout
   and lock changes. It silently restores keys still down at the end,
-  including positions released and pressed again. The profile keeps the
-  right Alt action from the original press. A second overflow can select
+  including positions released and pressed again. The bridge remembers
+  the original right Alt action and whether it was active when each Shift
+  key went down. A second overflow can select
   individual held keys even when they share the order of one layout
   update. Pointer and resize events stay queued.
 - The window queue holds 1,024 physical key messages. It reserves both
