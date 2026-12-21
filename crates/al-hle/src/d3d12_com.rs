@@ -5395,6 +5395,12 @@ impl D3D12ComBridge {
                         } => {
                             referenced_ids.push(*dst_res_id);
                             has_query_resolves = true;
+                            maybe_queue_readback(
+                                &st.resources,
+                                *dst_res_id,
+                                &mut seen_readback_ids,
+                                &mut readback_targets,
+                            );
                             exec_commands.push(D3d12ExecCommand::ResolveQueryData {
                                 query_heap_id: *query_heap_id,
                                 query_type: *query_type,

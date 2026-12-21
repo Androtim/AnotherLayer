@@ -7682,3 +7682,44 @@ fn entry490_d3d12_typeless_dual_rtv_emits_format_overrides() {
     copy_single_descriptor(&mut st, h_srgb_copy, h_unknown);
     assert_eq!(st.rtv_formats.get(&h_srgb_copy), None);
 }
+
+#[test]
+fn entry493_resolve_query_data_queues_readback_target() {
+    let mut resources = BTreeMap::new();
+    let rb_desc = D3d12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: 64,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        ..D3d12ResourceDesc::default()
+    };
+    let make_entry = |id: u64, heap_kind: u32| ResourceEntry {
+        desc: rb_desc,
+        heap_kind,
+        host_upload_capable: heap_kind == 2,
+        dirty_from_cpu: false,
+        current_state: D3D12_RESOURCE_STATE_COMMON,
+        gpu_va: id * 0x1000,
+        cpu_backing: Some(Pin::new(vec![0u8; 64].into_boxed_slice())),
+        placed_heap: None,
+        vram_charged_bytes: 0,
+        is_swapchain_backbuffer: false,
+        resident: true,
+        residency_count: 1,
+        residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+        is_reserved: false,
+    };
+    resources.insert(10, make_entry(10, 3)); // D3D12_HEAP_TYPE_READBACK
+    resources.insert(11, make_entry(11, 1)); // D3D12_HEAP_TYPE_DEFAULT
+    resources.insert(12, make_entry(12, 4)); // custom CPU-readable heap
+
+    let mut seen = Vec::new();
+    let mut targets = Vec::new();
+    maybe_queue_readback(&resources, 10, &mut seen, &mut targets);
+    maybe_queue_readback(&resources, 10, &mut seen, &mut targets);
+    maybe_queue_readback(&resources, 11, &mut seen, &mut targets);
+    maybe_queue_readback(&resources, 12, &mut seen, &mut targets);
+    assert_eq!(targets, vec![(10, 64), (12, 64)]);
+    assert_eq!(seen, vec![10, 12]);
+}
