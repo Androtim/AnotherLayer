@@ -8917,7 +8917,7 @@ impl<'a> Lowerer<'a> {
                 let mask = ty_mask(&v.ty);
                 for (i, (&d, &sr)) in out_regs.iter().zip(v.regs.iter()).enumerate() {
                     match s {
-                        ScalarTy::Float => self.sm5.emit_body(
+                        ScalarTy::Float | ScalarTy::Float16 => self.sm5.emit_body(
                             OP_MOV,
                             false,
                             false,
@@ -9157,11 +9157,11 @@ impl<'a> Lowerer<'a> {
             }
 
             match (op, scalar) {
-                (BinaryOp::Add, ScalarTy::Float) => {
+                (BinaryOp::Add, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_ADD, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Add, _) => self.sm5.emit_body(OP_IADD, false, false, &[dst, sa, sb]),
-                (BinaryOp::Sub, ScalarTy::Float) => {
+                (BinaryOp::Sub, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5
                         .emit_body(OP_ADD, false, false, &[dst, sa, sb.with_neg()]);
                 }
@@ -9177,7 +9177,7 @@ impl<'a> Lowerer<'a> {
                     );
                     self.free_regs(&[nb]);
                 }
-                (BinaryOp::Mul, ScalarTy::Float) => {
+                (BinaryOp::Mul, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Mul, ScalarTy::Int | ScalarTy::Int16) => {
@@ -9188,7 +9188,7 @@ impl<'a> Lowerer<'a> {
                     self.sm5
                         .emit_body(OP_UMUL, false, false, &[Op::null(), dst, sa, sb]);
                 }
-                (BinaryOp::Div, ScalarTy::Float) => {
+                (BinaryOp::Div, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Div, ScalarTy::Uint | ScalarTy::Uint16) => {
@@ -9202,7 +9202,7 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::Div | BinaryOp::Rem, ScalarTy::Int | ScalarTy::Int16) => {
                     self.emit_signed_idiv_irem(op == BinaryOp::Div, mask, d, ra, rb);
                 }
-                (BinaryOp::Rem, ScalarTy::Float) => {
+                (BinaryOp::Rem, ScalarTy::Float | ScalarTy::Float16) => {
                     // a - b * trunc(a / b)
                     let q = self.alloc_temp();
                     self.sm5
@@ -9229,22 +9229,22 @@ impl<'a> Lowerer<'a> {
                 (BinaryOp::BitAnd, _) => self.sm5.emit_body(OP_AND, false, false, &[dst, sa, sb]),
                 (BinaryOp::BitOr, _) => self.sm5.emit_body(OP_OR, false, false, &[dst, sa, sb]),
                 (BinaryOp::BitXor, _) => self.sm5.emit_body(OP_XOR, false, false, &[dst, sa, sb]),
-                (BinaryOp::Lt, ScalarTy::Float) => {
+                (BinaryOp::Lt, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_LT, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Gt, ScalarTy::Float) => {
+                (BinaryOp::Gt, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_LT, false, false, &[dst, sb, sa])
                 }
-                (BinaryOp::Ge, ScalarTy::Float) => {
+                (BinaryOp::Ge, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_GE, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Le, ScalarTy::Float) => {
+                (BinaryOp::Le, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_GE, false, false, &[dst, sb, sa])
                 }
-                (BinaryOp::Eq, ScalarTy::Float) => {
+                (BinaryOp::Eq, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_EQ, false, false, &[dst, sa, sb])
                 }
-                (BinaryOp::Ne, ScalarTy::Float) => {
+                (BinaryOp::Ne, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_NE, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Lt, ScalarTy::Int | ScalarTy::Int16) => {
@@ -10678,11 +10678,11 @@ impl<'a> Lowerer<'a> {
             let sa = Op::src_r(a.regs[i], [0, 1, 2, 3]);
             let sb = Op::src_r(b.regs[i], [0, 1, 2, 3]);
             match (bin_op, scalar) {
-                (BinaryOp::Add, ScalarTy::Float) => {
+                (BinaryOp::Add, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_ADD, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Add, _) => self.sm5.emit_body(OP_IADD, false, false, &[dst, sa, sb]),
-                (BinaryOp::Sub, ScalarTy::Float) => {
+                (BinaryOp::Sub, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5
                         .emit_body(OP_ADD, false, false, &[dst, sa, sb.with_neg()]);
                 }
@@ -10698,7 +10698,7 @@ impl<'a> Lowerer<'a> {
                     );
                     self.free_regs(&[nb]);
                 }
-                (BinaryOp::Mul, ScalarTy::Float) => {
+                (BinaryOp::Mul, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_MUL, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Mul, ScalarTy::Int | ScalarTy::Int16) => {
@@ -10709,7 +10709,7 @@ impl<'a> Lowerer<'a> {
                     self.sm5
                         .emit_body(OP_UMUL, false, false, &[Op::null(), dst, sa, sb]);
                 }
-                (BinaryOp::Div, ScalarTy::Float) => {
+                (BinaryOp::Div, ScalarTy::Float | ScalarTy::Float16) => {
                     self.sm5.emit_body(OP_DIV, false, false, &[dst, sa, sb])
                 }
                 (BinaryOp::Div, ScalarTy::Uint | ScalarTy::Uint16) => {
@@ -10720,7 +10720,7 @@ impl<'a> Lowerer<'a> {
                     self.sm5
                         .emit_body(OP_UDIV, false, false, &[Op::null(), dst, sa, sb]);
                 }
-                (BinaryOp::Rem, ScalarTy::Float) => {
+                (BinaryOp::Rem, ScalarTy::Float | ScalarTy::Float16) => {
                     // Spec: HLSL floating-point `%` / `%=` computes `a - b * trunc(a / b)`.
                     let q = self.alloc_temp();
                     self.sm5

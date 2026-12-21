@@ -3162,8 +3162,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pointer_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut float_types: BTreeMap<u32, u32> = BTreeMap::new();
     let mut int_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut int_signedness: BTreeMap<u32, u32> = BTreeMap::new();
     let mut vec_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut matrix_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut array_elem_types: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut array_length_ids: BTreeMap<u32, u32> = BTreeMap::new();
     let mut struct_member_types: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut buffer_var_types: Vec<(u32, u32)> = Vec::new();
     let mut id_types: BTreeMap<u32, u32> = BTreeMap::new();
@@ -3171,6 +3174,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_convert_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut pending_bitcast_checks: Vec<(u32, u32)> = Vec::new();
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut raw_int_consts: Vec<(u32, u32, u64)> = Vec::new();
+    let mut pending_access_chain_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
@@ -3495,6 +3500,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             OP_TYPE_INT => {
                 if ops.len() >= 2 {
                     int_types.insert(ops[0], ops[1]);
+                    if ops.len() >= 3 {
+                        int_signedness.insert(ops[0], ops[2]);
+                    }
                     if ops[1] == 16 {
                         has_i16_type = true;
                     } else if ops[1] == 64 {
@@ -3517,9 +3525,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     vec_types.insert(ops[0], (ops[1], ops[2]));
                 }
             }
+            OP_TYPE_MATRIX => {
+                if ops.len() >= 3 {
+                    matrix_types.insert(ops[0], (ops[1], ops[2]));
+                }
+            }
             OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY => {
                 if ops.len() >= 2 {
                     array_elem_types.insert(ops[0], ops[1]);
+                    if op == OP_TYPE_ARRAY && ops.len() >= 3 {
+                        array_length_ids.insert(ops[0], ops[2]);
+                    }
                     if op == OP_TYPE_RUNTIME_ARRAY {
                         runtime_array_elem_types.push((ops[0], ops[1]));
                     }
@@ -3555,6 +3571,18 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
                 pending_bitcast_checks.push((ops[0], ops[2]));
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpAccessChain/OpInBoundsAccessChain requires at least 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_access_chain_checks.push((op, ops[1], ops[2], ops[3..].to_vec()));
             }
             OP_STORE => {
                 if ops.len() >= 2 {
@@ -3894,6 +3922,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             => {
                 if ops.len() >= 2 {
                     const_ids.insert(ops[1]);
+                    if op == OP_CONSTANT && ops.len() >= 3 {
+                        let raw = if ops.len() >= 4 {
+                            u64::from(ops[2]) | (u64::from(ops[3]) << 32)
+                        } else {
+                            u64::from(ops[2])
+                        };
+                        raw_int_consts.push((ops[0], ops[1], raw));
+                    } else if op == OP_CONSTANT_NULL {
+                        raw_int_consts.push((ops[0], ops[1], 0));
+                    }
                 }
             }
             OP_GROUP_NON_UNIFORM_ALL
@@ -5138,6 +5176,108 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             "shader::spirv",
             "OpEmitStreamVertex/OpEndStreamPrimitive require OpCapability GeometryStreams",
         ));
+    }
+    let mut int_const_vals: BTreeMap<u32, (u64, bool)> = BTreeMap::new();
+    for (ty_id, cid, raw) in raw_int_consts {
+        let Some(&width) = int_types.get(&ty_id) else {
+            continue;
+        };
+        let signed = int_signedness.get(&ty_id).copied().unwrap_or(0) != 0;
+        let is_neg = match (signed, width) {
+            (true, 16) => (raw as u16 as i16) < 0,
+            (true, 32) => (raw as u32 as i32) < 0,
+            (true, 64) => (raw as i64) < 0,
+            _ => false,
+        };
+        let val = match width {
+            16 => u64::from(raw as u16),
+            32 => u64::from(raw as u32),
+            64 => raw,
+            _ => raw,
+        };
+        int_const_vals.insert(cid, (val, is_neg));
+    }
+    for (ac_op, res_id, base_id, indices) in pending_access_chain_checks {
+        let op_name = if ac_op == OP_IN_BOUNDS_ACCESS_CHAIN {
+            "OpInBoundsAccessChain"
+        } else {
+            "OpAccessChain"
+        };
+        let Some(&base_ptr_ty) = id_types.get(&base_id) else {
+            continue;
+        };
+        let Some(&(_, mut cur_ty)) = pointer_types.get(&base_ptr_ty) else {
+            continue;
+        };
+        for (idx_pos, &idx_id) in indices.iter().enumerate() {
+            if let Some(members) = struct_member_types.get(&cur_ty) {
+                let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) else {
+                    break;
+                };
+                if is_neg || val >= members.len() as u64 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] constant id %{idx_id} (value {val}, negative={is_neg}) out of bounds for OpTypeStruct %{cur_ty} ({} member(s))",
+                            members.len()
+                        ),
+                    ));
+                }
+                cur_ty = members[val as usize];
+            } else if let Some(&(elem_ty, comp_count)) = vec_types.get(&cur_ty) {
+                if let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) {
+                    if is_neg || val >= u64::from(comp_count) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} %{res_id} index[{idx_pos}] constant id %{idx_id} (value {val}, negative={is_neg}) out of bounds for OpTypeVector %{cur_ty} ({comp_count} component(s))"
+                            ),
+                        ));
+                    }
+                }
+                cur_ty = elem_ty;
+            } else if let Some(&(col_ty, col_count)) = matrix_types.get(&cur_ty) {
+                if let Some(&(val, is_neg)) = int_const_vals.get(&idx_id) {
+                    if is_neg || val >= u64::from(col_count) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} %{res_id} index[{idx_pos}] constant id %{idx_id} (value {val}, negative={is_neg}) out of bounds for OpTypeMatrix %{cur_ty} ({col_count} column(s))"
+                            ),
+                        ));
+                    }
+                }
+                cur_ty = col_ty;
+            } else if let Some(&len_const_id) = array_length_ids.get(&cur_ty) {
+                if let (Some(&(val, is_neg)), Some(&(arr_len, len_neg))) = (
+                    int_const_vals.get(&idx_id),
+                    int_const_vals.get(&len_const_id),
+                ) {
+                    if !len_neg && (is_neg || val >= arr_len) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} %{res_id} index[{idx_pos}] constant id %{idx_id} (value {val}, negative={is_neg}) out of bounds for OpTypeArray %{cur_ty} ({arr_len} element(s))"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                    cur_ty = elem_ty;
+                } else {
+                    break;
+                }
+            } else if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                cur_ty = elem_ty;
+            } else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} index[{idx_pos}] out of bounds: cannot index non-composite type %{cur_ty}"
+                    ),
+                ));
+            }
+        }
     }
     for (ptr_id, val_id) in pending_store_checks {
         let Some(&ptr_ty) = id_types.get(&ptr_id) else {

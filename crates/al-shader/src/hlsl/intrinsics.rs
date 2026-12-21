@@ -709,7 +709,7 @@ fn emit_dot(l: &mut Lowerer<'_>, a: &Val, b: &Val, span: Span) -> Result<Val, Hl
     let scalar = uty.scalar_kind().unwrap_or(ScalarTy::Float);
     let lanes = ty_lanes(&uty);
 
-    if scalar == ScalarTy::Float {
+    if matches!(scalar, ScalarTy::Float | ScalarTy::Float16) {
         let dst = l.alloc_temp();
         match lanes {
             1 => l.sm5.emit_body(
@@ -1015,7 +1015,7 @@ fn emit_mul_intrinsic(
             let mut regs = Vec::with_capacity(ca.regs.len());
             for (ra, rb) in ca.regs.iter().zip(cb.regs.iter()) {
                 let dst = l.alloc_temp();
-                if scalar == ScalarTy::Float {
+                if matches!(scalar, ScalarTy::Float | ScalarTy::Float16) {
                     l.sm5.emit_body(
                         OP_MUL,
                         false,
@@ -2609,12 +2609,12 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&b);
             let sk = uty.scalar_kind().unwrap_or(ScalarTy::Float);
             let opcode = match (name, sk) {
-                ("min", ScalarTy::Float) => OP_MIN,
-                ("max", ScalarTy::Float) => OP_MAX,
+                ("min", ScalarTy::Float | ScalarTy::Float16) => OP_MIN,
+                ("max", ScalarTy::Float | ScalarTy::Float16) => OP_MAX,
                 ("min", ScalarTy::Double) => SM5_OP_DMIN,
                 ("max", ScalarTy::Double) => SM5_OP_DMAX,
-                ("min", ScalarTy::Int) => OP_IMIN,
-                ("max", ScalarTy::Int) => OP_IMAX,
+                ("min", ScalarTy::Int | ScalarTy::Int16) => OP_IMIN,
+                ("max", ScalarTy::Int | ScalarTy::Int16) => OP_IMAX,
                 ("min", _) => OP_UMIN,
                 ("max", _) => OP_UMAX,
                 _ => OP_MIN,
@@ -2659,9 +2659,9 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&hi);
             let sk = uty.scalar_kind().unwrap_or(ScalarTy::Float);
             let (max_op, min_op) = match sk {
-                ScalarTy::Float => (OP_MAX, OP_MIN),
+                ScalarTy::Float | ScalarTy::Float16 => (OP_MAX, OP_MIN),
                 ScalarTy::Double => (SM5_OP_DMAX, SM5_OP_DMIN),
-                ScalarTy::Int => (OP_IMAX, OP_IMIN),
+                ScalarTy::Int | ScalarTy::Int16 => (OP_IMAX, OP_IMIN),
                 _ => (OP_UMAX, OP_UMIN),
             };
             let mask = ty_mask(&uty);
@@ -2768,9 +2768,9 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&c);
             let sk = uty.scalar_kind().unwrap_or(ScalarTy::Float);
             let mad_op = match sk {
-                ScalarTy::Float => OP_MAD,
+                ScalarTy::Float | ScalarTy::Float16 => OP_MAD,
                 ScalarTy::Double => SM5_OP_DFMA,
-                ScalarTy::Int => OP_IMAD,
+                ScalarTy::Int | ScalarTy::Int16 => OP_IMAD,
                 _ => OP_UMAD,
             };
             let mask = ty_mask(&uty);

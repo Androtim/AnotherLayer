@@ -27,6 +27,7 @@ use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSIO
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_FLOAT16: u32 = 9;
+const CAP_STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
@@ -2497,6 +2498,9 @@ impl<'a> Compiler<'a> {
                         alloc_slot(&mut used_t, &r.register)
                     };
                     let elem_spv = self.spv_type(elem, true)?;
+                    if self.ty_contains_16bit(elem, 0) {
+                        self.spv.caps.insert(CAP_STORAGE_BUFFER_16BIT_ACCESS);
+                    }
                     let (stride, elem_align) = self.std430_size_align(elem);
                     let stride = align_up(stride.max(4), elem_align.max(4));
                     let rt_arr = self.spv.t_rt_arr(elem_spv, stride);
@@ -3736,6 +3740,27 @@ impl<'a> Compiler<'a> {
     // Type Conversion & Memory Layout
     // ========================================================================
 
+    fn ty_contains_16bit(&self, ty: &Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty {
+            Ty::Scalar(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16)
+            | Ty::Vec(ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16, _)
+            | Ty::Mat {
+                elem: ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16,
+                ..
+            } => true,
+            Ty::Array(elem, _) => self.ty_contains_16bit(elem, depth + 1),
+            Ty::Struct(name) => self.structs.get(name).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|f| self.ty_contains_16bit(&f.ty, depth + 1))
+            }),
+            _ => false,
+        }
+    }
+
     fn scalar_spv(&mut self, s: ScalarTy) -> u32 {
         match s {
             ScalarTy::Void => self.spv.t_void,
@@ -4732,6 +4757,9 @@ impl<'a> Compiler<'a> {
             Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) => {
                 let rw = matches!(ty, Ty::RwStructuredBuffer(_));
                 let elem_spv = self.spv_type(elem, true)?;
+                if self.ty_contains_16bit(elem, 0) {
+                    self.spv.caps.insert(CAP_STORAGE_BUFFER_16BIT_ACCESS);
+                }
                 let (stride, elem_align) = self.std430_size_align(elem);
                 let stride = align_up(stride.max(4), elem_align.max(4));
                 let inner_rt = self.spv.t_rt_arr(elem_spv, stride);
@@ -8199,12 +8227,14 @@ impl<'a> Compiler<'a> {
                     let v = self.emit_expr(inner)?;
                     let spv_ty = self.spv_type(&v.ty, false)?;
                     let out = self.spv.alloc();
-                    let opc =
-                        if matches!(v.ty.scalar_kind(), Some(ScalarTy::Float | ScalarTy::Double)) {
-                            OP_F_NEGATE
-                        } else {
-                            OP_S_NEGATE
-                        };
+                    let opc = if matches!(
+                        v.ty.scalar_kind(),
+                        Some(ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double)
+                    ) {
+                        OP_F_NEGATE
+                    } else {
+                        OP_S_NEGATE
+                    };
                     push_inst(&mut self.fn_body, opc, &[spv_ty, out, v.id]);
                     Ok(Val { id: out, ty: v.ty })
                 }
@@ -10346,7 +10376,10 @@ impl<'a> Compiler<'a> {
             // Common math intrinsics
             "abs" => {
                 let x = self.emit_expr(&args[0])?;
-                let op = if matches!(x.ty.scalar_kind(), Some(ScalarTy::Float | ScalarTy::Double)) {
+                let op = if matches!(
+                    x.ty.scalar_kind(),
+                    Some(ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double)
+                ) {
                     GLSL_F_ABS
                 } else {
                     GLSL_S_ABS
@@ -10367,8 +10400,8 @@ impl<'a> Compiler<'a> {
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let op = match s {
-                    ScalarTy::Float | ScalarTy::Double => GLSL_F_MIN,
-                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MIN,
+                    ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => GLSL_F_MIN,
+                    ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MIN,
                     _ => GLSL_U_MIN,
                 };
                 self.emit_glsl(op, rt, &[ac.id, bc.id])
@@ -10387,8 +10420,8 @@ impl<'a> Compiler<'a> {
                 let ac = self.coerce_val(a, &rt, args[0].span)?;
                 let bc = self.coerce_val(b, &rt, args[1].span)?;
                 let op = match s {
-                    ScalarTy::Float | ScalarTy::Double => GLSL_F_MAX,
-                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MAX,
+                    ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => GLSL_F_MAX,
+                    ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => GLSL_S_MAX,
                     _ => GLSL_U_MAX,
                 };
                 self.emit_glsl(op, rt, &[ac.id, bc.id])
@@ -10413,8 +10446,8 @@ impl<'a> Compiler<'a> {
                 let lc = self.coerce_val(lo, &rt, args[1].span)?;
                 let hc = self.coerce_val(hi, &rt, args[2].span)?;
                 let op = match s {
-                    ScalarTy::Float | ScalarTy::Double => GLSL_F_CLAMP,
-                    ScalarTy::Int | ScalarTy::Int64 => GLSL_S_CLAMP,
+                    ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => GLSL_F_CLAMP,
+                    ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => GLSL_S_CLAMP,
                     _ => GLSL_U_CLAMP,
                 };
                 self.emit_glsl(op, rt, &[xc.id, lc.id, hc.id])
@@ -10573,7 +10606,12 @@ impl<'a> Compiler<'a> {
                     .map_or(1, |p| p.1)
                     .max(vec_elem_ty(&b.ty).map_or(1, |p| p.1))
                     .max(vec_elem_ty(&c.ty).map_or(1, |p| p.1));
-                if name == "mad" && matches!(s, ScalarTy::Int | ScalarTy::Uint) {
+                if name == "mad"
+                    && matches!(
+                        s,
+                        ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Uint16 | ScalarTy::Uint
+                    )
+                {
                     let rt = make_vec_ty(s, n);
                     let ac = self.coerce_val(a, &rt, args[0].span)?;
                     let bc = self.coerce_val(b, &rt, args[1].span)?;

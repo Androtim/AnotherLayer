@@ -989,11 +989,12 @@ fn entry461_binary_dxil_mesh_as_pipeline_and_spv_opt_soundness() {
     ); // 11
     aw.end_subblock(4, fcb);
 
-    // 12: gep @payload, 0, 0 (derived field pointer!)
+    // 12: gep @payload, 0, 0 (derived field pointer; elem_ty=3 is struct.Payload,
+    // backward-referenced indices carry no extra type word in LLVM 3.7 bitcode)
     aw.write_unabbrev(
         4,
         FUNC_CODE_INST_GEP,
-        &[0, 4, rel(12, 0), 2, rel(12, 3), 2, rel(12, 3)],
+        &[0, 3, rel(12, 0), rel(12, 3), rel(12, 3)],
     );
     // store i32 2, %12
     aw.write_unabbrev(4, FUNC_CODE_INST_STORE, &[rel(13, 12), rel(13, 5), 0, 0]);
