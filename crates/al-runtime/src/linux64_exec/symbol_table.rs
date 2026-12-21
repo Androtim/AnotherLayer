@@ -1822,6 +1822,7 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
             hle_crt_filelengthi64 as *const () as usize
         }
         ("msvcrt.dll" | "ucrtbase.dll", "_fstat64") => hle_crt_fstat64 as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_futime64") => hle_crt_futime64 as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fread") => hle_crt_fread as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fwrite") => hle_crt_fwrite as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "fputc" | "putc") => hle_crt_fputc as *const () as usize,
@@ -4473,6 +4474,7 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "modff"),
     ("ucrtbase.dll", "_isctype_l"),
     ("ucrtbase.dll", "_controlfp_s"),
+    ("ucrtbase.dll", "_controlfp"),
     ("ucrtbase.dll", "_strtoi64_l"),
     ("ucrtbase.dll", "_strtoui64_l"),
     ("ucrtbase.dll", "_strtof_l"),

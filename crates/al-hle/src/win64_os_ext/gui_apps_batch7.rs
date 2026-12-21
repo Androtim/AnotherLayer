@@ -585,15 +585,37 @@ b7_abi_fn!(pub hle_isctype_l(c: i32, desc: i32, _locale: *mut c_void) -> i32 {
     i32::from((mask & desc) != 0)
 });
 
+thread_local! {
+    static FPU_CONTROL_WORD: std::cell::Cell<u32> = const { std::cell::Cell::new(DEFAULT_FPU_CONTROL_WORD) };
+}
+
+fn update_fpu_control_word(new_control: u32, mask: u32) -> u32 {
+    FPU_CONTROL_WORD.with(|cell| {
+        let cur = cell.get();
+        let updated = if mask == 0 {
+            cur
+        } else {
+            (cur & !mask) | (new_control & mask)
+        };
+        cell.set(updated);
+        updated
+    })
+}
+
 b7_abi_fn!(pub hle_controlfp_s(
     current_control: *mut u32,
-    _new_control: u32,
-    _mask: u32,
+    new_control: u32,
+    mask: u32,
 ) -> i32 {
+    let updated = update_fpu_control_word(new_control, mask);
     if is_valid_mut_ptr(current_control) {
-        unsafe { ptr::write_unaligned(current_control, DEFAULT_FPU_CONTROL_WORD) };
+        unsafe { ptr::write_unaligned(current_control, updated) };
     }
     0
+});
+
+b7_abi_fn!(pub hle_controlfp(new_control: u32, mask: u32) -> u32 {
+    update_fpu_control_word(new_control, mask)
 });
 
 unsafe fn read_ascii_for_parse(nptr: *const i8) -> Option<Vec<u8>> {
@@ -1116,6 +1138,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("ucrtbase.dll", "modff") => hle_modff as *const () as usize,
         ("ucrtbase.dll", "_isctype_l") => hle_isctype_l as *const () as usize,
         ("ucrtbase.dll", "_controlfp_s") => hle_controlfp_s as *const () as usize,
+        ("ucrtbase.dll", "_controlfp") => hle_controlfp as *const () as usize,
         ("ucrtbase.dll", "_strtoi64_l") => hle_strtoi64_l as *const () as usize,
         ("ucrtbase.dll", "_strtoui64_l") => hle_strtoui64_l as *const () as usize,
         ("ucrtbase.dll", "_strtof_l") => hle_strtof_l as *const () as usize,
@@ -1280,6 +1303,20 @@ mod tests {
             assert_eq!(hle_mb_cur_max_l_func(ptr::null_mut()), 1);
             assert_eq!(hle_controlfp_s(&mut cw, 0, 0), 0);
             assert_eq!(cw, DEFAULT_FPU_CONTROL_WORD);
+            let orig_cw = hle_controlfp(0, 0);
+            assert_eq!(orig_cw, DEFAULT_FPU_CONTROL_WORD);
+            let updated_cw = hle_controlfp(0x0000_0300, 0x0000_0300);
+            assert_eq!(
+                updated_cw,
+                (DEFAULT_FPU_CONTROL_WORD & !0x0000_0300) | 0x0000_0300
+            );
+            assert_eq!(hle_controlfp_s(&mut cw, 0, 0), 0);
+            assert_eq!(cw, updated_cw);
+            // Restore default thread-local FP control word after test check.
+            assert_eq!(
+                hle_controlfp(orig_cw, 0xFFFF_FFFF),
+                DEFAULT_FPU_CONTROL_WORD
+            );
 
             let n1 = hle_nextafterf(1.0f32, 2.0f32);
             assert!(n1 > 1.0f32 && (n1 - 1.0f32) < 1e-6);

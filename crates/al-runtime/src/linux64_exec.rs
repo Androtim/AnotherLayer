@@ -6440,25 +6440,40 @@ unsafe extern "win64" fn hle_sleep_condition_variable_cs(
     cs: *mut c_void,
     timeout_ms: u32,
 ) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return 0;
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return 0;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            0
+        } else {
+            let cs_arc = get_or_init_crit_sec(&env, cs as usize as u64);
+            let ok = env.threading.sleep_condition_variable_with_unlock(
+                cv as usize as u64,
+                timeout_ms,
+                || cs_arc.leave(),
+                || cs_arc.enter(),
+                "SleepConditionVariableCS",
+                &env.recorder,
+            );
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+                0
+            } else if ok {
+                set_last_error(0);
+                1
+            } else {
+                set_last_error(1460); // ERROR_TIMEOUT
+                0
+            }
+        }
     };
-    let cs_arc = get_or_init_crit_sec(&env, cs as usize as u64);
-    let ok = env.threading.sleep_condition_variable_with_unlock(
-        cv as usize as u64,
-        timeout_ms,
-        || cs_arc.leave(),
-        || cs_arc.enter(),
-        "SleepConditionVariableCS",
-        &env.recorder,
-    );
-    if ok {
-        set_last_error(0);
-        1
-    } else {
-        set_last_error(1460); // ERROR_TIMEOUT
-        0
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_init_once_initialize(once: *mut usize) {
@@ -20921,6 +20936,62 @@ unsafe extern "win64" fn hle_crt_fstat64(fd: i32, buf: *mut CrtStat64) -> i32 {
     };
     set_crt_errno(&env, 0);
     0
+}
+
+fn unix_secs_to_system_time(secs: i64) -> Option<SystemTime> {
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(std::time::Duration::from_secs(secs as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(secs.unsigned_abs()))
+    }
+}
+
+unsafe extern "win64" fn hle_crt_futime64(fd: i32, times: *const [i64; 2]) -> i32 {
+    let Some(env) = LinuxExecEnv::get_env() else {
+        return -1;
+    };
+    if matches!(fd, 0..=2) {
+        set_crt_errno(&env, 9);
+        return -1;
+    }
+    let Some(file_arc) = env
+        .crt_fds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&fd)
+        .map(|e| Arc::clone(&e.file))
+    else {
+        set_crt_errno(&env, 9);
+        return -1;
+    };
+    let (atime, mtime) = if times.is_null() {
+        let now = SystemTime::now();
+        (now, now)
+    } else {
+        let [actime, modtime] = std::ptr::read_unaligned(times);
+        let (Some(a), Some(m)) = (
+            unix_secs_to_system_time(actime),
+            unix_secs_to_system_time(modtime),
+        ) else {
+            set_crt_errno(&env, 22);
+            return -1;
+        };
+        (a, m)
+    };
+    let g = file_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ft = FileTimes::new().set_accessed(atime).set_modified(mtime);
+    match g.file.set_times(ft) {
+        Ok(()) => {
+            set_crt_errno(&env, 0);
+            0
+        }
+        Err(_) => {
+            set_crt_errno(&env, 13);
+            -1
+        }
+    }
 }
 
 unsafe extern "win64" fn hle_crt_fread(
