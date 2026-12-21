@@ -10,3 +10,7 @@ rust-version.workspace = true
 al-core = { path = "../al-core" }
 al-bench = { path = "../al-bench" }
 al-shader = { path = "../al-shader" }
+
+[features]
+# Enabled by al-runtime's dev-dependency for the Linux input integration tests.
+xkb-test = []

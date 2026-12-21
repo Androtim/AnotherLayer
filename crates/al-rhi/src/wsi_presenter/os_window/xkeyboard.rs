@@ -175,16 +175,14 @@ impl Input {
         }
     }
 
-    pub(super) fn keyboard_snapshot(&self) -> Option<HostKey> {
+    pub(super) fn keyboard_snapshot(&self) -> Option<InputUpdate> {
         self.focused
-            .then(|| xkb::signal(self.map.as_ref(), KeyAction::Layout))
+            .then(|| InputUpdate::signal(self.map.as_ref(), KeyAction::Layout))
     }
 
     fn signal(&mut self, action: KeyAction) {
-        self.pending_keys.push(InputUpdate::Keyboard(xkb::signal(
-            self.map.as_ref(),
-            action,
-        )));
+        self.pending_keys
+            .push(InputUpdate::signal(self.map.as_ref(), action));
     }
 
     // Spec: https://www.x.org/releases/current/doc/kbproto/xkbproto.html (XkbStateNotify)
@@ -242,17 +240,14 @@ impl Input {
         }
         self.focused = false;
         for (_, key) in std::mem::take(&mut self.held) {
-            self.pending_keys.push(InputUpdate::Keyboard(HostKey {
-                action: KeyAction::Up,
-                ..key
-            }));
+            self.pending_keys.push(InputUpdate::plain(key.release()));
         }
         self.suppressed.fill(0);
         self.release = None;
         self.deferred = false;
         self.snapshot = false;
         self.pending_keys
-            .push(InputUpdate::Keyboard(HostKey::new(0, 0, KeyAction::Reset)));
+            .push(InputUpdate::plain(HostKey::new(0, 0, KeyAction::Reset)));
     }
     fn press(&mut self, code: u8, action: KeyAction) {
         if self.suppressed(code) {
@@ -270,7 +265,6 @@ impl Input {
         let mut key = HostKey::new(vkey, scan, action);
         if let Some(map) = &self.map {
             map.resolve(&mut key, Some(xcode));
-            key.vkey = virtual_key_for_scan(scan, key.layout).unwrap_or(vkey);
         }
         if let Some(old) = self.held.get(&code) {
             // The server can repeat a key held across FocusIn. Only a
@@ -285,7 +279,10 @@ impl Input {
             self.should_close |= action == KeyAction::Down && self.close_on_escape && scan == 1;
             self.held.insert(code, key);
         }
-        self.pending_keys.push(InputUpdate::Keyboard(key));
+        self.pending_keys.push(InputUpdate::Keyboard(
+            key,
+            self.map.as_ref().and_then(xkb::Map::profile),
+        ));
     }
     pub(super) fn finish_poll(&mut self) {
         // A classic pair can straddle two XCB reads. Keep one unresolved
@@ -302,10 +299,7 @@ impl Input {
             let (word, bit) = Self::slot(code);
             self.suppressed[word] &= !bit;
             if let Some(key) = self.held.remove(&code) {
-                self.pending_keys.push(InputUpdate::Keyboard(HostKey {
-                    action: KeyAction::Up,
-                    ..key
-                }));
+                self.pending_keys.push(InputUpdate::plain(key.release()));
             }
         }
     }
@@ -382,7 +376,7 @@ mod tests {
                     });
                 }
                 for item in k {
-                    if let InputUpdate::Keyboard(key) = item {
+                    if let InputUpdate::Keyboard(key, _) = item {
                         if key.scan != 0 {
                             result.push(VirtualWindowEvent::Keyboard(*key));
                         }
@@ -497,7 +491,7 @@ mod tests {
                 .pending_keys
                 .iter()
                 .filter_map(|u| match u {
-                    InputUpdate::Keyboard(k) if k.vkey == 8 => Some(k.action),
+                    InputUpdate::Keyboard(k, _) if k.vkey == 8 => Some(k.action),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -692,6 +686,101 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_xkb_profile_follows_the_ordered_queue() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let (a, b) = (0xff00_574c_0371, 0xff00_574c_0372);
+        for xcb in [false, true] {
+            for hwnd in [a, b] {
+                register_virtual_hwnd(hwnd, "XKB", 10, 10, false);
+            }
+            // AD01 is server code 160 on XCB, evdev 16 on Wayland.
+            let map = Some(xkb::custom_keys(
+                xcb,
+                "ISO_Level3_Shift",
+                "SetMods(modifiers=Mod3)",
+            ));
+            let mut device = if xcb {
+                Device::X(Input {
+                    map,
+                    focused: true,
+                    detectable: true,
+                    ..Default::default()
+                })
+            } else {
+                Device::W(WaylandKeyboard {
+                    map,
+                    ..Default::default()
+                })
+            };
+            let press = |device: &mut Device, down| match device {
+                Device::X(x) => {
+                    x.event(&event(if down { 2 } else { 3 }, 160, 1));
+                    x.finish_poll();
+                }
+                Device::W(w) => w.key(16, down),
+            };
+            press(&mut device, true);
+            push_virtual_hwnd_events(a, &device.drain(), None, false);
+            assert!(virtual_hwnd_key_down(Some(a), 69));
+            push_virtual_hwnd_mouse(b, &[(0x201, 0, 0, 0)]);
+            device.masks([0, 0, 0, 1]);
+            press(&mut device, true);
+            press(&mut device, false);
+            push_virtual_hwnd_events(a, &device.drain(), Some((8, 8)), false);
+            assert!(!virtual_hwnd_key_down(Some(a), 69));
+            let got = input_events(&[b, a]);
+            let [(h, Keyboard(make), Some(first)), (mouse, VirtualWindowEvent::Mouse { .. }, None), (_, Keyboard(layout), Some(next)), (_, Keyboard(repeat), Some(active)), (_, Keyboard(up), None), (_, VirtualWindowEvent::Resized { .. }, None)] =
+                &got[..]
+            else {
+                panic!("unexpected dispatch order")
+            };
+            assert_eq!((*h, *mouse, layout.action), (a, b, Layout));
+            assert_ne!(first.id(), next.id());
+            assert!(Arc::ptr_eq(next, active));
+            assert_eq!((make.scan, make.vkey, make.text), (16, 69, Some('e')));
+            assert_eq!(
+                (repeat.action, repeat.vkey, repeat.text),
+                (Repeat, 69, Some('q'))
+            );
+            assert_eq!((up.action, up.vkey, up.text), (Up, 69, None));
+            assert_eq!(next.virtual_key(16), Some(81));
+
+            // Compaction restores the held VK with the latest group, preserving the mouse.
+            let mut queue = vec![InputUpdate::Keyboard(*make, Some(first.clone()))];
+            queue.push(InputUpdate::Pointer(got[1].1));
+            queue.push(InputUpdate::Keyboard(*layout, Some(next.clone())));
+            queue.resize(8200, InputUpdate::Keyboard(*repeat, Some(next.clone())));
+            queue.push(InputUpdate::plain(*up));
+            push_virtual_hwnd_events(a, &queue, None, false);
+            let drained = input_events(&[a]);
+            assert!(matches!(drained[0].1, VirtualWindowEvent::Mouse { .. }));
+            assert!(
+                matches!(&drained[2], (_, Keyboard(k), Some(p)) if k.action == Held && k.vkey == 69 && Arc::ptr_eq(p,next))
+            );
+            assert_eq!(drained.last().unwrap().1, Keyboard(*up));
+            assert!(drain_virtual_hwnd_events(a).is_empty());
+
+            // A release triggers compaction after the second HWND changes the group.
+            push_virtual_hwnd_events(a, &queue[..8193], None, false);
+            push_virtual_hwnd_events(
+                b,
+                &[InputUpdate::Keyboard(*layout, Some(first.clone()))],
+                None,
+                false,
+            );
+            push_virtual_hwnd_events(a, &[InputUpdate::plain(*up)], None, false);
+            let final_events = input_events(&[a, b]);
+            let (last, _, profile) = final_events.iter().rev().find(|e| e.2.is_some()).unwrap();
+            assert_eq!(*last, b);
+            assert!(Arc::ptr_eq(profile.as_ref().unwrap(), first));
+            for hwnd in [a, b] {
+                unregister_virtual_hwnd(hwnd);
+            }
+        }
+    }
+
+    #[test]
     fn wayland_snapshot_ctrl_before_altgr() {
         use KeyAction::*;
         let Some(map) = keyboard_map() else { return };
@@ -703,7 +792,7 @@ mod tests {
             w.pending
                 .drain(..)
                 .map(|update| {
-                    let InputUpdate::Keyboard(k) = update else {
+                    let InputUpdate::Keyboard(k, _) = update else {
                         unreachable!()
                     };
                     assert_eq!(k.layout, 0x407);
@@ -747,7 +836,7 @@ mod tests {
             for level in [0, 0, 128, 128] {
                 d.masks([level, 0, 0, 1]);
                 for item in d.drain() {
-                    let InputUpdate::Keyboard(k) = item else {
+                    let InputUpdate::Keyboard(k, _) = item else {
                         unreachable!()
                     };
                     got.push((xcb, k.action, k.layout, k.locks, k.altgr));
@@ -782,14 +871,14 @@ mod tests {
                 locks: 1,
                 ..HostKey::new(0, 0, Layout)
             };
-            let mut queue = vec![InputUpdate::Keyboard(down), InputUpdate::Keyboard(layout)];
+            let mut queue = vec![InputUpdate::plain(down), InputUpdate::plain(layout)];
             for _ in 0..4095 {
                 for action in [Down, Up] {
-                    queue.push(InputUpdate::Keyboard(HostKey::new(65, 30, action)));
+                    queue.push(InputUpdate::plain(HostKey::new(65, 30, action)));
                 }
             }
             let up = HostKey { action: Up, ..down };
-            queue.push(InputUpdate::Keyboard(up));
+            queue.push(InputUpdate::plain(up));
             assert_eq!(queue.len(), 8193);
             push_virtual_hwnd_events(hwnd, &queue, None, false);
             let events = drain_virtual_hwnd_events(hwnd);
@@ -870,12 +959,12 @@ mod tests {
                 }
                 WindowEventSnapshot::default()
             }
-            fn keyboard_snapshot(&self) -> Option<HostKey> {
+            fn keyboard_snapshot(&self) -> Option<InputUpdate> {
                 match &self.0 {
                     Device::X(x) => x.keyboard_snapshot(),
                     Device::W(w) => {
                         let inside = !matches!(self.1, Leave) || self.2 < 2;
-                        inside.then(|| xkb::signal(w.map.as_ref(), KeyAction::Layout))
+                        inside.then(|| InputUpdate::signal(w.map.as_ref(), KeyAction::Layout))
                     }
                 }
             }
@@ -1123,14 +1212,14 @@ mod tests {
             }
             x.event(&event(2, 38, next));
             assert!(
-                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k)) if k.action==expected)
+                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k, _)) if k.action==expected)
             );
             x.event(&event(3, 38, 4));
             x.finish_poll();
             x.finish_poll();
             assert!(x.held.is_empty());
             assert!(
-                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k)) if k.action==KeyAction::Up)
+                matches!(x.pending_keys.last(),Some(InputUpdate::Keyboard(k, _)) if k.action==KeyAction::Up)
             );
         }
     }

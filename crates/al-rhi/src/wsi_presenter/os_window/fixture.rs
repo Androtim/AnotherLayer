@@ -1,0 +1,54 @@
+//! Drive the normal Wayland keymap reader, event queue and guest pump without a display.
+use super::*;
+
+pub struct TestKeyboard(WaylandKeyboard);
+
+impl TestKeyboard {
+    pub fn new(symbols: &str) -> Self {
+        Self::with_symbols(symbols, "")
+    }
+
+    pub fn with_symbols(symbols: &str, body: &str) -> Self {
+        let map = format!(
+            r#"xkb_keymap {{
+            xkb_keycodes {{ include "evdev" }};
+            xkb_types {{ include "complete" }};
+            xkb_compatibility {{ include "complete" }};
+            xkb_symbols {{ include "pc+{symbols}" {body} }};
+        }};"#
+        ) + "\0";
+        let path = std::env::temp_dir().join(format!(
+            "al-guest-keyboard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::io::Write::write_all(&mut file, map.as_bytes()).unwrap();
+        let map = xkb::Map::read(file, 1, map.len() as u32).expect("XKB test layout");
+        let mut state = WaylandKeyboard {
+            map: Some(map),
+            ..Default::default()
+        };
+        state.signal(KeyAction::Layout);
+        Self(state)
+    }
+
+    pub fn send(&mut self, hwnd: u64, masks: [u32; 4], keys: &[(u32, bool)]) {
+        self.0.modifiers(masks);
+        for &(code, down) in keys {
+            self.0.key(code, down);
+        }
+        push_virtual_hwnd_events(hwnd, &self.0.pending, None, false);
+        self.0.pending.clear();
+    }
+
+    pub fn profile(&self) -> Arc<KeyboardProfile> {
+        self.0
+            .map
+            .as_ref()
+            .unwrap()
+            .profile()
+            .expect("XKB projection")
+    }
+}

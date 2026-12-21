@@ -5,6 +5,17 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+#[cfg(test)]
+mod catalog;
+mod profile;
+#[cfg(test)]
+mod profile_tests;
+
+use keyboard::KeyboardProfile;
+use profile::Projection;
+#[cfg(test)]
+pub(super) use profile_tests::custom_keys;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
     Library,
@@ -117,7 +128,8 @@ pub(super) struct Map {
     release_state: Release,
     update: unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32) -> u32,
     name: unsafe extern "C" fn(Ptr, u32) -> *const i8,
-    layouts: [u16; 4],
+    projection: Option<Projection>,
+    xcb: bool,
     group: Lookup,
     sym: Lookup,
     utf32: Lookup,
@@ -160,7 +172,8 @@ impl Map {
                 release_state: dl_sym(p, c"xkb_state_unref").ok_or(Unavailable)?,
                 update: dl_sym(p, c"xkb_state_update_mask").ok_or(Unavailable)?,
                 name: dl_sym(p, c"xkb_keymap_key_get_name").ok_or(Unavailable)?,
-                layouts: [u16::MAX; 4],
+                projection: Projection::load(p),
+                xcb: true,
                 group: dl_sym(p, c"xkb_state_serialize_layout").ok_or(Unavailable)?,
                 sym: dl_sym(p, c"xkb_state_key_get_one_sym").ok_or(Unavailable)?,
                 utf32: dl_sym(p, c"xkb_state_key_get_utf32").ok_or(Unavailable)?,
@@ -181,7 +194,6 @@ impl Map {
             if map.keymap.is_null() || map.state.is_null() {
                 Err(Invalid)
             } else {
-                map.identify_layouts().ok_or(Unavailable)?;
                 Ok(map)
             }
         }
@@ -189,6 +201,15 @@ impl Map {
 
     // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.keymap)
     pub(super) fn read(file: File, format: u32, size: u32) -> Result<Self, Failure> {
+        Self::read_text(file, format, size, false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_xcb(file: File, format: u32, size: u32) -> Result<Self, Failure> {
+        Self::read_text(file, format, size, true)
+    }
+
+    fn read_text(file: File, format: u32, size: u32, xcb: bool) -> Result<Self, Failure> {
         use Failure::Invalid;
         // Positional reads tolerate truncation without SIGBUS and ignore fd offsets.
         if format != 1
@@ -200,7 +221,7 @@ impl Map {
         let mut bytes = vec![0; size as usize];
         file.read_exact_at(&mut bytes, 0).map_err(|_| Invalid)?;
         let text = CStr::from_bytes_with_nul(&bytes).map_err(|_| Invalid)?;
-        Self::build(|lib, ctx| {
+        let mut map = Self::build(|lib, ctx| {
             // SAFETY: the string outlives parsing, ctx belongs to build, and the
             // returned pair transfers its initial references to Map.
             unsafe {
@@ -217,11 +238,21 @@ impl Map {
                     },
                 ))
             }
-        })
+        })?;
+        map.xcb = xcb;
+        Ok(map)
     }
 
     fn level_three(&self) -> bool {
-        self.active(c"LevelThree") || self.active(c"Mod5")
+        self.active(c"LevelThree")
+            || self
+                .projection
+                .as_ref()
+                .is_some_and(|p| p.level_three(self))
+    }
+
+    pub(super) fn profile(&self) -> Option<Arc<KeyboardProfile>> {
+        self.projection.as_ref()?.profile(self)
     }
 
     pub(super) fn masks(&mut self, [d, l, k, group]: [u32; 4]) -> Option<KeyAction> {
@@ -301,50 +332,6 @@ impl Map {
         // SAFETY: live state, XKB_STATE_LAYOUT_EFFECTIVE.
         unsafe { (self.group)(self.state, 1 << 7) }
     }
-    // A group label alone is insufficient for custom maps. Verify the
-    // distinguishing letter positions once, independently of live modifiers.
-    // Spec: https://xkbcommon.org/doc/current/group__keymap.html
-    fn identify_layouts(&mut self) -> Option<()> {
-        let p = self._lib.0;
-        // SAFETY: function types follow the keymap API. Read the single
-        // returned symbol only on success while this map owns its storage.
-        unsafe {
-            let count: unsafe extern "C" fn(Ptr) -> u32 = dl_sym(p, c"xkb_keymap_num_layouts")?;
-            let label: unsafe extern "C" fn(Ptr, u32) -> *const i8 =
-                dl_sym(p, c"xkb_keymap_layout_get_name")?;
-            let lookup: unsafe extern "C" fn(Ptr, *const i8) -> u32 =
-                dl_sym(p, c"xkb_keymap_key_by_name")?;
-            let symbols: unsafe extern "C" fn(Ptr, u32, u32, u32, *mut *const u32) -> i32 =
-                dl_sym(p, c"xkb_keymap_key_get_syms_by_level")?;
-            for group in 0..count(self.keymap).min(4) {
-                let name = label(self.keymap, group);
-                if name.is_null() {
-                    continue;
-                }
-                let (lang, letters) = match CStr::from_ptr(name).to_bytes() {
-                    b"English (US)" => (0x409, b"qyz"),
-                    b"German" => (0x407, b"qzy"),
-                    b"French" => (0x40c, b"ayw"),
-                    _ => continue,
-                };
-                if [c"AD01", c"AD06", c"AB01"]
-                    .iter()
-                    .zip(letters)
-                    .all(|(n, &expected)| {
-                        let code = lookup(self.keymap, n.as_ptr());
-                        let mut symbol = ptr::null();
-                        code != u32::MAX
-                            && symbols(self.keymap, code, group, 0, &raw mut symbol) == 1
-                            && !symbol.is_null()
-                            && *symbol == u32::from(expected)
-                    })
-                {
-                    self.layouts[group as usize] = lang;
-                }
-            }
-        }
-        Some(())
-    }
     pub(super) fn active(&self, name: &CStr) -> bool {
         // SAFETY: live state, terminated modifier name, XKB_STATE_MODS_EFFECTIVE.
         unsafe { (self.active)(self.state, name.as_ptr(), 1 << 3) > 0 }
@@ -359,34 +346,44 @@ impl Map {
             })
     }
 
-    // Spec: https://xkbcommon.org/doc/current/group__keysyms.html
     pub(super) fn resolve(&self, key: &mut HostKey, xcode: Option<u32>) {
-        key.layout = self
-            .layouts
-            .get(self.group() as usize)
-            .copied()
-            .unwrap_or(u16::MAX);
+        let profile = self.profile();
+        key.layout = profile.as_ref().map_or(u16::MAX, |p| p.layout);
         key.locks = self.locks();
-        let Some(code) = xcode else {
-            key.altgr = self.level_three();
-            return;
-        };
-        // SAFETY: read-only lookups use this keyboard's current state and XKB keycode.
-        let (sym, ch) = unsafe { ((self.sym)(self.state, code), (self.utf32)(self.state, code)) };
-        key.altgr = sym == 0xfe03 || self.level_three();
+        key.altgr = self.level_three();
+        if let Some(code) = xcode {
+            key.vkey = profile
+                .as_ref()
+                .and_then(|p| p.virtual_key(key.scan))
+                .or_else(|| virtual_key_for_scan(key.scan, key.layout))
+                .unwrap_or(key.vkey);
+            let symbol = self.symbol(self.state, code);
+            key.text = symbol.map(|(ch, _)| ch);
+            key.dead = symbol.is_some_and(|(_, dead)| dead);
+        }
+    }
+
+    // Spec: https://xkbcommon.org/doc/current/group__keysyms.html
+    fn symbol(&self, state: Ptr, code: u32) -> Option<(char, bool)> {
+        // SAFETY: callers supply either the live state or an owned probe on
+        // this map. The UTF-32 query preserves XKB's stateful text conversion.
+        let sym = unsafe { (self.sym)(state, code) };
         let accent = match sym {
-            0xfe50 => '\u{60}',
+            0 => return None,
+            0xfe50 => '`',
             0xfe51 => '´',
             0xfe52 => '^',
             0xfe53 => '~',
             0xfe57 => '¨',
             _ => {
-                key.text = char::from_u32(ch).filter(|c| *c != '\0');
-                return;
+                // SAFETY: same state and code as the keysym lookup above.
+                let ch = unsafe { (self.utf32)(state, code) };
+                return char::from_u32(ch)
+                    .filter(|c| *c != '\0')
+                    .map(|c| (c, false));
             }
         };
-        key.text = Some(accent);
-        key.dead = true;
+        Some((accent, true))
     }
 }
 
