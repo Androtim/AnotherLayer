@@ -301,6 +301,7 @@ impl Default for CreateWindowDesc {
 struct KeySnapshot {
     keys: [u8; 256],
     right_alt_level: bool,
+    shift_after_alt: [bool; 2],
 }
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardstate

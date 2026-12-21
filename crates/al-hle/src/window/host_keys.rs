@@ -55,6 +55,7 @@ pub(super) struct Keyboard {
     // to a layout where right Alt no longer supplies the Ctrl modifier.
     owes_ctrl: bool,
     right_alt_level: bool,
+    shift_after_alt: [bool; 2],
     awaiting_reset: bool,
     pending: VecDeque<Packet>,
     // At most one entry per observed scan or VK. Retain capacity across taps.
@@ -84,6 +85,7 @@ impl Keyboard {
         KeySnapshot {
             keys,
             right_alt_level: self.right_alt_level,
+            shift_after_alt: self.shift_after_alt,
         }
     }
 
@@ -453,7 +455,11 @@ impl WindowRuntime {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
         let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
+        if matches!(key.vkey, 160 | 161) && matches!(key.action, Down | Held | Up) {
+            keyboard.shift_after_alt[usize::from(key.vkey - 160)] = !up && keyboard.right_alt_level;
+        }
         if right_alt_make {
+            keyboard.shift_after_alt = [false; 2];
             // A restored press can carry a newer group's profile. Keep the
             // original action here. Keyboard::state gates Ctrl on the active group.
             keyboard.right_alt_level = if layout.profile.is_some() {

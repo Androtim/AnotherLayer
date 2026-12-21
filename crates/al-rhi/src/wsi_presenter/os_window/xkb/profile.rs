@@ -313,7 +313,7 @@ impl Projection {
                 symbols[index + 8] = map.symbol(query.0, *code);
             }
         }
-        let profile = KeyboardProfile::project(
+        let mut profile = KeyboardProfile::project(
             self.generation | u64::from(group),
             hint,
             level_three.map(|mask| mask.is_some()),
@@ -323,6 +323,57 @@ impl Projection {
                 .map(|(vk, _, symbols)| (vk, symbols))
                 .collect(),
         );
+        // A Shift key pressed after the selector can activate another
+        // modifier. Probe each side on a fresh server state. Only unusual
+        // actions need their own character table.
+        if let (Some(mask), Some(alt)) = (held_mask, code(RIGHT_ALT)) {
+            use keyboard::HeldShift;
+            for (slot, scan) in [42, 54].into_iter().enumerate() {
+                let Some(key) = code(scan) else { continue };
+                let Some(server) = self.state(map) else {
+                    continue;
+                };
+                // SAFETY: Both states belong to this map. Use the actual
+                // action only if the Shift key selects the same group and
+                // level on the server probe and in the destination group.
+                let observed = unsafe {
+                    (self.update_key)(server.0, alt, 1);
+                    (map.update)(query.0, mask, 0, 0, 0, 0, group);
+                    let Some(level) = self.level(server.0, key) else {
+                        continue;
+                    };
+                    if self.level(query.0, key) != Some(level) {
+                        continue;
+                    }
+                    (self.update_key)(server.0, key, 1);
+                    if (map.group)(server.0, 1 << 7) != 0 {
+                        continue;
+                    }
+                    (self.serialize_mods)(server.0, DEPRESSED_MODS)
+                };
+                if observed == mask | shift {
+                    profile.after_alt[slot] = HeldShift::Normal;
+                    continue;
+                }
+                let mut extra = Vec::new();
+                for (&scan, &(_, key)) in &positions.1 {
+                    let Some(vk) = profile.virtual_key(scan).or_else(|| Self::fixed_vk(scan))
+                    else {
+                        continue;
+                    };
+                    let symbols = std::array::from_fn(|i| {
+                        let locked = [0, caps, num_lock, caps | num_lock][i];
+                        // SAFETY: Only mutate the isolated query state.
+                        unsafe { (map.update)(query.0, observed, 0, locked, 0, 0, group) };
+                        map.symbol(query.0, key).filter(|(ch, _)| {
+                            !KeyboardProfile::is_printable_scan(scan) || !ch.is_control()
+                        })
+                    });
+                    extra.push((vk, symbols));
+                }
+                profile.after_alt[slot] = HeldShift::Alternate(extra);
+            }
+        }
         Some(Sample {
             profile: Arc::new(profile),
             alt_code: code(RIGHT_ALT),

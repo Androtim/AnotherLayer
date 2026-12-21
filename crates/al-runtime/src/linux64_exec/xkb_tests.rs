@@ -999,3 +999,92 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
         });
     }
 }
+
+#[test]
+fn keyboard_xkb_shift_action_after_altgr() {
+    // The Shift position activates Mod4 if AltGr is already down. Only
+    // pressing Shift first selects the shifted LevelThree symbol.
+    for (name, code) in [("LFSH", 42), ("RTSH", 54)] {
+        for alt_first in [true, false] {
+            run_keyboard(|env, hwnd| {
+                let _window = VirtualKeyboardWindow::register(env, hwnd);
+                let api = Exports::resolve();
+                let mut host = TestKeyboard::from_keymap(&format!(
+                    r#"xkb_keymap {{
+                    xkb_keycodes {{
+                        minimum=8; maximum=255;
+                        <AC01>=38; <AC02>=39; <{name}>={}; <RALT>=108;
+                    }};
+                    xkb_types {{
+                        type "ONE" {{ modifiers=None; }};
+                        type "GATED_SHIFT" {{ modifiers=Mod3; map[Mod3]=Level2; }};
+                        type "ALT" {{ modifiers=Shift+Mod3;
+                            map[Shift]=Level2; map[Mod3]=Level3; map[Shift+Mod3]=Level4; }};
+                        type "OTHER" {{ modifiers=Mod4; map[Mod4]=Level2; }};
+                    }};
+                    xkb_compatibility {{}};
+                    xkb_symbols {{
+                        key <AC01> {{ type="ALT", [a,A,NoSymbol,U1F600] }};
+                        key <AC02> {{ type="OTHER", [s,U2602] }};
+                        key <{name}> {{ type="GATED_SHIFT", [Shift_L, Shift_L],
+                            actions[Group1]=[SetMods(modifiers=Shift), SetMods(modifiers=Mod4)] }};
+                        key <RALT> {{ type="ONE", [ISO_Level3_Shift],
+                            actions[Group1]=[SetMods(modifiers=Mod3)] }};
+                    }};
+                }};"#,
+                    code + 8
+                ));
+                let shift = |host: &mut TestKeyboard, mask| {
+                    send(host, env, hwnd, [mask, 0, 0, 0], &[(code, true)]);
+                    take(hwnd, 0x100, 16, code as u16);
+                };
+                let alt = |host: &mut TestKeyboard, mask| {
+                    send(host, env, hwnd, [mask, 0, 0, 0], &[(100, true)]);
+                    take(hwnd, 0x100, 17, 29);
+                    take(hwnd, 0x100, 18, 0x138);
+                };
+                let mask = if alt_first {
+                    alt(&mut host, 0);
+                    shift(&mut host, 32);
+                    32 | 64
+                } else {
+                    shift(&mut host, 0);
+                    alt(&mut host, 1);
+                    32 | 1
+                };
+                assert_eq!(host.profile().symbol(65, true, false, true), Some(None));
+                let masks = [mask, 0, 0, 0];
+                for (scan, vk, ch) in [
+                    (30, 65, (!alt_first).then_some('😀')),
+                    (31, 83, Some(if alt_first { '☂' } else { 's' })),
+                ] {
+                    let compare = |msg: Win64Msg| {
+                        if let Some(ch) = ch {
+                            text(hwnd, &msg, 0x102, ch);
+                        } else {
+                            // SAFETY: Translate the fixture's own key.
+                            assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
+                            assert!(get(hwnd, PM_REMOVE).is_none(), "unexpected text for {name}");
+                        }
+                    };
+                    send(&mut host, env, hwnd, masks, &[(scan, true)]);
+                    compare(take(hwnd, 0x100, vk, scan as u16));
+                    send(&mut host, env, hwnd, masks, &[(scan, false)]);
+                    take(hwnd, 0x101, vk, scan as u16);
+                    // SAFETY: Post a key to the fixture window.
+                    unsafe {
+                        assert_ne!(
+                            (api.post)(hwnd as _, 0x100, vk as _, (scan << 16 | 1) as _),
+                            0
+                        )
+                    };
+                    compare(take(hwnd, 0x100, vk, scan as u16));
+                }
+                send(&mut host, env, hwnd, [0; 4], &[(code, false), (100, false)]);
+                while get(hwnd, PM_REMOVE).is_some() {}
+                assert!(unsafe { hle_get_key_state(16) } >= 0);
+                assert!(unsafe { hle_get_key_state(165) } >= 0);
+            });
+        }
+    }
+}

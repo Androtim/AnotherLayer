@@ -42,7 +42,7 @@ impl WindowRuntime {
             let keys = snapshot.map_or(&[0; 256], |s| &s.keys);
             let right_alt_level = snapshot
                 .filter(|s| s.keys[165] & 128 != 0)
-                .map(|s| s.right_alt_level);
+                .map(|s| (s.right_alt_level, s.shift_after_alt));
             (
                 layout.id(),
                 layout.symbol_with_altgr(msg.wparam as u32, keys, right_alt_level),

@@ -5,6 +5,15 @@ type Symbols = [Option<(char, bool)>; 8];
 type Row = (u16, u16, Symbols);
 type FixedRow = (u16, [Option<(char, bool)>; 16]);
 
+type HeldRow = (u16, [Option<(char, bool)>; 4]);
+
+#[derive(Debug)]
+pub(super) enum HeldShift {
+    Normal,
+    Unknown,
+    Alternate(Vec<HeldRow>),
+}
+
 /// Immutable projection of one host keyboard group onto Windows scan codes,
 /// virtual keys and single-character states. An anonymous group has layout
 /// `u16::MAX` and no corresponding Windows HKL.
@@ -17,6 +26,7 @@ pub struct KeyboardProfile {
     // Fresh lookups require a proven action for this Shift/Caps state.
     // The corresponding symbol can still be valid for a held selector.
     altgr_reachable: [bool; 4],
+    pub(super) after_alt: [HeldShift; 2],
     rows: Vec<Row>,
     fixed_rows: Vec<FixedRow>,
 }
@@ -44,6 +54,7 @@ impl KeyboardProfile {
             layout,
             altgr: altgr_reachable[0],
             altgr_reachable,
+            after_alt: [HeldShift::Unknown, HeldShift::Unknown],
             rows,
             fixed_rows,
         }
@@ -125,7 +136,25 @@ impl KeyboardProfile {
         shift: bool,
         caps: bool,
         num_lock: bool,
+        shift_after_alt: [bool; 2],
     ) -> Option<(char, bool)> {
+        for (down, action) in shift_after_alt.into_iter().zip(&self.after_alt) {
+            if !down {
+                continue;
+            }
+            match action {
+                HeldShift::Normal => {}
+                HeldShift::Unknown => return None,
+                HeldShift::Alternate(rows) => {
+                    // A second held Shift can select another action again.
+                    if shift_after_alt == [true, true] {
+                        return None;
+                    }
+                    let index = usize::from(caps) | usize::from(num_lock) << 1;
+                    return rows.iter().find(|row| row.0 == vk)?.1[index];
+                }
+            }
+        }
         let index = 4 | usize::from(shift) | usize::from(caps) << 1;
         if Self::is_fixed_text_vk(vk) {
             self.fixed_at(vk, index | usize::from(num_lock) << 3)

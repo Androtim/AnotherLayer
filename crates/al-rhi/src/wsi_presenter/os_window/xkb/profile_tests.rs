@@ -176,7 +176,7 @@ fn keyboard_xkb_right_alt_make_uses_selected_action() {
     map.masks([depressed, 0, 0, 0]);
     let input = key(&map, 30, 38);
     assert_eq!(
-        projection.held_altgr_symbol(b'A'.into(), true, false, false),
+        projection.held_altgr_symbol(b'A'.into(), true, false, false, [true, false]),
         Some(('😀', false))
     );
     assert_eq!(input.text, Some('😀'));
