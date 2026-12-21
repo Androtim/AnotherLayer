@@ -1195,15 +1195,68 @@ fn f32_to_f16_bits(val: f32) -> u16 {
         return sign | 0x7e00 | ((mant >> 13) as u16).max(1);
     }
     let unbiased = exp - 127;
-    if unbiased < -14 {
-        return sign;
-    }
     if unbiased > 15 {
         return sign | 0x7c00;
     }
-    let h_exp = ((unbiased + 15) as u16) << 10;
-    let h_mant = (mant >> 13) as u16;
-    sign | h_exp | h_mant
+    if unbiased < -14 {
+        // Subnormal IEEE-754 binary16 encoding with round-to-nearest-even.
+        let shift = (-14 - unbiased) as u32 + 13;
+        if shift > 24 {
+            return sign;
+        }
+        let sig = 0x80_0000u32 | mant;
+        let q = sig >> shift;
+        let rem = sig & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        return sign | ((q + u32::from(round_up)) as u16);
+    }
+    let q = (((unbiased + 15) as u32) << 10) | (mant >> 13);
+    let rem = mant & 0x1FFF;
+    let half = 0x1000;
+    let round_up = rem > half || (rem == half && (q & 1) != 0);
+    let rounded = q + u32::from(round_up);
+    if rounded >= 0x7c00 {
+        sign | 0x7c00
+    } else {
+        sign | (rounded as u16)
+    }
+}
+
+fn f32_to_rgb9e5_sharedexp(r: f32, g: f32, b: f32) -> u32 {
+    // DXGI_FORMAT_R9G9B9E5_SHAREDEXP -> VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+    // Bits: R[0..9], G[9..18], B[18..27], E[27..32], bias = 15, mant_bits = 9.
+    const MAX_VAL: f32 = (511.0 / 512.0) * 65536.0; // 65408.0
+    const BIAS: i32 = 15;
+    const MANT_BITS: i32 = 9;
+    let clamp_c = |v: f32| -> f32 {
+        if v.is_nan() || v <= 0.0 {
+            0.0
+        } else if v > MAX_VAL {
+            MAX_VAL
+        } else {
+            v
+        }
+    };
+    let rc = clamp_c(r);
+    let gc = clamp_c(g);
+    let bc = clamp_c(b);
+    let max_c = rc.max(gc).max(bc);
+    if max_c == 0.0 {
+        return 0;
+    }
+    let mut exp_shared = (-BIAS - 1).max(max_c.log2().floor() as i32) + 1 + BIAS;
+    let mut denom = 2.0f32.powi(exp_shared - BIAS - MANT_BITS);
+    let max_s = (max_c / denom + 0.5).floor() as u32;
+    if max_s == (1u32 << MANT_BITS) {
+        exp_shared += 1;
+        denom *= 2.0;
+    }
+    let exp_clamped = exp_shared.clamp(0, 31) as u32;
+    let rm = ((rc / denom + 0.5).floor() as u32).min(0x1FF);
+    let gm = ((gc / denom + 0.5).floor() as u32).min(0x1FF);
+    let bm = ((bc / denom + 0.5).floor() as u32).min(0x1FF);
+    rm | (gm << 9) | (bm << 18) | (exp_clamped << 27)
 }
 
 fn f32_to_ufloat(val: f32, mant_bits: u32) -> u32 {
@@ -1260,6 +1313,15 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
         let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         (s * 255.0).round() as u8
     };
+    let linear_to_srgb_u8 = |v: f32| -> u8 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let enc = if s <= 0.003_130_8 {
+            s * 12.92
+        } else {
+            1.055 * s.powf(1.0 / 2.4) - 0.055
+        };
+        (enc * 255.0).round() as u8
+    };
     let unorm10 = |v: f32| -> u32 {
         let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         (s * 1023.0).round() as u32
@@ -1268,11 +1330,20 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
         let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         (s * 3.0).round() as u32
     };
-    let snorm8 = |v: f32| -> u8 { ((v.clamp(-1.0, 1.0) * 127.0).round() as i8) as u8 };
-    let unorm16 = |v: f32| -> u16 { (v.clamp(0.0, 1.0) * 65535.0).round() as u16 };
-    let snorm16 = |v: f32| -> u16 { ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16 };
+    let snorm8 = |v: f32| -> u8 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
+        ((s * 127.0).round() as i8) as u8
+    };
+    let unorm16 = |v: f32| -> u16 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        (s * 65535.0).round() as u16
+    };
+    let snorm16 = |v: f32| -> u16 {
+        let s = if v.is_nan() { 0.0 } else { v.clamp(-1.0, 1.0) };
+        ((s * 32767.0).round() as i16) as u16
+    };
     match dxgi_format {
-        2..=4 => color_bits.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        1..=4 => color_bits.iter().flat_map(|w| w.to_le_bytes()).collect(),
         6..=8 => color_bits[..3]
             .iter()
             .flat_map(|w| w.to_le_bytes())
@@ -1287,7 +1358,7 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .flat_map(|&w| (w as u16).to_le_bytes())
             .collect(),
         13 => f.iter().flat_map(|&v| snorm16(v).to_le_bytes()).collect(),
-        16..=18 => color_bits[..2]
+        15..=18 => color_bits[..2]
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect(),
@@ -1316,7 +1387,13 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             let b = f32_to_ufloat(f[2], 5);
             (r | (g << 11) | (b << 22)).to_le_bytes().to_vec()
         }
-        28 | 29 => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
+        27 | 28 => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
+        29 => vec![
+            linear_to_srgb_u8(f[0]),
+            linear_to_srgb_u8(f[1]),
+            linear_to_srgb_u8(f[2]),
+            unorm8(f[3]),
+        ],
         30 | 32 => vec![
             color_bits[0] as u8,
             color_bits[1] as u8,
@@ -1324,8 +1401,14 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             color_bits[3] as u8,
         ],
         31 => vec![snorm8(f[0]), snorm8(f[1]), snorm8(f[2]), snorm8(f[3])],
-        87 | 91 => vec![unorm8(f[2]), unorm8(f[1]), unorm8(f[0]), unorm8(f[3])],
-        34 => f[..2]
+        87 | 88 | 90 | 92 => vec![unorm8(f[2]), unorm8(f[1]), unorm8(f[0]), unorm8(f[3])],
+        91 | 93 => vec![
+            linear_to_srgb_u8(f[2]),
+            linear_to_srgb_u8(f[1]),
+            linear_to_srgb_u8(f[0]),
+            unorm8(f[3]),
+        ],
+        33 | 34 => f[..2]
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect(),
@@ -1341,17 +1424,22 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             .iter()
             .flat_map(|&v| snorm16(v).to_le_bytes())
             .collect(),
-        39..=45 => color_bits[0].to_le_bytes().to_vec(),
-        49 => vec![unorm8(f[0]), unorm8(f[1])],
+        21 | 22 | 39..=45 | 47 => color_bits[0].to_le_bytes().to_vec(),
+        48 | 49 => vec![unorm8(f[0]), unorm8(f[1])],
         50 | 52 => vec![color_bits[0] as u8, color_bits[1] as u8],
         51 => vec![snorm8(f[0]), snorm8(f[1])],
-        54 => f32_to_f16_bits(f[0]).to_le_bytes().to_vec(),
-        56 => unorm16(f[0]).to_le_bytes().to_vec(),
+        53 | 54 => f32_to_f16_bits(f[0]).to_le_bytes().to_vec(),
+        55 | 56 => unorm16(f[0]).to_le_bytes().to_vec(),
         57 | 59 => (color_bits[0] as u16).to_le_bytes().to_vec(),
         58 => snorm16(f[0]).to_le_bytes().to_vec(),
-        61 => vec![unorm8(f[0])],
+        60 | 61 => vec![unorm8(f[0])],
         62 | 64 => vec![color_bits[0] as u8],
         63 => vec![snorm8(f[0])],
+        // DXGI_FORMAT_A8_UNORM is backed by VK_FORMAT_R8_UNORM + component swizzle.
+        65 => vec![unorm8(f[3])],
+        67 => f32_to_rgb9e5_sharedexp(f[0], f[1], f[2])
+            .to_le_bytes()
+            .to_vec(),
         _ => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
     }
 }
@@ -1995,6 +2083,195 @@ mod tests {
         assert_eq!(packed_edge & 0x7FF, 0);
         assert_eq!((packed_edge >> 11) & 0x7FF, 0x7C0);
         assert_eq!((packed_edge >> 22) & 0x3FF, 0);
+    }
+
+    #[test]
+    fn clear_texel_audit_covers_all_supported_uncompressed_dxgi_formats() {
+        // Verify every non-depth, non-BC format mapped by dxgi_to_vk_image_format produces
+        // the exact texel byte length reported by vk_format_texel_bytes.
+        let formats: &[u32] = &[
+            1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+            30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 52,
+            53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 67, 87, 88, 90, 91, 92, 93,
+        ];
+        for &dxgi in formats {
+            let vk_fmt = dxgi_to_vk_image_format(dxgi, false);
+            let expected_len = vk_format_texel_bytes(vk_fmt) as usize;
+            let got = encode_dxgi_clear_texel(dxgi, [0x3F80_0000; 4]);
+            assert_eq!(
+                got.len(),
+                expected_len,
+                "DXGI format {dxgi} (vk {vk_fmt}) byte length mismatch"
+            );
+        }
+
+        // Typeless RGBA32F (1) and RG32F (15) preserve raw 32-bit words.
+        let f32_bits = [
+            1.25f32.to_bits(),
+            (-2.5f32).to_bits(),
+            3.75f32.to_bits(),
+            0.5f32.to_bits(),
+        ];
+        assert_eq!(encode_dxgi_clear_texel(1, f32_bits).len(), 16);
+        assert_eq!(encode_dxgi_clear_texel(2, f32_bits), {
+            let mut v = Vec::new();
+            for w in f32_bits {
+                v.extend_from_slice(&w.to_le_bytes());
+            }
+            v
+        });
+        assert_eq!(
+            encode_dxgi_clear_texel(15, f32_bits),
+            encode_dxgi_clear_texel(16, f32_bits)
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(41, [f32_bits[0], 0, 0, 0]),
+            f32_bits[0].to_le_bytes()
+        );
+
+        // sRGB formats encode linear RGB to sRGB while keeping alpha linear.
+        let srgb_in = [
+            0.25f32.to_bits(),
+            0.5f32.to_bits(),
+            0.75f32.to_bits(),
+            0.6f32.to_bits(),
+        ];
+        assert_eq!(
+            encode_dxgi_clear_texel(29, srgb_in),
+            vec![137, 188, 225, 153]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(91, srgb_in),
+            vec![225, 188, 137, 153]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(93, srgb_in),
+            vec![225, 188, 137, 153]
+        );
+
+        // Linear BGRA / BGRX formats preserve BGRA byte order.
+        let rgba_lin = [
+            1.0f32.to_bits(),
+            0.5f32.to_bits(),
+            0.0f32.to_bits(),
+            0.25f32.to_bits(),
+        ];
+        assert_eq!(encode_dxgi_clear_texel(87, rgba_lin), vec![0, 128, 255, 64]);
+        assert_eq!(encode_dxgi_clear_texel(88, rgba_lin), vec![0, 128, 255, 64]);
+        assert_eq!(encode_dxgi_clear_texel(90, rgba_lin), vec![0, 128, 255, 64]);
+        assert_eq!(encode_dxgi_clear_texel(92, rgba_lin), vec![0, 128, 255, 64]);
+
+        // R10G10B10A2_UNORM (24) and R10G10B10A2_UINT (25).
+        let r10_unorm = encode_dxgi_clear_texel(
+            24,
+            [
+                1.0f32.to_bits(),
+                0.5f32.to_bits(),
+                0.0f32.to_bits(),
+                (2.0f32 / 3.0f32).to_bits(),
+            ],
+        );
+        let r10_w = u32::from_le_bytes([r10_unorm[0], r10_unorm[1], r10_unorm[2], r10_unorm[3]]);
+        assert_eq!(r10_w & 0x3FF, 1023);
+        assert_eq!((r10_w >> 10) & 0x3FF, 512);
+        assert_eq!((r10_w >> 20) & 0x3FF, 0);
+        assert_eq!((r10_w >> 30) & 0x3, 2);
+        let r10_uint = encode_dxgi_clear_texel(25, [0x7FF, 0x123, 0x3FF, 0xF]);
+        let r10_uw = u32::from_le_bytes([r10_uint[0], r10_uint[1], r10_uint[2], r10_uint[3]]);
+        assert_eq!(r10_uw, 0x3FF | (0x123 << 10) | (0x3FF << 20) | (0x3 << 30));
+
+        // R16 / RG16 / RGBA16 float IEEE round-to-nearest-even and subnormals.
+        // 0.3f32 rounds to 0x34CD in f16 (truncation would yield 0x34CC).
+        let r16_round = encode_dxgi_clear_texel(54, [0.3f32.to_bits(), 0, 0, 0]);
+        assert_eq!(u16::from_le_bytes([r16_round[0], r16_round[1]]), 0x34CD);
+        // Smallest positive f16 subnormal: 2^-24.
+        let sub_bits = 2.0f32.powi(-24).to_bits();
+        let r16_sub = encode_dxgi_clear_texel(53, [sub_bits, 0, 0, 0]);
+        assert_eq!(u16::from_le_bytes([r16_sub[0], r16_sub[1]]), 0x0001);
+        let rg16f = encode_dxgi_clear_texel(33, [1.5f32.to_bits(), (-2.0f32).to_bits(), 0, 0]);
+        assert_eq!(u16::from_le_bytes([rg16f[0], rg16f[1]]), 0x3E00);
+        assert_eq!(u16::from_le_bytes([rg16f[2], rg16f[3]]), 0xC000);
+        let rgba16f = encode_dxgi_clear_texel(
+            10,
+            [
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                (-0.5f32).to_bits(),
+                0.3f32.to_bits(),
+            ],
+        );
+        assert_eq!(u16::from_le_bytes([rgba16f[0], rgba16f[1]]), 0x3C00);
+        assert_eq!(u16::from_le_bytes([rgba16f[2], rgba16f[3]]), 0x4000);
+        assert_eq!(u16::from_le_bytes([rgba16f[4], rgba16f[5]]), 0xB800);
+        assert_eq!(u16::from_le_bytes([rgba16f[6], rgba16f[7]]), 0x34CD);
+
+        // R8G8_UNORM (48/49), R8_UNORM (60/61), and A8_UNORM (65 reads alpha f[3]).
+        assert_eq!(
+            encode_dxgi_clear_texel(48, [0.25f32.to_bits(), 0.75f32.to_bits(), 0, 0]),
+            vec![64, 191]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(49, [0.5f32.to_bits(), 1.0f32.to_bits(), 0, 0]),
+            vec![128, 255]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(60, [0.2f32.to_bits(), 0, 0, 0]),
+            vec![51]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(61, [0.8f32.to_bits(), 0, 0, 0]),
+            vec![204]
+        );
+        assert_eq!(
+            encode_dxgi_clear_texel(
+                65,
+                [
+                    0.1f32.to_bits(),
+                    0.2f32.to_bits(),
+                    0.3f32.to_bits(),
+                    0.75f32.to_bits(),
+                ]
+            ),
+            vec![191]
+        );
+
+        // R9G9B9E5_SHAREDEXP (67): (1.0, 2.0, 4.0) -> rm=64, gm=128, bm=256, exp=18.
+        let r9 = encode_dxgi_clear_texel(
+            67,
+            [
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                4.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        );
+        let r9_w = u32::from_le_bytes([r9[0], r9[1], r9[2], r9[3]]);
+        assert_eq!(r9_w & 0x1FF, 64);
+        assert_eq!((r9_w >> 9) & 0x1FF, 128);
+        assert_eq!((r9_w >> 18) & 0x1FF, 256);
+        assert_eq!((r9_w >> 27) & 0x1F, 18);
+        // Clamp negative/NaN to 0 and overflow to MAX_VAL (65408.0 -> rm=511, exp=31).
+        let r9_edge = encode_dxgi_clear_texel(
+            67,
+            [
+                100_000.0f32.to_bits(),
+                (-3.0f32).to_bits(),
+                f32::NAN.to_bits(),
+                0,
+            ],
+        );
+        let r9_ew = u32::from_le_bytes([r9_edge[0], r9_edge[1], r9_edge[2], r9_edge[3]]);
+        assert_eq!(r9_ew & 0x1FF, 511);
+        assert_eq!((r9_ew >> 9) & 0x1FF, 0);
+        assert_eq!((r9_ew >> 18) & 0x1FF, 0);
+        assert_eq!((r9_ew >> 27) & 0x1F, 31);
+
+        // NaN inputs safely encode to zero for UNORM/SNORM helpers.
+        let nan = f32::NAN.to_bits();
+        assert_eq!(encode_dxgi_clear_texel(11, [nan; 4]), vec![0; 8]);
+        assert_eq!(encode_dxgi_clear_texel(13, [nan; 4]), vec![0; 8]);
+        assert_eq!(encode_dxgi_clear_texel(29, [nan; 4]), vec![0; 4]);
+        assert_eq!(encode_dxgi_clear_texel(31, [nan; 4]), vec![0; 4]);
     }
 
     #[test]
