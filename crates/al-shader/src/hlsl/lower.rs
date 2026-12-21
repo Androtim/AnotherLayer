@@ -292,7 +292,7 @@ pub(crate) fn scalar_comp_type(s: ScalarTy) -> u32 {
         | ScalarTy::Double
         | ScalarTy::Uint64 => 1,
         ScalarTy::Int | ScalarTy::Int16 | ScalarTy::Int64 => 2,
-        ScalarTy::Float | ScalarTy::Void => 3,
+        ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Void => 3,
     }
 }
 
@@ -363,7 +363,7 @@ pub(crate) fn peel_typed_descriptor_heap(expr: &Expr) -> Option<(&Ty, &'static s
 
 fn bindless_ty_suffix(ty: &Ty) -> String {
     match ty {
-        Ty::Scalar(ScalarTy::Float) => "f".to_owned(),
+        Ty::Scalar(ScalarTy::Float | ScalarTy::Float16) => "f".to_owned(),
         Ty::Scalar(ScalarTy::Int | ScalarTy::Int16) => "i".to_owned(),
         Ty::Scalar(ScalarTy::Uint | ScalarTy::Uint16) => "u".to_owned(),
         Ty::Scalar(ScalarTy::Bool) => "b".to_owned(),
@@ -3139,11 +3139,13 @@ impl<'a> Lowerer<'a> {
         let eff_from = match from_s {
             ScalarTy::Int16 => ScalarTy::Int,
             ScalarTy::Uint16 => ScalarTy::Uint,
+            ScalarTy::Float16 => ScalarTy::Float,
             other => other,
         };
         let eff_to = match to_s {
             ScalarTy::Int16 => ScalarTy::Int,
             ScalarTy::Uint16 => ScalarTy::Uint,
+            ScalarTy::Float16 => ScalarTy::Float,
             other => other,
         };
         match (eff_from, eff_to) {
@@ -3342,6 +3344,20 @@ impl<'a> Lowerer<'a> {
                         Op::imm1(16),
                     ],
                 );
+            } else if to_s == ScalarTy::Float16 {
+                let p = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_F32TOF16,
+                    false,
+                    false,
+                    &[Op::dst_r(p, 0x1), Op::src_r(d_tmp, [0; 4])],
+                );
+                self.sm5.emit_body(
+                    OP_F16TOF32,
+                    false,
+                    false,
+                    &[Op::dst_r(d_tmp, 0x1), Op::src_r(p, [0; 4])],
+                );
             }
             self.sm5.emit_body(
                 OP_MOV,
@@ -3376,15 +3392,18 @@ impl<'a> Lowerer<'a> {
         let eff_from = match from_s {
             ScalarTy::Int16 => ScalarTy::Int,
             ScalarTy::Uint16 => ScalarTy::Uint,
+            ScalarTy::Float16 => ScalarTy::Float,
             other => other,
         };
         let eff_to = match to_s {
             ScalarTy::Int16 => ScalarTy::Int,
             ScalarTy::Uint16 => ScalarTy::Uint,
+            ScalarTy::Float16 => ScalarTy::Float,
             other => other,
         };
         match (eff_from, eff_to) {
-            (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Int | ScalarTy::Uint) => {
+            (ScalarTy::Int | ScalarTy::Uint, ScalarTy::Int | ScalarTy::Uint)
+            | (ScalarTy::Float, ScalarTy::Float) => {
                 self.sm5.emit_body(
                     OP_MOV,
                     false,
@@ -3515,6 +3534,20 @@ impl<'a> Lowerer<'a> {
                     Op::imm1(16),
                 ],
             );
+        } else if to_s == ScalarTy::Float16 {
+            let p = self.alloc_temp();
+            self.sm5.emit_body(
+                OP_F32TOF16,
+                false,
+                false,
+                &[Op::dst_r(p, mask), Op::src_r(dst_r, [0, 1, 2, 3])],
+            );
+            self.sm5.emit_body(
+                OP_F16TOF32,
+                false,
+                false,
+                &[Op::dst_r(dst_r, mask), Op::src_r(p, [0, 1, 2, 3])],
+            );
         }
         Ok(())
     }
@@ -3529,6 +3562,7 @@ impl<'a> Lowerer<'a> {
         let s = match (sa, sb) {
             (ScalarTy::Double, _) | (_, ScalarTy::Double) => ScalarTy::Double,
             (ScalarTy::Float, _) | (_, ScalarTy::Float) => ScalarTy::Float,
+            (ScalarTy::Float16, _) | (_, ScalarTy::Float16) => ScalarTy::Float16,
             (ScalarTy::Uint64, _) | (_, ScalarTy::Uint64) => ScalarTy::Uint64,
             (ScalarTy::Int64, _) | (_, ScalarTy::Int64) => ScalarTy::Int64,
             (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
@@ -3623,6 +3657,21 @@ impl<'a> Lowerer<'a> {
                         Op::src_r(reg, [0, 1, 2, 3]),
                         Op::imm1(16),
                     ],
+                );
+            }
+            ScalarTy::Float16 => {
+                let p = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_F32TOF16,
+                    false,
+                    false,
+                    &[Op::dst_r(p, mask), Op::src_r(reg, [0, 1, 2, 3])],
+                );
+                self.sm5.emit_body(
+                    OP_F16TOF32,
+                    false,
+                    false,
+                    &[Op::dst_r(reg, mask), Op::src_r(p, [0, 1, 2, 3])],
                 );
             }
             _ => {}

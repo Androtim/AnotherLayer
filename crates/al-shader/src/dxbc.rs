@@ -371,6 +371,51 @@ pub(crate) const SM5_OP_DFLOOR: u16 = 0x392;
 pub(crate) const SM5_OP_DCEIL: u16 = 0x393;
 pub(crate) const SM5_OP_DTRUNC: u16 = 0x394;
 pub(crate) const SM5_OP_DFRAC: u16 = 0x395;
+// Internal SM6.6 extension opcodes for 64-bit and 16-bit Wave intrinsics (0x3A0..=0x3CB).
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64SUM: u16 = 0x3A0;
+pub(crate) const SM5_OP_WAVE_ACTIVE_DSUM: u16 = 0x3A1;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64MUL: u16 = 0x3A2;
+pub(crate) const SM5_OP_WAVE_ACTIVE_DMUL: u16 = 0x3A3;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64SMIN: u16 = 0x3A4;
+pub(crate) const SM5_OP_WAVE_ACTIVE_U64MIN: u16 = 0x3A5;
+pub(crate) const SM5_OP_WAVE_ACTIVE_DMIN: u16 = 0x3A6;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64SMAX: u16 = 0x3A7;
+pub(crate) const SM5_OP_WAVE_ACTIVE_U64MAX: u16 = 0x3A8;
+pub(crate) const SM5_OP_WAVE_ACTIVE_DMAX: u16 = 0x3A9;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64AND: u16 = 0x3AA;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64OR: u16 = 0x3AB;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I64XOR: u16 = 0x3AC;
+pub(crate) const SM5_OP_WAVE_PREFIX_I64SUM: u16 = 0x3AD;
+pub(crate) const SM5_OP_WAVE_PREFIX_DSUM: u16 = 0x3AE;
+pub(crate) const SM5_OP_WAVE_PREFIX_I64MUL: u16 = 0x3AF;
+pub(crate) const SM5_OP_WAVE_PREFIX_DMUL: u16 = 0x3B0;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT_64: u16 = 0x3B1;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT_F64: u16 = 0x3B2;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_64: u16 = 0x3B3;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_F64: u16 = 0x3B4;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16SUM: u16 = 0x3B5;
+pub(crate) const SM5_OP_WAVE_ACTIVE_F16SUM: u16 = 0x3B6;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16MUL: u16 = 0x3B7;
+pub(crate) const SM5_OP_WAVE_ACTIVE_F16MUL: u16 = 0x3B8;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16SMIN: u16 = 0x3B9;
+pub(crate) const SM5_OP_WAVE_ACTIVE_U16MIN: u16 = 0x3BA;
+pub(crate) const SM5_OP_WAVE_ACTIVE_F16MIN: u16 = 0x3BB;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16SMAX: u16 = 0x3BC;
+pub(crate) const SM5_OP_WAVE_ACTIVE_U16MAX: u16 = 0x3BD;
+pub(crate) const SM5_OP_WAVE_ACTIVE_F16MAX: u16 = 0x3BE;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16AND: u16 = 0x3BF;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16OR: u16 = 0x3C0;
+pub(crate) const SM5_OP_WAVE_ACTIVE_I16XOR: u16 = 0x3C1;
+pub(crate) const SM5_OP_WAVE_PREFIX_I16SUM: u16 = 0x3C2;
+pub(crate) const SM5_OP_WAVE_PREFIX_F16SUM: u16 = 0x3C3;
+pub(crate) const SM5_OP_WAVE_PREFIX_I16MUL: u16 = 0x3C4;
+pub(crate) const SM5_OP_WAVE_PREFIX_F16MUL: u16 = 0x3C5;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT_I16: u16 = 0x3C6;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT_U16: u16 = 0x3C7;
+pub(crate) const SM5_OP_WAVE_READ_LANE_AT_F16: u16 = 0x3C8;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_I16: u16 = 0x3C9;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_U16: u16 = 0x3CA;
+pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_F16: u16 = 0x3CB;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -896,6 +941,50 @@ pub enum Sm5Opcode {
     WaveMultiPrefixI64and,
     WaveMultiPrefixI64or,
     WaveMultiPrefixI64xor,
+    WaveActiveI64sum,
+    WaveActiveDsum,
+    WaveActiveI64mul,
+    WaveActiveDmul,
+    WaveActiveI64smin,
+    WaveActiveU64min,
+    WaveActiveDmin,
+    WaveActiveI64smax,
+    WaveActiveU64max,
+    WaveActiveDmax,
+    WaveActiveI64and,
+    WaveActiveI64or,
+    WaveActiveI64xor,
+    WavePrefixI64sum,
+    WavePrefixDsum,
+    WavePrefixI64mul,
+    WavePrefixDmul,
+    WaveReadLaneAt64,
+    WaveReadLaneAtF64,
+    WaveReadLaneFirst64,
+    WaveReadLaneFirstF64,
+    WaveActiveI16sum,
+    WaveActiveF16sum,
+    WaveActiveI16mul,
+    WaveActiveF16mul,
+    WaveActiveI16smin,
+    WaveActiveU16min,
+    WaveActiveF16min,
+    WaveActiveI16smax,
+    WaveActiveU16max,
+    WaveActiveF16max,
+    WaveActiveI16and,
+    WaveActiveI16or,
+    WaveActiveI16xor,
+    WavePrefixI16sum,
+    WavePrefixF16sum,
+    WavePrefixI16mul,
+    WavePrefixF16mul,
+    WaveReadLaneAtI16,
+    WaveReadLaneAtU16,
+    WaveReadLaneAtF16,
+    WaveReadLaneFirstI16,
+    WaveReadLaneFirstU16,
+    WaveReadLaneFirstF16,
     F32ToF64,
     F64ToF32,
     F64ToI32,
@@ -1942,6 +2031,50 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_WAVE_MULTI_PREFIX_I64AND => Sm5Opcode::WaveMultiPrefixI64and,
         SM5_OP_WAVE_MULTI_PREFIX_I64OR => Sm5Opcode::WaveMultiPrefixI64or,
         SM5_OP_WAVE_MULTI_PREFIX_I64XOR => Sm5Opcode::WaveMultiPrefixI64xor,
+        SM5_OP_WAVE_ACTIVE_I64SUM => Sm5Opcode::WaveActiveI64sum,
+        SM5_OP_WAVE_ACTIVE_DSUM => Sm5Opcode::WaveActiveDsum,
+        SM5_OP_WAVE_ACTIVE_I64MUL => Sm5Opcode::WaveActiveI64mul,
+        SM5_OP_WAVE_ACTIVE_DMUL => Sm5Opcode::WaveActiveDmul,
+        SM5_OP_WAVE_ACTIVE_I64SMIN => Sm5Opcode::WaveActiveI64smin,
+        SM5_OP_WAVE_ACTIVE_U64MIN => Sm5Opcode::WaveActiveU64min,
+        SM5_OP_WAVE_ACTIVE_DMIN => Sm5Opcode::WaveActiveDmin,
+        SM5_OP_WAVE_ACTIVE_I64SMAX => Sm5Opcode::WaveActiveI64smax,
+        SM5_OP_WAVE_ACTIVE_U64MAX => Sm5Opcode::WaveActiveU64max,
+        SM5_OP_WAVE_ACTIVE_DMAX => Sm5Opcode::WaveActiveDmax,
+        SM5_OP_WAVE_ACTIVE_I64AND => Sm5Opcode::WaveActiveI64and,
+        SM5_OP_WAVE_ACTIVE_I64OR => Sm5Opcode::WaveActiveI64or,
+        SM5_OP_WAVE_ACTIVE_I64XOR => Sm5Opcode::WaveActiveI64xor,
+        SM5_OP_WAVE_PREFIX_I64SUM => Sm5Opcode::WavePrefixI64sum,
+        SM5_OP_WAVE_PREFIX_DSUM => Sm5Opcode::WavePrefixDsum,
+        SM5_OP_WAVE_PREFIX_I64MUL => Sm5Opcode::WavePrefixI64mul,
+        SM5_OP_WAVE_PREFIX_DMUL => Sm5Opcode::WavePrefixDmul,
+        SM5_OP_WAVE_READ_LANE_AT_64 => Sm5Opcode::WaveReadLaneAt64,
+        SM5_OP_WAVE_READ_LANE_AT_F64 => Sm5Opcode::WaveReadLaneAtF64,
+        SM5_OP_WAVE_READ_LANE_FIRST_64 => Sm5Opcode::WaveReadLaneFirst64,
+        SM5_OP_WAVE_READ_LANE_FIRST_F64 => Sm5Opcode::WaveReadLaneFirstF64,
+        SM5_OP_WAVE_ACTIVE_I16SUM => Sm5Opcode::WaveActiveI16sum,
+        SM5_OP_WAVE_ACTIVE_F16SUM => Sm5Opcode::WaveActiveF16sum,
+        SM5_OP_WAVE_ACTIVE_I16MUL => Sm5Opcode::WaveActiveI16mul,
+        SM5_OP_WAVE_ACTIVE_F16MUL => Sm5Opcode::WaveActiveF16mul,
+        SM5_OP_WAVE_ACTIVE_I16SMIN => Sm5Opcode::WaveActiveI16smin,
+        SM5_OP_WAVE_ACTIVE_U16MIN => Sm5Opcode::WaveActiveU16min,
+        SM5_OP_WAVE_ACTIVE_F16MIN => Sm5Opcode::WaveActiveF16min,
+        SM5_OP_WAVE_ACTIVE_I16SMAX => Sm5Opcode::WaveActiveI16smax,
+        SM5_OP_WAVE_ACTIVE_U16MAX => Sm5Opcode::WaveActiveU16max,
+        SM5_OP_WAVE_ACTIVE_F16MAX => Sm5Opcode::WaveActiveF16max,
+        SM5_OP_WAVE_ACTIVE_I16AND => Sm5Opcode::WaveActiveI16and,
+        SM5_OP_WAVE_ACTIVE_I16OR => Sm5Opcode::WaveActiveI16or,
+        SM5_OP_WAVE_ACTIVE_I16XOR => Sm5Opcode::WaveActiveI16xor,
+        SM5_OP_WAVE_PREFIX_I16SUM => Sm5Opcode::WavePrefixI16sum,
+        SM5_OP_WAVE_PREFIX_F16SUM => Sm5Opcode::WavePrefixF16sum,
+        SM5_OP_WAVE_PREFIX_I16MUL => Sm5Opcode::WavePrefixI16mul,
+        SM5_OP_WAVE_PREFIX_F16MUL => Sm5Opcode::WavePrefixF16mul,
+        SM5_OP_WAVE_READ_LANE_AT_I16 => Sm5Opcode::WaveReadLaneAtI16,
+        SM5_OP_WAVE_READ_LANE_AT_U16 => Sm5Opcode::WaveReadLaneAtU16,
+        SM5_OP_WAVE_READ_LANE_AT_F16 => Sm5Opcode::WaveReadLaneAtF16,
+        SM5_OP_WAVE_READ_LANE_FIRST_I16 => Sm5Opcode::WaveReadLaneFirstI16,
+        SM5_OP_WAVE_READ_LANE_FIRST_U16 => Sm5Opcode::WaveReadLaneFirstU16,
+        SM5_OP_WAVE_READ_LANE_FIRST_F16 => Sm5Opcode::WaveReadLaneFirstF16,
         SM5_OP_F32_TO_F64 => Sm5Opcode::F32ToF64,
         SM5_OP_F64_TO_F32 => Sm5Opcode::F64ToF32,
         SM5_OP_F64_TO_I32 => Sm5Opcode::F64ToI32,

@@ -23,6 +23,7 @@ use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSIO
 // ============================================================================
 
 const CAP_SHADER: u32 = 1;
+const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
@@ -442,6 +443,7 @@ struct SpvBuilder {
     t_u32: u32,
     t_i16: u32,
     t_u16: u32,
+    t_f16: u32,
     t_f32: u32,
     t_f64: u32,
     t_i64: u32,
@@ -466,6 +468,7 @@ struct SpvBuilder {
     c_u64: BTreeMap<u64, u32>,
     c_i64: BTreeMap<i64, u32>,
     c_f32: BTreeMap<u32, u32>,
+    c_f16: BTreeMap<u16, u32>,
     c_f64: BTreeMap<u64, u32>,
     c_null: BTreeMap<u32, u32>,
 }
@@ -506,6 +509,7 @@ impl SpvBuilder {
             t_u32: 0,
             t_i16: 0,
             t_u16: 0,
+            t_f16: 0,
             t_f32: 0,
             t_f64: 0,
             t_i64: 0,
@@ -530,6 +534,7 @@ impl SpvBuilder {
             c_u64: BTreeMap::new(),
             c_i64: BTreeMap::new(),
             c_f32: BTreeMap::new(),
+            c_f16: BTreeMap::new(),
             c_f64: BTreeMap::new(),
             c_null: BTreeMap::new(),
         };
@@ -769,6 +774,32 @@ impl SpvBuilder {
             self.c_false = Some(id);
             id
         }
+    }
+
+    fn ensure_f16(&mut self) -> u32 {
+        if self.t_f16 != 0 {
+            return self.t_f16;
+        }
+        self.caps.insert(CAP_FLOAT16);
+        let id = self.alloc();
+        push_inst(&mut self.types_globals, OP_TYPE_FLOAT, &[id, 16]);
+        self.t_f16 = id;
+        id
+    }
+
+    fn const_f16_bits(&mut self, bits: u16) -> u32 {
+        if let Some(&id) = self.c_f16.get(&bits) {
+            return id;
+        }
+        let t = self.ensure_f16();
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_CONSTANT,
+            &[t, id, u32::from(bits)],
+        );
+        self.c_f16.insert(bits, id);
+        id
     }
 
     fn ensure_f64(&mut self) -> u32 {
@@ -1775,6 +1806,7 @@ fn common_scalar(a: ScalarTy, b: ScalarTy) -> ScalarTy {
     match (a, b) {
         (ScalarTy::Double, _) | (_, ScalarTy::Double) => ScalarTy::Double,
         (ScalarTy::Float, _) | (_, ScalarTy::Float) => ScalarTy::Float,
+        (ScalarTy::Float16, _) | (_, ScalarTy::Float16) => ScalarTy::Float16,
         (ScalarTy::Uint64, _) | (_, ScalarTy::Uint64) => ScalarTy::Uint64,
         (ScalarTy::Int64, _) | (_, ScalarTy::Int64) => ScalarTy::Int64,
         (ScalarTy::Uint, _) | (_, ScalarTy::Uint) => ScalarTy::Uint,
@@ -3454,6 +3486,7 @@ impl<'a> Compiler<'a> {
             ScalarTy::Bool => self.spv.t_bool,
             ScalarTy::Int16 => self.spv.ensure_i16(),
             ScalarTy::Uint16 => self.spv.ensure_u16(),
+            ScalarTy::Float16 => self.spv.ensure_f16(),
             ScalarTy::Int => self.spv.t_i32,
             ScalarTy::Uint => self.spv.t_u32,
             ScalarTy::Int64 => self.spv.ensure_i64(),
@@ -3593,11 +3626,15 @@ impl<'a> Compiler<'a> {
     fn is_std140_member_ok(ty: &Ty, offset: u32) -> bool {
         match ty {
             Ty::Scalar(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64) => offset % 8 == 0,
-            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16) => false,
+            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16 | ScalarTy::Float16) => {
+                false
+            }
             Ty::Scalar(_) => offset % 4 == 0,
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, 2) => offset % 16 == 0,
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, _) => offset % 32 == 0,
-            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16, _) => false,
+            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16 | ScalarTy::Float16, _) => {
+                false
+            }
             Ty::Vec(_, 2) => offset % 8 == 0,
             Ty::Vec(_, _) => offset % 16 == 0,
             Ty::Mat { .. } | Ty::Array(_, _) | Ty::Struct(_) => offset % 16 == 0,
@@ -3650,8 +3687,10 @@ impl<'a> Compiler<'a> {
             Ty::Vec(ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64, n) => {
                 (self.spv.t_u32, u32::from(*n) * 2)
             }
-            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16) => (self.spv.t_u32, 1),
-            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16, n) => {
+            Ty::Scalar(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16 | ScalarTy::Float16) => {
+                (self.spv.t_u32, 1)
+            }
+            Ty::Vec(ScalarTy::Bool | ScalarTy::Int16 | ScalarTy::Uint16 | ScalarTy::Float16, n) => {
                 (self.spv.t_u32, u32::from(*n))
             }
             other => {
@@ -4133,24 +4172,31 @@ impl<'a> Compiler<'a> {
         let dst_ty = make_vec_ty(target, n);
         let dst_spv = self.spv_type(&dst_ty, false)?;
         let op = match (src, target) {
-            (ScalarTy::Float, ScalarTy::Double) | (ScalarTy::Double, ScalarTy::Float) => {
-                OP_F_CONVERT
-            }
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint | ScalarTy::Uint16) => {
+            (ScalarTy::Float, ScalarTy::Double)
+            | (ScalarTy::Double, ScalarTy::Float)
+            | (ScalarTy::Float16, ScalarTy::Float | ScalarTy::Double)
+            | (ScalarTy::Float | ScalarTy::Double, ScalarTy::Float16) => OP_F_CONVERT,
+            (
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double,
+                ScalarTy::Uint | ScalarTy::Uint16,
+            ) => OP_CONVERT_F_TO_U,
+            (
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double,
+                ScalarTy::Int | ScalarTy::Int16,
+            ) => OP_CONVERT_F_TO_S,
+            (ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint64) => {
                 OP_CONVERT_F_TO_U
             }
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int | ScalarTy::Int16) => {
+            (ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double, ScalarTy::Int64) => {
                 OP_CONVERT_F_TO_S
             }
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Uint64) => OP_CONVERT_F_TO_U,
-            (ScalarTy::Float | ScalarTy::Double, ScalarTy::Int64) => OP_CONVERT_F_TO_S,
             (
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64,
-                ScalarTy::Float | ScalarTy::Double,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double,
             ) => OP_CONVERT_S_TO_F,
             (
                 ScalarTy::Uint16 | ScalarTy::Uint | ScalarTy::Uint64,
-                ScalarTy::Float | ScalarTy::Double,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double,
             ) => OP_CONVERT_U_TO_F,
             (ScalarTy::Int16, ScalarTy::Uint16)
             | (ScalarTy::Uint16, ScalarTy::Int16)
@@ -4292,6 +4338,23 @@ impl<'a> Compiler<'a> {
                 push_inst(&mut self.fn_body, OP_I_NOT_EQUAL, &[dst_spv, id, v.id, c0]);
                 return Ok(Val { id, ty: dst_ty });
             }
+            (ScalarTy::Bool, ScalarTy::Float16) => {
+                let c1 = self.splat_const_f16_bits(0x3C00, n)?; // 1.0h
+                let c0 = self.splat_const_f16_bits(0x0000, n)?; // 0.0h
+                let id = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_SELECT, &[dst_spv, id, v.id, c1, c0]);
+                return Ok(Val { id, ty: dst_ty });
+            }
+            (ScalarTy::Float16, ScalarTy::Bool) => {
+                let c0 = self.splat_const_f16_bits(0x0000, n)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_F_ORD_NOT_EQUAL,
+                    &[dst_spv, id, v.id, c0],
+                );
+                return Ok(Val { id, ty: dst_ty });
+            }
             (ScalarTy::Float, ScalarTy::Bool) => {
                 let c0 = self.splat_const_f32(0.0, n)?;
                 let id = self.spv.alloc();
@@ -4427,6 +4490,20 @@ impl<'a> Compiler<'a> {
             return Ok(c);
         }
         let vt = self.spv.t_vec(self.spv.t_f32, n);
+        let id = self.spv.alloc();
+        let mut ops = vec![vt, id];
+        ops.resize(2 + n as usize, c);
+        push_inst(&mut self.spv.types_globals, OP_CONSTANT_COMPOSITE, &ops);
+        Ok(id)
+    }
+
+    fn splat_const_f16_bits(&mut self, bits: u16, n: u8) -> Result<u32, HlslCompileError> {
+        let c = self.spv.const_f16_bits(bits);
+        if n <= 1 {
+            return Ok(c);
+        }
+        let t_f16 = self.spv.ensure_f16();
+        let vt = self.spv.t_vec(t_f16, n);
         let id = self.spv.alloc();
         let mut ops = vec![vt, id];
         ops.resize(2 + n as usize, c);
@@ -7209,6 +7286,10 @@ impl<'a> Compiler<'a> {
                     let cur = self.load_lvalue(&lv)?;
                     let sk = cur.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
                     let one = match sk {
+                        ScalarTy::Float16 => Val {
+                            id: self.spv.const_f16_bits(0x3C00),
+                            ty: Ty::Scalar(ScalarTy::Float16),
+                        },
                         ScalarTy::Float => Val {
                             id: self.spv.const_f32(1.0),
                             ty: Ty::Scalar(ScalarTy::Float),
@@ -7493,33 +7574,33 @@ impl<'a> Compiler<'a> {
 
         let opc = match op {
             BinaryOp::Add => {
-                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
+                if matches!(cs, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double) {
                     OP_F_ADD
                 } else {
                     OP_I_ADD
                 }
             }
             BinaryOp::Sub => {
-                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
+                if matches!(cs, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double) {
                     OP_F_SUB
                 } else {
                     OP_I_SUB
                 }
             }
             BinaryOp::Mul => {
-                if matches!(cs, ScalarTy::Float | ScalarTy::Double) {
+                if matches!(cs, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double) {
                     OP_F_MUL
                 } else {
                     OP_I_MUL
                 }
             }
             BinaryOp::Div => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_DIV,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_DIV,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_DIV,
                 _ => OP_U_DIV,
             },
             BinaryOp::Rem => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_MOD,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_MOD,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_MOD,
                 _ => OP_U_MOD,
             },
@@ -7535,33 +7616,35 @@ impl<'a> Compiler<'a> {
             BinaryOp::BitOr => OP_BITWISE_OR,
             BinaryOp::BitXor => OP_BITWISE_XOR,
             BinaryOp::Eq => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_EQUAL,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_ORD_EQUAL,
                 ScalarTy::Bool => OP_LOGICAL_EQUAL,
                 _ => OP_I_EQUAL,
             },
             BinaryOp::Ne => match cs {
-                ScalarTy::Float => OP_F_ORD_NOT_EQUAL,
+                ScalarTy::Float16 | ScalarTy::Float => OP_F_ORD_NOT_EQUAL,
                 ScalarTy::Double => OP_F_UNORD_NOT_EQUAL,
                 ScalarTy::Bool => OP_LOGICAL_NOT_EQUAL,
                 _ => OP_I_NOT_EQUAL,
             },
             BinaryOp::Lt => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN,
                 _ => OP_U_LESS_THAN,
             },
             BinaryOp::Le => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN_EQUAL,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_ORD_LESS_THAN_EQUAL,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_LESS_THAN_EQUAL,
                 _ => OP_U_LESS_THAN_EQUAL,
             },
             BinaryOp::Gt => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN,
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN,
                 _ => OP_U_GREATER_THAN,
             },
             BinaryOp::Ge => match cs {
-                ScalarTy::Float | ScalarTy::Double => OP_F_ORD_GREATER_THAN_EQUAL,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double => {
+                    OP_F_ORD_GREATER_THAN_EQUAL
+                }
                 ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64 => OP_S_GREATER_THAN_EQUAL,
                 _ => OP_U_GREATER_THAN_EQUAL,
             },
@@ -8571,8 +8654,16 @@ impl<'a> Compiler<'a> {
                         format!("`{name}` expects numeric scalar or vector"),
                     )
                 })?;
-                let is_float = matches!(sk, ScalarTy::Float | ScalarTy::Double);
-                let is_signed = matches!(sk, ScalarTy::Int | ScalarTy::Int64);
+                if matches!(sk, ScalarTy::Bool | ScalarTy::Void) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects numeric scalar or vector"),
+                    ));
+                }
+                let is_float = matches!(sk, ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double);
+                let is_signed = matches!(sk, ScalarTy::Int16 | ScalarTy::Int | ScalarTy::Int64);
                 let (op, group_op) = match name {
                     "WaveActiveSum" => (
                         if is_float {
@@ -8645,6 +8736,25 @@ impl<'a> Compiler<'a> {
                 self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
                 self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_ARITHMETIC);
                 let val = self.emit_expr(&args[0])?;
+                let sk = val.ty.scalar_kind();
+                if !matches!(
+                    sk,
+                    Some(
+                        ScalarTy::Int16
+                            | ScalarTy::Uint16
+                            | ScalarTy::Int
+                            | ScalarTy::Uint
+                            | ScalarTy::Int64
+                            | ScalarTy::Uint64
+                    )
+                ) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("`{name}` expects integer scalar or vector"),
+                    ));
+                }
                 let op = match name {
                     "WaveActiveBitAnd" => OP_GROUP_NON_UNIFORM_BITWISE_AND,
                     "WaveActiveBitOr" => OP_GROUP_NON_UNIFORM_BITWISE_OR,

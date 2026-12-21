@@ -92,6 +92,7 @@ const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
 const OP_U_CONVERT: u16 = 113;
+const OP_S_CONVERT: u16 = 114;
 const OP_F_CONVERT: u16 = 115;
 const OP_BITCAST: u16 = 124;
 const OP_S_NEGATE: u16 = 126;
@@ -243,9 +244,11 @@ const GLSL_N_CLAMP: u32 = 81;
 const CAP_SHADER: u32 = 1;
 const CAP_GEOMETRY: u32 = 2;
 const CAP_TESSELLATION: u32 = 3;
+const CAP_FLOAT16: u32 = 9;
 const CAP_FLOAT64: u32 = 10;
 const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
+const CAP_INT16: u32 = 22;
 const CAP_UNIFORM_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 28;
 const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
 const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
@@ -1754,7 +1757,12 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::WaveActiveBallot
             | Sm5Opcode::WaveActiveCountBits
             | Sm5Opcode::WavePrefixCountBits
-            | Sm5Opcode::WaveReadLaneFirst => {
+            | Sm5Opcode::WaveReadLaneFirst
+            | Sm5Opcode::WaveReadLaneFirst64
+            | Sm5Opcode::WaveReadLaneFirstF64
+            | Sm5Opcode::WaveReadLaneFirstI16
+            | Sm5Opcode::WaveReadLaneFirstU16
+            | Sm5Opcode::WaveReadLaneFirstF16 => {
                 uses_subgroup = true;
                 uses_subgroup_ballot = true;
             }
@@ -1774,11 +1782,50 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             | Sm5Opcode::WavePrefixIsum
             | Sm5Opcode::WavePrefixFsum
             | Sm5Opcode::WavePrefixImul
-            | Sm5Opcode::WavePrefixFmul => {
+            | Sm5Opcode::WavePrefixFmul
+            | Sm5Opcode::WaveActiveI64sum
+            | Sm5Opcode::WaveActiveDsum
+            | Sm5Opcode::WaveActiveI64mul
+            | Sm5Opcode::WaveActiveDmul
+            | Sm5Opcode::WaveActiveI64smin
+            | Sm5Opcode::WaveActiveU64min
+            | Sm5Opcode::WaveActiveDmin
+            | Sm5Opcode::WaveActiveI64smax
+            | Sm5Opcode::WaveActiveU64max
+            | Sm5Opcode::WaveActiveDmax
+            | Sm5Opcode::WaveActiveI64and
+            | Sm5Opcode::WaveActiveI64or
+            | Sm5Opcode::WaveActiveI64xor
+            | Sm5Opcode::WavePrefixI64sum
+            | Sm5Opcode::WavePrefixDsum
+            | Sm5Opcode::WavePrefixI64mul
+            | Sm5Opcode::WavePrefixDmul
+            | Sm5Opcode::WaveActiveI16sum
+            | Sm5Opcode::WaveActiveF16sum
+            | Sm5Opcode::WaveActiveI16mul
+            | Sm5Opcode::WaveActiveF16mul
+            | Sm5Opcode::WaveActiveI16smin
+            | Sm5Opcode::WaveActiveU16min
+            | Sm5Opcode::WaveActiveF16min
+            | Sm5Opcode::WaveActiveI16smax
+            | Sm5Opcode::WaveActiveU16max
+            | Sm5Opcode::WaveActiveF16max
+            | Sm5Opcode::WaveActiveI16and
+            | Sm5Opcode::WaveActiveI16or
+            | Sm5Opcode::WaveActiveI16xor
+            | Sm5Opcode::WavePrefixI16sum
+            | Sm5Opcode::WavePrefixF16sum
+            | Sm5Opcode::WavePrefixI16mul
+            | Sm5Opcode::WavePrefixF16mul => {
                 uses_subgroup = true;
                 uses_subgroup_arithmetic = true;
             }
-            Sm5Opcode::WaveReadLaneAt => {
+            Sm5Opcode::WaveReadLaneAt
+            | Sm5Opcode::WaveReadLaneAt64
+            | Sm5Opcode::WaveReadLaneAtF64
+            | Sm5Opcode::WaveReadLaneAtI16
+            | Sm5Opcode::WaveReadLaneAtU16
+            | Sm5Opcode::WaveReadLaneAtF16 => {
                 uses_subgroup = true;
                 uses_subgroup_shuffle = true;
             }
@@ -2946,6 +2993,9 @@ struct LowerCtx<'a> {
     const_u64_cache: BTreeMap<u64, u32>,
     t_f64: u32,
     const_f64_cache: BTreeMap<u64, u32>,
+    t_f16: u32,
+    t_i16: u32,
+    t_u16: u32,
     wmp_rem_var: u32,
     wmp_acc_u32: u32,
     wmp_acc_f32: u32,
@@ -3205,6 +3255,9 @@ impl<'a> LowerCtx<'a> {
             const_u64_cache: BTreeMap::new(),
             t_f64: 0,
             const_f64_cache: BTreeMap::new(),
+            t_f16: 0,
+            t_i16: 0,
+            t_u16: 0,
             wmp_rem_var: 0,
             wmp_acc_u32: 0,
             wmp_acc_f32: 0,
@@ -12053,6 +12106,387 @@ impl<'a> LowerCtx<'a> {
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
             }
 
+            Sm5Opcode::WaveActiveI64sum
+            | Sm5Opcode::WaveActiveDsum
+            | Sm5Opcode::WaveActiveI64mul
+            | Sm5Opcode::WaveActiveDmul
+            | Sm5Opcode::WaveActiveI64smin
+            | Sm5Opcode::WaveActiveU64min
+            | Sm5Opcode::WaveActiveDmin
+            | Sm5Opcode::WaveActiveI64smax
+            | Sm5Opcode::WaveActiveU64max
+            | Sm5Opcode::WaveActiveDmax
+            | Sm5Opcode::WaveActiveI64and
+            | Sm5Opcode::WaveActiveI64or
+            | Sm5Opcode::WaveActiveI64xor
+            | Sm5Opcode::WavePrefixI64sum
+            | Sm5Opcode::WavePrefixDsum
+            | Sm5Opcode::WavePrefixI64mul
+            | Sm5Opcode::WavePrefixDmul => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                // elem_kind: 0 = u64, 1 = i64, 2 = f64
+                let (spv_op, group_op, elem_kind) = match insn.opcode {
+                    Sm5Opcode::WaveActiveI64sum => {
+                        (OP_GROUP_NON_UNIFORM_I_ADD, GROUP_OP_REDUCE, 0u8)
+                    }
+                    Sm5Opcode::WaveActiveDsum => (OP_GROUP_NON_UNIFORM_F_ADD, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI64mul => (OP_GROUP_NON_UNIFORM_I_MUL, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveDmul => (OP_GROUP_NON_UNIFORM_F_MUL, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI64smin => {
+                        (OP_GROUP_NON_UNIFORM_S_MIN, GROUP_OP_REDUCE, 1)
+                    }
+                    Sm5Opcode::WaveActiveU64min => (OP_GROUP_NON_UNIFORM_U_MIN, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveDmin => (OP_GROUP_NON_UNIFORM_F_MIN, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI64smax => {
+                        (OP_GROUP_NON_UNIFORM_S_MAX, GROUP_OP_REDUCE, 1)
+                    }
+                    Sm5Opcode::WaveActiveU64max => (OP_GROUP_NON_UNIFORM_U_MAX, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveDmax => (OP_GROUP_NON_UNIFORM_F_MAX, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI64and => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_AND, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WaveActiveI64or => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_OR, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WaveActiveI64xor => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_XOR, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WavePrefixI64sum => {
+                        (OP_GROUP_NON_UNIFORM_I_ADD, GROUP_OP_EXCLUSIVE_SCAN, 0)
+                    }
+                    Sm5Opcode::WavePrefixDsum => {
+                        (OP_GROUP_NON_UNIFORM_F_ADD, GROUP_OP_EXCLUSIVE_SCAN, 2)
+                    }
+                    Sm5Opcode::WavePrefixI64mul => {
+                        (OP_GROUP_NON_UNIFORM_I_MUL, GROUP_OP_EXCLUSIVE_SCAN, 0)
+                    }
+                    Sm5Opcode::WavePrefixDmul => {
+                        (OP_GROUP_NON_UNIFORM_F_MUL, GROUP_OP_EXCLUSIVE_SCAN, 2)
+                    }
+                    _ => unreachable!(),
+                };
+                let op_ty = match elem_kind {
+                    2 => self.ensure_f64_type(),
+                    1 => self.ensure_i64_type(),
+                    _ => self.ensure_u64_type(),
+                };
+                let t_u64 = self.ensure_u64_type();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                        let in_val = if elem_kind == 0 {
+                            u64_val
+                        } else {
+                            self.bitcast(op_ty, u64_val)
+                        };
+                        let res = self.emit(spv_op, op_ty, &[scope, group_op, in_val]);
+                        let res_u64 = if elem_kind == 0 {
+                            res
+                        } else {
+                            self.bitcast(t_u64, res)
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneAt64 | Sm5Opcode::WaveReadLaneAtF64 => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let is_f64 = insn.opcode == Sm5Opcode::WaveReadLaneAtF64;
+                let op_ty = if is_f64 {
+                    self.ensure_f64_type()
+                } else {
+                    self.ensure_u64_type()
+                };
+                let t_u64 = self.ensure_u64_type();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                        let in_val = if is_f64 {
+                            self.bitcast(op_ty, u64_val)
+                        } else {
+                            u64_val
+                        };
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_SHUFFLE,
+                            op_ty,
+                            &[scope, in_val, lane_id],
+                        );
+                        let res_u64 = if is_f64 {
+                            self.bitcast(t_u64, res)
+                        } else {
+                            res
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneFirst64 | Sm5Opcode::WaveReadLaneFirstF64 => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let is_f64 = insn.opcode == Sm5Opcode::WaveReadLaneFirstF64;
+                let op_ty = if is_f64 {
+                    self.ensure_f64_type()
+                } else {
+                    self.ensure_u64_type()
+                };
+                let t_u64 = self.ensure_u64_type();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                        let in_val = if is_f64 {
+                            self.bitcast(op_ty, u64_val)
+                        } else {
+                            u64_val
+                        };
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            op_ty,
+                            &[scope, in_val],
+                        );
+                        let res_u64 = if is_f64 {
+                            self.bitcast(t_u64, res)
+                        } else {
+                            res
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveActiveI16sum
+            | Sm5Opcode::WaveActiveF16sum
+            | Sm5Opcode::WaveActiveI16mul
+            | Sm5Opcode::WaveActiveF16mul
+            | Sm5Opcode::WaveActiveI16smin
+            | Sm5Opcode::WaveActiveU16min
+            | Sm5Opcode::WaveActiveF16min
+            | Sm5Opcode::WaveActiveI16smax
+            | Sm5Opcode::WaveActiveU16max
+            | Sm5Opcode::WaveActiveF16max
+            | Sm5Opcode::WaveActiveI16and
+            | Sm5Opcode::WaveActiveI16or
+            | Sm5Opcode::WaveActiveI16xor
+            | Sm5Opcode::WavePrefixI16sum
+            | Sm5Opcode::WavePrefixF16sum
+            | Sm5Opcode::WavePrefixI16mul
+            | Sm5Opcode::WavePrefixF16mul => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                // elem_kind: 0 = u16, 1 = i16, 2 = f16
+                let (spv_op, group_op, elem_kind) = match insn.opcode {
+                    Sm5Opcode::WaveActiveI16sum => {
+                        (OP_GROUP_NON_UNIFORM_I_ADD, GROUP_OP_REDUCE, 0u8)
+                    }
+                    Sm5Opcode::WaveActiveF16sum => (OP_GROUP_NON_UNIFORM_F_ADD, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI16mul => (OP_GROUP_NON_UNIFORM_I_MUL, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveF16mul => (OP_GROUP_NON_UNIFORM_F_MUL, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI16smin => {
+                        (OP_GROUP_NON_UNIFORM_S_MIN, GROUP_OP_REDUCE, 1)
+                    }
+                    Sm5Opcode::WaveActiveU16min => (OP_GROUP_NON_UNIFORM_U_MIN, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveF16min => (OP_GROUP_NON_UNIFORM_F_MIN, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI16smax => {
+                        (OP_GROUP_NON_UNIFORM_S_MAX, GROUP_OP_REDUCE, 1)
+                    }
+                    Sm5Opcode::WaveActiveU16max => (OP_GROUP_NON_UNIFORM_U_MAX, GROUP_OP_REDUCE, 0),
+                    Sm5Opcode::WaveActiveF16max => (OP_GROUP_NON_UNIFORM_F_MAX, GROUP_OP_REDUCE, 2),
+                    Sm5Opcode::WaveActiveI16and => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_AND, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WaveActiveI16or => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_OR, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WaveActiveI16xor => {
+                        (OP_GROUP_NON_UNIFORM_BITWISE_XOR, GROUP_OP_REDUCE, 0)
+                    }
+                    Sm5Opcode::WavePrefixI16sum => {
+                        (OP_GROUP_NON_UNIFORM_I_ADD, GROUP_OP_EXCLUSIVE_SCAN, 0)
+                    }
+                    Sm5Opcode::WavePrefixF16sum => {
+                        (OP_GROUP_NON_UNIFORM_F_ADD, GROUP_OP_EXCLUSIVE_SCAN, 2)
+                    }
+                    Sm5Opcode::WavePrefixI16mul => {
+                        (OP_GROUP_NON_UNIFORM_I_MUL, GROUP_OP_EXCLUSIVE_SCAN, 0)
+                    }
+                    Sm5Opcode::WavePrefixF16mul => {
+                        (OP_GROUP_NON_UNIFORM_F_MUL, GROUP_OP_EXCLUSIVE_SCAN, 2)
+                    }
+                    _ => unreachable!(),
+                };
+                let (op_ty, src_kind, widen_op, narrow_op, out_ty) = match elem_kind {
+                    2 => (
+                        self.ensure_f16_type(),
+                        RegValKind::F32,
+                        OP_F_CONVERT,
+                        OP_F_CONVERT,
+                        self.t_f32,
+                    ),
+                    1 => (
+                        self.ensure_i16_type(),
+                        RegValKind::S32,
+                        OP_S_CONVERT,
+                        OP_S_CONVERT,
+                        self.t_i32,
+                    ),
+                    _ => (
+                        self.ensure_u16_type(),
+                        RegValKind::U32Raw,
+                        OP_U_CONVERT,
+                        OP_U_CONVERT,
+                        self.t_u32,
+                    ),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, src_kind, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let narrowed = self.emit(narrow_op, op_ty, &[srcs[lane]]);
+                        let res = self.emit(spv_op, op_ty, &[scope, group_op, narrowed]);
+                        out[lane] = self.emit(widen_op, out_ty, &[res]);
+                    }
+                }
+                self.write_dst(dst, out, src_kind, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneAtI16
+            | Sm5Opcode::WaveReadLaneAtU16
+            | Sm5Opcode::WaveReadLaneAtF16 => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (op_ty, src_kind, widen_op, narrow_op, out_ty) = match insn.opcode {
+                    Sm5Opcode::WaveReadLaneAtF16 => (
+                        self.ensure_f16_type(),
+                        RegValKind::F32,
+                        OP_F_CONVERT,
+                        OP_F_CONVERT,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveReadLaneAtI16 => (
+                        self.ensure_i16_type(),
+                        RegValKind::S32,
+                        OP_S_CONVERT,
+                        OP_S_CONVERT,
+                        self.t_i32,
+                    ),
+                    _ => (
+                        self.ensure_u16_type(),
+                        RegValKind::U32Raw,
+                        OP_U_CONVERT,
+                        OP_U_CONVERT,
+                        self.t_u32,
+                    ),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, src_kind, mask)?;
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let narrowed = self.emit(narrow_op, op_ty, &[srcs[lane]]);
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_SHUFFLE,
+                            op_ty,
+                            &[scope, narrowed, lane_id],
+                        );
+                        out[lane] = self.emit(widen_op, out_ty, &[res]);
+                    }
+                }
+                self.write_dst(dst, out, src_kind, false)?;
+            }
+
+            Sm5Opcode::WaveReadLaneFirstI16
+            | Sm5Opcode::WaveReadLaneFirstU16
+            | Sm5Opcode::WaveReadLaneFirstF16 => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (op_ty, src_kind, widen_op, narrow_op, out_ty) = match insn.opcode {
+                    Sm5Opcode::WaveReadLaneFirstF16 => (
+                        self.ensure_f16_type(),
+                        RegValKind::F32,
+                        OP_F_CONVERT,
+                        OP_F_CONVERT,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::WaveReadLaneFirstI16 => (
+                        self.ensure_i16_type(),
+                        RegValKind::S32,
+                        OP_S_CONVERT,
+                        OP_S_CONVERT,
+                        self.t_i32,
+                    ),
+                    _ => (
+                        self.ensure_u16_type(),
+                        RegValKind::U32Raw,
+                        OP_U_CONVERT,
+                        OP_U_CONVERT,
+                        self.t_u32,
+                    ),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let srcs = self.eval_src_masked(s_src, src_kind, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let narrowed = self.emit(narrow_op, op_ty, &[srcs[lane]]);
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                            op_ty,
+                            &[scope, narrowed],
+                        );
+                        out[lane] = self.emit(widen_op, out_ty, &[res]);
+                    }
+                }
+                self.write_dst(dst, out, src_kind, false)?;
+            }
+
             Sm5Opcode::QuadReadAcrossX
             | Sm5Opcode::QuadReadAcrossY
             | Sm5Opcode::QuadReadAcrossDiag => {
@@ -12894,6 +13328,39 @@ impl<'a> LowerCtx<'a> {
         let t = self.b.alloc();
         SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_FLOAT, &[t, 64]);
         self.t_f64 = t;
+        t
+    }
+
+    fn ensure_f16_type(&mut self) -> u32 {
+        if self.t_f16 != 0 {
+            return self.t_f16;
+        }
+        self.b.cap(CAP_FLOAT16);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_FLOAT, &[t, 16]);
+        self.t_f16 = t;
+        t
+    }
+
+    fn ensure_i16_type(&mut self) -> u32 {
+        if self.t_i16 != 0 {
+            return self.t_i16;
+        }
+        self.b.cap(CAP_INT16);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_INT, &[t, 16, 1]);
+        self.t_i16 = t;
+        t
+    }
+
+    fn ensure_u16_type(&mut self) -> u32 {
+        if self.t_u16 != 0 {
+            return self.t_u16;
+        }
+        self.b.cap(CAP_INT16);
+        let t = self.b.alloc();
+        SpvBuilder::push_inst(&mut self.b.types_globals, OP_TYPE_INT, &[t, 16, 0]);
+        self.t_u16 = t;
         t
     }
 

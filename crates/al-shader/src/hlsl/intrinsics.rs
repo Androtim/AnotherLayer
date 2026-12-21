@@ -1978,7 +1978,7 @@ pub(crate) fn eval_builtin_call(
             for (i, &r) in v.regs.iter().enumerate() {
                 let dst = l.alloc_temp();
                 match sk {
-                    ScalarTy::Float => {
+                    ScalarTy::Float | ScalarTy::Float16 => {
                         l.sm5.emit_body(
                             OP_MOV,
                             false,
@@ -2508,7 +2508,7 @@ pub(crate) fn eval_builtin_call(
             let pos_c = l.alloc_temp();
             let neg_c = l.alloc_temp();
             match sk {
-                ScalarTy::Float => {
+                ScalarTy::Float | ScalarTy::Float16 => {
                     l.sm5.emit_body(
                         OP_LT,
                         false,
@@ -5117,6 +5117,16 @@ fn emit_wave_intrinsic(
         "WaveReadLaneAt" | "QuadReadLaneAt" => {
             expect_arg_count(l, name, args, 2, span)?;
             let val = l.eval_expr(&args[0])?;
+            let sk = val.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+            let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
+            if name == "WaveReadLaneAt" && is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
+                l.free_val(&val);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    "`WaveReadLaneAt` supports up to 2-component 64-bit vectors in SM5 lowering",
+                ));
+            }
             let lane_raw = l.eval_expr(&args[1])?;
             let lane = l.cast_val(&lane_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
             l.free_val(&lane_raw);
@@ -5125,7 +5135,14 @@ fn emit_wave_intrinsic(
             let op = if name == "QuadReadLaneAt" {
                 OP_QUAD_READ_LANE_AT
             } else {
-                OP_WAVE_READ_LANE_AT
+                match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_WAVE_READ_LANE_AT_64,
+                    ScalarTy::Double => OP_WAVE_READ_LANE_AT_F64,
+                    ScalarTy::Int16 => OP_WAVE_READ_LANE_AT_I16,
+                    ScalarTy::Uint16 => OP_WAVE_READ_LANE_AT_U16,
+                    ScalarTy::Float16 => OP_WAVE_READ_LANE_AT_F16,
+                    _ => OP_WAVE_READ_LANE_AT,
+                }
             };
             l.sm5.emit_body(
                 op,
@@ -5154,8 +5171,25 @@ fn emit_wave_intrinsic(
         | "QuadSwapDiagonal" => {
             expect_arg_count(l, name, args, 1, span)?;
             let val = l.eval_expr(&args[0])?;
+            let sk = val.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+            let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
+            if name == "WaveReadLaneFirst" && is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
+                l.free_val(&val);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    "`WaveReadLaneFirst` supports up to 2-component 64-bit vectors in SM5 lowering",
+                ));
+            }
             let op = match name {
-                "WaveReadLaneFirst" => OP_WAVE_READ_LANE_FIRST,
+                "WaveReadLaneFirst" => match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_WAVE_READ_LANE_FIRST_64,
+                    ScalarTy::Double => OP_WAVE_READ_LANE_FIRST_F64,
+                    ScalarTy::Int16 => OP_WAVE_READ_LANE_FIRST_I16,
+                    ScalarTy::Uint16 => OP_WAVE_READ_LANE_FIRST_U16,
+                    ScalarTy::Float16 => OP_WAVE_READ_LANE_FIRST_F16,
+                    _ => OP_WAVE_READ_LANE_FIRST,
+                },
                 "QuadReadAcrossX" | "QuadSwapX" => OP_QUAD_READ_ACROSS_X,
                 "QuadReadAcrossY" | "QuadSwapY" => OP_QUAD_READ_ACROSS_Y,
                 _ => OP_QUAD_READ_ACROSS_DIAG,
@@ -5201,30 +5235,77 @@ fn emit_wave_intrinsic(
             expect_arg_count(l, name, args, 1, span)?;
             let val = l.eval_expr(&args[0])?;
             let sk = match val.ty.scalar_kind() {
-                Some(s @ (ScalarTy::Float | ScalarTy::Int | ScalarTy::Uint)) => s,
+                Some(
+                    s @ (ScalarTy::Float16
+                    | ScalarTy::Float
+                    | ScalarTy::Double
+                    | ScalarTy::Int16
+                    | ScalarTy::Uint16
+                    | ScalarTy::Int
+                    | ScalarTy::Uint
+                    | ScalarTy::Int64
+                    | ScalarTy::Uint64),
+                ) => s,
                 _ => {
                     l.free_val(&val);
                     return Err(l.err(
                         span,
                         "X3017",
-                        format!("`{name}` expects float, int, or uint scalar/vector"),
+                        format!("`{name}` expects numeric scalar/vector"),
                     ));
                 }
             };
+            let is_64 = matches!(sk, ScalarTy::Double | ScalarTy::Int64 | ScalarTy::Uint64);
+            if is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
+                l.free_val(&val);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    format!("`{name}` supports up to 2-component 64-bit vectors in SM5 lowering"),
+                ));
+            }
             let op = match (name, sk) {
+                ("WaveActiveSum", ScalarTy::Float16) => OP_WAVE_ACTIVE_F16SUM,
                 ("WaveActiveSum", ScalarTy::Float) => OP_WAVE_ACTIVE_FSUM,
+                ("WaveActiveSum", ScalarTy::Double) => OP_WAVE_ACTIVE_DSUM,
+                ("WaveActiveSum", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_ACTIVE_I16SUM,
+                ("WaveActiveSum", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_ACTIVE_I64SUM,
                 ("WaveActiveSum", _) => OP_WAVE_ACTIVE_ISUM,
+                ("WaveActiveProduct", ScalarTy::Float16) => OP_WAVE_ACTIVE_F16MUL,
                 ("WaveActiveProduct", ScalarTy::Float) => OP_WAVE_ACTIVE_FMUL,
+                ("WaveActiveProduct", ScalarTy::Double) => OP_WAVE_ACTIVE_DMUL,
+                ("WaveActiveProduct", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_ACTIVE_I16MUL,
+                ("WaveActiveProduct", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_ACTIVE_I64MUL,
                 ("WaveActiveProduct", _) => OP_WAVE_ACTIVE_IMUL,
+                ("WaveActiveMin", ScalarTy::Float16) => OP_WAVE_ACTIVE_F16MIN,
                 ("WaveActiveMin", ScalarTy::Float) => OP_WAVE_ACTIVE_FMIN,
+                ("WaveActiveMin", ScalarTy::Double) => OP_WAVE_ACTIVE_DMIN,
+                ("WaveActiveMin", ScalarTy::Int16) => OP_WAVE_ACTIVE_I16SMIN,
+                ("WaveActiveMin", ScalarTy::Uint16) => OP_WAVE_ACTIVE_U16MIN,
+                ("WaveActiveMin", ScalarTy::Int64) => OP_WAVE_ACTIVE_I64SMIN,
+                ("WaveActiveMin", ScalarTy::Uint64) => OP_WAVE_ACTIVE_U64MIN,
                 ("WaveActiveMin", ScalarTy::Int) => OP_WAVE_ACTIVE_SMIN,
                 ("WaveActiveMin", _) => OP_WAVE_ACTIVE_UMIN,
+                ("WaveActiveMax", ScalarTy::Float16) => OP_WAVE_ACTIVE_F16MAX,
                 ("WaveActiveMax", ScalarTy::Float) => OP_WAVE_ACTIVE_FMAX,
+                ("WaveActiveMax", ScalarTy::Double) => OP_WAVE_ACTIVE_DMAX,
+                ("WaveActiveMax", ScalarTy::Int16) => OP_WAVE_ACTIVE_I16SMAX,
+                ("WaveActiveMax", ScalarTy::Uint16) => OP_WAVE_ACTIVE_U16MAX,
+                ("WaveActiveMax", ScalarTy::Int64) => OP_WAVE_ACTIVE_I64SMAX,
+                ("WaveActiveMax", ScalarTy::Uint64) => OP_WAVE_ACTIVE_U64MAX,
                 ("WaveActiveMax", ScalarTy::Int) => OP_WAVE_ACTIVE_SMAX,
                 ("WaveActiveMax", _) => OP_WAVE_ACTIVE_UMAX,
+                ("WavePrefixSum", ScalarTy::Float16) => OP_WAVE_PREFIX_F16SUM,
                 ("WavePrefixSum", ScalarTy::Float) => OP_WAVE_PREFIX_FSUM,
+                ("WavePrefixSum", ScalarTy::Double) => OP_WAVE_PREFIX_DSUM,
+                ("WavePrefixSum", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_PREFIX_I16SUM,
+                ("WavePrefixSum", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_PREFIX_I64SUM,
                 ("WavePrefixSum", _) => OP_WAVE_PREFIX_ISUM,
+                ("WavePrefixProduct", ScalarTy::Float16) => OP_WAVE_PREFIX_F16MUL,
                 ("WavePrefixProduct", ScalarTy::Float) => OP_WAVE_PREFIX_FMUL,
+                ("WavePrefixProduct", ScalarTy::Double) => OP_WAVE_PREFIX_DMUL,
+                ("WavePrefixProduct", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_PREFIX_I16MUL,
+                ("WavePrefixProduct", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_PREFIX_I64MUL,
                 ("WavePrefixProduct", _) => OP_WAVE_PREFIX_IMUL,
                 _ => unreachable!(),
             };
@@ -5246,17 +5327,42 @@ fn emit_wave_intrinsic(
         "WaveActiveBitAnd" | "WaveActiveBitOr" | "WaveActiveBitXor" => {
             expect_arg_count(l, name, args, 1, span)?;
             let val = l.eval_expr(&args[0])?;
-            if !matches!(val.ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Uint)) {
+            let sk = match val.ty.scalar_kind() {
+                Some(
+                    s @ (ScalarTy::Int16
+                    | ScalarTy::Uint16
+                    | ScalarTy::Int
+                    | ScalarTy::Uint
+                    | ScalarTy::Int64
+                    | ScalarTy::Uint64),
+                ) => s,
+                _ => {
+                    l.free_val(&val);
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        format!("`{name}` expects integer scalar/vector"),
+                    ));
+                }
+            };
+            let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64);
+            if is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
                 l.free_val(&val);
                 return Err(l.err(
                     span,
                     "X3017",
-                    format!("`{name}` expects int or uint scalar/vector"),
+                    format!("`{name}` supports up to 2-component 64-bit vectors in SM5 lowering"),
                 ));
             }
-            let op = match name {
-                "WaveActiveBitAnd" => OP_WAVE_ACTIVE_AND,
-                "WaveActiveBitOr" => OP_WAVE_ACTIVE_OR,
+            let op = match (name, sk) {
+                ("WaveActiveBitAnd", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_ACTIVE_I16AND,
+                ("WaveActiveBitAnd", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_ACTIVE_I64AND,
+                ("WaveActiveBitAnd", _) => OP_WAVE_ACTIVE_AND,
+                ("WaveActiveBitOr", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_ACTIVE_I16OR,
+                ("WaveActiveBitOr", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_ACTIVE_I64OR,
+                ("WaveActiveBitOr", _) => OP_WAVE_ACTIVE_OR,
+                ("WaveActiveBitXor", ScalarTy::Int16 | ScalarTy::Uint16) => OP_WAVE_ACTIVE_I16XOR,
+                ("WaveActiveBitXor", ScalarTy::Int64 | ScalarTy::Uint64) => OP_WAVE_ACTIVE_I64XOR,
                 _ => OP_WAVE_ACTIVE_XOR,
             };
             let mask = ty_mask(&val.ty);

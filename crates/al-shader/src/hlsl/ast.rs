@@ -18,6 +18,7 @@ pub(crate) enum ScalarTy {
     Bool,
     Int16,
     Uint16,
+    Float16,
     Int,
     Uint,
     Int64,

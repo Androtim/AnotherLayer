@@ -10849,7 +10849,12 @@ impl<'a> DxilSpirvCtx<'a> {
                         8 => OP_ATOMIC_S_MIN,
                         9 => OP_ATOMIC_U_MAX,
                         10 => OP_ATOMIC_U_MIN,
-                        _ => OP_ATOMIC_EXCHANGE,
+                        other => {
+                            return Err(AlError::parse(
+                                "shader::dxil",
+                                format!("unsupported atomicrmw opcode {other}"),
+                            ));
+                        }
                     };
                     let out = self.spv.alloc();
                     SpvEmitter::inst(
@@ -13934,6 +13939,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         is_sampler_heap: false,
                         index_val_id,
                         non_uniform,
+                        raw_kind,
                         struct_stride_bytes,
                         ..
                     }) => {
@@ -13954,7 +13960,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 "atomicCompareExchange: missing bindless buffer heap",
                             )
                         })?;
-                        let is_raw = struct_stride_bytes == 0;
+                        let is_raw = raw_kind == 11 || (raw_kind != 12 && struct_stride_bytes == 0);
                         let stride_words = (struct_stride_bytes / 4).max(1);
                         let (c0_u, _) =
                             self.resolve_val_scalar(args[2], func_values, Some(self.t_u32));
@@ -14049,6 +14055,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         {
                             let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
                             if self.type_bit_width(img_comp_ty) == 64 {
+                                self.spv.cap(CAP_INT64);
                                 self.spv.cap(CAP_INT64_ATOMICS);
                             }
                             let ptr_ty = self.ptr_type(SC_IMAGE, img_comp_ty);
@@ -14110,11 +14117,21 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             DXOP_ATOMIC_BINOP => {
-                let handle_val = args.get(1).copied().unwrap_or(0);
-                let atomic_op = args
-                    .get(2)
-                    .and_then(|&a| self.resolve_const_u32(a, func_values))
-                    .unwrap_or(0);
+                if args.len() < 7 {
+                    return Err(AlError::parse(
+                        "shader::dxil",
+                        format!("atomicBinOp requires 7 args (got {})", args.len()),
+                    ));
+                }
+                let handle_val = args[1];
+                let atomic_op = self
+                    .resolve_const_u32(args[2], func_values)
+                    .ok_or_else(|| {
+                        AlError::parse(
+                            "shader::dxil",
+                            "atomicBinOp requires a constant opcode in args[2]",
+                        )
+                    })?;
                 let spv_atomic = match atomic_op {
                     0 => OP_ATOMIC_I_ADD,
                     1 => OP_ATOMIC_AND,
@@ -14124,13 +14141,19 @@ impl<'a> DxilSpirvCtx<'a> {
                     5 => OP_ATOMIC_S_MAX,
                     6 => OP_ATOMIC_U_MIN,
                     7 => OP_ATOMIC_U_MAX,
-                    _ => OP_ATOMIC_EXCHANGE,
+                    8 => OP_ATOMIC_EXCHANGE,
+                    other => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            format!("atomicBinOp unsupported opcode {other} (expected 0..=8)"),
+                        ));
+                    }
                 };
                 let is_i64_atomic = self.is_int64_llvm_ty(ret_ty);
                 let scope = self.const_u32(SCOPE_DEVICE);
                 let sem = self.const_u32(0);
-                let new_val_arg = args.get(6).copied().unwrap_or(0);
-                let mut res_pair: Option<(u32, u32)> = None;
+                let new_val_arg = args[6];
+                let res_pair: Option<(u32, u32)>;
                 match self.lookup_val(handle_val, func_values) {
                     Some(DxilLoweredVal::BindlessHandle {
                         res_kind: BindlessHeapResKind::StorageImage,
@@ -14145,6 +14168,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         is_sampler_heap: false,
                         index_val_id,
                         non_uniform,
+                        raw_kind,
                         struct_stride_bytes,
                         ..
                     }) => {
@@ -14152,60 +14176,52 @@ impl<'a> DxilSpirvCtx<'a> {
                             self.ensure_bindless_buf_u64_var()
                         } else {
                             self.bindless_buf_var
-                        };
-                        if let Some(buf_var) = buf_var {
-                            let elem_atom_ty = if is_i64_atomic {
-                                self.spv.cap(CAP_INT64_ATOMICS);
-                                self.ensure_u64_type()
-                            } else {
-                                self.t_u32
-                            };
-                            let is_raw = struct_stride_bytes == 0;
-                            let stride_words = (struct_stride_bytes / 4).max(1);
-                            let (c0_u, _) = self.resolve_val_scalar(
-                                args.get(3).copied().unwrap_or(0),
-                                func_values,
-                                Some(self.t_u32),
-                            );
-                            let (c1_u, _) = self.resolve_val_scalar(
-                                args.get(4).copied().unwrap_or(0),
-                                func_values,
-                                Some(self.t_u32),
-                            );
-                            let elem_idx = if is_i64_atomic {
-                                self.buffer_base_elem64_idx(is_raw, stride_words, c0_u, c1_u)
-                            } else {
-                                self.buffer_base_word_idx(is_raw, stride_words, c0_u, c1_u)
-                            };
-                            let (h_u, _) = self.resolve_val_scalar(
-                                index_val_id,
-                                func_values,
-                                Some(self.t_u32),
-                            );
-                            let c0 = self.const_u32(0);
-                            let ptr_elem = self.ptr_type(SC_STORAGE_BUFFER, elem_atom_ty);
-                            let ptr = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                OP_ACCESS_CHAIN,
-                                &[ptr_elem, ptr, buf_var, h_u, c0, elem_idx],
-                            );
-                            if non_uniform {
-                                self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
-                            }
-                            let (nv, _) = self.resolve_val_scalar(
-                                new_val_arg,
-                                func_values,
-                                Some(elem_atom_ty),
-                            );
-                            let out = self.spv.alloc();
-                            SpvEmitter::inst(
-                                &mut self.spv.body,
-                                spv_atomic,
-                                &[elem_atom_ty, out, ptr, scope, sem, nv],
-                            );
-                            res_pair = Some((out, elem_atom_ty));
                         }
+                        .ok_or_else(|| {
+                            AlError::parse(
+                                "shader::dxil",
+                                "atomicBinOp: missing bindless buffer heap",
+                            )
+                        })?;
+                        let elem_atom_ty = if is_i64_atomic {
+                            self.spv.cap(CAP_INT64_ATOMICS);
+                            self.ensure_u64_type()
+                        } else {
+                            self.t_u32
+                        };
+                        let is_raw = raw_kind == 11 || (raw_kind != 12 && struct_stride_bytes == 0);
+                        let stride_words = (struct_stride_bytes / 4).max(1);
+                        let (c0_u, _) =
+                            self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                        let (c1_u, _) =
+                            self.resolve_val_scalar(args[4], func_values, Some(self.t_u32));
+                        let elem_idx = if is_i64_atomic {
+                            self.buffer_base_elem64_idx(is_raw, stride_words, c0_u, c1_u)
+                        } else {
+                            self.buffer_base_word_idx(is_raw, stride_words, c0_u, c1_u)
+                        };
+                        let (h_u, _) =
+                            self.resolve_val_scalar(index_val_id, func_values, Some(self.t_u32));
+                        let c0 = self.const_u32(0);
+                        let ptr_elem = self.ptr_type(SC_STORAGE_BUFFER, elem_atom_ty);
+                        let ptr = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_elem, ptr, buf_var, h_u, c0, elem_idx],
+                        );
+                        if non_uniform {
+                            self.spv.dec(ptr, DEC_NON_UNIFORM, &[]);
+                        }
+                        let (nv, _) =
+                            self.resolve_val_scalar(new_val_arg, func_values, Some(elem_atom_ty));
+                        let out = self.spv.alloc();
+                        SpvEmitter::inst(
+                            &mut self.spv.body,
+                            spv_atomic,
+                            &[elem_atom_ty, out, ptr, scope, sem, nv],
+                        );
+                        res_pair = Some((out, elem_atom_ty));
                     }
                     Some(DxilLoweredVal::Handle {
                         class: DxilResClass::Uav,
@@ -14224,16 +14240,10 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 self.t_u32
                             };
-                            let (c0_u, _) = self.resolve_val_scalar(
-                                args.get(3).copied().unwrap_or(0),
-                                func_values,
-                                Some(self.t_u32),
-                            );
-                            let (c1_u, _) = self.resolve_val_scalar(
-                                args.get(4).copied().unwrap_or(0),
-                                func_values,
-                                Some(self.t_u32),
-                            );
+                            let (c0_u, _) =
+                                self.resolve_val_scalar(args[3], func_values, Some(self.t_u32));
+                            let (c1_u, _) =
+                                self.resolve_val_scalar(args[4], func_values, Some(self.t_u32));
                             let shape = shape.unwrap_or(11);
                             let elem_idx = if shape == 10 {
                                 c0_u
@@ -14267,6 +14277,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         {
                             let (_, img_comp_ty) = self.elem_comp_ty(elem_type);
                             if self.type_bit_width(img_comp_ty) == 64 {
+                                self.spv.cap(CAP_INT64);
                                 self.spv.cap(CAP_INT64_ATOMICS);
                             }
                             let ptr_ty = self.ptr_type(SC_IMAGE, img_comp_ty);
@@ -14295,9 +14306,19 @@ impl<'a> DxilSpirvCtx<'a> {
                                 &[img_comp_ty, out, t_ptr, scope, sem, nv],
                             );
                             res_pair = Some((out, img_comp_ty));
+                        } else {
+                            return Err(AlError::parse(
+                                "shader::dxil",
+                                format!("atomicBinOp: missing UAV binding space {space} u{reg}"),
+                            ));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        return Err(AlError::parse(
+                            "shader::dxil",
+                            "atomicBinOp: unresolved UAV handle",
+                        ));
+                    }
                 }
                 self.body_ops += 1;
                 if let Some(rid) = res_id {
@@ -14701,7 +14722,13 @@ impl<'a> DxilSpirvCtx<'a> {
                                 opcode,
                             );
                             let sw = (struct_stride_bytes / 4).max(1);
-                            (bv, sw, is_raw, Some((index_val_id, non_uniform)))
+                            (
+                                bv,
+                                sw,
+                                is_raw,
+                                raw_kind == 10,
+                                Some((index_val_id, non_uniform)),
+                            )
                         }),
                         Some(DxilLoweredVal::Handle { class, space, reg }) => {
                             let info = if class == DxilResClass::Uav {
@@ -14710,7 +14737,13 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.srv_buf_vars.get(&(space, reg)).copied()
                             };
                             info.map(|(v, sw, shape)| {
-                                (v, sw, Self::buffer_uses_byte_address(shape, opcode), None)
+                                (
+                                    v,
+                                    sw,
+                                    Self::buffer_uses_byte_address(shape, opcode),
+                                    shape == Some(10),
+                                    None,
+                                )
                             })
                         }
                         _ => None,
@@ -14731,7 +14764,37 @@ impl<'a> DxilSpirvCtx<'a> {
                         0
                     };
                     let mut comps = Vec::with_capacity(4);
-                    if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
+                    if load_mask == 0 {
+                        for _ in 0..4 {
+                            let sc = if Some(elem_spv_ty) == self.t_f64 {
+                                self.const_f64_global(0)
+                            } else if Some(elem_spv_ty) == self.t_i64 {
+                                self.const_i64_global(0)
+                            } else if Some(elem_spv_ty) == self.t_u64 {
+                                self.const_u64_global(0)
+                            } else if Some(elem_spv_ty) == self.t_f16 {
+                                self.const_f16_global(0)
+                            } else if Some(elem_spv_ty) == self.t_i16 {
+                                self.const_i16_global(0)
+                            } else if Some(elem_spv_ty) == self.t_u16 {
+                                self.const_u16_global(0)
+                            } else {
+                                let cu = self.const_u32(0);
+                                self.bitcast_to(elem_spv_ty, cu, self.t_u32)
+                            };
+                            comps.push(DxilLoweredVal::Scalar {
+                                spv_id: sc,
+                                spv_ty: elem_spv_ty,
+                            });
+                        }
+                    } else if let Some((buf_var, stride_words, is_raw, is_typed, bindless_idx)) =
+                        target
+                    {
+                        let eff_stride_words = if is_typed && elem_bits == 64 {
+                            stride_words.max(2)
+                        } else {
+                            stride_words
+                        };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
                         let heap_idx = bindless_idx.map(|(id, nu)| {
@@ -14752,11 +14815,22 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 self.resolve_const_u32(off_arg, func_values).map(|v| v & 3)
                             };
-                            let base_word = known_sub
-                                .map(|_| self.buffer_base_word_idx(is_raw, stride_words, idx, off));
-                            let base_byte = known_sub
-                                .is_none()
-                                .then(|| self.buffer_byte_offset(is_raw, stride_words, idx, off));
+                            if is_raw {
+                                if let Some(sub) = known_sub {
+                                    if (sub & 1) != 0 {
+                                        return Err(AlError::parse(
+                                            "shader::dxil",
+                                            format!("16-bit rawBufferLoad requires 2-byte aligned offset (got sub-dword offset {sub})"),
+                                        ));
+                                    }
+                                }
+                            }
+                            let base_word = known_sub.map(|_| {
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off)
+                            });
+                            let base_byte = known_sub.is_none().then(|| {
+                                self.buffer_byte_offset(is_raw, eff_stride_words, idx, off)
+                            });
                             let mut cached_word: Option<(u32, u32)> = None;
                             for c in 0..4u32 {
                                 if (load_mask & (1u32 << c)) == 0 {
@@ -14873,7 +14947,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                         } else if elem_bits == 64 {
                             let base_word =
-                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off);
                             let t_u64 = self.ensure_u64_type();
                             let c32 = self.const_u32(32);
                             for c in 0..4u32 {
@@ -14948,7 +15022,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                         } else {
                             let base_word =
-                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off);
                             for c in 0..4u32 {
                                 if (load_mask & (1u32 << c)) == 0 {
                                     let cu = self.const_u32(0);
@@ -15021,18 +15095,30 @@ impl<'a> DxilSpirvCtx<'a> {
                             opcode,
                         );
                         let sw = (struct_stride_bytes / 4).max(1);
-                        (bv, sw, is_raw, Some((index_val_id, non_uniform)))
+                        (
+                            bv,
+                            sw,
+                            is_raw,
+                            raw_kind == 10,
+                            Some((index_val_id, non_uniform)),
+                        )
                     }),
                     Some(DxilLoweredVal::Handle { space, reg, .. }) => self
                         .uav_buf_vars
                         .get(&(space, reg))
                         .copied()
                         .map(|(v, sw, shape)| {
-                            (v, sw, Self::buffer_uses_byte_address(shape, opcode), None)
+                            (
+                                v,
+                                sw,
+                                Self::buffer_uses_byte_address(shape, opcode),
+                                shape == Some(10),
+                                None,
+                            )
                         }),
                     _ => None,
                 };
-                if let Some((buf_var, stride_words, is_raw, bindless_idx)) = target {
+                if let Some((buf_var, stride_words, is_raw, is_typed, bindless_idx)) = target {
                     let idx_arg = args.get(2).copied().unwrap_or(0);
                     let off_arg = args.get(3).copied().unwrap_or(0);
                     let (idx, _) = self.resolve_val_scalar(idx_arg, func_values, Some(self.t_u32));
@@ -15057,11 +15143,16 @@ impl<'a> DxilSpirvCtx<'a> {
                                 let ty_id = func_values.get(val_id)?.ty;
                                 match self.module.types.get(ty_id) {
                                     Some(LlvmType::Half | LlvmType::Integer(16)) => Some(16u32),
-                                    Some(LlvmType::Integer(64)) => Some(64u32),
+                                    Some(LlvmType::Double | LlvmType::Integer(64)) => Some(64u32),
                                     _ => Some(32u32),
                                 }
                             })
                             .unwrap_or(32);
+                        let eff_stride_words = if is_typed && elem_bits == 64 {
+                            stride_words.max(2)
+                        } else {
+                            stride_words
+                        };
                         let ptr_u32 = self.ptr_type(SC_STORAGE_BUFFER, self.t_u32);
                         let c0 = self.const_u32(0);
                         let heap_idx = bindless_idx.map(|(id, nu)| {
@@ -15082,11 +15173,22 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 self.resolve_const_u32(off_arg, func_values).map(|v| v & 3)
                             };
-                            let base_word = known_sub
-                                .map(|_| self.buffer_base_word_idx(is_raw, stride_words, idx, off));
-                            let base_byte = known_sub
-                                .is_none()
-                                .then(|| self.buffer_byte_offset(is_raw, stride_words, idx, off));
+                            if is_raw {
+                                if let Some(sub) = known_sub {
+                                    if (sub & 1) != 0 {
+                                        return Err(AlError::parse(
+                                            "shader::dxil",
+                                            format!("16-bit rawBufferStore requires 2-byte aligned offset (got sub-dword offset {sub})"),
+                                        ));
+                                    }
+                                }
+                            }
+                            let base_word = known_sub.map(|_| {
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off)
+                            });
+                            let base_byte = known_sub.is_none().then(|| {
+                                self.buffer_byte_offset(is_raw, eff_stride_words, idx, off)
+                            });
                             let mut c = 0u32;
                             while c < 4 {
                                 if (mask & (1u32 << c)) == 0 {
@@ -15269,7 +15371,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                         } else if elem_bits == 64 {
                             let base_word =
-                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off);
                             let t_u64 = self.ensure_u64_type();
                             let c32 = self.const_u32(32);
                             for c in 0..4u32 {
@@ -15322,7 +15424,7 @@ impl<'a> DxilSpirvCtx<'a> {
                             }
                         } else {
                             let base_word =
-                                self.buffer_base_word_idx(is_raw, stride_words, idx, off);
+                                self.buffer_base_word_idx(is_raw, eff_stride_words, idx, off);
                             for c in 0..4u32 {
                                 if (mask & (1u32 << c)) == 0 {
                                     continue;
