@@ -590,32 +590,53 @@ mod tests {
         {
             return;
         }
-        let source = r#"xkb_keymap {
-            xkb_keycodes { include "evdev" };
-            xkb_types { include "complete" };
-            xkb_compatibility { include "complete" };
-            xkb_symbols {
-                include "pc+pl"
-                replace key <RALT> { type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
-                    actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] };
-                replace key <MENU> { type="ONE_LEVEL", [ ISO_Level3_Shift ],
-                    actions[Group1]=[ SetMods(modifiers=Mod5) ] };
-            };
-        };"#;
-        for (mask, keys, selector, letter) in [
-            (8, &[108][..], false, Some('l')),
-            (129, &[50, 108][..], true, Some('Ł')),
-            (132, &[37, 108][..], true, None),
-            // Menu alone supplies Mod5. RAlt has the ordinary Mod1 action,
-            // and right Ctrl has its own physical transition.
-            (140, &[105, 108, 135][..], false, None),
+        let source = |menu| {
+            format!(
+                r#"xkb_keymap {{
+                    xkb_keycodes {{ include "evdev" }};
+                    xkb_types {{
+                        include "complete"
+                        type "CTRL_MENU" {{ modifiers=Control; map[Control]=Level2; }};
+                    }};
+                    xkb_compatibility {{ include "complete" }};
+                    xkb_symbols {{
+                        include "pc+pl"
+                        replace key <RALT> {{ type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+                            actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] }};
+                        replace key <MENU> {{ {menu} }};
+                    }};
+                }};"#
+            )
+        };
+        let fixed = source(
+            r#"type="ONE_LEVEL", [ ISO_Level3_Shift ],
+                actions[Group1]=[ SetMods(modifiers=Mod5) ]"#,
+        );
+        let gated = source(
+            r#"type="CTRL_MENU", [ Menu, ISO_Level3_Shift ],
+                actions[Group1]=[ NoAction(), SetMods(modifiers=Mod5) ]"#,
+        );
+        for (source, mask, keys, selector, letter) in [
+            (&fixed, 8, &[108][..], false, Some('l')),
+            (&fixed, 129, &[50, 108][..], true, Some('Ł')),
+            (&fixed, 132, &[37, 108][..], true, None),
+            (&fixed, 140, &[105, 108, 135][..], false, None),
+            // Menu retains Mod5 after Ctrl goes up. Shift was down for
+            // the right Alt make, leaving Mod1 after Shift goes up.
+            (&gated, 136, &[108, 135][..], false, Some('ł')),
+            (&gated, 140, &[105, 108, 135][..], false, None),
+            (&gated, 128, &[38, 65, 108][..], true, Some('ł')),
+            // Menu had no action, or left Alt supplied Mod1. In both
+            // cases right Alt is the source of Mod5.
+            (&gated, 128, &[108, 135][..], true, Some('ł')),
+            (&gated, 136, &[64, 108][..], true, Some('ł')),
         ] {
             let mut x = snapshot_test_input(source, mask, keys);
             let alt = x.held[&108];
             assert_eq!(
                 (alt.vkey, alt.action, alt.altgr),
                 (0xa5, KeyAction::Held, selector),
-                "right Alt at mask {mask}"
+                "right Alt at mask {mask} and keys {keys:?}"
             );
             if let Some(ctrl) = x.held.get(&37).or_else(|| x.held.get(&105)) {
                 assert_eq!(ctrl.action, KeyAction::Held);

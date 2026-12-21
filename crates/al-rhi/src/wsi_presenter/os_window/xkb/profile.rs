@@ -23,7 +23,14 @@ struct Sample {
     level_mask: u32,
     held_alt_mask: u32,
     shift_codes: [Option<u32>; 2],
-    shift_actions: [u32; 2],
+    ordinary_alt: [u32; 2],
+    shift_actions: [Option<ShiftAction>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct ShiftAction {
+    alone: u32,
+    after_alt: u32,
 }
 
 pub(super) struct Projection {
@@ -114,18 +121,19 @@ impl Projection {
         let depressed = unsafe { (self.serialize_mods)(map.state, DEPRESSED_MODS) };
         let candidates = [
             (sample.alt_code, sample.held_alt_mask),
-            (sample.shift_codes[0], sample.shift_actions[0]),
-            (sample.shift_codes[1], sample.shift_actions[1]),
+            (
+                sample.shift_codes[0],
+                sample.shift_actions[0].map_or(0, |a| a.after_alt),
+            ),
+            (
+                sample.shift_codes[1],
+                sample.shift_actions[1].map_or(0, |a| a.after_alt),
+            ),
         ];
-        HeldActions(candidates.map(|(code, mask)| {
-            let code = code?;
-            if mask == 0 || depressed & mask != mask || !codes.clone().any(|key| key == code) {
-                return None;
-            }
-            // The snapshot only identifies an action if the other held
-            // keys cannot account for all of its distinguishing bits.
+        let held = |code| codes.clone().any(|key| key == code);
+        let supplied_by_others = |code| {
             let mut cached = self.focus_modifiers.borrow_mut();
-            let supplied = codes
+            codes
                 .clone()
                 .filter(|&key| key != code)
                 .fold(0, |bits, key| {
@@ -143,9 +151,42 @@ impl Projection {
                     candidates.iter().fold(bits | base, |bits, &(code, mask)| {
                         bits | if code == Some(key) { mask } else { 0 }
                     })
-                });
-            (supplied & mask != mask).then_some(code)
-        }))
+                })
+        };
+        let mut actions = HeldActions::default();
+        if let (Some(alt), mask) = candidates[0] {
+            if mask != 0 && depressed & mask == mask && held(alt) {
+                let other = supplied_by_others(alt);
+                // A retained ordinary Alt action can explain a bit that no
+                // other held key supplies. Do not assign another key's
+                // selector to right Alt just because both bits are set.
+                let ordinary = sample
+                    .ordinary_alt
+                    .into_iter()
+                    .any(|m| depressed & m == m && m & !mask & !other != 0);
+                if !ordinary && other & mask != mask {
+                    actions.0[0] = Some(alt);
+                }
+            }
+        }
+        for (i, action) in sample.shift_actions.into_iter().enumerate() {
+            let (Some(code), Some(action)) = (sample.shift_codes[i], action) else {
+                continue;
+            };
+            let mask = action.after_alt;
+            if !held(code) || depressed & mask != mask {
+                continue;
+            }
+            // An alternate NoAction depresses no bits at all. The absence
+            // of the ordinary Shift modifier still distinguishes it.
+            let extra = mask & !action.alone;
+            if depressed & action.alone != action.alone
+                || (extra != 0 && extra & !supplied_by_others(code) != 0)
+            {
+                actions.0[i + 1] = Some(code);
+            }
+        }
+        actions
     }
 
     fn probe_focus_modifiers(&self, map: &Map, code: u32, shifts: [Option<u32>; 2]) -> u32 {
@@ -278,7 +319,7 @@ impl Projection {
             (bit(c"Shift"), bit(c"Lock"), bit(c"Control"), num_lock, hint)
         };
 
-        let alt_for = |locked, with_shift| {
+        let alt_for = |group, locked, with_shift| {
             let alt = code(RIGHT_ALT)?;
             let target = (group, locked);
             if with_shift {
@@ -300,9 +341,6 @@ impl Projection {
                     .filter(|probe| probe.mask & (shift | caps | control) == 0)
             }
         };
-        let mut altgr = alt_for(0, false);
-        let shifted = altgr.and_then(|_| alt_for(0, true));
-
         let mut rows: Vec<_> = positions
             .1
             .iter()
@@ -314,7 +352,10 @@ impl Projection {
             .iter()
             .filter_map(|(&scan, &(_, code))| Some((Self::fixed_vk(scan)?, code, [None; 16])))
             .collect();
-        if let Some(AltProbe { mask, .. }) = altgr {
+        let verified_selector = |group| {
+            let base = alt_for(group, 0, false)?;
+            let mask = base.mask;
+            let shifted = alt_for(group, 0, true);
             // SAFETY: this is a dedicated client state. The serialized mask
             // came from the corresponding down/up probes on the same map.
             let named = unsafe {
@@ -337,27 +378,36 @@ impl Projection {
                 && !changes_level(0, mask)
                 && !shifted.is_some_and(|probe| changes_level(shift, probe.mask))
             {
-                altgr = None;
+                return None;
             }
-        }
+            Some((base, shifted))
+        };
+        let selector = verified_selector(group);
+        let altgr = selector.map(|(base, _)| base);
+        let shifted = selector.and_then(|(_, shifted)| shifted);
         let level_three = altgr.map_or([None; 4], |base| {
             // Lock can select a different action on RAlt or Shift. If the
             // chosen action cannot be verified under Lock, leave it silent.
             [
                 Some(base),
                 shifted,
-                (caps != 0).then(|| alt_for(caps, false)).flatten(),
-                (caps != 0).then(|| alt_for(caps, true)).flatten(),
+                (caps != 0).then(|| alt_for(group, caps, false)).flatten(),
+                (caps != 0).then(|| alt_for(group, caps, true)).flatten(),
             ]
             .map(|probe| probe.filter(|p| p.both_orders).map(|p| p.mask))
         });
         // A held selector keeps its original action across Shift and
         // group changes. Every verified make uses the server probe's
         // group-0 action. Keep fresh lookup eligibility separate below.
-        let held_mask = altgr
-            .or_else(|| self.altgr(map, &query, (0, 0), code(RIGHT_ALT)?, None))
-            .map(|probe| probe.mask)
-            .filter(|mask| mask & (shift | caps | control) == 0);
+        let held_mask = selector
+            .or_else(|| {
+                if group != 0 {
+                    verified_selector(0)
+                } else {
+                    None
+                }
+            })
+            .map(|(base, _)| base.mask);
         for index in 0..8 {
             let shifted_state = index & 1 != 0;
             let caps_state = index & 2 != 0;
@@ -409,13 +459,29 @@ impl Projection {
         // A Shift key pressed after the selector can activate another
         // modifier. Probe each side on a fresh server state. Only unusual
         // actions need their own character table.
-        let mut shift_actions = [0; 2];
+        let mut shift_actions = [None; 2];
+        let mut ordinary_alt = [0; 2];
         if let (Some(mask), Some(alt)) = (held_mask, code(RIGHT_ALT)) {
             use keyboard::HeldShift;
             for (slot, scan) in [42, 54].into_iter().enumerate() {
                 let Some(key) = code(scan) else { continue };
                 let Some(server) = self.state(map) else {
                     continue;
+                };
+                // Measure Shift alone and the action retained by right Alt
+                // if Shift was released outside the window. Keep this probe
+                // separate from the opposite order below.
+                let Some(first) = self.state(map) else {
+                    continue;
+                };
+                // SAFETY: this isolated server state uses the same keymap.
+                let alone = unsafe {
+                    (self.update_key)(first.0, key, 1);
+                    let alone = (self.serialize_mods)(first.0, DEPRESSED_MODS);
+                    (self.update_key)(first.0, alt, 1);
+                    (self.update_key)(first.0, key, 0);
+                    ordinary_alt[slot] = (self.serialize_mods)(first.0, DEPRESSED_MODS);
+                    alone
                 };
                 // SAFETY: Both states belong to this map. Use the actual
                 // action only if the Shift key selects the same group and
@@ -441,9 +507,10 @@ impl Projection {
                     profile.after_alt[slot] = HeldShift::Normal;
                     continue;
                 }
-                // These bits distinguish the alternate make from a normal
-                // Shift, whether the right Alt make is still held or not.
-                shift_actions[slot] = remaining & !shift;
+                shift_actions[slot] = Some(ShiftAction {
+                    alone,
+                    after_alt: remaining,
+                });
                 let mut extra = Vec::new();
                 for (&scan, &(_, key)) in &positions.1 {
                     let Some(vk) = profile.virtual_key(scan).or_else(|| Self::fixed_vk(scan))
@@ -474,6 +541,7 @@ impl Projection {
             level_mask: altgr.map_or(0, |probe| probe.mask),
             held_alt_mask: held_mask.unwrap_or(0),
             shift_codes: [code(42), code(54)],
+            ordinary_alt,
             shift_actions,
         })
     }

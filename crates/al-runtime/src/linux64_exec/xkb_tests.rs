@@ -817,25 +817,9 @@ fn keyboard_xkb_focus_restores_right_alt_action() {
     }
 }
 
-#[test]
-fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
-    const SNOWMAN: char = '☃';
-    run_keyboard(|env, hwnd| {
-        let _window = VirtualKeyboardWindow::register(env, hwnd);
-        let api = Exports::resolve();
-        for (selector, action, ralt_mask, menu) in [
-            ("ISO_Level3_Shift", "SetMods(modifiers=Mod3)", MOD3, ""),
-            ("ISO_Level3_Shift", "NoAction()", 0, ""),
-            (
-                "Alt_R",
-                "SetMods(modifiers=Mod1)",
-                MOD1,
-                r#"key <MENU> { type="ONE", [ ISO_Level3_Shift ],
-                    actions[Group1]=[ SetMods(modifiers=Mod3) ] };"#,
-            ),
-        ] {
-            let map = format!(
-                r#"xkb_keymap {{
+fn shift_mod3_keymap(selector: &str, action: &str, menu: &str) -> TestKeyboard {
+    TestKeyboard::from_keymap(&format!(
+        r#"xkb_keymap {{
                     xkb_keycodes {{
                         minimum=8; maximum=255;
                         <AC01>=38; <LFSH>=50; <RALT>=108; <MENU>=135;
@@ -859,8 +843,27 @@ fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
                         {menu}
                     }};
                 }};"#
-            );
-            let mut host = TestKeyboard::from_keymap(&map);
+    ))
+}
+
+#[test]
+fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
+    const SNOWMAN: char = '☃';
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        for (selector, action, ralt_mask, menu) in [
+            ("ISO_Level3_Shift", "SetMods(modifiers=Mod3)", MOD3, ""),
+            ("ISO_Level3_Shift", "NoAction()", 0, ""),
+            (
+                "Alt_R",
+                "SetMods(modifiers=Mod1)",
+                MOD1,
+                r#"key <MENU> { type="ONE", [ ISO_Level3_Shift ],
+                    actions[Group1]=[ SetMods(modifiers=Mod3) ] };"#,
+            ),
+        ] {
+            let mut host = shift_mod3_keymap(selector, action, menu);
             let altgr = ralt_mask == MOD3;
             send(&mut host, env, hwnd, [0; 4], &[(42, true)]);
             take(hwnd, 0x100, 16, 42);
@@ -925,6 +928,45 @@ fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
             assert!(get(hwnd, PM_REMOVE).is_none());
         }
     });
+}
+
+#[test]
+fn keyboard_xkb_focus_keeps_rejected_right_alt_ordinary() {
+    for restore in [false, true] {
+        run_keyboard(|env, hwnd| {
+            let _window = VirtualKeyboardWindow::register(env, hwnd);
+            let api = Exports::resolve();
+            // Mod3 selects third levels. This right Alt action only sets Mod1.
+            let mut host = shift_mod3_keymap("ISO_Level3_Shift", "SetMods(modifiers=Mod1)", "");
+            assert!(!host.profile().altgr);
+            let masks = [MOD1, 0, 0, 0];
+            if restore {
+                host.enter_held(hwnd, masks, &[100]);
+                pump_virtual_hwnd_events(env);
+            } else {
+                send(&mut host, env, hwnd, [0; 4], &[(100, true)]);
+                take(hwnd, 0x104, 18, 0x138);
+                // SAFETY: Scalar state query on the active guest.
+                assert_eq!(unsafe { hle_get_async_key_state(165) }, i16::MIN | 1);
+            }
+            assert!(get(hwnd, PM_REMOVE).is_none());
+            assert_focus_modifier(17, false, false);
+            assert_focus_modifier(165, true, true);
+
+            send(&mut host, env, hwnd, masks, &[(30, true)]);
+            text(hwnd, &take(hwnd, 0x104, 65, 30), 0x106, 'a');
+            send(&mut host, env, hwnd, masks, &[(30, false)]);
+            take(hwnd, 0x105, 65, 30);
+            text(hwnd, &api.post_key(hwnd, 65, 30), 0x102, 'a');
+
+            // The one expected release is right Alt. Ctrl never went down.
+            send(&mut host, env, hwnd, [0; 4], &[(100, false)]);
+            take(hwnd, 0x105, 18, 0x138);
+            assert_focus_modifier(17, false, false);
+            assert_focus_modifier(165, false, false);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+        });
+    }
 }
 
 #[test]
@@ -1076,10 +1118,10 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
 }
 
 const SHIFT_KEYS: [(&str, u32); 2] = [("LFSH", 42), ("RTSH", 54)];
+const SHIFT_TO_MOD4: &str = "SetMods(modifiers=Mod4)";
 
-fn gated_shift(name: &str, code: u32) -> TestKeyboard {
-    // The Shift position activates Mod4 if AltGr is already down. Only
-    // pressing Shift first selects the shifted LevelThree symbol.
+fn gated_shift(name: &str, code: u32, alternate_action: &str) -> TestKeyboard {
+    // Holding AltGr first selects an alternate action for the Shift position.
     let xcode = code + 8;
     TestKeyboard::from_keymap(&format!(
         r#"xkb_keymap {{
@@ -1099,7 +1141,7 @@ fn gated_shift(name: &str, code: u32) -> TestKeyboard {
                         key <AC01> {{ type="ALT", [a,A,NoSymbol,U1F600] }};
                         key <AC02> {{ type="OTHER", [s,U2602] }};
                         key <{name}> {{ type="GATED_SHIFT", [Shift_L, Shift_L],
-                            actions[Group1]=[SetMods(modifiers=Shift), SetMods(modifiers=Mod4)] }};
+                            actions[Group1]=[SetMods(modifiers=Shift), {alternate_action}] }};
                         key <RALT> {{ type="ONE", [ISO_Level3_Shift],
                             actions[Group1]=[SetMods(modifiers=Mod3)] }};
                     }};
@@ -1138,11 +1180,17 @@ fn compare_shift_text(
     }
 }
 
-fn check_shift_focus(name: &str, code: u32, mask: u32, held: &[u32], a: char, other: char) {
+fn check_shift_focus(
+    mut host: TestKeyboard,
+    code: u32,
+    mask: u32,
+    held: &[u32],
+    a: Option<char>,
+    other: char,
+) {
     run_keyboard(|env, hwnd| {
         let _window = VirtualKeyboardWindow::register(env, hwnd);
         let api = Exports::resolve();
-        let mut host = gated_shift(name, code);
         let altgr = held.contains(&100);
         host.enter_held(hwnd, [mask, 0, 0, 0], held);
         pump_virtual_hwnd_events(env);
@@ -1152,13 +1200,16 @@ fn check_shift_focus(name: &str, code: u32, mask: u32, held: &[u32], a: char, ot
         assert_focus_modifier(shift_vk, true, true);
         assert_focus_modifier(17, altgr, false);
         assert_focus_modifier(165, altgr, altgr);
-        compare_shift_text(&mut host, env, hwnd, &api, mask, Some(a), other);
+        compare_shift_text(&mut host, env, hwnd, &api, mask, a, other);
 
         if altgr {
-            send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, false)]);
+            let remaining = mask & !MOD3;
+            send(&mut host, env, hwnd, [remaining, 0, 0, 0], &[(100, false)]);
             take(hwnd, 0x101, 17, 29);
             take(hwnd, 0x105, 18, 0x138);
             assert_focus_modifier(shift_vk, true, true);
+            let a = if remaining & SHIFT != 0 { 'A' } else { 'a' };
+            compare_shift_text(&mut host, env, hwnd, &api, remaining, Some(a), other);
         }
         send(&mut host, env, hwnd, [0; 4], &[(code, false)]);
         take(hwnd, 0x101, 16, code as u16);
@@ -1174,7 +1225,14 @@ fn keyboard_xkb_focus_restores_shift_before_altgr() {
     // The mask records the selected action, regardless of the array order.
     for (name, code) in SHIFT_KEYS {
         for held in [[code, 100], [100, code]] {
-            check_shift_focus(name, code, SHIFT | MOD3, &held, '😀', 's');
+            check_shift_focus(
+                gated_shift(name, code, SHIFT_TO_MOD4),
+                code,
+                SHIFT | MOD3,
+                &held,
+                Some('😀'),
+                's',
+            );
         }
     }
 }
@@ -1183,7 +1241,47 @@ fn keyboard_xkb_focus_restores_shift_before_altgr() {
 fn keyboard_xkb_focus_restores_shift_after_altgr_release() {
     // AltGr was released outside the window. Shift still activates Mod4.
     for (name, code) in SHIFT_KEYS {
-        check_shift_focus(name, code, MOD4, &[code], 'a', '☂');
+        check_shift_focus(
+            gated_shift(name, code, SHIFT_TO_MOD4),
+            code,
+            MOD4,
+            &[code],
+            Some('a'),
+            '☂',
+        );
+    }
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_suppressed_shift_with_altgr() {
+    // Shift adds no depressed bits when the selected action is NoAction().
+    for (name, code) in SHIFT_KEYS {
+        for held in [[code, 100], [100, code]] {
+            check_shift_focus(
+                gated_shift(name, code, "NoAction()"),
+                code,
+                MOD3,
+                &held,
+                None,
+                's',
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_suppressed_shift_after_altgr_release() {
+    for (name, code) in SHIFT_KEYS {
+        for (mask, expected) in [(0, 'a'), (SHIFT, 'A')] {
+            check_shift_focus(
+                gated_shift(name, code, "NoAction()"),
+                code,
+                mask,
+                &[code],
+                Some(expected),
+                's',
+            );
+        }
     }
 }
 
@@ -1196,7 +1294,7 @@ fn keyboard_xkb_shift_action_after_altgr() {
             run_keyboard(|env, hwnd| {
                 let _window = VirtualKeyboardWindow::register(env, hwnd);
                 let api = Exports::resolve();
-                let mut host = gated_shift(name, code);
+                let mut host = gated_shift(name, code, SHIFT_TO_MOD4);
                 let shift = |host: &mut TestKeyboard, mask| {
                     send(host, env, hwnd, [mask, 0, 0, 0], &[(code, true)]);
                     take(hwnd, 0x100, 16, code as u16);
