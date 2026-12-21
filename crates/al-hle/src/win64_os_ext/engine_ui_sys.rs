@@ -1551,6 +1551,66 @@ impl EngineUiSysState {
         true
     }
 
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getregisteredrawinputdevices
+    pub(super) unsafe fn get_registered_raw_input_devices(
+        &self,
+        devices: *mut c_void,
+        count: *mut u32,
+        cb_size: u32,
+    ) -> u32 {
+        self.record_call(
+            USER32_DLL,
+            "GetRegisteredRawInputDevices",
+            HleCallDisposition::Handled,
+        );
+        let entry_size = std::mem::size_of::<RawInputReg>();
+        if cb_size as usize != entry_size || !raw_buffer_valid(count, std::mem::size_of::<u32>()) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        }
+        let capacity = (!devices.is_null()).then(|| {
+            // SAFETY: For a non-null array, the caller provides a readable and writable UINT.
+            unsafe { count.read_unaligned() as usize }
+        });
+        let (required, snapshot) = {
+            let registrations = self
+                .raw_input_devices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let required = registrations.len();
+            let snapshot = capacity
+                .filter(|&capacity| capacity >= required)
+                .map(|_| registrations.values().copied().collect::<Vec<_>>());
+            (required, snapshot)
+        };
+        let Ok(required) = u32::try_from(required) else {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        };
+        let Some(snapshot) = snapshot else {
+            // SAFETY: Both size queries and short-buffer calls provide a writable UINT.
+            unsafe { count.write_unaligned(required) };
+            self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return u32::MAX;
+        };
+        let Some(bytes) = snapshot.len().checked_mul(entry_size) else {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        };
+        if !raw_buffer_valid(devices, bytes) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        }
+        // SAFETY: The caller provides enough mapped space for the entries and a writable UINT.
+        // Copy as bytes so the array only needs the DWORD alignment required by Win32.
+        unsafe {
+            std::ptr::copy_nonoverlapping(snapshot.as_ptr().cast::<u8>(), devices.cast(), bytes);
+            count.write_unaligned(required);
+        }
+        self.set_last_error(0);
+        required
+    }
+
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata
     unsafe fn raw_input_data(
         &self,
