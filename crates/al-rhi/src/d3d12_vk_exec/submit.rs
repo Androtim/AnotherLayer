@@ -16,7 +16,8 @@ use super::ffi::{
     VkDescriptorPool, VkImageCopy, VkImageResolve, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
     VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_ASPECT_STENCIL_BIT,
     VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_INDEX_TYPE_UINT16, VK_INDEX_TYPE_UINT32,
-    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_RESOLVE_MODE_NONE,
+    VK_PIPELINE_BIND_POINT_COMPUTE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_NONE,
     VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT,
 };
 use super::memory::{GpuBufferRes, InlineUboChunk};
@@ -8242,6 +8243,7 @@ impl D3d12VkExecutor {
                 s.mip_levels,
                 s.is_depth,
                 s.vk_format,
+                s.is_mutable,
             )
         };
         let dst_meta = {
@@ -8254,12 +8256,10 @@ impl D3d12VkExecutor {
                 d.mip_levels,
                 d.is_depth,
                 d.vk_format,
+                d.is_mutable,
+                d.is_rtv,
             )
         };
-        // vkCmdResolveImage requires identical VkFormat on src and dst.
-        if src_meta.6 != dst_meta.6 {
-            return;
-        }
         let sm = src_mip.min(src_meta.4.saturating_sub(1));
         let dm = dst_mip.min(dst_meta.4.saturating_sub(1));
         let src_layer = src_array_slice.min(src_meta.3.saturating_sub(1));
@@ -8279,6 +8279,119 @@ impl D3d12VkExecutor {
             max_sh.min(max_dh)
         };
         if cw == 0 || ch == 0 {
+            return;
+        }
+        // vkCmdResolveImage requires identical VkFormat on src and dst. When a typeless/mutable
+        // MSAA source (e.g. B8G8R8A8_TYPELESS) resolves directly into an sRGB swapchain
+        // backbuffer (or an sRGB MSAA source resolves into a mutable UNORM backbuffer), resolve
+        // through matching dynamic-rendering views in the common format.
+        if src_meta.6 != dst_meta.6 {
+            let is_srgb_pair = matches!(
+                (src_meta.6, dst_meta.6),
+                (37, 43) | (43, 37) | (44, 50) | (50, 44)
+            );
+            if !is_srgb_pair
+                || !dst_meta.8
+                || src_offset != dst_offset
+                || (!src_meta.7 && !dst_meta.7)
+            {
+                return;
+            }
+            let resolve_fmt = if src_meta.7 && dst_meta.7 {
+                if matches!(dst_meta.6, 43 | 50) {
+                    dst_meta.6
+                } else {
+                    src_meta.6
+                }
+            } else if src_meta.7 {
+                dst_meta.6
+            } else {
+                src_meta.6
+            };
+            let Ok(src_view) = self.get_or_create_color_view_with_format_for_id(
+                src_id,
+                sm,
+                1,
+                src_layer,
+                1,
+                (resolve_fmt != src_meta.6).then_some(resolve_fmt),
+            ) else {
+                return;
+            };
+            let Ok(dst_view) = self.get_or_create_color_view_with_format_for_id(
+                dst_id,
+                dm,
+                1,
+                dst_layer,
+                1,
+                (resolve_fmt != dst_meta.6).then_some(resolve_fmt),
+            ) else {
+                return;
+            };
+            let mut batch = TranslatedBarrierBatch::default();
+            self.queue_image_transition_into_batch(
+                &mut batch,
+                pending_qfots,
+                src_id,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                Some(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT),
+                Some(VkAccessFlags2::COLOR_ATTACHMENT_READ_BIT),
+                queue_kind,
+            );
+            self.queue_image_transition_into_batch(
+                &mut batch,
+                pending_qfots,
+                dst_id,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                Some(VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT),
+                Some(
+                    VkAccessFlags2::COLOR_ATTACHMENT_READ_BIT
+                        | VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT,
+                ),
+                queue_kind,
+            );
+            self.flush_barrier_batch(vk_cmd, queue_kind, &mut batch, vk_barriers);
+            let color_att = VkRenderingAttachmentInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_VAL,
+                p_next: ptr::null(),
+                image_view: src_view,
+                image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                resolve_mode: VK_RESOLVE_MODE_AVERAGE_BIT,
+                resolve_image_view: dst_view,
+                resolve_image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                load_op: VK_ATTACHMENT_LOAD_OP_LOAD,
+                store_op: VK_ATTACHMENT_STORE_OP_STORE,
+                clear_value: VkClearValue {
+                    color: VkClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                },
+            };
+            let ri = VkRenderingInfo {
+                s_type: VK_STRUCTURE_TYPE_RENDERING_INFO_VAL,
+                p_next: ptr::null(),
+                flags: 0,
+                render_area: VkRect2D {
+                    offset: [dst_offset[0] as i32, dst_offset[1] as i32],
+                    extent: [cw, ch],
+                },
+                layer_count: 1,
+                view_mask: 0,
+                color_attachment_count: 1,
+                p_color_attachments: &color_att,
+                p_depth_attachment: ptr::null(),
+                p_stencil_attachment: ptr::null(),
+            };
+            unsafe {
+                let d = self.vk_dev.device_fns();
+                (d.cmd_begin_rendering)(vk_cmd, &ri);
+                (d.cmd_end_rendering)(vk_cmd);
+            }
+            if let Some(d) = self.images.get_mut(&dst_id) {
+                d.pending_write_stage2 |= VkPipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT_BIT.0;
+                d.pending_write_access2 |= VkAccessFlags2::COLOR_ATTACHMENT_WRITE_BIT.0;
+            }
+            *wrote_gpu_work = true;
             return;
         }
 
