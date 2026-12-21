@@ -1562,14 +1562,14 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             ],
             None,
         )
-        .expect("reloaded executor execute_batch failed");
-    let reloaded_raw = exec2
+        .expect("restored executor execute_batch failed");
+    let restored_raw = exec2
         .readback_buffer_bytes_wait(484_903, byte_len as usize)
-        .expect("reloaded readback");
-    let reloaded_hash = fnv1a_64(&reloaded_raw);
+        .expect("restored readback");
+    let restored_hash = fnv1a_64(&restored_raw);
     assert_eq!(
-        reloaded_hash, first_hash,
-        "reloaded executor hash must match 128-cycle hash"
+        restored_hash, first_hash,
+        "restored executor hash must match 128-cycle hash"
     );
     exec2.destroy_resource(484_901);
     exec2.destroy_resource(484_902);
