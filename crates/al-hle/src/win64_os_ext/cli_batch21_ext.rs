@@ -478,6 +478,7 @@ mod tests {
 
     #[test]
     fn ldr_helpers_validate_args_and_assign_cookies() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch21_ext.reset();
 
@@ -515,6 +516,7 @@ mod tests {
 
     #[test]
     fn process_id_to_session_id_handles_current_and_invalid_pids() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch21_ext.reset();
         unsafe {
@@ -539,6 +541,7 @@ mod tests {
 
     #[test]
     fn wcschr_and_wutime64_work_inside_sandbox_vfs() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch21_ext.reset();
 
@@ -573,6 +576,7 @@ mod tests {
 
     #[test]
     fn query_full_process_image_name_a_validates_buffers() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let os = default_os_ext();
         os.cli_batch21_ext.reset();
         unsafe {

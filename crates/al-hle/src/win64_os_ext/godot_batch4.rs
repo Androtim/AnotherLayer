@@ -2894,6 +2894,7 @@ mod tests {
 
     #[test]
     fn crt_strtod_strtoull_strtoll_atoi_atol_atof_and_overflow_handling() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let f_strtod: abi_fn!(fn(*const u8, *mut *const u8) -> f64) = unsafe {
             std::mem::transmute(lookup_win64_os_export("msvcrt.dll", "strtod").unwrap() as usize)
         };
@@ -3184,6 +3185,7 @@ mod tests {
 
     #[test]
     fn ws2_inet_pton_ntop_getnameinfo_and_wsa_connect_sandbox() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         unsafe {
             // IPv4 inet_pton / inet_ntop roundtrip + leading-zero/invalid rejection
             let mut v4_bin = [0u8; 4];
@@ -3403,6 +3405,7 @@ mod tests {
 
     #[test]
     fn ole32_initialize_drag_drop_release_stg_medium_and_nt_query_info() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         unsafe {
             assert_eq!(hle_ole_initialize(ptr::null_mut()), S_OK);
             assert_eq!(GodotBatch4State::current_thread_ole_depth(), 1);

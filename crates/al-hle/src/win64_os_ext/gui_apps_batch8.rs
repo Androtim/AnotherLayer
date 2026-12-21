@@ -1328,6 +1328,7 @@ mod tests {
 
     #[test]
     fn ini_profile_roundtrip_update_enumerate_and_delete() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let dir = std::env::temp_dir().join(format!(
             "al_w27_ini_test_{}_{}",
             std::process::id(),

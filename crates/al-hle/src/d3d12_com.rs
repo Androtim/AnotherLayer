@@ -2472,6 +2472,14 @@ pub(crate) type D2dFlushClearOp = (u64, [f32; 4], Vec<[i32; 4]>);
 
 static LAST_ACTIVE_BRIDGE: OnceLock<Mutex<Option<Weak<D3D12ComBridge>>>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) fn lock_vulkan_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static VULKAN_TEST_LOCK: Mutex<()> = Mutex::new(());
+    VULKAN_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl D3D12ComBridge {
     /// Returns the most recently initialized live [`D3D12ComBridge`], if still alive.
     pub(crate) fn last_active_bridge() -> Option<Arc<Self>> {
@@ -9035,14 +9043,14 @@ fn decode_shader_bytecode_or_dxbc(
 }
 
 unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject> {
-    if this.is_null() {
+    if this.is_null() || (this as usize) < 0x10000 || !this.is_aligned() {
         return None;
     }
-    let r = &*this;
-    if r.magic != COM_MAGIC {
+    let magic = ptr::read_unaligned(ptr::addr_of!((*this).magic));
+    if magic != COM_MAGIC {
         return None;
     }
-    Some(r)
+    Some(&*this)
 }
 
 fn supports_iid(kind: ComObjectKind, iid: &Guid) -> bool {
@@ -9247,16 +9255,25 @@ unsafe fn iunknown_add_ref_impl(this: *mut GuestComObject) -> u32 {
 }
 
 unsafe fn iunknown_release_impl(this: *mut GuestComObject) -> u32 {
-    let Some(obj) = valid_obj(this) else {
+    if this.is_null() || (this as usize) < 0x10000 || !this.is_aligned() {
         return 0;
-    };
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        let boxed = Box::from_raw(this);
-        drop(boxed);
-        0
-    } else {
-        prev - 1
+    }
+    if ptr::read_unaligned(ptr::addr_of!((*this).magic)) != COM_MAGIC {
+        return 0;
+    }
+    let rc_ptr = ptr::addr_of!((*this).ref_count);
+    let prev = (*rc_ptr).fetch_sub(1, Ordering::AcqRel);
+    match prev {
+        0 => {
+            (*rc_ptr).store(0, Ordering::Release);
+            0
+        }
+        1 => {
+            let boxed = Box::from_raw(this);
+            drop(boxed);
+            0
+        }
+        _ => prev - 1,
     }
 }
 

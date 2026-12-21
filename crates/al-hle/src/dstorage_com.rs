@@ -510,11 +510,14 @@ struct ComVTable<const N: usize>([*const c_void; N]);
 unsafe impl<const N: usize> Sync for ComVTable<N> {}
 
 unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComObject> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if ptr.is_null() || (ptr as usize) < 0x10000 || !ptr.is_aligned() {
         return None;
     }
-    let obj = &*ptr;
-    (obj.magic == COM_MAGIC).then_some(obj)
+    let magic = ptr::read_unaligned(ptr::addr_of!((*ptr).magic));
+    if magic != COM_MAGIC {
+        return None;
+    }
+    Some(&*ptr)
 }
 
 unsafe fn read_utf16_cstr(ptr: *const u16) -> String {

@@ -331,14 +331,14 @@ fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
 
 #[inline]
 unsafe fn valid_obj<'a>(this: *mut DcompComObject) -> Option<&'a DcompComObject> {
-    if !is_valid_mut_ptr(this) {
+    if !is_valid_mut_ptr(this) || !this.is_aligned() {
         return None;
     }
-    let obj = &*this;
-    if obj.magic != DCOMP_OBJ_MAGIC {
+    let magic = ptr::read_unaligned(ptr::addr_of!((*this).magic));
+    if magic != DCOMP_OBJ_MAGIC {
         return None;
     }
-    Some(obj)
+    Some(&*this)
 }
 
 fn alloc_obj(payload: DcompPayload) -> *mut DcompComObject {

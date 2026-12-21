@@ -1045,6 +1045,7 @@ fn check_swapchain_poll(bridge: &Arc<D3D12ComBridge>) {
 #[test]
 fn com_dxil_pso_placed_heap_cross_queue_fences_and_swapchain_resize_zero_leak() {
     use al_shader::{build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc};
+    let _vk_guard = lock_vulkan_for_test();
     let rec = FlightRecorder::new(ProvenanceMetadata::new(
         "hle-entry40-com-test",
         "AnotherLayer",
@@ -1978,6 +1979,7 @@ fn live_d3d12_com_timestamp_queries_return_real_vulkan_gpu_timing() {
     use al_rhi::{ticks_to_ms, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP};
     use al_shader::{build_m8_dxil_pixel_dxbc, build_m8_dxil_vertex_dxbc};
 
+    let _vk_guard = lock_vulkan_for_test();
     let Ok(vk_dev) = VulkanDevice::new_best_hardware_wsi(None) else {
         return;
     };
@@ -7507,6 +7509,7 @@ fn entry479_dxgi_srgb_swapchain_format_opt_in() {
     ) -> i32;
     type FnResize = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, u32, u32, u32) -> i32;
 
+    let _vk_guard = lock_vulkan_for_test();
     let Ok(vk_dev) = VulkanDevice::new_best_hardware(None) else {
         return;
     };
@@ -7815,4 +7818,194 @@ fn entry517_multi_window_auto_close_posts_all_guest_hwnds_once() {
         collect_auto_close_hwnds(Some(5), 7, &swapchains, &mut posted),
         vec![0x4004]
     );
+}
+
+#[test]
+fn entry554_parallel_com_objects_and_swapchain_cross_type_safe() {
+    let sim = SimulatedRhiDevice::vulkan_baseline("Entry554 Parallel Sim", 4 * 1024 * 1024 * 1024);
+    let caps = sim.capabilities().clone();
+    let budget = sim.query_memory_budget().unwrap();
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry554-parallel-com-test",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let shared_bridge =
+        D3D12ComBridge::new(caps.clone(), budget, None, None, rec.clone()).expect("shared bridge");
+
+    // Verify cross-type D3D11 pointer check cleanly rejects a GuestComObject without UB.
+    unsafe {
+        let dev = shared_bridge.create_d3d12_device();
+        assert!(crate::d3d11_com::weak_state_from_com_ptr(dev.cast()).is_none());
+        let f_rel: AbiFnAddRef = vslot(dev, 2);
+        assert_eq!(f_rel(dev), 0);
+        // Double-release on already-freed memory is never tested; verify null/unaligned safety.
+        assert_eq!(iunknown_release_impl(ptr::null_mut()), 0);
+        assert_eq!(
+            iunknown_release_impl(0x10001usize as *mut GuestComObject),
+            0
+        );
+        assert!(valid_obj(0x10001usize as *mut GuestComObject).is_none());
+        assert!(crate::d3d11_com::weak_state_from_com_ptr(0x10001usize as *mut c_void).is_none());
+    }
+
+    // Exercise 8 threads concurrently creating/using/swapping/releasing COM objects on both
+    // a shared D3D12ComBridge and independent per-thread bridges.
+    let mut handles = Vec::new();
+    for tid in 0..8u64 {
+        let bridge = Arc::clone(&shared_bridge);
+        let t_caps = caps.clone();
+        let t_budget = budget;
+        let t_rec = rec.clone();
+        handles.push(std::thread::spawn(move || {
+            let local_bridge =
+                D3D12ComBridge::new(t_caps, t_budget, None, None, t_rec).expect("local bridge");
+            for b in [&bridge, &local_bridge] {
+                for iter in 0..8u64 {
+                    unsafe {
+                        let factory = b.create_dxgi_factory4();
+                        let dev = b.create_d3d12_device();
+                        let f_qi: AbiFnQI = vslot(dev, 0);
+                        let f_add: AbiFnAddRef = vslot(dev, 1);
+                        let f_rel: AbiFnAddRef = vslot(dev, 2);
+                        let f_cq: AbiFnCreateQueue = vslot(dev, 8);
+                        let f_ca: AbiFnCreateAlloc = vslot(dev, 9);
+                        let f_cl: AbiFnCreateCmdList = vslot(dev, 12);
+                        let f_res: AbiFnCreateCommitted = vslot(dev, 27);
+                        let f_fence: AbiFnCreateFence = vslot(dev, 36);
+                        let f_sc_hwnd: AbiFnCreateScHwnd = vslot(factory, 15);
+
+                        let mut dev5: *mut c_void = ptr::null_mut();
+                        assert_eq!(f_qi(dev, &IID_ID3D12_DEVICE5, &mut dev5), S_OK);
+                        assert_eq!(f_add(dev5.cast()), 3);
+                        assert_eq!(f_rel(dev5.cast()), 2);
+
+                        let mut queue: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(
+                            f_cq(
+                                dev,
+                                &D3d12CommandQueueDesc::default(),
+                                &IID_ID3D12_COMMAND_QUEUE,
+                                &mut queue,
+                            ),
+                            S_OK
+                        );
+
+                        let sc_desc = DxgiSwapChainDesc1 {
+                            width: 64,
+                            height: 64,
+                            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            stereo: 0,
+                            sample_desc: DxgiSampleDesc {
+                                count: 1,
+                                quality: 0,
+                            },
+                            buffer_usage: 0x20,
+                            buffer_count: 2,
+                            scaling: 0,
+                            swap_effect: 4,
+                            alpha_mode: 0,
+                            flags: 0,
+                        };
+                        let mut sc: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(
+                            f_sc_hwnd(
+                                factory,
+                                dev,
+                                0x2000 + tid * 16 + iter,
+                                &sc_desc,
+                                ptr::null(),
+                                ptr::null_mut(),
+                                &mut sc,
+                            ),
+                            S_OK
+                        );
+
+                        let hp = D3d12HeapProperties {
+                            kind: 2,
+                            ..Default::default()
+                        };
+                        let rdesc = D3d12ResourceDesc {
+                            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            width: 256,
+                            height: 1,
+                            depth_or_array_size: 1,
+                            mip_levels: 1,
+                            sample_desc: DxgiSampleDesc {
+                                count: 1,
+                                quality: 0,
+                            },
+                            layout: 1,
+                            ..Default::default()
+                        };
+                        let mut buf: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(
+                            f_res(
+                                dev,
+                                &hp,
+                                0,
+                                &rdesc,
+                                D3D12_RESOURCE_STATE_GENERIC_READ,
+                                ptr::null(),
+                                &IID_ID3D12_RESOURCE,
+                                &mut buf,
+                            ),
+                            S_OK
+                        );
+                        let mut mapped: *mut c_void = ptr::null_mut();
+                        let f_map: AbiFnResMap = vslot(buf, 8);
+                        let f_unmap: AbiFnResUnmap = vslot(buf, 9);
+                        assert_eq!(f_map(buf, 0, ptr::null(), &mut mapped), S_OK);
+                        *(mapped.cast::<u64>()) = tid * 100 + iter;
+                        assert_eq!(*(mapped.cast::<u64>()), tid * 100 + iter);
+                        f_unmap(buf, 0, ptr::null());
+
+                        let mut alloc: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(
+                            f_ca(dev, 0, &IID_ID3D12_COMMAND_ALLOCATOR, &mut alloc),
+                            S_OK
+                        );
+                        let mut cl: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(
+                            f_cl(
+                                dev,
+                                0,
+                                0,
+                                alloc,
+                                ptr::null_mut(),
+                                &IID_ID3D12_GRAPHICS_COMMAND_LIST,
+                                &mut cl,
+                            ),
+                            S_OK
+                        );
+                        let f_close: AbiFnClose = vslot(cl, 9);
+                        assert_eq!(f_close(cl), S_OK);
+                        let f_exec: AbiFnQueueExec = vslot(queue, 10);
+                        f_exec(queue, 1, &cl);
+
+                        let mut fence: *mut GuestComObject = ptr::null_mut();
+                        assert_eq!(f_fence(dev, 0, 0, &IID_ID3D12_FENCE, &mut fence), S_OK);
+                        let f_sig: AbiFnQueueSignal = vslot(queue, 14);
+                        let f_done: AbiFnFenceCompleted = vslot(fence, 8);
+                        assert_eq!(f_sig(queue, fence, iter + 1), S_OK);
+                        assert!(f_done(fence) > iter);
+
+                        for obj in [fence, cl, alloc, buf, sc, queue, dev5.cast(), dev, factory] {
+                            f_rel(obj);
+                        }
+                    }
+                }
+            }
+            assert_eq!(local_bridge.stats().live_com_objects, 0);
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+    let st = shared_bridge.stats();
+    assert_eq!(st.live_com_objects, 0);
+    assert_eq!(st.total_com_created, st.total_com_released);
 }

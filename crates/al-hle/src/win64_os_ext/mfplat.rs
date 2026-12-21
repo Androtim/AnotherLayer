@@ -901,6 +901,7 @@ mod tests {
 
     #[test]
     fn win64_os_ext_mfplat_round_trip_lifecycle_and_com_objects() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = MF_GLOBAL_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

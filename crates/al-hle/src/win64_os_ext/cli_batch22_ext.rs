@@ -778,6 +778,7 @@ mod tests {
 
     #[test]
     fn ntdll_unicode_and_keyed_event_behave_per_spec() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = DetachGuard;
         default_os_ext().cli_batch22_ext.reset();
         let src: Vec<u16> = "hello".encode_utf16().chain(std::iter::once(0)).collect();
@@ -821,6 +822,7 @@ mod tests {
 
     #[test]
     fn identity_console_acl_firmware_and_route_helpers_are_sandboxed() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = DetachGuard;
         default_os_ext().cli_batch22_ext.reset();
         unsafe {
@@ -914,6 +916,7 @@ mod tests {
 
     #[test]
     fn timezone_ex_and_crt_forwards_round_trip() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = DetachGuard;
         default_os_ext().cli_batch22_ext.reset();
         let utc = SystemTimeWin32 {

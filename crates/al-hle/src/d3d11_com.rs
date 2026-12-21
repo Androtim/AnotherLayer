@@ -1967,11 +1967,14 @@ fn alloc_obj(payload: D3d11Payload) -> *mut D3d11ComObject {
 }
 
 unsafe fn valid_obj<'a>(ptr: *mut D3d11ComObject) -> Option<&'a D3d11ComObject> {
-    if !is_valid_mut_ptr(ptr) {
+    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
         return None;
     }
-    let r = &*ptr;
-    (r.magic == D3D11_COM_MAGIC).then_some(r)
+    let magic = ptr::read_unaligned(ptr::addr_of!((*ptr).magic));
+    if magic != D3D11_COM_MAGIC {
+        return None;
+    }
+    Some(&*ptr)
 }
 
 /// Returns a `Weak<D3d11DeviceState>` if `ptr` is a pure-Rust `ID3D11Device` / `IDXGIDevice` created here.
