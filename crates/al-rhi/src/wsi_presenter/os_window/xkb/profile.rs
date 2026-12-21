@@ -268,6 +268,19 @@ impl Projection {
             ]
             .map(|probe| probe.filter(|p| p.both_orders).map(|p| p.mask))
         });
+        // A right Alt held across a group change keeps its original
+        // modifier. Every verified make uses the server probe's group-0
+        // action (see altgr). Sample that mask on the destination group
+        // even if a fresh press there would be ordinary Alt. These slots
+        // are private to posted input while the selector is still held.
+        let held_mask = if altgr.is_none() {
+            code(RIGHT_ALT)
+                .and_then(|alt| self.altgr(map, &query, (0, 0), alt, None))
+                .map(|probe| probe.mask)
+                .filter(|mask| mask & (shift | caps | control) == 0)
+        } else {
+            None
+        };
         for index in 0..8 {
             let shifted_state = index & 1 != 0;
             let caps_state = index & 2 != 0;
@@ -281,6 +294,8 @@ impl Projection {
                 } else {
                     0
                 }
+            } else if let Some(mask) = held_mask {
+                mask | if shifted_state { shift } else { 0 }
             } else {
                 let Some(mask) = level_three.and_then(|masks| masks[index - 4]) else {
                     continue;

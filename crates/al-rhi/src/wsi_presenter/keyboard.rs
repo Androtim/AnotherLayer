@@ -77,7 +77,11 @@ impl KeyboardProfile {
     ) -> Option<Option<(char, bool)>> {
         let (_, _, states) = self.rows.iter().find(|row| row.1 == vk)?;
         let index = usize::from(shift) | usize::from(caps) << 1 | usize::from(altgr) << 2;
-        Some(states[index])
+        Some(if altgr && !self.altgr {
+            None
+        } else {
+            states[index]
+        })
     }
 
     /// Native character for a control or keypad VK with a fixed scan
@@ -98,12 +102,32 @@ impl KeyboardProfile {
             | usize::from(caps) << 1
             | usize::from(altgr) << 2
             | usize::from(num_lock) << 3;
-        Some(
-            self.fixed_rows
-                .iter()
-                .find(|row| row.0 == vk)
-                .and_then(|row| row.1[index]),
-        )
+        Some(if altgr && !self.altgr {
+            None
+        } else {
+            self.fixed_at(vk, index)
+        })
+    }
+
+    fn fixed_at(&self, vk: u16, index: usize) -> Option<(char, bool)> {
+        self.fixed_rows.iter().find(|row| row.0 == vk)?.1[index]
+    }
+
+    /// Translate a posted key with a verified selector held from another
+    /// group. This does not make a new AltGr combination reachable here.
+    pub fn held_altgr_symbol(
+        &self,
+        vk: u16,
+        shift: bool,
+        caps: bool,
+        num_lock: bool,
+    ) -> Option<(char, bool)> {
+        let index = 4 | usize::from(shift) | usize::from(caps) << 1;
+        if Self::is_fixed_text_vk(vk) {
+            self.fixed_at(vk, index | usize::from(num_lock) << 3)
+        } else {
+            self.rows.iter().find(|row| row.1 == vk)?.2[index]
+        }
     }
 
     pub(super) const fn is_fixed_text_vk(vk: u16) -> bool {

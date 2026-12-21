@@ -838,8 +838,15 @@ fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
 fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
     const MOD3: u32 = 1 << 5;
     const MOD1: u32 = 1 << 3;
-    let mut results = Vec::new();
-    for (selector, overflow) in [(true, false), (false, false), (false, true), (true, true)] {
+    for (selector, overflow, inspect_middle) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, true),
+        (true, true, true),
+    ] {
         run_keyboard(|env, hwnd| {
             let _window = VirtualKeyboardWindow::register(env, hwnd);
             let api = Exports::resolve();
@@ -866,7 +873,7 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
                     name[Group1]="Custom";
                     name[Group2]="Custom";
                     key <AC01> { type="EXTRA", [a,A,NoSymbol,U2603] };
-                    key <AC02> { type="ONE", [s] };
+                    key <AC02> { type="EXTRA", [s,S,U2602,U2601] };
                     key <LFSH> { type="ONE", [Shift_L] };
                     key <RALT> { type="ONE", symbols[Group1]=[ISO_Level3_Shift],
                         symbols[Group2]=[Alt_R], actions[Group2]=[SetMods(modifiers=Mod1)] };
@@ -880,12 +887,56 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
             host.send(hwnd, first, &[(100, true)]);
             host.send(hwnd, [mask, 0, 0, 1], &[]);
             assert!(!host.profile().altgr);
+            let translated = |key: Win64Msg| {
+                // SAFETY: The guest just retrieved this key message.
+                assert_ne!(unsafe { hle_translate_message(&key) }, 0);
+                get(hwnd, PM_REMOVE).map(|m| m.w_param)
+            };
             if overflow {
-                // Fill up the queue. The next layout event restores right Alt
-                // with a profile where it no longer selects the third level.
-                let count = if selector { 4095 } else { 4096 };
+                // Trigger compaction on the return to the first group or
+                // during the taps if the guest reads the middle group.
+                let count = if inspect_middle {
+                    4100
+                } else if selector {
+                    4095
+                } else {
+                    4096
+                };
                 let taps: Vec<_> = (0..count).flat_map(|_| [(31, true), (31, false)]).collect();
                 host.send(hwnd, [mask, 0, 0, 1], &taps);
+            }
+            if inspect_middle {
+                // A held selector can still affect a key with only one XKB
+                // group. A new press in this group cannot select that level.
+                pump_virtual_hwnd_events(env);
+                while get(hwnd, PM_REMOVE).is_some() {}
+                assert!(unsafe { hle_get_key_state(17) } >= 0);
+                assert_eq!(api.scan('☂', 0), -1);
+                assert_eq!(api.scan('☃', 0), -1);
+                for (vk, scan, expected) in [(65, 30, None), (83, 31, Some('☂'))] {
+                    let expected = if selector {
+                        expected
+                    } else {
+                        char::from_u32(vk + 32)
+                    };
+                    // SAFETY: Post a key to the fixture window.
+                    unsafe {
+                        assert_ne!(
+                            (api.post)(hwnd as _, 0x100, vk as _, (scan << 16 | 1) as _),
+                            0
+                        )
+                    };
+                    let posted = translated(take(hwnd, 0x100, vk.into(), scan as u16));
+                    send(&mut host, env, hwnd, [mask, 0, 0, 1], &[(scan, true)]);
+                    let physical = get(hwnd, PM_REMOVE).unwrap();
+                    assert_eq!(physical.w_param, u64::from(vk));
+                    let live = translated(physical);
+                    eprintln!("middle VK={vk} selector={selector} overflow={overflow} posted={posted:?} physical={live:?}");
+                    assert_eq!(live, expected.map(u64::from));
+                    assert_eq!(posted, live, "in group 1, VK={vk}, selector={selector}");
+                    send(&mut host, env, hwnd, [mask, 0, 0, 1], &[(scan, false)]);
+                    assert_eq!(get(hwnd, PM_REMOVE).unwrap().w_param, u64::from(vk));
+                }
             }
             send(&mut host, env, hwnd, [mask, 0, 0, 0], &[]);
             assert!(host.profile().altgr);
@@ -893,11 +944,6 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
             // SAFETY: Query the active guest and post VK_A to the test window.
             let ctrl = unsafe { hle_get_key_state(17) } < 0;
             assert!(unsafe { hle_get_key_state(165) } < 0);
-            let translated = |key: Win64Msg| {
-                // SAFETY: The guest just retrieved this key message.
-                assert_ne!(unsafe { hle_translate_message(&key) }, 0);
-                get(hwnd, PM_REMOVE).map(|m| m.w_param)
-            };
             unsafe { assert_ne!((api.post)(hwnd as _, 0x100, 65, 0x1e0001), 0) };
             let posted = translated(take(hwnd, 0x100, 65, 30));
             send(&mut host, env, hwnd, [mask, 0, 0, 0], &[(30, true)]);
@@ -919,30 +965,19 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
             eprintln!("selector={selector} overflow={overflow} ctrl={ctrl} posted={posted:?} physical={live:?} msg={physical_msg:#x} releases={releases:?}");
             assert!(unsafe { hle_get_key_state(165) } >= 0);
             assert!(unsafe { hle_get_key_state(17) } >= 0);
-            results.push((
-                selector,
-                overflow,
-                ctrl,
-                posted,
-                live,
-                physical_msg,
+            let expected = (!selector).then_some(97);
+            assert_eq!(live, expected);
+            assert_eq!(posted, expected, "selector={selector} overflow={overflow}");
+            assert_eq!(ctrl, selector);
+            assert_eq!(physical_msg, if selector { 0x100 } else { 0x104 });
+            assert_eq!(
                 releases,
-            ));
+                if selector {
+                    vec![65, 17, 18]
+                } else {
+                    vec![65, 18]
+                }
+            );
         });
-    }
-    for (selector, overflow, ctrl, posted, live, msg, releases) in results {
-        let expected = (!selector).then_some(97);
-        assert_eq!(live, expected);
-        assert_eq!(posted, expected, "selector={selector} overflow={overflow}");
-        assert_eq!(ctrl, selector);
-        assert_eq!(msg, if selector { 0x100 } else { 0x104 });
-        assert_eq!(
-            releases,
-            if selector {
-                vec![65, 17, 18]
-            } else {
-                vec![65, 18]
-            }
-        );
     }
 }

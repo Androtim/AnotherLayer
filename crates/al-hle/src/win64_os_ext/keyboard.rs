@@ -135,6 +135,9 @@ impl Layout {
             let caps = state[20] & 1 != 0;
             // A posted key can distinguish ordinary right Alt from a level
             // selector. A caller-supplied state only has Win32 modifier bits.
+            if right_alt == Some(true) && !profile.altgr {
+                return profile.held_altgr_symbol(key, shift, caps, state[144] & 1 != 0);
+            }
             let altgr = profile.altgr && right_alt.unwrap_or(ctrl && alt || state[165] & 128 != 0);
             if !KeyboardProfile::is_printable_vk(key) {
                 return profile.fixed_symbol(key, shift, caps, altgr, state[144] & 1 != 0)?;
