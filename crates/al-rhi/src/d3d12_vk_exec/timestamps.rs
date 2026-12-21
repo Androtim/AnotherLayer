@@ -1239,16 +1239,29 @@ mod tests {
                 None,
             )
             .expect("live timestamp batch");
-        assert_eq!(out.resolved_queries.len(), 1);
-        let stamps = &out.resolved_queries[0].timestamps;
-        assert_eq!(stamps.len(), 2);
-        assert!(stamps[1] > stamps[0], "expected t1 > t0, got {stamps:?}");
-
-        // Also confirm the D3D12 destination readback buffer contains the exact same little-endian u64s!
+        // Entry #511 resolves 64-bit hardware timestamps directly on the GPU via
+        // vkCmdCopyQueryPoolResults into host-visible READBACK buffers; devices with
+        // fewer than 64 valid bits use the CPU masked fallback path in resolved_queries.
         let rb = &out.readback_buffers[0].1;
         let rb_t0 = u64::from_le_bytes(rb[0..8].try_into().unwrap());
         let rb_t1 = u64::from_le_bytes(rb[8..16].try_into().unwrap());
-        assert_eq!((rb_t0, rb_t1), (stamps[0], stamps[1]));
+        if valid_bits >= 64 {
+            assert!(
+                out.resolved_queries.is_empty(),
+                "expected GPU-side direct resolve for timestampValidBits={valid_bits}, got {:?}",
+                out.resolved_queries
+            );
+            assert!(
+                rb_t1 > rb_t0,
+                "expected GPU-resolved rb_t1 > rb_t0, got ({rb_t0}, {rb_t1})"
+            );
+        } else {
+            assert_eq!(out.resolved_queries.len(), 1);
+            let stamps = &out.resolved_queries[0].timestamps;
+            assert_eq!(stamps.len(), 2);
+            assert!(stamps[1] > stamps[0], "expected t1 > t0, got {stamps:?}");
+            assert_eq!((rb_t0, rb_t1), (stamps[0], stamps[1]));
+        }
 
         let gpu_ms = ticks_to_ms(rb_t0, rb_t1, freq, valid_bits);
         assert!(
@@ -1259,6 +1272,40 @@ mod tests {
             (gpu_ms - 0.12).abs() > 1e-6 && (gpu_ms - 0.125).abs() > 1e-6,
             "GPU timing must not be stuck at synthetic 0.12/0.125 ms, got {gpu_ms:.6} ms"
         );
+
+        // Also explicitly verify the masked CPU fallback path (e.g. 36-bit valid timestamp
+        // counter) against the live written query pool and destination readback buffer bytes.
+        let mask36 = valid_timestamp_mask(36);
+        let masked_out = exec
+            .resolve_pending_queries(&[PendingQueryResolve {
+                query_heap_id: 77,
+                query_type: D3D12_QUERY_TYPE_TIMESTAMP,
+                start_index: 0,
+                num_queries: 2,
+                dst_res_id: 99,
+                aligned_dst_offset: 16,
+                valid_bits: 36,
+            }])
+            .expect("masked fallback resolve");
+        assert_eq!(masked_out.len(), 1);
+        let masked_stamps = &masked_out[0].timestamps;
+        assert_eq!(masked_stamps.len(), 2);
+        assert_eq!(masked_stamps[0] & !mask36, 0);
+        assert_eq!(masked_stamps[1] & !mask36, 0);
+        assert_eq!(masked_stamps[0], rb_t0 & mask36);
+        assert_eq!(masked_stamps[1], rb_t1 & mask36);
+        let masked_rb = exec
+            .readback_buffer_slice_nowait(99, 16, 16)
+            .expect("readback masked fallback bytes");
+        assert_eq!(
+            u64::from_le_bytes(masked_rb[0..8].try_into().unwrap()),
+            masked_stamps[0]
+        );
+        assert_eq!(
+            u64::from_le_bytes(masked_rb[8..16].try_into().unwrap()),
+            masked_stamps[1]
+        );
+
         exec.destroy_query_heap(77);
     }
 }
