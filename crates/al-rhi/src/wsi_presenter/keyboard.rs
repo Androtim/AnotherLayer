@@ -5,7 +5,7 @@ type Symbols = [Option<(char, bool)>; 8];
 type Row = (u16, u16, Symbols);
 type FixedRow = (u16, [Option<(char, bool)>; 16]);
 
-type HeldRow = (u16, [Option<(char, bool)>; 4]);
+type HeldRow = (u16, Symbols);
 
 #[derive(Debug)]
 pub(super) enum HeldShift {
@@ -128,6 +128,41 @@ impl KeyboardProfile {
         self.fixed_rows.iter().find(|row| row.0 == vk)?.1[index]
     }
 
+    /// Return a custom Shift result until that Shift key goes up. The
+    /// outer None means ordinary Shift translation still applies.
+    pub fn held_shift_symbol(
+        &self,
+        vk: u16,
+        caps: bool,
+        num_lock: bool,
+        selector: bool,
+        shift_after_alt: [bool; 2],
+    ) -> Option<Option<(char, bool)>> {
+        for (down, action) in shift_after_alt.into_iter().zip(&self.after_alt) {
+            if !down {
+                continue;
+            }
+            match action {
+                HeldShift::Normal => {}
+                HeldShift::Unknown => return Some(None),
+                HeldShift::Alternate(rows) => {
+                    // A second held Shift can select another action again.
+                    if shift_after_alt == [true, true] {
+                        return Some(None);
+                    }
+                    let index =
+                        usize::from(caps) | usize::from(num_lock) << 1 | usize::from(selector) << 2;
+                    return Some(
+                        rows.iter()
+                            .find(|row| row.0 == vk)
+                            .and_then(|row| row.1[index]),
+                    );
+                }
+            }
+        }
+        None
+    }
+
     /// Use the verified action of an earlier press for posted input.
     /// Subsequent Shift or group changes can rule out a fresh press.
     pub fn held_altgr_symbol(
@@ -136,25 +171,7 @@ impl KeyboardProfile {
         shift: bool,
         caps: bool,
         num_lock: bool,
-        shift_after_alt: [bool; 2],
     ) -> Option<(char, bool)> {
-        for (down, action) in shift_after_alt.into_iter().zip(&self.after_alt) {
-            if !down {
-                continue;
-            }
-            match action {
-                HeldShift::Normal => {}
-                HeldShift::Unknown => return None,
-                HeldShift::Alternate(rows) => {
-                    // A second held Shift can select another action again.
-                    if shift_after_alt == [true, true] {
-                        return None;
-                    }
-                    let index = usize::from(caps) | usize::from(num_lock) << 1;
-                    return rows.iter().find(|row| row.0 == vk)?.1[index];
-                }
-            }
-        }
         let index = 4 | usize::from(shift) | usize::from(caps) << 1;
         if Self::is_fixed_text_vk(vk) {
             self.fixed_at(vk, index | usize::from(num_lock) << 3)

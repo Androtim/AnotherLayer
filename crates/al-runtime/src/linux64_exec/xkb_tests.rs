@@ -1005,7 +1005,9 @@ fn keyboard_xkb_shift_action_after_altgr() {
     // The Shift position activates Mod4 if AltGr is already down. Only
     // pressing Shift first selects the shifted LevelThree symbol.
     for (name, code) in [("LFSH", 42), ("RTSH", 54)] {
-        for alt_first in [true, false] {
+        for (alt_first, alt_up_first) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
             run_keyboard(|env, hwnd| {
                 let _window = VirtualKeyboardWindow::register(env, hwnd);
                 let api = Exports::resolve();
@@ -1053,35 +1055,64 @@ fn keyboard_xkb_shift_action_after_altgr() {
                     32 | 1
                 };
                 assert_eq!(host.profile().symbol(65, true, false, true), Some(None));
-                let masks = [mask, 0, 0, 0];
-                for (scan, vk, ch) in [
-                    (30, 65, (!alt_first).then_some('😀')),
-                    (31, 83, Some(if alt_first { '☂' } else { 's' })),
-                ] {
-                    let compare = |msg: Win64Msg| {
-                        if let Some(ch) = ch {
-                            text(hwnd, &msg, 0x102, ch);
-                        } else {
-                            // SAFETY: Translate the fixture's own key.
-                            assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
-                            assert!(get(hwnd, PM_REMOVE).is_none(), "unexpected text for {name}");
-                        }
-                    };
-                    send(&mut host, env, hwnd, masks, &[(scan, true)]);
-                    compare(take(hwnd, 0x100, vk, scan as u16));
-                    send(&mut host, env, hwnd, masks, &[(scan, false)]);
-                    take(hwnd, 0x101, vk, scan as u16);
-                    // SAFETY: Post a key to the fixture window.
-                    unsafe {
-                        assert_ne!(
-                            (api.post)(hwnd as _, 0x100, vk as _, (scan << 16 | 1) as _),
-                            0
-                        )
-                    };
-                    compare(take(hwnd, 0x100, vk, scan as u16));
+                let compare_keys = |host: &mut TestKeyboard, mask, a, other| {
+                    let masks = [mask, 0, 0, 0];
+                    for (scan, vk, ch) in [(30, 65, a), (31, 83, Some(other))] {
+                        let compare = |msg: Win64Msg| {
+                            if let Some(ch) = ch {
+                                text(hwnd, &msg, 0x102, ch);
+                            } else {
+                                // SAFETY: Translate the fixture's own key.
+                                assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
+                                assert!(
+                                    get(hwnd, PM_REMOVE).is_none(),
+                                    "unexpected text for {name}"
+                                );
+                            }
+                        };
+                        send(host, env, hwnd, masks, &[(scan, true)]);
+                        compare(take(hwnd, 0x100, vk, scan as u16));
+                        send(host, env, hwnd, masks, &[(scan, false)]);
+                        take(hwnd, 0x101, vk, scan as u16);
+                        // SAFETY: Post a key to the fixture window.
+                        unsafe {
+                            assert_ne!(
+                                (api.post)(hwnd as _, 0x100, vk as _, (scan << 16 | 1) as _),
+                                0
+                            )
+                        };
+                        compare(take(hwnd, 0x100, vk, scan as u16));
+                    }
+                };
+                let other = if alt_first { '☂' } else { 's' };
+                compare_keys(&mut host, mask, (!alt_first).then_some('😀'), other);
+                if alt_up_first {
+                    // Releasing AltGr first must not change the Shift action.
+                    let remaining = if alt_first { 64 } else { 1 };
+                    send(&mut host, env, hwnd, [remaining, 0, 0, 0], &[(100, false)]);
+                    take(hwnd, 0x101, 17, 29);
+                    take(hwnd, 0x105, 18, 0x138);
+                    assert!(unsafe { hle_get_key_state(16) } < 0);
+                    assert!(unsafe { hle_get_key_state(165) } >= 0);
+                    compare_keys(
+                        &mut host,
+                        remaining,
+                        Some(if alt_first { 'a' } else { 'A' }),
+                        other,
+                    );
+                    send(&mut host, env, hwnd, [0; 4], &[(code, false)]);
+                } else {
+                    send(&mut host, env, hwnd, [32, 0, 0, 0], &[(code, false)]);
+                    take(hwnd, 0x101, 16, code as u16);
+                    compare_keys(&mut host, 32, None, 's');
+                    send(&mut host, env, hwnd, [0; 4], &[(100, false)]);
                 }
-                send(&mut host, env, hwnd, [0; 4], &[(code, false), (100, false)]);
                 while get(hwnd, PM_REMOVE).is_some() {}
+                // A new Shift press without AltGr is ordinary Shift again.
+                shift(&mut host, 0);
+                compare_keys(&mut host, 1, Some('A'), 's');
+                send(&mut host, env, hwnd, [0; 4], &[(code, false)]);
+                take(hwnd, 0x101, 16, code as u16);
                 assert!(unsafe { hle_get_key_state(16) } >= 0);
                 assert!(unsafe { hle_get_key_state(165) } >= 0);
             });

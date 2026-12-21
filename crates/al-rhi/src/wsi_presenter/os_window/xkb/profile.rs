@@ -336,7 +336,7 @@ impl Projection {
                 // SAFETY: Both states belong to this map. Use the actual
                 // action only if the Shift key selects the same group and
                 // level on the server probe and in the destination group.
-                let observed = unsafe {
+                let (observed, remaining) = unsafe {
                     (self.update_key)(server.0, alt, 1);
                     (map.update)(query.0, mask, 0, 0, 0, 0, group);
                     let Some(level) = self.level(server.0, key) else {
@@ -349,9 +349,11 @@ impl Projection {
                     if (map.group)(server.0, 1 << 7) != 0 {
                         continue;
                     }
-                    (self.serialize_mods)(server.0, DEPRESSED_MODS)
+                    let both = (self.serialize_mods)(server.0, DEPRESSED_MODS);
+                    (self.update_key)(server.0, alt, 0);
+                    (both, (self.serialize_mods)(server.0, DEPRESSED_MODS))
                 };
-                if observed == mask | shift {
+                if observed == mask | shift && remaining == shift {
                     profile.after_alt[slot] = HeldShift::Normal;
                     continue;
                 }
@@ -362,9 +364,10 @@ impl Projection {
                         continue;
                     };
                     let symbols = std::array::from_fn(|i| {
-                        let locked = [0, caps, num_lock, caps | num_lock][i];
+                        let locked = [0, caps, num_lock, caps | num_lock][i & 3];
+                        let depressed = if i < 4 { remaining } else { observed };
                         // SAFETY: Only mutate the isolated query state.
-                        unsafe { (map.update)(query.0, observed, 0, locked, 0, 0, group) };
+                        unsafe { (map.update)(query.0, depressed, 0, locked, 0, 0, group) };
                         map.symbol(query.0, key).filter(|(ch, _)| {
                             !KeyboardProfile::is_printable_scan(scan) || !ch.is_control()
                         })

@@ -340,6 +340,7 @@ impl WindowQueues {
         } else if let Some(state) = self.sync_keys.get_mut(&owner).filter(|s| s.hwnd == hwnd) {
             state.snapshot.keys.fill(0);
             state.snapshot.right_alt_level = false;
+            state.snapshot.shift_after_alt = [false; 2];
         }
     }
 }

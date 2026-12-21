@@ -252,7 +252,8 @@ retains that choice for posted messages. If you press AltGr first,
 then Shift, a posted letter can use the shifted level even when
 VkKeyScanExW cannot offer mask 7 for both orders. The bridge tests each
 Shift key after AltGr. If a custom Shift action selects another modifier,
-posted keys use that result. The bridge cannot predict every combination
+posted keys use that action until Shift goes up, even if you release
+AltGr first. The bridge cannot predict every combination
 of custom actions. For example, it leaves an unverified combination of
 two custom Shift actions silent.
 

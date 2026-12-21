@@ -176,6 +176,7 @@ impl WindowEntry {
         keyboard.awaiting_reset = awaiting_reset;
         if !awaiting_reset {
             keyboard.held.clear();
+            keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
             keyboard.right_alt_level = false;
         }
@@ -376,6 +377,7 @@ impl WindowRuntime {
             }
             // A bridge with no prior keyboard did not need to send Reset.
             keyboard.held.clear();
+            keyboard.shift_after_alt = [false; 2];
             keyboard.owes_ctrl = false;
             keyboard.right_alt_level = false;
             keyboard.awaiting_reset = false;
@@ -455,11 +457,12 @@ impl WindowRuntime {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
         let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
+        // A Shift action lasts until its own release, even if right Alt
+        // is released or pressed again first.
         if matches!(key.vkey, 160 | 161) && matches!(key.action, Down | Held | Up) {
             keyboard.shift_after_alt[usize::from(key.vkey - 160)] = !up && keyboard.right_alt_level;
         }
         if right_alt_make {
-            keyboard.shift_after_alt = [false; 2];
             // A restored press can carry a newer group's profile. Keep the
             // original action here. Keyboard::state gates Ctrl on the active group.
             keyboard.right_alt_level = if layout.profile.is_some() {
