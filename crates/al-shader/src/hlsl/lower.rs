@@ -10241,6 +10241,65 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Val, HlslCompileError> {
         if matches!(op, BinaryOp::LogAnd | BinaryOp::LogOr) {
             let lv = self.eval_expr(lhs)?;
+            let lhs_vec_n = match &lv.ty {
+                Ty::Vec(_, n) if *n >= 2 => Some(*n),
+                _ => None,
+            };
+            let rhs_vec_n = match self.infer_expr_ty(rhs) {
+                Some(Ty::Vec(_, n)) if n >= 2 => Some(n),
+                _ => None,
+            };
+            if lhs_vec_n.is_some() || rhs_vec_n.is_some() {
+                // HLSL vector logical operators evaluate component-wise across all lanes
+                // without short-circuiting. Scalar operands broadcast to the vector width.
+                let rv = self.eval_expr(rhs)?;
+                let out_n = match (lhs_vec_n, &rv.ty) {
+                    (Some(ln), Ty::Vec(_, rn)) if ln == *rn => ln,
+                    (Some(ln), Ty::Vec(_, rn)) => {
+                        self.free_val(&lv);
+                        self.free_val(&rv);
+                        return Err(self.err(
+                            span,
+                            "X3017",
+                            format!("mismatched vector widths ({ln} vs {rn}) in logical operator"),
+                        ));
+                    }
+                    (Some(ln), _) => ln,
+                    (None, Ty::Vec(_, rn)) => *rn,
+                    (None, _) => rhs_vec_n.unwrap_or(1),
+                };
+                let b_ty = if out_n >= 2 {
+                    Ty::Vec(ScalarTy::Bool, out_n)
+                } else {
+                    Ty::Scalar(ScalarTy::Bool)
+                };
+                let lb = self.cast_val(&lv, &b_ty, span)?;
+                let rb = self.cast_val(&rv, &b_ty, span)?;
+                self.free_val(&lv);
+                self.free_val(&rv);
+                let res = self.alloc_temp();
+                let bit_op = if op == BinaryOp::LogAnd {
+                    OP_AND
+                } else {
+                    OP_OR
+                };
+                self.sm5.emit_body(
+                    bit_op,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(res, ty_mask(&b_ty)),
+                        Op::src_r(lb.regs[0], [0, 1, 2, 3]),
+                        Op::src_r(rb.regs[0], [0, 1, 2, 3]),
+                    ],
+                );
+                self.free_val(&lb);
+                self.free_val(&rb);
+                return Ok(Val {
+                    ty: b_ty,
+                    regs: vec![res],
+                });
+            }
             let b_ty = Ty::Scalar(ScalarTy::Bool);
             let lb = self.cast_val(&lv, &b_ty, span)?;
             self.free_val(&lv);

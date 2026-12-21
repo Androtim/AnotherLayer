@@ -376,6 +376,7 @@ const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
 const SC_FUNCTION: u32 = 7;
+const SC_PUSH_CONSTANT: u32 = 9;
 const SC_IMAGE: u32 = 11;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_RAY_PAYLOAD_KHR: u32 = 5338;
@@ -3517,13 +3518,27 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         let ops = &words[idx + 1..idx + wc];
         instruction_count += 1;
 
-        if saw_block_in_fn && !in_block && !matches!(op, OP_LABEL | OP_FUNCTION_END) {
-            return Err(AlError::parse(
-                "shader::spirv",
-                format!(
-                    "non-label instruction (opcode {op}) appears after block terminator before next OpLabel or OpFunctionEnd"
-                ),
-            ));
+        if in_function && !in_block {
+            if !saw_block_in_fn {
+                if !matches!(
+                    op,
+                    OP_FUNCTION_PARAMETER | OP_LABEL | OP_FUNCTION_END | OP_LINE | OP_NO_LINE
+                ) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "instruction (opcode {op}) appears inside OpFunction before first OpLabel"
+                        ),
+                    ));
+                }
+            } else if !matches!(op, OP_LABEL | OP_FUNCTION_END) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "non-label instruction (opcode {op}) appears after block terminator before next OpLabel or OpFunctionEnd"
+                    ),
+                ));
+            }
         }
 
         if let Some(merge_kind) = pending_merge.take() {
@@ -4283,6 +4298,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_composite_construct_checks.push((ops[0], ops[1], ops[2..].to_vec()));
             }
             OP_LOAD => {
+                if !in_block {
+                    return Err(AlError::parse("shader::spirv", "OpLoad outside block"));
+                }
                 if ops.len() < 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -4292,6 +4310,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_load_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_STORE => {
+                if !in_block {
+                    return Err(AlError::parse("shader::spirv", "OpStore outside block"));
+                }
                 if ops.len() < 2 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -6343,10 +6364,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                     cur_fn_params_checked = true;
                 }
-                if let Some(&lbl) = ops.first() {
-                    fn_labels.insert(lbl);
-                    cur_block_label = Some(lbl);
+                if ops.len() != 1 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpLabel requires exactly 1 operand (got {})", ops.len()),
+                    ));
                 }
+                let lbl = ops[0];
+                if lbl == 0 || lbl >= bound {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpLabel result ID {lbl} out of bounds (bound={bound})"),
+                    ));
+                }
+                fn_labels.insert(lbl);
+                cur_block_label = Some(lbl);
                 in_block = true;
                 saw_block_in_fn = true;
                 fn_block_index += 1;
@@ -10317,6 +10349,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 ),
             ));
         };
+        if matches!(sc, SC_INPUT | SC_UNIFORM_CONSTANT | SC_PUSH_CONSTANT) {
+            let sc_name = match sc {
+                SC_INPUT => "Input",
+                SC_UNIFORM_CONSTANT => "UniformConstant",
+                _ => "PushConstant",
+            };
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpStore cannot write to read-only {sc_name} storage class pointer %{ptr_id}"
+                ),
+            ));
+        }
         let Some(&val_ty) = id_types.get(&val_id) else {
             return Err(AlError::parse(
                 "shader::spirv",
