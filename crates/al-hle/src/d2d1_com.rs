@@ -6626,11 +6626,25 @@ fn composite_extracted_glyph_runs(
     let mut surf = surf_arc
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut effect_cache: Vec<(usize, Option<BrushSnapshot>)> = Vec::new();
+    let resolve_brush = |cache: &mut Vec<(usize, Option<BrushSnapshot>)>,
+                         eff: Option<usize>|
+     -> Option<BrushSnapshot> {
+        let ptr_addr = eff?;
+        if let Some((_, cached)) = cache.iter().find(|(k, _)| *k == ptr_addr) {
+            return cached.clone();
+        }
+        let snap = snapshot_brush(ptr_addr as *mut c_void);
+        cache.push((ptr_addr, snap.clone()));
+        snap
+    };
 
     for run in runs {
         if !run.font_em_size.is_finite() || run.font_em_size <= 0.0 {
             continue;
         }
+        let eff_brush = resolve_brush(&mut effect_cache, run.drawing_effect);
+        let active_brush = eff_brush.as_ref().unwrap_or(brush);
         let scale = run.font_em_size / f32::from(run.font.units_per_em);
         let mut pen_x = run.baseline_x;
         let base_y = run.baseline_y;
@@ -6713,7 +6727,7 @@ fn composite_extracted_glyph_runs(
                             surf.blend_pixel_premul_cov(
                                 dx as u32,
                                 dy as u32,
-                                brush.sample_world_premul(wp),
+                                active_brush.sample_world_premul(wp),
                                 f32::from(cov) / 255.0,
                             );
                         }
@@ -6727,6 +6741,8 @@ fn composite_extracted_glyph_runs(
     if !decorations.is_empty() {
         if let Some(inv_m) = inv {
             for dec in decorations {
+                let eff_brush = resolve_brush(&mut effect_cache, dec.drawing_effect);
+                let active_brush = eff_brush.as_ref().unwrap_or(brush);
                 let r = D2d1RectF {
                     left: dec.x,
                     top: dec.y,
@@ -6786,7 +6802,12 @@ fn composite_extracted_glyph_runs(
                                 continue;
                             }
                         }
-                        surf.blend_pixel_premul_cov(x, y, brush.sample_world_premul(wp), 1.0);
+                        surf.blend_pixel_premul_cov(
+                            x,
+                            y,
+                            active_brush.sample_world_premul(wp),
+                            1.0,
+                        );
                     }
                 }
             }
@@ -6965,6 +6986,7 @@ unsafe fn rt_draw_glyph_run_impl(
         fallback_chars,
         is_sideways: gr.is_sideways != 0,
         oblique_sim,
+        drawing_effect: None,
     };
     composite_extracted_glyph_runs(&state, &brush_snap, &[run], &[], None);
 }
@@ -12480,5 +12502,207 @@ mod tests {
             pixels: vec![0xAA, 0xBB, 0xCC, 0xFF],
         };
         assert_eq!(rgba_frame.to_xrgb(), vec![0x00AA_BBCC]);
+    }
+
+    #[test]
+    fn entry477_draw_text_layout_per_range_drawing_effect_colors() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let (w, h) = (260u32, 90u32);
+        let mut fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                hle_d2d1_create_factory(
+                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                    &IID_ID2D1_FACTORY,
+                    ptr::null(),
+                    &mut fac,
+                )
+            },
+            S_OK
+        );
+        let create_hwnd: abi!(
+            fn(
+                *mut c_void,
+                *const D2d1RenderTargetProperties,
+                *const D2d1HwndRenderTargetProperties,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(fac, 14) };
+        let mut rt: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_hwnd(
+                    fac,
+                    &D2d1RenderTargetProperties::default(),
+                    &D2d1HwndRenderTargetProperties {
+                        hwnd: ptr::null_mut(),
+                        pixel_size: D2d1SizeU {
+                            width: w,
+                            height: h,
+                        },
+                        present_options: 0,
+                    },
+                    &mut rt,
+                )
+            },
+            S_OK
+        );
+
+        let create_solid: abi!(
+            fn(*mut c_void, *const D2d1ColorF, *const D2d1BrushProperties, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(rt, 8) };
+        let begin_draw: abi!(fn(*mut c_void)) = unsafe { vslot(rt, 48) };
+        let clear: abi!(fn(*mut c_void, *const D2d1ColorF)) = unsafe { vslot(rt, 47) };
+        let draw_tl: abi!(fn(*mut c_void, D2d1Point2F, *mut c_void, *mut c_void, u32)) =
+            unsafe { vslot(rt, 28) };
+        let end_draw: abi!(fn(*mut c_void, *mut u64, *mut u64) -> i32) = unsafe { vslot(rt, 49) };
+
+        let mk_color = |r, g, b| D2d1ColorF { r, g, b, a: 1.0 };
+        let mut br_default: *mut c_void = ptr::null_mut();
+        let mut br_red: *mut c_void = ptr::null_mut();
+        let mut br_blue: *mut c_void = ptr::null_mut();
+        let green = mk_color(0.0, 1.0, 0.0);
+        let red = mk_color(1.0, 0.0, 0.0);
+        let blue = mk_color(0.0, 0.0, 1.0);
+        assert_eq!(
+            unsafe { create_solid(rt, &green, ptr::null(), &mut br_default) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { create_solid(rt, &red, ptr::null(), &mut br_red) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { create_solid(rt, &blue, ptr::null(), &mut br_blue) },
+            S_OK
+        );
+
+        let mut dw_fac: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                crate::dwrite_com::hle_dwrite_create_factory(
+                    crate::dwrite_com::DWRITE_FACTORY_TYPE_SHARED,
+                    &crate::dwrite_com::IID_IDWRITE_FACTORY,
+                    &mut dw_fac,
+                )
+            },
+            S_OK
+        );
+        let create_tf: abi!(
+            fn(
+                *mut c_void,
+                *const u16,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                f32,
+                *const u16,
+                *mut *mut c_void,
+            ) -> i32
+        ) = unsafe { vslot(dw_fac, 15) };
+        let create_tl: abi!(
+            fn(*mut c_void, *const u16, u32, *mut c_void, f32, f32, *mut *mut c_void) -> i32
+        ) = unsafe { vslot(dw_fac, 18) };
+        let fam_w: Vec<u16> = "AnotherLayer Sans\0".encode_utf16().collect();
+        let loc_w: Vec<u16> = "en-us\0".encode_utf16().collect();
+        let mut tf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tf(
+                    dw_fac,
+                    fam_w.as_ptr(),
+                    ptr::null_mut(),
+                    400,
+                    0,
+                    5,
+                    28.0,
+                    loc_w.as_ptr(),
+                    &mut tf,
+                )
+            },
+            S_OK
+        );
+        let txt: Vec<u16> = "AAA BBB CCC".encode_utf16().collect();
+        let mut tl: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_tl(
+                    dw_fac,
+                    txt.as_ptr(),
+                    txt.len() as u32,
+                    tf,
+                    240.0,
+                    80.0,
+                    &mut tl,
+                )
+            },
+            S_OK
+        );
+        let set_ul: abi!(fn(*mut c_void, i32, crate::dwrite_com::DwriteTextRange) -> i32) =
+            unsafe { vslot(tl, 36) };
+        let set_eff: abi!(fn(*mut c_void, *mut c_void, crate::dwrite_com::DwriteTextRange) -> i32) =
+            unsafe { vslot(tl, 38) };
+        let r0 = crate::dwrite_com::DwriteTextRange {
+            start_position: 0,
+            length: 3,
+        };
+        let r1 = crate::dwrite_com::DwriteTextRange {
+            start_position: 4,
+            length: 3,
+        };
+        assert_eq!(unsafe { set_ul(tl, 1, r0) }, S_OK);
+        assert_eq!(unsafe { set_eff(tl, br_red, r0) }, S_OK);
+        assert_eq!(unsafe { set_eff(tl, br_blue, r1) }, S_OK);
+
+        let bg = D2d1ColorF::default();
+        unsafe {
+            begin_draw(rt);
+            clear(rt, &bg);
+            draw_tl(rt, D2d1Point2F { x: 4.0, y: 10.0 }, tl, br_default, 0);
+            assert_eq!(end_draw(rt, ptr::null_mut(), ptr::null_mut()), S_OK);
+        }
+        let (rw, rh, fmt, px) = unsafe { read_render_target_pixels(rt) }.unwrap();
+        let is_bgra = fmt.format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut has_red = false;
+        let mut has_blue = false;
+        let mut has_green = false;
+        for y in 0..rh {
+            for x in 0..rw {
+                let p = pixel_at(&px, rw, x, y);
+                if p[3] < 120 {
+                    continue;
+                }
+                let (r, g, b) = if is_bgra {
+                    (p[2], p[1], p[0])
+                } else {
+                    (p[0], p[1], p[2])
+                };
+                if r > 180 && g < 40 && b < 40 {
+                    has_red = true;
+                } else if b > 180 && g < 40 && r < 40 {
+                    has_blue = true;
+                } else if g > 180 && r < 40 && b < 40 {
+                    has_green = true;
+                }
+            }
+        }
+        assert!(has_red, "expected red per-range drawing effect pixels");
+        assert!(has_blue, "expected blue per-range drawing effect pixels");
+        assert!(
+            has_green,
+            "expected default green brush pixels for unstyled range"
+        );
+
+        unsafe {
+            release(tl);
+            release(tf);
+            release(dw_fac);
+            release(br_blue);
+            release(br_red);
+            release(br_default);
+            release(rt);
+            release(fac);
+        }
     }
 }

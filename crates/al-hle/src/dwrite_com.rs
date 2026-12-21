@@ -12596,6 +12596,8 @@ pub(crate) struct ExtractedGlyphRun {
     pub fallback_chars: Vec<Option<char>>,
     pub is_sideways: bool,
     pub oblique_sim: bool,
+    /// Optional per-run `ID2D1Brush*` drawing effect held alive by the source `TextLayoutState`.
+    pub drawing_effect: Option<usize>,
 }
 
 fn decode_utf16_cluster(units: &[u16], start: usize, len: usize) -> Option<char> {
@@ -12618,6 +12620,8 @@ pub(crate) struct ExtractedTextDecoration {
     pub y: f32,
     pub width: f32,
     pub thickness: f32,
+    /// Optional per-range `ID2D1Brush*` drawing effect held alive by the source `TextLayoutState`.
+    pub drawing_effect: Option<usize>,
 }
 
 /// Extracted positioned glyph runs and decorations for a laid-out text block.
@@ -12632,6 +12636,7 @@ fn push_or_extend_decoration(
     y: f32,
     width: f32,
     thickness: f32,
+    drawing_effect: Option<usize>,
 ) {
     if width <= 0.0 || thickness <= 0.0 {
         return;
@@ -12639,7 +12644,8 @@ fn push_or_extend_decoration(
     if let Some(last) = list.last_mut() {
         let same_row = (last.y - y).abs() < 1e-3 && (last.thickness - thickness).abs() < 1e-3;
         let adjacent = (last.x + last.width - x).abs() < 0.25;
-        if same_row && adjacent {
+        let same_eff = last.drawing_effect == drawing_effect;
+        if same_row && adjacent && same_eff {
             last.width += width;
             return;
         }
@@ -12649,6 +12655,7 @@ fn push_or_extend_decoration(
         y,
         width,
         thickness,
+        drawing_effect,
     });
 }
 
@@ -12703,17 +12710,38 @@ fn extract_layout_from_state(
                 } else {
                     (false, false)
                 };
+                let drawing_effect = if has_overrides {
+                    tl.effective_drawing_effect_at(c.utf16_start)
+                        .map(|r| r.as_ptr() as usize)
+                        .filter(|&p| p != 0)
+                } else {
+                    None
+                };
                 if underline || strikethrough {
                     let scale = em_size / f32::from(font.units_per_em);
                     if underline {
                         let uy = base_y - f32::from(font.metrics.underline_position) * scale;
                         let ut = (f32::from(font.metrics.underline_thickness) * scale).max(1.0);
-                        push_or_extend_decoration(decorations, cur_x, uy, c.width, ut);
+                        push_or_extend_decoration(
+                            decorations,
+                            cur_x,
+                            uy,
+                            c.width,
+                            ut,
+                            drawing_effect,
+                        );
                     }
                     if strikethrough {
                         let sy = base_y - f32::from(font.metrics.strikethrough_position) * scale;
                         let st = (f32::from(font.metrics.strikethrough_thickness) * scale).max(1.0);
-                        push_or_extend_decoration(decorations, cur_x, sy, c.width, st);
+                        push_or_extend_decoration(
+                            decorations,
+                            cur_x,
+                            sy,
+                            c.width,
+                            st,
+                            drawing_effect,
+                        );
                     }
                 }
                 let ch = decode_utf16_cluster(
@@ -12725,6 +12753,7 @@ fn extract_layout_from_state(
                     Arc::ptr_eq(&r.font, &font)
                         && (r.font_em_size - em_size).abs() < 1e-4
                         && r.oblique_sim == c.oblique_sim
+                        && r.drawing_effect == drawing_effect
                 });
                 if !same_run {
                     if let Some(prev) = current.take() {
@@ -12741,6 +12770,7 @@ fn extract_layout_from_state(
                         fallback_chars: Vec::new(),
                         is_sideways: false,
                         oblique_sim: c.oblique_sim,
+                        drawing_effect,
                     });
                 }
                 if let Some(ref mut r) = current {
@@ -12775,6 +12805,7 @@ fn extract_layout_from_state(
                     fallback_chars: vec![info.fallback_char; info.glyph_count],
                     is_sideways: false,
                     oblique_sim: false,
+                    drawing_effect: None,
                 });
             }
         }
