@@ -8973,3 +8973,102 @@ fn adjust_window_rect_family_matches_client_rect_only_model() {
         Some(hle_adjust_window_rect_ex_for_dpi as *const () as usize as u64)
     );
 }
+
+#[test]
+fn entry475_multibyte_utf8_strict_and_latin1_roundtrip() {
+    const CP_UTF8: u32 = 65001;
+    const CP_ISO_8859_1: u32 = 28591;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    const WC_ERR_INVALID_CHARS: u32 = 0x0000_0080;
+    const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+
+    unsafe {
+        let bad_u8 = [b'A', 0xFF, 0xFE, b'B'];
+        let mut wbuf = [0u16; 16];
+        set_last_error(0);
+        assert_eq!(
+            hle_multi_byte_to_wide_char(
+                CP_UTF8,
+                MB_ERR_INVALID_CHARS,
+                bad_u8.as_ptr(),
+                bad_u8.len() as i32,
+                wbuf.as_mut_ptr(),
+                wbuf.len() as i32,
+            ),
+            0
+        );
+        assert_eq!(hle_get_last_error(), ERROR_NO_UNICODE_TRANSLATION);
+
+        let unpaired_utf16 = [b'A' as u16, 0xD800u16, b'B' as u16];
+        let mut u8buf = [0u8; 16];
+        set_last_error(0);
+        assert_eq!(
+            hle_wide_char_to_multi_byte(
+                CP_UTF8,
+                WC_ERR_INVALID_CHARS,
+                unpaired_utf16.as_ptr(),
+                unpaired_utf16.len() as i32,
+                u8buf.as_mut_ptr(),
+                u8buf.len() as i32,
+                ptr::null(),
+                ptr::null_mut(),
+            ),
+            0
+        );
+        assert_eq!(hle_get_last_error(), ERROR_NO_UNICODE_TRANSLATION);
+
+        let latin1 = [b'c', b'a', b'f', 0xE9, b' ', 0xA3, b' ', 0xF1];
+        let wlen = hle_multi_byte_to_wide_char(
+            CP_ISO_8859_1,
+            0,
+            latin1.as_ptr(),
+            latin1.len() as i32,
+            wbuf.as_mut_ptr(),
+            wbuf.len() as i32,
+        );
+        assert_eq!(wlen, 8);
+        assert_eq!(
+            &wbuf[..8],
+            &[
+                b'c' as u16,
+                b'a' as u16,
+                b'f' as u16,
+                0x00E9,
+                b' ' as u16,
+                0x00A3,
+                b' ' as u16,
+                0x00F1
+            ]
+        );
+
+        let mut used_def: i32 = -1;
+        let blen = hle_wide_char_to_multi_byte(
+            CP_ISO_8859_1,
+            0,
+            wbuf.as_ptr(),
+            8,
+            u8buf.as_mut_ptr(),
+            u8buf.len() as i32,
+            ptr::null(),
+            &mut used_def,
+        );
+        assert_eq!(blen, 8);
+        assert_eq!(&u8buf[..8], &latin1);
+        assert_eq!(used_def, 0);
+
+        let euro = [0x20ACu16];
+        let elen = hle_wide_char_to_multi_byte(
+            CP_ISO_8859_1,
+            0,
+            euro.as_ptr(),
+            1,
+            u8buf.as_mut_ptr(),
+            u8buf.len() as i32,
+            ptr::null(),
+            &mut used_def,
+        );
+        assert_eq!(elen, 1);
+        assert_eq!(u8buf[0], b'?');
+        assert_eq!(used_def, 1);
+    }
+}

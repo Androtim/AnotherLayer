@@ -11037,13 +11037,16 @@ unsafe extern "win64" fn hle_decode_pointer(ptr_val: *mut c_void) -> *mut c_void
 }
 
 unsafe extern "win64" fn hle_multi_byte_to_wide_char(
-    _code_page: u32,
-    _flags: u32,
+    code_page: u32,
+    flags: u32,
     mb_str: *const u8,
     mb_len: i32,
     wc_str: *mut u16,
     wc_len: i32,
 ) -> i32 {
+    const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    const CP_ISO_8859_1: u32 = 28591;
     if mb_str.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -11061,8 +11064,19 @@ unsafe extern "win64" fn hle_multi_byte_to_wide_char(
     } else {
         std::slice::from_raw_parts(mb_str, mb_len as usize).to_vec()
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let units: Vec<u16> = if code_page == CP_ISO_8859_1 {
+        bytes.into_iter().map(u16::from).collect()
+    } else if (flags & MB_ERR_INVALID_CHARS) != 0 {
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => text.encode_utf16().collect(),
+            Err(_) => {
+                set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+                return 0;
+            }
+        }
+    } else {
+        String::from_utf8_lossy(&bytes).encode_utf16().collect()
+    };
     if wc_len == 0 || wc_str.is_null() {
         return units.len() as i32;
     }
@@ -11075,15 +11089,18 @@ unsafe extern "win64" fn hle_multi_byte_to_wide_char(
 }
 
 unsafe extern "win64" fn hle_wide_char_to_multi_byte(
-    _code_page: u32,
-    _flags: u32,
+    code_page: u32,
+    flags: u32,
     wc_str: *const u16,
     wc_len: i32,
     mb_str: *mut u8,
     mb_len: i32,
-    _default_char: *const u8,
-    _used_default: *mut i32,
+    default_char: *const u8,
+    used_default: *mut i32,
 ) -> i32 {
+    const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+    const WC_ERR_INVALID_CHARS: u32 = 0x0000_0080;
+    const CP_ISO_8859_1: u32 = 28591;
     if wc_str.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -11101,8 +11118,42 @@ unsafe extern "win64" fn hle_wide_char_to_multi_byte(
     } else {
         std::slice::from_raw_parts(wc_str, wc_len as usize).to_vec()
     };
-    let text = String::from_utf16_lossy(&units);
-    let bytes = text.as_bytes();
+    let bytes: Vec<u8> = if code_page == CP_ISO_8859_1 {
+        let fallback = if default_char.is_null() {
+            b'?'
+        } else {
+            *default_char
+        };
+        let mut any_default = false;
+        let mut out = Vec::with_capacity(units.len());
+        for res in char::decode_utf16(units.iter().copied()) {
+            match res {
+                Ok(ch) if u32::from(ch) <= 0xFF => out.push(ch as u8),
+                Ok(_) | Err(_) => {
+                    any_default = true;
+                    out.push(fallback);
+                }
+            }
+        }
+        if !used_default.is_null() {
+            *used_default = i32::from(any_default);
+        }
+        out
+    } else if (flags & WC_ERR_INVALID_CHARS) != 0 {
+        let mut text = String::with_capacity(units.len());
+        for res in char::decode_utf16(units.iter().copied()) {
+            match res {
+                Ok(ch) => text.push(ch),
+                Err(_) => {
+                    set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+                    return 0;
+                }
+            }
+        }
+        text.into_bytes()
+    } else {
+        String::from_utf16_lossy(&units).into_bytes()
+    };
     if mb_len == 0 || mb_str.is_null() {
         return bytes.len() as i32;
     }

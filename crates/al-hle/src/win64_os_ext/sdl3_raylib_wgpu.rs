@@ -1667,7 +1667,12 @@ pub(crate) unsafe fn lc_map_string_w_impl(
     };
 
     if (dw_map_flags & LCMAP_SORTKEY) != 0 {
-        let text = String::from_utf16_lossy(src.strip_suffix(&[0]).unwrap_or(&src));
+        let raw_text = String::from_utf16_lossy(src.strip_suffix(&[0]).unwrap_or(&src));
+        let text = if (dw_map_flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) != 0 {
+            raw_text.to_lowercase()
+        } else {
+            raw_text
+        };
         let mut key: Vec<u8> = text.bytes().collect();
         key.push(0);
         let needed = key.len() as i32;
@@ -4307,6 +4312,39 @@ mod tests {
                 6
             );
             assert_eq!(String::from_utf16_lossy(&lower[..5]), "hello");
+
+            let mut sk_upper = [0u8; 16];
+            let mut sk_lower = [0u8; 16];
+            let mut sk_banana = [0u8; 16];
+            let w_banana = utf16_z("banana");
+            let k_u = f_lcmap_w(
+                0,
+                LCMAP_SORTKEY | NORM_IGNORECASE,
+                w_a.as_ptr(),
+                -1,
+                sk_upper.as_mut_ptr().cast::<u16>(),
+                16,
+            );
+            let k_l = f_lcmap_w(
+                0,
+                LCMAP_SORTKEY | NORM_IGNORECASE,
+                w_b.as_ptr(),
+                -1,
+                sk_lower.as_mut_ptr().cast::<u16>(),
+                16,
+            );
+            let k_b = f_lcmap_w(
+                0,
+                LCMAP_SORTKEY | NORM_IGNORECASE,
+                w_banana.as_ptr(),
+                -1,
+                sk_banana.as_mut_ptr().cast::<u16>(),
+                16,
+            );
+            assert_eq!(k_u, 6);
+            assert_eq!(k_l, 6);
+            assert_eq!(&sk_upper[..k_u as usize], &sk_lower[..k_l as usize]);
+            assert!(sk_banana[..k_b as usize] < sk_lower[..k_l as usize]);
 
             let mut ctypes = [0u16; 5];
             assert_eq!(f_ctype(CT_CTYPE1, w_a.as_ptr(), 5, ctypes.as_mut_ptr()), 1);
