@@ -1102,7 +1102,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     gCheck[i] = float4((float)v.x, (float)v.y, (float)v.z, (float)v.w);
     uint16_t lo = (uint16_t)(i * 17 + 3);
     uint16_t hi = (uint16_t)(i * 31 + 0x1200);
-    gOut[i * 2] = uint16_t2(lo, hi);
+    gOut[i] = uint16_t2(lo, hi);
 }
 "#;
     let ps_hlsl = r#"
@@ -1117,7 +1117,7 @@ float4 main(float4 pos : SV_Position) : SV_Target0 {
         gCheck[i] = float4((float)v.x, (float)v.y, (float)v.z, (float)v.w);
         uint16_t lo = (uint16_t)(i * 23 + 7);
         uint16_t hi = (uint16_t)(i * 41 + 0x2400);
-        gOut[i * 2] = uint16_t2(lo, hi);
+        gOut[i] = uint16_t2(lo, hi);
     }
     return float4(0.25, 0.5, 0.75, 1.0);
 }
@@ -1259,32 +1259,29 @@ float4 main(uint vid : SV_VertexID) : SV_Position {
         .exec
         .readback_buffer_bytes_wait(rb_out_cs, 64)
         .expect("cs_6_6 u16x2 readback");
-    // Note: Entry #481 fixed DXBC DclResourceStructured/DclUavStructured byte strides (8 and 4),
-    // while lower.rs still issues raw 32-bit OP_LD_STRUCTURED/OP_STORE_STRUCTURED words without
-    // 16-bit lane unpack/pack (tracked as an al-shader follow-up outside Entry #484 scope).
-    // Verify exact tightly-packed 8-byte SRV indexing and 4-byte UAV indexing live on GPU.
+    // Entry #488 implemented exact 16-bit lane unpack/pack for SM5 StructuredBuffer/RWStructuredBuffer.
+    // Verify exact unpacked f32 values and tightly-packed 4-byte uint16_t2 writes live on GPU.
     let mut cs_stride8_hits = 0usize;
     for (i, exp) in expected_f32.iter().enumerate() {
         let base = i * 16;
-        let w0 = u32::from_le_bytes(cs_chk_raw[base..base + 4].try_into().unwrap());
-        let w1 = u32::from_le_bytes(cs_chk_raw[base + 4..base + 8].try_into().unwrap());
-        let packed_xy =
-            u32::from(f32_to_f16_bits(exp[0])) | (u32::from(f32_to_f16_bits(exp[1])) << 16);
-        let packed_zw =
-            u32::from(f32_to_f16_bits(exp[2])) | (u32::from(f32_to_f16_bits(exp[3])) << 16);
+        let got = [
+            f32::from_le_bytes(cs_chk_raw[base..base + 4].try_into().unwrap()),
+            f32::from_le_bytes(cs_chk_raw[base + 4..base + 8].try_into().unwrap()),
+            f32::from_le_bytes(cs_chk_raw[base + 8..base + 12].try_into().unwrap()),
+            f32::from_le_bytes(cs_chk_raw[base + 12..base + 16].try_into().unwrap()),
+        ];
         assert_eq!(
-            (w0, w1),
-            (packed_xy, packed_zw),
-            "[cs_6_6] float16_t4[{i}] must read exact tightly-packed 8-byte words"
+            got, *exp,
+            "[cs_6_6] float16_t4[{i}] must unpack exact half-float lanes"
         );
         cs_stride8_hits += 1;
-        let uav_lo = u32::from_le_bytes(cs_out_raw[i * 8..i * 8 + 4].try_into().unwrap());
-        let uav_hi = u32::from_le_bytes(cs_out_raw[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        let uav_lo = u16::from_le_bytes(cs_out_raw[i * 4..i * 4 + 2].try_into().unwrap());
+        let uav_hi = u16::from_le_bytes(cs_out_raw[i * 4 + 2..i * 4 + 4].try_into().unwrap());
         assert_eq!(
             (uav_lo, uav_hi),
-            ((i * 17 + 3) as u32, (i * 31 + 0x1200) as u32),
-            "[cs_6_6] uint16_t2[{i}*2] must land at exact byte offset {} (stride=4)",
-            i * 8
+            ((i * 17 + 3) as u16, (i * 31 + 0x1200) as u16),
+            "[cs_6_6] uint16_t2[{i}] must pack tightly at byte offset {} (stride=4)",
+            i * 4
         );
     }
 
@@ -1369,25 +1366,24 @@ float4 main(uint vid : SV_VertexID) : SV_Position {
     let mut ps_stride8_hits = 0usize;
     for (i, exp) in expected_f32.iter().enumerate() {
         let base = i * 16;
-        let w0 = u32::from_le_bytes(ps_chk_raw[base..base + 4].try_into().unwrap());
-        let w1 = u32::from_le_bytes(ps_chk_raw[base + 4..base + 8].try_into().unwrap());
-        let packed_xy =
-            u32::from(f32_to_f16_bits(exp[0])) | (u32::from(f32_to_f16_bits(exp[1])) << 16);
-        let packed_zw =
-            u32::from(f32_to_f16_bits(exp[2])) | (u32::from(f32_to_f16_bits(exp[3])) << 16);
+        let got = [
+            f32::from_le_bytes(ps_chk_raw[base..base + 4].try_into().unwrap()),
+            f32::from_le_bytes(ps_chk_raw[base + 4..base + 8].try_into().unwrap()),
+            f32::from_le_bytes(ps_chk_raw[base + 8..base + 12].try_into().unwrap()),
+            f32::from_le_bytes(ps_chk_raw[base + 12..base + 16].try_into().unwrap()),
+        ];
         assert_eq!(
-            (w0, w1),
-            (packed_xy, packed_zw),
-            "[ps_6_6] float16_t4[{i}] must read exact tightly-packed 8-byte words"
+            got, *exp,
+            "[ps_6_6] float16_t4[{i}] must unpack exact half-float lanes"
         );
         ps_stride8_hits += 1;
-        let uav_lo = u32::from_le_bytes(ps_out_raw[i * 8..i * 8 + 4].try_into().unwrap());
-        let uav_hi = u32::from_le_bytes(ps_out_raw[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        let uav_lo = u16::from_le_bytes(ps_out_raw[i * 4..i * 4 + 2].try_into().unwrap());
+        let uav_hi = u16::from_le_bytes(ps_out_raw[i * 4 + 2..i * 4 + 4].try_into().unwrap());
         assert_eq!(
             (uav_lo, uav_hi),
-            ((i * 23 + 7) as u32, (i * 41 + 0x2400) as u32),
-            "[ps_6_6] uint16_t2[{i}*2] must land at exact byte offset {} (stride=4)",
-            i * 8
+            ((i * 23 + 7) as u16, (i * 41 + 0x2400) as u16),
+            "[ps_6_6] uint16_t2[{i}] must pack tightly at byte offset {} (stride=4)",
+            i * 4
         );
     }
     eprintln!(
