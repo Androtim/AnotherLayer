@@ -4509,6 +4509,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_U_CONVERT
             | OP_S_CONVERT
             | OP_F_CONVERT
+            | 67 // OpPtrAccessChain
+            | 68 // OpInBoundsPtrAccessChain
+            | 117 // OpConvertPtrToU
+            | 120 // OpConvertUToPtr
             | OP_BITCAST
             | 126 // OpSNegate
             | 127 // OpFNegate
@@ -4710,6 +4714,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 | OP_U_CONVERT
                 | OP_S_CONVERT
                 | OP_F_CONVERT
+                | 67 // OpPtrAccessChain
+                | 68 // OpInBoundsPtrAccessChain
+                | 117 // OpConvertPtrToU
+                | 120 // OpConvertUToPtr
                 | OP_BITCAST
                 | 126 // OpSNegate
                 | 127 // OpFNegate
