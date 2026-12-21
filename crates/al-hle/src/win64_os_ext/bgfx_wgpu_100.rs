@@ -601,7 +601,10 @@ impl BgfxWgpu100State {
         }
     }
 
-    fn resolve_sandbox_vfs_path(&self, raw_path: &str) -> Result<(PathBuf, PathBuf), i32> {
+    pub(super) fn resolve_sandbox_vfs_path(
+        &self,
+        raw_path: &str,
+    ) -> Result<(PathBuf, PathBuf), i32> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() || trimmed.contains('\0') {
             return Err(ENOENT);

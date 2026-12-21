@@ -1114,15 +1114,35 @@ hcb2_abi_fn!(pub hle_get_numa_node_processor_mask(
 });
 
 hcb2_abi_fn!(pub hle_get_private_profile_string_w(
-    _app_name: *const u16,
-    _key_name: *const u16,
+    app_name: *const u16,
+    key_name: *const u16,
     default_val: *const u16,
     returned_str: *mut u16,
     size: u32,
-    _file_name: *const u16,
+    file_name: *const u16,
 ) -> u32 {
     if !is_valid_mut_ptr(returned_str) || size == 0 {
         return 0;
+    }
+    if is_valid_ptr(file_name) {
+        if let Some(result) =
+            super::gui_apps_batch8::read_ini_profile_string_w(app_name, key_name, file_name)
+        {
+            return match result {
+                super::gui_apps_batch8::IniReadResult::Value(val) => unsafe {
+                    super::gui_apps_batch8::write_ini_single_wstr(returned_str, size, &val)
+                },
+                super::gui_apps_batch8::IniReadResult::List(items) => unsafe {
+                    super::gui_apps_batch8::write_ini_double_null_wstr(returned_str, size, &items)
+                },
+            };
+        }
+        // When enumerating sections/keys and the file does not exist, Win32 writes empty double-NUL.
+        if !is_valid_ptr(app_name) || !is_valid_ptr(key_name) {
+            return unsafe {
+                super::gui_apps_batch8::write_ini_double_null_wstr(returned_str, size, &[])
+            };
+        }
     }
     let cap = size as usize;
     if !is_valid_ptr(default_val) {

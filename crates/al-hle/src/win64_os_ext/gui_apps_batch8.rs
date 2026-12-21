@@ -284,14 +284,343 @@ b8_abi_fn!(pub hle_set_process_working_set_size(
     1
 });
 
+unsafe fn read_ini_wstr(ptr: *const u16, max_units: usize) -> String {
+    let mut out = Vec::new();
+    for i in 0..max_units {
+        let ch = unsafe { ptr::read_unaligned(ptr.add(i)) };
+        if ch == 0 {
+            break;
+        }
+        out.push(ch);
+    }
+    String::from_utf16_lossy(&out)
+}
+
+fn decode_ini_bytes(bytes: &[u8]) -> (String, bool) {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        (String::from_utf16_lossy(&units), true)
+    } else {
+        (String::from_utf8_lossy(bytes).into_owned(), false)
+    }
+}
+
+fn encode_ini_text(text: &str, utf16le: bool) -> Vec<u8> {
+    if utf16le {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+fn parse_section_header(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+}
+
+fn strip_matching_quotes(val: &str) -> &str {
+    let t = val.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn resolve_sandbox_ini_path(file_name: *const u16) -> Option<std::path::PathBuf> {
+    if !is_valid_ptr(file_name) {
+        return None;
+    }
+    let raw = unsafe { read_ini_wstr(file_name, MAX_PATH_SCAN_UNITS) };
+    if raw.is_empty() {
+        return None;
+    }
+    let (_, host_path) = super::default_os_ext()
+        .bgfx_wgpu
+        .resolve_sandbox_vfs_path(&raw)
+        .ok()?;
+    Some(host_path)
+}
+
+pub(super) unsafe fn write_ini_double_null_wstr(dst: *mut u16, cap: u32, items: &[String]) -> u32 {
+    if !is_valid_mut_ptr(dst) || cap == 0 {
+        return 0;
+    }
+    let cap_u = cap as usize;
+    if cap_u == 1 {
+        unsafe { ptr::write_unaligned(dst, 0) };
+        return 0;
+    }
+    let mut pos = 0usize;
+    let limit = cap_u - 1;
+    let mut truncated = false;
+    for item in items {
+        let enc: Vec<u16> = item.encode_utf16().collect();
+        if pos + enc.len() + 1 > limit {
+            let rem = limit.saturating_sub(pos + 1);
+            for (i, &u) in enc.iter().take(rem).enumerate() {
+                unsafe { ptr::write_unaligned(dst.add(pos + i), u) };
+            }
+            pos += rem;
+            unsafe { ptr::write_unaligned(dst.add(pos), 0) };
+            pos += 1;
+            truncated = true;
+            break;
+        }
+        for (i, &u) in enc.iter().enumerate() {
+            unsafe { ptr::write_unaligned(dst.add(pos + i), u) };
+        }
+        pos += enc.len();
+        unsafe { ptr::write_unaligned(dst.add(pos), 0) };
+        pos += 1;
+    }
+    unsafe { ptr::write_unaligned(dst.add(pos), 0) };
+    if truncated {
+        cap.saturating_sub(2)
+    } else {
+        pos as u32
+    }
+}
+
+pub(super) unsafe fn write_ini_single_wstr(dst: *mut u16, cap: u32, value: &str) -> u32 {
+    if !is_valid_mut_ptr(dst) || cap == 0 {
+        return 0;
+    }
+    let limit = (cap as usize) - 1;
+    let mut i = 0usize;
+    for ch in value.encode_utf16() {
+        if i >= limit {
+            break;
+        }
+        unsafe { ptr::write_unaligned(dst.add(i), ch) };
+        i += 1;
+    }
+    unsafe { ptr::write_unaligned(dst.add(i), 0) };
+    i as u32
+}
+
+pub(super) fn read_ini_profile_string_w(
+    app_name: *const u16,
+    key_name: *const u16,
+    file_name: *const u16,
+) -> Option<IniReadResult> {
+    let host_path = resolve_sandbox_ini_path(file_name)?;
+    let bytes = std::fs::read(&host_path).ok()?;
+    let (text, _) = decode_ini_bytes(&bytes);
+    if !is_valid_ptr(app_name) {
+        let mut sections = Vec::new();
+        for line in text.lines() {
+            if let Some(name) = parse_section_header(line) {
+                if !name.is_empty()
+                    && !sections
+                        .iter()
+                        .any(|s: &String| s.eq_ignore_ascii_case(name))
+                {
+                    sections.push(name.to_owned());
+                }
+            }
+        }
+        return Some(IniReadResult::List(sections));
+    }
+    let target_section = unsafe { read_ini_wstr(app_name, 1024) };
+    let target_key = is_valid_ptr(key_name).then(|| unsafe { read_ini_wstr(key_name, 1024) });
+    let mut in_section = false;
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = parse_section_header(trimmed) {
+            in_section = sec.eq_ignore_ascii_case(target_section.trim());
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k_trim = k.trim();
+        match target_key.as_deref() {
+            None => {
+                if !k_trim.is_empty()
+                    && !keys.iter().any(|e: &String| e.eq_ignore_ascii_case(k_trim))
+                {
+                    keys.push(k_trim.to_owned());
+                }
+            }
+            Some(wanted) => {
+                if k_trim.eq_ignore_ascii_case(wanted.trim()) {
+                    return Some(IniReadResult::Value(strip_matching_quotes(v).to_owned()));
+                }
+            }
+        }
+    }
+    if target_key.is_none() {
+        Some(IniReadResult::List(keys))
+    } else {
+        None
+    }
+}
+
+pub(super) enum IniReadResult {
+    Value(String),
+    List(Vec<String>),
+}
+
+fn update_ini_text(
+    existing: &str,
+    section: &str,
+    key: Option<&str>,
+    value: Option<&str>,
+) -> String {
+    let section_trim = section.trim();
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    // Locate the matching section span: [start_idx .. end_idx)
+    let mut sec_start: Option<usize> = None;
+    let mut sec_end: usize = lines.len();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(name) = parse_section_header(line) {
+            if sec_start.is_some() {
+                sec_end = idx;
+                break;
+            }
+            if name.eq_ignore_ascii_case(section_trim) {
+                sec_start = Some(idx);
+            }
+        }
+    }
+
+    match (key, value) {
+        (None, _) => {
+            if let Some(start) = sec_start {
+                lines.drain(start..sec_end);
+            }
+        }
+        (Some(raw_key), None) => {
+            let key_trim = raw_key.trim();
+            if let Some(start) = sec_start {
+                let mut pos = start + 1;
+                while pos < sec_end {
+                    let t = lines[pos].trim();
+                    if !t.starts_with(';') && !t.starts_with('#') {
+                        if let Some((k, _)) = t.split_once('=') {
+                            if k.trim().eq_ignore_ascii_case(key_trim) {
+                                lines.remove(pos);
+                                sec_end -= 1;
+                                continue;
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        (Some(raw_key), Some(val)) => {
+            let key_trim = raw_key.trim();
+            let formatted = format!("{key_trim}={val}");
+            if let Some(start) = sec_start {
+                let mut replaced = false;
+                for line in &mut lines[start + 1..sec_end] {
+                    let t = line.trim();
+                    if t.starts_with(';') || t.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case(key_trim) {
+                            *line = format!("{}={val}", k.trim());
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+                if !replaced {
+                    let mut insert_at = sec_end;
+                    while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
+                        insert_at -= 1;
+                    }
+                    lines.insert(insert_at, formatted);
+                }
+            } else {
+                if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section_trim}]"));
+                lines.push(formatted);
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        String::new()
+    } else {
+        let mut out = lines.join("\r\n");
+        out.push_str("\r\n");
+        out
+    }
+}
+
 b8_abi_fn!(pub hle_write_private_profile_string_w(
-    _app_name: *const u16,
-    _key_name: *const u16,
-    _string: *const u16,
-    _file_name: *const u16,
+    app_name: *const u16,
+    key_name: *const u16,
+    string_val: *const u16,
+    file_name: *const u16,
 ) -> i32 {
-    set_last_error(ERROR_ACCESS_DENIED);
-    0
+    if !is_valid_ptr(file_name) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !is_valid_ptr(app_name) {
+        if !is_valid_ptr(key_name) && !is_valid_ptr(string_val) {
+            set_last_error(ERROR_SUCCESS);
+            return 1;
+        }
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(host_path) = resolve_sandbox_ini_path(file_name) else {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
+    let section = unsafe { read_ini_wstr(app_name, 1024) };
+    let key = is_valid_ptr(key_name).then(|| unsafe { read_ini_wstr(key_name, 1024) });
+    let val = is_valid_ptr(string_val).then(|| unsafe { read_ini_wstr(string_val, 32_768) });
+
+    let (existing_text, utf16le) = match std::fs::read(&host_path) {
+        Ok(bytes) => decode_ini_bytes(&bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(_) => {
+            set_last_error(ERROR_ACCESS_DENIED);
+            return 0;
+        }
+    };
+    let updated = update_ini_text(&existing_text, &section, key.as_deref(), val.as_deref());
+    if let Some(parent) = host_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if std::fs::write(&host_path, encode_ini_text(&updated, utf16le)).is_err() {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    set_last_error(ERROR_SUCCESS);
+    1
 });
 
 b8_abi_fn!(pub hle_is_bad_read_ptr(lp: *const c_void, ucb: usize) -> i32 {
@@ -995,5 +1324,203 @@ mod tests {
                 "bad classify {dll}!{sym}"
             );
         }
+    }
+
+    #[test]
+    fn ini_profile_roundtrip_update_enumerate_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "al_w27_ini_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let vfs = std::sync::Arc::new(crate::vfs::VfsRouter::new(std::sync::Arc::new(
+            std::sync::atomic::AtomicU64::new(0x5000_0000),
+        )));
+        vfs.mount_root("C:\\", &dir).expect("mount C:");
+        super::super::default_os_ext().bgfx_wgpu.attach_vfs(vfs);
+
+        let w = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let ini_path = w("C:\\settings.ini");
+        let sec_win = w("Window");
+        let sec_win_lower = w("window");
+        let sec_aud = w("Audio");
+        let k_title = w("Title");
+        let k_width = w("Width");
+        let k_width_lower = w("width");
+        let k_vol = w("Volume");
+        let k_missing = w("Missing");
+        let v_title = w("AnotherLayer Wave27");
+        let v_width = w("1280");
+        let v_width2 = w("1920");
+        let v_vol = w("85");
+        let v_def = w("DEFAULT_OK");
+
+        unsafe {
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_win.as_ptr(),
+                    k_title.as_ptr(),
+                    v_title.as_ptr(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_win.as_ptr(),
+                    k_width.as_ptr(),
+                    v_width.as_ptr(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_aud.as_ptr(),
+                    k_vol.as_ptr(),
+                    v_vol.as_ptr(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+
+            // Update existing key in place
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_win_lower.as_ptr(),
+                    k_width_lower.as_ptr(),
+                    v_width2.as_ptr(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+
+            let mut buf = [0u16; 128];
+            let n = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_win.as_ptr(),
+                k_title.as_ptr(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n as usize]),
+                "AnotherLayer Wave27"
+            );
+
+            let n2 = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_win_lower.as_ptr(),
+                k_width_lower.as_ptr(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            assert_eq!(String::from_utf16_lossy(&buf[..n2 as usize]), "1920");
+
+            // Missing key falls back to default
+            let n3 = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_win.as_ptr(),
+                k_missing.as_ptr(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            assert_eq!(String::from_utf16_lossy(&buf[..n3 as usize]), "DEFAULT_OK");
+
+            // Enumerate sections
+            let n_sec = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                ptr::null(),
+                ptr::null(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            let joined_sec = String::from_utf16_lossy(&buf[..n_sec as usize]);
+            assert_eq!(joined_sec, "Window\0Audio\0");
+
+            // Enumerate keys inside Window
+            let n_keys = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_win.as_ptr(),
+                ptr::null(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            let joined_keys = String::from_utf16_lossy(&buf[..n_keys as usize]);
+            assert_eq!(joined_keys, "Title\0Width\0");
+
+            // Delete single key
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_win.as_ptr(),
+                    k_width.as_ptr(),
+                    ptr::null(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+            let n_del = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_win.as_ptr(),
+                k_width.as_ptr(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n_del as usize]),
+                "DEFAULT_OK"
+            );
+
+            // Delete entire section
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_aud.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ini_path.as_ptr()
+                ),
+                1
+            );
+            let n_sec_del = super::super::human_cpp_batch2::hle_get_private_profile_string_w(
+                sec_aud.as_ptr(),
+                k_vol.as_ptr(),
+                v_def.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                ini_path.as_ptr(),
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..n_sec_del as usize]),
+                "DEFAULT_OK"
+            );
+
+            // Reject traversal path outside sandbox
+            let bad_path = w("C:\\..\\escape.ini");
+            assert_eq!(
+                hle_write_private_profile_string_w(
+                    sec_win.as_ptr(),
+                    k_title.as_ptr(),
+                    v_title.as_ptr(),
+                    bad_path.as_ptr()
+                ),
+                0
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
