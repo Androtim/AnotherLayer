@@ -1128,6 +1128,40 @@ bw_abi_fn!(pub hle_crt_wrmdir(dirname: *const u16) -> i32 {
     }
 });
 
+bw_abi_fn!(pub hle_crt_rmdir(dirname: *const u8) -> i32 {
+    let st = &default_os_ext().bgfx_wgpu;
+    st.record_call(MSVCRT_DLL, "_rmdir", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(dirname) {
+        st.set_errno(EINVAL);
+        return -1;
+    }
+    let Some(raw) = (unsafe { super::read_cstr_bounded(dirname, 4096) }) else {
+        st.set_errno(EINVAL);
+        return -1;
+    };
+    let (mount_root, host_path) = match st.resolve_sandbox_vfs_path(&raw) {
+        Ok(paths) => paths,
+        Err(err) => {
+            st.set_errno(err);
+            return -1;
+        }
+    };
+    if host_path == mount_root {
+        st.set_errno(EACCES);
+        return -1;
+    }
+    match fs::remove_dir(&host_path) {
+        Ok(()) => {
+            st.set_errno(0);
+            0
+        }
+        Err(err) => {
+            st.set_errno(map_io_err_to_errno(&err));
+            -1
+        }
+    }
+});
+
 bw_abi_fn!(pub hle_crt_isprint(c: i32) -> i32 {
     i32::from((0x20..=0x7E).contains(&c))
 });
@@ -2283,6 +2317,7 @@ pub(super) fn lookup_export(dll: &str, sym: &str) -> Option<u64> {
         (MSVCRT_DLL | UCRTBASE_DLL, "_wmkdir") => hle_crt_wmkdir as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wremove") => hle_crt_wremove as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "_wrmdir") => hle_crt_wrmdir as *const () as usize,
+        (MSVCRT_DLL | UCRTBASE_DLL, "_rmdir") => hle_crt_rmdir as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "isprint") => hle_crt_isprint as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "isxdigit") => hle_crt_isxdigit as *const () as usize,
         (MSVCRT_DLL | UCRTBASE_DLL, "mbstowcs") => hle_crt_mbstowcs as *const () as usize,
@@ -2876,6 +2911,20 @@ mod tests {
             assert_eq!(f_wmkdir(unc_w.as_ptr()), -1);
             assert_eq!(st.last_errno(), EACCES);
             assert_eq!(f_wrmdir(root_w.as_ptr()), -1);
+            assert_eq!(st.last_errno(), EACCES);
+
+            // Narrow ANSI _rmdir round-trip and sandbox escape check
+            let f_rmdir: abi_fn!(fn(*const u8) -> i32) = std::mem::transmute(
+                lookup_win64_os_export("ucrtbase.dll", "_rmdir").unwrap() as usize,
+            );
+            assert_eq!(f_wmkdir(dir_w.as_ptr()), 0);
+            assert_eq!(f_rmdir(c"T:\\shaders".as_ptr().cast()), 0);
+            assert!(!tmp.join("shaders").exists());
+            assert_eq!(f_rmdir(c"T:\\shaders".as_ptr().cast()), -1);
+            assert_eq!(st.last_errno(), ENOENT);
+            assert_eq!(f_rmdir(c"T:\\".as_ptr().cast()), -1);
+            assert_eq!(st.last_errno(), EACCES);
+            assert_eq!(f_rmdir(c"T:\\..\\escape".as_ptr().cast()), -1);
             assert_eq!(st.last_errno(), EACCES);
         }
 

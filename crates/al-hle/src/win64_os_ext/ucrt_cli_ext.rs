@@ -3338,6 +3338,7 @@ mod tests {
 
     #[test]
     fn computer_name_volume_info_and_path_is_relative() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _g = TEST_LOCK.lock().unwrap();
         let mut needed = 0u32;
         assert_eq!(

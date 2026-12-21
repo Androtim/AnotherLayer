@@ -1653,6 +1653,7 @@ mod tests {
 
     #[test]
     fn kernel32_process_wait_dir_conpty_and_writefileex_semantics() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1849,6 +1850,7 @@ mod tests {
 
     #[test]
     fn advapi32_ntdll_wgl_user32_imm32_and_math_semantics() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

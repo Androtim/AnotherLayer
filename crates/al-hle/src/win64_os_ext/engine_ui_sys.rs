@@ -3014,10 +3014,10 @@ mod tests {
 
     #[test]
     fn monitor_info_enum_dpi_dwm_and_user32_window_helpers() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = entry315_ui_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mon_from_win: abi_fn!(fn(*mut c_void, u32) -> *mut c_void) = unsafe {
             std::mem::transmute(
                 lookup_win64_os_export("user32.dll", "MonitorFromWindow").unwrap() as usize,
@@ -3484,6 +3484,7 @@ mod tests {
 
     #[test]
     fn entry315_client_to_screen_cursor_clip_focus_clipboard_and_wgl_forwarding() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = entry315_ui_test_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

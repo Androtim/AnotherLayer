@@ -1348,6 +1348,7 @@ mod tests {
 
     #[test]
     fn entry507_is_window_enabled_respects_disabled_set() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let hwnd = 0xDEAD_BEEFu64 as *mut c_void;
         let st = &default_os_ext().sdl3_raylib_wgpu;
         st.set_window_disabled_for_test(hwnd as usize as u64, false);

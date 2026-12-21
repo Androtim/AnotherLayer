@@ -2630,6 +2630,7 @@ mod tests {
         }
 
         // Win64 ABI dispatch check
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2715,6 +2716,7 @@ mod tests {
             assert_eq!(query.dw_flags, TME_LEAVE);
         }
 
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3298,6 +3300,7 @@ mod tests {
 
     #[test]
     fn win64_abi_exports_roundtrip_all_remaining_batch6_groups() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

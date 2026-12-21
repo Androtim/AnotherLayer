@@ -1651,6 +1651,7 @@ mod tests {
 
     #[test]
     fn kernel32_rsrc_abi_lookup_load_lock_free_and_errors() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_RSRC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1895,6 +1896,7 @@ mod tests {
 
     #[test]
     fn enum_resource_names_w_visits_distinct_names_supports_reentrancy_and_early_stop() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_RSRC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

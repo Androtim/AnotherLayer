@@ -3276,6 +3276,7 @@ mod tests {
         st.note_window_visibility(child_id, true);
 
         // Win64 ABI dispatch check across ALL 19 exported symbols
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

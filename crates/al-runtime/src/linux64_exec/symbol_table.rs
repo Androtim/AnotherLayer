@@ -1858,6 +1858,9 @@ pub(super) fn hle_target_addr_for_symbol(canonical_dll: &str, sym_name: &str) ->
         ("msvcrt.dll" | "ucrtbase.dll", "strerror") => hle_crt_strerror as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "getenv") => hle_crt_getenv as *const () as usize,
         ("msvcrt.dll" | "ucrtbase.dll", "getenv_s") => hle_crt_getenv_s as *const () as usize,
+        ("msvcrt.dll" | "ucrtbase.dll", "_beginthread") => {
+            hle_crt_beginthread as *const () as usize
+        }
         ("msvcrt.dll" | "ucrtbase.dll", "_beginthreadex") => {
             hle_crt_beginthreadex as *const () as usize
         }
@@ -2706,6 +2709,7 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("msvcrt.dll", "_strtoui64"),
     ("msvcrt.dll", "_time64"),
     ("msvcrt.dll", "_unlock"),
+    ("msvcrt.dll", "_rmdir"),
     ("msvcrt.dll", "_wmkdir"),
     ("msvcrt.dll", "_wremove"),
     ("msvcrt.dll", "_wrmdir"),

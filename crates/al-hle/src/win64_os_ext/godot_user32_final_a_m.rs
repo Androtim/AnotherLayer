@@ -3715,6 +3715,7 @@ mod tests {
 
     #[test]
     fn win64_abi_dispatch_roundtrips_via_lookup_win64_os_export() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

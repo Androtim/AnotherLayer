@@ -1497,18 +1497,23 @@ mod tests {
     static XINPUT_ABI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct GlobalXInputGuard<'a> {
+        _os_ext_lock: MutexGuard<'static, ()>,
         _lock: MutexGuard<'a, ()>,
     }
 
     impl<'a> GlobalXInputGuard<'a> {
         fn acquire() -> Self {
+            let os_ext_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
             let lock = XINPUT_ABI_TEST_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ext = &default_os_ext().xinput_ext;
             ext.detach_runtime_hooks();
             ext.reset();
-            Self { _lock: lock }
+            Self {
+                _os_ext_lock: os_ext_lock,
+                _lock: lock,
+            }
         }
     }
 

@@ -21930,6 +21930,26 @@ unsafe extern "win64" fn hle_crt_getenv_s(
     0
 }
 
+unsafe extern "win64" fn hle_crt_beginthread(
+    start_address: *const c_void,
+    stack_size: u32,
+    arglist: *mut c_void,
+) -> isize {
+    let handle = hle_create_thread(
+        std::ptr::null_mut(),
+        stack_size as usize,
+        start_address,
+        arglist,
+        0,
+        std::ptr::null_mut(),
+    );
+    if handle.is_null() {
+        -1
+    } else {
+        handle as isize
+    }
+}
+
 unsafe extern "win64" fn hle_crt_beginthreadex(
     security: *mut c_void,
     stack_size: u32,

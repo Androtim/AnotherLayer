@@ -4013,11 +4013,13 @@ mod tests {
     }
 
     struct ScopedDefaultWinInetGuard<'a> {
+        _os_ext_lock: MutexGuard<'static, ()>,
         _lock: MutexGuard<'a, ()>,
     }
 
     impl<'a> ScopedDefaultWinInetGuard<'a> {
         fn acquire() -> Self {
+            let os_ext_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
             let lock = WININET_ABI_TEST_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4025,7 +4027,10 @@ mod tests {
             ext.detach_runtime_hooks();
             HOOK_LAST_ERROR.store(ERROR_SUCCESS, Ordering::SeqCst);
             ext.attach_last_error_setter(Some(test_last_error_hook));
-            Self { _lock: lock }
+            Self {
+                _os_ext_lock: os_ext_lock,
+                _lock: lock,
+            }
         }
     }
 

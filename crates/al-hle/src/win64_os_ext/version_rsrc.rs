@@ -1176,6 +1176,7 @@ mod tests {
 
     #[test]
     fn win64_os_ext_version_dll_abi_round_trip_on_synthetic_pe64() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_VFS_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

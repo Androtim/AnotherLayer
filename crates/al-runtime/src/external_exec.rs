@@ -1422,6 +1422,7 @@ pub fn is_linux_hle_supported_symbol(canonical_dll: &str, sym_name: &str) -> boo
                 | "_aligned_free"
                 | "_aligned_malloc"
                 | "_amsg_exit"
+                | "_beginthread"
                 | "_beginthreadex"
                 | "_c_exit"
                 | "_cexit"

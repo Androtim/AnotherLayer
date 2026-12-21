@@ -3983,6 +3983,7 @@ mod tests {
         assert_eq!(cb_a.last_error(), ERROR_CLIPBOARD_NOT_OPEN);
 
         // Win64 ABI round-trip via lookup_win64_os_export.
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4124,6 +4125,7 @@ mod tests {
         }
 
         // Verify ABI ShowCursor entrypoint restores counter cleanly.
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         let _guard = ABI_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
