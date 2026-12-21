@@ -1572,6 +1572,10 @@ impl EngineUiSysState {
             // SAFETY: For a non-null array, the caller provides a readable and writable UINT.
             unsafe { count.read_unaligned() as usize }
         });
+        if capacity == Some(0) {
+            self.set_last_error(ERROR_INVALID_PARAMETER);
+            return u32::MAX;
+        }
         let (required, snapshot) = {
             let registrations = self
                 .raw_input_devices
@@ -1590,6 +1594,11 @@ impl EngineUiSysState {
         let Some(snapshot) = snapshot else {
             // SAFETY: Both size queries and short-buffer calls provide a writable UINT.
             unsafe { count.write_unaligned(required) };
+            if devices.is_null() {
+                // Unlike Microsoft Learn, native Windows 11 returns 0 and preserves LastError.
+                // https://github.com/Androtim/AnotherLayer/pull/91#issuecomment-7914392818
+                return 0;
+            }
             self.set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return u32::MAX;
         };
@@ -1601,13 +1610,11 @@ impl EngineUiSysState {
             self.set_last_error(ERROR_INVALID_PARAMETER);
             return u32::MAX;
         }
-        // SAFETY: The caller provides enough mapped space for the entries and a writable UINT.
+        // SAFETY: The caller provides enough mapped space for the entries.
         // Copy as bytes so the array only needs the DWORD alignment required by Win32.
         unsafe {
             std::ptr::copy_nonoverlapping(snapshot.as_ptr().cast::<u8>(), devices.cast(), bytes);
-            count.write_unaligned(required);
         }
-        self.set_last_error(0);
         required
     }
 

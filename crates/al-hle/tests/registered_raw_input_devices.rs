@@ -96,8 +96,11 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
         assert_eq!(devices as usize % 8, 4);
         let mut count = capacity;
         let written = expected.len() as u32;
-        assert_eq!(query(devices, &mut count, ENTRY_BYTES as u32), (written, 0));
-        assert_eq!(count, written);
+        assert_eq!(
+            query(devices, &mut count, ENTRY_BYTES as u32),
+            (written, ERROR_SENTINEL)
+        );
+        assert_eq!(count, capacity);
         let end = GUARD_BYTES + expected.len() * ENTRY_BYTES;
         let records = output.0[GUARD_BYTES..end].chunks_exact(ENTRY_BYTES);
         for entry in expected {
@@ -115,7 +118,7 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
         let mut count = input_count;
         assert_eq!(
             query(ptr::null_mut(), &mut count, ENTRY_BYTES as u32),
-            (u32::MAX, ERROR_INSUFFICIENT_BUFFER),
+            (0, ERROR_SENTINEL),
             "size query with {expected} registrations"
         );
         assert_eq!(count, expected);
@@ -132,13 +135,23 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
         assert_eq!(output.0, EMPTY_OUTPUT);
         count
     };
+    let assert_zero_capacity = |expected_callback_error| {
+        let mut output = GuardedOutput(EMPTY_OUTPUT);
+        let mut count = 0;
+        assert_eq!(
+            query(output.device_ptr(), &mut count, ENTRY_BYTES as u32),
+            (u32::MAX, expected_callback_error)
+        );
+        assert_eq!(count, 0);
+        assert_eq!(output.0, EMPTY_OUTPUT);
+    };
 
     let mouse = device(2, 0, 0);
     let keyboard = device(6, RIDEV_INPUTSINK, KEYBOARD_HWND);
     assert_eq!(register(&[mouse, keyboard]), (1, 0));
     assert_size_query(1234, 2);
     assert_read(2, &[mouse, keyboard]);
-    assert_short_buffer(0);
+    assert_zero_capacity(ERROR_INVALID_PARAMETER);
     let required = assert_short_buffer(1);
     assert_read(required, &[mouse, keyboard]);
 
@@ -159,6 +172,11 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
     let invalid = (u32::MAX, ERROR_INVALID_PARAMETER);
     assert_eq!(
         query(output.device_ptr(), &mut count, (ENTRY_BYTES - 1) as u32),
+        invalid
+    );
+    assert_eq!(count, 3);
+    assert_eq!(
+        query(ptr::null_mut(), &mut count, (ENTRY_BYTES - 1) as u32),
         invalid
     );
     assert_eq!(count, 3);
@@ -221,6 +239,7 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
     assert_eq!(available, 2);
     assert_size_query(1234, 0);
     assert_read(3, &[]);
+    assert_zero_capacity(ERROR_INVALID_PARAMETER);
 
     let hwnd = windows
         .create_window_ex(true, Default::default(), &recorder)
@@ -240,16 +259,8 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
 
     assert_eq!(register(&[live_keyboard]), (1, 0));
     ui.detach_runtime_hooks();
-    let mut detached_count = 1;
-    let mut detached_output = GuardedOutput(EMPTY_OUTPUT);
-    assert_eq!(
-        query(
-            detached_output.device_ptr(),
-            &mut detached_count,
-            ENTRY_BYTES as u32,
-        ),
-        (0, ERROR_SENTINEL)
-    );
-    assert_eq!(detached_count, 0);
-    assert_eq!(detached_output.0, EMPTY_OUTPUT);
+    assert_zero_capacity(ERROR_SENTINEL);
+    assert_eq!(ui.last_error(), ERROR_INVALID_PARAMETER);
+    assert_read(1, &[]);
+    assert_eq!(ui.last_error(), ERROR_INVALID_PARAMETER);
 }
