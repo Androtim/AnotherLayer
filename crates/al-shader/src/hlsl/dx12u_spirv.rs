@@ -226,6 +226,7 @@ const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_COMPOSITE_INSERT: u16 = 82;
+const OP_TRANSPOSE: u16 = 84;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -393,6 +394,7 @@ const GLSL_EXP2: u32 = 29;
 const GLSL_LOG2: u32 = 30;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
+const GLSL_DETERMINANT: u32 = 33;
 const GLSL_F_MIN: u32 = 37;
 const GLSL_U_MIN: u32 = 38;
 const GLSL_S_MIN: u32 = 39;
@@ -5186,6 +5188,94 @@ impl<'a> Compiler<'a> {
         if &v.ty == target {
             return Ok(v);
         }
+        match (&v.ty, target) {
+            (
+                Ty::Mat {
+                    elem: es,
+                    rows: er,
+                    cols: ec,
+                    ..
+                },
+                Ty::Mat {
+                    elem: ts,
+                    rows: tr,
+                    cols: tc,
+                    ..
+                },
+            ) if *er >= *tr && *ec >= *tc => {
+                let (es, er, ts, tr, tc) = (*es, *er, *ts, *tr, *tc);
+                let src_col_spv = self.spv_type(&Ty::Vec(es, er), false)?;
+                let dst_col_spv = self.spv_type(&Ty::Vec(ts, tr), false)?;
+                let src_elem_spv = self.scalar_spv(es);
+                let dst_spv = self.spv_type(target, false)?;
+                let mut col_ids = Vec::with_capacity(usize::from(tc));
+                for c in 0..tc {
+                    let src_col = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[src_col_spv, src_col, v.id, u32::from(c)],
+                    );
+                    let mut row_ids = Vec::with_capacity(usize::from(tr));
+                    for r in 0..tr {
+                        let se = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[src_elem_spv, se, src_col, u32::from(r)],
+                        );
+                        let cv = self.coerce_scalar(
+                            Val {
+                                id: se,
+                                ty: Ty::Scalar(es),
+                            },
+                            ts,
+                        )?;
+                        row_ids.push(cv.id);
+                    }
+                    let dst_col = self.spv.alloc();
+                    let mut col_ops = vec![dst_col_spv, dst_col];
+                    col_ops.extend_from_slice(&row_ids);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &col_ops);
+                    col_ids.push(dst_col);
+                }
+                let mat_id = self.spv.alloc();
+                let mut mat_ops = vec![dst_spv, mat_id];
+                mat_ops.extend_from_slice(&col_ids);
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &mat_ops);
+                return Ok(Val {
+                    id: mat_id,
+                    ty: target.clone(),
+                });
+            }
+            (
+                Ty::Scalar(_),
+                Ty::Mat {
+                    elem: ts,
+                    rows: tr,
+                    cols: tc,
+                    ..
+                },
+            ) => {
+                let (ts, tr, tc) = (*ts, *tr, *tc);
+                let sc = self.coerce_scalar(v, ts)?;
+                let col_spv = self.spv_type(&Ty::Vec(ts, tr), false)?;
+                let dst_spv = self.spv_type(target, false)?;
+                let col_id = self.spv.alloc();
+                let mut col_ops = vec![col_spv, col_id];
+                col_ops.extend(std::iter::repeat(sc.id).take(usize::from(tr)));
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &col_ops);
+                let mat_id = self.spv.alloc();
+                let mut mat_ops = vec![dst_spv, mat_id];
+                mat_ops.extend(std::iter::repeat(col_id).take(usize::from(tc)));
+                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &mat_ops);
+                return Ok(Val {
+                    id: mat_id,
+                    ty: target.clone(),
+                });
+            }
+            _ => {}
+        }
         match (vec_elem_ty(&v.ty), vec_elem_ty(target)) {
             (Some((ss, sn)), Some((ts, tn))) => {
                 let same_width = if sn == tn {
@@ -6344,15 +6434,35 @@ impl<'a> Compiler<'a> {
                 let spv_ty = self.spv_type(target_ty, false)?;
                 let mut field_ids = Vec::with_capacity(fields.len());
                 let mut ei = 0usize;
+                let mut needs_flat = false;
                 for f in &fields {
                     if let Some(expr) = elems.get(ei) {
                         ei += 1;
-                        let fv = self.emit_init_expr(&f.ty, expr)?;
-                        field_ids.push(fv.id);
+                        if matches!(f.ty, Ty::Struct(_) | Ty::Array(_, _))
+                            && !matches!(expr.kind, ExprKind::InitList(_))
+                        {
+                            let fv = self.emit_expr(expr)?;
+                            if fv.ty != f.ty {
+                                needs_flat = true;
+                                break;
+                            }
+                            field_ids.push(fv.id);
+                        } else {
+                            let fv = self.emit_init_expr(&f.ty, expr)?;
+                            field_ids.push(fv.id);
+                        }
                     } else {
                         let ft = self.spv_type(&f.ty, false)?;
                         field_ids.push(self.spv.const_null(ft));
                     }
+                }
+                if needs_flat {
+                    let mut scalars = Vec::new();
+                    for expr in elems {
+                        self.collect_flat_init_vals(expr, &mut scalars)?;
+                    }
+                    let mut cursor = 0usize;
+                    return self.construct_from_flat_scalars(target_ty, &scalars, &mut cursor);
                 }
                 let id = self.spv.alloc();
                 let mut ops = vec![spv_ty, id];
@@ -6378,13 +6488,33 @@ impl<'a> Compiler<'a> {
                 }
                 let spv_ty = self.spv_type(target_ty, false)?;
                 let mut ids = Vec::with_capacity(*n);
+                let mut needs_flat = false;
                 for i in 0..*n {
                     if let Some(expr) = elems.get(i) {
-                        ids.push(self.emit_init_expr(elem_ty, expr)?.id);
+                        if matches!(elem_ty.as_ref(), Ty::Struct(_) | Ty::Array(_, _))
+                            && !matches!(expr.kind, ExprKind::InitList(_))
+                        {
+                            let ev = self.emit_expr(expr)?;
+                            if ev.ty != *elem_ty.as_ref() {
+                                needs_flat = true;
+                                break;
+                            }
+                            ids.push(ev.id);
+                        } else {
+                            ids.push(self.emit_init_expr(elem_ty, expr)?.id);
+                        }
                     } else {
                         let et = self.spv_type(elem_ty, false)?;
                         ids.push(self.spv.const_null(et));
                     }
+                }
+                if needs_flat {
+                    let mut scalars = Vec::new();
+                    for expr in elems {
+                        self.collect_flat_init_vals(expr, &mut scalars)?;
+                    }
+                    let mut cursor = 0usize;
+                    return self.construct_from_flat_scalars(target_ty, &scalars, &mut cursor);
                 }
                 let id = self.spv.alloc();
                 let mut ops = vec![spv_ty, id];
@@ -7963,6 +8093,9 @@ impl<'a> Compiler<'a> {
                 e.span,
             ),
             ExprKind::Cast(ty, inner) => {
+                if matches!(inner.kind, ExprKind::InitList(_)) {
+                    return self.emit_init_expr(ty, inner);
+                }
                 if matches!(
                     &inner.kind,
                     ExprKind::IntLit(0)
@@ -8373,15 +8506,59 @@ impl<'a> Compiler<'a> {
                 );
                 return Ok(Val { id, ty: out_ty });
             }
-            if let (Ty::Mat { .. }, Ty::Mat { .. }) = (&l.ty, &r.ty) {
-                let out_spv = self.spv_type(&l.ty, false)?;
+            if let (
+                Ty::Mat {
+                    elem: s1,
+                    rows: r1,
+                    cols: c1,
+                    ..
+                },
+                Ty::Mat {
+                    elem: s2,
+                    rows: r2,
+                    cols: c2,
+                    ..
+                },
+            ) = (&l.ty, &r.ty)
+            {
+                let (s1, r1, c1, s2, r2, c2) = (*s1, *r1, *c1, *s2, *r2, *c2);
+                if c1 != r2 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        format!("incompatible matrix multiply dimensions: {r1}x{c1} * {r2}x{c2}"),
+                    ));
+                }
+                let out_elem = common_scalar(s1, s2);
+                let l_ty = Ty::Mat {
+                    elem: out_elem,
+                    rows: r1,
+                    cols: c1,
+                    row_major: false,
+                };
+                let r_ty = Ty::Mat {
+                    elem: out_elem,
+                    rows: r2,
+                    cols: c2,
+                    row_major: false,
+                };
+                let out_ty = Ty::Mat {
+                    elem: out_elem,
+                    rows: r1,
+                    cols: c2,
+                    row_major: false,
+                };
+                let lc = self.coerce_val(l, &l_ty, span)?;
+                let rc = self.coerce_val(r, &r_ty, span)?;
+                let out_spv = self.spv_type(&out_ty, false)?;
                 let id = self.spv.alloc();
                 push_inst(
                     &mut self.fn_body,
                     OP_MATRIX_TIMES_MATRIX,
-                    &[out_spv, id, l.id, r.id],
+                    &[out_spv, id, lc.id, rc.id],
                 );
-                return Ok(Val { id, ty: l.ty });
+                return Ok(Val { id, ty: out_ty });
             }
             if let (Ty::Mat { elem, .. }, Ty::Scalar(_)) = (&l.ty, &r.ty) {
                 let rv = self.coerce_val(r, &Ty::Scalar(*elem), span)?;
@@ -8393,6 +8570,17 @@ impl<'a> Compiler<'a> {
                     &[out_spv, id, l.id, rv.id],
                 );
                 return Ok(Val { id, ty: l.ty });
+            }
+            if let (Ty::Scalar(_), Ty::Mat { elem, .. }) = (&l.ty, &r.ty) {
+                let lv = self.coerce_val(l, &Ty::Scalar(*elem), span)?;
+                let out_spv = self.spv_type(&r.ty, false)?;
+                let id = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_MATRIX_TIMES_SCALAR,
+                    &[out_spv, id, r.id, lv.id],
+                );
+                return Ok(Val { id, ty: r.ty });
             }
             if let (Ty::Vec(es, _), Ty::Scalar(_)) = (&l.ty, &r.ty) {
                 if *es == ScalarTy::Float {
@@ -8420,6 +8608,130 @@ impl<'a> Compiler<'a> {
                     return Ok(Val { id, ty: r.ty });
                 }
             }
+        }
+
+        // Component-wise matrix arithmetic (Add, Sub, Div, Rem) preserving Ty::Mat.
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div | BinaryOp::Rem
+        ) && (matches!(l.ty, Ty::Mat { .. }) || matches!(r.ty, Ty::Mat { .. }))
+        {
+            let (out_elem, rows, cols) = match (&l.ty, &r.ty) {
+                (
+                    Ty::Mat {
+                        elem: s1,
+                        rows: r1,
+                        cols: c1,
+                        ..
+                    },
+                    Ty::Mat {
+                        elem: s2,
+                        rows: r2,
+                        cols: c2,
+                        ..
+                    },
+                ) if r1 == r2 && c1 == c2 => (common_scalar(*s1, *s2), *r1, *c1),
+                (
+                    Ty::Mat {
+                        elem: s1,
+                        rows,
+                        cols,
+                        ..
+                    },
+                    Ty::Scalar(s2),
+                )
+                | (
+                    Ty::Scalar(s2),
+                    Ty::Mat {
+                        elem: s1,
+                        rows,
+                        cols,
+                        ..
+                    },
+                ) => (common_scalar(*s1, *s2), *rows, *cols),
+                _ => {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        "incompatible matrix operand dimensions",
+                    ));
+                }
+            };
+            let mat_ty = Ty::Mat {
+                elem: out_elem,
+                rows,
+                cols,
+                row_major: false,
+            };
+            let lv = self.coerce_val(l, &mat_ty, span)?;
+            let rv = self.coerce_val(r, &mat_ty, span)?;
+            let col_ty = Ty::Vec(out_elem, rows);
+            let col_spv = self.spv_type(&col_ty, false)?;
+            let mat_spv = self.spv_type(&mat_ty, false)?;
+            let is_fp = matches!(
+                out_elem,
+                ScalarTy::Float16 | ScalarTy::Float | ScalarTy::Double
+            );
+            let is_signed = out_elem == ScalarTy::Int || out_elem == ScalarTy::Int16;
+            let opc = match op {
+                BinaryOp::Add => {
+                    if is_fp {
+                        OP_F_ADD
+                    } else {
+                        OP_I_ADD
+                    }
+                }
+                BinaryOp::Sub => {
+                    if is_fp {
+                        OP_F_SUB
+                    } else {
+                        OP_I_SUB
+                    }
+                }
+                BinaryOp::Div => {
+                    if is_fp {
+                        OP_F_DIV
+                    } else if is_signed {
+                        OP_S_DIV
+                    } else {
+                        OP_U_DIV
+                    }
+                }
+                BinaryOp::Rem => {
+                    if is_fp {
+                        OP_F_MOD
+                    } else if is_signed {
+                        OP_S_MOD
+                    } else {
+                        OP_U_MOD
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let mut col_ids = Vec::with_capacity(usize::from(cols));
+            for c in 0..u32::from(cols) {
+                let lc = self.spv.alloc();
+                let rc = self.spv.alloc();
+                let dc = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[col_spv, lc, lv.id, c],
+                );
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_EXTRACT,
+                    &[col_spv, rc, rv.id, c],
+                );
+                push_inst(&mut self.fn_body, opc, &[col_spv, dc, lc, rc]);
+                col_ids.push(dc);
+            }
+            let id = self.spv.alloc();
+            let mut ops = vec![mat_spv, id];
+            ops.extend_from_slice(&col_ids);
+            push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+            return Ok(Val { id, ty: mat_ty });
         }
 
         let (ls, ln) = vec_elem_ty(&l.ty).unwrap_or((ScalarTy::Float, 1));
@@ -11548,6 +11860,130 @@ impl<'a> Compiler<'a> {
                 let a = self.emit_expr(&args[0])?;
                 let b = self.emit_expr(&args[1])?;
                 self.emit_binary(BinaryOp::Mul, a, b, span)
+            }
+            "transpose" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "transpose expects 1 argument",
+                    ));
+                }
+                let m = self.emit_expr(&args[0])?;
+                match m.ty {
+                    Ty::Mat {
+                        elem, rows, cols, ..
+                    } => {
+                        let out_ty = Ty::Mat {
+                            elem,
+                            rows: cols,
+                            cols: rows,
+                            row_major: false,
+                        };
+                        let out_spv = self.spv_type(&out_ty, false)?;
+                        if matches!(elem, ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double) {
+                            let id = self.spv.alloc();
+                            push_inst(&mut self.fn_body, OP_TRANSPOSE, &[out_spv, id, m.id]);
+                            Ok(Val { id, ty: out_ty })
+                        } else {
+                            // Build transposed integer/bool matrix explicitly from extracted entries.
+                            let src_col_spv = self.spv_type(&Ty::Vec(elem, rows), false)?;
+                            let dst_col_spv = self.spv_type(&Ty::Vec(elem, cols), false)?;
+                            let elem_spv = self.scalar_spv(elem);
+                            let mut entries =
+                                vec![vec![0u32; usize::from(rows)]; usize::from(cols)];
+                            for (c, col_entries) in entries.iter_mut().enumerate() {
+                                let col_id = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_COMPOSITE_EXTRACT,
+                                    &[src_col_spv, col_id, m.id, c as u32],
+                                );
+                                for (r, slot) in col_entries.iter_mut().enumerate() {
+                                    let e_id = self.spv.alloc();
+                                    push_inst(
+                                        &mut self.fn_body,
+                                        OP_COMPOSITE_EXTRACT,
+                                        &[elem_spv, e_id, col_id, r as u32],
+                                    );
+                                    *slot = e_id;
+                                }
+                            }
+                            let mut out_cols = Vec::with_capacity(usize::from(rows));
+                            for r in 0..usize::from(rows) {
+                                let col_id = self.spv.alloc();
+                                let mut col_ops = vec![dst_col_spv, col_id];
+                                for col_entries in &entries {
+                                    col_ops.push(col_entries[r]);
+                                }
+                                push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &col_ops);
+                                out_cols.push(col_id);
+                            }
+                            let mat_id = self.spv.alloc();
+                            let mut mat_ops = vec![out_spv, mat_id];
+                            mat_ops.extend_from_slice(&out_cols);
+                            push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &mat_ops);
+                            Ok(Val {
+                                id: mat_id,
+                                ty: out_ty,
+                            })
+                        }
+                    }
+                    _ => Ok(m),
+                }
+            }
+            "determinant" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "determinant expects 1 argument",
+                    ));
+                }
+                let m = self.emit_expr(&args[0])?;
+                match m.ty {
+                    Ty::Scalar(_) => self.coerce_val(m, &Ty::Scalar(ScalarTy::Float), span),
+                    Ty::Mat {
+                        elem, rows, cols, ..
+                    } if rows == cols => {
+                        let det_elem = if matches!(
+                            elem,
+                            ScalarTy::Float | ScalarTy::Float16 | ScalarTy::Double
+                        ) {
+                            elem
+                        } else {
+                            ScalarTy::Float
+                        };
+                        let fm = if det_elem == elem {
+                            m
+                        } else {
+                            let fm_ty = Ty::Mat {
+                                elem: det_elem,
+                                rows,
+                                cols,
+                                row_major: false,
+                            };
+                            self.coerce_val(m, &fm_ty, span)?
+                        };
+                        let out_ty = Ty::Scalar(det_elem);
+                        let out_spv = self.scalar_spv(det_elem);
+                        let id = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_EXT_INST,
+                            &[out_spv, id, self.spv.ext_glsl, GLSL_DETERMINANT, fm.id],
+                        );
+                        self.coerce_val(Val { id, ty: out_ty }, &Ty::Scalar(ScalarTy::Float), span)
+                    }
+                    _ => Err(err(
+                        self.source_name,
+                        span,
+                        "X3017",
+                        "determinant expects square matrix",
+                    )),
+                }
             }
             _ => {
                 // User-defined helper function inlining.

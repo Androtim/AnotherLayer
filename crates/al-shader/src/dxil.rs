@@ -12287,12 +12287,14 @@ impl<'a> DxilSpirvCtx<'a> {
                     SpvEmitter::inst(&mut self.spv.body, OP_COMPOSITE_CONSTRUCT, &cb);
                     let dot_id = self.spv.alloc();
                     SpvEmitter::inst(&mut self.spv.body, OP_DOT, &[self.t_f32, dot_id, va, vb]);
+                    let spv_ty = self.ensure_llvm_ty_to_spv(ret_ty);
+                    let out = self.bitcast_to(spv_ty, dot_id, self.t_f32);
                     self.body_ops += 1;
                     self.val_map.insert(
                         rid,
                         DxilLoweredVal::Scalar {
-                            spv_id: dot_id,
-                            spv_ty: self.t_f32,
+                            spv_id: out,
+                            spv_ty,
                         },
                     );
                 }
@@ -12312,7 +12314,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let z = self.const_f32(0.0);
                             let o = self.const_f32(1.0);
-                            self.glsl_ext(self.t_f32, GLSL_N_CLAMP, &[x, z, o])
+                            let r = self.glsl_ext(self.t_f32, GLSL_N_CLAMP, &[x, z, o]);
+                            self.bitcast_to(spv_ty, r, self.t_f32)
                         }
                         DXOP_ISNAN => {
                             let (x, _) =
@@ -12522,14 +12525,14 @@ impl<'a> DxilSpirvCtx<'a> {
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let id = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_DPDX, &[self.t_f32, id, x]);
-                            id
+                            self.bitcast_to(spv_ty, id, self.t_f32)
                         }
                         DXOP_DERIV_COARSE_Y | DXOP_DERIV_FINE_Y => {
                             let (x, _) =
                                 self.resolve_val_scalar(arg0, func_values, Some(self.t_f32));
                             let id = self.spv.alloc();
                             SpvEmitter::inst(&mut self.spv.body, OP_DPDY, &[self.t_f32, id, x]);
-                            id
+                            self.bitcast_to(spv_ty, id, self.t_f32)
                         }
                         DXOP_LOG => {
                             // D3D11/12 log2(+/-0.0) returns -Inf (GLSL.std.450 Log2 is undefined for x <= 0).
@@ -12550,7 +12553,7 @@ impl<'a> DxilSpirvCtx<'a> {
                                 OP_SELECT,
                                 &[self.t_f32, sel, is_zero, neg_inf, raw],
                             );
-                            sel
+                            self.bitcast_to(spv_ty, sel, self.t_f32)
                         }
                         _ => {
                             let (x, _) =
@@ -12572,7 +12575,8 @@ impl<'a> DxilSpirvCtx<'a> {
                                 DXOP_ROUND_Z => GLSL_TRUNC,
                                 _ => GLSL_F_ABS,
                             };
-                            self.glsl_ext(self.t_f32, glsl, &[x])
+                            let r = self.glsl_ext(self.t_f32, glsl, &[x]);
+                            self.bitcast_to(spv_ty, r, self.t_f32)
                         }
                     };
                     self.body_ops += 1;
@@ -12599,7 +12603,8 @@ impl<'a> DxilSpirvCtx<'a> {
                             } else {
                                 GLSL_N_MIN
                             };
-                            self.glsl_ext(self.t_f32, g, &[x, y])
+                            let r = self.glsl_ext(self.t_f32, g, &[x, y]);
+                            self.bitcast_to(spv_ty, r, self.t_f32)
                         }
                         DXOP_IMAX | DXOP_IMIN => {
                             let (x, _) = self.resolve_val_scalar(a, func_values, Some(self.t_i32));
@@ -13031,12 +13036,27 @@ impl<'a> DxilSpirvCtx<'a> {
                                     Some(self.t_f32),
                                 );
                                 let out = self.spv.alloc();
-                                let (op_code, operand_bit) = if is_non_fragment {
-                                    (OP_IMAGE_SAMPLE_EXPLICIT_LOD, IMAGE_OPERAND_LOD)
+                                let (op_code, operand_bit, lod_val) = if is_non_fragment {
+                                    // SPIR-V forbids combining MinLod with explicit Lod; clamp via FMax.
+                                    let eff_lod = if let Some(cid) = args.get(11).copied() {
+                                        if !self.is_undef_val(cid, func_values) {
+                                            let (ml, _) = self.resolve_val_scalar(
+                                                cid,
+                                                func_values,
+                                                Some(self.t_f32),
+                                            );
+                                            self.glsl_ext(self.t_f32, GLSL_N_MAX, &[bias, ml])
+                                        } else {
+                                            bias
+                                        }
+                                    } else {
+                                        bias
+                                    };
+                                    (OP_IMAGE_SAMPLE_EXPLICIT_LOD, IMAGE_OPERAND_LOD, eff_lod)
                                 } else {
-                                    (OP_IMAGE_SAMPLE_IMPLICIT_LOD, IMAGE_OPERAND_BIAS)
+                                    (OP_IMAGE_SAMPLE_IMPLICIT_LOD, IMAGE_OPERAND_BIAS, bias)
                                 };
-                                let mut ops = vec![res_vec4_ty, out, si, uv, operand_bit, bias];
+                                let mut ops = vec![res_vec4_ty, out, si, uv, operand_bit, lod_val];
                                 if let Some(co) = const_off {
                                     ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
                                     ops.push(co);
@@ -13296,8 +13316,23 @@ impl<'a> DxilSpirvCtx<'a> {
                                 let out = self.spv.alloc();
                                 if is_non_fragment {
                                     let lz = self.const_f32(0.0);
+                                    // SPIR-V forbids combining MinLod with explicit Lod; clamp via FMax.
+                                    let eff_lod = if let Some(cid) = args.get(10).copied() {
+                                        if !self.is_undef_val(cid, func_values) {
+                                            let (ml, _) = self.resolve_val_scalar(
+                                                cid,
+                                                func_values,
+                                                Some(self.t_f32),
+                                            );
+                                            self.glsl_ext(self.t_f32, GLSL_N_MAX, &[lz, ml])
+                                        } else {
+                                            lz
+                                        }
+                                    } else {
+                                        lz
+                                    };
                                     let mut ops =
-                                        vec![res_vec4_ty, out, si, uv, IMAGE_OPERAND_LOD, lz];
+                                        vec![res_vec4_ty, out, si, uv, IMAGE_OPERAND_LOD, eff_lod];
                                     if let Some(co) = const_off {
                                         ops[4] |= IMAGE_OPERAND_CONST_OFFSET;
                                         ops.push(co);

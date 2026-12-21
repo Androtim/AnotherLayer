@@ -4243,6 +4243,29 @@ impl<'a> Lowerer<'a> {
         Ok(c)
     }
 
+    fn ty_init_scalar_count(&self, ty: &Ty) -> usize {
+        match ty {
+            Ty::Scalar(_) => 1,
+            Ty::Vec(_, n) => usize::from(*n),
+            Ty::Mat { rows, cols, .. } => usize::from(*rows) * usize::from(*cols),
+            Ty::Array(elem, len) => self.ty_init_scalar_count(elem).saturating_mul(*len),
+            Ty::Struct(sname) => self
+                .structs
+                .get(sname)
+                .map(|s| {
+                    s.fields
+                        .iter()
+                        .map(|f| {
+                            let base = self.ty_init_scalar_count(&f.ty);
+                            f.array_len.map_or(base, |n| base.saturating_mul(n))
+                        })
+                        .sum()
+                })
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     fn eval_init_from_cursor(
         &mut self,
         ty: &Ty,
@@ -4257,25 +4280,49 @@ impl<'a> Lowerer<'a> {
             if let Some(next_expr) = cursor.elems.get(cursor.idx) {
                 if let ExprKind::InitList(sub) = &next_expr.kind {
                     if !matches!(ty, Ty::Scalar(_)) {
-                        cursor.idx += 1;
-                        if sub.is_empty() {
-                            return Ok(self.make_zero_val(ty));
-                        }
-                        let mut sub_cursor = InitCursor {
-                            elems: sub,
-                            idx: 0,
-                            pending_lanes: Vec::new(),
-                            lane_pos: 0,
-                        };
-                        let res =
-                            self.eval_init_from_cursor(ty, &mut sub_cursor, false, next_expr.span);
-                        let mut freed = BTreeSet::new();
-                        for (r, _, _) in sub_cursor.pending_lanes {
-                            if freed.insert(r) {
-                                self.free_regs(&[r]);
+                        let unwrap_as_whole = match ty {
+                            Ty::Array(elem_ty, len)
+                                if !matches!(elem_ty.as_ref(), Ty::Scalar(_)) =>
+                            {
+                                if sub.iter().any(|e| matches!(e.kind, ExprKind::InitList(_)))
+                                    || *len <= 1
+                                {
+                                    true
+                                } else {
+                                    let next_is_init = cursor
+                                        .elems
+                                        .get(cursor.idx + 1)
+                                        .is_some_and(|e| matches!(e.kind, ExprKind::InitList(_)));
+                                    !next_is_init || sub.len() > self.ty_init_scalar_count(elem_ty)
+                                }
                             }
+                            _ => true,
+                        };
+                        if unwrap_as_whole {
+                            cursor.idx += 1;
+                            if sub.is_empty() {
+                                return Ok(self.make_zero_val(ty));
+                            }
+                            let mut sub_cursor = InitCursor {
+                                elems: sub,
+                                idx: 0,
+                                pending_lanes: Vec::new(),
+                                lane_pos: 0,
+                            };
+                            let res = self.eval_init_from_cursor(
+                                ty,
+                                &mut sub_cursor,
+                                false,
+                                next_expr.span,
+                            );
+                            let mut freed = BTreeSet::new();
+                            for (r, _, _) in sub_cursor.pending_lanes {
+                                if freed.insert(r) {
+                                    self.free_regs(&[r]);
+                                }
+                            }
+                            return res;
                         }
-                        return res;
                     }
                 }
             }
@@ -8253,6 +8300,7 @@ impl<'a> Lowerer<'a> {
                     | "ddx_coarse" | "ddy_coarse" | "ddx_fine" | "ddy_fine" | "fwidth" => {
                         args.first().and_then(|a| self.infer_expr_ty(a))
                     }
+                    "determinant" if args.len() == 1 => Some(Ty::Scalar(ScalarTy::Float)),
                     "transpose" if args.len() == 1 => match self.infer_expr_ty(&args[0])? {
                         Ty::Mat {
                             elem, rows, cols, ..

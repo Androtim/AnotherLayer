@@ -3176,6 +3176,15 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut const_ids: BTreeSet<u32> = BTreeSet::new();
     let mut raw_int_consts: Vec<(u32, u32, u64)> = Vec::new();
     let mut pending_access_chain_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
+    struct CompositeCheck {
+        op: u16,
+        res_ty: u32,
+        res_id: u32,
+        comp_id: u32,
+        insert_obj_id: Option<u32>,
+        indices: Vec<u32>,
+    }
+    let mut pending_composite_checks: Vec<CompositeCheck> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
@@ -3583,6 +3592,44 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
                 pending_access_chain_checks.push((op, ops[1], ops[2], ops[3..].to_vec()));
+            }
+            OP_COMPOSITE_EXTRACT => {
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeExtract requires at least 3 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_composite_checks.push(CompositeCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    comp_id: ops[2],
+                    insert_obj_id: None,
+                    indices: ops[3..].to_vec(),
+                });
+            }
+            OP_COMPOSITE_INSERT => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeInsert requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_composite_checks.push(CompositeCheck {
+                    op,
+                    res_ty: ops[0],
+                    res_id: ops[1],
+                    comp_id: ops[3],
+                    insert_obj_id: Some(ops[2]),
+                    indices: ops[4..].to_vec(),
+                });
             }
             OP_STORE => {
                 if ops.len() >= 2 {
@@ -5004,13 +5051,28 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         }
     }
     for (bf_op, off_id, cnt_id) in pending_bitfield_checks {
+        let op_name = match bf_op {
+            OP_BIT_FIELD_INSERT => "OpBitFieldInsert",
+            OP_BIT_FIELD_S_EXTRACT => "OpBitFieldSExtract",
+            OP_BIT_FIELD_U_EXTRACT => "OpBitFieldUExtract",
+            _ => "bitfield",
+        };
         for (label, op_id) in [("Offset", off_id), ("Count", cnt_id)] {
-            if let Some(&ty) = id_types.get(&op_id) {
-                if !int_types.contains_key(&ty) {
+            match id_types.get(&op_id) {
+                Some(&ty) if int_types.contains_key(&ty) => {}
+                Some(&ty) => {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "bitfield opcode {bf_op} {label} operand %{op_id} must have scalar integer type (got type %{ty})"
+                            "{op_name} {label} operand %{op_id} must have scalar integer type (got type %{ty})"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} {label} operand %{op_id} has unknown type (expected scalar integer)"
                         ),
                     ));
                 }
@@ -5276,6 +5338,115 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "{op_name} %{res_id} index[{idx_pos}] out of bounds: cannot index non-composite type %{cur_ty}"
                     ),
                 ));
+            }
+        }
+    }
+    for CompositeCheck {
+        op: comp_op,
+        res_ty,
+        res_id,
+        comp_id,
+        insert_obj_id,
+        indices,
+    } in pending_composite_checks
+    {
+        let op_name = if comp_op == OP_COMPOSITE_INSERT {
+            "OpCompositeInsert"
+        } else {
+            "OpCompositeExtract"
+        };
+        let Some(&comp_ty) = id_types.get(&comp_id) else {
+            continue;
+        };
+        let mut cur_ty = comp_ty;
+        for (idx_pos, &lit_idx) in indices.iter().enumerate() {
+            if let Some(members) = struct_member_types.get(&cur_ty) {
+                if lit_idx as usize >= members.len() {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] literal {lit_idx} out of bounds for OpTypeStruct %{cur_ty} ({} member(s))",
+                            members.len()
+                        ),
+                    ));
+                }
+                cur_ty = members[lit_idx as usize];
+            } else if let Some(&(elem_ty, comp_count)) = vec_types.get(&cur_ty) {
+                if lit_idx >= comp_count {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] literal {lit_idx} out of bounds for OpTypeVector %{cur_ty} ({comp_count} component(s))"
+                        ),
+                    ));
+                }
+                cur_ty = elem_ty;
+            } else if let Some(&(col_ty, col_count)) = matrix_types.get(&cur_ty) {
+                if lit_idx >= col_count {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "{op_name} %{res_id} index[{idx_pos}] literal {lit_idx} out of bounds for OpTypeMatrix %{cur_ty} ({col_count} column(s))"
+                        ),
+                    ));
+                }
+                cur_ty = col_ty;
+            } else if let Some(&len_const_id) = array_length_ids.get(&cur_ty) {
+                if let Some(&(arr_len, len_neg)) = int_const_vals.get(&len_const_id) {
+                    if !len_neg && u64::from(lit_idx) >= arr_len {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} %{res_id} index[{idx_pos}] literal {lit_idx} out of bounds for OpTypeArray %{cur_ty} ({arr_len} element(s))"
+                            ),
+                        ));
+                    }
+                }
+                if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                    cur_ty = elem_ty;
+                } else {
+                    break;
+                }
+            } else if let Some(&elem_ty) = array_elem_types.get(&cur_ty) {
+                cur_ty = elem_ty;
+            } else {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} index[{idx_pos}] out of bounds: cannot index non-composite type %{cur_ty}"
+                    ),
+                ));
+            }
+        }
+        if comp_op == OP_COMPOSITE_EXTRACT {
+            if cur_ty != res_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} result type mismatch: extracted type is %{cur_ty}, declared result type is %{res_ty}"
+                    ),
+                ));
+            }
+        } else {
+            if comp_ty != res_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "{op_name} %{res_id} result type mismatch: composite type is %{comp_ty}, declared result type is %{res_ty}"
+                    ),
+                ));
+            }
+            if let Some(obj_id) = insert_obj_id {
+                if let Some(&obj_ty) = id_types.get(&obj_id) {
+                    if obj_ty != cur_ty {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "{op_name} %{res_id} object type mismatch: element type at index path is %{cur_ty}, inserted object %{obj_id} has type %{obj_ty}"
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
