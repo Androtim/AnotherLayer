@@ -17,7 +17,7 @@ use crate::enhanced_barriers::{
 };
 use crate::vulkan::{
     VkBuffer, VkCommandBuffer, VkPipeline, VkPipelineLayout, VkPipelineLayoutCreateInfo,
-    VkPipelineShaderStageCreateInfo, VkShaderModule, VK_NULL_HANDLE,
+    VkPipelineShaderStageCreateInfo, VK_NULL_HANDLE,
     VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO_VAL,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL, VK_SUCCESS,
 };
@@ -27,14 +27,12 @@ use std::ptr;
 pub(super) struct DispatchCountPreclampPipe {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
-    pub shader: VkShaderModule,
     pub pipeline: VkPipeline,
 }
 
 pub(super) struct PredicatedCopyBufferPipe {
     pub set_layout: VkDescriptorSetLayout,
     pub pipe_layout: VkPipelineLayout,
-    pub shader: VkShaderModule,
     pub pipeline: VkPipeline,
 }
 
@@ -673,7 +671,6 @@ impl D3d12VkExecutor {
         };
         if res != VK_SUCCESS {
             unsafe {
-                (self.vk_dev.device_fns().destroy_shader_module)(dev, shader, ptr::null());
                 (self.vk_dev.device_fns().destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
             }
@@ -686,7 +683,6 @@ impl D3d12VkExecutor {
         self.dispatch_count_preclamp = Some(DispatchCountPreclampPipe {
             set_layout,
             pipe_layout,
-            shader,
             pipeline,
         });
         Ok((set_layout, pipe_layout, pipeline))
@@ -811,7 +807,6 @@ impl D3d12VkExecutor {
         };
         if res != VK_SUCCESS {
             unsafe {
-                (self.vk_dev.device_fns().destroy_shader_module)(dev, shader, ptr::null());
                 (self.vk_dev.device_fns().destroy_pipeline_layout)(dev, pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, set_layout, ptr::null());
             }
@@ -824,7 +819,6 @@ impl D3d12VkExecutor {
         self.predicated_copy_buffer = Some(PredicatedCopyBufferPipe {
             set_layout,
             pipe_layout,
-            shader,
             pipeline,
         });
         Ok((set_layout, pipe_layout, pipeline))

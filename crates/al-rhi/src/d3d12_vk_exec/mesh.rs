@@ -94,7 +94,7 @@ pub(super) const fn mesh_descriptor_stage_flags(has_task: bool, supports_task: b
 
 /// Validates hardware `VK_EXT_mesh_shader` capability and compiles Task/Mesh SPIR-V modules.
 pub(super) fn create_mesh_modules(
-    exec: &D3d12VkExecutor,
+    exec: &mut D3d12VkExecutor,
     spec: &D3d12ExecGraphicsPsoSpec,
     ms_spirv: &[u32],
     layout: &super::descriptors::CompiledPsoSetLayout,
@@ -126,21 +126,7 @@ pub(super) fn create_mesh_modules(
     } else {
         Cow::Borrowed(&remapped_ms[..])
     };
-    let ms_mod = match exec.create_shader_module(&final_ms) {
-        Ok(m) => m,
-        Err(err) => {
-            if let Some(am) = as_mod {
-                unsafe {
-                    (exec.vk_dev.device_fns().destroy_shader_module)(
-                        exec.vk_dev.vk_device(),
-                        am,
-                        ptr::null(),
-                    );
-                }
-            }
-            return Err(err);
-        }
-    };
+    let ms_mod = exec.create_shader_module(&final_ms)?;
     Ok((as_mod, ms_mod))
 }
 

@@ -82,7 +82,6 @@ pub(super) struct GfxPipelineKey {
 
 pub(super) struct CachedComputePipe {
     pub layout: CompiledPsoSetLayout,
-    pub shader: VkShaderModule,
     pub pipeline: VkPipeline,
 }
 
@@ -1313,8 +1312,49 @@ pub(super) fn build_vertex_input_descs(
     (bindings, attrs)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ShaderModuleCacheKey {
+    hash: u64,
+    hash_alt: u64,
+    byte_len: usize,
+}
+
+/// Computes a content-hash key (64-bit FNV-1a + secondary 64-bit mix + byte length) for a
+/// SPIR-V word stream so identical modules reuse a single `VkShaderModule` across PSOs.
+#[inline]
+#[must_use]
+pub(super) fn shader_module_cache_key(words: &[u32]) -> ShaderModuleCacheKey {
+    const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME_A: u64 = 0x0000_0100_0000_01b3;
+    const FNV_OFFSET_B: u64 = 0x9e37_79b9_7f4a_7c15;
+    const FNV_PRIME_B: u64 = 0x0000_0100_0000_01b3;
+    let mut h1 = FNV_OFFSET_A;
+    let mut h2 = FNV_OFFSET_B;
+    for &w in words {
+        for byte in w.to_le_bytes() {
+            h1 ^= u64::from(byte);
+            h1 = h1.wrapping_mul(FNV_PRIME_A);
+        }
+        h2 ^= u64::from(w).wrapping_add(0x517c_c1b7_2722_0a95);
+        h2 = h2.rotate_left(17).wrapping_mul(FNV_PRIME_B);
+    }
+    ShaderModuleCacheKey {
+        hash: h1,
+        hash_alt: h2,
+        byte_len: std::mem::size_of_val(words),
+    }
+}
+
 impl D3d12VkExecutor {
-    pub(super) fn create_shader_module(&self, words: &[u32]) -> Result<VkShaderModule, AlError> {
+    pub(super) fn create_shader_module(
+        &mut self,
+        words: &[u32],
+    ) -> Result<VkShaderModule, AlError> {
+        let key = shader_module_cache_key(words);
+        if let Some(&cached) = self.shader_module_cache.get(&key) {
+            self.shader_module_cache_hits += 1;
+            return Ok(cached);
+        }
         let legal = legalize_spirv_vector_bitfield_ops(words);
         let ci = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
@@ -1339,6 +1379,8 @@ impl D3d12VkExecutor {
                 "vkCreateShaderModule failed",
             ));
         }
+        self.shader_module_cache_misses += 1;
+        self.shader_module_cache.insert(key, sm);
         Ok(sm)
     }
 
@@ -1414,11 +1456,6 @@ impl D3d12VkExecutor {
         } != VK_SUCCESS
         {
             unsafe {
-                (self.vk_dev.device_fns().destroy_shader_module)(
-                    self.vk_dev.vk_device(),
-                    shader,
-                    ptr::null(),
-                );
                 (self.vk_dev.device_fns().destroy_pipeline_layout)(
                     self.vk_dev.vk_device(),
                     layout.pipe_layout,
@@ -1438,14 +1475,8 @@ impl D3d12VkExecutor {
         }
         self.pipelines_compiled_since_flush += 1;
         self.lock_cache_stats().pipelines_compiled += 1;
-        self.cmp_pipelines.insert(
-            spec.id,
-            CachedComputePipe {
-                layout,
-                shader,
-                pipeline,
-            },
-        );
+        self.cmp_pipelines
+            .insert(spec.id, CachedComputePipe { layout, pipeline });
         Ok(())
     }
 
@@ -1656,25 +1687,17 @@ impl D3d12VkExecutor {
                     }
                 }
             } else {
-                let mut created_mods: Vec<VkShaderModule> = Vec::with_capacity(4);
-                let cleanup_fail =
-                    |this: &Self, mods: Vec<VkShaderModule>, lay: &CompiledPsoSetLayout| unsafe {
-                        let dfns = this.vk_dev.device_fns();
-                        let dev = this.vk_dev.vk_device();
-                        for m in mods {
-                            (dfns.destroy_shader_module)(dev, m, ptr::null());
-                        }
-                        (dfns.destroy_pipeline_layout)(dev, lay.pipe_layout, ptr::null());
-                        (this.fns.destroy_descriptor_set_layout)(dev, lay.set_layout, ptr::null());
-                    };
+                let cleanup_fail = |this: &Self, lay: &CompiledPsoSetLayout| unsafe {
+                    let dfns = this.vk_dev.device_fns();
+                    let dev = this.vk_dev.vk_device();
+                    (dfns.destroy_pipeline_layout)(dev, lay.pipe_layout, ptr::null());
+                    (this.fns.destroy_descriptor_set_layout)(dev, lay.set_layout, ptr::null());
+                };
                 let vs_words = layout.remap_spirv(&spec.vs_spirv);
                 let vs = match self.create_shader_module(&vs_words) {
-                    Ok(m) => {
-                        created_mods.push(m);
-                        m
-                    }
+                    Ok(m) => m,
                     Err(err) => {
-                        cleanup_fail(self, created_mods, &layout);
+                        cleanup_fail(self, &layout);
                         return Err(err);
                     }
                 };
@@ -1682,12 +1705,9 @@ impl D3d12VkExecutor {
                     Some(words) => {
                         let hs_words = layout.remap_spirv(words);
                         match self.create_shader_module(&hs_words) {
-                            Ok(m) => {
-                                created_mods.push(m);
-                                Some(m)
-                            }
+                            Ok(m) => Some(m),
                             Err(err) => {
-                                cleanup_fail(self, created_mods, &layout);
+                                cleanup_fail(self, &layout);
                                 return Err(err);
                             }
                         }
@@ -1698,12 +1718,9 @@ impl D3d12VkExecutor {
                     Some(words) => {
                         let ds_words = layout.remap_spirv(words);
                         match self.create_shader_module(&ds_words) {
-                            Ok(m) => {
-                                created_mods.push(m);
-                                Some(m)
-                            }
+                            Ok(m) => Some(m),
                             Err(err) => {
-                                cleanup_fail(self, created_mods, &layout);
+                                cleanup_fail(self, &layout);
                                 return Err(err);
                             }
                         }
@@ -1714,12 +1731,9 @@ impl D3d12VkExecutor {
                     Some(words) => {
                         let gs_words = layout.remap_spirv(words);
                         match self.create_shader_module(&gs_words) {
-                            Ok(m) => {
-                                created_mods.push(m);
-                                Some(m)
-                            }
+                            Ok(m) => Some(m),
                             Err(err) => {
-                                cleanup_fail(self, created_mods, &layout);
+                                cleanup_fail(self, &layout);
                                 return Err(err);
                             }
                         }
@@ -1745,12 +1759,6 @@ impl D3d12VkExecutor {
                         unsafe {
                             let dfns = self.vk_dev.device_fns();
                             let dev = self.vk_dev.vk_device();
-                            for m in [vs_mod, hs_mod, ds_mod, gs_mod, as_mod, ms_mod]
-                                .into_iter()
-                                .flatten()
-                            {
-                                (dfns.destroy_shader_module)(dev, m, ptr::null());
-                            }
                             (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
                             (self.fns.destroy_descriptor_set_layout)(
                                 dev,

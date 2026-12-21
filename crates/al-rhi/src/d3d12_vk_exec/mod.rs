@@ -94,13 +94,16 @@ use memory::{
     SlabPool, SparseImageState, VkSlabBacking, COMMITTED_SLAB_BYTES,
     COMMITTED_SLAB_MAX_ALLOC_BYTES,
 };
-use pipelines::{CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey};
+use pipelines::{
+    CachedComputePipe, CachedGraphicsPsoData, ExecGfxPsoCompiler, GfxPipelineKey,
+    ShaderModuleCacheKey,
+};
 use submit::{DeferredQueueOp, PendingTimelineSubmit};
 use timestamps::GpuQueryHeapRes;
 
 use crate::pso_prewarm::{PipelineKey, PrewarmConfig, PsoPrewarmer, WarmupManifest};
 use crate::vulkan::{
-    VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore, VulkanDevice,
+    VkCommandPool, VkCommandPoolCreateInfo, VkPipeline, VkSemaphore, VkShaderModule, VulkanDevice,
     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, VK_NULL_HANDLE, VK_SUCCESS,
 };
 use crate::wsi_presenter::{
@@ -108,7 +111,7 @@ use crate::wsi_presenter::{
     LiveVkSwapchain, SwapchainPresentOutcome,
 };
 use al_core::{AlError, ErrorKind, FlightRecorder, SubsystemDomain, TelemetryValue};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -150,6 +153,9 @@ pub struct D3d12VkExecutor {
     gfx_pso_data: BTreeMap<u64, CachedGraphicsPsoData>,
     gfx_pipelines: BTreeMap<GfxPipelineKey, VkPipeline>,
     cmp_pipelines: BTreeMap<u64, CachedComputePipe>,
+    shader_module_cache: HashMap<ShaderModuleCacheKey, VkShaderModule>,
+    shader_module_cache_hits: u64,
+    shader_module_cache_misses: u64,
     dispatch_count_preclamp: Option<indirect::DispatchCountPreclampPipe>,
     predicated_copy_buffer: Option<indirect::PredicatedCopyBufferPipe>,
     inline_ubo_bufs: Vec<GpuBufferRes>,
@@ -328,6 +334,9 @@ impl D3d12VkExecutor {
             gfx_pso_data: BTreeMap::new(),
             gfx_pipelines: BTreeMap::new(),
             cmp_pipelines: BTreeMap::new(),
+            shader_module_cache: HashMap::new(),
+            shader_module_cache_hits: 0,
+            shader_module_cache_misses: 0,
             dispatch_count_preclamp: None,
             predicated_copy_buffer: None,
             inline_ubo_bufs: Vec::new(),
@@ -375,6 +384,18 @@ impl D3d12VkExecutor {
     #[must_use]
     pub fn cache_stats(&self) -> ExecCacheStats {
         *self.lock_cache_stats()
+    }
+
+    /// Returns the number of `VkShaderModule` content-hash cache hits across PSO creation calls.
+    #[must_use]
+    pub const fn shader_module_cache_hits(&self) -> u64 {
+        self.shader_module_cache_hits
+    }
+
+    /// Returns the number of `VkShaderModule` content-hash cache misses (driver module creations).
+    #[must_use]
+    pub const fn shader_module_cache_misses(&self) -> u64 {
+        self.shader_module_cache_misses
     }
 
     /// Returns cumulative barrier coalescing telemetry for submitted command lists.
@@ -828,15 +849,6 @@ impl D3d12VkExecutor {
         }
         if let Some(pso) = self.gfx_pso_data.remove(&pso_id) {
             unsafe {
-                for m in [
-                    pso.vs_mod, pso.hs_mod, pso.ds_mod, pso.gs_mod, pso.as_mod, pso.ms_mod,
-                    pso.ps_mod,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    (dfns.destroy_shader_module)(dev, m, ptr::null());
-                }
                 (dfns.destroy_pipeline_layout)(dev, pso.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, pso.layout.set_layout, ptr::null());
             }
@@ -1467,55 +1479,31 @@ impl Drop for D3d12VkExecutor {
                 (dfns.destroy_pipeline)(dev, p, ptr::null());
             }
             for pso in self.gfx_pso_data.values() {
-                if let Some(vs) = pso.vs_mod {
-                    (dfns.destroy_shader_module)(dev, vs, ptr::null());
-                }
-                if let Some(hs) = pso.hs_mod {
-                    (dfns.destroy_shader_module)(dev, hs, ptr::null());
-                }
-                if let Some(ds) = pso.ds_mod {
-                    (dfns.destroy_shader_module)(dev, ds, ptr::null());
-                }
-                if let Some(gs) = pso.gs_mod {
-                    (dfns.destroy_shader_module)(dev, gs, ptr::null());
-                }
-                if let Some(as_m) = pso.as_mod {
-                    (dfns.destroy_shader_module)(dev, as_m, ptr::null());
-                }
-                if let Some(ms_m) = pso.ms_mod {
-                    (dfns.destroy_shader_module)(dev, ms_m, ptr::null());
-                }
-                if let Some(ps) = pso.ps_mod {
-                    (dfns.destroy_shader_module)(dev, ps, ptr::null());
-                }
                 (dfns.destroy_pipeline_layout)(dev, pso.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, pso.layout.set_layout, ptr::null());
             }
             for cp in self.cmp_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, cp.pipeline, ptr::null());
-                (dfns.destroy_shader_module)(dev, cp.shader, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, cp.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, cp.layout.set_layout, ptr::null());
             }
             if let Some(pc) = self.dispatch_count_preclamp.take() {
                 (dfns.destroy_pipeline)(dev, pc.pipeline, ptr::null());
-                (dfns.destroy_shader_module)(dev, pc.shader, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, pc.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, pc.set_layout, ptr::null());
             }
             if let Some(cp) = self.predicated_copy_buffer.take() {
                 (dfns.destroy_pipeline)(dev, cp.pipeline, ptr::null());
-                (dfns.destroy_shader_module)(dev, cp.shader, ptr::null());
                 (dfns.destroy_pipeline_layout)(dev, cp.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, cp.set_layout, ptr::null());
             }
             for rp in self.rt_pipelines.values() {
                 (dfns.destroy_pipeline)(dev, rp.pipeline, ptr::null());
-                for &sm in &rp.shader_modules {
-                    (dfns.destroy_shader_module)(dev, sm, ptr::null());
-                }
                 (dfns.destroy_pipeline_layout)(dev, rp.layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, rp.layout.set_layout, ptr::null());
+            }
+            for (_, sm) in self.shader_module_cache.drain() {
+                (dfns.destroy_shader_module)(dev, sm, ptr::null());
             }
             if let Some(destroy_as) = self.rt_fns.destroy_as {
                 for as_res in self.accel_structs.values() {

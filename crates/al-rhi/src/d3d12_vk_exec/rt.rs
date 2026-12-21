@@ -26,14 +26,12 @@ use super::D3d12VkExecutor;
 use crate::vulkan::{
     device_proc, VkBuffer, VkBufferCreateInfo, VkCommandBuffer, VkDevice, VkDeviceMemory,
     VkDeviceSize, VkFlags, VkMemoryAllocateInfo, VkMemoryRequirements, VkPipeline,
-    VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkResult, VkShaderModule,
-    VkShaderModuleCreateInfo, VulkanDevice, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-    VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
-    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
-    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
-    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL, VK_SUCCESS,
+    VkPipelineLayout, VkPipelineShaderStageCreateInfo, VkResult, VulkanDevice,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_SHARING_MODE_EXCLUSIVE,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL, VK_SUCCESS,
 };
 use al_core::{AlError, ErrorKind};
 use std::collections::BTreeMap;
@@ -465,7 +463,6 @@ pub(super) struct GpuAccelStructRes {
 pub(super) struct CachedRtPipe {
     pub pipeline: VkPipeline,
     pub layout: CompiledPsoSetLayout,
-    pub shader_modules: Vec<VkShaderModule>,
     pub export_handles: BTreeMap<String, Vec<u8>>,
 }
 
@@ -1417,49 +1414,41 @@ impl D3d12VkExecutor {
         }
         layout.storage_image_kinds = Arc::new(storage_kinds);
 
-        let dfns = self.vk_dev.device_fns();
-        let dev = self.vk_dev.vk_device();
-        let mut shader_modules: Vec<VkShaderModule> = Vec::with_capacity(spec.shaders.len());
         let mut stage_entry_names: Vec<std::ffi::CString> = Vec::with_capacity(spec.shaders.len());
         let mut stages: Vec<VkPipelineShaderStageCreateInfo> =
             Vec::with_capacity(spec.shaders.len());
 
         for s in &spec.shaders {
             let remapped = layout.remap_spirv(&s.spirv);
-            let legal = super::pipelines::legalize_spirv_vector_bitfield_ops(&remapped);
             let entry_name = extract_spirv_entry_point_name(
-                legal.as_ref(),
+                &remapped,
                 Some(rt_stage_to_spv_exec_model(s.stage)),
             );
-            let sm_ci = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: legal.len() * 4,
-                p_code: legal.as_ptr(),
+            let sm = match self.create_shader_module(&remapped) {
+                Ok(m) => m,
+                Err(err) => {
+                    let dfns = self.vk_dev.device_fns();
+                    let dev = self.vk_dev.vk_device();
+                    unsafe {
+                        (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
+                        (self.fns.destroy_descriptor_set_layout)(
+                            dev,
+                            layout.set_layout,
+                            ptr::null(),
+                        );
+                    }
+                    return Err(AlError::new(
+                        ErrorKind::BackendFailure,
+                        "rhi::d3d12_vk_exec",
+                        format!(
+                            "vkCreateShaderModule(rt `{}`) failed: {}",
+                            s.export_name, err
+                        ),
+                    ));
+                }
             };
-            let mut sm: VkShaderModule = 0;
-            let sm_res = unsafe { (dfns.create_shader_module)(dev, &sm_ci, ptr::null(), &mut sm) };
-            if sm_res != VK_SUCCESS {
-                for m in shader_modules {
-                    unsafe { (dfns.destroy_shader_module)(dev, m, ptr::null()) };
-                }
-                unsafe {
-                    (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
-                    (self.fns.destroy_descriptor_set_layout)(dev, layout.set_layout, ptr::null());
-                }
-                return Err(AlError::new(
-                    ErrorKind::BackendFailure,
-                    "rhi::d3d12_vk_exec",
-                    format!(
-                        "vkCreateShaderModule(rt `{}`) failed: {sm_res}",
-                        s.export_name
-                    ),
-                ));
-            }
             let p_name = entry_name.as_ptr().cast();
             stage_entry_names.push(entry_name);
-            shader_modules.push(sm);
             stages.push(VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO_VAL,
                 p_next: ptr::null(),
@@ -1470,6 +1459,8 @@ impl D3d12VkExecutor {
                 p_specialization_info: ptr::null(),
             });
         }
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
         let _keep_entry_names = &stage_entry_names;
 
         let mut groups: Vec<VkRayTracingShaderGroupCreateInfoKHR> =
@@ -1519,9 +1510,6 @@ impl D3d12VkExecutor {
             )
         };
         if res != VK_SUCCESS {
-            for m in shader_modules {
-                unsafe { (dfns.destroy_shader_module)(dev, m, ptr::null()) };
-            }
             unsafe {
                 (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
                 (self.fns.destroy_descriptor_set_layout)(dev, layout.set_layout, ptr::null());
@@ -1553,11 +1541,8 @@ impl D3d12VkExecutor {
                 )
             };
             if h_res != VK_SUCCESS {
-                unsafe { (dfns.destroy_pipeline)(dev, pipe, ptr::null()) };
-                for m in shader_modules {
-                    unsafe { (dfns.destroy_shader_module)(dev, m, ptr::null()) };
-                }
                 unsafe {
+                    (dfns.destroy_pipeline)(dev, pipe, ptr::null());
                     (dfns.destroy_pipeline_layout)(dev, layout.pipe_layout, ptr::null());
                     (self.fns.destroy_descriptor_set_layout)(dev, layout.set_layout, ptr::null());
                 }
@@ -1580,7 +1565,6 @@ impl D3d12VkExecutor {
             CachedRtPipe {
                 pipeline: pipe,
                 layout,
-                shader_modules,
                 export_handles: export_handles.clone(),
             },
         );
