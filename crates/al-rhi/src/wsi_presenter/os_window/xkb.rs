@@ -15,7 +15,7 @@ mod profile_tests;
 use keyboard::KeyboardProfile;
 use profile::Projection;
 #[cfg(test)]
-pub(super) use profile_tests::{custom_keys, map_from_text};
+pub(super) use profile_tests::custom_keys;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
@@ -23,6 +23,47 @@ pub(super) enum Failure {
     Connection,
     Missing,
     Invalid,
+}
+
+#[cfg(any(test, feature = "xkb-test"))]
+fn map_from_text(text: &str, xcb: bool) -> Result<Map, Failure> {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "al-profile-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id(),
+    ));
+    let mut file = File::create_new(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+    file.write_all(&[0]).unwrap();
+    let size = (text.len() + 1) as u32;
+    if xcb {
+        Map::read_text(file, 1, size, true)
+    } else {
+        Map::read(file, 1, size)
+    }
+}
+
+#[cfg(any(test, feature = "xkb-test"))]
+#[track_caller]
+pub(super) fn test_map(source: &str, xcb: bool) -> Map {
+    let error = match map_from_text(source, xcb) {
+        Ok(map) => return map,
+        Err(error) => error,
+    };
+    let includes: Vec<_> = source
+        .split("include \"")
+        .skip(1)
+        .filter_map(|s| s.split_once('"').map(|(name, _)| name))
+        .collect();
+    if matches!(error, Failure::Invalid) && !includes.is_empty() {
+        panic!(
+            "Invalid XKB test keymap with includes {includes:?}. \
+             Check the keymap, installed XKB layout data and XKB_CONFIG_ROOT."
+        );
+    }
+    panic!("XKB test layout: {error:?}");
 }
 
 /// Each keyboard reports only the transition to fallback. A successful
@@ -237,11 +278,6 @@ impl Map {
     // Spec: https://wayland.freedesktop.org/docs/html/apa.html (wl_keyboard.keymap)
     pub(super) fn read(file: File, format: u32, size: u32) -> Result<Self, Failure> {
         Self::read_text(file, format, size, false)
-    }
-
-    #[cfg(test)]
-    pub(super) fn read_xcb(file: File, format: u32, size: u32) -> Result<Self, Failure> {
-        Self::read_text(file, format, size, true)
     }
 
     fn read_text(file: File, format: u32, size: u32, xcb: bool) -> Result<Self, Failure> {

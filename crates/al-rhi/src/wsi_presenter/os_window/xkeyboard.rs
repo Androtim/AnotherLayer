@@ -447,13 +447,9 @@ mod tests {
         {
             return;
         }
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+de+us:2\" }; };\0";
-        let path = std::env::temp_dir().join(format!("al-xkb-xcb-{}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+de+us:2" }; };"#;
         let mut x = Input {
-            map: Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap()),
+            map: Some(xkb::test_map(source, false)),
             ..Default::default()
         };
         x.event(&event(9, 0, 0));
@@ -465,12 +461,8 @@ mod tests {
         assert_eq!(x.held[&29].text, Some('y'));
         // Even a custom map that retains the US display label must not
         // masquerade as standard US when its letter positions contradict it.
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+us\" replace key <AD06> { [ oslash, Oslash ] }; }; };\0";
-        let path = std::env::temp_dir().join(format!("al-xkb-custom-{}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
-        x.map = Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap());
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+us" replace key <AD06> { [ oslash, Oslash ] }; }; };"#;
+        x.map = Some(xkb::test_map(source, false));
         x.event(&event(3, 29, 4));
         x.event(&event(2, 29, 5));
         assert_eq!(x.held[&29].text, Some('ø'));
@@ -514,7 +506,7 @@ mod tests {
     }
 
     fn snapshot_test_input(source: &str, depressed: u32, keys: &[u8]) -> Input {
-        let map = xkb::map_from_text(source, true).unwrap();
+        let map = xkb::test_map(source, true);
         assert!(map.profile().unwrap().altgr);
         let mut x = Input {
             map: Some(map),
@@ -868,13 +860,8 @@ mod tests {
         if !std::path::Path::new("/usr/share/X11/xkb/symbols/de").exists() {
             return None;
         }
-        let bytes=b"xkb_keymap { xkb_keycodes { include \"evdev\" }; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { include \"pc+de+us:2\" }; };\0";
-        let id = std::thread::current().id();
-        let path = std::env::temp_dir().join(format!("al-xkb-{}-{id:?}", std::process::id()));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, bytes).unwrap();
-        Some(xkb::Map::read(file, 1, bytes.len() as u32).unwrap())
+        let source = r#"xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; xkb_compatibility { include "complete" }; xkb_symbols { include "pc+de+us:2" }; };"#;
+        Some(xkb::test_map(source, false))
     }
 
     enum Device {

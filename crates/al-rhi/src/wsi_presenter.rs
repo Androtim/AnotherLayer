@@ -2015,6 +2015,10 @@ mod os_window {
             wl_on_kb_key(data, keyboard, 0, 1, 21, 0);
             wl_on_kb_key(data, keyboard, 0, 2, 21, 1);
         }
+        assert!(
+            state.keys.map.is_some(),
+            "Failed to load pc+de+us:2+fr:3. Check the XKB layout data and XKB_CONFIG_ROOT."
+        );
         let letters: Vec<_> = state
             .keys
             .pending

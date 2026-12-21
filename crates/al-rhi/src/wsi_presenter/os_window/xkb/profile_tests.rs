@@ -1,26 +1,7 @@
 use super::*;
-use std::io::Write;
-
-pub(in super::super) fn map_from_text(text: &str, xcb: bool) -> Result<Map, Failure> {
-    let path = std::env::temp_dir().join(format!(
-        "al-profile-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id(),
-    ));
-    let mut file = File::create_new(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
-    file.write_all(text.as_bytes()).unwrap();
-    file.write_all(&[0]).unwrap();
-    let size = (text.len() + 1) as u32;
-    if xcb {
-        Map::read_xcb(file, 1, size)
-    } else {
-        Map::read(file, 1, size)
-    }
-}
 
 pub(in super::super) fn custom_keys(xcb: bool, selector: &str, action: &str) -> Map {
-    map_from_text(&custom_source(xcb, selector, action), xcb).expect("custom keymap")
+    test_map(&custom_source(xcb, selector, action), xcb)
 }
 
 fn custom_source(xcb: bool, selector: &str, action: &str) -> String {
@@ -147,7 +128,7 @@ fn keyboard_xkb_right_alt_make_uses_selected_action() {
         r#"type="LETTERS", symbols[Group1]=[ISO_Level3_Shift, Alt_R],
            actions[Group1]=[SetMods(modifiers=Mod3), SetMods(modifiers=Mod1)]"#,
     );
-    let mut map = map_from_text(&source, false).unwrap();
+    let mut map = test_map(&source, false);
     let projection = map.profile().unwrap();
     assert!(projection.altgr);
     assert_eq!(
@@ -162,7 +143,7 @@ fn keyboard_xkb_right_alt_make_uses_selected_action() {
 
     // Drive right Alt, then Shift on a separate server state. Use its
     // observed mask so the held lookup cannot pass on a guessed Shift bit.
-    let reference = map_from_text(&source, false).unwrap();
+    let reference = test_map(&source, false);
     // SAFETY: The second map owns the state and library for these calls.
     let depressed = unsafe {
         let press: unsafe extern "C" fn(Ptr, u32, i32) -> u32 =
@@ -202,7 +183,7 @@ fn keyboard_xkb_right_alt_make_can_be_proven_in_only_one_order() {
             r#"type="LETTERS", symbols[Group1]=[ISO_Level3_Shift, Multi_key],
                actions[Group1]=[SetMods(modifiers=Mod3), SetMods(modifiers=Mod3)]"#,
         );
-    let mut map = map_from_text(&source, false).unwrap();
+    let mut map = test_map(&source, false);
     let projection = map.profile().unwrap();
     assert!(projection.altgr);
     assert_eq!(
@@ -220,7 +201,7 @@ fn keyboard_xkb_group_specific_selector_action_is_not_inherited() {
         r#"type="ONE", symbols[Group1]=[ISO_Level3_Shift],
            symbols[Group2]=[ISO_Level3_Shift], actions[Group2]=[SetMods(modifiers=Mod4)]"#,
     );
-    let mut map = map_from_text(&source, false).unwrap();
+    let mut map = test_map(&source, false);
     assert!(map.profile().unwrap().altgr);
     map.masks([0, 0, 0, 1]);
     let second = map.profile().unwrap();
@@ -249,7 +230,7 @@ fn keyboard_xkb_level_three_on_another_key_is_live_only() {
                 modifier_map Mod3 { <MENU> };
                 key <KPDL>"#,
         );
-    let mut map = map_from_text(&source, false).unwrap();
+    let mut map = test_map(&source, false);
     let projection = map.profile().unwrap();
     assert!(!projection.altgr);
     map.masks([1 << 3, 0, 0, 0]);
@@ -334,7 +315,7 @@ fn keyboard_xkb_virtual_key_collisions_and_num_lock() {
             "key <AD01>",
             "key <AE01> { type=\"LETTERS\", [q,Q] }; key <AD01>",
         );
-    let mut map = map_from_text(&source, false).unwrap();
+    let mut map = test_map(&source, false);
     let first = map.profile().unwrap();
     assert_eq!(first.virtual_key(2), Some(b'Q'.into()));
     assert_eq!(first.scan_for_virtual_key(b'Q'.into()), Some(2));
@@ -344,7 +325,7 @@ fn keyboard_xkb_virtual_key_collisions_and_num_lock() {
     assert_eq!(second.virtual_key(2), Some(b'1'.into()));
     assert_eq!(second.virtual_key(16), Some(b'Q'.into()));
 
-    let mut standard = map_from_text(
+    let mut standard = test_map(
         r#"xkb_keymap {
             xkb_keycodes { include "evdev" };
             xkb_types { include "complete" };
@@ -352,8 +333,7 @@ fn keyboard_xkb_virtual_key_collisions_and_num_lock() {
             xkb_symbols { include "pc+us" };
         };"#,
         false,
-    )
-    .unwrap();
+    );
     let clear = key(&standard, 79, 87);
     assert_eq!((clear.text, clear.locks, clear.vkey), (None, 0, 0x61));
     assert_eq!(standard.masks([0, 0, 1 << 4, 0]), Some(KeyAction::Locks));
@@ -365,7 +345,7 @@ fn keyboard_xkb_virtual_key_collisions_and_num_lock() {
 fn keyboard_xkb_standard_name_requires_every_letter() {
     // Change positions outside the old three-letter signature while keeping
     // the same group name, and verify both directions in the resulting map.
-    let map = map_from_text(
+    let map = test_map(
         r#"xkb_keymap {
             xkb_keycodes { include "evdev" };
             xkb_types { include "complete" };
@@ -377,8 +357,7 @@ fn keyboard_xkb_standard_name_requires_every_letter() {
             };
         };"#,
         false,
-    )
-    .unwrap();
+    );
     let profile = map.profile().unwrap();
     assert_eq!(profile.layout, u16::MAX);
     for (scan, ch) in [(32, b'F'), (33, b'D')] {

@@ -21,31 +21,8 @@ impl TestKeyboard {
     }
 
     pub fn from_keymap(source: &str) -> Self {
-        let map = format!("{source}\0");
-        let path = std::env::temp_dir().join(format!(
-            "al-guest-keyboard-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::io::Write::write_all(&mut file, map.as_bytes()).unwrap();
-        let map = xkb::Map::read(file, 1, map.len() as u32).unwrap_or_else(|error| {
-            let includes: Vec<_> = source
-                .split("include \"")
-                .skip(1)
-                .filter_map(|s| s.split_once('"').map(|(name, _)| name))
-                .collect();
-            if matches!(error, xkb::Failure::Invalid) && !includes.is_empty() {
-                panic!(
-                    "Invalid XKB test keymap with includes {includes:?}. \
-                     Check the keymap, installed XKB layout data and XKB_CONFIG_ROOT."
-                );
-            }
-            panic!("XKB test layout: {error:?}");
-        });
         let mut state = WaylandKeyboard {
-            map: Some(map),
+            map: Some(xkb::test_map(source, false)),
             ..Default::default()
         };
         state.signal(KeyAction::Layout);
