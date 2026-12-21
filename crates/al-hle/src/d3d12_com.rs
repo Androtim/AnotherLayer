@@ -78,8 +78,20 @@ pub const DXGI_ADAPTER_FLAG_NONE: u32 = 0;
 pub const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
+pub const DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: u32 = 29;
 pub const DXGI_FORMAT_R32_UINT: u32 = 42;
 pub const DXGI_FORMAT_R16_UINT: u32 = 57;
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+pub const DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: u32 = 91;
+
+/// Returns true when `format` requests an sRGB-encoded swapchain target.
+#[must_use]
+pub const fn dxgi_format_is_srgb(format: u32) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    )
+}
 
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: u32 = 0;
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER: u32 = 1;
@@ -2171,6 +2183,7 @@ struct SwapChainEntry {
     bg_color: [f32; 4],
     matrix_transform: [f32; 6],
     d3d11_device: Option<Weak<crate::d3d11_com::D3d11DeviceState>>,
+    vk_prefer_srgb: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2666,7 +2679,7 @@ impl D3D12ComBridge {
             return false;
         }
         let sc_id = obj.id;
-        let (old_hwnd, is_managed, width, height, count) = {
+        let (old_hwnd, is_managed, width, height, count, prefer_srgb) = {
             let mut st = obj
                 .bridge
                 .state
@@ -2683,6 +2696,7 @@ impl D3D12ComBridge {
                 sc.width,
                 sc.height,
                 sc.buffer_count,
+                sc.vk_prefer_srgb || dxgi_format_is_srgb(sc.format),
             )
         };
         if !is_managed && hwnd != 0 && old_hwnd != hwnd {
@@ -2698,7 +2712,7 @@ impl D3D12ComBridge {
                 if let Some(exec) = vk_guard.as_mut() {
                     exec.0.destroy_swapchain(sc_id);
                     exec.0
-                        .create_swapchain(
+                        .create_swapchain_with_srgb(
                             sc_id,
                             &LiveSwapchainConfig {
                                 target: SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd),
@@ -2707,6 +2721,7 @@ impl D3D12ComBridge {
                                 buffer_count: count,
                                 preferred_present_mode: PresentMode::Mailbox,
                             },
+                            prefer_srgb,
                         )
                         .ok()
                 } else {
@@ -2742,6 +2757,91 @@ impl D3D12ComBridge {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
             }
+        }
+        true
+    }
+
+    /// Promotes a swapchain to an sRGB Vulkan presentation format when a guest
+    /// creates an `UNORM_SRGB` render-target view over one of its `UNORM` backbuffers
+    /// (the standard DXGI flip-model sRGB pattern used by Sokol, Chromium, and engines).
+    /// Returns `true` if `res_id` belongs to a swapchain.
+    pub(crate) fn promote_backbuffer_srgb(&self, res_id: u64, rtv_format: u32) -> bool {
+        if !dxgi_format_is_srgb(rtv_format) {
+            return false;
+        }
+        let target_sc = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let found = st
+                .swapchains
+                .iter_mut()
+                .find(|(_, sc)| sc.backbuffer_resource_ids.contains(&res_id));
+            let Some((&sc_id, sc)) = found else {
+                return false;
+            };
+            let need_recreate = !sc.vk_prefer_srgb;
+            sc.vk_prefer_srgb = true;
+            (
+                sc_id,
+                need_recreate,
+                sc.hwnd,
+                sc.width,
+                sc.height,
+                sc.buffer_count,
+                sc.is_managed_os_window,
+            )
+        };
+        let (sc_id, need_recreate, hwnd, width, height, buffer_count, is_managed) = target_sc;
+        if !need_recreate {
+            return true;
+        }
+        let prefer_managed = if is_managed {
+            self.prefer_managed_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        } else {
+            None
+        };
+        let updated_metrics = {
+            let mut vk_guard = self
+                .vk_exec
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(exec) = vk_guard.as_mut() {
+                let target = match prefer_managed {
+                    Some((title, force_headless)) => SwapchainSurfaceTarget::ManagedOsOrHeadless {
+                        title,
+                        force_headless,
+                    },
+                    None => SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd),
+                };
+                exec.0.destroy_resource(res_id);
+                exec.0.destroy_swapchain(sc_id);
+                exec.0
+                    .create_swapchain_with_srgb(
+                        sc_id,
+                        &LiveSwapchainConfig {
+                            target,
+                            width: width.max(64),
+                            height: height.max(64),
+                            buffer_count,
+                            preferred_present_mode: PresentMode::Mailbox,
+                        },
+                        true,
+                    )
+                    .ok()
+            } else {
+                None
+            }
+        };
+        if let Some(m) = updated_metrics {
+            *self
+                .last_swapchain_metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m);
         }
         true
     }
@@ -9126,6 +9226,7 @@ unsafe fn create_swapchain_common(
             bg_color: [0.0, 0.0, 0.0, 1.0],
             matrix_transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             d3d11_device,
+            vk_prefer_srgb: dxgi_format_is_srgb(fmt),
         },
     );
     drop(st);
@@ -9137,7 +9238,7 @@ unsafe fn create_swapchain_common(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(exec) = vk_guard.as_mut() {
-            match exec.0.create_swapchain(
+            match exec.0.create_swapchain_with_srgb(
                 sc_id,
                 &LiveSwapchainConfig {
                     target,
@@ -9146,6 +9247,7 @@ unsafe fn create_swapchain_common(
                     buffer_count: count,
                     preferred_present_mode: PresentMode::Mailbox,
                 },
+                dxgi_format_is_srgb(fmt),
             ) {
                 Ok(m) => Some(m),
                 Err(err) => {
@@ -10498,7 +10600,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
 
     let mut dropped_bb_ids = Vec::<u64>::new();
     let mut resized_bb_ids = Vec::<u64>::new();
-    let (sc_w, sc_h, sc_fmt, d11_resize_state) = {
+    let (sc_w, sc_h, sc_fmt, sc_count, srgb_changed, d11_resize_state) = {
         let mut st = obj
             .bridge
             .state
@@ -10509,6 +10611,7 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
         let Some(mut sc) = sc_snapshot else {
             return E_INVALIDARG;
         };
+        let old_is_srgb = sc.vk_prefer_srgb || dxgi_format_is_srgb(sc.format);
         if buffer_count > 0 {
             sc.buffer_count = buffer_count.clamp(2, 4);
         }
@@ -10519,7 +10622,9 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
         }
         if new_format != 0 {
             sc.format = new_format;
+            sc.vk_prefer_srgb = dxgi_format_is_srgb(new_format);
         }
+        let srgb_changed = (sc.vk_prefer_srgb || dxgi_format_is_srgb(sc.format)) != old_is_srgb;
         sc.flags = flags;
         sc.current_backbuffer = 0;
 
@@ -10582,6 +10687,8 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
             sc.width,
             sc.height,
             sc.format,
+            sc.buffer_count,
+            srgb_changed,
             sc.d3d11_device.as_ref().and_then(Weak::upgrade),
         );
         resized_bb_ids.extend(sc.backbuffer_resource_ids.iter().copied());
@@ -10597,6 +10704,15 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
     } else {
         (sc_w, sc_h)
     };
+    let prefer_managed = if srgb_changed && !is_zero_minimized {
+        obj.bridge
+            .prefer_managed_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    } else {
+        None
+    };
     let updated_metrics = {
         let mut vk_guard = obj
             .bridge
@@ -10610,11 +10726,36 @@ unsafe fn dxgi_swapchain_resize_buffers_impl(
             for rid in resized_bb_ids {
                 exec.0.destroy_resource(rid);
             }
-            let r = if is_managed && !is_zero_minimized {
+            let r = if srgb_changed && !is_zero_minimized {
+                let target = match prefer_managed {
+                    Some((title, force_headless)) => SwapchainSurfaceTarget::ManagedOsOrHeadless {
+                        title,
+                        force_headless,
+                    },
+                    None => SwapchainSurfaceTarget::ExternalWin32Hwnd(hwnd),
+                };
+                exec.0.destroy_swapchain(obj.id);
+                exec.0
+                    .create_swapchain_with_srgb(
+                        obj.id,
+                        &LiveSwapchainConfig {
+                            target,
+                            width: vk_dims.0,
+                            height: vk_dims.1,
+                            buffer_count: sc_count,
+                            preferred_present_mode: PresentMode::Mailbox,
+                        },
+                        dxgi_format_is_srgb(sc_fmt),
+                    )
+                    .map(|_| ())
+            } else if is_managed && !is_zero_minimized {
                 exec.0
                     .request_swapchain_os_window_resize(obj.id, vk_dims.0, vk_dims.1)
+                    .map(|_| ())
             } else {
-                exec.0.resize_swapchain(obj.id, vk_dims.0, vk_dims.1)
+                exec.0
+                    .resize_swapchain(obj.id, vk_dims.0, vk_dims.1)
+                    .map(|_| ())
             };
             if let Err(err) = r {
                 obj.bridge.recorder.record_runtime_error(

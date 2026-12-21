@@ -3236,6 +3236,26 @@ unsafe fn dev_create_rtv_impl(
         },
     );
     drop(inner);
+    if crate::d3d12_com::dxgi_format_is_srgb(desc.format) {
+        let is_backbuffer = s.bridge.promote_backbuffer_srgb(rid, desc.format);
+        let mut inner = s
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(res) = inner.resources.get_mut(&rid) {
+            match &mut res.spec.kind {
+                D3d12ExecResourceKind::Texture2D { dxgi_format, .. } if is_backbuffer => {
+                    *dxgi_format = desc.format;
+                }
+                D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
+                    if matches!((*dxgi_format, desc.format), (28, 29) | (87, 91)) =>
+                {
+                    *dxgi_format = desc.format;
+                }
+                _ => {}
+            }
+        }
+    }
     s.record_call("ID3D11Device::CreateRenderTargetView");
     if is_valid_mut_ptr(pp_rtv) {
         *pp_rtv = alloc_obj(D3d11Payload::Rtv { state: s, id: vid }).cast();
@@ -7553,7 +7573,7 @@ unsafe fn ctx_resolve_subresource_impl(
     dst_sub: u32,
     p_src: *mut D3d11ComObject,
     src_sub: u32,
-    _format: u32,
+    format: u32,
 ) {
     let Some(obj) = valid_obj(this) else {
         return;
@@ -7614,6 +7634,30 @@ unsafe fn ctx_resolve_subresource_impl(
                 };
                 pending.referenced_res_ids.insert(src_id);
                 pending.referenced_res_ids.insert(dst_id);
+                if crate::d3d12_com::dxgi_format_is_srgb(format) {
+                    let is_bb = s.bridge.promote_backbuffer_srgb(dst_id, format);
+                    for rid in [src_id, dst_id] {
+                        if let Some(res) = inner.resources.get_mut(&rid) {
+                            match &mut res.spec.kind {
+                                D3d12ExecResourceKind::Texture2D { dxgi_format, .. }
+                                    if (rid == dst_id && is_bb)
+                                        || matches!(
+                                            (*dxgi_format, format),
+                                            (28, 29) | (87, 91)
+                                        ) =>
+                                {
+                                    *dxgi_format = format;
+                                }
+                                D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
+                                    if matches!((*dxgi_format, format), (28, 29) | (87, 91)) =>
+                                {
+                                    *dxgi_format = format;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 // Keep dst cpu_dirty intact so untouched subresources upload first.
                 mark_res_gpu_dirty(&mut inner.resources, dirty_gpu, dst_id);
                 pending.commands.push(D3d12ExecCommand::ResolveSubresource {

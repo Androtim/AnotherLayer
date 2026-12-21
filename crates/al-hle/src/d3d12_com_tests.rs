@@ -7486,3 +7486,135 @@ fn entry336_dxgi12_get_parent_and_swapchain1_roundtrip() {
     }
     assert_eq!(bridge.stats().live_com_objects, 0);
 }
+
+#[test]
+fn entry479_dxgi_srgb_swapchain_format_opt_in() {
+    assert!(!dxgi_format_is_srgb(DXGI_FORMAT_UNKNOWN));
+    assert!(!dxgi_format_is_srgb(DXGI_FORMAT_R8G8B8A8_UNORM));
+    assert!(!dxgi_format_is_srgb(DXGI_FORMAT_B8G8R8A8_UNORM));
+    assert!(dxgi_format_is_srgb(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+    assert!(dxgi_format_is_srgb(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB));
+
+    type FnRel = unsafe extern "win64" fn(*mut GuestComObject) -> u32;
+    type FnCreateScHwnd = unsafe extern "win64" fn(
+        *mut GuestComObject,
+        *mut GuestComObject,
+        u64,
+        *const DxgiSwapChainDesc1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut GuestComObject,
+    ) -> i32;
+    type FnResize = unsafe extern "win64" fn(*mut GuestComObject, u32, u32, u32, u32, u32) -> i32;
+
+    let Ok(vk_dev) = VulkanDevice::new_best_hardware(None) else {
+        return;
+    };
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry479-srgb-swapchain",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let caps = vk_dev.capabilities().clone();
+    let budget = vk_dev
+        .query_memory_budget()
+        .unwrap_or(MemoryBudgetSnapshot {
+            budget_bytes: 8 * 1024 * 1024 * 1024,
+            used_bytes: 0,
+            external_process_bytes: 0,
+            timestamp_ns: 0,
+        });
+    let bridge = D3D12ComBridge::new(caps, budget, Some(vk_dev), None, rec).unwrap();
+    bridge.configure_managed_swapchain_target("entry479-srgb-test", true);
+
+    unsafe {
+        let factory = bridge.create_dxgi_factory4();
+        let dev = bridge.create_d3d12_device();
+        let fv = (*factory).lp_vtbl;
+        let f_rel: FnRel = std::mem::transmute(*fv.add(2));
+        let f_sc_hwnd: FnCreateScHwnd = std::mem::transmute(*fv.add(15));
+
+        let unorm_desc = DxgiSwapChainDesc1 {
+            width: 128,
+            height: 128,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            stereo: 0,
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            buffer_usage: 0x20,
+            buffer_count: 2,
+            scaling: 0,
+            swap_effect: 4,
+            alpha_mode: 0,
+            flags: 0,
+        };
+        let mut sc_unorm: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            f_sc_hwnd(
+                factory,
+                dev,
+                0,
+                &unorm_desc,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut sc_unorm
+            ),
+            S_OK
+        );
+        let unorm_metrics = bridge.last_swapchain_metrics().expect("unorm metrics");
+        assert!(
+            !matches!(unorm_metrics.swapchain_format, 43 | 50),
+            "expected UNORM swapchain_format, got {}",
+            unorm_metrics.swapchain_format
+        );
+
+        let srgb_desc = DxgiSwapChainDesc1 {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            ..unorm_desc
+        };
+        let mut sc_srgb: *mut GuestComObject = ptr::null_mut();
+        assert_eq!(
+            f_sc_hwnd(
+                factory,
+                dev,
+                0,
+                &srgb_desc,
+                ptr::null(),
+                ptr::null_mut(),
+                &mut sc_srgb
+            ),
+            S_OK
+        );
+        let srgb_metrics = bridge.last_swapchain_metrics().expect("srgb metrics");
+        assert!(
+            matches!(srgb_metrics.swapchain_format, 43 | 50),
+            "expected sRGB swapchain_format (43 or 50), got {}",
+            srgb_metrics.swapchain_format
+        );
+
+        // Resize UNORM swapchain into R8G8B8A8_UNORM_SRGB and verify it toggles to sRGB.
+        let sv = (*sc_unorm).lp_vtbl;
+        let s_resize: FnResize = std::mem::transmute(*sv.add(13));
+        assert_eq!(
+            s_resize(sc_unorm, 2, 160, 120, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0),
+            S_OK
+        );
+        let resized_metrics = bridge.last_swapchain_metrics().expect("resized metrics");
+        assert!(
+            matches!(resized_metrics.swapchain_format, 43 | 50),
+            "expected resized sRGB swapchain_format (43 or 50), got {}",
+            resized_metrics.swapchain_format
+        );
+
+        assert_eq!(f_rel(sc_srgb), 0);
+        assert_eq!(f_rel(sc_unorm), 0);
+        assert_eq!(f_rel(dev), 0);
+        assert_eq!(f_rel(factory), 0);
+    }
+    assert_eq!(bridge.stats().live_com_objects, 0);
+}

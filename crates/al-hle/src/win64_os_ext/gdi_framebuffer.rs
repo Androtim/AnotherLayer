@@ -518,6 +518,48 @@ impl GdiFramebufferStore {
         surf.dirty = true;
     }
 
+    /// Returns the current `(width, height)` of `hdc`'s software surface if allocated.
+    #[must_use]
+    pub fn surface_size(&self, hdc: usize) -> Option<(u32, u32)> {
+        if hdc == 0 {
+            return None;
+        }
+        let guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&hdc).map(|s| (s.width, s.height))
+    }
+
+    /// Mutates `hdc`'s software surface pixels in place, ensuring at least `min_w x min_h`.
+    pub fn with_surface_pixels_mut<R>(
+        &self,
+        hdc: usize,
+        min_w: u32,
+        min_h: u32,
+        f: impl FnOnce(u32, u32, &mut [u32]) -> R,
+    ) -> Option<R> {
+        if hdc == 0 {
+            return None;
+        }
+        let mut guard = self
+            .surfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let surf = if min_w > 0 && min_h > 0 {
+            let cw = min_w.clamp(1, MAX_FB_DIM);
+            let ch = min_h.clamp(1, MAX_FB_DIM);
+            let s = guard.entry(hdc).or_insert_with(|| GdiSurface::new(cw, ch));
+            s.ensure_size(cw, ch);
+            s
+        } else {
+            guard.get_mut(&hdc)?
+        };
+        let result = f(surf.width, surf.height, &mut surf.pixels);
+        surf.dirty = true;
+        Some(result)
+    }
+
     /// Marks `hdc`'s surface dirty so the next `present_and_capture_hdc` flushes it.
     pub fn mark_dirty(&self, hdc: usize) {
         if hdc == 0 {

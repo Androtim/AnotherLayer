@@ -62,6 +62,7 @@ pub mod dwm_uxtheme_ext;
 pub mod engine_ui_sys;
 pub mod gdi_framebuffer;
 pub mod gdi_raster;
+pub mod gdiplus_vec;
 pub mod godot_batch2;
 pub mod godot_batch3;
 pub mod godot_batch4;
@@ -1702,6 +1703,7 @@ pub fn classify_win64_os_symbol(module_stem: &str, name: &str) -> Option<ImportR
             .or_else(|| human_cpp_batch3::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch4::classify_export(&canonical, name))
             .or_else(|| human_cpp_batch5::classify_export(&canonical, name))
+            .or_else(|| gdiplus_vec::classify_export(&canonical, name))
             .or_else(|| uv_ext::classify_export(&canonical, name)),
     }
 }
@@ -2091,7 +2093,8 @@ pub fn lookup_win64_os_export(canonical_dll: &str, sym_name: &str) -> Option<u64
             .or_else(|| gui_apps_batch6::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch8::lookup_export(&canonical, sym_name))
             .or_else(|| gui_apps_batch10::lookup_export(&canonical, sym_name))
-            .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name)),
+            .or_else(|| gui_apps_batch12::lookup_export(&canonical, sym_name))
+            .or_else(|| gdiplus_vec::lookup_export(&canonical, sym_name)),
         "mswsock.dll" | "wlanapi.dll" | "httpapi.dll" | "coremessaging.dll" | "tdh.dll" => {
             gui_apps_batch12::lookup_export(&canonical, sym_name)
                 .or_else(|| gui_apps_batch14::lookup_export(&canonical, sym_name))
