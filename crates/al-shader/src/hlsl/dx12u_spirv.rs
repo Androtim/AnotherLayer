@@ -9446,6 +9446,187 @@ impl<'a> Compiler<'a> {
                     ty: Ty::Vec(ScalarTy::Uint, 4),
                 })
             }
+            "WaveMatch" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "WaveMatch expects 1 argument",
+                    ));
+                }
+                // Requires only GroupNonUniform + GroupNonUniformBallot.
+                // Bitwise comparison guarantees loop termination even for NaN floats.
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM);
+                self.spv.caps.insert(CAP_GROUP_NON_UNIFORM_BALLOT);
+                let val = self.emit_expr(&args[0])?;
+                let (sk, n) = match val.ty {
+                    Ty::Scalar(s) => (s, 1u32),
+                    Ty::Vec(s, count) => (s, u32::from(count)),
+                    _ => {
+                        return Err(err(
+                            self.source_name,
+                            span,
+                            "X3017",
+                            "`WaveMatch` expects a scalar or vector argument",
+                        ));
+                    }
+                };
+                let (cmp_spv, raw_spv) = match sk {
+                    ScalarTy::Bool => (self.spv.t_u32, self.spv.t_bool),
+                    ScalarTy::Uint => (self.spv.t_u32, self.spv.t_u32),
+                    ScalarTy::Int => (self.spv.t_u32, self.spv.t_i32),
+                    ScalarTy::Float => (self.spv.t_u32, self.spv.t_f32),
+                    ScalarTy::Uint64 => {
+                        let t = self.spv.ensure_u64();
+                        (t, t)
+                    }
+                    ScalarTy::Int64 => {
+                        let cu = self.spv.ensure_u64();
+                        let ci = self.spv.ensure_i64();
+                        (cu, ci)
+                    }
+                    ScalarTy::Double => {
+                        let cu = self.spv.ensure_u64();
+                        let cf = self.spv.ensure_f64();
+                        (cu, cf)
+                    }
+                    ScalarTy::Uint16 => {
+                        let t = self.spv.ensure_u16();
+                        (t, t)
+                    }
+                    ScalarTy::Int16 => {
+                        let cu = self.spv.ensure_u16();
+                        let ci = self.spv.ensure_i16();
+                        (cu, ci)
+                    }
+                    ScalarTy::Float16 => {
+                        let cu = self.spv.ensure_u16();
+                        let cf = self.spv.ensure_f16();
+                        (cu, cf)
+                    }
+                    ScalarTy::Void => {
+                        return Err(err(
+                            self.source_name,
+                            span,
+                            "X3017",
+                            "`WaveMatch` cannot take a void argument",
+                        ));
+                    }
+                };
+                let c0 = self.spv.const_u32(0);
+                let c1 = self.spv.const_u32(1);
+                let mut cmp_ids = Vec::with_capacity(n as usize);
+                for lane in 0..n {
+                    let elem_id = if n == 1 {
+                        val.id
+                    } else {
+                        let ex = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[raw_spv, ex, val.id, lane],
+                        );
+                        ex
+                    };
+                    let cmp_id = if sk == ScalarTy::Bool {
+                        let sel = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_SELECT,
+                            &[self.spv.t_u32, sel, elem_id, c1, c0],
+                        );
+                        sel
+                    } else if raw_spv == cmp_spv {
+                        elem_id
+                    } else {
+                        let bc = self.spv.alloc();
+                        push_inst(&mut self.fn_body, OP_BITCAST, &[cmp_spv, bc, elem_id]);
+                        bc
+                    };
+                    cmp_ids.push(cmp_id);
+                }
+                let v4u = self.spv.t_vec(self.spv.t_u32, 4);
+                let res_var = self.alloc_local_var(&Ty::Vec(ScalarTy::Uint, 4))?;
+                let zero_v4 = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[v4u, zero_v4, c0, c0, c0, c0],
+                );
+                push_inst(&mut self.fn_body, OP_STORE, &[res_var, zero_v4]);
+
+                let header_lbl = self.spv.alloc();
+                let body_lbl = self.spv.alloc();
+                let matched_lbl = self.spv.alloc();
+                let sel_merge_lbl = self.spv.alloc();
+                let cont_lbl = self.spv.alloc();
+                let merge_lbl = self.spv.alloc();
+                let scope = self.spv.const_u32(SCOPE_SUBGROUP);
+
+                push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+                push_inst(&mut self.fn_body, OP_LABEL, &[header_lbl]);
+                push_inst(&mut self.fn_body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                push_inst(&mut self.fn_body, OP_BRANCH, &[body_lbl]);
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[body_lbl]);
+                let mut eq_acc = 0u32;
+                for cmp_id in cmp_ids {
+                    let cur = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                        &[cmp_spv, cur, scope, cmp_id],
+                    );
+                    let eq_i = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_I_EQUAL,
+                        &[self.spv.t_bool, eq_i, cmp_id, cur],
+                    );
+                    eq_acc = if eq_acc == 0 {
+                        eq_i
+                    } else {
+                        let both = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_LOGICAL_AND,
+                            &[self.spv.t_bool, both, eq_acc, eq_i],
+                        );
+                        both
+                    };
+                }
+                let bal = self.spv.alloc();
+                push_inst(
+                    &mut self.fn_body,
+                    OP_GROUP_NON_UNIFORM_BALLOT,
+                    &[v4u, bal, scope, eq_acc],
+                );
+                push_inst(&mut self.fn_body, OP_SELECTION_MERGE, &[sel_merge_lbl, 0]);
+                push_inst(
+                    &mut self.fn_body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[eq_acc, matched_lbl, sel_merge_lbl],
+                );
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[matched_lbl]);
+                push_inst(&mut self.fn_body, OP_STORE, &[res_var, bal]);
+                push_inst(&mut self.fn_body, OP_BRANCH, &[merge_lbl]);
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[sel_merge_lbl]);
+                push_inst(&mut self.fn_body, OP_BRANCH, &[cont_lbl]);
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[cont_lbl]);
+                push_inst(&mut self.fn_body, OP_BRANCH, &[header_lbl]);
+
+                push_inst(&mut self.fn_body, OP_LABEL, &[merge_lbl]);
+                let res = self.spv.alloc();
+                push_inst(&mut self.fn_body, OP_LOAD, &[v4u, res, res_var]);
+                Ok(Val {
+                    id: res,
+                    ty: Ty::Vec(ScalarTy::Uint, 4),
+                })
+            }
             "WaveActiveCountBits" | "WavePrefixCountBits" => {
                 if args.len() != 1 {
                     return Err(err(
@@ -9973,9 +10154,34 @@ impl<'a> Compiler<'a> {
                         img_var,
                         elem_ty,
                         coord_id,
+                        mask,
                         ..
                     } => {
-                        let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Uint);
+                        if let Some(ref lanes) = mask {
+                            if lanes.len() != 1 || lanes[0] != 0 {
+                                return Err(err(
+                                    self.source_name,
+                                    args[0].span,
+                                    "X3025",
+                                    format!(
+                                        "`{name}` destination swizzle on typed UAV must select `.x`"
+                                    ),
+                                ));
+                            }
+                        }
+                        let sk = match elem_ty {
+                            Ty::Scalar(s @ (ScalarTy::Int | ScalarTy::Uint)) => s,
+                            _ => {
+                                return Err(err(
+                                    self.source_name,
+                                    args[0].span,
+                                    "X3025",
+                                    format!(
+                                        "`{name}` on typed UAV requires scalar int or uint element type"
+                                    ),
+                                ));
+                            }
+                        };
                         let scalar_ty = Ty::Scalar(sk);
                         let st = self.scalar_spv(sk);
                         let img_ptr_ty = self.spv.t_ptr(SC_IMAGE, st);
@@ -10971,33 +11177,82 @@ impl<'a> Compiler<'a> {
                 let o = self.coerce_val(o_raw, &rt, args[1].span)?;
                 let ins_v = self.coerce_val(ins_raw, &rt, args[2].span)?;
                 let base_v = self.coerce_val(base_raw, &rt, args[3].span)?;
-                let spv_ty = self.spv_type(&rt, false)?;
-                let bool_ty = self.spv_type(&make_vec_ty(ScalarTy::Bool, n), false)?;
-                let c0 = self.splat_const_u32(0, n)?;
-                let c31 = self.splat_const_u32(0x1F, n)?;
-                let c32 = self.splat_const_u32(32, n)?;
-                let wm = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[spv_ty, wm, w.id, c31]);
-                let om = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[spv_ty, om, o.id, c31]);
-                let max_c = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_I_SUB, &[spv_ty, max_c, c32, om]);
-                let cm = self.emit_glsl(GLSL_U_MIN, rt.clone(), &[wm, max_c])?;
-                let res = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_BIT_FIELD_INSERT,
-                    &[spv_ty, res, base_v.id, ins_v.id, om, cm.id],
-                );
-                let is_zero = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_I_EQUAL, &[bool_ty, is_zero, wm, c0]);
-                let out = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_SELECT,
-                    &[spv_ty, out, is_zero, base_v.id, res],
-                );
-                Ok(Val { id: out, ty: rt })
+                // SPIR-V requires scalar Offset and Count operands for OpBitFieldInsert.
+                let u_scalar_ty = Ty::Scalar(ScalarTy::Uint);
+                let u_spv = self.spv.t_u32;
+                let bool_spv = self.spv.t_bool;
+                let c0 = self.spv.const_u32(0);
+                let c31 = self.spv.const_u32(0x1F);
+                let c32 = self.spv.const_u32(32);
+                let mut lane_outs = Vec::with_capacity(usize::from(n));
+                for i in 0..u32::from(n) {
+                    let (wi, oi, ins_i, base_i) = if n == 1 {
+                        (w.id, o.id, ins_v.id, base_v.id)
+                    } else {
+                        let e_w = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_w, w.id, i],
+                        );
+                        let e_o = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_o, o.id, i],
+                        );
+                        let e_ins = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_ins, ins_v.id, i],
+                        );
+                        let e_base = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_base, base_v.id, i],
+                        );
+                        (e_w, e_o, e_ins, e_base)
+                    };
+                    let wm = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, wm, wi, c31]);
+                    let om = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, om, oi, c31]);
+                    let max_c = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_I_SUB, &[u_spv, max_c, c32, om]);
+                    let cm = self.emit_glsl(GLSL_U_MIN, u_scalar_ty.clone(), &[wm, max_c])?;
+                    let res = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_BIT_FIELD_INSERT,
+                        &[u_spv, res, base_i, ins_i, om, cm.id],
+                    );
+                    let is_zero = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_I_EQUAL, &[bool_spv, is_zero, wm, c0]);
+                    let out_i = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[u_spv, out_i, is_zero, base_i, res],
+                    );
+                    lane_outs.push(out_i);
+                }
+                if n == 1 {
+                    Ok(Val {
+                        id: lane_outs[0],
+                        ty: rt,
+                    })
+                } else {
+                    let spv_ty = self.spv_type(&rt, false)?;
+                    let out = self.spv.alloc();
+                    let mut ops = Vec::with_capacity(lane_outs.len() + 2);
+                    ops.push(spv_ty);
+                    ops.push(out);
+                    ops.extend(lane_outs);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Ok(Val { id: out, ty: rt })
+                }
             }
             "ibfe" | "ubfe" => {
                 if args.len() != 3 {
@@ -11028,44 +11283,91 @@ impl<'a> Compiler<'a> {
                 let w = self.coerce_val(w_raw, &ut, args[0].span)?;
                 let o = self.coerce_val(o_raw, &ut, args[1].span)?;
                 let base_v = self.coerce_val(base_raw, &rt, args[2].span)?;
-                let u_spv = self.spv_type(&ut, false)?;
-                let r_spv = self.spv_type(&rt, false)?;
-                let bool_ty = self.spv_type(&make_vec_ty(ScalarTy::Bool, n), false)?;
-                let c0_u = self.splat_const_u32(0, n)?;
-                let c0_r = if signed {
-                    self.splat_const_i32(0, n)?
+                // SPIR-V requires scalar Offset and Count operands for OpBitField{S,U}Extract.
+                let u_scalar_ty = Ty::Scalar(ScalarTy::Uint);
+                let u_spv = self.spv.t_u32;
+                let r_scalar_spv = if signed {
+                    self.spv.t_i32
                 } else {
-                    c0_u
+                    self.spv.t_u32
                 };
-                let c31 = self.splat_const_u32(0x1F, n)?;
-                let c32 = self.splat_const_u32(32, n)?;
-                let wm = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, wm, w.id, c31]);
-                let om = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, om, o.id, c31]);
-                let max_c = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_I_SUB, &[u_spv, max_c, c32, om]);
-                let cm = self.emit_glsl(GLSL_U_MIN, ut, &[wm, max_c])?;
-                let ext = self.spv.alloc();
+                let bool_spv = self.spv.t_bool;
+                let c0_u = self.spv.const_u32(0);
+                let c0_r = if signed { self.spv.const_i32(0) } else { c0_u };
+                let c31 = self.spv.const_u32(0x1F);
+                let c32 = self.spv.const_u32(32);
                 let spv_op = if signed {
                     OP_BIT_FIELD_S_EXTRACT
                 } else {
                     OP_BIT_FIELD_U_EXTRACT
                 };
-                push_inst(
-                    &mut self.fn_body,
-                    spv_op,
-                    &[r_spv, ext, base_v.id, om, cm.id],
-                );
-                let is_zero = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_I_EQUAL, &[bool_ty, is_zero, wm, c0_u]);
-                let out = self.spv.alloc();
-                push_inst(
-                    &mut self.fn_body,
-                    OP_SELECT,
-                    &[r_spv, out, is_zero, c0_r, ext],
-                );
-                Ok(Val { id: out, ty: rt })
+                let mut lane_outs = Vec::with_capacity(usize::from(n));
+                for i in 0..u32::from(n) {
+                    let (wi, oi, base_i) = if n == 1 {
+                        (w.id, o.id, base_v.id)
+                    } else {
+                        let e_w = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_w, w.id, i],
+                        );
+                        let e_o = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[u_spv, e_o, o.id, i],
+                        );
+                        let e_base = self.spv.alloc();
+                        push_inst(
+                            &mut self.fn_body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[r_scalar_spv, e_base, base_v.id, i],
+                        );
+                        (e_w, e_o, e_base)
+                    };
+                    let wm = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, wm, wi, c31]);
+                    let om = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_BITWISE_AND, &[u_spv, om, oi, c31]);
+                    let max_c = self.spv.alloc();
+                    push_inst(&mut self.fn_body, OP_I_SUB, &[u_spv, max_c, c32, om]);
+                    let cm = self.emit_glsl(GLSL_U_MIN, u_scalar_ty.clone(), &[wm, max_c])?;
+                    let ext = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        spv_op,
+                        &[r_scalar_spv, ext, base_i, om, cm.id],
+                    );
+                    let is_zero = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_I_EQUAL,
+                        &[bool_spv, is_zero, wm, c0_u],
+                    );
+                    let out_i = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_SELECT,
+                        &[r_scalar_spv, out_i, is_zero, c0_r, ext],
+                    );
+                    lane_outs.push(out_i);
+                }
+                if n == 1 {
+                    Ok(Val {
+                        id: lane_outs[0],
+                        ty: rt,
+                    })
+                } else {
+                    let r_spv = self.spv_type(&rt, false)?;
+                    let out = self.spv.alloc();
+                    let mut ops = Vec::with_capacity(lane_outs.len() + 2);
+                    ops.push(r_spv);
+                    ops.push(out);
+                    ops.extend(lane_outs);
+                    push_inst(&mut self.fn_body, OP_COMPOSITE_CONSTRUCT, &ops);
+                    Ok(Val { id: out, ty: rt })
+                }
             }
             "f16tof32" => {
                 if args.len() != 1 {

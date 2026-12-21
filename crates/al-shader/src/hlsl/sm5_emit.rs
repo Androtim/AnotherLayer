@@ -1221,6 +1221,7 @@ pub(crate) const OP_WAVE_READ_LANE_AT_F16: u16 = crate::dxbc::SM5_OP_WAVE_READ_L
 pub(crate) const OP_WAVE_READ_LANE_FIRST_I16: u16 = crate::dxbc::SM5_OP_WAVE_READ_LANE_FIRST_I16;
 pub(crate) const OP_WAVE_READ_LANE_FIRST_U16: u16 = crate::dxbc::SM5_OP_WAVE_READ_LANE_FIRST_U16;
 pub(crate) const OP_WAVE_READ_LANE_FIRST_F16: u16 = crate::dxbc::SM5_OP_WAVE_READ_LANE_FIRST_F16;
+pub(crate) const OP_WAVE_MATCH: u16 = crate::dxbc::SM5_OP_WAVE_MATCH;
 pub(crate) const OP_ATOMIC64_IADD: u16 = crate::dxbc::SM5_OP_ATOMIC64_IADD;
 pub(crate) const OP_ATOMIC64_AND: u16 = crate::dxbc::SM5_OP_ATOMIC64_AND;
 pub(crate) const OP_ATOMIC64_OR: u16 = crate::dxbc::SM5_OP_ATOMIC64_OR;

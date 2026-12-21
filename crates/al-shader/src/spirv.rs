@@ -111,6 +111,7 @@ const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
 const OP_NOT: u16 = 200;
+const OP_BIT_FIELD_INSERT: u16 = 201;
 const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
 const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
 const OP_EMIT_VERTEX: u16 = 218;
@@ -3173,6 +3174,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
+    let mut pending_bitfield_checks: Vec<(u16, u32, u32)> = Vec::new();
     let mut cull_prim_vars: BTreeSet<u32> = BTreeSet::new();
     let mut per_prim_vars: BTreeSet<u32> = BTreeSet::new();
 
@@ -3952,8 +3954,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
+                pending_bitfield_checks.push((op, ops[3], ops[4]));
             }
-            201 => {
+            OP_BIT_FIELD_INSERT => {
                 // OpBitFieldInsert: (ResultType, ResultId, Base, Insert, Offset, Count)
                 if ops.len() != 6 {
                     return Err(AlError::parse(
@@ -3964,6 +3967,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ),
                     ));
                 }
+                pending_bitfield_checks.push((op, ops[4], ops[5]));
             }
             OP_GROUP_NON_UNIFORM_SHUFFLE => {
                 uses_subgroup_ops = true;
@@ -4368,7 +4372,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | OP_BITWISE_XOR
             | OP_BITWISE_AND
             | OP_NOT
-            | 201 // OpBitFieldInsert
+            | OP_BIT_FIELD_INSERT
             | OP_BIT_FIELD_S_EXTRACT
             | OP_BIT_FIELD_U_EXTRACT
             | 204 // OpBitReverse
@@ -4959,6 +4963,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "64-bit integer atomic opcode {atom_op} requires OpCapability Int64 and OpCapability Int64Atomics"
                 ),
             ));
+        }
+    }
+    for (bf_op, off_id, cnt_id) in pending_bitfield_checks {
+        for (label, op_id) in [("Offset", off_id), ("Count", cnt_id)] {
+            if let Some(&ty) = id_types.get(&op_id) {
+                if !int_types.contains_key(&ty) {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "bitfield opcode {bf_op} {label} operand %{op_id} must have scalar integer type (got type %{ty})"
+                        ),
+                    ));
+                }
+            }
         }
     }
     if uses_ray_query && (!has_ray_query_cap || !has_ray_query_ext) {

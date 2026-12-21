@@ -1943,6 +1943,7 @@ pub(crate) fn eval_builtin_call(
         | "WaveActiveAnyTrue"
         | "WaveActiveAllEqual"
         | "WaveActiveBallot"
+        | "WaveMatch"
         | "WaveActiveCountBits"
         | "WaveActiveSum"
         | "WaveActiveProduct"
@@ -5214,6 +5215,73 @@ fn emit_wave_intrinsic(
                 regs: vec![dst],
             })
         }
+        "WaveMatch" => {
+            expect_arg_count(l, name, args, 1, span)?;
+            let raw = l.eval_expr(&args[0])?;
+            let n = match raw.ty {
+                Ty::Scalar(_) => 1usize,
+                Ty::Vec(_, c) => usize::from(c),
+                _ => {
+                    l.free_val(&raw);
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        "`WaveMatch` expects a scalar or vector argument",
+                    ));
+                }
+            };
+            let sk = match raw.ty.scalar_kind() {
+                Some(s) => s,
+                None => {
+                    l.free_val(&raw);
+                    return Err(l.err(
+                        span,
+                        "X3017",
+                        "`WaveMatch` expects a scalar or vector argument",
+                    ));
+                }
+            };
+            let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
+            let is_16 = matches!(sk, ScalarTy::Int16 | ScalarTy::Uint16 | ScalarTy::Float16);
+            if is_64 && n > 2 {
+                l.free_val(&raw);
+                return Err(l.err(
+                    span,
+                    "X3017",
+                    "`WaveMatch` supports up to 2-component 64-bit vectors in SM5 lowering",
+                ));
+            }
+            let val = if sk == ScalarTy::Bool {
+                let bool_ty = if n == 1 {
+                    Ty::Scalar(ScalarTy::Bool)
+                } else {
+                    Ty::Vec(ScalarTy::Bool, n as u8)
+                };
+                let b = l.cast_val(&raw, &bool_ty, args[0].span)?;
+                l.free_val(&raw);
+                b
+            } else {
+                raw
+            };
+            let word_count = if is_64 { n * 2 } else { n } as u32;
+            let meta = word_count | if is_16 { 0x100 } else { 0 };
+            let dst = l.alloc_temp();
+            l.sm5.emit_body(
+                OP_WAVE_MATCH,
+                false,
+                false,
+                &[
+                    Op::dst_r(dst, 0xF),
+                    Op::src_r(val.regs[0], [0, 1, 2, 3]),
+                    Op::imm1(meta),
+                ],
+            );
+            l.free_val(&val);
+            Ok(Val {
+                ty: Ty::Vec(ScalarTy::Uint, 4),
+                regs: vec![dst],
+            })
+        }
         "WaveReadLaneAt" | "QuadReadLaneAt" => {
             expect_arg_count(l, name, args, 2, span)?;
             let val = l.eval_expr(&args[0])?;
@@ -5709,11 +5777,11 @@ fn emit_interlocked(
                     ));
                 }
             }
-            if !matches!(elem_ty.scalar_kind(), Some(ScalarTy::Int | ScalarTy::Uint)) {
+            if !matches!(elem_ty, Ty::Scalar(ScalarTy::Int | ScalarTy::Uint)) {
                 return Err(l.err(
                     args[0].span,
                     "X3025",
-                    format!("`{name}` on typed UAV requires int or uint element type"),
+                    format!("`{name}` on typed UAV requires scalar int or uint element type"),
                 ));
             }
             (

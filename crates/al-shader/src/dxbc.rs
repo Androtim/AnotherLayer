@@ -416,6 +416,7 @@ pub(crate) const SM5_OP_WAVE_READ_LANE_AT_F16: u16 = 0x3C8;
 pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_I16: u16 = 0x3C9;
 pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_U16: u16 = 0x3CA;
 pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_F16: u16 = 0x3CB;
+pub(crate) const SM5_OP_WAVE_MATCH: u16 = 0x3CC;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -985,6 +986,7 @@ pub enum Sm5Opcode {
     WaveReadLaneFirstI16,
     WaveReadLaneFirstU16,
     WaveReadLaneFirstF16,
+    WaveMatch,
     F32ToF64,
     F64ToF32,
     F64ToI32,
@@ -2075,6 +2077,7 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_WAVE_READ_LANE_FIRST_I16 => Sm5Opcode::WaveReadLaneFirstI16,
         SM5_OP_WAVE_READ_LANE_FIRST_U16 => Sm5Opcode::WaveReadLaneFirstU16,
         SM5_OP_WAVE_READ_LANE_FIRST_F16 => Sm5Opcode::WaveReadLaneFirstF16,
+        SM5_OP_WAVE_MATCH => Sm5Opcode::WaveMatch,
         SM5_OP_F32_TO_F64 => Sm5Opcode::F32ToF64,
         SM5_OP_F64_TO_F32 => Sm5Opcode::F64ToF32,
         SM5_OP_F64_TO_I32 => Sm5Opcode::F64ToI32,

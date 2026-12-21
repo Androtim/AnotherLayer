@@ -649,6 +649,7 @@ struct ProgramDecls {
     uses_wmp_f32: bool,
     uses_wmp_u64: bool,
     uses_wmp_f64: bool,
+    uses_wave_match: bool,
     uses_int64_atomics: bool,
     uav_buf_u64_keys: BTreeSet<(u32, u32)>,
     tgsm_u64_slots: BTreeSet<u32>,
@@ -805,6 +806,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
     let mut uses_wmp_f32 = false;
     let mut uses_wmp_u64 = false;
     let mut uses_wmp_f64 = false;
+    let mut uses_wave_match = false;
     let mut uses_int64_atomics = false;
     let mut uav_buf_u64_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut tgsm_u64_slots: BTreeSet<u32> = BTreeSet::new();
@@ -1777,6 +1779,11 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 uses_subgroup = true;
                 uses_subgroup_ballot = true;
             }
+            Sm5Opcode::WaveMatch => {
+                uses_subgroup = true;
+                uses_subgroup_ballot = true;
+                uses_wave_match = true;
+            }
             Sm5Opcode::WaveActiveIsum
             | Sm5Opcode::WaveActiveFsum
             | Sm5Opcode::WaveActiveImul
@@ -2309,6 +2316,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
         uses_wmp_f32,
         uses_wmp_u64,
         uses_wmp_f64,
+        uses_wave_match,
         uses_int64_atomics,
         uav_buf_u64_keys,
         tgsm_u64_slots,
@@ -3012,6 +3020,7 @@ struct LowerCtx<'a> {
     wmp_acc_f32: u32,
     wmp_acc_u64: u32,
     wmp_acc_f64: u32,
+    wave_match_res_var: u32,
     t_accel_struct: Option<u32>,
     t_ray_query: Option<u32>,
     accel_vars: BTreeMap<(u32, u32), u32>,
@@ -3274,6 +3283,7 @@ impl<'a> LowerCtx<'a> {
             wmp_acc_f32: 0,
             wmp_acc_u64: 0,
             wmp_acc_f64: 0,
+            wave_match_res_var: 0,
             t_accel_struct: None,
             t_ray_query: None,
             accel_vars: BTreeMap::new(),
@@ -5404,6 +5414,16 @@ impl<'a> LowerCtx<'a> {
                 SpvBuilder::push_inst(&mut self.b.body, OP_VARIABLE, &[ptr_fn_f64, v, SC_FUNCTION]);
                 self.wmp_acc_f64 = v;
             }
+        }
+        if self.decls.uses_wave_match {
+            let ptr_fn_v4u32 = self.ptr_type(SC_FUNCTION, self.t_v4u32);
+            let v = self.b.alloc();
+            SpvBuilder::push_inst(
+                &mut self.b.body,
+                OP_VARIABLE,
+                &[ptr_fn_v4u32, v, SC_FUNCTION],
+            );
+            self.wave_match_res_var = v;
         }
         self.r_cache = vec![CachedReg::default(); self.r_vars.len()];
         let zero_v4_const = {
@@ -11779,6 +11799,94 @@ impl<'a> LowerCtx<'a> {
                 for (lane, slot) in out.iter_mut().enumerate() {
                     if (dst.write_mask & (1 << lane)) != 0 {
                         *slot = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[ballot, lane as u32]);
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::WaveMatch => {
+                let (dst, s_src, s_meta) = ops3(insn)?;
+                let meta = self
+                    .eval_src_masked(s_meta, RegValKind::U32Raw, 0x1)
+                    .ok()
+                    .and_then(|_| {
+                        if s_meta.reg_type == Sm5RegType::Immediate32 {
+                            Some(s_meta.imm32[0])
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(1);
+                let word_count = (meta & 0xF).clamp(1, 4) as usize;
+                let mask16 = (meta & 0x100) != 0;
+                let mask = ((1u8 << word_count) - 1) & 0xF;
+                let raw_words = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mask_val = self.const_u32(0xFFFF);
+                let mut cmp_words = [0u32; 4];
+                for i in 0..word_count {
+                    cmp_words[i] = if mask16 {
+                        self.emit(OP_BITWISE_AND, self.t_u32, &[raw_words[i], mask_val])
+                    } else {
+                        raw_words[i]
+                    };
+                }
+                let res_var = self.wave_match_res_var;
+                let c0 = self.const_u32(0);
+                let zero_v4 = self.emit(OP_COMPOSITE_CONSTRUCT, self.t_v4u32, &[c0, c0, c0, c0]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[res_var, zero_v4]);
+
+                let header_lbl = self.b.alloc();
+                let body_lbl = self.b.alloc();
+                let matched_lbl = self.b.alloc();
+                let sel_merge_lbl = self.b.alloc();
+                let cont_lbl = self.b.alloc();
+                let merge_lbl = self.b.alloc();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_BRANCH, &[header_lbl]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[header_lbl]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_BRANCH, &[body_lbl]);
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[body_lbl]);
+                let mut eq_acc = 0u32;
+                for &cw in cmp_words.iter().take(word_count) {
+                    let cur = self.emit(
+                        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                        self.t_u32,
+                        &[scope, cw],
+                    );
+                    let eq_i = self.emit(OP_I_EQUAL, self.t_bool, &[cw, cur]);
+                    eq_acc = if eq_acc == 0 {
+                        eq_i
+                    } else {
+                        self.emit(OP_LOGICAL_AND, self.t_bool, &[eq_acc, eq_i])
+                    };
+                }
+                let bal = self.emit(OP_GROUP_NON_UNIFORM_BALLOT, self.t_v4u32, &[scope, eq_acc]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_SELECTION_MERGE, &[sel_merge_lbl, 0]);
+                SpvBuilder::push_inst(
+                    &mut self.b.body,
+                    OP_BRANCH_CONDITIONAL,
+                    &[eq_acc, matched_lbl, sel_merge_lbl],
+                );
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[matched_lbl]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_STORE, &[res_var, bal]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_BRANCH, &[merge_lbl]);
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[sel_merge_lbl]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_BRANCH, &[cont_lbl]);
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[cont_lbl]);
+                SpvBuilder::push_inst(&mut self.b.body, OP_BRANCH, &[header_lbl]);
+
+                SpvBuilder::push_inst(&mut self.b.body, OP_LABEL, &[merge_lbl]);
+                let res = self.emit(OP_LOAD, self.t_v4u32, &[res_var]);
+                let mut out = [0u32; 4];
+                for (lane, slot) in out.iter_mut().enumerate() {
+                    if (dst.write_mask & (1 << lane)) != 0 {
+                        *slot = self.emit(OP_COMPOSITE_EXTRACT, self.t_u32, &[res, lane as u32]);
                     }
                 }
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
