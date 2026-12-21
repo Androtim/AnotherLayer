@@ -2748,6 +2748,91 @@ hcb1_abi_fn!(pub hle_ecvt_s(
     0
 });
 
+fn format_crt_gcvt(value: f64, digits: i32) -> String {
+    if value.is_nan() {
+        return "1.#QNAN".to_string();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-1.#INF".to_string()
+        } else {
+            "1.#INF".to_string()
+        };
+    }
+    let sig = digits.clamp(1, 32) as usize;
+    let neg = value.is_sign_negative();
+    let abs_v = value.abs();
+    if abs_v == 0.0 {
+        return if neg {
+            "-0.".to_string()
+        } else {
+            "0.".to_string()
+        };
+    }
+    let exp = abs_v.log10().floor() as i32;
+    let sign_str = if neg { "-" } else { "" };
+    if exp >= -4 && exp < sig as i32 {
+        let frac = (sig as i32 - 1 - exp).max(0) as usize;
+        let mut s = format!("{abs_v:.frac$}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+        } else {
+            s.push('.');
+        }
+        format!("{sign_str}{s}")
+    } else {
+        let frac = sig.saturating_sub(1);
+        let raw = format!("{abs_v:.frac$e}");
+        let (mant_raw, exp_raw) = raw.split_once('e').unwrap_or(("0", "0"));
+        let mut mant = mant_raw.to_string();
+        if mant.contains('.') {
+            while mant.ends_with('0') {
+                mant.pop();
+            }
+            if mant.ends_with('.') {
+                mant.pop();
+            }
+        }
+        let exp_val: i32 = exp_raw.parse().unwrap_or(0);
+        let exp_sign = if exp_val < 0 { '-' } else { '+' };
+        let exp_abs = exp_val.unsigned_abs();
+        if exp_abs >= 100 {
+            format!("{sign_str}{mant}e{exp_sign}{exp_abs:03}")
+        } else {
+            format!("{sign_str}{mant}e{exp_sign}{exp_abs:02}")
+        }
+    }
+}
+
+hcb1_abi_fn!(pub hle_gcvt_s(
+    buffer: *mut u8,
+    size_in_bytes: usize,
+    value: f64,
+    digits: i32,
+) -> i32 {
+    if !is_valid_mut_ptr(buffer) || size_in_bytes == 0 || digits < 0 {
+        return 22; // EINVAL
+    }
+    let text = format_crt_gcvt(value, digits);
+    if text.len() >= size_in_bytes {
+        unsafe { *buffer = 0 };
+        return 34; // ERANGE
+    }
+    unsafe { write_cstr_buf(buffer, size_in_bytes, &text) };
+    0
+});
+
+hcb1_abi_fn!(pub hle_gcvt(value: f64, digits: i32, buffer: *mut u8) -> *mut u8 {
+    if !is_valid_mut_ptr(buffer) || digits < 0 {
+        return ptr::null_mut();
+    }
+    let text = format_crt_gcvt(value, digits);
+    unsafe { write_cstr_buf(buffer, 349, &text) };
+    buffer
+});
+
 hcb1_abi_fn!(pub hle_lc_collate_cp_func() -> u32 { CP_ACP });
 
 hcb1_abi_fn!(pub hle_lc_locale_name_func() -> *const *const u16 {
@@ -2970,6 +3055,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("ucrtbase.dll" | "msvcrt.dll", "strtok_s") => hle_strtok_s as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "asctime") => hle_asctime as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "_ecvt_s") => hle_ecvt_s as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "_gcvt") => hle_gcvt as *const () as usize,
+        ("ucrtbase.dll" | "msvcrt.dll", "_gcvt_s") => hle_gcvt_s as *const () as usize,
         ("ucrtbase.dll" | "msvcrt.dll", "___lc_collate_cp_func") => {
             hle_lc_collate_cp_func as *const () as usize
         }
@@ -3012,6 +3099,10 @@ mod tests {
             ("uxtheme.dll", "DrawThemeBackground"),
             ("ucrtbase.dll", "strtok_s"),
             ("ucrtbase.dll", "_ecvt_s"),
+            ("ucrtbase.dll", "_gcvt"),
+            ("ucrtbase.dll", "_gcvt_s"),
+            ("api-ms-win-crt-convert-l1-1-0.dll", "_gcvt"),
+            ("api-ms-win-crt-convert-l1-1-0.dll", "_gcvt_s"),
             ("msvcp140_atomic_wait.dll", "__std_atomic_wait_direct"),
         ];
         for (dll, sym) in samples {
@@ -3058,6 +3149,35 @@ mod tests {
             assert_eq!(hle_finite(f64::INFINITY), 0);
             assert_eq!(hle_isnan(f64::NAN), 1);
             assert_eq!(hle_isnan(3.5), 0);
+        }
+    }
+
+    #[test]
+    fn entry523_gcvt_and_gcvt_s_format_values() {
+        let mut buf = [0u8; 64];
+        unsafe {
+            let ret = hle_gcvt(12.345, 4, buf.as_mut_ptr());
+            assert_eq!(ret, buf.as_mut_ptr());
+            assert_eq!(
+                read_cstr_bounded(buf.as_ptr(), 64).as_deref(),
+                Some("12.35")
+            );
+
+            assert_eq!(hle_gcvt_s(buf.as_mut_ptr(), buf.len(), 0.0, 4), 0);
+            assert_eq!(read_cstr_bounded(buf.as_ptr(), 64).as_deref(), Some("0."));
+
+            assert_eq!(hle_gcvt_s(buf.as_mut_ptr(), buf.len(), -12345.0, 3), 0);
+            assert_eq!(
+                read_cstr_bounded(buf.as_ptr(), 64).as_deref(),
+                Some("-1.23e+04")
+            );
+
+            assert_eq!(hle_gcvt_s(buf.as_mut_ptr(), buf.len(), 42.0, 4), 0);
+            assert_eq!(read_cstr_bounded(buf.as_ptr(), 64).as_deref(), Some("42."));
+
+            assert_eq!(hle_gcvt_s(buf.as_mut_ptr(), 3, 12345.0, 4), 34);
+            assert_eq!(hle_gcvt_s(ptr::null_mut(), 16, 1.0, 4), 22);
+            assert!(hle_gcvt(1.0, -1, buf.as_mut_ptr()).is_null());
         }
     }
 
