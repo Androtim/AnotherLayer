@@ -35,11 +35,12 @@ use al_rhi::{
     D3d12ExecResourceKind, D3d12ExecResourceSpec, D3d12ExecRtAsInputs,
     D3d12ExecRtDispatchTableRegion, D3d12ExecRtHitGroupSpec, D3d12ExecRtPsoSpec,
     D3d12ExecRtShaderSpec, D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec,
-    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12ShaderContainerKind, D3d12VkExecutor,
-    ExecCacheStats, GraphicsDevice, GuestBarrier, GuestBufferDesc, GuestBufferId, GuestBufferRole,
-    GuestCommand, GuestCommandList, GuestImageDesc, GuestImageId, GuestImageRole,
-    GuestPipelineDesc, GuestPipelineId, GuestPipelineKind, GuestResourceState, GuestResourceTarget,
-    LiveSwapchainConfig, LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
+    D3d12ExecShaderBindingSpec, D3d12ExecStencilOpDesc, D3d12ExecUploadSlice,
+    D3d12ShaderContainerKind, D3d12VkExecutor, ExecCacheStats, GraphicsDevice, GuestBarrier,
+    GuestBufferDesc, GuestBufferId, GuestBufferRole, GuestCommand, GuestCommandList,
+    GuestImageDesc, GuestImageId, GuestImageRole, GuestPipelineDesc, GuestPipelineId,
+    GuestPipelineKind, GuestResourceState, GuestResourceTarget, LiveSwapchainConfig,
+    LiveSwapchainMetrics, MemoryBudgetSnapshot, PresentMode, RhiCapabilities,
     SwapchainPresentOutcome, SwapchainSurfaceTarget, Vertex3d, VulkanDevice,
 };
 use al_shader::{
@@ -1618,6 +1619,7 @@ impl Drop for GuestComObject {
                     if !is_bb {
                         if let Some(removed) = st.resources.remove(&self.id) {
                             st.reserved_tilings.remove(&self.id);
+                            st.unmapped_dirty_ranges.remove(&self.id);
                             if removed.resident {
                                 st.tracked_vram_used_bytes = st
                                     .tracked_vram_used_bytes
@@ -2354,6 +2356,7 @@ struct BridgeState {
     dsv_bindings: BTreeMap<u64, (u64, u32, u32, u32)>,
     descriptors: BTreeMap<u64, D3d12DescriptorEntry>,
     resources: BTreeMap<u64, ResourceEntry>,
+    unmapped_dirty_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
     heaps: BTreeMap<u64, HeapEntry>,
     tracked_vram_used_bytes: u64,
     root_sigs: BTreeMap<u64, Vec<u8>>,
@@ -2946,6 +2949,7 @@ impl D3D12ComBridge {
                 dsv_bindings: BTreeMap::new(),
                 descriptors: BTreeMap::new(),
                 resources: BTreeMap::new(),
+                unmapped_dirty_ranges: BTreeMap::new(),
                 heaps: BTreeMap::new(),
                 tracked_vram_used_bytes: 0,
                 root_sigs: BTreeMap::new(),
@@ -4371,7 +4375,8 @@ impl D3D12ComBridge {
         raw_d3d12_barriers: usize,
     ) -> Result<(), AlError> {
         let mut resources_spec = Vec::<D3d12ExecResourceSpec>::new();
-        let mut upload_pairs = Vec::<(u64, Vec<u8>)>::new();
+        let mut upload_pairs = Vec::<OwnedUploadSlice>::new();
+        let mut upload_ranges = UploadRangeTracker::default();
         let mut readback_targets = Vec::<(u64, usize)>::new();
         let mut gfx_psos = Vec::<D3d12ExecGraphicsPsoSpec>::new();
         let mut cmp_psos = Vec::<D3d12ExecComputePsoSpec>::new();
@@ -4723,11 +4728,16 @@ impl D3D12ComBridge {
                         }
                         RecordedD3d12Op::SetVertexBuffers { start_slot, views } => {
                             let mut resolved = Vec::with_capacity(views.len());
-                            for v in views {
+                            for (idx, v) in views.iter().enumerate() {
                                 if let Some((rid, off)) =
                                     resolve_gpu_va(&st.resources, v.buffer_location)
                                 {
                                     referenced_ids.push(rid);
+                                    let sz = u64::from(v.size_in_bytes);
+                                    upload_ranges.record_opt_range(rid, off, sz);
+                                    split_render_state
+                                        .vb_ranges
+                                        .insert(start_slot + idx as u32, (rid, off, sz));
                                     resolved.push((rid, off, v.stride_in_bytes));
                                 }
                             }
@@ -4741,10 +4751,16 @@ impl D3D12ComBridge {
                                 resolve_gpu_va(&st.resources, v.buffer_location).map(
                                     |(rid, off)| {
                                         referenced_ids.push(rid);
+                                        let sz = u64::from(v.size_in_bytes);
+                                        upload_ranges.record_opt_range(rid, off, sz);
+                                        split_render_state.ib_range = Some(Some((rid, off, sz)));
                                         (rid, off, v.format)
                                     },
                                 )
                             });
+                            if resolved.is_none() {
+                                split_render_state.ib_range = Some(None);
+                            }
                             exec_commands.push(D3d12ExecCommand::SetIndexBuffer(resolved));
                         }
                         RecordedD3d12Op::CopyBufferRegion {
@@ -4756,6 +4772,7 @@ impl D3D12ComBridge {
                         } => {
                             referenced_ids.push(*dst_id);
                             referenced_ids.push(*src_id);
+                            upload_ranges.record_range(*src_id, *src_offset, *num_bytes);
                             maybe_queue_readback(
                                 &st.resources,
                                 *dst_id,
@@ -4870,6 +4887,15 @@ impl D3D12ComBridge {
                                         * u64::from(pitch)
                                         + u64::from(bx) * u64::from(bytes_per_pixel_for_format(fmt))
                                 };
+                                let copy_src_offset =
+                                    src_footprint.offset.saturating_add(box_byte_shift);
+                                if let Some(fp_bytes) =
+                                    copy_buffer_to_texture_byte_len(fmt, pitch, mw, mh, md)
+                                {
+                                    upload_ranges.record_range(*src_id, copy_src_offset, fp_bytes);
+                                } else {
+                                    upload_ranges.record_full(*src_id);
+                                }
                                 exec_commands.push(D3d12ExecCommand::CopyBufferToTexture {
                                     dst_tex_id: *dst_id,
                                     dst_mip: mip,
@@ -4878,7 +4904,7 @@ impl D3D12ComBridge {
                                     dst_y: *dst_y,
                                     dst_z: *dst_z,
                                     src_buf_id: *src_id,
-                                    src_offset: src_footprint.offset.saturating_add(box_byte_shift),
+                                    src_offset: copy_src_offset,
                                     row_pitch: pitch,
                                     width: mw,
                                     height: mh,
@@ -5030,6 +5056,7 @@ impl D3D12ComBridge {
                             });
                             if is_buf {
                                 let len = st.resources.get(src_id).map_or(0, |r| r.desc.width);
+                                upload_ranges.record_full(*src_id);
                                 exec_commands.push(D3d12ExecCommand::CopyBufferRegion {
                                     dst_id: *dst_id,
                                     dst_offset: 0,
@@ -5083,6 +5110,7 @@ impl D3D12ComBridge {
                                     &gfx_views,
                                     &mut referenced_ids,
                                 );
+                                upload_ranges.record_bound_slots(&bindings);
                                 exec_commands.push(D3d12ExecCommand::DrawInstanced {
                                     pso_id: pid,
                                     bindings,
@@ -5114,6 +5142,7 @@ impl D3D12ComBridge {
                                     &gfx_views,
                                     &mut referenced_ids,
                                 );
+                                upload_ranges.record_bound_slots(&bindings);
                                 exec_commands.push(D3d12ExecCommand::DrawIndexedInstanced {
                                     pso_id: pid,
                                     bindings,
@@ -5148,6 +5177,24 @@ impl D3D12ComBridge {
                                             args: vec![D3d12IndirectArgKind::DrawIndexed],
                                         },
                                     );
+                                let min_stride = sig
+                                    .args
+                                    .iter()
+                                    .map(|a| u64::from(a.byte_size()))
+                                    .sum::<u64>();
+                                let eff_stride = u64::from(sig.byte_stride).max(min_stride);
+                                if eff_stride > 0 {
+                                    upload_ranges.record_range(
+                                        *arg_res_id,
+                                        *arg_offset,
+                                        eff_stride.saturating_mul(u64::from(*max_count)),
+                                    );
+                                } else {
+                                    upload_ranges.record_full(*arg_res_id);
+                                }
+                                if let Some(cid) = nonzero_count_id {
+                                    upload_ranges.record_range(cid, *count_offset, 4);
+                                }
                                 let is_compute_pso =
                                     st.psos.get(&pid).is_some_and(|p| p.is_compute);
                                 let rs_id = if is_compute_pso {
@@ -5201,6 +5248,7 @@ impl D3D12ComBridge {
                                         nonzero_count_id,
                                         *count_offset,
                                         &mut referenced_ids,
+                                        &mut upload_ranges,
                                         &mut exec_commands,
                                     );
                                 } else if has_state_prefix {
@@ -5256,6 +5304,7 @@ impl D3D12ComBridge {
                                         },
                                         &mut referenced_ids,
                                     );
+                                    upload_ranges.record_bound_slots(&bindings);
                                     match terminal {
                                         D3d12IndirectArgKind::Dispatch => {
                                             if nonzero_count_id.is_some() {
@@ -5337,6 +5386,7 @@ impl D3D12ComBridge {
                                     &cmp_views,
                                     &mut referenced_ids,
                                 );
+                                upload_ranges.record_bound_slots(&bindings);
                                 exec_commands.push(D3d12ExecCommand::Dispatch {
                                     pso_id: pid,
                                     bindings,
@@ -5361,6 +5411,7 @@ impl D3D12ComBridge {
                                     &gfx_views,
                                     &mut referenced_ids,
                                 );
+                                upload_ranges.record_bound_slots(&bindings);
                                 exec_commands.push(D3d12ExecCommand::DispatchMesh {
                                     pso_id: pid,
                                     bindings,
@@ -5449,6 +5500,17 @@ impl D3D12ComBridge {
                                                     continue;
                                                 };
                                                 referenced_ids.push(v_rid);
+                                                if t.vertex_count > 0 && t.vertex_stride > 0 {
+                                                    upload_ranges.record_range(
+                                                        v_rid,
+                                                        v_off,
+                                                        u64::from(t.vertex_count).saturating_mul(
+                                                            u64::from(t.vertex_stride),
+                                                        ),
+                                                    );
+                                                } else {
+                                                    upload_ranges.record_full(v_rid);
+                                                }
                                                 let (i_rid, i_off) = if t.index_va != 0
                                                     && t.index_count > 0
                                                 {
@@ -5456,6 +5518,17 @@ impl D3D12ComBridge {
                                                         resolve_gpu_va(&st.resources, t.index_va)
                                                     {
                                                         referenced_ids.push(ir);
+                                                        let idx_sz = if t.index_format == 57 {
+                                                            2u64
+                                                        } else {
+                                                            4u64
+                                                        };
+                                                        upload_ranges.record_range(
+                                                            ir,
+                                                            io,
+                                                            u64::from(t.index_count)
+                                                                .saturating_mul(idx_sz),
+                                                        );
                                                         (Some(ir), io)
                                                     } else {
                                                         (None, 0)
@@ -5485,6 +5558,17 @@ impl D3D12ComBridge {
                                                     continue;
                                                 };
                                                 referenced_ids.push(a_rid);
+                                                if a.aabb_count > 0 && a.aabb_stride > 0 {
+                                                    upload_ranges.record_range(
+                                                        a_rid,
+                                                        a_off,
+                                                        u64::from(a.aabb_count).saturating_mul(
+                                                            u64::from(a.aabb_stride),
+                                                        ),
+                                                    );
+                                                } else {
+                                                    upload_ranges.record_full(a_rid);
+                                                }
                                                 specs.push(D3d12ExecRtGeomSpec::Aabbs(
                                                     D3d12ExecRtAabbGeomSpec {
                                                         aabb_res_id: a_rid,
@@ -5516,12 +5600,23 @@ impl D3D12ComBridge {
                                         continue;
                                     };
                                     referenced_ids.push(inst_res_id);
-                                    let inst_bytes =
-                                        read_resource_bytes(&st, inst_res_id).unwrap_or_default();
+                                    let inst_total = u64::from(*num_instances).saturating_mul(64);
+                                    upload_ranges.record_range(
+                                        inst_res_id,
+                                        inst_offset,
+                                        inst_total,
+                                    );
+                                    let inst_bytes = read_resource_range(
+                                        &st,
+                                        inst_res_id,
+                                        inst_offset,
+                                        inst_total,
+                                    )
+                                    .unwrap_or_default();
                                     let mut blas_targets =
                                         Vec::with_capacity(*num_instances as usize);
                                     for i in 0..(*num_instances as usize) {
-                                        let off = inst_offset as usize + i * 64;
+                                        let off = i * 64;
                                         let blas_va =
                                             inst_bytes.get(off + 56..off + 64).map_or(0, |b| {
                                                 u64::from_le_bytes(b.try_into().unwrap())
@@ -5577,6 +5672,7 @@ impl D3D12ComBridge {
                                     &cmp_views,
                                     &mut referenced_ids,
                                 );
+                                upload_ranges.record_bound_slots(&bindings);
                                 let mut map_region = |va: u64, sz: u64, stride: u64| {
                                     if va == 0 || sz == 0 {
                                         return D3d12ExecRtDispatchTableRegion::default();
@@ -5585,6 +5681,7 @@ impl D3D12ComBridge {
                                         resolve_gpu_va(&st.resources, va)
                                     {
                                         referenced_ids.push(res_id);
+                                        upload_ranges.record_range(res_id, offset, sz);
                                         D3d12ExecRtDispatchTableRegion {
                                             res_id,
                                             offset,
@@ -5619,6 +5716,7 @@ impl D3D12ComBridge {
                         } => {
                             if *buffer_res_id != 0 {
                                 referenced_ids.push(*buffer_res_id);
+                                upload_ranges.record_range(*buffer_res_id, *offset, 8);
                             }
                             exec_commands.push(D3d12ExecCommand::SetPredication {
                                 buffer_res_id: *buffer_res_id,
@@ -5798,10 +5896,11 @@ impl D3D12ComBridge {
                     }
                 }
 
-                collect_referenced_uploads(&mut st, &referenced_ids, &mut upload_pairs);
+                collect_referenced_uploads(&mut st, &upload_ranges, &mut upload_pairs);
                 batch_referenced_ids.extend(referenced_ids.iter().copied());
                 resources_spec = collect_exec_resource_specs_for_batch(&st, &batch_referenced_ids);
                 referenced_ids.clear();
+                upload_ranges.clear();
             }
 
             if let Some(PendingGpuIndirectExpand {
@@ -5822,9 +5921,9 @@ impl D3D12ComBridge {
                     split_render_state.observe(&exec_commands[split_exec_scan_start..]);
                 }
                 let (gpu_arg_bytes, gpu_count_override) = {
-                    let upload_slices: Vec<(u64, &[u8])> = upload_pairs
+                    let upload_slices: Vec<D3d12ExecUploadSlice<'_>> = upload_pairs
                         .iter()
-                        .map(|(rid, v)| (*rid, v.as_slice()))
+                        .map(|u| D3d12ExecUploadSlice::new(u.res_id, u.offset, u.bytes.as_slice()))
                         .collect();
                     let mut vk_guard = self
                         .vk_exec
@@ -5842,7 +5941,7 @@ impl D3D12ComBridge {
                         || !pending_wait_fences.is_empty()
                     {
                         let waits = std::mem::take(&mut pending_wait_fences);
-                        let _pre_res = exec.0.execute_batch_on_queue(
+                        let _pre_res = exec.0.execute_batch_on_queue_slices(
                             queue_kind,
                             &resources_spec,
                             &upload_slices,
@@ -5897,7 +5996,11 @@ impl D3D12ComBridge {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !is_compute_pso {
-                    split_render_state.emit_into(&mut referenced_ids, &mut exec_commands);
+                    split_render_state.emit_into_with_ranges(
+                        &mut referenced_ids,
+                        &mut upload_ranges,
+                        &mut exec_commands,
+                    );
                 }
                 let (arg_bytes, arg_base_offset) = if let Some(bytes) = gpu_arg_bytes {
                     (bytes, 0usize)
@@ -5946,12 +6049,14 @@ impl D3D12ComBridge {
                     arg_base_offset,
                     eff_count,
                     &mut referenced_ids,
+                    &mut upload_ranges,
                     &mut exec_commands,
                 );
-                collect_referenced_uploads(&mut st, &referenced_ids, &mut upload_pairs);
+                collect_referenced_uploads(&mut st, &upload_ranges, &mut upload_pairs);
                 batch_referenced_ids.extend(referenced_ids.iter().copied());
                 resources_spec = collect_exec_resource_specs_for_batch(&st, &batch_referenced_ids);
                 referenced_ids.clear();
+                upload_ranges.clear();
                 if op_idx < ops_all.len() {
                     continue;
                 }
@@ -5960,9 +6065,9 @@ impl D3D12ComBridge {
             break;
         }
 
-        let upload_slices: Vec<(u64, &[u8])> = upload_pairs
+        let upload_slices: Vec<D3d12ExecUploadSlice<'_>> = upload_pairs
             .iter()
-            .map(|(rid, v)| (*rid, v.as_slice()))
+            .map(|u| D3d12ExecUploadSlice::new(u.res_id, u.offset, u.bytes.as_slice()))
             .collect();
 
         if !upload_slices.is_empty() {
@@ -5981,7 +6086,7 @@ impl D3D12ComBridge {
                 ));
             };
             let sync_wait = !readback_targets.is_empty() || has_query_resolves;
-            exec.0.execute_batch_on_queue(
+            exec.0.execute_batch_on_queue_slices(
                 queue_kind,
                 &resources_spec,
                 &upload_slices,
@@ -7478,7 +7583,9 @@ struct IndirectSplitRenderState {
     scissors: Option<Vec<[i32; 4]>>,
     topology: Option<u32>,
     vbs: BTreeMap<u32, (u64, u64, u32)>,
+    vb_ranges: BTreeMap<u32, (u64, u64, u64)>,
     ib: Option<Option<(u64, u64, u32)>>,
+    ib_range: Option<Option<(u64, u64, u64)>>,
 }
 
 impl IndirectSplitRenderState {
@@ -7520,7 +7627,18 @@ impl IndirectSplitRenderState {
         }
     }
 
+    #[cfg(test)]
     fn emit_into(&self, referenced_ids: &mut Vec<u64>, exec_commands: &mut Vec<D3d12ExecCommand>) {
+        let mut ignored = UploadRangeTracker::default();
+        self.emit_into_with_ranges(referenced_ids, &mut ignored, exec_commands);
+    }
+
+    fn emit_into_with_ranges(
+        &self,
+        referenced_ids: &mut Vec<u64>,
+        upload_ranges: &mut UploadRangeTracker,
+        exec_commands: &mut Vec<D3d12ExecCommand>,
+    ) {
         if let Some(ref overrides) = self.rtv_format_overrides {
             exec_commands.push(D3d12ExecCommand::SetRenderTargetFormatOverrides {
                 rtv_dxgi_formats: overrides.clone(),
@@ -7544,6 +7662,15 @@ impl IndirectSplitRenderState {
         for (&slot, &(rid, off, stride)) in &self.vbs {
             if rid != 0 {
                 referenced_ids.push(rid);
+                if let Some(&(rrid, roff, rsz)) = self.vb_ranges.get(&slot) {
+                    if rrid == rid && roff == off {
+                        upload_ranges.record_opt_range(rid, off, rsz);
+                    } else {
+                        upload_ranges.record_full(rid);
+                    }
+                } else {
+                    upload_ranges.record_full(rid);
+                }
             }
             exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
                 start_slot: slot,
@@ -7551,9 +7678,18 @@ impl IndirectSplitRenderState {
             });
         }
         if let Some(ib) = self.ib {
-            if let Some((rid, _, _)) = ib {
+            if let Some((rid, off, _)) = ib {
                 if rid != 0 {
                     referenced_ids.push(rid);
+                    if let Some(Some((rrid, roff, rsz))) = self.ib_range {
+                        if rrid == rid && roff == off {
+                            upload_ranges.record_opt_range(rid, off, rsz);
+                        } else {
+                            upload_ranges.record_full(rid);
+                        }
+                    } else {
+                        upload_ranges.record_full(rid);
+                    }
                 }
             }
             exec_commands.push(D3d12ExecCommand::SetIndexBuffer(ib));
@@ -7561,28 +7697,237 @@ impl IndirectSplitRenderState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_referenced_uploads(
-    st: &mut BridgeState,
-    referenced_ids: &[u64],
-    upload_pairs: &mut Vec<(u64, Vec<u8>)>,
-) {
-    let mut upload_ids = Vec::<u64>::new();
-    for (&rid, res) in &st.resources {
-        if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-            && (((res.heap_kind == 2 || res.host_upload_capable) && referenced_ids.contains(&rid))
-                || res.dirty_from_cpu)
-        {
-            upload_ids.push(rid);
+const MAX_UPLOAD_RANGES_PER_BUFFER: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UploadByteCoverage {
+    Full,
+    Ranges(Vec<(u64, u64)>),
+}
+
+#[derive(Debug, Default, Clone)]
+struct UploadRangeTracker {
+    entries: BTreeMap<u64, UploadByteCoverage>,
+}
+
+struct OwnedUploadSlice {
+    res_id: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+fn merge_byte_interval(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (ns, ne) = ranges[read];
+        if ns <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(ne);
+        } else {
+            write += 1;
+            ranges[write] = (ns, ne);
         }
     }
-    for rid in upload_ids {
-        if let Some(bytes) = read_resource_bytes(st, rid) {
-            upload_pairs.push((rid, bytes));
+    ranges.truncate(write + 1);
+    if ranges.len() > MAX_UPLOAD_RANGES_PER_BUFFER {
+        let lo = ranges[0].0;
+        let hi = ranges[ranges.len() - 1].1;
+        ranges.clear();
+        ranges.push((lo, hi));
+    }
+}
+
+impl UploadRangeTracker {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn record_full(&mut self, res_id: u64) {
+        if res_id == 0 {
+            return;
+        }
+        self.entries.insert(res_id, UploadByteCoverage::Full);
+    }
+
+    fn record_range(&mut self, res_id: u64, offset: u64, size: u64) {
+        if res_id == 0 || size == 0 {
+            return;
+        }
+        let end = offset.saturating_add(size);
+        if end <= offset {
+            self.record_full(res_id);
+            return;
+        }
+        match self.entries.get_mut(&res_id) {
+            Some(UploadByteCoverage::Full) => {}
+            Some(UploadByteCoverage::Ranges(ranges)) => {
+                merge_byte_interval(ranges, offset, end);
+            }
+            None => {
+                self.entries
+                    .insert(res_id, UploadByteCoverage::Ranges(vec![(offset, end)]));
+            }
+        }
+    }
+
+    fn record_opt_range(&mut self, res_id: u64, offset: u64, size: u64) {
+        if res_id == 0 {
+            return;
+        }
+        if size == 0 {
+            self.record_full(res_id);
+        } else {
+            self.record_range(res_id, offset, size);
+        }
+    }
+
+    fn record_resolved_binding(&mut self, binding: &D3d12ExecResolvedBinding) {
+        match binding {
+            D3d12ExecResolvedBinding::UniformBuffer {
+                resource_id,
+                offset,
+                size,
+            }
+            | D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id,
+                offset,
+                size,
+            }
+            | D3d12ExecResolvedBinding::TexelBuffer {
+                resource_id,
+                offset,
+                size,
+                ..
+            } => {
+                self.record_opt_range(*resource_id, *offset, *size);
+            }
+            D3d12ExecResolvedBinding::AccelerationStructure { resource_id, .. } => {
+                self.record_full(*resource_id);
+            }
+            D3d12ExecResolvedBinding::DescriptorArray(items) => {
+                for (_, item) in items {
+                    self.record_resolved_binding(item);
+                }
+            }
+            D3d12ExecResolvedBinding::InlineConstants { .. }
+            | D3d12ExecResolvedBinding::TextureSrv { .. }
+            | D3d12ExecResolvedBinding::StorageImage { .. }
+            | D3d12ExecResolvedBinding::Sampler { .. } => {}
+        }
+    }
+
+    fn record_bound_slots(&mut self, slots: &[D3d12ExecBoundSlot]) {
+        for slot in slots {
+            self.record_resolved_binding(&slot.payload);
+        }
+    }
+}
+
+fn copy_buffer_to_texture_byte_len(
+    fmt: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> Option<u64> {
+    if fmt == 0 {
+        return None;
+    }
+    let w = width.max(1);
+    let h = height.max(1);
+    let d = depth.max(1);
+    let (rows_per_slice, row_bytes) = if let Some(bb) = bc_block_bytes_for_format(fmt) {
+        (h.div_ceil(4), u64::from(w.div_ceil(4)) * u64::from(bb))
+    } else {
+        (h, u64::from(w) * u64::from(bytes_per_pixel_for_format(fmt)))
+    };
+    let row_stride = u64::from(pitch).max(row_bytes);
+    let slice_bytes = u64::from(rows_per_slice).saturating_mul(row_stride);
+    let single_slice = u64::from(rows_per_slice - 1)
+        .saturating_mul(row_stride)
+        .saturating_add(row_bytes);
+    Some(
+        u64::from(d - 1)
+            .saturating_mul(slice_bytes)
+            .saturating_add(single_slice),
+    )
+}
+
+fn collect_referenced_uploads(
+    st: &mut BridgeState,
+    upload_ranges: &UploadRangeTracker,
+    upload_slices: &mut Vec<OwnedUploadSlice>,
+) {
+    let mut upload_plans = Vec::<(u64, UploadByteCoverage)>::new();
+    for (&rid, res) in &st.resources {
+        if res.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
+        let is_upload_buf = res.heap_kind == 2 || res.host_upload_capable;
+        let cmd_cov = upload_ranges.entries.get(&rid);
+        let unmapped = st.unmapped_dirty_ranges.get(&rid);
+        let has_unmapped = unmapped.is_some_and(|v| !v.is_empty());
+        if cmd_cov.is_none() && !res.dirty_from_cpu && !has_unmapped {
+            continue;
+        }
+        if !is_upload_buf && !res.dirty_from_cpu && !has_unmapped {
+            continue;
+        }
+        let coverage = match cmd_cov {
+            Some(UploadByteCoverage::Full) => UploadByteCoverage::Full,
+            Some(UploadByteCoverage::Ranges(cmd_r)) => {
+                let mut merged = cmd_r.clone();
+                if let Some(ur) = unmapped {
+                    for &(s, e) in ur {
+                        merge_byte_interval(&mut merged, s, e);
+                    }
+                }
+                UploadByteCoverage::Ranges(merged)
+            }
+            None => {
+                if let Some(ur) = unmapped.filter(|v| !v.is_empty()) {
+                    UploadByteCoverage::Ranges(ur.clone())
+                } else {
+                    UploadByteCoverage::Full
+                }
+            }
+        };
+        upload_plans.push((rid, coverage));
+    }
+    for (rid, coverage) in upload_plans {
+        match coverage {
+            UploadByteCoverage::Full => {
+                if let Some(bytes) = read_resource_bytes(st, rid) {
+                    if !bytes.is_empty() {
+                        upload_slices.push(OwnedUploadSlice {
+                            res_id: rid,
+                            offset: 0,
+                            bytes,
+                        });
+                    }
+                }
+            }
+            UploadByteCoverage::Ranges(ranges) => {
+                for (start, end) in ranges {
+                    let len = end.saturating_sub(start);
+                    if let Some(bytes) = read_resource_range(st, rid, start, len) {
+                        upload_slices.push(OwnedUploadSlice {
+                            res_id: rid,
+                            offset: start,
+                            bytes,
+                        });
+                    }
+                }
+            }
         }
         if let Some(res) = st.resources.get_mut(&rid) {
             res.dirty_from_cpu = false;
         }
+        st.unmapped_dirty_ranges.remove(&rid);
     }
 }
 
@@ -7602,6 +7947,7 @@ fn emit_cpu_expanded_indirect(
     count_res_id: Option<u64>,
     count_offset: u64,
     referenced_ids: &mut Vec<u64>,
+    upload_ranges: &mut UploadRangeTracker,
     exec_commands: &mut Vec<D3d12ExecCommand>,
 ) {
     let Some(bytes) = read_resource_bytes(st, arg_res_id) else {
@@ -7631,6 +7977,7 @@ fn emit_cpu_expanded_indirect(
         arg_offset as usize,
         effective_count,
         referenced_ids,
+        upload_ranges,
         exec_commands,
     );
 }
@@ -7649,6 +7996,7 @@ fn emit_indirect_commands_from_bytes(
     arg_base_offset: usize,
     effective_count: u32,
     referenced_ids: &mut Vec<u64>,
+    upload_ranges: &mut UploadRangeTracker,
     exec_commands: &mut Vec<D3d12ExecCommand>,
 ) {
     let stride = (sig.byte_stride as usize).max(
@@ -7677,9 +8025,11 @@ fn emit_indirect_commands_from_bytes(
             match *arg {
                 D3d12IndirectArgKind::VertexBufferView { slot } => {
                     let va = r_u64(0);
+                    let vb_size = u64::from(r_u32(8));
                     let vb_stride = r_u32(12);
                     if let Some((rid, off)) = resolve_gpu_va(&st.resources, va) {
                         referenced_ids.push(rid);
+                        upload_ranges.record_opt_range(rid, off, vb_size);
                         exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
                             start_slot: slot,
                             views: vec![(rid, off, vb_stride)],
@@ -7688,9 +8038,11 @@ fn emit_indirect_commands_from_bytes(
                 }
                 D3d12IndirectArgKind::IndexBufferView => {
                     let va = r_u64(0);
+                    let ib_size = u64::from(r_u32(8));
                     let fmt = r_u32(12);
                     if let Some((rid, off)) = resolve_gpu_va(&st.resources, va) {
                         referenced_ids.push(rid);
+                        upload_ranges.record_opt_range(rid, off, ib_size);
                         exec_commands.push(D3d12ExecCommand::SetIndexBuffer(Some((rid, off, fmt))));
                     }
                 }
@@ -7728,6 +8080,7 @@ fn emit_indirect_commands_from_bytes(
                         &local_views,
                         referenced_ids,
                     );
+                    upload_ranges.record_bound_slots(&bindings);
                     exec_commands.push(D3d12ExecCommand::DrawInstanced {
                         pso_id: pid,
                         bindings,
@@ -7748,6 +8101,7 @@ fn emit_indirect_commands_from_bytes(
                         &local_views,
                         referenced_ids,
                     );
+                    upload_ranges.record_bound_slots(&bindings);
                     exec_commands.push(D3d12ExecCommand::DrawIndexedInstanced {
                         pso_id: pid,
                         bindings,
@@ -7769,6 +8123,7 @@ fn emit_indirect_commands_from_bytes(
                         &local_views,
                         referenced_ids,
                     );
+                    upload_ranges.record_bound_slots(&bindings);
                     exec_commands.push(D3d12ExecCommand::Dispatch {
                         pso_id: pid,
                         bindings,
@@ -8102,6 +8457,28 @@ fn read_resource_bytes(st: &BridgeState, id: u64) -> Option<Vec<u8>> {
         if offset < end {
             return Some(heap.data[offset..end].to_vec());
         }
+    }
+    None
+}
+
+fn read_resource_range(st: &BridgeState, id: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+    if len == 0 {
+        return None;
+    }
+    let res = st.resources.get(&id)?;
+    let start = usize::try_from(offset).ok()?;
+    let slice_len = usize::try_from(len).ok()?;
+    if let Some(buf) = res.cpu_backing.as_ref() {
+        let end = start.saturating_add(slice_len).min(buf.len());
+        return (start < end).then(|| buf[start..end].to_vec());
+    }
+    if let Some((heap_id, heap_off)) = res.placed_heap {
+        let heap = st.heaps.get(&heap_id)?;
+        let res_len = resource_backing_len(&res.desc);
+        let res_end = heap_off.saturating_add(res_len).min(heap.data.len());
+        let abs_start = heap_off.saturating_add(start);
+        let abs_end = abs_start.saturating_add(slice_len).min(res_end);
+        return (abs_start < abs_end).then(|| heap.data[abs_start..abs_end].to_vec());
     }
     None
 }
@@ -19526,9 +19903,33 @@ unsafe fn d3d12_res_map_impl(
 unsafe fn d3d12_res_unmap_impl(
     this: *mut GuestComObject,
     _subresource: u32,
-    _p_written_range: *const D3d12Range,
+    p_written_range: *const D3d12Range,
 ) {
-    let _ = valid_obj(this);
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    if p_written_range.is_null() {
+        return;
+    }
+    let range = ptr::read_unaligned(p_written_range);
+    if range.end <= range.begin {
+        return;
+    }
+    let mut st = obj
+        .bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = st.resources.get_mut(&obj.id) {
+        if entry.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+            && !entry.is_swapchain_backbuffer
+            && (entry.heap_kind != 3 || entry.host_upload_capable)
+        {
+            entry.dirty_from_cpu = true;
+            let ranges = st.unmapped_dirty_ranges.entry(obj.id).or_default();
+            merge_byte_interval(ranges, range.begin, range.end);
+        }
+    }
 }
 
 unsafe fn d3d12_res_get_desc_impl(
@@ -20290,3 +20691,393 @@ const fn vtable_for_kind(kind: ComObjectKind) -> *const *const c_void {
 #[cfg(test)]
 #[path = "d3d12_com_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod entry506_upload_range_tests {
+    use super::*;
+
+    fn make_synthetic_bridge() -> Arc<D3D12ComBridge> {
+        let sim =
+            crate::SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "entry506-upload-range-test",
+            "AnotherLayer",
+            "0.1.0",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        D3D12ComBridge::new(caps, budget, None, None, rec).expect("synthetic D3D12ComBridge")
+    }
+
+    fn make_buffer_entry(
+        width: u64,
+        heap_kind: u32,
+        host_upload_capable: bool,
+        dirty_from_cpu: bool,
+        gpu_va: u64,
+    ) -> ResourceEntry {
+        let desc = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            layout: 1,
+            ..Default::default()
+        };
+        let len = resource_backing_len(&desc);
+        ResourceEntry {
+            desc,
+            heap_kind,
+            host_upload_capable,
+            dirty_from_cpu,
+            current_state: 0,
+            gpu_va,
+            cpu_backing: Some(Pin::new(vec![0u8; len].into_boxed_slice())),
+            placed_heap: None,
+            vram_charged_bytes: 0,
+            is_swapchain_backbuffer: false,
+            resident: true,
+            residency_count: 1,
+            residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+            is_reserved: false,
+        }
+    }
+
+    #[test]
+    fn merge_byte_interval_coalesces_adjacent_overlapping_and_caps() {
+        let mut ranges = Vec::new();
+        merge_byte_interval(&mut ranges, 100, 150);
+        merge_byte_interval(&mut ranges, 200, 220);
+        merge_byte_interval(&mut ranges, 150, 200);
+        merge_byte_interval(&mut ranges, 50, 110);
+        merge_byte_interval(&mut ranges, 300, 300); // empty ignored
+        merge_byte_interval(&mut ranges, 400, 350); // inverted ignored
+        assert_eq!(ranges, vec![(50, 220)]);
+
+        // Exceeding MAX_UPLOAD_RANGES_PER_BUFFER collapses safely to enclosing span.
+        let mut many = Vec::new();
+        for i in 0..=(MAX_UPLOAD_RANGES_PER_BUFFER as u64) {
+            let s = i * 16;
+            merge_byte_interval(&mut many, s, s + 8);
+        }
+        assert_eq!(many.len(), 1);
+        assert_eq!(many[0].0, 0);
+        assert_eq!(many[0].1, MAX_UPLOAD_RANGES_PER_BUFFER as u64 * 16 + 8);
+        for i in
+            (MAX_UPLOAD_RANGES_PER_BUFFER as u64 + 1)..(MAX_UPLOAD_RANGES_PER_BUFFER as u64 + 5)
+        {
+            let s = i * 16;
+            merge_byte_interval(&mut many, s, s + 8);
+        }
+        assert_eq!(many.len(), 5);
+        assert!(many.len() <= MAX_UPLOAD_RANGES_PER_BUFFER);
+    }
+
+    #[test]
+    fn tracker_merges_ranges_and_falls_back_to_full() {
+        let mut tr = UploadRangeTracker::default();
+        tr.record_range(1, 512, 256);
+        tr.record_range(1, 768, 128);
+        tr.record_range(1, 4096, 64);
+        assert_eq!(
+            tr.entries.get(&1),
+            Some(&UploadByteCoverage::Ranges(vec![(512, 896), (4096, 4160)]))
+        );
+
+        // Zero-length opt_range falls back to Full and dominates later ranges.
+        tr.record_opt_range(2, 128, 0);
+        tr.record_range(2, 0, 64);
+        assert_eq!(tr.entries.get(&2), Some(&UploadByteCoverage::Full));
+
+        // Bound slot recording covers CBV, SRV, TexelBuffer, AS, and DescriptorArray.
+        let slots = vec![
+            D3d12ExecBoundSlot {
+                spirv_binding: 0,
+                kind: 0,
+                stages: 0x1F,
+                payload: D3d12ExecResolvedBinding::UniformBuffer {
+                    resource_id: 10,
+                    offset: 256,
+                    size: 512,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 1,
+                kind: 2,
+                stages: 0x1F,
+                payload: D3d12ExecResolvedBinding::StorageBuffer {
+                    resource_id: 10,
+                    offset: 1024,
+                    size: 128,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 2,
+                kind: 12,
+                stages: 0x1F,
+                payload: D3d12ExecResolvedBinding::TexelBuffer {
+                    resource_id: 10,
+                    dxgi_format: 28,
+                    offset: 512,
+                    size: 64,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 3,
+                kind: 11,
+                stages: 0x20,
+                payload: D3d12ExecResolvedBinding::AccelerationStructure {
+                    resource_id: 11,
+                    offset: 0,
+                },
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 4,
+                kind: 6,
+                stages: 0x20,
+                payload: D3d12ExecResolvedBinding::DescriptorArray(vec![(
+                    0,
+                    D3d12ExecResolvedBinding::StorageBuffer {
+                        resource_id: 12,
+                        offset: 64,
+                        size: 32,
+                    },
+                )]),
+            },
+            D3d12ExecBoundSlot {
+                spirv_binding: 5,
+                kind: 1,
+                stages: 0x10,
+                payload: D3d12ExecResolvedBinding::texture_srv_2d(99, 0, 1),
+            },
+        ];
+        tr.record_bound_slots(&slots);
+        assert_eq!(
+            tr.entries.get(&10),
+            Some(&UploadByteCoverage::Ranges(vec![(256, 768), (1024, 1152)]))
+        );
+        assert_eq!(tr.entries.get(&11), Some(&UploadByteCoverage::Full));
+        assert_eq!(
+            tr.entries.get(&12),
+            Some(&UploadByteCoverage::Ranges(vec![(64, 96)]))
+        );
+        assert!(!tr.entries.contains_key(&99));
+    }
+
+    #[test]
+    fn copy_buffer_to_texture_byte_len_handles_rgba_bc_and_3d() {
+        assert_eq!(copy_buffer_to_texture_byte_len(0, 256, 4, 4, 1), None);
+        // RGBA8 10x10 with 256-byte row pitch: 9 full rows + 40 bytes on row 9.
+        assert_eq!(
+            copy_buffer_to_texture_byte_len(28, 256, 10, 10, 1),
+            Some(9 * 256 + 40)
+        );
+        // BC1 8x8 (2x2 blocks, 8 B/block) with 256-byte row pitch: 1*256 + 16.
+        assert_eq!(
+            copy_buffer_to_texture_byte_len(71, 256, 8, 8, 1),
+            Some(256 + 16)
+        );
+        // 3D RGBA8 4x4x3 with 256-byte pitch: 2 slices of 4*256 + final slice (3*256 + 16).
+        assert_eq!(
+            copy_buffer_to_texture_byte_len(28, 256, 4, 4, 3),
+            Some(2 * 4 * 256 + 3 * 256 + 16)
+        );
+    }
+
+    #[test]
+    fn collect_referenced_uploads_slices_large_persistent_ring_without_unmap() {
+        let bridge = make_synthetic_bridge();
+        let mut st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ring_size = 30 * 1024 * 1024u64; // 30 MiB upload ring buffer
+        let mut ring = make_buffer_entry(ring_size, 2, true, true, 0x1_0000_0000);
+        if let Some(buf) = ring.cpu_backing.as_mut() {
+            buf[0x1000..0x1100].fill(0xA5);
+            buf[0x80_0000..0x80_0200].fill(0x5A);
+        }
+        st.resources.insert(27, ring);
+        // Unmapped default buffer must never be uploaded.
+        st.resources
+            .insert(28, make_buffer_entry(4096, 1, false, false, 0x2_0000_0000));
+
+        // Batch 1 references only [0x1000..0x1100) while dirty_from_cpu=true (no Unmap).
+        let mut tr = UploadRangeTracker::default();
+        tr.record_range(27, 0x1000, 0x100);
+        let mut out = Vec::new();
+        collect_referenced_uploads(&mut st, &tr, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].res_id, 27);
+        assert_eq!(out[0].offset, 0x1000);
+        assert_eq!(out[0].bytes.len(), 0x100);
+        assert!(out[0].bytes.iter().all(|&b| b == 0xA5));
+        assert!(!st.resources.get(&27).unwrap().dirty_from_cpu);
+
+        // Batch 2 references disjoint [0x800000..0x800200) without Unmap or Map again.
+        tr.clear();
+        tr.record_range(27, 0x80_0000, 0x200);
+        out.clear();
+        collect_referenced_uploads(&mut st, &tr, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].res_id, 27);
+        assert_eq!(out[0].offset, 0x80_0000);
+        assert_eq!(out[0].bytes.len(), 0x200);
+        assert!(out[0].bytes.iter().all(|&b| b == 0x5A));
+
+        // Unmap range without command reference uploads only that range.
+        if let Some(r) = st.resources.get_mut(&27) {
+            if let Some(buf) = r.cpu_backing.as_mut() {
+                buf[0x2000..0x2040].fill(0x33);
+            }
+            r.dirty_from_cpu = true;
+            let ranges = st.unmapped_dirty_ranges.entry(27).or_default();
+            merge_byte_interval(ranges, 0x2000, 0x2040);
+        }
+        tr.clear();
+        out.clear();
+        collect_referenced_uploads(&mut st, &tr, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].offset, 0x2000);
+        assert_eq!(out[0].bytes.len(), 0x40);
+        assert!(out[0].bytes.iter().all(|&b| b == 0x33));
+
+        // Explicit full fallback uploads the entire buffer.
+        tr.clear();
+        tr.record_full(27);
+        out.clear();
+        collect_referenced_uploads(&mut st, &tr, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].offset, 0);
+        assert_eq!(out[0].bytes.len(), ring_size as usize);
+    }
+
+    #[test]
+    fn collect_referenced_uploads_slices_placed_heap_buffer_accurately() {
+        let bridge = make_synthetic_bridge();
+        let mut st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut heap_data = vec![0u8; 65536];
+        heap_data[4096 + 128..4096 + 256].fill(0x7E);
+        st.heaps.insert(
+            5,
+            HeapEntry {
+                desc: D3d12HeapDesc::default(),
+                heap_kind: 2,
+                host_upload_capable: true,
+                data: Pin::new(heap_data.into_boxed_slice()),
+                vram_charged_bytes: 0,
+                placed_ref_count: 1,
+                com_released: false,
+                resident: true,
+                residency_count: 1,
+                residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+            },
+        );
+        st.resources.insert(
+            42,
+            ResourceEntry {
+                desc: D3d12ResourceDesc {
+                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    width: 8192,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 0,
+                    layout: 1,
+                    ..Default::default()
+                },
+                heap_kind: 2,
+                host_upload_capable: true,
+                dirty_from_cpu: false,
+                current_state: 0,
+                gpu_va: 0x3_0000_0000,
+                cpu_backing: None,
+                placed_heap: Some((5, 4096)),
+                vram_charged_bytes: 0,
+                is_swapchain_backbuffer: false,
+                resident: true,
+                residency_count: 1,
+                residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+                is_reserved: false,
+            },
+        );
+        let mut tr = UploadRangeTracker::default();
+        tr.record_range(42, 128, 128);
+        let mut out = Vec::new();
+        collect_referenced_uploads(&mut st, &tr, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].res_id, 42);
+        assert_eq!(out[0].offset, 128);
+        assert_eq!(out[0].bytes.len(), 128);
+        assert!(out[0].bytes.iter().all(|&b| b == 0x7E));
+    }
+
+    #[test]
+    fn unmap_range_records_dirty_span_and_ignores_empty_or_readback() {
+        let bridge = make_synthetic_bridge();
+        {
+            let mut st = bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.resources
+                .insert(70, make_buffer_entry(4096, 2, true, false, 0x4_0000_0000));
+            st.resources
+                .insert(71, make_buffer_entry(4096, 3, false, false, 0x5_0000_0000));
+        }
+        let upload_obj = bridge.alloc_com(ComObjectKind::D3d12Resource, 70);
+        let readback_obj = bridge.alloc_com(ComObjectKind::D3d12Resource, 71);
+        unsafe {
+            let empty = D3d12Range { begin: 64, end: 64 };
+            d3d12_res_unmap_impl(upload_obj, 0, &empty);
+            let span = D3d12Range {
+                begin: 128,
+                end: 384,
+            };
+            d3d12_res_unmap_impl(upload_obj, 0, &span);
+            d3d12_res_unmap_impl(readback_obj, 0, &span);
+        }
+        let st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            st.unmapped_dirty_ranges.get(&70).map(Vec::as_slice),
+            Some([(128, 384)].as_slice())
+        );
+        assert!(st.resources.get(&70).unwrap().dirty_from_cpu);
+        assert!(!st.unmapped_dirty_ranges.contains_key(&71));
+        assert!(!st.resources.get(&71).unwrap().dirty_from_cpu);
+    }
+
+    #[test]
+    fn split_render_state_preserves_vb_ib_upload_ranges() {
+        let mut split = IndirectSplitRenderState::default();
+        split.vbs.insert(0, (50, 1024, 32));
+        split.vb_ranges.insert(0, (50, 1024, 512));
+        split.ib = Some(Some((51, 256, 57)));
+        split.ib_range = Some(Some((51, 256, 128)));
+
+        let mut refs = Vec::new();
+        let mut tr = UploadRangeTracker::default();
+        let mut cmds = Vec::new();
+        split.emit_into_with_ranges(&mut refs, &mut tr, &mut cmds);
+        assert_eq!(refs, vec![50, 51]);
+        assert_eq!(
+            tr.entries.get(&50),
+            Some(&UploadByteCoverage::Ranges(vec![(1024, 1536)]))
+        );
+        assert_eq!(
+            tr.entries.get(&51),
+            Some(&UploadByteCoverage::Ranges(vec![(256, 384)]))
+        );
+    }
+}

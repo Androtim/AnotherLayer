@@ -69,10 +69,11 @@ pub use types::{
     D3d12ExecRtShaderStage, D3d12ExecRtTriangleGeomSpec, D3d12ExecShaderBindingSpec,
     D3d12ExecStencilOpDesc, D3d12ExecStripCutValue, D3d12ExecSubresourceTiling,
     D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
-    D3d12ExecTileShape, D3d12PackedMipInfo, D3d12ShaderContainerKind, ExecMemoryTrimStats,
-    ExecRingRetirementStats, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET, D3D12_PACKED_TILE_INDEX,
-    D3D12_STANDARD_TILE_SIZE_BYTES, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP, DS_SPIRV_BINDING_OFFSET,
-    GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET, PS_SPIRV_BINDING_OFFSET,
+    D3d12ExecTileShape, D3d12ExecUploadSlice, D3d12PackedMipInfo, D3d12ShaderContainerKind,
+    ExecMemoryTrimStats, ExecRingRetirementStats, SwapchainEventTuple, AS_SPIRV_BINDING_OFFSET,
+    D3D12_PACKED_TILE_INDEX, D3D12_STANDARD_TILE_SIZE_BYTES, DEFAULT_INLINE_UBO_FREE_CHUNK_CAP,
+    DS_SPIRV_BINDING_OFFSET, GS_SPIRV_BINDING_OFFSET, HS_SPIRV_BINDING_OFFSET,
+    PS_SPIRV_BINDING_OFFSET,
 };
 
 use cache::{
@@ -982,6 +983,43 @@ impl D3d12VkExecutor {
         sync_wait: bool,
         recorder: Option<&FlightRecorder>,
     ) -> Result<D3d12ExecBatchResult, AlError> {
+        let slices: Vec<D3d12ExecUploadSlice<'_>> = upload_data
+            .iter()
+            .map(|&(res_id, bytes)| D3d12ExecUploadSlice::full(res_id, bytes))
+            .collect();
+        self.execute_batch_on_queue_slices(
+            queue_kind,
+            resources,
+            &slices,
+            readback_targets,
+            gfx_psos,
+            cmp_psos,
+            commands,
+            wait_fences,
+            signal_fences,
+            sync_wait,
+            recorder,
+        )
+    }
+
+    /// Executes a batch on `queue_kind` (`Direct` / `Compute` / `Copy`) with partial byte-range
+    /// buffer upload slices (`offset` + `bytes`), preserving untouched bytes in destination
+    /// host-visible buffers without reallocating or zeroing them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_batch_on_queue_slices<'a>(
+        &mut self,
+        queue_kind: D3d12ExecQueueKind,
+        resources: &[D3d12ExecResourceSpec],
+        upload_slices: &[D3d12ExecUploadSlice<'a>],
+        readback_targets: &[(u64, usize)],
+        gfx_psos: &[D3d12ExecGraphicsPsoSpec],
+        cmp_psos: &[D3d12ExecComputePsoSpec],
+        commands: &[D3d12ExecCommand],
+        wait_fences: &[(u64, u64)],
+        signal_fences: &[(u64, u64)],
+        sync_wait: bool,
+        recorder: Option<&FlightRecorder>,
+    ) -> Result<D3d12ExecBatchResult, AlError> {
         let t0 = Instant::now();
         let prof_on = self.profiler.is_some();
         if let Some(prof) = self.profiler.as_mut() {
@@ -1084,15 +1122,15 @@ impl D3d12VkExecutor {
         if let (Some(t), Some(prof)) = (t_uav0, self.profiler.as_mut()) {
             prof.counters.cpu_uav_promote_ns += t.elapsed().as_nanos() as u64;
         }
-        if !upload_data.is_empty() {
+        if !upload_slices.is_empty() {
             let t_uw0 = if prof_on { Some(Instant::now()) } else { None };
             self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
             if let (Some(t), Some(prof)) = (t_uw0, self.profiler.as_mut()) {
                 prof.counters.cpu_upload_wait_ns += t.elapsed().as_nanos() as u64;
             }
             let t_uc0 = if prof_on { Some(Instant::now()) } else { None };
-            for &(res_id, bytes) in upload_data {
-                self.upload_bytes_to_buffer(res_id, bytes)?;
+            for slice in upload_slices {
+                self.write_bytes_to_buffer(slice.res_id, slice.offset, slice.bytes)?;
             }
             if let (Some(t), Some(prof)) = (t_uc0, self.profiler.as_mut()) {
                 prof.counters.cpu_upload_copy_ns += t.elapsed().as_nanos() as u64;

@@ -1611,6 +1611,36 @@ pub enum D3d12ExecCommand {
     ExecuteBundle(Vec<D3d12ExecCommand>),
 }
 
+/// Byte-range upload slice written into a host-visible buffer at `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct D3d12ExecUploadSlice<'a> {
+    pub res_id: u64,
+    pub offset: u64,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> D3d12ExecUploadSlice<'a> {
+    /// Creates a partial byte-range upload slice written at `buffer_base + offset`.
+    #[must_use]
+    pub const fn new(res_id: u64, offset: u64, bytes: &'a [u8]) -> Self {
+        Self {
+            res_id,
+            offset,
+            bytes,
+        }
+    }
+
+    /// Creates a full-buffer upload slice starting at byte offset `0`.
+    #[must_use]
+    pub const fn full(res_id: u64, bytes: &'a [u8]) -> Self {
+        Self {
+            res_id,
+            offset: 0,
+            bytes,
+        }
+    }
+}
+
 /// Resolved query payload written back to a D3D12 destination readback buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct D3d12ExecResolvedQuery {
