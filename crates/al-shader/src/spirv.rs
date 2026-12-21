@@ -3208,6 +3208,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         indices: Vec<u32>,
     }
     let mut pending_composite_checks: Vec<CompositeCheck> = Vec::new();
+    let mut pending_entry_point_checks: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut pending_vector_shuffle_checks: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_const_offset_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_min_lod_checks: Vec<(u16, u32)> = Vec::new();
     let mut pending_atomic_checks: Vec<(u16, u32, u32)> = Vec::new();
@@ -3714,6 +3717,36 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     indices: ops[4..].to_vec(),
                 });
             }
+            OP_VECTOR_SHUFFLE => {
+                if ops.len() < 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpVectorShuffle requires at least 4 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_vector_shuffle_checks.push((
+                    ops[0],
+                    ops[1],
+                    ops[2],
+                    ops[3],
+                    ops[4..].to_vec(),
+                ));
+            }
+            OP_COMPOSITE_CONSTRUCT => {
+                if ops.len() < 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct requires at least 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                pending_composite_construct_checks.push((ops[0], ops[1], ops[2..].to_vec()));
+            }
             OP_LOAD => {
                 if ops.len() < 3 {
                     return Err(AlError::parse(
@@ -3770,10 +3803,29 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_ENTRY_POINT => {
-                if let Some(&em) = ops.first() {
-                    execution_model = em;
-                    has_entry_point = true;
+                if ops.len() < 3 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpEntryPoint requires at least 3 operands (got {})", ops.len()),
+                    ));
                 }
+                execution_model = ops[0];
+                has_entry_point = true;
+                let fn_id = ops[1];
+                let mut name_end = None;
+                for (wi, &word) in ops.iter().enumerate().skip(2) {
+                    if word.to_le_bytes().contains(&0) {
+                        name_end = Some(wi + 1);
+                        break;
+                    }
+                }
+                let Some(iface_start) = name_end else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpEntryPoint name literal is not null-terminated",
+                    ));
+                };
+                pending_entry_point_checks.push((fn_id, ops[iface_start..].to_vec()));
             }
             OP_EXECUTION_MODE => {
                 if ops.get(1).copied() == Some(EXEC_MODE_ORIGIN_UPPER_LEFT) {
@@ -5901,6 +5953,225 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
             }
+        }
+    }
+    for (fn_id, iface_ids) in pending_entry_point_checks {
+        if !declared_functions.contains_key(&fn_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpEntryPoint function ID %{fn_id} is not a declared OpFunction"),
+            ));
+        }
+        for iface_id in iface_ids {
+            if !var_ptr_types.contains_key(&iface_id) {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!("OpEntryPoint interface ID %{iface_id} is not a declared OpVariable"),
+                ));
+            }
+        }
+    }
+    for (res_ty, res_id, vec1_id, vec2_id, selectors) in pending_vector_shuffle_checks {
+        let Some(&(res_elem_ty, res_len)) = vec_types.get(&res_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpVectorShuffle %{res_id} result type %{res_ty} must be OpTypeVector"),
+            ));
+        };
+        let Some(&v1_ty) = id_types.get(&vec1_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpVectorShuffle %{res_id} Vector1 operand %{vec1_id} has unknown type"),
+            ));
+        };
+        let Some(&(v1_elem_ty, v1_len)) = vec_types.get(&v1_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorShuffle %{res_id} Vector1 operand %{vec1_id} type %{v1_ty} must be OpTypeVector"
+                ),
+            ));
+        };
+        let Some(&v2_ty) = id_types.get(&vec2_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpVectorShuffle %{res_id} Vector2 operand %{vec2_id} has unknown type"),
+            ));
+        };
+        let Some(&(v2_elem_ty, v2_len)) = vec_types.get(&v2_ty) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorShuffle %{res_id} Vector2 operand %{vec2_id} type %{v2_ty} must be OpTypeVector"
+                ),
+            ));
+        };
+        if v1_elem_ty != res_elem_ty || v2_elem_ty != res_elem_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorShuffle %{res_id} component type mismatch: result elem %{res_elem_ty}, Vector1 elem %{v1_elem_ty}, Vector2 elem %{v2_elem_ty}"
+                ),
+            ));
+        }
+        if selectors.len() as u32 != res_len {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpVectorShuffle %{res_id} selector count {} does not match result vector width {res_len}",
+                    selectors.len()
+                ),
+            ));
+        }
+        let max_lanes = v1_len.saturating_add(v2_len);
+        for (si, &sel) in selectors.iter().enumerate() {
+            if sel != 0xFFFF_FFFF && sel >= max_lanes {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpVectorShuffle %{res_id} selector[{si}] = {sel} out of bounds for combined width {max_lanes}"
+                    ),
+                ));
+            }
+        }
+    }
+    for (res_ty, res_id, constituents) in pending_composite_construct_checks {
+        if let Some(&(elem_ty, vec_len)) = vec_types.get(&res_ty) {
+            let mut total_lanes = 0u32;
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty == elem_ty {
+                    total_lanes = total_lanes.saturating_add(1);
+                } else if let Some(&(sub_elem_ty, sub_len)) = vec_types.get(&cty) {
+                    if sub_elem_ty != elem_ty {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} vector element type %{sub_elem_ty} does not match result element type %{elem_ty}"
+                            ),
+                        ));
+                    }
+                    total_lanes = total_lanes.saturating_add(sub_len);
+                } else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} type %{cty} does not match result vector element type %{elem_ty}"
+                        ),
+                    ));
+                }
+            }
+            if total_lanes != vec_len {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpCompositeConstruct %{res_id} lane count {total_lanes} does not match OpTypeVector %{res_ty} width {vec_len}"
+                    ),
+                ));
+            }
+        } else if let Some(&(col_ty, col_count)) = matrix_types.get(&res_ty) {
+            if constituents.len() as u32 != col_count {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpCompositeConstruct %{res_id} constituent count {} does not match OpTypeMatrix %{res_ty} column count {col_count}",
+                        constituents.len()
+                    ),
+                ));
+            }
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != col_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeMatrix column type %{col_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(members) = struct_member_types.get(&res_ty) {
+            if constituents.len() != members.len() {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpCompositeConstruct %{res_id} constituent count {} does not match OpTypeStruct %{res_ty} member count {}",
+                        constituents.len(),
+                        members.len()
+                    ),
+                ));
+            }
+            for (ci, (&cid, &expected_ty)) in constituents.iter().zip(members.iter()).enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != expected_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeStruct member[{ci}] type %{expected_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(&elem_ty) = array_elem_types.get(&res_ty) {
+            if let Some(&len_const_id) = array_length_ids.get(&res_ty) {
+                if let Some(&(arr_len, len_neg)) = int_const_vals.get(&len_const_id) {
+                    if !len_neg && constituents.len() as u64 != arr_len {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpCompositeConstruct %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
+                                constituents.len()
+                            ),
+                        ));
+                    }
+                }
+            }
+            for (ci, &cid) in constituents.iter().enumerate() {
+                let Some(&cty) = id_types.get(&cid) else {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} has unknown type"
+                        ),
+                    ));
+                };
+                if cty != elem_ty {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpCompositeConstruct %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeArray element type %{elem_ty}"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpCompositeConstruct %{res_id} result type %{res_ty} must be a composite type (vector, matrix, struct, or array)"
+                ),
+            ));
         }
     }
     for (res_ty, res_id, ptr_id) in pending_load_checks {

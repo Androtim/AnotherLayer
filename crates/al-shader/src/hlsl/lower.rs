@@ -5285,6 +5285,488 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn structured_elem_stride_bytes(
+        &self,
+        is_uav: bool,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+    ) -> u32 {
+        if is_tgsm {
+            return self
+                .tgsms
+                .values()
+                .find(|t| t.slot == slot)
+                .map_or(4, |t| t.stride_bytes);
+        }
+        let res_match = self.resources.values().find(|r| {
+            let res_is_uav = matches!(
+                r.ty,
+                Ty::RwStructuredBuffer(_)
+                    | Ty::AppendStructuredBuffer(_)
+                    | Ty::ConsumeStructuredBuffer(_)
+            );
+            let res_is_srv = matches!(r.ty, Ty::StructuredBuffer(_));
+            if is_uav && !res_is_uav {
+                return false;
+            }
+            if !is_uav && !res_is_srv {
+                return false;
+            }
+            if sym_id != 0 && r.sym_id != 0 {
+                r.sym_id == sym_id
+            } else {
+                r.slot == slot
+            }
+        });
+        if let Some(res) = res_match {
+            match &res.ty {
+                Ty::StructuredBuffer(elem)
+                | Ty::RwStructuredBuffer(elem)
+                | Ty::AppendStructuredBuffer(elem)
+                | Ty::ConsumeStructuredBuffer(elem) => self.byte_size_for(elem).max(2),
+                _ => 4,
+            }
+        } else {
+            4
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_unpack_16bit_half(
+        &mut self,
+        scalar: ScalarTy,
+        dst_reg: u32,
+        dst_lane: u8,
+        word_reg: u32,
+        word_lane: u8,
+        const_shift: u32,
+        shift_reg: Option<u32>,
+    ) {
+        let mask = 1u8 << dst_lane;
+        let wl = [word_lane; 4];
+        match (scalar, shift_reg, const_shift) {
+            (ScalarTy::Float16, None, 0) => {
+                self.sm5.emit_body(
+                    OP_F16TOF32,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_reg, mask), Op::src_r(word_reg, wl)],
+                );
+            }
+            (ScalarTy::Float16, None, 16) => {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_USHR,
+                    false,
+                    false,
+                    &[Op::dst_r(tmp, 0x1), Op::src_r(word_reg, wl), Op::imm1(16)],
+                );
+                self.sm5.emit_body(
+                    OP_F16TOF32,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_reg, mask), Op::src_r(tmp, [0; 4])],
+                );
+                self.free_regs(&[tmp]);
+            }
+            (ScalarTy::Float16, Some(sh), _) => {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_USHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, 0x1),
+                        Op::src_r(word_reg, wl),
+                        Op::src_r(sh, [0; 4]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_F16TOF32,
+                    false,
+                    false,
+                    &[Op::dst_r(dst_reg, mask), Op::src_r(tmp, [0; 4])],
+                );
+                self.free_regs(&[tmp]);
+            }
+            (ScalarTy::Uint16, None, 0) => {
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(word_reg, wl),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+            }
+            (ScalarTy::Uint16, None, 16) => {
+                self.sm5.emit_body(
+                    OP_USHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(word_reg, wl),
+                        Op::imm1(16),
+                    ],
+                );
+            }
+            (ScalarTy::Uint16, Some(sh), _) => {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_USHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, 0x1),
+                        Op::src_r(word_reg, wl),
+                        Op::src_r(sh, [0; 4]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(tmp, [0; 4]),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+                self.free_regs(&[tmp]);
+            }
+            (ScalarTy::Int16, None, 0) => {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[Op::dst_r(tmp, 0x1), Op::src_r(word_reg, wl), Op::imm1(16)],
+                );
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(tmp, [0; 4]),
+                        Op::imm1(16),
+                    ],
+                );
+                self.free_regs(&[tmp]);
+            }
+            (ScalarTy::Int16, None, 16) => {
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(word_reg, wl),
+                        Op::imm1(16),
+                    ],
+                );
+            }
+            (ScalarTy::Int16, Some(sh), _) => {
+                let tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_USHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(tmp, 0x1),
+                        Op::src_r(word_reg, wl),
+                        Op::src_r(sh, [0; 4]),
+                    ],
+                );
+                self.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[Op::dst_r(tmp, 0x1), Op::src_r(tmp, [0; 4]), Op::imm1(16)],
+                );
+                self.sm5.emit_body(
+                    OP_ISHR,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst_reg, mask),
+                        Op::src_r(tmp, [0; 4]),
+                        Op::imm1(16),
+                    ],
+                );
+                self.free_regs(&[tmp]);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_pack_16bit_half(&mut self, scalar: ScalarTy, src_reg: u32, src_lane: u8) -> u32 {
+        let dst = self.alloc_temp();
+        match scalar {
+            ScalarTy::Float16 => {
+                self.sm5.emit_body(
+                    OP_F32TOF16,
+                    false,
+                    false,
+                    &[Op::dst_r(dst, 0x1), Op::src_r(src_reg, [src_lane; 4])],
+                );
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        Op::src_r(dst, [0; 4]),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+            }
+            ScalarTy::Uint16 | ScalarTy::Int16 => {
+                self.sm5.emit_body(
+                    OP_AND,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, 0x1),
+                        Op::src_r(src_reg, [src_lane; 4]),
+                        Op::imm1(0xFFFF),
+                    ],
+                );
+            }
+            _ => {}
+        }
+        dst
+    }
+
+    fn emit_pack_16bit_pair(
+        &mut self,
+        scalar: ScalarTy,
+        dst_reg: u32,
+        dst_lane: u8,
+        src_reg: u32,
+        lo_lane: u8,
+        hi_lane: u8,
+    ) {
+        let lo = self.emit_pack_16bit_half(scalar, src_reg, lo_lane);
+        let hi = self.emit_pack_16bit_half(scalar, src_reg, hi_lane);
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[Op::dst_r(hi, 0x1), Op::src_r(hi, [0; 4]), Op::imm1(16)],
+        );
+        self.sm5.emit_body(
+            OP_OR,
+            false,
+            false,
+            &[
+                Op::dst_r(dst_reg, 1 << dst_lane),
+                Op::src_r(lo, [0; 4]),
+                Op::src_r(hi, [0; 4]),
+            ],
+        );
+        self.free_regs(&[lo, hi]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_store_16bit_half_atomic(
+        &mut self,
+        is_tgsm: bool,
+        sym_id: u32,
+        slot: u32,
+        rel_reg: Option<u32>,
+        idx_reg: u32,
+        off_op: Op,
+        val16_reg: u32,
+        const_shift: u32,
+        shift_reg: Option<u32>,
+    ) {
+        let addr_pair = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_MOV,
+            false,
+            false,
+            &[Op::dst_r(addr_pair, 0x1), Op::src_r(idx_reg, [0; 4])],
+        );
+        self.sm5
+            .emit_body(OP_MOV, false, false, &[Op::dst_r(addr_pair, 0x2), off_op]);
+        let clear_reg = self.alloc_temp();
+        let set_reg = self.alloc_temp();
+        if let Some(sh) = shift_reg {
+            let mask16 = self.alloc_temp();
+            self.sm5.emit_body(
+                OP_ISHL,
+                false,
+                false,
+                &[
+                    Op::dst_r(mask16, 0x1),
+                    Op::imm1(0xFFFF),
+                    Op::src_r(sh, [0; 4]),
+                ],
+            );
+            self.sm5.emit_body(
+                OP_XOR,
+                false,
+                false,
+                &[
+                    Op::dst_r(clear_reg, 0x1),
+                    Op::src_r(mask16, [0; 4]),
+                    Op::imm1(0xFFFF_FFFF),
+                ],
+            );
+            self.sm5.emit_body(
+                OP_ISHL,
+                false,
+                false,
+                &[
+                    Op::dst_r(set_reg, 0x1),
+                    Op::src_r(val16_reg, [0; 4]),
+                    Op::src_r(sh, [0; 4]),
+                ],
+            );
+            self.free_regs(&[mask16]);
+        } else {
+            let clear_mask = !(0xFFFFu32 << const_shift);
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(clear_reg, 0x1), Op::imm1(clear_mask)],
+            );
+            if const_shift == 0 {
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(set_reg, 0x1), Op::src_r(val16_reg, [0; 4])],
+                );
+            } else {
+                self.sm5.emit_body(
+                    OP_ISHL,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(set_reg, 0x1),
+                        Op::src_r(val16_reg, [0; 4]),
+                        Op::imm1(const_shift),
+                    ],
+                );
+            }
+        }
+        let res_and = if is_tgsm {
+            Op::res_g_dst(slot, 0)
+        } else {
+            self.op_u_dst_rel(sym_id, slot, 0, rel_reg)
+        };
+        self.sm5.emit_body(
+            OP_ATOMIC_AND,
+            false,
+            false,
+            &[
+                res_and,
+                Op::src_r(addr_pair, [0, 1, 2, 3]),
+                Op::src_r(clear_reg, [0; 4]),
+            ],
+        );
+        let res_or = if is_tgsm {
+            Op::res_g_dst(slot, 0)
+        } else {
+            self.op_u_dst_rel(sym_id, slot, 0, rel_reg)
+        };
+        self.sm5.emit_body(
+            OP_ATOMIC_OR,
+            false,
+            false,
+            &[
+                res_or,
+                Op::src_r(addr_pair, [0, 1, 2, 3]),
+                Op::src_r(set_reg, [0; 4]),
+            ],
+        );
+        self.free_regs(&[addr_pair, clear_reg, set_reg]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_16bit_byte_addr_and_shift(
+        &mut self,
+        idx_reg: u32,
+        stride_bytes: u32,
+        dyn_off: Option<u32>,
+        lane_byte_off: u32,
+    ) -> (u32, u32) {
+        let addr_tmp = self.alloc_temp();
+        if stride_bytes % 4 != 0 {
+            self.sm5.emit_body(
+                OP_UMUL,
+                false,
+                false,
+                &[
+                    Op::null(),
+                    Op::dst_r(addr_tmp, 0x1),
+                    Op::src_r(idx_reg, [0; 4]),
+                    Op::imm1(stride_bytes),
+                ],
+            );
+        } else {
+            self.sm5.emit_body(
+                OP_MOV,
+                false,
+                false,
+                &[Op::dst_r(addr_tmp, 0x1), Op::imm1(0)],
+            );
+        }
+        if let Some(dreg) = dyn_off {
+            self.sm5.emit_body(
+                OP_IADD,
+                false,
+                false,
+                &[
+                    Op::dst_r(addr_tmp, 0x1),
+                    Op::src_r(addr_tmp, [0; 4]),
+                    Op::src_r(dreg, [0; 4]),
+                ],
+            );
+        }
+        if lane_byte_off != 0 {
+            self.sm5.emit_body(
+                OP_IADD,
+                false,
+                false,
+                &[
+                    Op::dst_r(addr_tmp, 0x1),
+                    Op::src_r(addr_tmp, [0; 4]),
+                    Op::imm1(lane_byte_off),
+                ],
+            );
+        }
+        let sh_reg = self.alloc_temp();
+        self.sm5.emit_body(
+            OP_AND,
+            false,
+            false,
+            &[
+                Op::dst_r(sh_reg, 0x1),
+                Op::src_r(addr_tmp, [0; 4]),
+                Op::imm1(2),
+            ],
+        );
+        self.sm5.emit_body(
+            OP_ISHL,
+            false,
+            false,
+            &[
+                Op::dst_r(sh_reg, 0x1),
+                Op::src_r(sh_reg, [0; 4]),
+                Op::imm1(3),
+            ],
+        );
+        (addr_tmp, sh_reg)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_from_structured_rel_dyn(
         &mut self,
@@ -5307,6 +5789,123 @@ impl<'a> Lowerer<'a> {
             self.op_t_rel(sym_id, slot, [0, 1, 2, 3], rel_reg)
         };
         match ty {
+            Ty::Scalar(s) | Ty::Vec(s, _)
+                if matches!(s, ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) =>
+            {
+                let scalar = *s;
+                let n = match ty {
+                    Ty::Scalar(_) => 1u32,
+                    Ty::Vec(_, k) => u32::from(*k),
+                    _ => unreachable!(),
+                };
+                let stride_bytes = self.structured_elem_stride_bytes(is_uav, is_tgsm, sym_id, slot);
+                let out_reg = self.alloc_temp();
+                if stride_bytes % 4 == 0 && dyn_off.is_none() && (byte_off & 3) == 0 && n >= 2 {
+                    let word_mask = if n <= 2 { 0x1 } else { 0x3 };
+                    let raw = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_LD_STRUCTURED,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(raw, word_mask),
+                            Op::src_r(idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(byte_off),
+                            src_op,
+                        ],
+                    );
+                    for k in 0..n {
+                        let w_lane = (k / 2) as u8;
+                        let shift = (k & 1) * 16;
+                        self.emit_unpack_16bit_half(
+                            scalar, out_reg, k as u8, raw, w_lane, shift, None,
+                        );
+                    }
+                    self.free_regs(&[raw]);
+                } else {
+                    for k in 0..n {
+                        let lane_byte_off = byte_off + k * 2;
+                        let raw = self.alloc_temp();
+                        if stride_bytes % 4 == 0 && dyn_off.is_none() {
+                            let aligned_off = lane_byte_off & !3;
+                            let const_shift = (lane_byte_off & 2) * 8;
+                            self.sm5.emit_body(
+                                OP_LD_STRUCTURED,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(raw, 0x1),
+                                    Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                    Op::imm1(aligned_off),
+                                    src_op,
+                                ],
+                            );
+                            self.emit_unpack_16bit_half(
+                                scalar,
+                                out_reg,
+                                k as u8,
+                                raw,
+                                0,
+                                const_shift,
+                                None,
+                            );
+                        } else {
+                            let (addr_tmp, sh_reg) = self.emit_16bit_byte_addr_and_shift(
+                                idx_reg,
+                                stride_bytes,
+                                dyn_off,
+                                lane_byte_off,
+                            );
+                            let (off_op, tmp_off) = if stride_bytes % 4 == 0 {
+                                let aligned = self.alloc_temp();
+                                let (raw_off, ro_tmp) =
+                                    self.structured_off_op(dyn_off, lane_byte_off);
+                                self.sm5.emit_body(
+                                    OP_AND,
+                                    false,
+                                    false,
+                                    &[Op::dst_r(aligned, 0x1), raw_off, Op::imm1(!3u32)],
+                                );
+                                if let Some(t) = ro_tmp {
+                                    self.free_regs(&[t]);
+                                }
+                                (Op::src_r(aligned, [0; 4]), Some(aligned))
+                            } else {
+                                self.structured_off_op(dyn_off, lane_byte_off)
+                            };
+                            self.sm5.emit_body(
+                                OP_LD_STRUCTURED,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(raw, 0x1),
+                                    Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                    off_op,
+                                    src_op,
+                                ],
+                            );
+                            if let Some(t) = tmp_off {
+                                self.free_regs(&[t]);
+                            }
+                            self.emit_unpack_16bit_half(
+                                scalar,
+                                out_reg,
+                                k as u8,
+                                raw,
+                                0,
+                                0,
+                                Some(sh_reg),
+                            );
+                            self.free_regs(&[addr_tmp, sh_reg]);
+                        }
+                        self.free_regs(&[raw]);
+                    }
+                }
+                Ok(Val {
+                    ty: ty.clone(),
+                    regs: vec![out_reg],
+                })
+            }
             Ty::Scalar(_) | Ty::Vec(_, _) => {
                 let r = self.alloc_temp();
                 let mask = ty_mask(ty);
@@ -5528,6 +6127,129 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<(), HlslCompileError> {
         match dst_ty {
+            Ty::Scalar(s) | Ty::Vec(s, _)
+                if matches!(s, ScalarTy::Float16 | ScalarTy::Int16 | ScalarTy::Uint16) =>
+            {
+                let scalar = *s;
+                let n = match dst_ty {
+                    Ty::Scalar(_) => 1u32,
+                    Ty::Vec(_, k) => u32::from(*k),
+                    _ => unreachable!(),
+                };
+                let stride_bytes = self.structured_elem_stride_bytes(true, is_tgsm, sym_id, slot);
+                if stride_bytes % 4 == 0 && dyn_off.is_none() && (byte_off & 3) == 0 {
+                    if n >= 2 {
+                        let packed = self.alloc_temp();
+                        let pair_count = n / 2;
+                        for p in 0..pair_count {
+                            self.emit_pack_16bit_pair(
+                                scalar,
+                                packed,
+                                p as u8,
+                                val.regs[0],
+                                (p * 2) as u8,
+                                (p * 2 + 1) as u8,
+                            );
+                        }
+                        let mask = if pair_count == 1 { 0x1 } else { 0x3 };
+                        let dst_op = if is_tgsm {
+                            Op::res_g_dst(slot, mask)
+                        } else {
+                            self.op_u_dst_rel(sym_id, slot, mask, rel_reg)
+                        };
+                        self.sm5.emit_body(
+                            OP_STORE_STRUCTURED,
+                            false,
+                            false,
+                            &[
+                                dst_op,
+                                Op::src_r(idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(byte_off),
+                                Op::src_r(packed, [0, 1, 2, 3]),
+                            ],
+                        );
+                        self.free_regs(&[packed]);
+                    }
+                    if (n & 1) != 0 {
+                        let tail_lane = (n - 1) as u8;
+                        let tail_off = byte_off + (n - 1) * 2;
+                        let v16 = self.emit_pack_16bit_half(scalar, val.regs[0], tail_lane);
+                        self.emit_store_16bit_half_atomic(
+                            is_tgsm,
+                            sym_id,
+                            slot,
+                            rel_reg,
+                            idx_reg,
+                            Op::imm1(tail_off),
+                            v16,
+                            0,
+                            None,
+                        );
+                        self.free_regs(&[v16]);
+                    }
+                } else {
+                    for k in 0..n {
+                        let lane_byte_off = byte_off + k * 2;
+                        let v16 = self.emit_pack_16bit_half(scalar, val.regs[0], k as u8);
+                        if stride_bytes % 4 == 0 && dyn_off.is_none() {
+                            let aligned_off = lane_byte_off & !3;
+                            let const_shift = (lane_byte_off & 2) * 8;
+                            self.emit_store_16bit_half_atomic(
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                rel_reg,
+                                idx_reg,
+                                Op::imm1(aligned_off),
+                                v16,
+                                const_shift,
+                                None,
+                            );
+                        } else {
+                            let (addr_tmp, sh_reg) = self.emit_16bit_byte_addr_and_shift(
+                                idx_reg,
+                                stride_bytes,
+                                dyn_off,
+                                lane_byte_off,
+                            );
+                            let (off_op, tmp_off) = if stride_bytes % 4 == 0 {
+                                let aligned = self.alloc_temp();
+                                let (raw_off, ro_tmp) =
+                                    self.structured_off_op(dyn_off, lane_byte_off);
+                                self.sm5.emit_body(
+                                    OP_AND,
+                                    false,
+                                    false,
+                                    &[Op::dst_r(aligned, 0x1), raw_off, Op::imm1(!3u32)],
+                                );
+                                if let Some(t) = ro_tmp {
+                                    self.free_regs(&[t]);
+                                }
+                                (Op::src_r(aligned, [0; 4]), Some(aligned))
+                            } else {
+                                self.structured_off_op(dyn_off, lane_byte_off)
+                            };
+                            self.emit_store_16bit_half_atomic(
+                                is_tgsm,
+                                sym_id,
+                                slot,
+                                rel_reg,
+                                idx_reg,
+                                off_op,
+                                v16,
+                                0,
+                                Some(sh_reg),
+                            );
+                            if let Some(t) = tmp_off {
+                                self.free_regs(&[t]);
+                            }
+                            self.free_regs(&[addr_tmp, sh_reg]);
+                        }
+                        self.free_regs(&[v16]);
+                    }
+                }
+                Ok(())
+            }
             Ty::Scalar(_) | Ty::Vec(_, _) => {
                 let mask = ty_mask(dst_ty);
                 let dst_op = if is_tgsm {

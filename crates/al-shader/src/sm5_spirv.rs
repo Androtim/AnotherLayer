@@ -1202,7 +1202,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             }
             Sm5Opcode::DclResourceStructured => {
                 if let Some(op) = insn.operands.first() {
-                    let stride = insn.scalar_args.first().copied().unwrap_or(16).max(4);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(16).max(2);
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
                         let lo = op.indices[1];
@@ -1298,7 +1298,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
                 if let Some(op) = insn.operands.first() {
                     let is_coherent =
                         (insn.raw_words.first().copied().unwrap_or(0) & (1 << 16)) != 0;
-                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(4);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(2);
                     if is_sm51 && op.indices.len() >= 3 {
                         let sym_id = op.indices[0];
                         let lo = op.indices[1];
@@ -1339,7 +1339,7 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::DclTgsmStructured => {
                 if let Some(op) = insn.operands.first() {
                     let slot = op.indices.first().copied().unwrap_or(0);
-                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(4);
+                    let stride = insn.scalar_args.first().copied().unwrap_or(4).max(2);
                     let count = insn.scalar_args.get(1).copied().unwrap_or(1).max(1);
                     tgsm_decls.insert(slot, (stride, count));
                 }
@@ -2505,6 +2505,7 @@ struct ResolvedBufInfo {
     var_id: u32,
     arr_idx: Option<(u32, bool)>,
     stride_words: u32,
+    stride_bytes: u32,
     is_vec4: bool,
     is_raw: bool,
 }
@@ -4358,7 +4359,7 @@ impl<'a> LowerCtx<'a> {
             .collect();
         for (slot, stride, count) in tgsms {
             let stride_words = (stride / 4).max(1);
-            let total_words = stride_words.saturating_mul(count.max(1));
+            let total_words = stride.saturating_mul(count.max(1)).div_ceil(4).max(1);
             if self.decls.tgsm_u64_slots.contains(&slot) {
                 let t_u64 = self.ensure_u64_type();
                 let elem64_count = total_words.div_ceil(2).max(1);
@@ -10873,14 +10874,30 @@ impl<'a> LowerCtx<'a> {
                 let (dst, s_addr, s_off, s_res) = ops4(insn)?;
                 let addr_lane = self.eval_src_lanes(s_addr, 0x1)?[0];
                 let off_lane = self.eval_src_lanes(s_off, 0x1)?[0];
-                let (is_wg, var_id, arr_idx_opt, stride_elems, is_vec4) = match s_res.reg_type {
+                let (is_wg, var_id, arr_idx_opt, stride_elems, stride_bytes, is_vec4) = match s_res
+                    .reg_type
+                {
                     Sm5RegType::Resource => {
                         let b = self.resolve_struct_srv_info(s_res)?;
-                        (false, b.var_id, b.arr_idx, b.stride_words, b.is_vec4)
+                        (
+                            false,
+                            b.var_id,
+                            b.arr_idx,
+                            b.stride_words,
+                            b.stride_bytes,
+                            b.is_vec4,
+                        )
                     }
                     Sm5RegType::UnorderedAccessView => {
                         let b = self.resolve_uav_buf_info(s_res)?;
-                        (false, b.var_id, b.arr_idx, b.stride_words, false)
+                        (
+                            false,
+                            b.var_id,
+                            b.arr_idx,
+                            b.stride_words,
+                            b.stride_bytes,
+                            false,
+                        )
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = s_res.indices.first().copied().unwrap_or(0);
@@ -10934,7 +10951,12 @@ impl<'a> LowerCtx<'a> {
                         let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
                         })?;
-                        (true, v, None, sw, false)
+                        let sb = self
+                            .decls
+                            .tgsm_decls
+                            .get(&slot)
+                            .map_or(sw.saturating_mul(4), |&(s, _)| s);
+                        (true, v, None, sw, sb, false)
                     }
                     other => {
                         return Err(AlError::parse(
@@ -10993,43 +11015,14 @@ impl<'a> LowerCtx<'a> {
                     }
                     self.write_dst(dst, out, RegValKind::U32Raw, false)?;
                 } else {
-                    let elem_base = addr_lane
-                        .const_bits
-                        .map(|addr_c| addr_c.wrapping_mul(stride_elems));
-                    let const_word_off = off_lane.const_bits.map(|b| b >> 2);
-                    let base_word = match (elem_base, const_word_off) {
-                        (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
-                        _ => None,
-                    };
-                    let base_word_id = if let Some(bw) = base_word {
-                        self.const_u32(bw)
-                    } else {
-                        let eb_id = if let Some(eb) = elem_base {
-                            self.const_u32(eb)
-                        } else {
-                            let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
-                            if stride_elems == 1 {
-                                addr
-                            } else {
-                                let c_stride = self.const_u32(stride_elems);
-                                self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
-                            }
-                        };
-                        if let Some(wo) = const_word_off {
-                            if wo == 0 {
-                                eb_id
-                            } else {
-                                let c_wo = self.const_u32(wo);
-                                self.emit(OP_I_ADD, self.t_u32, &[eb_id, c_wo])
-                            }
-                        } else {
-                            let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
-                            let c2 = self.const_u32(2);
-                            let word_off =
-                                self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
-                            self.emit(OP_I_ADD, self.t_u32, &[eb_id, word_off])
-                        }
-                    };
+                    let (base_word, base_word_id) = self.emit_buf_word_idx(
+                        addr_lane,
+                        s_addr,
+                        off_lane,
+                        s_off,
+                        stride_elems,
+                        stride_bytes,
+                    )?;
                     let ptr_u32 = self.ptr_type(
                         if is_wg {
                             SC_WORKGROUP
@@ -11088,10 +11081,10 @@ impl<'a> LowerCtx<'a> {
                 let addr_lane = self.eval_src_lanes(s_addr, 0x1)?[0];
                 let off_lane = self.eval_src_lanes(s_off, 0x1)?[0];
                 let src_vals = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
-                let (is_wg, var_id, arr_idx_opt, stride_words) = match dst.reg_type {
+                let (is_wg, var_id, arr_idx_opt, stride_words, stride_bytes) = match dst.reg_type {
                     Sm5RegType::UnorderedAccessView => {
                         let b = self.resolve_uav_buf_info(dst)?;
-                        (false, b.var_id, b.arr_idx, b.stride_words)
+                        (false, b.var_id, b.arr_idx, b.stride_words, b.stride_bytes)
                     }
                     Sm5RegType::ThreadGroupSharedMemory => {
                         let slot = dst.indices.first().copied().unwrap_or(0);
@@ -11152,7 +11145,12 @@ impl<'a> LowerCtx<'a> {
                         let &(v, sw) = self.tgsm_vars.get(&slot).ok_or_else(|| {
                             AlError::parse("shader::dxbc", format!("undeclared TGSM g{slot}"))
                         })?;
-                        (true, v, None, sw)
+                        let sb = self
+                            .decls
+                            .tgsm_decls
+                            .get(&slot)
+                            .map_or(sw.saturating_mul(4), |&(s, _)| s);
+                        (true, v, None, sw, sb)
                     }
                     other => {
                         return Err(AlError::parse(
@@ -11162,41 +11160,14 @@ impl<'a> LowerCtx<'a> {
                     }
                 };
                 let c0 = self.const_u32(0);
-                let elem_base = addr_lane.const_bits.map(|a| a.wrapping_mul(stride_words));
-                let const_word_off = off_lane.const_bits.map(|b| b >> 2);
-                let base_word = match (elem_base, const_word_off) {
-                    (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
-                    _ => None,
-                };
-                let base_word_id = if let Some(bw) = base_word {
-                    self.const_u32(bw)
-                } else {
-                    let eb_id = if let Some(eb) = elem_base {
-                        self.const_u32(eb)
-                    } else {
-                        let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
-                        if stride_words == 1 {
-                            addr
-                        } else {
-                            let c_stride = self.const_u32(stride_words);
-                            self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
-                        }
-                    };
-                    if let Some(wo) = const_word_off {
-                        if wo == 0 {
-                            eb_id
-                        } else {
-                            let c_wo = self.const_u32(wo);
-                            self.emit(OP_I_ADD, self.t_u32, &[eb_id, c_wo])
-                        }
-                    } else {
-                        let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
-                        let c2 = self.const_u32(2);
-                        let word_off =
-                            self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
-                        self.emit(OP_I_ADD, self.t_u32, &[eb_id, word_off])
-                    }
-                };
+                let (base_word, base_word_id) = self.emit_buf_word_idx(
+                    addr_lane,
+                    s_addr,
+                    off_lane,
+                    s_off,
+                    stride_words,
+                    stride_bytes,
+                )?;
                 let ptr_u32 = self.ptr_type(
                     if is_wg {
                         SC_WORKGROUP
@@ -11620,7 +11591,7 @@ impl<'a> LowerCtx<'a> {
             Sm5Opcode::Bufinfo => {
                 // bufinfo dst, t#/u# -> element count (or byte size for raw buffers)
                 let (dst, s_res) = ops2(insn)?;
-                let (block_ptr, stride_elems, is_raw) = match s_res.reg_type {
+                let (block_ptr, stride_elems, stride_bytes, is_raw) = match s_res.reg_type {
                     Sm5RegType::Resource => {
                         let b = self.resolve_struct_srv_info(s_res)?;
                         let bp = if let Some((idx_u32, is_dyn)) = b.arr_idx {
@@ -11634,7 +11605,7 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             b.var_id
                         };
-                        (bp, b.stride_words, b.is_raw)
+                        (bp, b.stride_words, b.stride_bytes, b.is_raw)
                     }
                     Sm5RegType::UnorderedAccessView => {
                         let b = self.resolve_uav_buf_info(s_res)?;
@@ -11649,7 +11620,7 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             b.var_id
                         };
-                        (bp, b.stride_words, b.is_raw)
+                        (bp, b.stride_words, b.stride_bytes, b.is_raw)
                     }
                     other => {
                         return Err(AlError::parse(
@@ -11662,6 +11633,11 @@ impl<'a> LowerCtx<'a> {
                 let count = if is_raw {
                     let c2 = self.const_u32(2);
                     self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[arr_len, c2])
+                } else if stride_bytes > 0 && stride_bytes % 4 != 0 {
+                    let c2 = self.const_u32(2);
+                    let total_bytes = self.emit(OP_SHIFT_LEFT_LOGICAL, self.t_u32, &[arr_len, c2]);
+                    let cs = self.const_u32(stride_bytes);
+                    self.emit(OP_U_DIV, self.t_u32, &[total_bytes, cs])
                 } else if stride_elems <= 1 {
                     arr_len
                 } else {
@@ -13727,17 +13703,89 @@ impl<'a> LowerCtx<'a> {
         Ok((self.load(t_img, uav_var), t_img, decl, false))
     }
 
+    fn emit_buf_word_idx(
+        &mut self,
+        addr_lane: CachedLane,
+        s_addr: &Sm5Operand,
+        off_lane: CachedLane,
+        s_off: &Sm5Operand,
+        stride_words: u32,
+        stride_bytes: u32,
+    ) -> Result<(Option<u32>, u32), AlError> {
+        if stride_bytes > 0 && stride_bytes % 4 != 0 {
+            let const_word = match (addr_lane.const_bits, off_lane.const_bits) {
+                (Some(a), Some(bo)) => Some(a.wrapping_mul(stride_bytes).wrapping_add(bo) >> 2),
+                _ => None,
+            };
+            let word_id = if let Some(bw) = const_word {
+                self.const_u32(bw)
+            } else {
+                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                let cs = self.const_u32(stride_bytes);
+                let byte_base = self.emit(OP_I_MUL, self.t_u32, &[addr, cs]);
+                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                let byte_addr = self.emit(OP_I_ADD, self.t_u32, &[byte_base, byte_off]);
+                let c2 = self.const_u32(2);
+                self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2])
+            };
+            return Ok((const_word, word_id));
+        }
+        let elem_base = addr_lane
+            .const_bits
+            .map(|addr_c| addr_c.wrapping_mul(stride_words));
+        let const_word_off = off_lane.const_bits.map(|b| b >> 2);
+        let base_word = match (elem_base, const_word_off) {
+            (Some(eb), Some(wo)) => Some(eb.wrapping_add(wo)),
+            _ => None,
+        };
+        let base_word_id = if let Some(bw) = base_word {
+            self.const_u32(bw)
+        } else {
+            let eb_id = if let Some(eb) = elem_base {
+                self.const_u32(eb)
+            } else {
+                let addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                if stride_words == 1 {
+                    addr
+                } else {
+                    let c_stride = self.const_u32(stride_words);
+                    self.emit(OP_I_MUL, self.t_u32, &[addr, c_stride])
+                }
+            };
+            if let Some(wo) = const_word_off {
+                if wo == 0 {
+                    eb_id
+                } else {
+                    let c_wo = self.const_u32(wo);
+                    self.emit(OP_I_ADD, self.t_u32, &[eb_id, c_wo])
+                }
+            } else {
+                let byte_off = self.eval_src_masked(s_off, RegValKind::U32Raw, 0x1)?[0];
+                let c2 = self.const_u32(2);
+                let word_off = self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_off, c2]);
+                self.emit(OP_I_ADD, self.t_u32, &[eb_id, word_off])
+            }
+        };
+        Ok((base_word, base_word_id))
+    }
+
     fn resolve_struct_srv_info(&mut self, s_res: &Sm5Operand) -> Result<ResolvedBufInfo, AlError> {
         if self.decls.is_sm51 && s_res.indices.len() >= 2 {
             let sym_id = s_res.indices[0];
             if let Some(&(arr_var, _ptr_block, stride_words, lo, is_raw)) =
                 self.struct_srv_arr_vars.get(&sym_id)
             {
+                let stride_bytes = self
+                    .decls
+                    .struct_srv_arrays
+                    .get(&sym_id)
+                    .map_or(stride_words.saturating_mul(4), |d| d.3);
                 let ai = self.resolve_array_elem_idx(s_res, lo)?;
                 return Ok(ResolvedBufInfo {
                     var_id: arr_var,
                     arr_idx: Some(ai),
                     stride_words,
+                    stride_bytes,
                     is_vec4: false,
                     is_raw,
                 });
@@ -13750,10 +13798,17 @@ impl<'a> LowerCtx<'a> {
                 format!("undeclared structured SRV t{} (space {})", key.1, key.0),
             )
         })?;
+        let stride_bytes = self
+            .decls
+            .struct_srvs
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| sw.saturating_mul(if v4 { 16 } else { 4 }));
         Ok(ResolvedBufInfo {
             var_id: v,
             arr_idx: None,
             stride_words: sw,
+            stride_bytes,
             is_vec4: v4,
             is_raw: self.decls.raw_srvs.contains(&key),
         })
@@ -13765,11 +13820,17 @@ impl<'a> LowerCtx<'a> {
             if let Some(&(arr_var, _ptr_block, stride_words, lo, is_raw)) =
                 self.uav_buf_arr_vars.get(&sym_id)
             {
+                let stride_bytes = self
+                    .decls
+                    .uav_buf_arrays
+                    .get(&sym_id)
+                    .map_or(stride_words.saturating_mul(4), |d| d.3);
                 let ai = self.resolve_array_elem_idx(s_res, lo)?;
                 return Ok(ResolvedBufInfo {
                     var_id: arr_var,
                     arr_idx: Some(ai),
                     stride_words,
+                    stride_bytes,
                     is_vec4: false,
                     is_raw,
                 });
@@ -13782,10 +13843,17 @@ impl<'a> LowerCtx<'a> {
                 format!("undeclared structured UAV u{} (space {})", key.1, key.0),
             )
         })?;
+        let stride_bytes = self
+            .decls
+            .uav_strides
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| sw.saturating_mul(4));
         Ok(ResolvedBufInfo {
             var_id: v,
             arr_idx: None,
             stride_words: sw,
+            stride_bytes,
             is_vec4: false,
             is_raw: self.decls.raw_uavs.contains(&key),
         })
@@ -13803,6 +13871,12 @@ impl<'a> LowerCtx<'a> {
                 if let Ok(b) = self.resolve_uav_buf_info(s_res) {
                     let word_idx = if b.is_raw {
                         let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                        self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2])
+                    } else if b.stride_bytes > 0 && b.stride_bytes % 4 != 0 {
+                        let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
+                        let cs = self.const_u32(b.stride_bytes);
+                        let byte_base = self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs]);
+                        let byte_addr = self.emit(OP_I_ADD, self.t_u32, &[byte_base, addr_c[1]]);
                         self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2])
                     } else {
                         let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
@@ -13873,8 +13947,19 @@ impl<'a> LowerCtx<'a> {
                     )
                 })?;
                 let is_raw = self.decls.raw_tgsms.contains(&slot);
+                let stride_bytes = self
+                    .decls
+                    .tgsm_decls
+                    .get(&slot)
+                    .map_or(stride_words.saturating_mul(4), |&(s, _)| s);
                 let word_idx = if is_raw {
                     let byte_addr = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x1)?[0];
+                    self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2])
+                } else if stride_bytes > 0 && stride_bytes % 4 != 0 {
+                    let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
+                    let cs = self.const_u32(stride_bytes);
+                    let byte_base = self.emit(OP_I_MUL, self.t_u32, &[addr_c[0], cs]);
+                    let byte_addr = self.emit(OP_I_ADD, self.t_u32, &[byte_base, addr_c[1]]);
                     self.emit(OP_SHIFT_RIGHT_LOGICAL, self.t_u32, &[byte_addr, c2])
                 } else {
                     let addr_c = self.eval_src_masked(s_addr, RegValKind::U32Raw, 0x3)?;
