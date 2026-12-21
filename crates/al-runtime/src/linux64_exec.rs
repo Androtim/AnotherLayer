@@ -13545,6 +13545,36 @@ unsafe fn peek_message(
     let paint_in_range = (msg_filter_min == 0 && msg_filter_max == 0)
         || (WM_PAINT >= msg_filter_min && WM_PAINT <= range_max);
     if paint_in_range && !env.guest_exited.load(Ordering::Acquire) {
+        let (invalidated, dirty_all) = al_hle::win64_os_ext::default_os_ext()
+            .gui_apps_ext
+            .take_invalidated_hwnds();
+        if dirty_all || !invalidated.is_empty() {
+            let live_hwnds: Vec<u64> = if dirty_all {
+                env.hwnd_procs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys()
+                    .copied()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut dirty = env
+                .dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for h in invalidated {
+                let h64 = h as u64;
+                if env.windows.is_live_window(h64) {
+                    dirty.insert(h64);
+                }
+            }
+            for h64 in live_hwnds {
+                if env.windows.is_live_window(h64) {
+                    dirty.insert(h64);
+                }
+            }
+        }
         let req_hwnd = hwnd as usize as u64;
         let dirty_hwnd = env
             .dirty_paint_hwnds

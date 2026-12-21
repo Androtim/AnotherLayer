@@ -422,6 +422,25 @@ impl GuiAppsExtState {
             .contains_key(&hwnd)
     }
 
+    /// Atomically drains pending `InvalidateRect` window handles and reports
+    /// whether `InvalidateRect(NULL, ...)` requested repainting all live windows.
+    #[must_use]
+    pub fn take_invalidated_hwnds(&self) -> (Vec<usize>, bool) {
+        let mut map = self
+            .invalidated_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hwnds: Vec<usize> = map.keys().copied().collect();
+        map.clear();
+        let mut all = self
+            .dirty_all_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dirty_all = !all.is_empty();
+        all.clear();
+        (hwnds, dirty_all)
+    }
+
     /// Returns total `gdi32.dll!Rectangle` calls handled.
     #[must_use]
     pub fn draw_rect_call_count(&self) -> u64 {
@@ -894,6 +913,37 @@ gui_abi_fn!(pub hle_invalidate_rect(
     }
     st.set_last_error(ERROR_SUCCESS);
     1
+});
+
+gui_abi_fn!(pub hle_close_window(hwnd: *mut c_void) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(USER32_DLL, "CloseWindow", HleCallDisposition::Handled);
+    if hwnd.is_null() {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    st.set_last_error(ERROR_SUCCESS);
+    1
+});
+
+gui_abi_fn!(pub hle_get_pointer_device_rects(
+    device: *mut c_void,
+    pointer_device_rect: *mut GuiRect,
+    display_rect: *mut GuiRect,
+) -> i32 {
+    let st = &default_os_ext().gui_apps_ext;
+    st.record_call(
+        USER32_DLL,
+        "GetPointerDeviceRects",
+        HleCallDisposition::Handled,
+    );
+    if device.is_null() || !is_valid_mut_ptr(pointer_device_rect) || !is_valid_mut_ptr(display_rect)
+    {
+        st.set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    st.set_last_error(ERROR_INVALID_HANDLE);
+    0
 });
 
 gui_abi_fn!(pub hle_is_rect_empty(lprc: *const GuiRect) -> i32 {
@@ -2493,6 +2543,8 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             USER32_DLL,
             "CreateIcon"
             | "InvalidateRect"
+            | "CloseWindow"
+            | "GetPointerDeviceRects"
             | "IsRectEmpty"
             | "AdjustWindowRectExForDpi"
             | "EnableNonClientDpiScaling",
@@ -2613,6 +2665,8 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         }
         (USER32_DLL, "CreateIcon") => hle_create_icon as *const () as usize,
         (USER32_DLL, "InvalidateRect") => hle_invalidate_rect as *const () as usize,
+        (USER32_DLL, "CloseWindow") => hle_close_window as *const () as usize,
+        (USER32_DLL, "GetPointerDeviceRects") => hle_get_pointer_device_rects as *const () as usize,
         (USER32_DLL, "IsRectEmpty") => hle_is_rect_empty as *const () as usize,
         (USER32_DLL, "AdjustWindowRectExForDpi") => {
             hle_adjust_window_rect_ex_for_dpi as *const () as usize
@@ -3101,6 +3155,8 @@ mod tests {
             ("kernel32.dll", "lstrcatW"),
             ("user32.dll", "CreateIcon"),
             ("user32.dll", "InvalidateRect"),
+            ("user32.dll", "CloseWindow"),
+            ("user32.dll", "GetPointerDeviceRects"),
             ("user32.dll", "IsRectEmpty"),
             ("user32.dll", "AdjustWindowRectExForDpi"),
             ("user32.dll", "EnableNonClientDpiScaling"),
@@ -3172,7 +3228,7 @@ mod tests {
             ("user32.dll", "GetWindowDC"),
             ("user32.dll", "MapWindowPoints"),
         ];
-        assert_eq!(all.len(), 77);
+        assert_eq!(all.len(), 79);
         for (dll, sym) in all {
             assert_eq!(
                 classify_export(dll, sym),
@@ -3328,6 +3384,43 @@ mod tests {
                 hle_map_window_points(ptr::null_mut(), ptr::null_mut(), pts.as_mut_ptr(), 2);
             assert_eq!(delta, 0);
             assert_eq!(pts, [[10, 20], [30, 40]]);
+        }
+    }
+
+    #[test]
+    fn entry520_invalidate_rect_drains_close_window_and_pointer_rects() {
+        let _guard = DetachGuard::lock();
+        let st = &default_os_ext().gui_apps_ext;
+        st.reset_tracked_state();
+        unsafe {
+            let hwnd = 0x5200_1111usize as *mut c_void;
+            assert_eq!(hle_invalidate_rect(hwnd, ptr::null(), 1), 1);
+            assert!(st.is_hwnd_invalidated(hwnd as usize));
+            let (hwnds, dirty_all) = st.take_invalidated_hwnds();
+            assert_eq!(hwnds, vec![hwnd as usize]);
+            assert!(!dirty_all);
+            assert!(!st.is_hwnd_invalidated(hwnd as usize));
+
+            assert_eq!(hle_invalidate_rect(ptr::null_mut(), ptr::null(), 1), 1);
+            let (hwnds2, dirty_all2) = st.take_invalidated_hwnds();
+            assert!(hwnds2.is_empty());
+            assert!(dirty_all2);
+
+            assert_eq!(hle_close_window(ptr::null_mut()), 0);
+            assert_eq!(hle_close_window(hwnd), 1);
+
+            let mut r1 = GuiRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut r2 = r1;
+            assert_eq!(
+                hle_get_pointer_device_rects(ptr::null_mut(), &mut r1, &mut r2),
+                0
+            );
+            assert_eq!(hle_get_pointer_device_rects(hwnd, &mut r1, &mut r2), 0);
         }
     }
 }

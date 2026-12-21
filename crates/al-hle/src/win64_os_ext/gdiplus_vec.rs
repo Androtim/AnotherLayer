@@ -496,6 +496,7 @@ struct SavedGraphicsState {
 #[derive(Clone, Debug)]
 struct GraphicsData {
     hdc: usize,
+    is_hwnd_surface: bool,
     transform: Matrix2D,
     clip: Option<[i32; 4]>,
     smoothing_mode: i32,
@@ -505,6 +506,18 @@ struct GraphicsData {
     pixel_offset_mode: i32,
     stack: Vec<(u32, SavedGraphicsState)>,
     next_state_id: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ImageData {
+    hdc: usize,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PrivateFontCollectionData {
+    family_ids: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -525,20 +538,23 @@ struct FontData {
 struct StringFormatData {
     align: i32,      // 0 = near, 1 = center, 2 = far
     line_align: i32, // 0 = near, 1 = center, 2 = far
-    _flags: i32,
+    flags: i32,
 }
 
 #[derive(Default)]
 struct GdiplusRegistry {
     next_handle: usize,
     graphics: BTreeMap<usize, GraphicsData>,
+    images: BTreeMap<usize, ImageData>,
     matrices: BTreeMap<usize, Matrix2D>,
     brushes: BTreeMap<usize, BrushData>,
     pens: BTreeMap<usize, PenData>,
     paths: BTreeMap<usize, PathData>,
     font_families: BTreeMap<usize, FontFamilyData>,
+    font_collections: BTreeMap<usize, PrivateFontCollectionData>,
     fonts: BTreeMap<usize, FontData>,
     string_formats: BTreeMap<usize, StringFormatData>,
+    generic_typographic_format: Option<usize>,
     disposed_guard: BTreeSet<usize>,
 }
 
@@ -1271,6 +1287,7 @@ gpv_abi_fn!(pub hle_gdip_create_from_hdc(hdc: *mut c_void, graphics: *mut *mut c
         id,
         GraphicsData {
             hdc: hdc as usize,
+            is_hwnd_surface: false,
             transform: Matrix2D::identity(),
             clip: None,
             smoothing_mode: 0,
@@ -1284,6 +1301,232 @@ gpv_abi_fn!(pub hle_gdip_create_from_hdc(hdc: *mut c_void, graphics: *mut *mut c
     );
     *graphics = id as *mut c_void;
     GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_create_from_hwnd(hwnd: *mut c_void, graphics: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(graphics) {
+        return GP_INVALID_PARAMETER;
+    }
+    *graphics = ptr::null_mut();
+    if hwnd.is_null() {
+        return GP_INVALID_PARAMETER;
+    }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = reg.alloc_id();
+    let hdc = reg.alloc_id();
+    #[cfg(target_os = "linux")]
+    super::wgl_linux_bridge::register_dc_hwnd(hdc, hwnd as usize as u64);
+    reg.graphics.insert(
+        id,
+        GraphicsData {
+            hdc,
+            is_hwnd_surface: true,
+            transform: Matrix2D::identity(),
+            clip: None,
+            smoothing_mode: 0,
+            compositing_mode: 0,
+            text_rendering_hint: 4,
+            interpolation_mode: 0,
+            pixel_offset_mode: 0,
+            stack: Vec::new(),
+            next_state_id: 1,
+        },
+    );
+    *graphics = id as *mut c_void;
+    GP_OK
+});
+
+/// Disposes an image allocated by `gdiplus_vec` (`GdipCreateBitmapFromGraphics`).
+pub(crate) fn try_dispose_image(image: *mut c_void) -> bool {
+    if image.is_null() {
+        return false;
+    }
+    let removed = {
+        let mut reg = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = reg.images.remove(&(image as usize));
+        if entry.is_some() {
+            reg.disposed_guard.insert(image as usize);
+        }
+        entry
+    };
+    if let Some(img) = removed {
+        GdiFramebufferStore::global().clear_dc(img.hdc);
+        true
+    } else {
+        false
+    }
+}
+
+gpv_abi_fn!(pub hle_gdip_create_bitmap_from_graphics(
+    width: i32,
+    height: i32,
+    target: *mut c_void,
+    bitmap: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(bitmap) {
+        return GP_INVALID_PARAMETER;
+    }
+    *bitmap = ptr::null_mut();
+    if width <= 0 || height <= 0 || get_gfx(target).is_none() {
+        return GP_INVALID_PARAMETER;
+    }
+    let w = (width as u32).min(MAX_GDIPLUS_DIM);
+    let h = (height as u32).min(MAX_GDIPLUS_DIM);
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = reg.alloc_id();
+    let hdc = reg.alloc_id();
+    reg.images.insert(id, ImageData { hdc, width: w, height: h });
+    drop(reg);
+    GdiFramebufferStore::global().ensure_surface_size(hdc, w, h);
+    *bitmap = id as *mut c_void;
+    GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_get_image_graphics_context(
+    image: *mut c_void,
+    graphics: *mut *mut c_void,
+) -> i32 {
+    if !is_valid_mut_ptr(graphics) {
+        return GP_INVALID_PARAMETER;
+    }
+    *graphics = ptr::null_mut();
+    if image.is_null() {
+        return GP_INVALID_PARAMETER;
+    }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(img) = reg.images.get(&(image as usize)).cloned() else {
+        return GP_INVALID_PARAMETER;
+    };
+    let id = reg.alloc_id();
+    reg.graphics.insert(
+        id,
+        GraphicsData {
+            hdc: img.hdc,
+            is_hwnd_surface: false,
+            transform: Matrix2D::identity(),
+            clip: None,
+            smoothing_mode: 0,
+            compositing_mode: 0,
+            text_rendering_hint: 4,
+            interpolation_mode: 0,
+            pixel_offset_mode: 0,
+            stack: Vec::new(),
+            next_state_id: 1,
+        },
+    );
+    *graphics = id as *mut c_void;
+    GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_get_image_width(image: *mut c_void, width: *mut u32) -> i32 {
+    if !is_valid_mut_ptr(width) || image.is_null() {
+        return GP_INVALID_PARAMETER;
+    }
+    let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(img) = reg.images.get(&(image as usize)) else {
+        return GP_INVALID_PARAMETER;
+    };
+    *width = img.width;
+    GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_get_image_height(image: *mut c_void, height: *mut u32) -> i32 {
+    if !is_valid_mut_ptr(height) || image.is_null() {
+        return GP_INVALID_PARAMETER;
+    }
+    let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(img) = reg.images.get(&(image as usize)) else {
+        return GP_INVALID_PARAMETER;
+    };
+    *height = img.height;
+    GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_draw_image_rect_i(
+    graphics: *mut c_void,
+    image: *mut c_void,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> i32 {
+    let Some(dst) = get_gfx(graphics) else {
+        return GP_INVALID_PARAMETER;
+    };
+    if image.is_null() || width <= 0 || height <= 0 {
+        return GP_INVALID_PARAMETER;
+    }
+    let src_opt = {
+        let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.images.get(&(image as usize)).cloned()
+    };
+    let Some(src) = src_opt else {
+        return GP_INVALID_PARAMETER;
+    };
+    let store = GdiFramebufferStore::global();
+    store.ensure_surface_size(
+        dst.hdc,
+        ((x.max(0) as u32).saturating_add(width as u32)).min(MAX_GDIPLUS_DIM),
+        ((y.max(0) as u32).saturating_add(height as u32)).min(MAX_GDIPLUS_DIM),
+    );
+    let _ = store.blit_hdc_to_hdc_scaled(
+        dst.hdc,
+        x,
+        y,
+        width,
+        height,
+        src.hdc,
+        0,
+        0,
+        src.width as i32,
+        src.height as i32,
+    );
+    store.mark_dirty(dst.hdc);
+    if dst.is_hwnd_surface {
+        super::gdi_framebuffer::present_and_capture_hdc(dst.hdc);
+    }
+    GP_OK
+});
+
+gpv_abi_fn!(pub hle_gdip_draw_image_i(
+    graphics: *mut c_void,
+    image: *mut c_void,
+    x: i32,
+    y: i32,
+) -> i32 {
+    if image.is_null() {
+        return GP_INVALID_PARAMETER;
+    }
+    let dims = {
+        let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.images.get(&(image as usize)).map(|img| (img.width as i32, img.height as i32))
+    };
+    let Some((w, h)) = dims else {
+        return GP_INVALID_PARAMETER;
+    };
+    hle_gdip_draw_image_rect_i(graphics, image, x, y, w, h)
+});
+
+gpv_abi_fn!(pub hle_gdip_load_image_from_file(
+    _filename: *const u16,
+    image: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(image) {
+        *image = ptr::null_mut();
+    }
+    GP_GENERIC_ERROR
+});
+
+gpv_abi_fn!(pub hle_gdip_load_image_from_stream(
+    _stream: *mut c_void,
+    image: *mut *mut c_void,
+) -> i32 {
+    if is_valid_mut_ptr(image) {
+        *image = ptr::null_mut();
+    }
+    10 // GpStatus::NotImplemented
 });
 
 gpv_abi_fn!(pub hle_gdip_delete_graphics(graphics: *mut c_void) -> i32 {
@@ -1910,6 +2153,36 @@ gpv_abi_fn!(pub hle_gdip_fill_polygon(graphics: *mut c_void, brush: *mut c_void,
 gpv_abi_fn!(pub hle_gdip_fill_polygon2(graphics: *mut c_void, brush: *mut c_void, pts: *const GpPointF, count: i32) -> i32 {
     hle_gdip_fill_polygon(graphics, brush, pts, count, 0)
 });
+gpv_abi_fn!(pub hle_gdip_draw_arc_i(graphics: *mut c_void, pen: *mut c_void, x: i32, y: i32, w: i32, h: i32, start_angle: f32, sweep_angle: f32) -> i32 {
+    hle_gdip_draw_arc(graphics, pen, x as f32, y as f32, w as f32, h as f32, start_angle, sweep_angle)
+});
+gpv_abi_fn!(pub hle_gdip_fill_pie_i(graphics: *mut c_void, brush: *mut c_void, x: i32, y: i32, w: i32, h: i32, start_angle: f32, sweep_angle: f32) -> i32 {
+    hle_gdip_fill_pie(graphics, brush, x as f32, y as f32, w as f32, h as f32, start_angle, sweep_angle)
+});
+gpv_abi_fn!(pub hle_gdip_draw_pie_i(graphics: *mut c_void, pen: *mut c_void, x: i32, y: i32, w: i32, h: i32, start_angle: f32, sweep_angle: f32) -> i32 {
+    hle_gdip_draw_pie(graphics, pen, x as f32, y as f32, w as f32, h as f32, start_angle, sweep_angle)
+});
+gpv_abi_fn!(pub hle_gdip_draw_bezier_i(graphics: *mut c_void, pen: *mut c_void, x1: i32, y1: i32, x2: i32, y2: i32, x3: i32, y3: i32, x4: i32, y4: i32) -> i32 {
+    hle_gdip_draw_bezier(graphics, pen, x1 as f32, y1 as f32, x2 as f32, y2 as f32, x3 as f32, y3 as f32, x4 as f32, y4 as f32)
+});
+gpv_abi_fn!(pub hle_gdip_draw_polygon_i(graphics: *mut c_void, pen: *mut c_void, pts: *const GpPointI, count: i32) -> i32 {
+    if !is_valid_ptr(pts) || count < 3 { return GP_INVALID_PARAMETER; }
+    let (Some(g), Some(pe)) = (get_gfx(graphics), get_pen(pen)) else { return GP_INVALID_PARAMETER; };
+    let mut pa = PathData::new(0);
+    for i in 0..(count as usize).min(4096) { let pt = ptr::read_unaligned(pts.add(i)); pa.append_point(pt.x as f32, pt.y as f32); }
+    pa.close_figure();
+    stroke_path_aa(&g, &pa, &pe);
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_fill_polygon_i(graphics: *mut c_void, brush: *mut c_void, pts: *const GpPointI, count: i32, fill_mode: i32) -> i32 {
+    if !is_valid_ptr(pts) || count < 3 { return GP_INVALID_PARAMETER; }
+    let (Some(g), Some(b)) = (get_gfx(graphics), get_brush(brush)) else { return GP_INVALID_PARAMETER; };
+    let mut pa = PathData::new(fill_mode);
+    for i in 0..(count as usize).min(4096) { let pt = ptr::read_unaligned(pts.add(i)); pa.append_point(pt.x as f32, pt.y as f32); }
+    pa.close_figure();
+    fill_path_aa(&g, &pa, &b);
+    GP_OK
+});
 
 // ============================================================================
 // Fonts, StringFormat, DrawString, MeasureString
@@ -1923,6 +2196,78 @@ gpv_abi_fn!(pub hle_gdip_create_font_family_from_name(name: *const u16, _collect
     let id = reg.alloc_id();
     reg.font_families.insert(id, FontFamilyData { _name: s, generic_kind: kind });
     *family = id as *mut c_void;
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_new_private_font_collection(collection: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(collection) { return GP_INVALID_PARAMETER; }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = reg.alloc_id();
+    reg.font_collections.insert(id, PrivateFontCollectionData::default());
+    *collection = id as *mut c_void;
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_delete_private_font_collection(collection: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(collection) { return GP_INVALID_PARAMETER; }
+    let handle = *collection;
+    *collection = ptr::null_mut();
+    if handle.is_null() { return GP_INVALID_PARAMETER; }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if reg.font_collections.remove(&(handle as usize)).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
+});
+gpv_abi_fn!(pub hle_gdip_private_add_font_file(collection: *mut c_void, filename: *const u16) -> i32 {
+    if collection.is_null() || !is_valid_ptr(filename) { return GP_INVALID_PARAMETER; }
+    let name = read_utf16_str(filename, -1);
+    let kind = classify_family_name(&name);
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reg.font_collections.contains_key(&(collection as usize)) { return GP_INVALID_PARAMETER; }
+    let fam_id = reg.alloc_id();
+    reg.font_families.insert(fam_id, FontFamilyData { _name: name, generic_kind: kind });
+    if let Some(col) = reg.font_collections.get_mut(&(collection as usize)) {
+        col.family_ids.push(fam_id);
+    }
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_private_add_memory_font(collection: *mut c_void, memory: *const c_void, length: i32) -> i32 {
+    if collection.is_null() || !is_valid_ptr(memory) || length <= 0 { return GP_INVALID_PARAMETER; }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !reg.font_collections.contains_key(&(collection as usize)) { return GP_INVALID_PARAMETER; }
+    let fam_id = reg.alloc_id();
+    reg.font_families.insert(fam_id, FontFamilyData { _name: "PrivateMemoryFont".to_owned(), generic_kind: 0 });
+    if let Some(col) = reg.font_collections.get_mut(&(collection as usize)) {
+        col.family_ids.push(fam_id);
+    }
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_get_font_collection_family_count(collection: *mut c_void, num_found: *mut i32) -> i32 {
+    if collection.is_null() || !is_valid_mut_ptr(num_found) { return GP_INVALID_PARAMETER; }
+    let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(col) = reg.font_collections.get(&(collection as usize)) else { return GP_INVALID_PARAMETER; };
+    *num_found = col.family_ids.len() as i32;
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_get_font_collection_family_list(
+    collection: *mut c_void,
+    num_sought: i32,
+    families: *mut *mut c_void,
+    num_found: *mut i32,
+) -> i32 {
+    if collection.is_null() || !is_valid_mut_ptr(num_found) || (num_sought > 0 && !is_valid_mut_ptr(families)) {
+        return GP_INVALID_PARAMETER;
+    }
+    let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(col) = reg.font_collections.get(&(collection as usize)) else { return GP_INVALID_PARAMETER; };
+    let count = if num_sought <= 0 { 0 } else { (num_sought as usize).min(col.family_ids.len()) };
+    for (i, &fam_id) in col.family_ids.iter().enumerate().take(count) {
+        ptr::write_unaligned(families.add(i), fam_id as *mut c_void);
+    }
+    *num_found = count as i32;
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_get_font_size(font: *mut c_void, size: *mut f32) -> i32 {
+    if !is_valid_mut_ptr(size) || font.is_null() { return GP_INVALID_PARAMETER; }
+    let reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(fd) = reg.fonts.get(&(font as usize)) else { return GP_INVALID_PARAMETER; };
+    *size = fd.em_size;
     GP_OK
 });
 gpv_abi_fn!(pub hle_gdip_get_generic_font_family_sans_serif(family: *mut *mut c_void) -> i32 {
@@ -1970,9 +2315,28 @@ gpv_abi_fn!(pub hle_gdip_create_string_format(flags: i32, _lang: u16, format: *m
     if !is_valid_mut_ptr(format) { return GP_INVALID_PARAMETER; }
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = reg.alloc_id();
-    reg.string_formats.insert(id, StringFormatData { align: 0, line_align: 0, _flags: flags });
+    reg.string_formats.insert(id, StringFormatData { align: 0, line_align: 0, flags });
     *format = id as *mut c_void;
     GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_string_format_get_generic_typographic(format: *mut *mut c_void) -> i32 {
+    if !is_valid_mut_ptr(format) { return GP_INVALID_PARAMETER; }
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let id = if let Some(existing) = reg.generic_typographic_format {
+        existing
+    } else {
+        let new_id = reg.alloc_id();
+        // StringFormatFlagsNoFitBlackBox | StringFormatFlagsLineLimit | StringFormatFlagsNoClip
+        reg.string_formats.insert(new_id, StringFormatData { align: 0, line_align: 0, flags: 0x6004 });
+        reg.generic_typographic_format = Some(new_id);
+        new_id
+    };
+    *format = id as *mut c_void;
+    GP_OK
+});
+gpv_abi_fn!(pub hle_gdip_set_string_format_flags(format: *mut c_void, flags: i32) -> i32 {
+    let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match reg.string_formats.get_mut(&(format as usize)) { Some(f) => { f.flags = flags; GP_OK } None => GP_INVALID_PARAMETER }
 });
 gpv_abi_fn!(pub hle_gdip_delete_string_format(format: *mut c_void) -> i32 {
     let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2079,6 +2443,17 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
     }
     let addr: usize = match sym_name {
         "GdipCreateFromHDC" => hle_gdip_create_from_hdc as *const () as usize,
+        "GdipCreateFromHWND" => hle_gdip_create_from_hwnd as *const () as usize,
+        "GdipCreateBitmapFromGraphics" => {
+            hle_gdip_create_bitmap_from_graphics as *const () as usize
+        }
+        "GdipGetImageGraphicsContext" => hle_gdip_get_image_graphics_context as *const () as usize,
+        "GdipGetImageWidth" => hle_gdip_get_image_width as *const () as usize,
+        "GdipGetImageHeight" => hle_gdip_get_image_height as *const () as usize,
+        "GdipDrawImageI" => hle_gdip_draw_image_i as *const () as usize,
+        "GdipDrawImageRectI" => hle_gdip_draw_image_rect_i as *const () as usize,
+        "GdipLoadImageFromFile" => hle_gdip_load_image_from_file as *const () as usize,
+        "GdipLoadImageFromStream" => hle_gdip_load_image_from_stream as *const () as usize,
         "GdipDeleteGraphics" => hle_gdip_delete_graphics as *const () as usize,
         "GdipFlush" => hle_gdip_flush as *const () as usize,
         "GdipGraphicsClear" => hle_gdip_graphics_clear as *const () as usize,
@@ -2174,15 +2549,36 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         "GdipFillEllipse" => hle_gdip_fill_ellipse as *const () as usize,
         "GdipFillEllipseI" => hle_gdip_fill_ellipse_i as *const () as usize,
         "GdipDrawArc" => hle_gdip_draw_arc as *const () as usize,
+        "GdipDrawArcI" => hle_gdip_draw_arc_i as *const () as usize,
         "GdipDrawPie" => hle_gdip_draw_pie as *const () as usize,
+        "GdipDrawPieI" => hle_gdip_draw_pie_i as *const () as usize,
         "GdipFillPie" => hle_gdip_fill_pie as *const () as usize,
+        "GdipFillPieI" => hle_gdip_fill_pie_i as *const () as usize,
         "GdipDrawBezier" => hle_gdip_draw_bezier as *const () as usize,
+        "GdipDrawBezierI" => hle_gdip_draw_bezier_i as *const () as usize,
         "GdipDrawPolygon" => hle_gdip_draw_polygon as *const () as usize,
+        "GdipDrawPolygonI" => hle_gdip_draw_polygon_i as *const () as usize,
         "GdipFillPolygon" => hle_gdip_fill_polygon as *const () as usize,
+        "GdipFillPolygonI" => hle_gdip_fill_polygon_i as *const () as usize,
         "GdipFillPolygon2" => hle_gdip_fill_polygon2 as *const () as usize,
         "GdipCreateFontFamilyFromName" => {
             hle_gdip_create_font_family_from_name as *const () as usize
         }
+        "GdipNewPrivateFontCollection" => {
+            hle_gdip_new_private_font_collection as *const () as usize
+        }
+        "GdipDeletePrivateFontCollection" => {
+            hle_gdip_delete_private_font_collection as *const () as usize
+        }
+        "GdipPrivateAddFontFile" => hle_gdip_private_add_font_file as *const () as usize,
+        "GdipPrivateAddMemoryFont" => hle_gdip_private_add_memory_font as *const () as usize,
+        "GdipGetFontCollectionFamilyCount" => {
+            hle_gdip_get_font_collection_family_count as *const () as usize
+        }
+        "GdipGetFontCollectionFamilyList" => {
+            hle_gdip_get_font_collection_family_list as *const () as usize
+        }
+        "GdipGetFontSize" => hle_gdip_get_font_size as *const () as usize,
         "GdipGetGenericFontFamilySansSerif" => {
             hle_gdip_get_generic_font_family_sans_serif as *const () as usize
         }
@@ -2196,6 +2592,10 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         "GdipCreateFont" => hle_gdip_create_font as *const () as usize,
         "GdipDeleteFont" => hle_gdip_delete_font as *const () as usize,
         "GdipCreateStringFormat" => hle_gdip_create_string_format as *const () as usize,
+        "GdipStringFormatGetGenericTypographic" => {
+            hle_gdip_string_format_get_generic_typographic as *const () as usize
+        }
+        "GdipSetStringFormatFlags" => hle_gdip_set_string_format_flags as *const () as usize,
         "GdipDeleteStringFormat" => hle_gdip_delete_string_format as *const () as usize,
         "GdipSetStringFormatAlign" => hle_gdip_set_string_format_align as *const () as usize,
         "GdipSetStringFormatLineAlign" => {
@@ -2293,5 +2693,121 @@ mod tests {
         let non_bg = px.iter().filter(|&&c| c != bg).count();
         assert!(non_bg > 5000, "expected drawn GDI+ pixels, got {non_bg}");
         store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn entry520_gdiplus_bitmap_graphics_roundtrip_and_int_primitives() {
+        let store = GdiFramebufferStore::global();
+        let hwnd = 0x5200_0042usize as *mut c_void;
+        unsafe {
+            let mut win_gfx: *mut c_void = ptr::null_mut();
+            assert_eq!(hle_gdip_create_from_hwnd(hwnd, &mut win_gfx), GP_OK);
+            let dst_hdc = get_gfx(win_gfx).expect("hwnd gfx").hdc;
+
+            let mut bmp: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_gdip_create_bitmap_from_graphics(128, 96, win_gfx, &mut bmp),
+                GP_OK
+            );
+            let (mut w, mut h) = (0u32, 0u32);
+            assert_eq!(hle_gdip_get_image_width(bmp, &mut w), GP_OK);
+            assert_eq!(hle_gdip_get_image_height(bmp, &mut h), GP_OK);
+            assert_eq!((w, h), (128, 96));
+
+            let mut mem_gfx: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_gdip_get_image_graphics_context(bmp, &mut mem_gfx),
+                GP_OK
+            );
+            assert_eq!(hle_gdip_graphics_clear(mem_gfx, 0xFF20_242B), GP_OK);
+
+            let mut brush: *mut c_void = ptr::null_mut();
+            let mut pen: *mut c_void = ptr::null_mut();
+            assert_eq!(hle_gdip_create_solid_fill(0xFF38_BDF8, &mut brush), GP_OK);
+            assert_eq!(hle_gdip_create_pen1(0xFFF5_9E0B, 3.0, 2, &mut pen), GP_OK);
+
+            let tri = [
+                GpPointI { x: 12, y: 80 },
+                GpPointI { x: 64, y: 12 },
+                GpPointI { x: 112, y: 80 },
+            ];
+            assert_eq!(
+                hle_gdip_fill_polygon_i(mem_gfx, brush, tri.as_ptr(), 3, 0),
+                GP_OK
+            );
+            assert_eq!(
+                hle_gdip_draw_polygon_i(mem_gfx, pen, tri.as_ptr(), 3),
+                GP_OK
+            );
+            assert_eq!(
+                hle_gdip_fill_pie_i(mem_gfx, brush, 10, 10, 40, 40, 0.0, 180.0),
+                GP_OK
+            );
+            assert_eq!(
+                hle_gdip_draw_pie_i(mem_gfx, pen, 10, 10, 40, 40, 0.0, 180.0),
+                GP_OK
+            );
+            assert_eq!(
+                hle_gdip_draw_arc_i(mem_gfx, pen, 70, 10, 40, 40, 0.0, 270.0),
+                GP_OK
+            );
+            assert_eq!(
+                hle_gdip_draw_bezier_i(mem_gfx, pen, 8, 88, 40, 20, 88, 20, 120, 88),
+                GP_OK
+            );
+            assert_eq!(hle_gdip_draw_image_i(win_gfx, bmp, 0, 0), GP_OK);
+
+            let (sw, sh, px) = store.snapshot(dst_hdc).expect("blitted hwnd surface");
+            assert_eq!((sw, sh), (128, 96));
+            let non_bg = px.iter().filter(|&&c| c != 0x0020_242B).count();
+            assert!(
+                non_bg > 500,
+                "expected blitted integer primitives, got {non_bg}"
+            );
+
+            // Private font collection + font size + generic typographic string format
+            let mut col: *mut c_void = ptr::null_mut();
+            assert_eq!(hle_gdip_new_private_font_collection(&mut col), GP_OK);
+            let dummy = [1u8, 2, 3, 4];
+            assert_eq!(
+                hle_gdip_private_add_memory_font(col, dummy.as_ptr().cast(), 4),
+                GP_OK
+            );
+            let mut count = 0i32;
+            assert_eq!(
+                hle_gdip_get_font_collection_family_count(col, &mut count),
+                GP_OK
+            );
+            assert_eq!(count, 1);
+            let mut fam: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_gdip_get_font_collection_family_list(col, 1, &mut fam, &mut count),
+                GP_OK
+            );
+            assert_eq!(count, 1);
+            assert!(!fam.is_null());
+            let mut font: *mut c_void = ptr::null_mut();
+            assert_eq!(hle_gdip_create_font(fam, 14.5, 0, 2, &mut font), GP_OK);
+            let mut fsz = 0.0f32;
+            assert_eq!(hle_gdip_get_font_size(font, &mut fsz), GP_OK);
+            assert!((fsz - 14.5).abs() < 0.001);
+            let mut sf: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                hle_gdip_string_format_get_generic_typographic(&mut sf),
+                GP_OK
+            );
+            assert_eq!(hle_gdip_set_string_format_flags(sf, 0x1000), GP_OK);
+
+            assert_eq!(hle_gdip_delete_font(font), GP_OK);
+            assert_eq!(hle_gdip_delete_font_family(fam), GP_OK);
+            assert_eq!(hle_gdip_delete_private_font_collection(&mut col), GP_OK);
+            assert!(col.is_null());
+            assert_eq!(hle_gdip_delete_pen(pen), GP_OK);
+            assert_eq!(hle_gdip_delete_brush(brush), GP_OK);
+            assert_eq!(hle_gdip_delete_graphics(mem_gfx), GP_OK);
+            assert!(try_dispose_image(bmp));
+            assert_eq!(hle_gdip_delete_graphics(win_gfx), GP_OK);
+            store.clear_dc(dst_hdc);
+        }
     }
 }

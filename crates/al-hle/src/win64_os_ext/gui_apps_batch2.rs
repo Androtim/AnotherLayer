@@ -911,6 +911,7 @@ b2_abi_fn!(pub hle_gdip_get_image_thumbnail(
 });
 
 b2_abi_fn!(pub hle_gdip_dispose_image(image: *mut c_void) -> i32 {
+    let _ = super::gdiplus_vec::try_dispose_image(image);
     let _ = super::gui_apps_batch10::try_dispose_gdip_bitmap(image);
     0 // GpStatus::Ok
 });
@@ -1038,6 +1039,10 @@ b2_abi_fn!(pub hle_set_thread_dpi_awareness_context(dpi_context: isize) -> isize
     default_os_ext()
         .engine_ui
         .set_dpi_awareness_context(dpi_context)
+});
+
+b2_abi_fn!(pub hle_is_valid_dpi_awareness_context(value: isize) -> i32 {
+    i32::from((-5..=-1).contains(&value))
 });
 
 b2_abi_fn!(pub hle_get_icon_info(
@@ -3184,6 +3189,9 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         ("user32.dll", "SetThreadDpiAwarenessContext") => {
             hle_set_thread_dpi_awareness_context as *const () as usize
         }
+        ("user32.dll", "IsValidDpiAwarenessContext") => {
+            hle_is_valid_dpi_awareness_context as *const () as usize
+        }
         ("user32.dll", "GetIconInfo") => hle_get_icon_info as *const () as usize,
         ("user32.dll", "GetLastInputInfo") => hle_get_last_input_info as *const () as usize,
         ("user32.dll", "GetCaretBlinkTime") => hle_get_caret_blink_time as *const () as usize,
@@ -3534,6 +3542,7 @@ mod tests {
             ("user32.dll", "GetAwarenessFromDpiAwarenessContext"),
             ("user32.dll", "GetThreadDpiAwarenessContext"),
             ("user32.dll", "SetThreadDpiAwarenessContext"),
+            ("user32.dll", "IsValidDpiAwarenessContext"),
             ("user32.dll", "GetIconInfo"),
             ("user32.dll", "GetLastInputInfo"),
             ("user32.dll", "GetCaretBlinkTime"),
