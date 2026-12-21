@@ -9192,6 +9192,7 @@ mod tests {
 
     #[test]
     fn hwnd_rt_primitives_clip_transform_and_bitmap() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -9416,6 +9417,7 @@ mod tests {
 
     #[test]
     fn path_geometry_fill_bounds_and_contains() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -9548,6 +9550,7 @@ mod tests {
 
     #[test]
     fn compatible_rt_get_bitmap_copy_memory_and_linear_gradient() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -10004,6 +10007,7 @@ mod tests {
 
     #[test]
     fn linear_and_radial_gradients_extend_modes_and_gamma() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -10308,6 +10312,7 @@ mod tests {
 
     #[test]
     fn path_geometry_bezier_even_odd_hole_winding_and_stroke() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -10547,6 +10552,7 @@ mod tests {
 
     #[test]
     fn affine_transform_nested_clip_and_bitmap_opacity() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -11071,6 +11077,7 @@ mod tests {
 
     #[test]
     fn bitmap_brush_extend_modes_opacity_transform_and_shapes() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -11335,6 +11342,7 @@ mod tests {
 
     #[test]
     fn stroke_style_dashes_caps_and_bilinear_draw_bitmap() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe {
@@ -11698,6 +11706,7 @@ mod tests {
 
     #[test]
     fn d2d1_layer_parameters_abi_and_create_layer_lifecycle() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         assert_eq!(std::mem::size_of::<D2d1LayerParameters>(), 72);
         assert_eq!(std::mem::offset_of!(D2d1LayerParameters, content_bounds), 0);
         assert_eq!(
@@ -11814,6 +11823,7 @@ mod tests {
 
     #[test]
     fn nested_push_pop_layer_opacity_geometric_mask_and_opacity_brush() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe { hle_d2d1_create_factory(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
@@ -12270,6 +12280,7 @@ mod tests {
 
     #[test]
     fn fill_opacity_mask_with_gradient_and_bitmap_brush() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let mut fac: *mut c_void = ptr::null_mut();
         assert_eq!(
             unsafe { hle_d2d1_create_factory(0, &IID_ID2D1_FACTORY, ptr::null(), &mut fac) },
@@ -12507,6 +12518,7 @@ mod tests {
 
     #[test]
     fn hwnd_frame_to_xrgb_and_last_frame_retained_across_destroy() {
+        let _global_lock = crate::win64_os_ext::lock_global_os_ext_for_test();
         let hwnd = 0xDEAD_BEEF_1234u64;
         // BGRA pixel (B=0x11, G=0x22, R=0x33, A=0xFF)
         let bgra_frame = D2d1HwndFrame {
