@@ -30,7 +30,20 @@ impl TestKeyboard {
         let mut file = std::fs::File::create_new(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         std::io::Write::write_all(&mut file, map.as_bytes()).unwrap();
-        let map = xkb::Map::read(file, 1, map.len() as u32).expect("XKB test layout");
+        let map = xkb::Map::read(file, 1, map.len() as u32).unwrap_or_else(|error| {
+            let includes: Vec<_> = source
+                .split("include \"")
+                .skip(1)
+                .filter_map(|s| s.split_once('"').map(|(name, _)| name))
+                .collect();
+            if matches!(error, xkb::Failure::Invalid) && !includes.is_empty() {
+                panic!(
+                    "Invalid XKB test keymap with includes {includes:?}. \
+                     Check the keymap, installed XKB layout data and XKB_CONFIG_ROOT."
+                );
+            }
+            panic!("XKB test layout: {error:?}");
+        });
         let mut state = WaylandKeyboard {
             map: Some(map),
             ..Default::default()
