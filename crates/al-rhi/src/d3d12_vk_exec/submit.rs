@@ -88,6 +88,14 @@ impl D3d12ExecFenceWaiter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct InFlightUploadRange {
+    pub start: u64,
+    pub end: u64,
+    pub queue_slot: usize,
+    pub timeline_val: u64,
+}
+
 pub(super) struct PendingTimelineSubmit {
     pub queue_slot: usize,
     pub pool: VkCommandPool,
@@ -162,6 +170,8 @@ pub(super) type RecordedBatchSummary = (
     Vec<PendingQueryResolve>,
     Vec<PendingImageQfot>,
 );
+pub(super) type SubmittedBatchSummary =
+    (usize, usize, usize, Vec<PendingQueryResolve>, Option<u64>);
 
 pub(super) fn queue_kind_slot(kind: D3d12ExecQueueKind) -> usize {
     match kind {
@@ -260,6 +270,7 @@ impl D3d12VkExecutor {
         if self.pending_submits.is_empty()
             && self.pending_res_destroys.is_empty()
             && self.slab_pool.pending_retire_count() == 0
+            && self.in_flight_upload_ranges.is_empty()
         {
             return;
         }
@@ -353,6 +364,12 @@ impl D3d12VkExecutor {
         for backing in self.slab_pool.reclaim_completed(completed, has_deferred) {
             self.free_slab_backing(backing);
         }
+        if !self.in_flight_upload_ranges.is_empty() {
+            self.in_flight_upload_ranges.retain(|_, ranges| {
+                ranges.retain(|r| r.timeline_val > completed[r.queue_slot]);
+                !ranges.is_empty()
+            });
+        }
     }
 
     pub fn retire_completed(&mut self) {
@@ -397,6 +414,153 @@ impl D3d12VkExecutor {
         } else {
             None
         }
+    }
+
+    /// Returns a lock-free waiter for a specific `(queue_slot, target_value)` submission,
+    /// returning `None` immediately when that timeline value has already completed on the GPU.
+    pub fn queue_timeline_waiter(
+        &self,
+        queue_slot: usize,
+        target_value: u64,
+    ) -> Option<D3d12ExecFenceWaiter> {
+        if queue_slot >= 3 || target_value == 0 {
+            return None;
+        }
+        let completed = self
+            .vk_dev
+            .timeline_semaphore_value(self.exec_tracker_sems[queue_slot])
+            .unwrap_or(0);
+        if completed >= target_value {
+            return None;
+        }
+        Some(D3d12ExecFenceWaiter {
+            device: self.vk_dev.vk_device() as usize,
+            wait_fn: self.vk_dev.device_fns().wait_semaphores,
+            semaphore: self.exec_tracker_sems[queue_slot],
+            target_value,
+        })
+    }
+
+    /// Returns the currently completed GPU timeline value for `queue_slot` (`0=Direct, 1=Compute, 2=Copy`).
+    pub fn queue_completed_timeline(&self, queue_slot: usize) -> u64 {
+        if queue_slot >= 3 {
+            return 0;
+        }
+        self.vk_dev
+            .timeline_semaphore_value(self.exec_tracker_sems[queue_slot])
+            .unwrap_or(0)
+    }
+
+    /// Waits for a specific `(queue_slot, target_value)` submission if it has not yet completed.
+    pub fn wait_queue_timeline(
+        &mut self,
+        queue_slot: usize,
+        target_value: u64,
+    ) -> Result<(), AlError> {
+        if queue_slot >= 3 || target_value == 0 {
+            return Ok(());
+        }
+        let completed = self
+            .vk_dev
+            .timeline_semaphore_value(self.exec_tracker_sems[queue_slot])
+            .unwrap_or(0);
+        if completed < target_value {
+            self.vk_dev
+                .wait_timeline_semaphore(self.exec_tracker_sems[queue_slot], target_value)?;
+            self.retire_completed_submissions();
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_in_flight_upload_range(
+        &mut self,
+        res_id: u64,
+        start: u64,
+        end: u64,
+        queue_slot: usize,
+        timeline_val: u64,
+    ) {
+        if end <= start || queue_slot >= 3 || timeline_val == 0 {
+            return;
+        }
+        let entries = self.in_flight_upload_ranges.entry(res_id).or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.start == start && e.end == end && e.queue_slot == queue_slot)
+        {
+            existing.timeline_val = existing.timeline_val.max(timeline_val);
+            return;
+        }
+        entries.push(InFlightUploadRange {
+            start,
+            end,
+            queue_slot,
+            timeline_val,
+        });
+    }
+
+    pub(super) fn compute_upload_hazard_timelines(
+        &self,
+        upload_slices: &[super::types::D3d12ExecUploadSlice<'_>],
+    ) -> [u64; 3] {
+        let mut needed = [0u64; 3];
+        if upload_slices.is_empty() || self.in_flight_upload_ranges.is_empty() {
+            return needed;
+        }
+        for slice in upload_slices {
+            let s_start = slice.offset;
+            let s_end = slice.offset.saturating_add(slice.bytes.len() as u64);
+            if s_end <= s_start {
+                continue;
+            }
+            if let Some(entries) = self.in_flight_upload_ranges.get(&slice.res_id) {
+                for e in entries {
+                    if e.start < s_end && s_start < e.end {
+                        needed[e.queue_slot] = needed[e.queue_slot].max(e.timeline_val);
+                    }
+                }
+            }
+        }
+        needed
+    }
+
+    /// Returns lock-free timeline waiters for any in-flight GPU submissions whose upload byte
+    /// ranges overlap `upload_slices`. Disjoint ring-buffer slices return an empty `Vec` with
+    /// zero GPU waits.
+    pub fn upload_hazard_waiters(
+        &mut self,
+        upload_slices: &[super::types::D3d12ExecUploadSlice<'_>],
+    ) -> Vec<D3d12ExecFenceWaiter> {
+        let mut waiters = Vec::new();
+        if upload_slices.is_empty() {
+            return waiters;
+        }
+        if !self.deferred_shared_submits.is_empty() {
+            for q in [
+                D3d12ExecQueueKind::Direct,
+                D3d12ExecQueueKind::Compute,
+                D3d12ExecQueueKind::Copy,
+            ] {
+                if let Some(w) = self.queue_waiter(q) {
+                    waiters.push(w);
+                }
+            }
+            return waiters;
+        }
+        let needed = self.compute_upload_hazard_timelines(upload_slices);
+        let mut any_needed = false;
+        for (slot, &tv) in needed.iter().enumerate() {
+            if tv > 0 {
+                any_needed = true;
+                if let Some(w) = self.queue_timeline_waiter(slot, tv) {
+                    waiters.push(w);
+                }
+            }
+        }
+        if any_needed && waiters.is_empty() {
+            self.retire_completed_submissions();
+        }
+        waiters
     }
 
     pub fn fence_waiter(
@@ -507,7 +671,7 @@ impl D3d12VkExecutor {
         })
     }
 
-    fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<(), AlError> {
+    fn submit_ready_op(&mut self, op: DeferredQueueOp) -> Result<u64, AlError> {
         let queue_slot = queue_kind_slot(op.queue);
         let (vk_queue, pool, wait_stage) = self.resolve_queue(op.queue);
         // Deduplicate wait fences by keeping the highest requested value per fence ID.
@@ -630,7 +794,7 @@ impl D3d12VkExecutor {
             completion_val: tracker_val,
             prof_query: op.prof_query,
         });
-        Ok(())
+        Ok(tracker_val)
     }
 
     fn flush_ready_deferred_submits(&mut self) -> Result<(), AlError> {
@@ -647,7 +811,7 @@ impl D3d12VkExecutor {
                         .deferred_wait_fences_ready(&self.deferred_shared_submits[idx].wait_fences)
                 {
                     let op = self.deferred_shared_submits.remove(idx);
-                    self.submit_ready_op(op)?;
+                    let _ = self.submit_ready_op(op)?;
                     progressed = true;
                     continue;
                 }
@@ -660,7 +824,10 @@ impl D3d12VkExecutor {
         Ok(())
     }
 
-    pub(super) fn submit_or_defer_op(&mut self, op: DeferredQueueOp) -> Result<(), AlError> {
+    pub(super) fn submit_or_defer_op(
+        &mut self,
+        op: DeferredQueueOp,
+    ) -> Result<Option<u64>, AlError> {
         let queue_has_deferred = self
             .deferred_shared_submits
             .iter()
@@ -669,11 +836,11 @@ impl D3d12VkExecutor {
             && (queue_has_deferred || !self.deferred_wait_fences_ready(&op.wait_fences));
         if must_defer {
             self.deferred_shared_submits.push(op);
-            return Ok(());
+            return Ok(None);
         }
-        self.submit_ready_op(op)?;
+        let tracker_val = self.submit_ready_op(op)?;
         self.flush_ready_deferred_submits()?;
-        Ok(())
+        Ok(Some(tracker_val))
     }
 
     pub fn queue_signal(
@@ -710,7 +877,7 @@ impl D3d12VkExecutor {
                 format!("vkEndCommandBuffer(queue_signal) failed: {res}"),
             ));
         }
-        self.submit_or_defer_op(DeferredQueueOp {
+        let _ = self.submit_or_defer_op(DeferredQueueOp {
             queue,
             pool,
             cmd,
@@ -723,7 +890,8 @@ impl D3d12VkExecutor {
             extra_wait_sems: Vec::new(),
             signal_fences: vec![(signal_fence_id, signal_value)],
             prof_query: None,
-        })
+        })?;
+        Ok(())
     }
 
     pub(super) fn submit_qfot_releases(
@@ -818,7 +986,7 @@ impl D3d12VkExecutor {
         commands: &[D3d12ExecCommand],
         wait_fences: &[(u64, u64)],
         signal_fences: &[(u64, u64)],
-    ) -> Result<(usize, usize, usize, Vec<PendingQueryResolve>), AlError> {
+    ) -> Result<SubmittedBatchSummary, AlError> {
         let (_, pool, _) = self.resolve_queue(queue_kind);
         for &(fid, _) in wait_fences {
             if !self.fences.contains_key(&fid) {
@@ -942,7 +1110,7 @@ impl D3d12VkExecutor {
         } else {
             None
         };
-        self.submit_or_defer_op(DeferredQueueOp {
+        let submitted_timeline_val = self.submit_or_defer_op(DeferredQueueOp {
             queue: queue_kind,
             pool,
             cmd: vk_cmd,
@@ -959,7 +1127,13 @@ impl D3d12VkExecutor {
         if let (Some(t), Some(prof)) = (t_sub0, self.profiler.as_mut()) {
             prof.counters.cpu_queue_submit_ns += t.elapsed().as_nanos() as u64;
         }
-        Ok((draw_calls, compute_dispatches, vk_barriers, pending_queries))
+        Ok((
+            draw_calls,
+            compute_dispatches,
+            vk_barriers,
+            pending_queries,
+            submitted_timeline_val,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2198,12 +2372,17 @@ impl D3d12VkExecutor {
                             });
                         }
                     } else if *query_type == D3D12_QUERY_TYPE_TIMESTAMP {
+                        // When all 64 timestamp bits are valid, `vkCmdCopyQueryPoolResults`
+                        // writes exact 64-bit timestamps directly into host-visible READBACK
+                        // buffers on the GPU so triple-buffered frames can pipeline
+                        // asynchronously without per-frame CPU drains.
+                        let device_local_only = ts_valid_bits < 64;
                         if self.can_resolve_queries_on_gpu(
                             *query_heap_id,
                             *start_index,
                             *num_queries,
                             *dst_res_id,
-                            true,
+                            device_local_only,
                             ts_valid_bits,
                         ) {
                             if in_render_pass {

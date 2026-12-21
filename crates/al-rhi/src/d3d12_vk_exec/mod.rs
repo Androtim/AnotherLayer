@@ -132,6 +132,7 @@ pub struct D3d12VkExecutor {
     exec_tracker_seqs: [u64; 3],
     pending_submits: Vec<PendingTimelineSubmit>,
     deferred_shared_submits: Vec<DeferredQueueOp>,
+    in_flight_upload_ranges: HashMap<u64, Vec<submit::InFlightUploadRange>>,
     heaps: BTreeMap<u64, GpuHeapRes>,
     /// Fence ID -> (VkSemaphore, highest submitted/signaled timeline value).
     fences: BTreeMap<u64, (VkSemaphore, u64)>,
@@ -315,6 +316,7 @@ impl D3d12VkExecutor {
             exec_tracker_seqs: [0; 3],
             pending_submits: Vec::new(),
             deferred_shared_submits: Vec::new(),
+            in_flight_upload_ranges: HashMap::new(),
             heaps: BTreeMap::new(),
             fences: BTreeMap::new(),
             query_heaps: BTreeMap::new(),
@@ -1124,7 +1126,16 @@ impl D3d12VkExecutor {
         }
         if !upload_slices.is_empty() {
             let t_uw0 = if prof_on { Some(Instant::now()) } else { None };
-            self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
+            if !self.deferred_shared_submits.is_empty() {
+                self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
+            } else {
+                let needed = self.compute_upload_hazard_timelines(upload_slices);
+                for (slot, tv) in needed.into_iter().enumerate() {
+                    if tv > 0 {
+                        self.wait_queue_timeline(slot, tv)?;
+                    }
+                }
+            }
             if let (Some(t), Some(prof)) = (t_uw0, self.profiler.as_mut()) {
                 prof.counters.cpu_upload_wait_ns += t.elapsed().as_nanos() as u64;
             }
@@ -1169,21 +1180,39 @@ impl D3d12VkExecutor {
             wait_fences,
             signal_fences,
         );
-        let (draw_calls, compute_dispatches, vk_barriers, pending_queries) = match exec_result {
-            Ok(v) => v,
-            Err(e) => {
-                batch_pool_state
-                    .destroy_all(self.vk_dev.vk_device(), self.fns.destroy_descriptor_pool);
-                self.clear_inline_ubos();
-                return Err(e);
-            }
-        };
+        let queue_slot = submit::queue_kind_slot(queue_kind);
+        let (draw_calls, compute_dispatches, vk_barriers, pending_queries, submitted_timeline_val) =
+            match exec_result {
+                Ok(v) => v,
+                Err(e) => {
+                    batch_pool_state
+                        .destroy_all(self.vk_dev.vk_device(), self.fns.destroy_descriptor_pool);
+                    self.clear_inline_ubos();
+                    return Err(e);
+                }
+            };
 
-        if sync_wait || !readback_targets.is_empty() || !pending_queries.is_empty() {
+        let did_sync_wait =
+            sync_wait || !readback_targets.is_empty() || !pending_queries.is_empty();
+        if did_sync_wait {
             let t_sw0 = if prof_on { Some(Instant::now()) } else { None };
-            self.wait_queue_submissions(submit::queue_kind_slot(queue_kind))?;
+            self.wait_queue_submissions(queue_slot)?;
             if let (Some(t), Some(prof)) = (t_sw0, self.profiler.as_mut()) {
                 prof.counters.cpu_sync_wait_ns += t.elapsed().as_nanos() as u64;
+            }
+        } else if !upload_slices.is_empty() {
+            if let Some(tv) = submitted_timeline_val {
+                for slice in upload_slices {
+                    if !slice.bytes.is_empty() {
+                        self.record_in_flight_upload_range(
+                            slice.res_id,
+                            slice.offset,
+                            slice.offset.saturating_add(slice.bytes.len() as u64),
+                            queue_slot,
+                            tv,
+                        );
+                    }
+                }
             }
         }
 
@@ -1241,6 +1270,8 @@ impl D3d12VkExecutor {
             compute_dispatches,
             vk_barriers,
             exec_time_us,
+            submitted_queue_slot: queue_slot,
+            submitted_timeline_val,
         })
     }
 

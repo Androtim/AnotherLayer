@@ -1658,6 +1658,10 @@ pub struct D3d12ExecBatchResult {
     pub compute_dispatches: usize,
     pub vk_barriers: usize,
     pub exec_time_us: u64,
+    /// Queue slot (`0=Direct`, `1=Compute`, `2=Copy`) that received this batch submission.
+    pub submitted_queue_slot: usize,
+    /// Queue timeline value signaled on completion, or `None` if deferred on a shared `VkQueue`.
+    pub submitted_timeline_val: Option<u64>,
 }
 
 /// Cumulative barrier coalescing counters recorded by [`crate::D3d12VkExecutor`].

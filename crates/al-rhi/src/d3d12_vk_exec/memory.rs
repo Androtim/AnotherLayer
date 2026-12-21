@@ -2850,6 +2850,7 @@ impl D3d12VkExecutor {
     pub fn destroy_resource(&mut self, res_id: u64) {
         self.retire_completed_submissions();
         self.uav_image_ids.remove(&res_id);
+        self.in_flight_upload_ranges.remove(&res_id);
 
         if self.pending_submits.is_empty() && self.deferred_shared_submits.is_empty() {
             let as_keys: Vec<(u64, u64)> = self
@@ -4083,21 +4084,41 @@ impl D3d12VkExecutor {
         res_id: u64,
         len: usize,
     ) -> Result<Vec<u8>, AlError> {
+        self.readback_buffer_slice_nowait(res_id, 0, len)
+    }
+
+    /// Reads `[offset..offset+len)` directly from a host-visible Vulkan buffer without
+    /// waiting on any GPU queue. Callers MUST ensure any GPU writes to this byte range
+    /// have already completed (e.g. via [`Self::queue_timeline_waiter`] or [`Self::wait_queue_timeline`]).
+    pub fn readback_buffer_slice_nowait(
+        &self,
+        res_id: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, AlError> {
         let Some(buf) = self.buffers.get(&res_id) else {
             return Ok(Vec::new());
         };
         if !buf.host_visible || len == 0 {
             return Ok(Vec::new());
         }
-        let read_len = len.min(buf.size_bytes as usize);
+        let off = offset.min(buf.size_bytes);
+        let read_len = len.min((buf.size_bytes - off) as usize);
+        if read_len == 0 {
+            return Ok(Vec::new());
+        }
         if buf.mapped_addr != 0 {
             let mut out = vec![0u8; read_len];
             unsafe {
-                ptr::copy_nonoverlapping(buf.mapped_addr as *const u8, out.as_mut_ptr(), read_len);
+                ptr::copy_nonoverlapping(
+                    (buf.mapped_addr as *const u8).add(off as usize),
+                    out.as_mut_ptr(),
+                    read_len,
+                );
             }
             return Ok(out);
         }
-        self.map_and_read_memory(buf.memory, buf.memory_offset, read_len)
+        self.map_and_read_memory(buf.memory, buf.memory_offset + off, read_len)
     }
 
     fn alloc_transient_host_buffer(

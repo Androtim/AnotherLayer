@@ -1620,6 +1620,8 @@ impl Drop for GuestComObject {
                         if let Some(removed) = st.resources.remove(&self.id) {
                             st.reserved_tilings.remove(&self.id);
                             st.unmapped_dirty_ranges.remove(&self.id);
+                            st.pending_async_readbacks.remove(&self.id);
+                            st.mapped_readback_counts.remove(&self.id);
                             if removed.resident {
                                 st.tracked_vram_used_bytes = st
                                     .tracked_vram_used_bytes
@@ -2287,6 +2289,14 @@ struct PipelineStateEntry {
     dsv_format: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAsyncReadback {
+    queue_slot: usize,
+    timeline_val: Option<u64>,
+    offset: u64,
+    len: usize,
+}
+
 #[derive(Debug, Clone)]
 struct FenceEntry {
     completed_value: u64,
@@ -2357,6 +2367,8 @@ struct BridgeState {
     descriptors: BTreeMap<u64, D3d12DescriptorEntry>,
     resources: BTreeMap<u64, ResourceEntry>,
     unmapped_dirty_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
+    pending_async_readbacks: BTreeMap<u64, Vec<PendingAsyncReadback>>,
+    mapped_readback_counts: BTreeMap<u64, u32>,
     heaps: BTreeMap<u64, HeapEntry>,
     tracked_vram_used_bytes: u64,
     root_sigs: BTreeMap<u64, Vec<u8>>,
@@ -2950,6 +2962,8 @@ impl D3D12ComBridge {
                 descriptors: BTreeMap::new(),
                 resources: BTreeMap::new(),
                 unmapped_dirty_ranges: BTreeMap::new(),
+                pending_async_readbacks: BTreeMap::new(),
+                mapped_readback_counts: BTreeMap::new(),
                 heaps: BTreeMap::new(),
                 tracked_vram_used_bytes: 0,
                 root_sigs: BTreeMap::new(),
@@ -4382,7 +4396,7 @@ impl D3D12ComBridge {
         let mut cmp_psos = Vec::<D3d12ExecComputePsoSpec>::new();
         let mut exec_commands = Vec::<D3d12ExecCommand>::new();
         let mut pending_wait_fences: Vec<(u64, u64)> = wait_fences.to_vec();
-        let mut has_query_resolves = false;
+        let mut deferred_query_readbacks = Vec::<(u64, u64, usize)>::new();
         let mut seen_gfx_psos = Vec::<u64>::new();
         let mut seen_cmp_psos = Vec::<u64>::new();
         let mut seen_readback_ids = Vec::<u64>::new();
@@ -5452,13 +5466,24 @@ impl D3D12ComBridge {
                             aligned_dst_offset,
                         } => {
                             referenced_ids.push(*dst_res_id);
-                            has_query_resolves = true;
-                            maybe_queue_readback(
-                                &st.resources,
-                                *dst_res_id,
-                                &mut seen_readback_ids,
-                                &mut readback_targets,
-                            );
+                            if let Some(res) = st.resources.get(dst_res_id) {
+                                if res.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                                    && (res.heap_kind == 3 || res.heap_kind == 4)
+                                {
+                                    // D3D12_QUERY_TYPE_PIPELINE_STATISTICS == 3 (11 * u64 = 88 bytes);
+                                    // OCCLUSION (0), BINARY_OCCLUSION (1), TIMESTAMP (2) are 8 bytes.
+                                    let stride: u64 = if *query_type == 3 { 88 } else { 8 };
+                                    let byte_len =
+                                        u64::from(*num_queries).saturating_mul(stride) as usize;
+                                    if byte_len > 0 {
+                                        deferred_query_readbacks.push((
+                                            *dst_res_id,
+                                            *aligned_dst_offset,
+                                            byte_len,
+                                        ));
+                                    }
+                                }
+                            }
                             exec_commands.push(D3d12ExecCommand::ResolveQueryData {
                                 query_heap_id: *query_heap_id,
                                 query_type: *query_type,
@@ -6071,7 +6096,7 @@ impl D3D12ComBridge {
             .collect();
 
         if !upload_slices.is_empty() {
-            wait_exec_queue_lockfree(self, queue_kind);
+            wait_upload_hazards_lockfree(self, &upload_slices);
         }
         let batch_res = {
             let mut vk_guard = self
@@ -6085,7 +6110,7 @@ impl D3D12ComBridge {
                     "Missing D3d12VkExecutor during live GPU batch",
                 ));
             };
-            let sync_wait = !readback_targets.is_empty() || has_query_resolves;
+            let sync_wait = !readback_targets.is_empty();
             exec.0.execute_batch_on_queue_slices(
                 queue_kind,
                 &resources_spec,
@@ -6111,8 +6136,11 @@ impl D3D12ComBridge {
                     let n = dst.len().min(bytes.len());
                     dst[..n].copy_from_slice(&bytes[..n]);
                 });
+                st.pending_async_readbacks.remove(&rid);
             }
+            let mut cpu_resolved_queries = Vec::<(u64, u64)>::new();
             for rq in batch_res.resolved_queries {
+                cpu_resolved_queries.push((rq.dst_res_id, rq.aligned_dst_offset));
                 write_resource_bytes(&mut st, rq.dst_res_id, |dst| {
                     let base = rq.aligned_dst_offset as usize;
                     for (qi, ts) in rq.timestamps.iter().enumerate() {
@@ -6122,6 +6150,23 @@ impl D3D12ComBridge {
                         }
                     }
                 });
+            }
+            for (dst_res_id, aligned_dst_offset, byte_len) in deferred_query_readbacks {
+                if seen_readback_ids.contains(&dst_res_id)
+                    || cpu_resolved_queries.contains(&(dst_res_id, aligned_dst_offset))
+                {
+                    continue;
+                }
+                record_pending_async_readback(
+                    &mut st.pending_async_readbacks,
+                    dst_res_id,
+                    PendingAsyncReadback {
+                        queue_slot: batch_res.submitted_queue_slot,
+                        timeline_val: batch_res.submitted_timeline_val,
+                        offset: aligned_dst_offset,
+                        len: byte_len,
+                    },
+                );
             }
 
             if batch_res.draw_calls > 0 {
@@ -17708,6 +17753,237 @@ fn wait_exec_queue_lockfree(bridge: &D3D12ComBridge, queue: D3d12ExecQueueKind) 
     }
 }
 
+fn wait_upload_hazards_lockfree(
+    bridge: &D3D12ComBridge,
+    upload_slices: &[D3d12ExecUploadSlice<'_>],
+) {
+    let waiters = {
+        let mut vk_guard = bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_mut() else {
+            return;
+        };
+        exec.0.upload_hazard_waiters(upload_slices)
+    };
+    for w in waiters {
+        let _ = w.wait();
+    }
+}
+
+fn record_pending_async_readback(
+    map: &mut BTreeMap<u64, Vec<PendingAsyncReadback>>,
+    res_id: u64,
+    entry: PendingAsyncReadback,
+) {
+    let entries = map.entry(res_id).or_default();
+    if let Some(existing) = entries
+        .iter_mut()
+        .find(|e| e.offset == entry.offset && e.len == entry.len)
+    {
+        *existing = entry;
+        return;
+    }
+    entries.push(entry);
+}
+
+fn queue_slot_to_kind(slot: usize) -> D3d12ExecQueueKind {
+    match slot {
+        1 => D3d12ExecQueueKind::Compute,
+        2 => D3d12ExecQueueKind::Copy,
+        _ => D3d12ExecQueueKind::Direct,
+    }
+}
+
+fn pending_readback_overlaps(entry: &PendingAsyncReadback, r_start: u64, r_end: u64) -> bool {
+    let e_start = entry.offset;
+    let e_end = entry.offset.saturating_add(entry.len as u64);
+    e_start < r_end && r_start < e_end
+}
+
+fn sync_pending_async_readbacks_for_map(
+    bridge: &D3D12ComBridge,
+    res_id: u64,
+    read_range: Option<(u64, u64)>,
+) {
+    let Some((r_start, r_end)) = read_range else {
+        return;
+    };
+    if r_end <= r_start {
+        return;
+    }
+    let matching: Vec<PendingAsyncReadback> = {
+        let st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entries) = st.pending_async_readbacks.get(&res_id) else {
+            return;
+        };
+        entries
+            .iter()
+            .copied()
+            .filter(|e| pending_readback_overlaps(e, r_start, r_end))
+            .collect()
+    };
+    if matching.is_empty() {
+        return;
+    }
+
+    let mut needed_timelines = [0u64; 3];
+    let mut need_full_queue = [false; 3];
+    for e in &matching {
+        let slot = e.queue_slot.min(2);
+        match e.timeline_val {
+            Some(tv) => needed_timelines[slot] = needed_timelines[slot].max(tv),
+            None => need_full_queue[slot] = true,
+        }
+    }
+
+    let mut waiters = Vec::new();
+    {
+        let vk_guard = bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_ref() else {
+            return;
+        };
+        for slot in 0..3 {
+            if need_full_queue[slot] {
+                if let Some(w) = exec.0.queue_waiter(queue_slot_to_kind(slot)) {
+                    waiters.push(w);
+                }
+            } else if needed_timelines[slot] > 0 {
+                if let Some(w) = exec.0.queue_timeline_waiter(slot, needed_timelines[slot]) {
+                    waiters.push(w);
+                }
+            }
+        }
+    }
+    for w in waiters {
+        let _ = w.wait();
+    }
+
+    let mut copied_slices = Vec::<(u64, Vec<u8>)>::with_capacity(matching.len());
+    {
+        let vk_guard = bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_ref() else {
+            return;
+        };
+        for e in &matching {
+            if let Ok(bytes) = exec.0.readback_buffer_slice_nowait(res_id, e.offset, e.len) {
+                if !bytes.is_empty() {
+                    copied_slices.push((e.offset, bytes));
+                }
+            }
+        }
+    }
+
+    let mut st = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (offset, bytes) in copied_slices {
+        write_resource_bytes(&mut st, res_id, |dst| {
+            let base = offset as usize;
+            if base < dst.len() {
+                let n = bytes.len().min(dst.len() - base);
+                dst[base..base + n].copy_from_slice(&bytes[..n]);
+            }
+        });
+    }
+    if let Some(entries) = st.pending_async_readbacks.get_mut(&res_id) {
+        entries.retain(|e| !matching.contains(e));
+        if entries.is_empty() {
+            st.pending_async_readbacks.remove(&res_id);
+        }
+    }
+}
+
+fn flush_completed_mapped_async_readbacks(bridge: &D3D12ComBridge) {
+    let candidates: Vec<(u64, PendingAsyncReadback)> = {
+        let st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.pending_async_readbacks.is_empty() || st.mapped_readback_counts.is_empty() {
+            return;
+        }
+        let mut out = Vec::new();
+        for (&res_id, &cnt) in &st.mapped_readback_counts {
+            if cnt == 0 {
+                continue;
+            }
+            if let Some(entries) = st.pending_async_readbacks.get(&res_id) {
+                for &e in entries {
+                    out.push((res_id, e));
+                }
+            }
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut ready_copies = Vec::<(u64, PendingAsyncReadback, Vec<u8>)>::new();
+    {
+        let vk_guard = bridge
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_ref() else {
+            return;
+        };
+        let completed = [
+            exec.0.queue_completed_timeline(0),
+            exec.0.queue_completed_timeline(1),
+            exec.0.queue_completed_timeline(2),
+        ];
+        for (res_id, e) in candidates {
+            let is_done = match e.timeline_val {
+                Some(tv) => completed[e.queue_slot.min(2)] >= tv,
+                None => false,
+            };
+            if is_done {
+                if let Ok(bytes) = exec.0.readback_buffer_slice_nowait(res_id, e.offset, e.len) {
+                    ready_copies.push((res_id, e, bytes));
+                }
+            }
+        }
+    }
+    if ready_copies.is_empty() {
+        return;
+    }
+
+    let mut st = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (res_id, e, bytes) in ready_copies {
+        if !bytes.is_empty() {
+            write_resource_bytes(&mut st, res_id, |dst| {
+                let base = e.offset as usize;
+                if base < dst.len() {
+                    let n = bytes.len().min(dst.len() - base);
+                    dst[base..base + n].copy_from_slice(&bytes[..n]);
+                }
+            });
+        }
+        if let Some(entries) = st.pending_async_readbacks.get_mut(&res_id) {
+            entries.retain(|cur| cur != &e);
+            if entries.is_empty() {
+                st.pending_async_readbacks.remove(&res_id);
+            }
+        }
+    }
+}
+
 unsafe fn d3d12_queue_signal_impl(
     this: *mut GuestComObject,
     p_fence: *mut GuestComObject,
@@ -19846,7 +20122,7 @@ com_fn!(d3d12_heap_get_gpu_start(this: *mut GuestComObject, out: *mut D3d12GpuDe
 unsafe fn d3d12_res_map_impl(
     this: *mut GuestComObject,
     _subresource: u32,
-    _p_read_range: *const D3d12Range,
+    p_read_range: *const D3d12Range,
     pp_data: *mut *mut c_void,
 ) -> i32 {
     if pp_data.is_null() {
@@ -19856,15 +20132,19 @@ unsafe fn d3d12_res_map_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    // Wait lock-free outside `vk_exec.lock()` so concurrent Compute/Copy queue signals
-    // cannot AB-BA deadlock against a Direct queue waiting on a cross-queue fence.
-    for qkind in [
-        D3d12ExecQueueKind::Direct,
-        D3d12ExecQueueKind::Compute,
-        D3d12ExecQueueKind::Copy,
-    ] {
-        wait_exec_queue_lockfree(&obj.bridge, qkind);
-    }
+    // Spec: `pReadRange == NULL` indicates the entire subresource may be read by CPU;
+    // `End <= Begin` indicates the CPU will not read any GPU-written data.
+    let read_range = if p_read_range.is_null() {
+        Some((0u64, u64::MAX))
+    } else {
+        let rr = unsafe { ptr::read_unaligned(p_read_range) };
+        if rr.end > rr.begin {
+            Some((rr.begin, rr.end))
+        } else {
+            None
+        }
+    };
+    sync_pending_async_readbacks_for_map(&obj.bridge, obj.id, read_range);
     let mut st = obj
         .bridge
         .state
@@ -19876,13 +20156,18 @@ unsafe fn d3d12_res_map_impl(
     if entry.is_swapchain_backbuffer {
         return E_INVALIDARG;
     }
+    let is_readback_capable = entry.heap_kind == 3 || entry.heap_kind == 4;
     if entry.heap_kind != 3 || entry.host_upload_capable {
         entry.dirty_from_cpu = true;
     }
-    if let Some((heap_id, offset)) = entry.placed_heap {
+    let placed_heap = entry.placed_heap;
+    if let Some((heap_id, offset)) = placed_heap {
         if let Some(heap) = st.heaps.get_mut(&heap_id) {
             if offset < heap.data.len() {
                 *pp_data = unsafe { heap.data.as_mut_ptr().add(offset) }.cast::<c_void>();
+                if is_readback_capable {
+                    *st.mapped_readback_counts.entry(obj.id).or_insert(0) += 1;
+                }
                 return S_OK;
             }
         }
@@ -19896,6 +20181,9 @@ unsafe fn d3d12_res_map_impl(
         .cpu_backing
         .as_mut()
         .map_or(ptr::null_mut(), |b| b.as_mut_ptr().cast::<c_void>());
+    if is_readback_capable {
+        *st.mapped_readback_counts.entry(obj.id).or_insert(0) += 1;
+    }
     *pp_data = ptr_mut;
     S_OK
 }
@@ -19908,18 +20196,26 @@ unsafe fn d3d12_res_unmap_impl(
     let Some(obj) = valid_obj(this) else {
         return;
     };
-    if p_written_range.is_null() {
-        return;
-    }
-    let range = ptr::read_unaligned(p_written_range);
-    if range.end <= range.begin {
-        return;
-    }
+    let written_range = if p_written_range.is_null() {
+        None
+    } else {
+        let range = ptr::read_unaligned(p_written_range);
+        (range.end > range.begin).then_some(range)
+    };
     let mut st = obj
         .bridge
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cnt) = st.mapped_readback_counts.get_mut(&obj.id) {
+        *cnt = cnt.saturating_sub(1);
+        if *cnt == 0 {
+            st.mapped_readback_counts.remove(&obj.id);
+        }
+    }
+    let Some(range) = written_range else {
+        return;
+    };
     if let Some(entry) = st.resources.get_mut(&obj.id) {
         if entry.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER
             && !entry.is_swapchain_backbuffer
@@ -19978,12 +20274,14 @@ unsafe fn d3d12_fence_get_completed_value_impl(this: *mut GuestComObject) -> u64
     let Some(obj) = valid_obj(this) else {
         return 0;
     };
-    if let Ok(vk_guard) = obj.bridge.vk_exec.lock() {
-        if let Some(exec) = vk_guard.as_ref() {
-            if let Ok(val) = exec.0.fence_completed_value(obj.id) {
-                return val;
-            }
-        }
+    let vk_val = obj.bridge.vk_exec.lock().ok().and_then(|vk_guard| {
+        vk_guard
+            .as_ref()
+            .and_then(|exec| exec.0.fence_completed_value(obj.id).ok())
+    });
+    if let Some(val) = vk_val {
+        flush_completed_mapped_async_readbacks(&obj.bridge);
+        return val;
     }
     obj.bridge
         .state
@@ -20049,15 +20347,18 @@ unsafe fn d3d12_fence_set_event_on_completion_impl(
                 );
             } else {
                 reached = true;
-                let mut st = obj
-                    .bridge
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(f) = st.fences.get_mut(&obj.id) {
-                    f.completed_value = f.completed_value.max(value);
+                {
+                    let mut st = obj
+                        .bridge
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(f) = st.fences.get_mut(&obj.id) {
+                        f.completed_value = f.completed_value.max(value);
+                    }
+                    obj.bridge.fence_cv.notify_all();
                 }
-                obj.bridge.fence_cv.notify_all();
+                flush_completed_mapped_async_readbacks(&obj.bridge);
             }
         }
     }
@@ -21079,5 +21380,178 @@ mod entry506_upload_range_tests {
             tr.entries.get(&51),
             Some(&UploadByteCoverage::Ranges(vec![(256, 384)]))
         );
+    }
+}
+
+#[cfg(test)]
+mod entry511_async_query_readback_tests {
+    use super::*;
+
+    fn make_synthetic_bridge() -> Arc<D3D12ComBridge> {
+        let sim =
+            crate::SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(al_core::ProvenanceMetadata::new(
+            "entry511-async-query-readback-test",
+            "AnotherLayer",
+            "0.1.0",
+            al_core::HostCpuFeatures::default(),
+            false,
+            al_core::RunKind::SyntheticUnitHarness,
+        ));
+        D3D12ComBridge::new(caps, budget, None, None, rec).expect("synthetic D3D12ComBridge")
+    }
+
+    #[test]
+    fn pending_async_readback_dedup_and_range_overlap() {
+        let mut map: BTreeMap<u64, Vec<PendingAsyncReadback>> = BTreeMap::new();
+        for frame in 0u64..9 {
+            let slot = frame % 3;
+            record_pending_async_readback(
+                &mut map,
+                42,
+                PendingAsyncReadback {
+                    queue_slot: 0,
+                    timeline_val: Some(frame + 1),
+                    offset: slot * 16,
+                    len: 16,
+                },
+            );
+        }
+        let entries = map.get(&42).expect("entries for resource 42");
+        assert_eq!(
+            entries.len(),
+            3,
+            "identical (offset, len) slots must update in place"
+        );
+        assert_eq!(entries[0].timeline_val, Some(7));
+        assert_eq!(entries[1].timeline_val, Some(8));
+        assert_eq!(entries[2].timeline_val, Some(9));
+
+        // Disjoint read ranges only overlap their own slot.
+        assert!(pending_readback_overlaps(&entries[0], 0, 16));
+        assert!(!pending_readback_overlaps(&entries[0], 16, 32));
+        assert!(!pending_readback_overlaps(&entries[0], 32, 48));
+        assert!(pending_readback_overlaps(&entries[1], 16, 32));
+        assert!(pending_readback_overlaps(&entries[2], 32, 48));
+        // Partial edge overlap.
+        assert!(pending_readback_overlaps(&entries[1], 24, 40));
+        assert!(pending_readback_overlaps(&entries[2], 24, 40));
+        assert!(!pending_readback_overlaps(&entries[0], 24, 40));
+        // Full range overlaps all slots.
+        assert!(entries
+            .iter()
+            .all(|e| pending_readback_overlaps(e, 0, u64::MAX)));
+    }
+
+    #[test]
+    fn map_unmap_readback_refcount_and_release_cleanup() {
+        let bridge = make_synthetic_bridge();
+        let rb_desc = D3d12ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            width: 64,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            layout: 1,
+            ..Default::default()
+        };
+        let rb_id = 9001u64;
+        {
+            let mut st = bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.resources.insert(
+                rb_id,
+                ResourceEntry {
+                    desc: rb_desc,
+                    heap_kind: 3, // READBACK
+                    host_upload_capable: false,
+                    dirty_from_cpu: false,
+                    current_state: 0,
+                    gpu_va: 0x2000_0000,
+                    cpu_backing: Some(Pin::new(vec![0u8; 64].into_boxed_slice())),
+                    placed_heap: None,
+                    vram_charged_bytes: 0,
+                    is_swapchain_backbuffer: false,
+                    resident: true,
+                    residency_count: 1,
+                    residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+                    is_reserved: false,
+                },
+            );
+            record_pending_async_readback(
+                &mut st.pending_async_readbacks,
+                rb_id,
+                PendingAsyncReadback {
+                    queue_slot: 0,
+                    timeline_val: Some(5),
+                    offset: 16,
+                    len: 16,
+                },
+            );
+        }
+
+        let rb_obj = bridge.alloc_com(ComObjectKind::D3d12Resource, rb_id);
+        let mut mapped_ptr: *mut c_void = ptr::null_mut();
+        let read_rng = D3d12Range { begin: 16, end: 32 };
+        unsafe {
+            assert_eq!(
+                d3d12_res_map_impl(rb_obj, 0, &read_rng, &mut mapped_ptr),
+                S_OK
+            );
+            assert!(!mapped_ptr.is_null());
+            assert_eq!(
+                bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mapped_readback_counts
+                    .get(&rb_id)
+                    .copied(),
+                Some(1)
+            );
+            // Nested persistent Map increments refcount; Unmap(NULL) decrements cleanly.
+            let mut mapped_ptr2: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                d3d12_res_map_impl(rb_obj, 0, ptr::null(), &mut mapped_ptr2),
+                S_OK
+            );
+            assert_eq!(mapped_ptr, mapped_ptr2);
+            assert_eq!(
+                bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mapped_readback_counts
+                    .get(&rb_id)
+                    .copied(),
+                Some(2)
+            );
+            d3d12_res_unmap_impl(rb_obj, 0, ptr::null());
+            assert_eq!(
+                bridge
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mapped_readback_counts
+                    .get(&rb_id)
+                    .copied(),
+                Some(1)
+            );
+            // Releasing the COM resource cleans up both pending_async_readbacks and mapped_readback_counts.
+            assert_eq!(com_release(rb_obj), 0);
+        }
+        let st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!st.pending_async_readbacks.contains_key(&rb_id));
+        assert!(!st.mapped_readback_counts.contains_key(&rb_id));
+        drop(st);
+        assert_eq!(bridge.leaked_com_object_count(), 0);
     }
 }
