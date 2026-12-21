@@ -2223,6 +2223,39 @@ cli5_abi_fn!(pub hle_wsa_wait_for_multiple_events(
     })
 });
 
+cli5_abi_fn!(pub hle_wsa_async_select(
+    s: usize,
+    h_wnd: *mut c_void,
+    w_msg: u32,
+    l_event: i32,
+) -> i32 {
+    let st = &default_os_ext().cli_batch5_ext;
+    st.record_call(WS2_32_DLL, "WSAAsyncSelect", HleCallDisposition::Handled);
+    if l_event != 0 && h_wnd.is_null() {
+        st.with_winsock(|ws| ws.set_last_error(WSAEINVAL));
+        return SOCKET_ERROR;
+    }
+    let sock = s as u64;
+    let rec = st.recorder();
+    let ready_events = st.with_winsock(|ws| {
+        let mut mask = 0i16;
+        if (l_event & (FD_READ | FD_ACCEPT | FD_CLOSE)) != 0 {
+            mask |= 0x0100; // POLLRDNORM
+        }
+        if (l_event & (FD_WRITE | FD_CONNECT)) != 0 {
+            mask |= 0x0010; // POLLWRNORM
+        }
+        let mut fds = [(sock, mask, 0i16)];
+        ws.poll(&mut fds, 0, &rec).map(|_| fds[0].2)
+    });
+    if ready_events.is_err() {
+        st.with_winsock(|ws| ws.set_last_error(WSAENOTSOCK));
+        return SOCKET_ERROR;
+    }
+    let _ = w_msg;
+    0
+});
+
 cli5_abi_fn!(pub hle_wsa_event_select(
     s: usize,
     h_event_object: *mut c_void,
@@ -3054,6 +3087,7 @@ pub(super) fn classify_export(canonical_dll: &str, sym: &str) -> Option<ImportRe
             | "WSASetEvent"
             | "WSAResetEvent"
             | "WSAWaitForMultipleEvents"
+            | "WSAAsyncSelect"
             | "WSAEventSelect"
             | "WSAEnumNetworkEvents"
             | "WSARecvFrom",
@@ -3174,6 +3208,7 @@ pub(super) fn lookup_export(canonical_dll: &str, sym: &str) -> Option<u64> {
         (WS2_32_DLL | WSOCK32_DLL, "WSAWaitForMultipleEvents") => {
             hle_wsa_wait_for_multiple_events as *const () as usize
         }
+        (WS2_32_DLL | WSOCK32_DLL, "WSAAsyncSelect") => hle_wsa_async_select as *const () as usize,
         (WS2_32_DLL | WSOCK32_DLL, "WSAEventSelect") => hle_wsa_event_select as *const () as usize,
         (WS2_32_DLL | WSOCK32_DLL, "WSAEnumNetworkEvents") => {
             hle_wsa_enum_network_events as *const () as usize
@@ -3256,6 +3291,7 @@ mod tests {
             ("ws2_32.dll", "WSASetEvent"),
             ("ws2_32.dll", "WSAResetEvent"),
             ("ws2_32.dll", "WSAWaitForMultipleEvents"),
+            ("ws2_32.dll", "WSAAsyncSelect"),
             ("ws2_32.dll", "WSAEventSelect"),
             ("ws2_32.dll", "WSAEnumNetworkEvents"),
             ("ws2_32.dll", "WSARecvFrom"),
@@ -3272,7 +3308,7 @@ mod tests {
             ("user32.dll", "CharPrevExA"),
             ("oleaut32.dll", "SafeArrayDestroy"),
         ];
-        assert_eq!(pairs.len(), 55);
+        assert_eq!(pairs.len(), 56);
         for (dll, sym) in pairs {
             assert_eq!(
                 classify_import(
@@ -3483,5 +3519,33 @@ mod tests {
         assert!(!sa.is_null());
         assert_eq!(unsafe { hle_safe_array_destroy(sa) }, S_OK);
         assert_eq!(unsafe { hle_safe_array_destroy(ptr::null_mut()) }, S_OK);
+    }
+
+    #[test]
+    fn entry510_wsa_async_select_validates_socket_and_hwnd() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        // Null HWND with non-zero event mask fails with WSAEINVAL.
+        assert_eq!(
+            unsafe { hle_wsa_async_select(0x1000, ptr::null_mut(), 0x8005, FD_READ) },
+            SOCKET_ERROR
+        );
+        assert_eq!(
+            default_os_ext()
+                .cli_batch5_ext
+                .with_winsock(WinsockSandbox::get_last_error),
+            WSAEINVAL
+        );
+        // Unknown socket handle fails cleanly with WSAENOTSOCK instead of faulting.
+        let fake_hwnd = 0x1_0024usize as *mut c_void;
+        assert_eq!(
+            unsafe { hle_wsa_async_select(0xDEAD_BEEF, fake_hwnd, 0x8005, FD_READ) },
+            SOCKET_ERROR
+        );
+        assert_eq!(
+            default_os_ext()
+                .cli_batch5_ext
+                .with_winsock(WinsockSandbox::get_last_error),
+            WSAENOTSOCK
+        );
     }
 }

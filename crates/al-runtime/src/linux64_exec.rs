@@ -16322,6 +16322,10 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
             let visible = LinuxExecEnv::get_env()
                 .and_then(|env| env.windows.window_state(c.hwnd))
                 .map_or((c.style & 0x1000_0000) != 0, |s| s.visible);
+            let enabled = (c.style & 0x0800_0000) == 0
+                && !al_hle::win64_os_ext::default_os_ext()
+                    .sdl3_raylib_wgpu
+                    .is_window_disabled(c.hwnd);
             let multiline = (c.style & 0x0000_0004) != 0; // ES_MULTILINE
             al_hle::win64_os_ext::gdi_raster::DialogPaintControl {
                 id: c.id,
@@ -16333,6 +16337,7 @@ fn paint_linux_dialog(dlg_hwnd: u64) {
                 h: c.h,
                 checked,
                 visible,
+                enabled,
                 multiline,
             }
         })
@@ -16455,11 +16460,12 @@ fn linux_create_dialog_param(
     } else {
         tpl.title.clone()
     };
+    let initially_visible = (tpl.style & 0x1000_0000) != 0;
     let desc = CreateWindowDesc {
         ex_style: tpl.ex_style,
         class_name: "#32770".to_owned(),
         title: dlg_title.clone(),
-        style: tpl.style | 0x1000_0000,
+        style: tpl.style,
         x: du_x(tpl.x).max(0),
         y: du_y(tpl.y).max(0),
         width: client_w as i32,
@@ -16484,12 +16490,9 @@ fn linux_create_dialog_param(
     os_ext
         .godot_user32_batch6
         .note_window_text(dlg_hwnd, &dlg_title);
-    os_ext.godot_user32_final_a_m.note_window_created(
-        dlg_hwnd,
-        h_wnd_parent as u64,
-        0,
-        tpl.style | 0x1000_0000,
-    );
+    os_ext
+        .godot_user32_final_a_m
+        .note_window_created(dlg_hwnd, h_wnd_parent as u64, 0, tpl.style);
     os_ext
         .godot_user32_final_a_m
         .begin_dialog_session(dlg_hwnd, h_wnd_parent as u64);
@@ -16581,12 +16584,18 @@ fn linux_create_dialog_param(
         let _ = unsafe { proc_fn(dlg_hwnd, WM_INITDIALOG, first_focus_hwnd, init_param as i64) };
     }
 
-    // Paint and present initial dialog surface with live WM_INITDIALOG updates.
-    paint_linux_dialog(dlg_hwnd);
-    env.dirty_paint_hwnds
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(dlg_hwnd);
+    // Respect live WS_VISIBLE (or WM_INITDIALOG ShowWindow) before presenting modeless dialogs.
+    let vis_after_init = env
+        .windows
+        .window_state(dlg_hwnd)
+        .map_or(initially_visible, |s| s.visible);
+    if vis_after_init {
+        paint_linux_dialog(dlg_hwnd);
+        env.dirty_paint_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dlg_hwnd);
+    }
 
     set_last_error(0);
     dlg_hwnd as usize
@@ -16612,6 +16621,20 @@ fn linux_dialog_box_param(
         return -1;
     }
     let dlg_hwnd = dlg_hwnd_usize as u64;
+    if let Some(env) = LinuxExecEnv::get_env() {
+        let was_vis = env
+            .windows
+            .window_state(dlg_hwnd)
+            .is_some_and(|s| s.visible);
+        if !was_vis {
+            let _ = env.windows.show_window(dlg_hwnd, 5, &env.recorder);
+            paint_linux_dialog(dlg_hwnd);
+            env.dirty_paint_hwnds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dlg_hwnd);
+        }
+    }
     let os_ext = al_hle::win64_os_ext::default_os_ext();
     let max_iters: usize = std::env::var("AL_DIALOG_MAX_ITERS")
         .ok()
@@ -17360,6 +17383,8 @@ fn collect_toplevel_controls_recursive(
             root as usize,
             c.id as i32,
         ) != 0;
+        let enabled =
+            (c.style & 0x0800_0000) == 0 && !os_ext.sdl3_raylib_wgpu.is_window_disabled(c.hwnd);
         out.push(al_hle::win64_os_ext::gdi_raster::DialogPaintControl {
             id: c.id,
             kind,
@@ -17370,6 +17395,7 @@ fn collect_toplevel_controls_recursive(
             h: rh,
             checked,
             visible: true,
+            enabled,
             multiline: (c.style & 0x0000_0004) != 0,
         });
         if has_children {

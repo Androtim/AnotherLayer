@@ -856,6 +856,7 @@ pub struct DialogPaintControl {
     pub h: i32,
     pub checked: bool,
     pub visible: bool,
+    pub enabled: bool,
     pub multiline: bool,
 }
 
@@ -1205,6 +1206,63 @@ pub fn render_win32_dialog_surface(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_control_text(
+    store: &GdiFramebufferStore,
+    hdc: usize,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    format: u32,
+    bg_colorref: u32,
+    enabled: bool,
+) {
+    if enabled {
+        draw_text_in_rect(
+            store,
+            hdc,
+            text,
+            left,
+            top,
+            right,
+            bottom,
+            format,
+            CLR_WINDOWTEXT,
+            bg_colorref,
+            false,
+        );
+    } else {
+        draw_text_in_rect(
+            store,
+            hdc,
+            text,
+            left + 1,
+            top + 1,
+            right + 1,
+            bottom + 1,
+            format,
+            CLR_BTNHIGHLIGHT,
+            bg_colorref,
+            false,
+        );
+        draw_text_in_rect(
+            store,
+            hdc,
+            text,
+            left,
+            top,
+            right,
+            bottom,
+            format,
+            CLR_GRAYTEXT,
+            bg_colorref,
+            false,
+        );
+    }
+}
+
 fn paint_single_control(
     store: &GdiFramebufferStore,
     hdc: usize,
@@ -1237,7 +1295,7 @@ fn paint_single_control(
                 let label_w = (clean.chars().count() as i32 * FONT_CELL_W + 6).min(w - 12);
                 if label_w > 4 {
                     store.fill_rect(hdc, x0 + 8, y0 - 1, x0 + 8 + label_w, y0 + 13, CLR_BTNFACE);
-                    draw_text_in_rect(
+                    draw_control_text(
                         store,
                         hdc,
                         &ctrl.text,
@@ -1246,9 +1304,8 @@ fn paint_single_control(
                         x0 + 8 + label_w,
                         y0 + 12,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                        CLR_WINDOWTEXT,
                         CLR_BTNFACE,
-                        false,
+                        ctrl.enabled,
                     );
                 }
             }
@@ -1264,13 +1321,22 @@ fn paint_single_control(
                     x1 - 1,
                     y1 - 1,
                     DFC_BUTTON,
-                    DFCS_BUTTONPUSH,
+                    DFCS_BUTTONPUSH | if ctrl.enabled { 0 } else { DFCS_INACTIVE },
                 );
             } else {
-                draw_frame_control(store, hdc, x0, y0, x1, y1, DFC_BUTTON, DFCS_BUTTONPUSH);
+                draw_frame_control(
+                    store,
+                    hdc,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    DFC_BUTTON,
+                    DFCS_BUTTONPUSH | if ctrl.enabled { 0 } else { DFCS_INACTIVE },
+                );
             }
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -1279,9 +1345,8 @@ fn paint_single_control(
                     x1 - 3,
                     y1 - 2,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                    CLR_WINDOWTEXT,
                     CLR_BTNFACE,
-                    false,
+                    ctrl.enabled,
                 );
             }
         }
@@ -1296,10 +1361,12 @@ fn paint_single_control(
                 x0 + box_sz,
                 by + box_sz,
                 DFC_BUTTON,
-                DFCS_BUTTONCHECK | if ctrl.checked { DFCS_CHECKED } else { 0 },
+                DFCS_BUTTONCHECK
+                    | if ctrl.checked { DFCS_CHECKED } else { 0 }
+                    | if ctrl.enabled { 0 } else { DFCS_INACTIVE },
             );
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -1308,9 +1375,8 @@ fn paint_single_control(
                     x1,
                     y1,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    CLR_WINDOWTEXT,
                     CLR_BTNFACE,
-                    false,
+                    ctrl.enabled,
                 );
             }
         }
@@ -1325,10 +1391,12 @@ fn paint_single_control(
                 x0 + box_sz,
                 by + box_sz,
                 DFC_BUTTON,
-                DFCS_BUTTONRADIO | if ctrl.checked { DFCS_CHECKED } else { 0 },
+                DFCS_BUTTONRADIO
+                    | if ctrl.checked { DFCS_CHECKED } else { 0 }
+                    | if ctrl.enabled { 0 } else { DFCS_INACTIVE },
             );
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -1337,14 +1405,18 @@ fn paint_single_control(
                     x1,
                     y1,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    CLR_WINDOWTEXT,
                     CLR_BTNFACE,
-                    false,
+                    ctrl.enabled,
                 );
             }
         }
         DialogControlKind::Edit => {
-            store.fill_rect(hdc, x0, y0, x1, y1, CLR_WINDOW);
+            let bg = if ctrl.enabled {
+                CLR_WINDOW
+            } else {
+                CLR_BTNFACE
+            };
+            store.fill_rect(hdc, x0, y0, x1, y1, bg);
             draw_edge(
                 store,
                 hdc,
@@ -1370,8 +1442,12 @@ fn paint_single_control(
                     x1 - 4,
                     y1 - 3,
                     flags,
-                    CLR_WINDOWTEXT,
-                    CLR_WINDOW,
+                    if ctrl.enabled {
+                        CLR_WINDOWTEXT
+                    } else {
+                        CLR_GRAYTEXT
+                    },
+                    bg,
                     false,
                 );
             }
@@ -1379,7 +1455,12 @@ fn paint_single_control(
         DialogControlKind::ComboBox => {
             let box_h = h.min(22);
             let drop_w = 17.min(w / 2);
-            store.fill_rect(hdc, x0, y0, x1, y0 + box_h, CLR_WINDOW);
+            let bg = if ctrl.enabled {
+                CLR_WINDOW
+            } else {
+                CLR_BTNFACE
+            };
+            store.fill_rect(hdc, x0, y0, x1, y0 + box_h, bg);
             draw_edge(
                 store,
                 hdc,
@@ -1398,10 +1479,10 @@ fn paint_single_control(
                 x1 - 2,
                 y0 + box_h - 2,
                 DFC_SCROLL,
-                DFCS_SCROLLCOMBOBOX,
+                DFCS_SCROLLCOMBOBOX | if ctrl.enabled { 0 } else { DFCS_INACTIVE },
             );
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -1410,9 +1491,8 @@ fn paint_single_control(
                     x1 - drop_w - 4,
                     y0 + box_h - 2,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    CLR_WINDOWTEXT,
-                    CLR_WINDOW,
-                    false,
+                    bg,
+                    ctrl.enabled,
                 );
             }
         }
@@ -2185,7 +2265,7 @@ fn paint_single_control(
                 BF_LEFT | BF_TOP | BF_RIGHT | BF_BOTTOM,
             );
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -2194,15 +2274,14 @@ fn paint_single_control(
                     x1 - 3,
                     y1 - 1,
                     DT_LEFT | DT_VCENTER,
-                    CLR_WINDOWTEXT,
                     CLR_BTNFACE,
-                    false,
+                    ctrl.enabled,
                 );
             }
         }
         DialogControlKind::Static => {
             if !ctrl.text.is_empty() {
-                draw_text_in_rect(
+                draw_control_text(
                     store,
                     hdc,
                     &ctrl.text,
@@ -2211,9 +2290,8 @@ fn paint_single_control(
                     x1,
                     y1,
                     DT_LEFT,
-                    CLR_WINDOWTEXT,
                     CLR_BTNFACE,
-                    false,
+                    ctrl.enabled,
                 );
             }
         }
@@ -2859,6 +2937,7 @@ mod tests {
                 h: 26,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -2871,6 +2950,7 @@ mod tests {
                 h: 24,
                 checked: false,
                 visible: false,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -2883,6 +2963,7 @@ mod tests {
                 h: 120,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
         ];
@@ -2961,6 +3042,7 @@ mod tests {
                 h: 200,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: true,
             },
             DialogPaintControl {
@@ -2973,6 +3055,7 @@ mod tests {
                 h: 200,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
         ];
@@ -3116,6 +3199,7 @@ mod tests {
             h: 160,
             checked: false,
             visible: true,
+            enabled: true,
             multiline: false,
         }];
         render_win32_toplevel_surface(store, hdc, "Tabs", &[], 400, 200, &controls);
@@ -3141,6 +3225,7 @@ mod tests {
                 h: 120,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -3153,6 +3238,7 @@ mod tests {
                 h: 22,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
         ];
@@ -3209,6 +3295,7 @@ mod tests {
                 h: 34,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -3221,6 +3308,7 @@ mod tests {
                 h: 20,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -3233,6 +3321,7 @@ mod tests {
                 h: 20,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -3245,6 +3334,7 @@ mod tests {
                 h: 20,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
             DialogPaintControl {
@@ -3257,6 +3347,7 @@ mod tests {
                 h: 24,
                 checked: false,
                 visible: true,
+                enabled: true,
                 multiline: false,
             },
         ];
@@ -3268,5 +3359,54 @@ mod tests {
         assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00D9_822B));
         assert!(px.iter().any(|&p| (p & 0x00FF_FFFF) == 0x00C4_2B1C));
         store.clear_dc(hdc);
+    }
+
+    #[test]
+    fn entry510_disabled_dialog_controls_render_grayed() {
+        let store = GdiFramebufferStore::global();
+        let hdc_en = 0x77_0094_usize;
+        let hdc_dis = 0x77_0095_usize;
+        store.clear_dc(hdc_en);
+        store.clear_dc(hdc_dis);
+        let mk = |enabled: bool| {
+            [
+                DialogPaintControl {
+                    id: 1,
+                    kind: DialogControlKind::PushButton,
+                    text: "Save key".to_owned(),
+                    x: 10,
+                    y: 10,
+                    w: 110,
+                    h: 26,
+                    checked: false,
+                    visible: true,
+                    enabled,
+                    multiline: false,
+                },
+                DialogPaintControl {
+                    id: 2,
+                    kind: DialogControlKind::ComboBox,
+                    text: "Telnet".to_owned(),
+                    x: 10,
+                    y: 44,
+                    w: 110,
+                    h: 22,
+                    checked: false,
+                    visible: true,
+                    enabled,
+                    multiline: false,
+                },
+            ]
+        };
+        render_win32_dialog_surface(store, hdc_en, "En", 140, 80, &mk(true));
+        render_win32_dialog_surface(store, hdc_dis, "Dis", 140, 80, &mk(false));
+        let (_, _, px_en) = store.snapshot(hdc_en).expect("enabled dialog");
+        let (_, _, px_dis) = store.snapshot(hdc_dis).expect("disabled dialog");
+        assert_ne!(px_en, px_dis);
+        // Disabled combo box should use CLR_BTNFACE (0xF0F0F0) and CLR_GRAYTEXT (0x6D6D6D).
+        assert!(px_dis.iter().any(|&p| (p & 0x00FF_FFFF) == 0x006D_6D6D));
+        assert!(px_en.iter().any(|&p| (p & 0x00FF_FFFF) == 0x001E_1E1E));
+        store.clear_dc(hdc_en);
+        store.clear_dc(hdc_dis);
     }
 }

@@ -1560,10 +1560,8 @@ impl GodotUser32FinalNZState {
             if let Some(pos) = idx {
                 menu.items.remove(pos);
                 Ok(())
-            } else if menu.strict_items {
-                Err(ERROR_MENU_ITEM_NOT_FOUND)
             } else {
-                Ok(())
+                Err(ERROR_MENU_ITEM_NOT_FOUND)
             }
         });
         match res {
@@ -2900,9 +2898,22 @@ mod tests {
             assert_eq!(st.set_menu_item_info_w(external_menu, 55, 0, &mii), 1);
         }
         assert_eq!(st.remove_menu(external_menu, 55, MF_BYCOMMAND), 1);
+        assert_eq!(st.remove_menu(external_menu, 55, MF_BYCOMMAND), 0);
+        assert_eq!(st.last_error(), ERROR_MENU_ITEM_NOT_FOUND);
         st.note_menu_destroyed(external_menu);
         assert_eq!(st.remove_menu(external_menu, 55, MF_BYCOMMAND), 0);
         assert_eq!(st.last_error(), ERROR_INVALID_MENU_HANDLE);
+    }
+
+    #[test]
+    fn entry510_remove_menu_missing_item_returns_false_for_adopted_menu() {
+        let st = GodotUser32FinalNZState::new();
+        let adopted = 0x4D4E_7777usize as *mut c_void;
+        // Simulate `while (DeleteMenu(menu, 0, MF_BYPOSITION)) {}` on an empty adopted HMENU.
+        assert_eq!(st.remove_menu(adopted, 0, MF_BYPOSITION), 0);
+        assert_eq!(st.last_error(), ERROR_MENU_ITEM_NOT_FOUND);
+        assert_eq!(st.remove_menu(adopted, 42, MF_BYCOMMAND), 0);
+        assert_eq!(st.last_error(), ERROR_MENU_ITEM_NOT_FOUND);
     }
 
     #[test]
