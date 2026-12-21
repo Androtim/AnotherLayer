@@ -1206,6 +1206,49 @@ fn f32_to_f16_bits(val: f32) -> u16 {
     sign | h_exp | h_mant
 }
 
+fn f32_to_ufloat(val: f32, mant_bits: u32) -> u32 {
+    let exp_mask = 0x1Fu32 << mant_bits;
+    let mant_mask = (1u32 << mant_bits) - 1;
+    if val.is_nan() {
+        return exp_mask | mant_mask;
+    }
+    if val <= 0.0 {
+        return 0;
+    }
+    let bits = val.to_bits();
+    let unbiased = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x7F_FFFF;
+    if unbiased > 15 {
+        return exp_mask;
+    }
+    if unbiased < -14 {
+        // Subnormal encoding: shift implicit leading 1 + mantissa into `mant_bits`
+        // with round-to-nearest-even.
+        let shift = (-14 - unbiased) as u32 + (23 - mant_bits);
+        if shift > 24 {
+            return 0;
+        }
+        let sig = 0x80_0000u32 | mant;
+        let q = sig >> shift;
+        let rem = sig & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        return q + u32::from(round_up);
+    }
+    let shift = 23 - mant_bits;
+    let q = (((unbiased + 15) as u32) << mant_bits) | (mant >> shift);
+    let rem = mant & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    let round_up = rem > half || (rem == half && (q & 1) != 0);
+    let rounded = q + u32::from(round_up);
+    // Clamp overflow into infinity encoding without spilling into the next packed channel.
+    if rounded >= exp_mask {
+        exp_mask
+    } else {
+        rounded
+    }
+}
+
 pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) -> Vec<u8> {
     let f = [
         f32::from_bits(color_bits[0]),
@@ -1265,6 +1308,13 @@ pub(super) fn encode_dxgi_clear_texel(dxgi_format: u32, color_bits: [u32; 4]) ->
             (r | (g << 10) | (b << 20) | (a << 30))
                 .to_le_bytes()
                 .to_vec()
+        }
+        26 => {
+            // DXGI_FORMAT_R11G11B10_FLOAT -> VK_FORMAT_B10G11R11_UFLOAT_PACK32
+            let r = f32_to_ufloat(f[0], 6);
+            let g = f32_to_ufloat(f[1], 6);
+            let b = f32_to_ufloat(f[2], 5);
+            (r | (g << 11) | (b << 22)).to_le_bytes().to_vec()
         }
         28 | 29 => vec![unorm8(f[0]), unorm8(f[1]), unorm8(f[2]), unorm8(f[3])],
         30 | 32 => vec![
@@ -1916,6 +1966,35 @@ mod tests {
             encode_dxgi_clear_texel(63, [neg_one, 0, 0, 0]),
             vec![(-127i8) as u8]
         );
+
+        // DXGI 26: R11G11B10_FLOAT (unsigned 11/11/10 packed HDR float)
+        let r11_hdr = encode_dxgi_clear_texel(
+            26,
+            [
+                2.5f32.to_bits(),
+                5.0f32.to_bits(),
+                9.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ],
+        );
+        let packed = u32::from_le_bytes([r11_hdr[0], r11_hdr[1], r11_hdr[2], r11_hdr[3]]);
+        assert_eq!(packed & 0x7FF, (16u32 << 6) | 16); // 2.5 = 1.25 * 2^1
+        assert_eq!((packed >> 11) & 0x7FF, (17u32 << 6) | 16); // 5.0 = 1.25 * 2^2
+        assert_eq!((packed >> 22) & 0x3FF, (18u32 << 5) | 4); // 9.0 = 1.125 * 2^3
+                                                              // Negative clamps to +0.0 per spec; +Inf encodes to exponent 31, mantissa 0.
+        let r11_edge = encode_dxgi_clear_texel(
+            26,
+            [
+                (-1.0f32).to_bits(),
+                f32::INFINITY.to_bits(),
+                0.0f32.to_bits(),
+                0,
+            ],
+        );
+        let packed_edge = u32::from_le_bytes([r11_edge[0], r11_edge[1], r11_edge[2], r11_edge[3]]);
+        assert_eq!(packed_edge & 0x7FF, 0);
+        assert_eq!((packed_edge >> 11) & 0x7FF, 0x7C0);
+        assert_eq!((packed_edge >> 22) & 0x3FF, 0);
     }
 
     #[test]
