@@ -1426,16 +1426,17 @@ impl D3d12VkExecutor {
 
         for s in &spec.shaders {
             let remapped = layout.remap_spirv(&s.spirv);
+            let legal = super::pipelines::legalize_spirv_vector_bitfield_ops(&remapped);
             let entry_name = extract_spirv_entry_point_name(
-                &remapped,
+                legal.as_ref(),
                 Some(rt_stage_to_spv_exec_model(s.stage)),
             );
             let sm_ci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
                 p_next: ptr::null(),
                 flags: 0,
-                code_size: remapped.len() * 4,
-                p_code: remapped.as_ptr(),
+                code_size: legal.len() * 4,
+                p_code: legal.as_ptr(),
             };
             let mut sm: VkShaderModule = 0;
             let sm_res = unsafe { (dfns.create_shader_module)(dev, &sm_ci, ptr::null(), &mut sm) };

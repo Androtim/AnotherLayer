@@ -241,7 +241,203 @@ pub(super) const fn resolve_primitive_restart_enable(
     }
 }
 
-/// Rewrites fragment shader SPIR-V outputs declared as `(Location 0)` and `(Location 1)`
+/// Legalizes `OpBitFieldInsert`, `OpBitFieldSExtract`, and `OpBitFieldUExtract` instructions
+/// whose `Offset` or `Count` operands have vector type.
+///
+/// The Khronos SPIR-V specification requires `Offset` and `Count` on these three opcodes to be
+/// scalar integers, while some shader frontends emit vector `Offset`/`Count` for HLSL vector
+/// `bfi`/`ibfe`/`ubfe` calls. Software drivers may tolerate this, whereas hardware GPU compilers
+/// can fault during pipeline creation. When any such instruction is detected, it is scalarized
+/// per lane via `OpCompositeExtract` + scalar bitfield op + `OpCompositeConstruct`.
+///
+/// Returns `Cow::Borrowed(words)` with zero allocations when no legalization is needed.
+pub(super) fn legalize_spirv_vector_bitfield_ops(words: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return std::borrow::Cow::Borrowed(words);
+    }
+    const OP_TYPE_VECTOR: u16 = 23;
+    const OP_FUNCTION: u16 = 54;
+    const OP_FUNCTION_END: u16 = 56;
+    const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+    const OP_COMPOSITE_EXTRACT: u16 = 81;
+    const OP_BIT_FIELD_INSERT: u16 = 201;
+    const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+    const OP_BIT_FIELD_U_EXTRACT: u16 = 203;
+
+    let mut vec_types: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut vec_vals: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut in_func = false;
+    let mut needs_patch = false;
+
+    let mut idx = 5usize;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > words.len() - idx {
+            return std::borrow::Cow::Borrowed(words);
+        }
+        match op {
+            OP_TYPE_VECTOR if wc >= 4 => {
+                vec_types.insert(words[idx + 1], (words[idx + 2], words[idx + 3]));
+            }
+            OP_FUNCTION => {
+                in_func = true;
+            }
+            OP_FUNCTION_END => {
+                in_func = false;
+            }
+            41..=52 if wc >= 3 => {
+                let res_ty = words[idx + 1];
+                if vec_types.contains_key(&res_ty) {
+                    vec_vals.insert(words[idx + 2], res_ty);
+                }
+            }
+            _ if in_func && wc >= 3 => {
+                let is_void_or_ctrl = matches!(
+                    op,
+                    8 | 62
+                        | 63
+                        | 64
+                        | 71..=76
+                        | 99
+                        | 218
+                        | 219
+                        | 224
+                        | 225
+                        | 246..=257
+                        | 317
+                        | 4445
+                        | 4446
+                        | 4448
+                        | 4449
+                        | 5294
+                        | 5295
+                );
+                if !is_void_or_ctrl {
+                    let res_ty = words[idx + 1];
+                    let res_id = words[idx + 2];
+                    if vec_types.contains_key(&res_ty) {
+                        vec_vals.insert(res_id, res_ty);
+                        if (op == OP_BIT_FIELD_INSERT
+                            && wc == 7
+                            && (vec_vals.contains_key(&words[idx + 5])
+                                || vec_vals.contains_key(&words[idx + 6])))
+                            || (matches!(op, OP_BIT_FIELD_S_EXTRACT | OP_BIT_FIELD_U_EXTRACT)
+                                && wc == 6
+                                && (vec_vals.contains_key(&words[idx + 4])
+                                    || vec_vals.contains_key(&words[idx + 5])))
+                        {
+                            needs_patch = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+
+    if !needs_patch {
+        return std::borrow::Cow::Borrowed(words);
+    }
+
+    let mut out = Vec::with_capacity(words.len() + 64);
+    out.extend_from_slice(&words[..5]);
+    let mut next_id = words[3];
+    let mut alloc_id = || {
+        let id = next_id;
+        next_id = next_id.wrapping_add(1);
+        id
+    };
+    let push_inst = |dst: &mut Vec<u32>, op: u16, ops: &[u32]| {
+        dst.push((((ops.len() + 1) as u32) << 16) | u32::from(op));
+        dst.extend_from_slice(ops);
+    };
+
+    idx = 5;
+    while idx < words.len() {
+        let word0 = words[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        let is_vec_insert = op == OP_BIT_FIELD_INSERT
+            && wc == 7
+            && vec_types.contains_key(&words[idx + 1])
+            && (vec_vals.contains_key(&words[idx + 5]) || vec_vals.contains_key(&words[idx + 6]));
+        let is_vec_extract = matches!(op, OP_BIT_FIELD_S_EXTRACT | OP_BIT_FIELD_U_EXTRACT)
+            && wc == 6
+            && vec_types.contains_key(&words[idx + 1])
+            && (vec_vals.contains_key(&words[idx + 4]) || vec_vals.contains_key(&words[idx + 5]));
+        if is_vec_insert || is_vec_extract {
+            let res_ty = words[idx + 1];
+            let res_id = words[idx + 2];
+            let (elem_ty, count) = vec_types[&res_ty];
+            let base = words[idx + 3];
+            let (insert_opt, off, cnt) = if is_vec_insert {
+                (Some(words[idx + 4]), words[idx + 5], words[idx + 6])
+            } else {
+                (None, words[idx + 4], words[idx + 5])
+            };
+            let off_vec_elem = vec_vals
+                .get(&off)
+                .and_then(|vt| vec_types.get(vt))
+                .map(|&(et, _)| et);
+            let cnt_vec_elem = vec_vals
+                .get(&cnt)
+                .and_then(|vt| vec_types.get(vt))
+                .map(|&(et, _)| et);
+
+            let mut lane_results = Vec::with_capacity(count as usize);
+            for lane in 0..count {
+                let base_i = alloc_id();
+                push_inst(
+                    &mut out,
+                    OP_COMPOSITE_EXTRACT,
+                    &[elem_ty, base_i, base, lane],
+                );
+                let off_i = if let Some(et) = off_vec_elem {
+                    let id = alloc_id();
+                    push_inst(&mut out, OP_COMPOSITE_EXTRACT, &[et, id, off, lane]);
+                    id
+                } else {
+                    off
+                };
+                let cnt_i = if let Some(et) = cnt_vec_elem {
+                    let id = alloc_id();
+                    push_inst(&mut out, OP_COMPOSITE_EXTRACT, &[et, id, cnt, lane]);
+                    id
+                } else {
+                    cnt
+                };
+                let res_i = alloc_id();
+                if let Some(ins) = insert_opt {
+                    let ins_i = alloc_id();
+                    push_inst(&mut out, OP_COMPOSITE_EXTRACT, &[elem_ty, ins_i, ins, lane]);
+                    push_inst(
+                        &mut out,
+                        OP_BIT_FIELD_INSERT,
+                        &[elem_ty, res_i, base_i, ins_i, off_i, cnt_i],
+                    );
+                } else {
+                    push_inst(&mut out, op, &[elem_ty, res_i, base_i, off_i, cnt_i]);
+                }
+                lane_results.push(res_i);
+            }
+            let mut cc_ops = Vec::with_capacity(2 + lane_results.len());
+            cc_ops.push(res_ty);
+            cc_ops.push(res_id);
+            cc_ops.extend_from_slice(&lane_results);
+            push_inst(&mut out, OP_COMPOSITE_CONSTRUCT, &cc_ops);
+        } else {
+            out.extend_from_slice(&words[idx..idx + wc]);
+        }
+        idx += wc;
+    }
+    out[3] = next_id;
+    std::borrow::Cow::Owned(out)
+}
+
+/// Rewrites two unindexed fragment color outputs at locations 0 and 1
 /// without `Decoration::Index` into Vulkan dual-source blending outputs
 /// `(Location 0, Index 0)` and `(Location 0, Index 1)`.
 ///
@@ -1119,12 +1315,13 @@ pub(super) fn build_vertex_input_descs(
 
 impl D3d12VkExecutor {
     pub(super) fn create_shader_module(&self, words: &[u32]) -> Result<VkShaderModule, AlError> {
+        let legal = legalize_spirv_vector_bitfield_ops(words);
         let ci = VkShaderModuleCreateInfo {
             s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO_VAL,
             p_next: ptr::null(),
             flags: 0,
-            code_size: std::mem::size_of_val(words),
-            p_code: words.as_ptr(),
+            code_size: std::mem::size_of_val(legal.as_ref()),
+            p_code: legal.as_ptr(),
         };
         let mut sm: VkShaderModule = VK_NULL_HANDLE;
         if unsafe {

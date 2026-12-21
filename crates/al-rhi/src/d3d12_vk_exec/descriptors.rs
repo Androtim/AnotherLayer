@@ -1568,6 +1568,15 @@ impl D3d12VkExecutor {
             let entry = seen
                 .entry(b.spirv_binding)
                 .or_insert((vk_ty, default_stages, count));
+            if entry.0 != vk_ty {
+                return Err(AlError::invalid_input(
+                    "rhi::d3d12_vk_exec",
+                    format!(
+                        "conflicting descriptor types at spirv_binding {}: existing={:?}, incoming={:?}",
+                        b.spirv_binding, entry.0, vk_ty
+                    ),
+                ));
+            }
             entry.1 |= default_stages;
             entry.2 = entry.2.max(count);
         }
