@@ -5997,11 +5997,21 @@ impl<'a> Compiler<'a> {
                 let mut case_lbls = Vec::with_capacity(cases.len());
                 let mut default_lbl = merge_lbl;
                 let mut switch_ops = vec![si.id, merge_lbl];
+                let mut seen_cases = BTreeSet::new();
                 for (val_opt, _) in cases {
                     let lbl = self.spv.alloc();
                     case_lbls.push(lbl);
                     if let Some(cv) = val_opt {
-                        switch_ops.push(*cv as u32);
+                        let bits = *cv as u32;
+                        if !seen_cases.insert(bits) {
+                            return Err(err(
+                                self.source_name,
+                                *span,
+                                "X3532",
+                                format!("duplicate case value {cv} in switch statement"),
+                            ));
+                        }
+                        switch_ops.push(bits);
                         switch_ops.push(lbl);
                     } else {
                         default_lbl = lbl;

@@ -108,6 +108,28 @@ pub(crate) enum LValue {
         regs: Vec<u32>,
         mask: Option<Vec<u8>>, // swizzle indices when writing subset of 1 reg
     },
+    DynVecElem {
+        elem: ScalarTy,
+        len: u8,
+        vec_reg: u32,
+        idx_reg: u32,
+    },
+    DynMatRow {
+        elem: ScalarTy,
+        rows: u8,
+        cols: u8,
+        row_regs: Vec<u32>,
+        row_idx_reg: u32,
+        mask: Option<Vec<u8>>,
+    },
+    DynMatElem {
+        elem: ScalarTy,
+        rows: u8,
+        cols: u8,
+        row_regs: Vec<u32>,
+        row_idx_reg: u32,
+        col_idx_reg: u32,
+    },
     StructBuf {
         is_uav: bool,
         is_tgsm: bool,
@@ -4005,6 +4027,19 @@ impl<'a> Lowerer<'a> {
                 Ok(())
             }
             Stmt::Switch { expr, cases, span } => {
+                let mut seen_cases = BTreeSet::new();
+                for (label, _) in cases {
+                    if let Some(cval) = label {
+                        let bits = *cval as i32 as u32;
+                        if !seen_cases.insert(bits) {
+                            return Err(self.err(
+                                *span,
+                                "X3532",
+                                format!("duplicate case value {cval} in switch statement"),
+                            ));
+                        }
+                    }
+                }
                 let sv = self.eval_expr(expr)?;
                 let si = self.cast_val(&sv, &Ty::Scalar(ScalarTy::Int), *span)?;
                 self.free_val(&sv);
@@ -7896,6 +7931,30 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => Err(self.err(expr.span, "X3025", "invalid member lvalue")),
                     },
+                    LValue::DynMatRow {
+                        elem,
+                        rows,
+                        cols,
+                        row_regs,
+                        row_idx_reg,
+                        mask: None,
+                    } => {
+                        let lanes = parse_swizzle_str(field).ok_or_else(|| {
+                            self.err(
+                                expr.span,
+                                "X3018",
+                                format!("invalid write swizzle `.{field}`"),
+                            )
+                        })?;
+                        Ok(LValue::DynMatRow {
+                            elem,
+                            rows,
+                            cols,
+                            row_regs,
+                            row_idx_reg,
+                            mask: Some(lanes),
+                        })
+                    }
                     LValue::StructBuf {
                         is_uav,
                         is_tgsm,
@@ -8094,28 +8153,82 @@ impl<'a> Lowerer<'a> {
                         regs,
                         mask: None,
                     } => {
-                        let i = eval_const_i64(idx_expr)
-                            .unwrap_or(0)
-                            .clamp(0, i64::from(rows) - 1) as usize;
-                        Ok(LValue::Regs {
-                            ty: Ty::Vec(elem, cols),
-                            regs: vec![regs[i]],
-                            mask: None,
-                        })
+                        if let Some(ci) = eval_const_i64(idx_expr) {
+                            let i = ci.clamp(0, i64::from(rows) - 1) as usize;
+                            Ok(LValue::Regs {
+                                ty: Ty::Vec(elem, cols),
+                                regs: vec![regs[i]],
+                                mask: None,
+                            })
+                        } else {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            Ok(LValue::DynMatRow {
+                                elem,
+                                rows,
+                                cols,
+                                row_regs: regs.into_iter().take(usize::from(rows)).collect(),
+                                row_idx_reg: iu.regs[0],
+                                mask: None,
+                            })
+                        }
+                    }
+                    LValue::DynMatRow {
+                        elem,
+                        rows,
+                        cols,
+                        row_regs,
+                        row_idx_reg,
+                        mask: None,
+                    } => {
+                        if let Some(ci) = eval_const_i64(idx_expr) {
+                            let c = ci.clamp(0, i64::from(cols) - 1) as u8;
+                            Ok(LValue::DynMatRow {
+                                elem,
+                                rows,
+                                cols,
+                                row_regs,
+                                row_idx_reg,
+                                mask: Some(vec![c]),
+                            })
+                        } else {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            Ok(LValue::DynMatElem {
+                                elem,
+                                rows,
+                                cols,
+                                row_regs,
+                                row_idx_reg,
+                                col_idx_reg: iu.regs[0],
+                            })
+                        }
                     }
                     LValue::Regs {
                         ty: Ty::Vec(elem, n),
                         regs,
                         mask: None,
                     } => {
-                        let i = eval_const_i64(idx_expr)
-                            .unwrap_or(0)
-                            .clamp(0, i64::from(n) - 1) as u8;
-                        Ok(LValue::Regs {
-                            ty: Ty::Scalar(elem),
-                            regs,
-                            mask: Some(vec![i]),
-                        })
+                        if let Some(ci) = eval_const_i64(idx_expr) {
+                            let i = ci.clamp(0, i64::from(n) - 1) as u8;
+                            Ok(LValue::Regs {
+                                ty: Ty::Scalar(elem),
+                                regs,
+                                mask: Some(vec![i]),
+                            })
+                        } else {
+                            let iv = self.eval_expr(idx_expr)?;
+                            let iu = self.cast_val(&iv, &Ty::Scalar(ScalarTy::Uint), expr.span)?;
+                            self.free_val(&iv);
+                            Ok(LValue::DynVecElem {
+                                elem,
+                                len: n,
+                                vec_reg: regs[0],
+                                idx_reg: iu.regs[0],
+                            })
+                        }
                     }
                     LValue::StructBuf {
                         is_uav,
@@ -8237,6 +8350,191 @@ impl<'a> Lowerer<'a> {
                 );
                 Ok(Val {
                     ty: ty.clone(),
+                    regs: vec![dst],
+                })
+            }
+            LValue::DynVecElem {
+                elem,
+                len,
+                vec_reg,
+                idx_reg,
+            } => {
+                let dst = self.alloc_temp();
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(0)]);
+                for lane in 0..*len {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(*idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(u32::from(lane)),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(*vec_reg, [lane, lane, lane, lane]),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                Ok(Val {
+                    ty: Ty::Scalar(*elem),
+                    regs: vec![dst],
+                })
+            }
+            LValue::DynMatRow {
+                elem,
+                rows,
+                cols,
+                row_regs,
+                row_idx_reg,
+                mask,
+            } => {
+                let row_ty = Ty::Vec(*elem, *cols);
+                let rmask = ty_mask(&row_ty);
+                let row_tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(row_tmp, rmask), Op::imm4([0, 0, 0, 0])],
+                );
+                for (r_i, &src_r) in row_regs.iter().enumerate().take(usize::from(*rows)) {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(*row_idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(r_i as u32),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(row_tmp, rmask),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(src_r, [0, 1, 2, 3]),
+                            Op::src_r(row_tmp, [0, 1, 2, 3]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                if let Some(lanes) = mask {
+                    let sub_ty = if lanes.len() == 1 {
+                        Ty::Scalar(*elem)
+                    } else {
+                        Ty::Vec(*elem, lanes.len() as u8)
+                    };
+                    let dst = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_MOV,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, ty_mask(&sub_ty)),
+                            Op::src_r(row_tmp, swizzle_4(lanes)),
+                        ],
+                    );
+                    self.free_regs(&[row_tmp]);
+                    Ok(Val {
+                        ty: sub_ty,
+                        regs: vec![dst],
+                    })
+                } else {
+                    Ok(Val {
+                        ty: row_ty,
+                        regs: vec![row_tmp],
+                    })
+                }
+            }
+            LValue::DynMatElem {
+                elem,
+                rows,
+                cols,
+                row_regs,
+                row_idx_reg,
+                col_idx_reg,
+            } => {
+                let row_ty = Ty::Vec(*elem, *cols);
+                let rmask = ty_mask(&row_ty);
+                let row_tmp = self.alloc_temp();
+                self.sm5.emit_body(
+                    OP_MOV,
+                    false,
+                    false,
+                    &[Op::dst_r(row_tmp, rmask), Op::imm4([0, 0, 0, 0])],
+                );
+                for (r_i, &src_r) in row_regs.iter().enumerate().take(usize::from(*rows)) {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(*row_idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(r_i as u32),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(row_tmp, rmask),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(src_r, [0, 1, 2, 3]),
+                            Op::src_r(row_tmp, [0, 1, 2, 3]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                let dst = self.alloc_temp();
+                self.sm5
+                    .emit_body(OP_MOV, false, false, &[Op::dst_r(dst, 0x1), Op::imm1(0)]);
+                for col in 0..*cols {
+                    let cond = self.alloc_temp();
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(*col_idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(u32::from(col)),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(dst, 0x1),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(row_tmp, [col, col, col, col]),
+                            Op::src_r(dst, [0, 0, 0, 0]),
+                        ],
+                    );
+                    self.free_regs(&[cond]);
+                }
+                self.free_regs(&[row_tmp]);
+                Ok(Val {
+                    ty: Ty::Scalar(*elem),
                     regs: vec![dst],
                 })
             }
@@ -8444,6 +8742,165 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 self.free_val(&cv);
+                Ok(())
+            }
+            LValue::DynVecElem {
+                elem,
+                len,
+                vec_reg,
+                idx_reg,
+            } => {
+                let cv = self.cast_val(val, &Ty::Scalar(elem), span)?;
+                let cond = self.alloc_temp();
+                for lane in 0..len {
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(u32::from(lane)),
+                        ],
+                    );
+                    self.sm5.emit_body(
+                        OP_MOVC,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(vec_reg, 1 << lane),
+                            Op::src_r(cond, [0, 0, 0, 0]),
+                            Op::src_r(cv.regs[0], [0, 0, 0, 0]),
+                            Op::src_r(vec_reg, [lane, lane, lane, lane]),
+                        ],
+                    );
+                }
+                self.free_regs(&[cond]);
+                self.free_val(&cv);
+                self.free_regs(&[idx_reg]);
+                Ok(())
+            }
+            LValue::DynMatRow {
+                elem,
+                rows,
+                cols,
+                row_regs,
+                row_idx_reg,
+                mask,
+            } => {
+                let row_ty = Ty::Vec(elem, cols);
+                let target_ty = match &mask {
+                    Some(lanes) if lanes.len() == 1 => Ty::Scalar(elem),
+                    Some(lanes) => Ty::Vec(elem, lanes.len() as u8),
+                    None => row_ty.clone(),
+                };
+                let cv = self.cast_val(val, &target_ty, span)?;
+                let rmask = ty_mask(&row_ty);
+                let cond = self.alloc_temp();
+                for (r_i, &dst_r) in row_regs.iter().enumerate().take(usize::from(rows)) {
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(cond, 0x1),
+                            Op::src_r(row_idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(r_i as u32),
+                        ],
+                    );
+                    if let Some(lanes) = &mask {
+                        for (src_lane, &dst_lane) in lanes.iter().enumerate() {
+                            self.sm5.emit_body(
+                                OP_MOVC,
+                                false,
+                                false,
+                                &[
+                                    Op::dst_r(dst_r, 1 << dst_lane),
+                                    Op::src_r(cond, [0, 0, 0, 0]),
+                                    Op::src_r(cv.regs[0], [src_lane as u8; 4]),
+                                    Op::src_r(dst_r, [dst_lane; 4]),
+                                ],
+                            );
+                        }
+                    } else {
+                        self.sm5.emit_body(
+                            OP_MOVC,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst_r, rmask),
+                                Op::src_r(cond, [0, 0, 0, 0]),
+                                Op::src_r(cv.regs[0], [0, 1, 2, 3]),
+                                Op::src_r(dst_r, [0, 1, 2, 3]),
+                            ],
+                        );
+                    }
+                }
+                self.free_regs(&[cond]);
+                self.free_val(&cv);
+                self.free_regs(&[row_idx_reg]);
+                Ok(())
+            }
+            LValue::DynMatElem {
+                elem,
+                rows,
+                cols,
+                row_regs,
+                row_idx_reg,
+                col_idx_reg,
+            } => {
+                let cv = self.cast_val(val, &Ty::Scalar(elem), span)?;
+                let r_cond = self.alloc_temp();
+                let c_cond = self.alloc_temp();
+                let cond = self.alloc_temp();
+                for (r_i, &dst_r) in row_regs.iter().enumerate().take(usize::from(rows)) {
+                    self.sm5.emit_body(
+                        OP_IEQ,
+                        false,
+                        false,
+                        &[
+                            Op::dst_r(r_cond, 0x1),
+                            Op::src_r(row_idx_reg, [0, 0, 0, 0]),
+                            Op::imm1(r_i as u32),
+                        ],
+                    );
+                    for col in 0..cols {
+                        self.sm5.emit_body(
+                            OP_IEQ,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(c_cond, 0x1),
+                                Op::src_r(col_idx_reg, [0, 0, 0, 0]),
+                                Op::imm1(u32::from(col)),
+                            ],
+                        );
+                        self.sm5.emit_body(
+                            OP_AND,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(cond, 0x1),
+                                Op::src_r(r_cond, [0, 0, 0, 0]),
+                                Op::src_r(c_cond, [0, 0, 0, 0]),
+                            ],
+                        );
+                        self.sm5.emit_body(
+                            OP_MOVC,
+                            false,
+                            false,
+                            &[
+                                Op::dst_r(dst_r, 1 << col),
+                                Op::src_r(cond, [0, 0, 0, 0]),
+                                Op::src_r(cv.regs[0], [0, 0, 0, 0]),
+                                Op::src_r(dst_r, [col; 4]),
+                            ],
+                        );
+                    }
+                }
+                self.free_regs(&[r_cond, c_cond, cond]);
+                self.free_val(&cv);
+                self.free_regs(&[row_idx_reg, col_idx_reg]);
                 Ok(())
             }
             LValue::StructBuf {
@@ -11238,6 +11695,21 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lvalue_target_ty(&self, lv: &LValue) -> Ty {
         match lv {
             LValue::Regs { ty, .. } => ty.clone(),
+            LValue::DynVecElem { elem, .. } => Ty::Scalar(*elem),
+            LValue::DynMatRow {
+                elem, cols, mask, ..
+            } => {
+                if let Some(lanes) = mask {
+                    if lanes.len() == 1 {
+                        Ty::Scalar(*elem)
+                    } else {
+                        Ty::Vec(*elem, lanes.len() as u8)
+                    }
+                } else {
+                    Ty::Vec(*elem, *cols)
+                }
+            }
+            LValue::DynMatElem { elem, .. } => Ty::Scalar(*elem),
             LValue::StructBuf { ty, mask, .. } => {
                 if let Some(lanes) = mask {
                     let s = ty.scalar_kind().unwrap_or(ScalarTy::Float);

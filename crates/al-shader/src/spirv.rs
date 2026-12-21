@@ -3359,6 +3359,17 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut cur_block_defs: BTreeMap<u32, usize> = BTreeMap::new();
     let mut cur_block_uses: Vec<(u16, usize, u32)> = Vec::new();
     let mut cur_fn_ret_ty: Option<u32> = None;
+    let mut cur_fn_id: Option<u32> = None;
+    let mut cur_fn_ty_id: Option<u32> = None;
+    let mut cur_fn_params: Vec<(u32, u32)> = Vec::new();
+    let mut cur_fn_params_checked = false;
+    let mut pending_fn_sig_checks: Vec<(u32, u32, u32)> = Vec::new();
+    struct FnParamCheck {
+        fn_id: u32,
+        fn_ty_id: u32,
+        params: Vec<(u32, u32)>,
+    }
+    let mut pending_fn_param_checks: Vec<FnParamCheck> = Vec::new();
     let mut cur_block_label: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_merge_targets = BTreeSet::new();
@@ -4036,6 +4047,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
             }
             OP_FUNCTION_CALL => {
+                if !in_function || !in_block {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpFunctionCall outside block",
+                    ));
+                }
                 if ops.len() < 3 {
                     return Err(AlError::parse(
                         "shader::spirv",
@@ -6259,10 +6276,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 if in_function {
                     return Err(AlError::parse("shader::spirv", "nested OpFunction"));
                 }
-                cur_fn_ret_ty = ops.first().copied();
-                if ops.len() >= 4 {
-                    declared_functions.insert(ops[1], (ops[0], ops[3]));
+                if ops.len() != 4 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("OpFunction requires exactly 4 operands (got {})", ops.len()),
+                    ));
                 }
+                cur_fn_ret_ty = Some(ops[0]);
+                cur_fn_id = Some(ops[1]);
+                cur_fn_ty_id = Some(ops[3]);
+                cur_fn_params.clear();
+                cur_fn_params_checked = false;
+                pending_fn_sig_checks.push((ops[1], ops[0], ops[3]));
+                declared_functions.insert(ops[1], (ops[0], ops[3]));
                 in_function = true;
                 saw_block_in_fn = false;
                 fn_block_index = 0;
@@ -6276,6 +6302,24 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
             }
+            OP_FUNCTION_PARAMETER => {
+                if !in_function || saw_block_in_fn {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        "OpFunctionParameter must appear inside OpFunction before any OpLabel",
+                    ));
+                }
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpFunctionParameter requires exactly 2 operands (got {})",
+                            ops.len()
+                        ),
+                    ));
+                }
+                cur_fn_params.push((ops[0], ops[1]));
+            }
             OP_LABEL => {
                 if !in_function {
                     return Err(AlError::parse(
@@ -6288,6 +6332,16 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "shader::spirv",
                         "unterminated block before OpLabel",
                     ));
+                }
+                if !cur_fn_params_checked {
+                    if let (Some(fid), Some(ftid)) = (cur_fn_id, cur_fn_ty_id) {
+                        pending_fn_param_checks.push(FnParamCheck {
+                            fn_id: fid,
+                            fn_ty_id: ftid,
+                            params: std::mem::take(&mut cur_fn_params),
+                        });
+                    }
+                    cur_fn_params_checked = true;
                 }
                 if let Some(&lbl) = ops.first() {
                     fn_labels.insert(lbl);
@@ -6414,25 +6468,58 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "unterminated block at OpFunctionEnd",
                     ));
                 }
+                if !cur_fn_params_checked {
+                    if let (Some(fid), Some(ftid)) = (cur_fn_id, cur_fn_ty_id) {
+                        pending_fn_param_checks.push(FnParamCheck {
+                            fn_id: fid,
+                            fn_ty_id: ftid,
+                            params: std::mem::take(&mut cur_fn_params),
+                        });
+                    }
+                }
                 for (sel_id, tail) in fn_switch_tails.drain(..) {
-                    let width = id_types
-                        .get(&sel_id)
-                        .and_then(|ty| int_types.get(ty))
-                        .copied()
-                        .unwrap_or(32);
-                    let pair_words = if width > 32 { 3usize } else { 2usize };
+                    let Some(&sel_ty) = id_types.get(&sel_id) else {
+                        continue;
+                    };
+                    let Some(&width) = int_types.get(&sel_ty) else {
+                        continue;
+                    };
+                    let lit_words = if width > 32 { 2usize } else { 1usize };
+                    let pair_words = lit_words + 1;
                     if tail.len() % pair_words != 0 {
                         return Err(AlError::parse(
                             "shader::spirv",
                             format!(
-                                "OpSwitch selector %{sel_id} ({width}-bit) has malformed literal/label tail length {}",
+                                "OpSwitch selector %{sel_id} ({width}-bit) has malformed literal/label tail length {} (expected multiple of {pair_words})",
                                 tail.len()
                             ),
                         ));
                     }
-                    let mut i = pair_words - 1;
-                    while i < tail.len() {
-                        fn_label_refs.push(("OpSwitch case", tail[i]));
+                    let width_mask: u64 = if width >= 64 {
+                        u64::MAX
+                    } else if width == 0 {
+                        0
+                    } else {
+                        (1u64 << width) - 1
+                    };
+                    let mut seen_literals: BTreeSet<u64> = BTreeSet::new();
+                    let mut i = 0usize;
+                    while i + pair_words <= tail.len() {
+                        let raw_lit = if lit_words == 2 {
+                            u64::from(tail[i]) | (u64::from(tail[i + 1]) << 32)
+                        } else {
+                            u64::from(tail[i])
+                        };
+                        let lit = raw_lit & width_mask;
+                        if !seen_literals.insert(lit) {
+                            return Err(AlError::parse(
+                                "shader::spirv",
+                                format!(
+                                    "OpSwitch selector %{sel_id} ({width}-bit) has duplicate case literal {lit}"
+                                ),
+                            ));
+                        }
+                        fn_label_refs.push(("OpSwitch case", tail[i + lit_words]));
                         i += pair_words;
                     }
                 }
@@ -6447,6 +6534,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     }
                 }
                 cur_fn_ret_ty = None;
+                cur_fn_id = None;
+                cur_fn_ty_id = None;
+                cur_fn_params.clear();
+                cur_fn_params_checked = false;
                 cur_block_label = None;
                 in_function = false;
                 saw_block_in_fn = false;
@@ -10266,6 +10357,61 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     "shader::spirv",
                     format!(
                         "OpPhi %{res_id} type mismatch: result type is %{res_ty}, incoming value %{val_id} from block %{blk_id} has type %{val_ty}"
+                    ),
+                ));
+            }
+        }
+    }
+    for (fn_id, decl_ret_ty, fn_ty_id) in pending_fn_sig_checks {
+        let Some((fn_ret_ty, _)) = fn_types.get(&fn_ty_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunction %{fn_id} references unknown or non-OpTypeFunction type %{fn_ty_id}"
+                ),
+            ));
+        };
+        if decl_ret_ty != *fn_ret_ty {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunction %{fn_id} return type mismatch: OpFunction declares %{decl_ret_ty}, OpTypeFunction %{fn_ty_id} returns %{fn_ret_ty}"
+                ),
+            ));
+        }
+    }
+    for FnParamCheck {
+        fn_id,
+        fn_ty_id,
+        params,
+    } in pending_fn_param_checks
+    {
+        let Some((_, expected_params)) = fn_types.get(&fn_ty_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunction %{fn_id} parameters reference unknown or non-OpTypeFunction type %{fn_ty_id}"
+                ),
+            ));
+        };
+        if params.len() != expected_params.len() {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpFunction %{fn_id} parameter count mismatch: OpTypeFunction %{fn_ty_id} declares {}, got {} OpFunctionParameter instruction(s)",
+                    expected_params.len(),
+                    params.len()
+                ),
+            ));
+        }
+        for (param_idx, (&(actual_ty, param_id), &expected_ty)) in
+            params.iter().zip(expected_params.iter()).enumerate()
+        {
+            if actual_ty != expected_ty {
+                return Err(AlError::parse(
+                    "shader::spirv",
+                    format!(
+                        "OpFunction %{fn_id} parameter[{param_idx}] %{param_id} type mismatch: OpTypeFunction %{fn_ty_id} expects %{expected_ty}, got %{actual_ty}"
                     ),
                 ));
             }

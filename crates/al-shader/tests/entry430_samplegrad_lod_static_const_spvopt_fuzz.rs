@@ -990,7 +990,7 @@ fn fuzz_2640_samplegrad_lod_static_const_switch_across_six_stages() {
             let use_clamp = rng.range(2) == 1;
             let use_off = has_off && rng.range(2) == 1;
             let use_bias = rng.range(2) == 1;
-            let neg_case = -1 - (rng.range(3) as i32);
+            let neg_case = -2 - (rng.range(3) as i32);
             let use_flat_init = rng.range(2) == 1;
 
             let sample_expr = if use_off && use_clamp {

@@ -1062,9 +1062,12 @@ fn emit_frexp_ieee(
 
     let lv = l.resolve_lvalue(exp_expr)?;
     let exp_target_ty = match &lv {
-        super::lower::LValue::Regs { ty, .. }
-        | super::lower::LValue::StructBuf { ty, .. }
-        | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
+        super::lower::LValue::Regs { .. }
+        | super::lower::LValue::DynVecElem { .. }
+        | super::lower::LValue::DynMatRow { .. }
+        | super::lower::LValue::DynMatElem { .. }
+        | super::lower::LValue::StructBuf { .. }
+        | super::lower::LValue::DynArray { .. } => l.lvalue_target_ty(&lv),
         super::lower::LValue::UavTyped { .. } | super::lower::LValue::TgsmArray { .. } => {
             return Err(l.err(
                 span,
@@ -4257,9 +4260,12 @@ pub(crate) fn eval_builtin_call(
             l.free_val(&fx);
             let lv_ip = l.resolve_lvalue(&args[1])?;
             let ip_target_ty = match &lv_ip {
-                super::lower::LValue::Regs { ty, .. }
-                | super::lower::LValue::StructBuf { ty, .. }
-                | super::lower::LValue::DynArray { elem_ty: ty, .. } => ty.clone(),
+                super::lower::LValue::Regs { .. }
+                | super::lower::LValue::DynVecElem { .. }
+                | super::lower::LValue::DynMatRow { .. }
+                | super::lower::LValue::DynMatElem { .. }
+                | super::lower::LValue::StructBuf { .. }
+                | super::lower::LValue::DynArray { .. } => l.lvalue_target_ty(&lv_ip),
                 super::lower::LValue::UavTyped { .. } | super::lower::LValue::TgsmArray { .. } => {
                     l.free_regs(&[ip_r, frac_r]);
                     return Err(l.err(
