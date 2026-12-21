@@ -4267,6 +4267,47 @@ fn dsv_render_target(resource_id: u64, desc: &D3d11DepthStencilViewDesc) -> D3d1
     }
 }
 
+fn buffer_view_byte_range(
+    res: Option<&D3d11ResourceEntry>,
+    view_kind: &D3d11ViewKind,
+) -> (u64, u64) {
+    let Some(D3d11ResourceMeta::Buffer { desc: buf_desc }) = res.map(|r| &r.meta) else {
+        return (0, 0);
+    };
+    let (first, count, raw, fmt) = match view_kind {
+        D3d11ViewKind::Srv(d) => match d.view_dimension {
+            1 => (d.data[0], d.data[1], false, d.format),
+            11 => (d.data[0], d.data[1], (d.data[2] & 1) != 0, d.format),
+            _ => (0, 0, false, d.format),
+        },
+        D3d11ViewKind::Uav(d) => match d.view_dimension {
+            1 => (d.data[0], d.data[1], (d.data[2] & 1) != 0, d.format),
+            _ => (0, 0, false, d.format),
+        },
+        _ => (0, 0, false, 0),
+    };
+    let elem_stride = if raw {
+        4u32
+    } else if buf_desc.structure_byte_stride > 0 {
+        buf_desc.structure_byte_stride
+    } else {
+        dxgi_format_byte_size(fmt).max(1)
+    };
+    let buf_size = u64::from(buf_desc.byte_width);
+    let offset = u64::from(first)
+        .saturating_mul(u64::from(elem_stride))
+        .min(buf_size);
+    let remaining = buf_size.saturating_sub(offset);
+    let size = if count > 0 {
+        u64::from(count)
+            .saturating_mul(u64::from(elem_stride))
+            .min(remaining)
+    } else {
+        remaining
+    };
+    (offset, size)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_bound_slots_for_stage(
     resources: &mut BTreeMap<u64, D3d11ResourceEntry>,
@@ -4352,30 +4393,28 @@ fn collect_bound_slots_for_stage(
                                 },
                             });
                         } else if b.kind == 2 {
-                            let sz = resources
-                                .get(&view.resource_id)
-                                .and_then(D3d11ResourceEntry::buffer_byte_width)
-                                .unwrap_or(0) as u64;
+                            let (offset, size) = buffer_view_byte_range(
+                                resources.get(&view.resource_id),
+                                &view.kind,
+                            );
                             out.push(D3d12ExecBoundSlot {
                                 spirv_binding: b.spirv_binding,
                                 kind: 2,
                                 stages: stage_bits,
                                 payload: D3d12ExecResolvedBinding::StorageBuffer {
                                     resource_id: view.resource_id,
-                                    offset: 0,
-                                    size: sz,
+                                    offset,
+                                    size,
                                 },
                             });
                         } else {
-                            let (fmt, sz) = (
-                                match view.kind {
-                                    D3d11ViewKind::Srv(d) => d.format,
-                                    _ => 0,
-                                },
-                                resources
-                                    .get(&view.resource_id)
-                                    .and_then(D3d11ResourceEntry::buffer_byte_width)
-                                    .unwrap_or(0) as u64,
+                            let fmt = match view.kind {
+                                D3d11ViewKind::Srv(d) => d.format,
+                                _ => 0,
+                            };
+                            let (offset, size) = buffer_view_byte_range(
+                                resources.get(&view.resource_id),
+                                &view.kind,
                             );
                             out.push(D3d12ExecBoundSlot {
                                 spirv_binding: b.spirv_binding,
@@ -4384,8 +4423,8 @@ fn collect_bound_slots_for_stage(
                                 payload: D3d12ExecResolvedBinding::TexelBuffer {
                                     resource_id: view.resource_id,
                                     dxgi_format: fmt,
-                                    offset: 0,
-                                    size: sz,
+                                    offset,
+                                    size,
                                 },
                             });
                         }
@@ -4444,30 +4483,28 @@ fn collect_bound_slots_for_stage(
                                     },
                                 });
                             } else if b.kind == 4 {
-                                let sz = resources
-                                    .get(&view.resource_id)
-                                    .and_then(D3d11ResourceEntry::buffer_byte_width)
-                                    .unwrap_or(0) as u64;
+                                let (offset, size) = buffer_view_byte_range(
+                                    resources.get(&view.resource_id),
+                                    &view.kind,
+                                );
                                 out.push(D3d12ExecBoundSlot {
                                     spirv_binding: b.spirv_binding,
                                     kind: 4,
                                     stages: stage_bits,
                                     payload: D3d12ExecResolvedBinding::StorageBuffer {
                                         resource_id: view.resource_id,
-                                        offset: 0,
-                                        size: sz,
+                                        offset,
+                                        size,
                                     },
                                 });
                             } else {
-                                let (fmt, sz) = (
-                                    match view.kind {
-                                        D3d11ViewKind::Uav(d) => d.format,
-                                        _ => 0,
-                                    },
-                                    resources
-                                        .get(&view.resource_id)
-                                        .and_then(D3d11ResourceEntry::buffer_byte_width)
-                                        .unwrap_or(0) as u64,
+                                let fmt = match view.kind {
+                                    D3d11ViewKind::Uav(d) => d.format,
+                                    _ => 0,
+                                };
+                                let (offset, size) = buffer_view_byte_range(
+                                    resources.get(&view.resource_id),
+                                    &view.kind,
                                 );
                                 out.push(D3d12ExecBoundSlot {
                                     spirv_binding: b.spirv_binding,
@@ -4476,8 +4513,8 @@ fn collect_bound_slots_for_stage(
                                     payload: D3d12ExecResolvedBinding::TexelBuffer {
                                         resource_id: view.resource_id,
                                         dxgi_format: fmt,
-                                        offset: 0,
-                                        size: sz,
+                                        offset,
+                                        size,
                                     },
                                 });
                             }
@@ -9360,5 +9397,152 @@ mod dual_src_blend_tests {
                 drop(Box::from_raw(raw));
             }
         }
+    }
+
+    #[test]
+    fn entry497_d3d11_buffer_srv_uav_respects_first_element_and_num_elements() {
+        let make_buf = |id: u64, byte_width: u32, structure_byte_stride: u32| D3d11ResourceEntry {
+            meta: D3d11ResourceMeta::Buffer {
+                desc: D3d11BufferDesc {
+                    byte_width,
+                    usage: 0,
+                    bind_flags: 0x88, // SRV | UAV
+                    cpu_access_flags: 0,
+                    misc_flags: if structure_byte_stride > 0 {
+                        0x40
+                    } else {
+                        0x20
+                    },
+                    structure_byte_stride,
+                },
+            },
+            spec: D3d12ExecResourceSpec {
+                id,
+                kind: D3d12ExecResourceKind::Buffer {
+                    size_bytes: u64::from(byte_width),
+                    is_upload: false,
+                    is_readback: false,
+                },
+                placed_heap: None,
+            },
+            cpu_bytes: vec![0u8; byte_width as usize],
+            cpu_dirty: false,
+            gpu_dirty: false,
+            readback_valid_subs: BTreeSet::new(),
+            eviction_priority: 0,
+            mapped_mode: None,
+        };
+        let raw_buf = make_buf(1, 1024, 0);
+        let struct_buf = make_buf(2, 1024, 28);
+
+        // BUFFEREX raw SRV starting at element 64 (256 B) with 128 elements (512 B)
+        let srv_raw = D3d11ViewKind::Srv(D3d11ShaderResourceViewDesc {
+            format: 39, // DXGI_FORMAT_R32_TYPELESS
+            view_dimension: 11,
+            data: [64, 128, 1, 0],
+        });
+        assert_eq!(buffer_view_byte_range(Some(&raw_buf), &srv_raw), (256, 512));
+
+        // BUFFER raw UAV starting at element 64 (256 B) with NumElements=0 -> remainder
+        let uav_raw = D3d11ViewKind::Uav(D3d11UnorderedAccessViewDesc {
+            format: 39,
+            view_dimension: 1,
+            data: [64, 0, 1],
+        });
+        assert_eq!(buffer_view_byte_range(Some(&raw_buf), &uav_raw), (256, 768));
+
+        // Structured SRV with stride 28 starting at element 4 (112 B) with 10 elements (280 B)
+        let srv_struct = D3d11ViewKind::Srv(D3d11ShaderResourceViewDesc {
+            format: 0,
+            view_dimension: 1,
+            data: [4, 10, 0, 0],
+        });
+        assert_eq!(
+            buffer_view_byte_range(Some(&struct_buf), &srv_struct),
+            (112, 280)
+        );
+
+        // Typed buffer SRV (R32G32B32A32_FLOAT = 2, 16 B/elem) clamped to buffer end
+        let srv_typed = D3d11ViewKind::Srv(D3d11ShaderResourceViewDesc {
+            format: 2,
+            view_dimension: 1,
+            data: [60, 10, 0, 0],
+        });
+        assert_eq!(
+            buffer_view_byte_range(Some(&raw_buf), &srv_typed),
+            (960, 64)
+        );
+
+        // Full collect_bound_slots_for_stage wiring check for SRV/UAV/TexelBuffer
+        let mut resources = BTreeMap::new();
+        resources.insert(1, raw_buf);
+        let mut views = BTreeMap::new();
+        views.insert(
+            10,
+            D3d11ViewEntry {
+                resource_id: 1,
+                kind: srv_raw,
+            },
+        );
+        views.insert(
+            11,
+            D3d11ViewEntry {
+                resource_id: 1,
+                kind: uav_raw,
+            },
+        );
+        let mut srvs = [None; 128];
+        srvs[0] = Some(10);
+        let mut uavs = [None; 64];
+        uavs[0] = Some(11);
+        let cbvs = [None; 14];
+        let samps = [None; 16];
+        let samplers = BTreeMap::new();
+        let mut pending = PendingBatch::default();
+        let specs = [
+            D3d12ExecShaderBindingSpec {
+                kind: 2,
+                register: 0,
+                space: 0,
+                spirv_binding: 0,
+            },
+            D3d12ExecShaderBindingSpec {
+                kind: 4,
+                register: 0,
+                space: 0,
+                spirv_binding: 1,
+            },
+        ];
+        let mut out = Vec::new();
+        collect_bound_slots_for_stage(
+            &mut resources,
+            &views,
+            &samplers,
+            &mut pending,
+            None,
+            &specs,
+            1,
+            &cbvs,
+            &srvs,
+            &samps,
+            Some(&uavs),
+            &mut out,
+        );
+        assert!(matches!(
+            out[0].payload,
+            D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: 1,
+                offset: 256,
+                size: 512
+            }
+        ));
+        assert!(matches!(
+            out[1].payload,
+            D3d12ExecResolvedBinding::StorageBuffer {
+                resource_id: 1,
+                offset: 256,
+                size: 768
+            }
+        ));
     }
 }

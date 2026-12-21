@@ -7723,3 +7723,50 @@ fn entry493_resolve_query_data_queues_readback_target() {
     assert_eq!(targets, vec![(10, 64), (12, 64)]);
     assert_eq!(seen, vec![10, 12]);
 }
+
+#[test]
+fn entry497_indirect_cpu_vs_gpu_expansion_and_zero_max_count() {
+    let mut resources = BTreeMap::new();
+    let buf_desc = D3d12ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        ..D3d12ResourceDesc::default()
+    };
+    let make_entry = |id: u64, heap_kind: u32, dirty_from_cpu: bool| ResourceEntry {
+        desc: buf_desc,
+        heap_kind,
+        host_upload_capable: heap_kind == 2,
+        dirty_from_cpu,
+        current_state: D3D12_RESOURCE_STATE_COMMON,
+        gpu_va: id * 0x1000,
+        cpu_backing: Some(Pin::new(vec![0u8; 256].into_boxed_slice())),
+        placed_heap: None,
+        vram_charged_bytes: 0,
+        is_swapchain_backbuffer: false,
+        resident: true,
+        residency_count: 1,
+        residency_priority: D3D12_RESIDENCY_PRIORITY_NORMAL,
+        is_reserved: false,
+    };
+    // 1: UPLOAD arg buffer, 2: DEFAULT GPU-written count buffer, 3: DEFAULT CPU-dirty buffer
+    resources.insert(1, make_entry(1, 2, false));
+    resources.insert(2, make_entry(2, 1, false));
+    resources.insert(3, make_entry(3, 1, true));
+
+    assert!(indirect_uses_cpu_expansion(&resources, 1, None));
+    assert!(indirect_uses_cpu_expansion(&resources, 1, Some(0)));
+    assert!(!indirect_uses_cpu_expansion(&resources, 1, Some(2)));
+    assert!(indirect_uses_cpu_expansion(&resources, 1, Some(3)));
+    assert!(!indirect_uses_cpu_expansion(&resources, 2, Some(1)));
+    assert!(!indirect_uses_cpu_expansion(&resources, 2, None));
+
+    assert!(expand_uncounted_dispatch_offsets(0, 16, 4, 24).is_empty());
+    assert_eq!(
+        expand_uncounted_dispatch_offsets(3, 16, 4, 24),
+        vec![20, 44, 68]
+    );
+    assert_eq!(expand_uncounted_dispatch_offsets(2, 0, 0, 8), vec![0, 12]);
+}

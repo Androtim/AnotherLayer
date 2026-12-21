@@ -5133,9 +5133,12 @@ impl D3D12ComBridge {
                             count_res_id,
                             count_offset,
                         } => {
-                            if let Some(pid) = active_pso {
+                            if *max_count == 0 {
+                                // D3D12 spec: ExecuteIndirect with MaxCommandCount == 0 is a no-op.
+                            } else if let Some(pid) = active_pso {
                                 referenced_ids.push(*arg_res_id);
-                                if let Some(cid) = *count_res_id {
+                                let nonzero_count_id = count_res_id.filter(|&id| id != 0);
+                                if let Some(cid) = nonzero_count_id {
                                     referenced_ids.push(cid);
                                 }
                                 let sig =
@@ -5163,10 +5166,12 @@ impl D3D12ComBridge {
                                             | D3d12IndirectArgKind::Dispatch
                                     )
                                 });
-                                let cpu_populated = st
-                                    .resources
-                                    .get(arg_res_id)
-                                    .is_some_and(|r| r.heap_kind != 1 || r.dirty_from_cpu);
+                                let arg_cpu_populated =
+                                    indirect_buf_is_cpu_populated(st.resources.get(arg_res_id));
+                                let count_cpu_populated = nonzero_count_id.map_or(true, |cid| {
+                                    indirect_buf_is_cpu_populated(st.resources.get(&cid))
+                                });
+                                let cpu_populated = arg_cpu_populated && count_cpu_populated;
 
                                 if has_state_prefix && cpu_populated {
                                     emit_cpu_expanded_indirect(
@@ -5193,7 +5198,7 @@ impl D3D12ComBridge {
                                         *max_count,
                                         *arg_res_id,
                                         *arg_offset,
-                                        *count_res_id,
+                                        nonzero_count_id,
                                         *count_offset,
                                         &mut referenced_ids,
                                         &mut exec_commands,
@@ -5206,8 +5211,10 @@ impl D3D12ComBridge {
                                         max_count: *max_count,
                                         arg_res_id: *arg_res_id,
                                         arg_offset: *arg_offset,
-                                        count_res_id: *count_res_id,
+                                        arg_cpu_populated,
+                                        count_res_id: nonzero_count_id,
                                         count_offset: *count_offset,
+                                        count_cpu_populated,
                                         is_compute_pso,
                                     });
                                     break;
@@ -5251,7 +5258,7 @@ impl D3D12ComBridge {
                                     );
                                     match terminal {
                                         D3d12IndirectArgKind::Dispatch => {
-                                            if count_res_id.is_some_and(|id| id != 0) {
+                                            if nonzero_count_id.is_some() {
                                                 exec_commands.push(
                                                     D3d12ExecCommand::DispatchIndirectCounted {
                                                         pso_id: pid,
@@ -5259,25 +5266,25 @@ impl D3D12ComBridge {
                                                         arg_buf_id: *arg_res_id,
                                                         arg_offset: arg_offset
                                                             .saturating_add(action_offset),
-                                                        count_buf_id: *count_res_id,
+                                                        count_buf_id: nonzero_count_id,
                                                         count_offset: *count_offset,
                                                         max_count: *max_count,
                                                         stride: sig.byte_stride.max(12),
                                                     },
                                                 );
                                             } else {
-                                                let stride = u64::from(sig.byte_stride.max(12));
-                                                for idx in 0..u64::from((*max_count).max(1)) {
+                                                for off in expand_uncounted_dispatch_offsets(
+                                                    *max_count,
+                                                    *arg_offset,
+                                                    action_offset,
+                                                    sig.byte_stride,
+                                                ) {
                                                     exec_commands.push(
                                                         D3d12ExecCommand::DispatchIndirect {
                                                             pso_id: pid,
                                                             bindings: bindings.clone(),
                                                             arg_buf_id: *arg_res_id,
-                                                            arg_offset: arg_offset
-                                                                .saturating_add(
-                                                                    idx.saturating_mul(stride),
-                                                                )
-                                                                .saturating_add(action_offset),
+                                                            arg_offset: off,
                                                         },
                                                     );
                                                 }
@@ -5804,15 +5811,17 @@ impl D3D12ComBridge {
                 max_count,
                 arg_res_id,
                 arg_offset,
+                arg_cpu_populated,
                 count_res_id,
                 count_offset,
+                count_cpu_populated,
                 is_compute_pso,
             }) = gpu_indirect_to_expand
             {
                 if split_exec_scan_start <= exec_commands.len() {
                     split_render_state.observe(&exec_commands[split_exec_scan_start..]);
                 }
-                let (arg_bytes, count_override) = {
+                let (gpu_arg_bytes, gpu_count_override) = {
                     let upload_slices: Vec<(u64, &[u8])> = upload_pairs
                         .iter()
                         .map(|(rid, v)| (*rid, v.as_slice()))
@@ -5857,13 +5866,23 @@ impl D3D12ComBridge {
                     let max_bytes = stride
                         .saturating_mul((max_count as usize).max(1))
                         .min(64 * 1024 * 1024);
-                    let ab = exec
-                        .0
-                        .readback_buffer_slice_wait(arg_res_id, arg_offset, max_bytes)?;
+                    let ab = if !arg_cpu_populated {
+                        Some(
+                            exec.0
+                                .readback_buffer_slice_wait(arg_res_id, arg_offset, max_bytes)?,
+                        )
+                    } else {
+                        None
+                    };
                     let cnt = if let Some(cid) = count_res_id {
-                        let cb = exec.0.readback_buffer_slice_wait(cid, count_offset, 4)?;
-                        cb.get(0..4)
-                            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]).min(max_count))
+                        if !count_cpu_populated {
+                            let cb = exec.0.readback_buffer_slice_wait(cid, count_offset, 4)?;
+                            cb.get(0..4).map(|b| {
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]]).min(max_count)
+                            })
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -5880,7 +5899,28 @@ impl D3D12ComBridge {
                 if !is_compute_pso {
                     split_render_state.emit_into(&mut referenced_ids, &mut exec_commands);
                 }
-                let eff_count = count_override.unwrap_or(max_count);
+                let (arg_bytes, arg_base_offset) = if let Some(bytes) = gpu_arg_bytes {
+                    (bytes, 0usize)
+                } else {
+                    (
+                        read_resource_bytes(&st, arg_res_id).unwrap_or_default(),
+                        arg_offset as usize,
+                    )
+                };
+                let eff_count = if let Some(c) = gpu_count_override {
+                    c
+                } else if let Some(cid) = count_res_id {
+                    read_resource_bytes(&st, cid)
+                        .and_then(|cb| {
+                            let off = count_offset as usize;
+                            cb.get(off..off + 4).map(|b| {
+                                u32::from_le_bytes([b[0], b[1], b[2], b[3]]).min(max_count)
+                            })
+                        })
+                        .unwrap_or(max_count)
+                } else {
+                    max_count
+                };
                 emit_indirect_commands_from_bytes(
                     &st,
                     pid,
@@ -5903,7 +5943,7 @@ impl D3D12ComBridge {
                     },
                     &sig,
                     &arg_bytes,
-                    0,
+                    arg_base_offset,
                     eff_count,
                     &mut referenced_ids,
                     &mut exec_commands,
@@ -7377,6 +7417,39 @@ fn read_cpu_indirect_fallback(
     last
 }
 
+fn indirect_buf_is_cpu_populated(res: Option<&ResourceEntry>) -> bool {
+    res.is_some_and(|r| r.heap_kind != 1 || r.dirty_from_cpu)
+}
+
+#[cfg(test)]
+fn indirect_uses_cpu_expansion(
+    resources: &BTreeMap<u64, ResourceEntry>,
+    arg_res_id: u64,
+    count_res_id: Option<u64>,
+) -> bool {
+    let arg_cpu = indirect_buf_is_cpu_populated(resources.get(&arg_res_id));
+    let count_cpu = count_res_id.filter(|&cid| cid != 0).map_or(true, |cid| {
+        indirect_buf_is_cpu_populated(resources.get(&cid))
+    });
+    arg_cpu && count_cpu
+}
+
+fn expand_uncounted_dispatch_offsets(
+    max_count: u32,
+    arg_offset: u64,
+    action_offset: u64,
+    byte_stride: u32,
+) -> Vec<u64> {
+    let stride = u64::from(byte_stride.max(12));
+    (0..u64::from(max_count))
+        .map(|idx| {
+            arg_offset
+                .saturating_add(idx.saturating_mul(stride))
+                .saturating_add(action_offset)
+        })
+        .collect()
+}
+
 struct PendingGpuIndirectExpand {
     pid: u64,
     rs_id: u64,
@@ -7384,8 +7457,10 @@ struct PendingGpuIndirectExpand {
     max_count: u32,
     arg_res_id: u64,
     arg_offset: u64,
+    arg_cpu_populated: bool,
     count_res_id: Option<u64>,
     count_offset: u64,
+    count_cpu_populated: bool,
     is_compute_pso: bool,
 }
 
@@ -7532,7 +7607,7 @@ fn emit_cpu_expanded_indirect(
     let Some(bytes) = read_resource_bytes(st, arg_res_id) else {
         return;
     };
-    let effective_count = if let Some(cid) = count_res_id {
+    let effective_count = if let Some(cid) = count_res_id.filter(|&id| id != 0) {
         read_resource_bytes(st, cid)
             .and_then(|cb| {
                 let off = count_offset as usize;
