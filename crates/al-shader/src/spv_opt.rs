@@ -2128,6 +2128,7 @@ impl ModuleTables {
                             | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
                             | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
                             | OP_RAY_QUERY_PROCEED_KHR
+                            | OP_SET_MESH_OUTPUTS_EXT
                     ) || (OP_ATOMIC_LOAD..=OP_ATOMIC_XOR).contains(&inst.op)
                     {
                         if inst.op == OP_STORE {
@@ -5497,6 +5498,7 @@ fn is_local_memory_barrier_or_call(op: u16) -> bool {
             | OP_RAY_QUERY_GENERATE_INTERSECTION_KHR
             | OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR
             | OP_RAY_QUERY_PROCEED_KHR
+            | OP_SET_MESH_OUTPUTS_EXT
     )
 }
 

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ast::*;
+use super::lower::{peel_descriptor_heap_index, peel_non_uniform, peel_typed_descriptor_heap};
 use super::parser::dxr_builtin_const_u32;
 use super::{HlslCompileError, ShaderStageKind, ShaderTarget};
 use crate::dxbc::{DxbcBindingKind, DxbcSpirvBinding};
@@ -14,7 +15,8 @@ use crate::ir::ShaderStage;
 use crate::sm5_spirv::{
     spirv_binding_for_cbv, spirv_binding_for_sampler, spirv_binding_for_srv, spirv_binding_for_uav,
     spirv_binding_for_uav_counter, MSAA_STANDARD_POS_16, MSAA_STANDARD_POS_2, MSAA_STANDARD_POS_4,
-    MSAA_STANDARD_POS_8,
+    MSAA_STANDARD_POS_8, SPIRV_BINDING_BINDLESS_BUF_ARRAY, SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY,
+    SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY, SPIRV_BINDING_BINDLESS_TEX_ARRAY,
 };
 use crate::spirv::{validate_spirv, SpirvCompileResult, SPIRV_MAGIC, SPIRV_VERSION_1_5};
 
@@ -30,6 +32,9 @@ const CAP_INT64: u32 = 11;
 const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_INT16: u32 = 22;
 const CAP_IMAGE_GATHER_EXTENDED: u32 = 25;
+const CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 29;
+const CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 30;
+const CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING: u32 = 31;
 const CAP_IMAGE_CUBE_ARRAY: u32 = 34;
 const CAP_SPARSE_RESIDENCY: u32 = 41;
 const CAP_SAMPLED_1D: u32 = 43;
@@ -53,6 +58,15 @@ const CAP_MULTI_VIEW: u32 = 4439;
 const CAP_RAY_TRACING_KHR: u32 = 4479;
 const CAP_MESH_SHADING_EXT: u32 = 5283;
 const CAP_COMPUTE_DERIVATIVE_GROUP_QUADS_KHR: u32 = 5288;
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
+const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+const CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 5304;
+const CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING: u32 = 5305;
+const CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5307;
+const CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5308;
+const CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u32 = 5309;
+const CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5311;
+const CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING: u32 = 5312;
 
 const ADDR_MODEL_LOGICAL: u32 = 0;
 const MEM_MODEL_GLSL450: u32 = 1;
@@ -104,6 +118,7 @@ const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
 const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+const DEC_NON_UNIFORM: u32 = 5300;
 
 const BUILTIN_POSITION: u32 = 0;
 const BUILTIN_INSTANCE_ID: u32 = 6;
@@ -644,6 +659,20 @@ impl SpvBuilder {
         id
     }
 
+    fn t_rt_arr_unstrided(&mut self, elem_spv: u32) -> u32 {
+        if let Some(&id) = self.rt_arr_types.get(&(elem_spv, 0)) {
+            return id;
+        }
+        let id = self.alloc();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_RUNTIME_ARRAY,
+            &[id, elem_spv],
+        );
+        self.rt_arr_types.insert((elem_spv, 0), id);
+        id
+    }
+
     fn t_ptr(&mut self, sc: u32, pointee: u32) -> u32 {
         if let Some(&id) = self.ptr_types.get(&(sc, pointee)) {
             return id;
@@ -1146,6 +1175,19 @@ enum ResourceBindingInfo {
 }
 
 #[derive(Debug, Clone)]
+struct ResourceArrayInfo {
+    arr_var: u32,
+    elem_spv: u32,
+    sc: u32,
+    template: ResourceBindingInfo,
+    dyn_cap: u32,
+    non_uniform_cap: u32,
+    space: u32,
+    spv_bind: u32,
+    rw: bool,
+}
+
+#[derive(Debug, Clone)]
 struct FlatMeshField {
     path: Vec<String>,
     ty: Ty,
@@ -1260,6 +1302,12 @@ struct Compiler<'a> {
     globals: BTreeMap<String, GlobalVarDecl>,
     const_eval_ints: BTreeMap<String, i64>,
     resources: BTreeMap<String, ResourceBindingInfo>,
+    resource_arrays: BTreeMap<String, ResourceArrayInfo>,
+    bindless_vars: BTreeMap<String, ResourceArrayInfo>,
+    used_bindless_bindings: BTreeSet<(u32, u32)>,
+    non_uniform_ids: BTreeSet<u32>,
+    non_uniform_vars: BTreeSet<String>,
+    ro_storage_bufs: BTreeSet<u32>,
     cbuffer_field_map: BTreeMap<String, (u32, UniformMemberLayout, Ty)>, // field_name -> (cb_var_id, layout, ty)
     uniform_struct_fields: BTreeMap<String, Vec<UniformMemberLayout>>,
     groupshared_vars: BTreeMap<String, (u32, Ty, u32)>, // name -> (var_id, ty, storage_class)
@@ -2046,6 +2094,12 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         globals,
         const_eval_ints,
         resources: BTreeMap::new(),
+        resource_arrays: BTreeMap::new(),
+        bindless_vars: BTreeMap::new(),
+        used_bindless_bindings: BTreeSet::new(),
+        non_uniform_ids: BTreeSet::new(),
+        non_uniform_vars: BTreeSet::new(),
+        ro_storage_bufs: BTreeSet::new(),
         cbuffer_field_map: BTreeMap::new(),
         uniform_struct_fields: BTreeMap::new(),
         groupshared_vars: BTreeMap::new(),
@@ -2073,7 +2127,7 @@ pub(crate) fn compile_dx12u_hlsl_to_spirv(
         fn_body: Vec::new(),
         terminated: false,
         scopes: vec![BTreeMap::new()],
-        res_alias_scopes: Vec::new(),
+        res_alias_scopes: vec![BTreeMap::new()],
         cf_stack: Vec::new(),
         inline_unwind_stack: Vec::new(),
         sel_merge_reached: false,
@@ -2389,13 +2443,37 @@ impl<'a> Compiler<'a> {
                 Ty::RaytracingAccelerationStructure => {
                     let (slot, space) = alloc_slot(&mut used_t, &r.register);
                     let accel_ty = self.spv.t_accel();
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, accel_ty);
                     let spv_bind = spirv_binding_for_srv(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
+                    let var_id = if let Some(len) = r.array_len {
+                        let arr_ty = self.spv.t_arr(accel_ty, len.max(1) as u32, None);
+                        let vid = self.spv.global_var(SC_UNIFORM_CONSTANT, arr_ty);
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: vid,
+                                elem_spv: accel_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: ResourceBindingInfo::AccelStruct { var_id: vid },
+                                dyn_cap: 0,
+                                non_uniform_cap: 0,
+                                space,
+                                spv_bind,
+                                rw: false,
+                            },
+                        );
+                        vid
+                    } else {
+                        let vid = self.spv.global_var(SC_UNIFORM_CONSTANT, accel_ty);
+                        self.resources.insert(
+                            r.name.clone(),
+                            ResourceBindingInfo::AccelStruct { var_id: vid },
+                        );
+                        vid
+                    };
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources
-                        .insert(r.name.clone(), ResourceBindingInfo::AccelStruct { var_id });
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::AccelerationStructure,
                         register: slot,
@@ -2430,20 +2508,27 @@ impl<'a> Compiler<'a> {
                     );
                     self.spv.dec(block, DEC_BLOCK, &[]);
                     self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
-                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, block);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(block, len.max(1) as u32, None)
+                    } else {
+                        block
+                    };
+                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, pointee);
                     if !rw {
                         self.spv.dec(var_id, DEC_NON_WRITABLE, &[]);
+                        self.ro_storage_bufs.insert(var_id);
                     }
                     let spv_bind = if rw {
                         spirv_binding_for_uav(slot)
                     } else {
                         spirv_binding_for_srv(slot)
                     };
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    let needs_counter =
-                        is_append_consume || (rw && counter_used_bufs.contains(&r.name));
+                    let needs_counter = r.array_len.is_none()
+                        && (is_append_consume || (rw && counter_used_bufs.contains(&r.name)));
                     let counter_var_id = if needs_counter {
                         let u32_ty = self.spv.t_u32;
                         let cnt_rt_arr = self.spv.t_rt_arr(u32_ty, 4);
@@ -2457,6 +2542,7 @@ impl<'a> Compiler<'a> {
                         self.spv.member_dec(cnt_block, 0, DEC_OFFSET, &[0]);
                         let cvar = self.spv.global_var(SC_STORAGE_BUFFER, cnt_block);
                         let cnt_bind = spirv_binding_for_uav_counter(slot);
+                        self.used_bindless_bindings.insert((space, cnt_bind));
                         self.spv.dec(cvar, DEC_DESCRIPTOR_SET, &[space]);
                         self.spv.dec(cvar, DEC_BINDING, &[cnt_bind]);
                         self.interface_vars.insert(cvar);
@@ -2471,17 +2557,32 @@ impl<'a> Compiler<'a> {
                     } else {
                         None
                     };
-                    self.storage_buf_bindings.insert(var_id, (space, spv_bind));
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::StructuredBuf {
-                            var_id,
-                            elem_ty: (**elem).clone(),
-                            stride,
-                            rw,
-                            counter_var_id,
-                        },
-                    );
+                    let info = ResourceBindingInfo::StructuredBuf {
+                        var_id,
+                        elem_ty: (**elem).clone(),
+                        stride,
+                        rw,
+                        counter_var_id,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: block,
+                                sc: SC_STORAGE_BUFFER,
+                                template: info,
+                                dyn_cap: CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap: CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw,
+                            },
+                        );
+                    } else {
+                        self.storage_buf_bindings.insert(var_id, (space, spv_bind));
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: if rw {
                             DxbcBindingKind::StructuredUav
@@ -2510,27 +2611,49 @@ impl<'a> Compiler<'a> {
                     );
                     self.spv.dec(block, DEC_BLOCK, &[]);
                     self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
-                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, block);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(block, len.max(1) as u32, None)
+                    } else {
+                        block
+                    };
+                    let var_id = self.spv.global_var(SC_STORAGE_BUFFER, pointee);
                     if !rw {
                         self.spv.dec(var_id, DEC_NON_WRITABLE, &[]);
+                        self.ro_storage_bufs.insert(var_id);
                     }
                     let spv_bind = if *rw {
                         spirv_binding_for_uav(slot)
                     } else {
                         spirv_binding_for_srv(slot)
                     };
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::ByteAddressBuf {
-                            var_id,
-                            rw: *rw,
-                            space,
-                            spv_bind,
-                        },
-                    );
+                    let info = ResourceBindingInfo::ByteAddressBuf {
+                        var_id,
+                        rw: *rw,
+                        space,
+                        spv_bind,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: block,
+                                sc: SC_STORAGE_BUFFER,
+                                template: info,
+                                dyn_cap: CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap: CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: *rw,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: if *rw {
                             DxbcBindingKind::StructuredUav
@@ -2568,23 +2691,48 @@ impl<'a> Compiler<'a> {
                     let img_ty =
                         self.spv
                             .t_image_ms(sampled_ty, dim, arrayed, ms, 1, IMAGE_FORMAT_UNKNOWN);
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(img_ty, len.max(1) as u32, None)
+                    } else {
+                        img_ty
+                    };
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, pointee);
                     let spv_bind = spirv_binding_for_srv(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::Texture {
-                            var_id,
-                            elem_ty: (**elem).clone(),
-                            dim,
-                            arrayed,
-                            ms,
-                        },
-                    );
+                    let info = ResourceBindingInfo::Texture {
+                        var_id,
+                        elem_ty: (**elem).clone(),
+                        dim,
+                        arrayed,
+                        ms,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: img_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: info,
+                                dyn_cap: CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap: CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: false,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
-                        kind: DxbcBindingKind::TextureSrv,
+                        kind: if r.array_len.is_some() {
+                            DxbcBindingKind::TextureSrvArray
+                        } else {
+                            DxbcBindingKind::TextureSrv
+                        },
                         register: slot,
                         space,
                         spirv_binding: spv_bind,
@@ -2608,21 +2756,42 @@ impl<'a> Compiler<'a> {
                     let sampled_ty = self.scalar_spv(sk);
                     let fmt = rw_image_format(elem);
                     let img_ty = self.spv.t_image(sampled_ty, dim, arrayed, 2, fmt);
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(img_ty, len.max(1) as u32, None)
+                    } else {
+                        img_ty
+                    };
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, pointee);
                     let spv_bind = spirv_binding_for_uav(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::RwTexture {
-                            var_id,
-                            elem_ty: (**elem).clone(),
-                            dim,
-                            arrayed,
-                            coord_comps,
-                        },
-                    );
+                    let info = ResourceBindingInfo::RwTexture {
+                        var_id,
+                        elem_ty: (**elem).clone(),
+                        dim,
+                        arrayed,
+                        coord_comps,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: img_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: info,
+                                dyn_cap: CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap: CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: true,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::StorageImage,
                         register: slot,
@@ -2637,19 +2806,41 @@ impl<'a> Compiler<'a> {
                     let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
                     let st = self.scalar_spv(sk);
                     let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(img_ty, len.max(1) as u32, None)
+                    } else {
+                        img_ty
+                    };
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, pointee);
                     let spv_bind = spirv_binding_for_srv(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::TypedBuf {
-                            var_id,
-                            elem_ty: (**elem).clone(),
-                            rw: false,
-                        },
-                    );
+                    let info = ResourceBindingInfo::TypedBuf {
+                        var_id,
+                        elem_ty: (**elem).clone(),
+                        rw: false,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: img_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: info,
+                                dyn_cap: CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap:
+                                    CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: false,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::TexelBufferSrv,
                         register: slot,
@@ -2669,19 +2860,41 @@ impl<'a> Compiler<'a> {
                     };
                     let st = self.scalar_spv(sk);
                     let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 2, fmt);
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, img_ty);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(img_ty, len.max(1) as u32, None)
+                    } else {
+                        img_ty
+                    };
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, pointee);
                     let spv_bind = spirv_binding_for_uav(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources.insert(
-                        r.name.clone(),
-                        ResourceBindingInfo::TypedBuf {
-                            var_id,
-                            elem_ty: (**elem).clone(),
-                            rw: true,
-                        },
-                    );
+                    let info = ResourceBindingInfo::TypedBuf {
+                        var_id,
+                        elem_ty: (**elem).clone(),
+                        rw: true,
+                    };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: img_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: info,
+                                dyn_cap: CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap:
+                                    CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: true,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::TexelBufferUav,
                         register: slot,
@@ -2693,13 +2906,36 @@ impl<'a> Compiler<'a> {
                 Ty::SamplerState { .. } => {
                     let (slot, space) = alloc_slot(&mut used_s, &r.register);
                     let samp_ty = self.spv.t_sampler();
-                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, samp_ty);
+                    let pointee = if let Some(len) = r.array_len {
+                        self.spv.t_arr(samp_ty, len.max(1) as u32, None)
+                    } else {
+                        samp_ty
+                    };
+                    let var_id = self.spv.global_var(SC_UNIFORM_CONSTANT, pointee);
                     let spv_bind = spirv_binding_for_sampler(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
-                    self.resources
-                        .insert(r.name.clone(), ResourceBindingInfo::Sampler { var_id });
+                    let info = ResourceBindingInfo::Sampler { var_id };
+                    if r.array_len.is_some() {
+                        self.resource_arrays.insert(
+                            r.name.clone(),
+                            ResourceArrayInfo {
+                                arr_var: var_id,
+                                elem_spv: samp_ty,
+                                sc: SC_UNIFORM_CONSTANT,
+                                template: info,
+                                dyn_cap: CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                                non_uniform_cap: CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                                space,
+                                spv_bind,
+                                rw: false,
+                            },
+                        );
+                    } else {
+                        self.resources.insert(r.name.clone(), info);
+                    }
                     self.bindings.push(DxbcSpirvBinding {
                         kind: DxbcBindingKind::Sampler,
                         register: slot,
@@ -2786,6 +3022,7 @@ impl<'a> Compiler<'a> {
 
                     let var_id = self.spv.global_var(SC_UNIFORM, struct_id);
                     let spv_bind = spirv_binding_for_cbv(slot);
+                    self.used_bindless_bindings.insert((space, spv_bind));
                     self.spv.dec(var_id, DEC_DESCRIPTOR_SET, &[space]);
                     self.spv.dec(var_id, DEC_BINDING, &[spv_bind]);
                     self.interface_vars.insert(var_id);
@@ -4181,6 +4418,532 @@ impl<'a> Compiler<'a> {
         self.lookup_resource(name).is_some()
     }
 
+    fn has_resource_or_array(&self, name: &str) -> bool {
+        self.lookup_resource(name).is_some() || self.resource_arrays.contains_key(name)
+    }
+
+    fn emit_load_res(&mut self, spv_ty: u32, var_id: u32) -> u32 {
+        let id = self.spv.alloc();
+        push_inst(&mut self.fn_body, OP_LOAD, &[spv_ty, id, var_id]);
+        if self.non_uniform_ids.contains(&var_id) {
+            self.spv.dec(id, DEC_NON_UNIFORM, &[]);
+            self.non_uniform_ids.insert(id);
+        }
+        id
+    }
+
+    fn emit_sampled_img(&mut self, si_ty: u32, img_id: u32, samp_id: u32) -> u32 {
+        let id = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_SAMPLED_IMAGE,
+            &[si_ty, id, img_id, samp_id],
+        );
+        if self.non_uniform_ids.contains(&img_id) || self.non_uniform_ids.contains(&samp_id) {
+            self.spv.dec(id, DEC_NON_UNIFORM, &[]);
+            self.non_uniform_ids.insert(id);
+        }
+        id
+    }
+
+    fn expr_is_non_uniform(&self, e: &Expr) -> bool {
+        let (inner, nu) = peel_non_uniform(e);
+        nu || matches!(&inner.kind, ExprKind::Ident(n) if self.non_uniform_vars.contains(n))
+    }
+
+    fn alloc_bindless_slot(&mut self, preferred_bind: u32) -> (u32, u32) {
+        let mut space = 0u32;
+        while self
+            .used_bindless_bindings
+            .contains(&(space, preferred_bind))
+        {
+            space = space.saturating_add(1);
+        }
+        self.used_bindless_bindings.insert((space, preferred_bind));
+        (space, preferred_bind)
+    }
+
+    fn with_accessed_var(template: &ResourceBindingInfo, ac_var: u32) -> ResourceBindingInfo {
+        match template.clone() {
+            ResourceBindingInfo::StructuredBuf {
+                elem_ty,
+                stride,
+                rw,
+                counter_var_id,
+                ..
+            } => ResourceBindingInfo::StructuredBuf {
+                var_id: ac_var,
+                elem_ty,
+                stride,
+                rw,
+                counter_var_id,
+            },
+            ResourceBindingInfo::ByteAddressBuf {
+                rw,
+                space,
+                spv_bind,
+                ..
+            } => ResourceBindingInfo::ByteAddressBuf {
+                var_id: ac_var,
+                rw,
+                space,
+                spv_bind,
+            },
+            ResourceBindingInfo::Texture {
+                elem_ty,
+                dim,
+                arrayed,
+                ms,
+                ..
+            } => ResourceBindingInfo::Texture {
+                var_id: ac_var,
+                elem_ty,
+                dim,
+                arrayed,
+                ms,
+            },
+            ResourceBindingInfo::RwTexture {
+                elem_ty,
+                dim,
+                arrayed,
+                coord_comps,
+                ..
+            } => ResourceBindingInfo::RwTexture {
+                var_id: ac_var,
+                elem_ty,
+                dim,
+                arrayed,
+                coord_comps,
+            },
+            ResourceBindingInfo::TypedBuf { elem_ty, rw, .. } => ResourceBindingInfo::TypedBuf {
+                var_id: ac_var,
+                elem_ty,
+                rw,
+            },
+            ResourceBindingInfo::Sampler { .. } => ResourceBindingInfo::Sampler { var_id: ac_var },
+            ResourceBindingInfo::AccelStruct { .. } => {
+                ResourceBindingInfo::AccelStruct { var_id: ac_var }
+            }
+            ResourceBindingInfo::CBuffer {
+                fields,
+                single_value,
+                ..
+            } => ResourceBindingInfo::CBuffer {
+                var_id: ac_var,
+                fields,
+                single_value,
+            },
+        }
+    }
+
+    fn index_resource_array_info(
+        &mut self,
+        arr: &ResourceArrayInfo,
+        idx_expr: &Expr,
+        non_uniform: bool,
+    ) -> Result<ResourceBindingInfo, HlslCompileError> {
+        let iv = self.emit_expr(idx_expr)?;
+        let iu = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+        let is_nu = non_uniform || self.expr_is_non_uniform(idx_expr);
+        self.spv
+            .exts
+            .insert("SPV_EXT_descriptor_indexing".to_owned());
+        if arr.dyn_cap != 0 {
+            self.spv.caps.insert(arr.dyn_cap);
+        }
+        if is_nu {
+            self.spv.caps.insert(CAP_SHADER_NON_UNIFORM);
+            if arr.non_uniform_cap != 0 {
+                self.spv.caps.insert(arr.non_uniform_cap);
+            }
+        }
+        let ptr_ty = self.spv.t_ptr(arr.sc, arr.elem_spv);
+        let ac = self.spv.alloc();
+        push_inst(
+            &mut self.fn_body,
+            OP_ACCESS_CHAIN,
+            &[ptr_ty, ac, arr.arr_var, iu.id],
+        );
+        if is_nu {
+            self.spv.dec(ac, DEC_NON_UNIFORM, &[]);
+            self.non_uniform_ids.insert(ac);
+        }
+        if !arr.rw && arr.sc == SC_STORAGE_BUFFER {
+            self.ro_storage_bufs.insert(ac);
+        }
+        self.storage_buf_bindings
+            .insert(ac, (arr.space, arr.spv_bind));
+        Ok(Self::with_accessed_var(&arr.template, ac))
+    }
+
+    fn ensure_bindless_heap_array(
+        &mut self,
+        ty: &Ty,
+        heap: &'static str,
+        span: Span,
+    ) -> Result<ResourceArrayInfo, HlslCompileError> {
+        if heap == "SamplerDescriptorHeap" && !matches!(ty, Ty::SamplerState { .. }) {
+            return Err(err(
+                self.source_name,
+                span,
+                "X3013",
+                "SamplerDescriptorHeap can only be used as SamplerState or SamplerComparisonState",
+            ));
+        }
+        let key = format!("{heap}:{ty:?}");
+        if let Some(info) = self.bindless_vars.get(&key) {
+            return Ok(info.clone());
+        }
+        self.spv
+            .exts
+            .insert("SPV_EXT_descriptor_indexing".to_owned());
+        self.spv.caps.insert(CAP_RUNTIME_DESCRIPTOR_ARRAY);
+        let info = match ty {
+            Ty::SamplerState { .. } => {
+                let samp_ty = self.spv.t_sampler();
+                let rt_ty = self.spv.t_rt_arr_unstrided(samp_ty);
+                let arr_var = self.spv.global_var(SC_UNIFORM_CONSTANT, rt_ty);
+                let (space, spv_bind) =
+                    self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_SAMPLER_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::BindlessSamplerArray,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 0,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: samp_ty,
+                    sc: SC_UNIFORM_CONSTANT,
+                    template: ResourceBindingInfo::Sampler { var_id: arr_var },
+                    dyn_cap: CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: false,
+                }
+            }
+            Ty::Texture1D(elem)
+            | Ty::Texture1DArray(elem)
+            | Ty::Texture2D(elem)
+            | Ty::Texture2DArray(elem)
+            | Ty::Texture3D(elem)
+            | Ty::TextureCube(elem)
+            | Ty::TextureCubeArray(elem)
+            | Ty::Texture2DMS(elem)
+            | Ty::Texture2DMSArray(elem) => {
+                let (dim, arrayed, ms) = match ty {
+                    Ty::Texture1D(_) => (DIM_1D, 0u32, 0u32),
+                    Ty::Texture1DArray(_) => (DIM_1D, 1, 0),
+                    Ty::Texture2D(_) => (DIM_2D, 0, 0),
+                    Ty::Texture2DArray(_) => (DIM_2D, 1, 0),
+                    Ty::Texture3D(_) => (DIM_3D, 0, 0),
+                    Ty::TextureCube(_) => (DIM_CUBE, 0, 0),
+                    Ty::TextureCubeArray(_) => (DIM_CUBE, 1, 0),
+                    Ty::Texture2DMS(_) => (DIM_2D, 0, 1),
+                    _ => (DIM_2D, 1, 1),
+                };
+                let sampled_ty = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
+                let img_ty =
+                    self.spv
+                        .t_image_ms(sampled_ty, dim, arrayed, ms, 1, IMAGE_FORMAT_UNKNOWN);
+                let rt_ty = self.spv.t_rt_arr_unstrided(img_ty);
+                let arr_var = self.spv.global_var(SC_UNIFORM_CONSTANT, rt_ty);
+                let (space, spv_bind) = self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_TEX_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::BindlessTextureArray,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 0,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: img_ty,
+                    sc: SC_UNIFORM_CONSTANT,
+                    template: ResourceBindingInfo::Texture {
+                        var_id: arr_var,
+                        elem_ty: (**elem).clone(),
+                        dim,
+                        arrayed,
+                        ms,
+                    },
+                    dyn_cap: CAP_SAMPLED_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: false,
+                }
+            }
+            Ty::RwTexture1D(elem)
+            | Ty::RwTexture1DArray(elem)
+            | Ty::RwTexture2D(elem)
+            | Ty::RwTexture2DArray(elem)
+            | Ty::RwTexture3D(elem) => {
+                let (dim, arrayed, coord_comps) = match ty {
+                    Ty::RwTexture1D(_) => (DIM_1D, 0u32, 1u8),
+                    Ty::RwTexture1DArray(_) => (DIM_1D, 1, 2),
+                    Ty::RwTexture2D(_) => (DIM_2D, 0, 2),
+                    Ty::RwTexture2DArray(_) => (DIM_2D, 1, 3),
+                    _ => (DIM_3D, 0, 3),
+                };
+                let sampled_ty = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
+                let fmt = rw_image_format(elem);
+                let img_ty = self.spv.t_image(sampled_ty, dim, arrayed, 2, fmt);
+                let rt_ty = self.spv.t_rt_arr_unstrided(img_ty);
+                let arr_var = self.spv.global_var(SC_UNIFORM_CONSTANT, rt_ty);
+                let (space, spv_bind) =
+                    self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::StorageImage,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 0,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: img_ty,
+                    sc: SC_UNIFORM_CONSTANT,
+                    template: ResourceBindingInfo::RwTexture {
+                        var_id: arr_var,
+                        elem_ty: (**elem).clone(),
+                        dim,
+                        arrayed,
+                        coord_comps,
+                    },
+                    dyn_cap: CAP_STORAGE_IMAGE_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_STORAGE_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: true,
+                }
+            }
+            Ty::StructuredBuffer(elem) | Ty::RwStructuredBuffer(elem) => {
+                let rw = matches!(ty, Ty::RwStructuredBuffer(_));
+                let elem_spv = self.spv_type(elem, true)?;
+                let (stride, elem_align) = self.std430_size_align(elem);
+                let stride = align_up(stride.max(4), elem_align.max(4));
+                let inner_rt = self.spv.t_rt_arr(elem_spv, stride);
+                let block = self.spv.alloc();
+                push_inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[block, inner_rt],
+                );
+                self.spv.dec(block, DEC_BLOCK, &[]);
+                self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
+                let rt_ty = self.spv.t_rt_arr_unstrided(block);
+                let arr_var = self.spv.global_var(SC_STORAGE_BUFFER, rt_ty);
+                if !rw {
+                    self.spv.dec(arr_var, DEC_NON_WRITABLE, &[]);
+                    self.ro_storage_bufs.insert(arr_var);
+                }
+                let (space, spv_bind) = self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_BUF_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::BindlessStorageBufferArray,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: stride,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: block,
+                    sc: SC_STORAGE_BUFFER,
+                    template: ResourceBindingInfo::StructuredBuf {
+                        var_id: arr_var,
+                        elem_ty: (**elem).clone(),
+                        stride,
+                        rw,
+                        counter_var_id: None,
+                    },
+                    dyn_cap: CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw,
+                }
+            }
+            Ty::ByteAddressBuffer { rw } => {
+                let u32_ty = self.spv.t_u32;
+                let inner_rt = self.spv.t_rt_arr(u32_ty, 4);
+                let block = self.spv.alloc();
+                push_inst(
+                    &mut self.spv.types_globals,
+                    OP_TYPE_STRUCT,
+                    &[block, inner_rt],
+                );
+                self.spv.dec(block, DEC_BLOCK, &[]);
+                self.spv.member_dec(block, 0, DEC_OFFSET, &[0]);
+                let rt_ty = self.spv.t_rt_arr_unstrided(block);
+                let arr_var = self.spv.global_var(SC_STORAGE_BUFFER, rt_ty);
+                if !rw {
+                    self.spv.dec(arr_var, DEC_NON_WRITABLE, &[]);
+                    self.ro_storage_bufs.insert(arr_var);
+                }
+                let (space, spv_bind) = self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_BUF_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::BindlessStorageBufferArray,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 4,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: block,
+                    sc: SC_STORAGE_BUFFER,
+                    template: ResourceBindingInfo::ByteAddressBuf {
+                        var_id: arr_var,
+                        rw: *rw,
+                        space,
+                        spv_bind,
+                    },
+                    dyn_cap: CAP_STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: *rw,
+                }
+            }
+            Ty::Buffer(elem) => {
+                self.spv.caps.insert(CAP_SAMPLED_BUFFER);
+                let st = self.scalar_spv(elem.scalar_kind().unwrap_or(ScalarTy::Float));
+                let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
+                let rt_ty = self.spv.t_rt_arr_unstrided(img_ty);
+                let arr_var = self.spv.global_var(SC_UNIFORM_CONSTANT, rt_ty);
+                let (space, spv_bind) = self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_TEX_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::BindlessTextureArray,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 0,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: img_ty,
+                    sc: SC_UNIFORM_CONSTANT,
+                    template: ResourceBindingInfo::TypedBuf {
+                        var_id: arr_var,
+                        elem_ty: (**elem).clone(),
+                        rw: false,
+                    },
+                    dyn_cap: CAP_UNIFORM_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_UNIFORM_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: false,
+                }
+            }
+            Ty::RwBuffer(elem) => {
+                self.spv.caps.insert(CAP_IMAGE_BUFFER);
+                let sk = elem.scalar_kind().unwrap_or(ScalarTy::Float);
+                let fmt = match sk {
+                    ScalarTy::Uint => IMAGE_FORMAT_RGBA32UI,
+                    ScalarTy::Int => IMAGE_FORMAT_RGBA32I,
+                    _ => IMAGE_FORMAT_RGBA32F,
+                };
+                let st = self.scalar_spv(sk);
+                let img_ty = self.spv.t_image(st, DIM_BUFFER, 0, 2, fmt);
+                let rt_ty = self.spv.t_rt_arr_unstrided(img_ty);
+                let arr_var = self.spv.global_var(SC_UNIFORM_CONSTANT, rt_ty);
+                let (space, spv_bind) =
+                    self.alloc_bindless_slot(SPIRV_BINDING_BINDLESS_STORAGE_IMG_ARRAY);
+                self.spv.dec(arr_var, DEC_DESCRIPTOR_SET, &[space]);
+                self.spv.dec(arr_var, DEC_BINDING, &[spv_bind]);
+                self.interface_vars.insert(arr_var);
+                self.bindings.push(DxbcSpirvBinding {
+                    kind: DxbcBindingKind::StorageImage,
+                    register: 0,
+                    space,
+                    spirv_binding: spv_bind,
+                    vec4_count_or_stride: 0,
+                });
+                ResourceArrayInfo {
+                    arr_var,
+                    elem_spv: img_ty,
+                    sc: SC_UNIFORM_CONSTANT,
+                    template: ResourceBindingInfo::TypedBuf {
+                        var_id: arr_var,
+                        elem_ty: (**elem).clone(),
+                        rw: true,
+                    },
+                    dyn_cap: CAP_STORAGE_TEXEL_BUFFER_ARRAY_DYNAMIC_INDEXING,
+                    non_uniform_cap: CAP_STORAGE_TEXEL_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
+                    space,
+                    spv_bind,
+                    rw: true,
+                }
+            }
+            _ => {
+                return Err(err(
+                    self.source_name,
+                    span,
+                    "X3500",
+                    format!(
+                        "unsupported bindless descriptor heap type `{ty:?}` in DX12U HLSL stage"
+                    ),
+                ));
+            }
+        };
+        self.bindless_vars.insert(key, info.clone());
+        Ok(info)
+    }
+
+    fn resolve_resource_expr(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Option<ResourceBindingInfo>, HlslCompileError> {
+        let (inner, outer_nu) = peel_non_uniform(expr);
+        if let Some((ty, heap, idx_expr, nu)) = peel_typed_descriptor_heap(expr) {
+            let arr = self.ensure_bindless_heap_array(ty, heap, expr.span)?;
+            return self
+                .index_resource_array_info(&arr, idx_expr, outer_nu || nu)
+                .map(Some);
+        }
+        match &inner.kind {
+            ExprKind::Ident(name) => Ok(self.lookup_resource(name)),
+            ExprKind::Index(base, idx_expr) => {
+                let (base_inner, base_nu) = peel_non_uniform(base);
+                if let ExprKind::Ident(rname) = &base_inner.kind {
+                    if let Some(arr) = self.resource_arrays.get(rname).cloned() {
+                        let (idx_inner, idx_nu) = peel_non_uniform(idx_expr);
+                        return self
+                            .index_resource_array_info(
+                                &arr,
+                                idx_inner,
+                                outer_nu || base_nu || idx_nu,
+                            )
+                            .map(Some);
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn coerce_scalar(&mut self, v: Val, target: ScalarTy) -> Result<Val, HlslCompileError> {
         let Some((src, n)) = vec_elem_ty(&v.ty) else {
             return Ok(v);
@@ -4704,11 +5467,50 @@ impl<'a> Compiler<'a> {
             )),
             Stmt::Block(list) => {
                 self.scopes.push(BTreeMap::new());
+                self.res_alias_scopes.push(BTreeMap::new());
                 self.emit_stmt_list(list)?;
+                self.res_alias_scopes.pop();
                 self.scopes.pop();
                 Ok(())
             }
             Stmt::VarDecl { ty, items } => {
+                if ty.is_handle_resource() {
+                    for item in items {
+                        let Some(ref init) = item.init else {
+                            return Err(err(
+                                self.source_name,
+                                item.span,
+                                "X3000",
+                                format!(
+                                    "local resource handle `{}` requires an initializer",
+                                    item.name
+                                ),
+                            ));
+                        };
+                        let res_info = if let Some((heap, idx_expr, nu)) =
+                            peel_descriptor_heap_index(init)
+                        {
+                            let arr = self.ensure_bindless_heap_array(ty, heap, init.span)?;
+                            self.index_resource_array_info(&arr, idx_expr, nu)?
+                        } else if let Some(resolved) = self.resolve_resource_expr(init)? {
+                            resolved
+                        } else {
+                            return Err(err(
+                                self.source_name,
+                                init.span,
+                                "X3000",
+                                format!(
+                                    "cannot initialize local resource handle `{}` from this expression",
+                                    item.name
+                                ),
+                            ));
+                        };
+                        if let Some(top_res) = self.res_alias_scopes.last_mut() {
+                            top_res.insert(item.name.clone(), res_info);
+                        }
+                    }
+                    return Ok(());
+                }
                 for item in items {
                     let mut full_ty = ty.clone();
                     for &d in item.inner_dims.iter().rev() {
@@ -4719,6 +5521,9 @@ impl<'a> Compiler<'a> {
                     }
                     let ptr_id = self.alloc_local_var(&full_ty)?;
                     if let Some(ref init) = item.init {
+                        if peel_non_uniform(init).1 {
+                            self.non_uniform_vars.insert(item.name.clone());
+                        }
                         let v = self.emit_init_expr(&full_ty, init)?;
                         push_inst(&mut self.fn_body, OP_STORE, &[ptr_id, v.id]);
                     }
@@ -5141,27 +5946,36 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn resolve_sampler_var(&self, expr: &Expr, method: &str) -> Result<u32, HlslCompileError> {
-        let samp_name = match &expr.kind {
-            ExprKind::Ident(n) => n.as_str(),
-            _ => {
-                return Err(err(
-                    self.source_name,
-                    expr.span,
-                    "X3013",
-                    format!("{method} expects SamplerState identifier"),
-                ))
+    fn resolve_sampler_var(&mut self, expr: &Expr, method: &str) -> Result<u32, HlslCompileError> {
+        let is_cmp = matches!(
+            method,
+            "SampleCmp"
+                | "SampleCmpLevelZero"
+                | "GatherCmp"
+                | "GatherCmpRed"
+                | "GatherCmpGreen"
+                | "GatherCmpBlue"
+                | "GatherCmpAlpha"
+        );
+        if let Some((heap, idx_expr, nu)) = peel_descriptor_heap_index(expr) {
+            let sty = Ty::SamplerState { comparison: is_cmp };
+            let arr = self.ensure_bindless_heap_array(&sty, heap, expr.span)?;
+            match self.index_resource_array_info(&arr, idx_expr, nu)? {
+                ResourceBindingInfo::Sampler { var_id: sv } => return Ok(sv),
+                _ => unreachable!(),
             }
-        };
-        match self.lookup_resource(samp_name) {
-            Some(ResourceBindingInfo::Sampler { var_id: sv }) => Ok(sv),
-            _ => Err(err(
-                self.source_name,
-                expr.span,
-                "X3013",
-                format!("`{samp_name}` is not a SamplerState"),
-            )),
         }
+        if let Some(ResourceBindingInfo::Sampler { var_id: sv }) =
+            self.resolve_resource_expr(expr)?
+        {
+            return Ok(sv);
+        }
+        Err(err(
+            self.source_name,
+            expr.span,
+            "X3013",
+            format!("{method} expects SamplerState, SamplerDescriptorHeap[...], or sampler array element"),
+        ))
     }
 
     fn emit_init_expr(&mut self, target_ty: &Ty, e: &Expr) -> Result<Val, HlslCompileError> {
@@ -5744,15 +6558,15 @@ impl<'a> Compiler<'a> {
                 ))
             }
             ExprKind::Index(base, idx_expr) => {
-                if let ExprKind::Ident(rname) = &base.kind {
-                    match self.lookup_resource(rname) {
-                        Some(ResourceBindingInfo::RwTexture {
+                if let Some(res) = self.resolve_resource_expr(base)? {
+                    match res {
+                        ResourceBindingInfo::RwTexture {
                             var_id,
                             elem_ty,
                             dim,
                             arrayed,
                             coord_comps,
-                        }) => {
+                        } => {
                             let cv = self.emit_expr(idx_expr)?;
                             let coord_ty = if coord_comps == 1 {
                                 Ty::Scalar(ScalarTy::Int)
@@ -5769,11 +6583,11 @@ impl<'a> Compiler<'a> {
                                 mask: None,
                             });
                         }
-                        Some(ResourceBindingInfo::TypedBuf {
+                        ResourceBindingInfo::TypedBuf {
                             var_id,
                             elem_ty,
                             rw: true,
-                        }) => {
+                        } => {
                             let cv = self.emit_expr(idx_expr)?;
                             let ci =
                                 self.coerce_val(cv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
@@ -5786,32 +6600,42 @@ impl<'a> Compiler<'a> {
                                 mask: None,
                             });
                         }
+                        ResourceBindingInfo::StructuredBuf {
+                            var_id,
+                            elem_ty,
+                            rw,
+                            ..
+                        } => {
+                            let idx_v = self.emit_expr(idx_expr)?;
+                            let idx_u =
+                                self.coerce_val(idx_v, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
+                            let zero = self.spv.const_u32(0);
+                            let et = self.spv_type(&elem_ty, true)?;
+                            let ptr_ty = self.spv.t_ptr(SC_STORAGE_BUFFER, et);
+                            let ac = self.spv.alloc();
+                            push_inst(
+                                &mut self.fn_body,
+                                OP_ACCESS_CHAIN,
+                                &[ptr_ty, ac, var_id, zero, idx_u.id],
+                            );
+                            if self.non_uniform_ids.contains(&var_id) {
+                                self.spv.dec(ac, DEC_NON_UNIFORM, &[]);
+                                self.non_uniform_ids.insert(ac);
+                            }
+                            if !rw {
+                                self.ro_storage_bufs.insert(ac);
+                            }
+                            return Ok(LValue::Ptr {
+                                id: ac,
+                                ty: elem_ty,
+                                sc: SC_STORAGE_BUFFER,
+                            });
+                        }
                         _ => {}
                     }
                 }
                 let idx_v = self.emit_expr(idx_expr)?;
                 let idx_u = self.coerce_val(idx_v, &Ty::Scalar(ScalarTy::Uint), idx_expr.span)?;
-                if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(ResourceBindingInfo::StructuredBuf {
-                        var_id, elem_ty, ..
-                    }) = self.lookup_resource(rname)
-                    {
-                        let zero = self.spv.const_u32(0);
-                        let et = self.spv_type(&elem_ty, true)?;
-                        let ptr_ty = self.spv.t_ptr(SC_STORAGE_BUFFER, et);
-                        let ac = self.spv.alloc();
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_ACCESS_CHAIN,
-                            &[ptr_ty, ac, var_id, zero, idx_u.id],
-                        );
-                        return Ok(LValue::Ptr {
-                            id: ac,
-                            ty: elem_ty,
-                            sc: SC_STORAGE_BUFFER,
-                        });
-                    }
-                }
                 let base_lv = self.emit_lvalue(base)?;
                 match base_lv {
                     LValue::MeshOutArray { is_prim } => Ok(LValue::MeshOutElem {
@@ -6275,8 +7099,7 @@ impl<'a> Compiler<'a> {
                 let img_spv = self
                     .spv
                     .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
-                let img_val = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
+                let img_val = self.emit_load_res(img_spv, *img_var);
                 let out = self.spv.alloc();
                 push_inst(
                     &mut self.fn_body,
@@ -6724,6 +7547,14 @@ impl<'a> Compiler<'a> {
     fn store_lvalue(&mut self, lv: &LValue, val: Val, span: Span) -> Result<(), HlslCompileError> {
         match lv {
             LValue::Ptr { id, ty, sc } => {
+                if *sc == SC_STORAGE_BUFFER && self.ro_storage_bufs.contains(id) {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3020",
+                        "cannot store to read-only StructuredBuffer or ByteAddressBuffer",
+                    ));
+                }
                 let layout = StructLayout::for_sc(*sc);
                 let coerced = self.coerce_val(val, ty, span)?;
                 let store_id = if layout != StructLayout::None
@@ -6893,8 +7724,7 @@ impl<'a> Compiler<'a> {
                 let img_spv = self
                     .spv
                     .t_image(st, *dim, *arrayed, 2, rw_image_format(elem_ty));
-                let img_val = self.spv.alloc();
-                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_val, *img_var]);
+                let img_val = self.emit_load_res(img_spv, *img_var);
                 let write_id = if let Some(comps) = mask {
                     let cur = self.spv.alloc();
                     push_inst(
@@ -7225,20 +8055,19 @@ impl<'a> Compiler<'a> {
                 }
             }
             ExprKind::Index(base, idx_expr) => {
-                if let ExprKind::Ident(rname) = &base.kind {
-                    if let Some(ResourceBindingInfo::TypedBuf {
+                if let Some(res) = self.resolve_resource_expr(base)? {
+                    if let ResourceBindingInfo::TypedBuf {
                         var_id,
                         elem_ty,
                         rw: false,
-                    }) = self.lookup_resource(rname)
+                    } = res
                     {
                         let iv = self.emit_expr(idx_expr)?;
                         let ci = self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), idx_expr.span)?;
                         let sk = elem_ty.scalar_kind().unwrap_or(ScalarTy::Float);
                         let st = self.scalar_spv(sk);
                         let img_spv = self.spv.t_image(st, DIM_BUFFER, 0, 1, IMAGE_FORMAT_UNKNOWN);
-                        let img_v = self.spv.alloc();
-                        push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                        let img_v = self.emit_load_res(img_spv, var_id);
                         let v4_ty = Ty::Vec(sk, 4);
                         let v4_spv = self.spv_type(&v4_ty, false)?;
                         let out = self.spv.alloc();
@@ -7249,7 +8078,11 @@ impl<'a> Compiler<'a> {
                         );
                         return self.coerce_val(Val { id: out, ty: v4_ty }, &elem_ty, e.span);
                     }
-                    if self.has_resource(rname) {
+                    let lv = self.emit_lvalue(e)?;
+                    return self.load_lvalue(&lv);
+                }
+                if let ExprKind::Ident(rname) = &base.kind {
+                    if self.has_resource_or_array(rname) {
                         let lv = self.emit_lvalue(e)?;
                         return self.load_lvalue(&lv);
                     }
@@ -8055,24 +8888,16 @@ impl<'a> Compiler<'a> {
                         "TraceRay expects 8 arguments (tlas, flags, mask, sbtOffset, sbtStride, missIndex, ray, payload)",
                     ));
                 }
-                let tlas_var = if let ExprKind::Ident(tn) = &args[0].kind {
-                    match self.lookup_resource(tn) {
-                        Some(ResourceBindingInfo::AccelStruct { var_id }) => var_id,
-                        _ => {
-                            return Err(err(
-                                self.source_name,
-                                args[0].span,
-                                "X3013",
-                                "TraceRay arg 0 must be a RaytracingAccelerationStructure",
-                            ))
-                        }
-                    }
+                let tlas_var = if let Some(ResourceBindingInfo::AccelStruct { var_id }) =
+                    self.resolve_resource_expr(&args[0])?
+                {
+                    var_id
                 } else {
                     return Err(err(
                         self.source_name,
                         args[0].span,
                         "X3013",
-                        "TraceRay arg 0 must be a RaytracingAccelerationStructure identifier",
+                        "TraceRay arg 0 must be a RaytracingAccelerationStructure",
                     ));
                 };
                 let accel_ty = self.spv.t_accel();
@@ -10299,6 +11124,21 @@ impl<'a> Compiler<'a> {
                     Ok(Val { id, ty: ft })
                 }
             }
+            "NonUniformResourceIndex" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        self.source_name,
+                        span,
+                        "X3013",
+                        "`NonUniformResourceIndex` expects 1 argument",
+                    ));
+                }
+                let v = self.emit_expr(&args[0])?;
+                match v.ty {
+                    Ty::Scalar(ScalarTy::Int | ScalarTy::Uint) => Ok(v),
+                    _ => self.coerce_val(v, &Ty::Scalar(ScalarTy::Uint), args[0].span),
+                }
+            }
             "f32tof16" => {
                 if args.len() != 1 {
                     return Err(err(
@@ -11299,79 +12139,69 @@ impl<'a> Compiler<'a> {
             id: 0,
             ty: Ty::Scalar(ScalarTy::Void),
         };
-        if let ExprKind::Ident(rname) = &recv.kind {
-            if let Some(ResourceBindingInfo::ByteAddressBuf { var_id, rw, .. }) =
-                self.lookup_resource(rname)
-            {
-                let c4 = self.spv.const_u32(4);
-                return match method {
-                    "Load" => {
-                        if args.len() != 1 {
-                            return Err(err(
-                                self.source_name,
-                                span,
-                                "X3013",
-                                "ByteAddressBuffer.Load<T> expects 1 argument (byteOffset)",
-                            ));
-                        }
-                        let bo = self.emit_expr(&args[0])?;
-                        let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
-                        let base_word_idx = self.spv.alloc();
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_U_DIV,
-                            &[self.spv.t_u32, base_word_idx, bou.id, c4],
-                        );
-                        let id =
-                            self.load_from_raw_typed(var_id, base_word_idx, 0, ty_arg, span)?;
-                        Ok(Val {
-                            id,
-                            ty: ty_arg.clone(),
-                        })
-                    }
-                    "Store" if rw => {
-                        if args.len() != 2 {
-                            return Err(err(
-                                self.source_name,
-                                span,
-                                "X3013",
-                                "RWByteAddressBuffer.Store<T> expects 2 arguments (byteOffset, value)",
-                            ));
-                        }
-                        let bo = self.emit_expr(&args[0])?;
-                        let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
-                        let val = self.emit_expr(&args[1])?;
-                        let coerced = self.coerce_val(val, ty_arg, args[1].span)?;
-                        let base_word_idx = self.spv.alloc();
-                        push_inst(
-                            &mut self.fn_body,
-                            OP_U_DIV,
-                            &[self.spv.t_u32, base_word_idx, bou.id, c4],
-                        );
-                        self.store_to_raw_typed(
-                            var_id,
-                            base_word_idx,
-                            0,
-                            coerced.id,
-                            ty_arg,
+        if let Some(ResourceBindingInfo::ByteAddressBuf { var_id, rw, .. }) =
+            self.resolve_resource_expr(recv)?
+        {
+            let c4 = self.spv.const_u32(4);
+            return match method {
+                "Load" => {
+                    if args.len() != 1 {
+                        return Err(err(
+                            self.source_name,
                             span,
-                        )?;
-                        Ok(void_val)
+                            "X3013",
+                            "ByteAddressBuffer.Load<T> expects 1 argument (byteOffset)",
+                        ));
                     }
-                    "Store" => Err(err(
-                        self.source_name,
-                        span,
-                        "X3020",
-                        "cannot call Store<T> on read-only ByteAddressBuffer",
-                    )),
-                    _ => Err(err(
-                        self.source_name,
-                        span,
-                        "X3020",
-                        format!("unsupported templated ByteAddressBuffer method `{method}<T>`"),
-                    )),
-                };
-            }
+                    let bo = self.emit_expr(&args[0])?;
+                    let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                    let base_word_idx = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_U_DIV,
+                        &[self.spv.t_u32, base_word_idx, bou.id, c4],
+                    );
+                    let id = self.load_from_raw_typed(var_id, base_word_idx, 0, ty_arg, span)?;
+                    Ok(Val {
+                        id,
+                        ty: ty_arg.clone(),
+                    })
+                }
+                "Store" if rw => {
+                    if args.len() != 2 {
+                        return Err(err(
+                            self.source_name,
+                            span,
+                            "X3013",
+                            "RWByteAddressBuffer.Store<T> expects 2 arguments (byteOffset, value)",
+                        ));
+                    }
+                    let bo = self.emit_expr(&args[0])?;
+                    let bou = self.coerce_val(bo, &Ty::Scalar(ScalarTy::Uint), args[0].span)?;
+                    let val = self.emit_expr(&args[1])?;
+                    let coerced = self.coerce_val(val, ty_arg, args[1].span)?;
+                    let base_word_idx = self.spv.alloc();
+                    push_inst(
+                        &mut self.fn_body,
+                        OP_U_DIV,
+                        &[self.spv.t_u32, base_word_idx, bou.id, c4],
+                    );
+                    self.store_to_raw_typed(var_id, base_word_idx, 0, coerced.id, ty_arg, span)?;
+                    Ok(void_val)
+                }
+                "Store" => Err(err(
+                    self.source_name,
+                    span,
+                    "X3020",
+                    "cannot call Store<T> on read-only ByteAddressBuffer",
+                )),
+                _ => Err(err(
+                    self.source_name,
+                    span,
+                    "X3020",
+                    format!("unsupported templated ByteAddressBuffer method `{method}<T>`"),
+                )),
+            };
         }
         Err(err(
             self.source_name,
@@ -11392,8 +12222,12 @@ impl<'a> Compiler<'a> {
             id: 0,
             ty: Ty::Scalar(ScalarTy::Void),
         };
-        if let ExprKind::Ident(rname) = &recv.kind {
-            if let Some(res) = self.lookup_resource(rname) {
+        if let Some(res) = self.resolve_resource_expr(recv)? {
+            let rname = match &recv.kind {
+                ExprKind::Ident(n) => n.as_str(),
+                _ => "<descriptor>",
+            };
+            {
                 match res {
                     ResourceBindingInfo::StructuredBuf {
                         var_id,
@@ -11654,18 +12488,11 @@ impl<'a> Compiler<'a> {
                                 let samp_var = self.resolve_sampler_var(&args[0], method)?;
                                 let uv = self.emit_expr(&args[1])?;
                                 let uvc = self.coerce_val(uv, &samp_coord_ty, args[1].span)?;
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let samp_ty = self.spv.t_sampler();
-                                let samp_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[samp_ty, samp_v, samp_var]);
+                                let samp_v = self.emit_load_res(samp_ty, samp_var);
                                 let si_ty = self.spv.t_sampled_img(img_spv);
-                                let si_v = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_SAMPLED_IMAGE,
-                                    &[si_ty, si_v, img_v, samp_v],
-                                );
+                                let si_v = self.emit_sampled_img(si_ty, img_v, samp_v);
                                 let (grad_comps, off_comps) = tex_grad_offset_comps(dim);
                                 let is_frag = self.stage == ShaderStage::Fragment;
 
@@ -12061,18 +12888,11 @@ impl<'a> Compiler<'a> {
                                 let lod_coord_ty = make_vec_ty(ScalarTy::Float, grad_comps);
                                 let uv = self.emit_expr(&args[1])?;
                                 let uvc = self.coerce_val(uv, &lod_coord_ty, args[1].span)?;
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let samp_ty = self.spv.t_sampler();
-                                let samp_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[samp_ty, samp_v, samp_var]);
+                                let samp_v = self.emit_load_res(samp_ty, samp_var);
                                 let si_ty = self.spv.t_sampled_img(img_spv);
-                                let si_v = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_SAMPLED_IMAGE,
-                                    &[si_ty, si_v, img_v, samp_v],
-                                );
+                                let si_v = self.emit_sampled_img(si_ty, img_v, samp_v);
                                 let v2f_spv = self.spv.t_vec(self.spv.t_f32, 2);
                                 let q = self.spv.alloc();
                                 push_inst(
@@ -12222,18 +13042,11 @@ impl<'a> Compiler<'a> {
                                 } else {
                                     (0u32, None)
                                 };
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let samp_ty = self.spv.t_sampler();
-                                let samp_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[samp_ty, samp_v, samp_var]);
+                                let samp_v = self.emit_load_res(samp_ty, samp_var);
                                 let si_ty = self.spv.t_sampled_img(img_spv);
-                                let si_v = self.spv.alloc();
-                                push_inst(
-                                    &mut self.fn_body,
-                                    OP_SAMPLED_IMAGE,
-                                    &[si_ty, si_v, img_v, samp_v],
-                                );
+                                let si_v = self.emit_sampled_img(si_ty, img_v, samp_v);
                                 let (ret_ty, ret_spv) = if is_cmp {
                                     let t = Ty::Vec(ScalarTy::Float, 4);
                                     let s = self.spv_type(&t, false)?;
@@ -12311,8 +13124,7 @@ impl<'a> Compiler<'a> {
                                 });
                             }
                             "Load" => {
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let out = self.spv.alloc();
                                 if ms == 1 {
                                     if args.len() < 2 || args.len() > 3 {
@@ -12396,8 +13208,7 @@ impl<'a> Compiler<'a> {
                             }
                             "GetDimensions" => {
                                 self.spv.caps.insert(CAP_IMAGE_QUERY);
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let sz_comps = tex_size_comps(dim, arrayed);
                                 let sc = sz_comps as usize;
                                 let sz_ty = if sz_comps == 1 {
@@ -12543,8 +13354,7 @@ impl<'a> Compiler<'a> {
                                     ));
                                 }
                                 self.spv.caps.insert(CAP_IMAGE_QUERY);
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let sample_count_u = self.spv.alloc();
                                 push_inst(
                                     &mut self.fn_body,
@@ -12587,8 +13397,7 @@ impl<'a> Compiler<'a> {
                             let img_spv =
                                 self.spv
                                     .t_image(st, dim, arrayed, 2, rw_image_format(&elem_ty));
-                            let img_v = self.spv.alloc();
-                            push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                            let img_v = self.emit_load_res(img_spv, var_id);
                             let coord_ty = make_vec_ty(ScalarTy::Int, coord_comps);
                             let cv = self.emit_expr(&args[0])?;
                             let ci = self.coerce_val(cv, &coord_ty, args[0].span)?;
@@ -12607,8 +13416,7 @@ impl<'a> Compiler<'a> {
                             let img_spv =
                                 self.spv
                                     .t_image(st, dim, arrayed, 2, rw_image_format(&elem_ty));
-                            let img_v = self.spv.alloc();
-                            push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                            let img_v = self.emit_load_res(img_spv, var_id);
                             let sz_ty = if coord_comps == 1 {
                                 self.spv.t_u32
                             } else {
@@ -12680,8 +13488,7 @@ impl<'a> Compiler<'a> {
                                 let iv = self.emit_expr(&args[0])?;
                                 let ci =
                                     self.coerce_val(iv, &Ty::Scalar(ScalarTy::Int), args[0].span)?;
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let out = self.spv.alloc();
                                 let opc = if rw { OP_IMAGE_READ } else { OP_IMAGE_FETCH };
                                 push_inst(&mut self.fn_body, opc, &[v4_spv, out, img_v, ci.id]);
@@ -12697,8 +13504,7 @@ impl<'a> Compiler<'a> {
                                     ));
                                 }
                                 self.spv.caps.insert(CAP_IMAGE_QUERY);
-                                let img_v = self.spv.alloc();
-                                push_inst(&mut self.fn_body, OP_LOAD, &[img_spv, img_v, var_id]);
+                                let img_v = self.emit_load_res(img_spv, var_id);
                                 let sz = self.spv.alloc();
                                 push_inst(
                                     &mut self.fn_body,
@@ -12754,6 +13560,39 @@ impl<'a> Compiler<'a> {
                             out
                         };
                         match method {
+                            "GetDimensions" => {
+                                if args.is_empty() {
+                                    return Err(err(
+                                        self.source_name,
+                                        span,
+                                        "X3013",
+                                        "ByteAddressBuffer.GetDimensions expects 1 output argument (dim)",
+                                    ));
+                                }
+                                let arr_len = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_ARRAY_LENGTH,
+                                    &[self.spv.t_u32, arr_len, var_id, 0],
+                                );
+                                let c2 = self.spv.const_u32(2);
+                                let byte_len = self.spv.alloc();
+                                push_inst(
+                                    &mut self.fn_body,
+                                    OP_SHIFT_LEFT_LOGICAL,
+                                    &[self.spv.t_u32, byte_len, arr_len, c2],
+                                );
+                                let dst_lv = self.emit_lvalue(&args[0])?;
+                                self.store_lvalue(
+                                    &dst_lv,
+                                    Val {
+                                        id: byte_len,
+                                        ty: Ty::Scalar(ScalarTy::Uint),
+                                    },
+                                    args[0].span,
+                                )?;
+                                return Ok(void_val);
+                            }
                             "Load" | "Load2" | "Load3" | "Load4" => {
                                 let n = match method {
                                     "Load" => 1u8,

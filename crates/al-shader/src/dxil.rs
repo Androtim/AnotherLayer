@@ -8077,6 +8077,9 @@ impl<'a> DxilSpirvCtx<'a> {
                     OP_VARIABLE,
                     &[ptr_ty, var_id, sc],
                 );
+                if sc == SC_TASK_PAYLOAD_WORKGROUP_EXT {
+                    self.rt_var_roots.insert(var_id, var_id);
+                }
                 self.val_map.insert(
                     vid,
                     DxilLoweredVal::Ptr {
@@ -8483,6 +8486,7 @@ impl<'a> DxilSpirvCtx<'a> {
                     &[ptr_ty, var_id, SC_TASK_PAYLOAD_WORKGROUP_EXT],
                 );
                 self.mesh_payload_var = Some((var_id, pointee_spv));
+                self.rt_var_roots.insert(var_id, var_id);
                 iface_vars.push(var_id);
             }
         }
@@ -8519,21 +8523,26 @@ impl<'a> DxilSpirvCtx<'a> {
                         self.out_pos_var = Some(v);
                         iface_vars.push(v);
                     }
-                } else if created_out_locs.insert(outp.start_row) {
-                    let arr_ty = self.array_type(self.t_v4f32, max_verts);
-                    let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
-                    let v = self.spv.alloc();
-                    SpvEmitter::inst(
-                        &mut self.spv.types_globals,
-                        OP_VARIABLE,
-                        &[ptr_ty, v, SC_OUTPUT],
-                    );
-                    self.spv.dec(v, DEC_LOCATION, &[outp.start_row]);
-                    if matches!(outp.comp_type, 1 | 2) {
-                        self.spv.dec(v, DEC_FLAT, &[]);
+                } else {
+                    for r in 0..outp.rows.max(1) {
+                        let loc = outp.start_row.saturating_add(r);
+                        if created_out_locs.insert(loc) {
+                            let arr_ty = self.array_type(self.t_v4f32, max_verts);
+                            let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                            let v = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.types_globals,
+                                OP_VARIABLE,
+                                &[ptr_ty, v, SC_OUTPUT],
+                            );
+                            self.spv.dec(v, DEC_LOCATION, &[loc]);
+                            if matches!(outp.comp_type, 1 | 2) {
+                                self.spv.dec(v, DEC_FLAT, &[]);
+                            }
+                            self.out_loc_vars.insert(loc, v);
+                            iface_vars.push(v);
+                        }
                     }
-                    self.out_loc_vars.insert(outp.start_row, v);
-                    iface_vars.push(v);
                 }
             }
             let mut created_prim_locs = BTreeSet::new();
@@ -8551,7 +8560,8 @@ impl<'a> DxilSpirvCtx<'a> {
                 }
             }
             let prim_collides = self.module.prim_outputs.iter().any(|po| {
-                let is_cull = po.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE");
+                let is_cull = po.sys_val_kind == 25
+                    || po.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE");
                 let is_pid =
                     po.sys_val_kind == 7 || po.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID");
                 !is_cull
@@ -8561,9 +8571,10 @@ impl<'a> DxilSpirvCtx<'a> {
             });
             let mut next_prim_loc = max_vert_end;
             for prim_out in &self.module.prim_outputs {
-                let is_cull = prim_out
-                    .semantic_name
-                    .eq_ignore_ascii_case("SV_CULLPRIMITIVE");
+                let is_cull = prim_out.sys_val_kind == 25
+                    || prim_out
+                        .semantic_name
+                        .eq_ignore_ascii_case("SV_CULLPRIMITIVE");
                 let is_pid = prim_out.sys_val_kind == 7
                     || prim_out
                         .semantic_name
@@ -8608,22 +8619,25 @@ impl<'a> DxilSpirvCtx<'a> {
                         prim_out.start_row
                     };
                     self.prim_loc_map.insert(prim_out.sig_id, loc);
-                    if created_prim_locs.insert(loc) {
-                        let arr_ty = self.array_type(self.t_v4f32, max_prims);
-                        let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
-                        let v = self.spv.alloc();
-                        SpvEmitter::inst(
-                            &mut self.spv.types_globals,
-                            OP_VARIABLE,
-                            &[ptr_ty, v, SC_OUTPUT],
-                        );
-                        self.spv.dec(v, DEC_LOCATION, &[loc]);
-                        self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
-                        if matches!(prim_out.comp_type, 1 | 2) {
-                            self.spv.dec(v, DEC_FLAT, &[]);
+                    for r in 0..prim_out.rows.max(1) {
+                        let rloc = loc.saturating_add(r);
+                        if created_prim_locs.insert(rloc) {
+                            let arr_ty = self.array_type(self.t_v4f32, max_prims);
+                            let ptr_ty = self.ptr_type(SC_OUTPUT, arr_ty);
+                            let v = self.spv.alloc();
+                            SpvEmitter::inst(
+                                &mut self.spv.types_globals,
+                                OP_VARIABLE,
+                                &[ptr_ty, v, SC_OUTPUT],
+                            );
+                            self.spv.dec(v, DEC_LOCATION, &[rloc]);
+                            self.spv.dec(v, DEC_PER_PRIMITIVE_EXT, &[]);
+                            if matches!(prim_out.comp_type, 1 | 2) {
+                                self.spv.dec(v, DEC_FLAT, &[]);
+                            }
+                            self.out_prim_loc_vars.insert(rloc, v);
+                            iface_vars.push(v);
                         }
-                        self.out_prim_loc_vars.insert(loc, v);
-                        iface_vars.push(v);
                     }
                 }
             }
@@ -8932,6 +8946,7 @@ impl<'a> DxilSpirvCtx<'a> {
                         );
                         iface_vars.push(var_id);
                         self.alloca_vars.insert(*res_id, (var_id, spv_ty));
+                        self.rt_var_roots.insert(var_id, var_id);
                         self.val_map.insert(
                             *res_id,
                             DxilLoweredVal::Ptr {
@@ -18474,7 +18489,8 @@ impl<'a> DxilSpirvCtx<'a> {
                     .get(4)
                     .and_then(|&p| self.resolve_ptr_val(p, func_values))
                     .and_then(|(var_id, _, sc)| {
-                        (sc == SC_TASK_PAYLOAD_WORKGROUP_EXT).then_some(var_id)
+                        (sc == SC_TASK_PAYLOAD_WORKGROUP_EXT)
+                            .then(|| self.rt_var_roots.get(&var_id).copied().unwrap_or(var_id))
                     });
                 if let Some(pv) = payload_var {
                     SpvEmitter::inst(
@@ -18515,7 +18531,9 @@ impl<'a> DxilSpirvCtx<'a> {
                 s.sys_val_kind == 1 || s.semantic_name.eq_ignore_ascii_case("SV_POSITION")
             });
         let is_cull = is_primitive
-            && sig.is_some_and(|s| s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE"));
+            && sig.is_some_and(|s| {
+                s.sys_val_kind == 25 || s.semantic_name.eq_ignore_ascii_case("SV_CULLPRIMITIVE")
+            });
         let is_prim_id = is_primitive
             && sig.is_some_and(|s| {
                 s.sys_val_kind == 7 || s.semantic_name.eq_ignore_ascii_case("SV_PRIMITIVEID")
