@@ -4598,6 +4598,14 @@ fn ensure_gfx_pso_and_emit_draw(
     ctx_obj: &D3d11ComObject,
     draw_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
 ) {
+    ensure_gfx_pso_and_emit_draw_with_extra_res(ctx_obj, None, draw_cmd);
+}
+
+fn ensure_gfx_pso_and_emit_draw_with_extra_res(
+    ctx_obj: &D3d11ComObject,
+    extra_res_id: Option<u64>,
+    draw_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
+) {
     let state = ctx_obj.payload.state();
     let mut inner_guard = state
         .inner
@@ -5162,6 +5170,9 @@ fn ensure_gfx_pso_and_emit_draw(
             .push(D3d12ExecCommand::SetIndexBuffer(None));
     }
 
+    if let Some(extra_id) = extra_res_id {
+        pending.referenced_res_ids.insert(extra_id);
+    }
     pending.commands.push(draw_cmd(pso_id, bound_slots));
     if !is_deferred {
         state.draws_recorded.fetch_add(1, Ordering::Relaxed);
@@ -6883,7 +6894,80 @@ unsafe fn ctx_draw_indexed_instanced_impl(
     s.record_call("ID3D11DeviceContext::DrawIndexedInstanced");
 }
 
-unsafe fn ctx_dispatch_impl(this: *mut D3d11ComObject, x: u32, y: u32, z: u32) {
+unsafe fn indirect_arg_buffer_id(
+    ctx_obj: &D3d11ComObject,
+    p_buffer_for_args: *mut D3d11ComObject,
+) -> Option<u64> {
+    let arg_obj = valid_obj(p_buffer_for_args)?;
+    let D3d11Payload::Buffer { state, id } = &arg_obj.payload else {
+        return None;
+    };
+    if !Arc::ptr_eq(state, ctx_obj.payload.state()) {
+        return None;
+    }
+    Some(*id)
+}
+
+unsafe fn ctx_draw_indexed_instanced_indirect_impl(
+    this: *mut D3d11ComObject,
+    p_buffer_for_args: *mut D3d11ComObject,
+    aligned_byte_offset_for_args: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(arg_buf_id) = indirect_arg_buffer_id(obj, p_buffer_for_args) else {
+        return;
+    };
+    let s = obj.payload.state();
+    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), |pso_id, bindings| {
+        D3d12ExecCommand::DrawIndexedIndirect {
+            pso_id,
+            bindings,
+            arg_buf_id,
+            arg_offset: u64::from(aligned_byte_offset_for_args),
+            count_buf_id: None,
+            count_offset: 0,
+            max_count: 1,
+            stride: 20,
+        }
+    });
+    s.record_call("ID3D11DeviceContext::DrawIndexedInstancedIndirect");
+}
+
+unsafe fn ctx_draw_instanced_indirect_impl(
+    this: *mut D3d11ComObject,
+    p_buffer_for_args: *mut D3d11ComObject,
+    aligned_byte_offset_for_args: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(arg_buf_id) = indirect_arg_buffer_id(obj, p_buffer_for_args) else {
+        return;
+    };
+    let s = obj.payload.state();
+    ensure_gfx_pso_and_emit_draw_with_extra_res(obj, Some(arg_buf_id), |pso_id, bindings| {
+        D3d12ExecCommand::DrawIndirect {
+            pso_id,
+            bindings,
+            arg_buf_id,
+            arg_offset: u64::from(aligned_byte_offset_for_args),
+            count_buf_id: None,
+            count_offset: 0,
+            max_count: 1,
+            stride: 16,
+        }
+    });
+    s.record_call("ID3D11DeviceContext::DrawInstancedIndirect");
+}
+
+unsafe fn emit_compute_dispatch(
+    this: *mut D3d11ComObject,
+    extra_res_id: Option<u64>,
+    call_name: &'static str,
+    build_cmd: impl FnOnce(u64, Vec<D3d12ExecBoundSlot>) -> D3d12ExecCommand,
+) {
     let Some(obj) = valid_obj(this) else {
         return;
     };
@@ -6960,19 +7044,55 @@ unsafe fn ctx_dispatch_impl(this: *mut D3d11ComObject, x: u32, y: u32, z: u32) {
         Some(&uavs),
         &mut bound,
     );
-    pending.commands.push(D3d12ExecCommand::Dispatch {
-        pso_id,
-        bindings: bound,
-        x,
-        y,
-        z,
-    });
+    if let Some(extra_id) = extra_res_id {
+        pending.referenced_res_ids.insert(extra_id);
+    }
+    pending.commands.push(build_cmd(pso_id, bound));
     drop(deferred_guard);
     drop(inner_guard);
     if !is_deferred {
         s.dispatches_recorded.fetch_add(1, Ordering::Relaxed);
     }
-    s.record_call("ID3D11DeviceContext::Dispatch");
+    s.record_call(call_name);
+}
+
+unsafe fn ctx_dispatch_impl(this: *mut D3d11ComObject, x: u32, y: u32, z: u32) {
+    emit_compute_dispatch(
+        this,
+        None,
+        "ID3D11DeviceContext::Dispatch",
+        |pso_id, bindings| D3d12ExecCommand::Dispatch {
+            pso_id,
+            bindings,
+            x,
+            y,
+            z,
+        },
+    );
+}
+
+unsafe fn ctx_dispatch_indirect_impl(
+    this: *mut D3d11ComObject,
+    p_buffer_for_args: *mut D3d11ComObject,
+    aligned_byte_offset_for_args: u32,
+) {
+    let Some(obj) = valid_obj(this) else {
+        return;
+    };
+    let Some(arg_buf_id) = indirect_arg_buffer_id(obj, p_buffer_for_args) else {
+        return;
+    };
+    emit_compute_dispatch(
+        this,
+        Some(arg_buf_id),
+        "ID3D11DeviceContext::DispatchIndirect",
+        |pso_id, bindings| D3d12ExecCommand::DispatchIndirect {
+            pso_id,
+            bindings,
+            arg_buf_id,
+            arg_offset: u64::from(aligned_byte_offset_for_args),
+        },
+    );
 }
 
 unsafe fn ctx_flush_impl(this: *mut D3d11ComObject) {
@@ -7762,7 +7882,10 @@ d11p_abi_fn!(cx_om_rt(t: *mut D3d11ComObject, n: u32, pp: *const *mut D3d11ComOb
 d11p_abi_fn!(cx_om_rt_uav(t: *mut D3d11ComObject, n_rtv: u32, pp_rtv: *const *mut D3d11ComObject, dsv: *mut D3d11ComObject, uav_s: u32, n_uav: u32, pp_uav: *const *mut D3d11ComObject, ic: *const u32) => ctx_om_set_render_targets_and_uavs_impl);
 d11p_abi_fn!(cx_om_bl(t: *mut D3d11ComObject, p: *mut D3d11ComObject, bf: *const f32, sm: u32) => ctx_om_set_blend_impl);
 d11p_abi_fn!(cx_om_ds(t: *mut D3d11ComObject, p: *mut D3d11ComObject, sr: u32) => ctx_om_set_ds_impl);
+d11p_abi_fn!(cx_dr_ii_ind(t: *mut D3d11ComObject, buf: *mut D3d11ComObject, off: u32) => ctx_draw_indexed_instanced_indirect_impl);
+d11p_abi_fn!(cx_dr_i_ind(t: *mut D3d11ComObject, buf: *mut D3d11ComObject, off: u32) => ctx_draw_instanced_indirect_impl);
 d11p_abi_fn!(cx_disp(t: *mut D3d11ComObject, x: u32, y: u32, z: u32) => ctx_dispatch_impl);
+d11p_abi_fn!(cx_disp_ind(t: *mut D3d11ComObject, buf: *mut D3d11ComObject, off: u32) => ctx_dispatch_indirect_impl);
 d11p_abi_fn!(cx_rs_st(t: *mut D3d11ComObject, p: *mut D3d11ComObject) => ctx_rs_set_state_impl);
 d11p_abi_fn!(cx_rs_vp(t: *mut D3d11ComObject, n: u32, p: *const D3d11Viewport) => ctx_rs_set_viewports_impl);
 d11p_abi_fn!(cx_rs_sc(t: *mut D3d11ComObject, n: u32, p: *const D3d11Rect) => ctx_rs_set_scissors_impl);
@@ -8091,7 +8214,10 @@ static VTBL_DEVICE_CONTEXT1: VTable<134> = {
     t[34] = cx_om_rt_uav as *const () as *const c_void;
     t[35] = cx_om_bl as *const () as *const c_void;
     t[36] = cx_om_ds as *const () as *const c_void;
+    t[39] = cx_dr_ii_ind as *const () as *const c_void;
+    t[40] = cx_dr_i_ind as *const () as *const c_void;
     t[41] = cx_disp as *const () as *const c_void;
+    t[42] = cx_disp_ind as *const () as *const c_void;
     t[43] = cx_rs_st as *const () as *const c_void;
     t[44] = cx_rs_vp as *const () as *const c_void;
     t[45] = cx_rs_sc as *const () as *const c_void;
@@ -10057,6 +10183,197 @@ mod dual_src_blend_tests {
         unsafe {
             release_impl(default_srv);
             release_impl(cube);
+            release_impl(ctx);
+            release_impl(dev);
+        }
+    }
+
+    #[test]
+    fn entry512_d3d11_indirect_draw_and_dispatch_emit_commands() {
+        let (dev, ctx) = make_synthetic_d3d11_device_and_ctx("entry512_indirect");
+        let buf_desc = D3d11BufferDesc {
+            byte_width: 64,
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: 0x80, // D3D11_BIND_UNORDERED_ACCESS
+            cpu_access_flags: 0,
+            misc_flags: 0x10, // D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS
+            structure_byte_stride: 0,
+        };
+        let mut arg_buf: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_buffer_impl(dev, &buf_desc, ptr::null(), &mut arg_buf) },
+            S_OK
+        );
+        let arg_buf = arg_buf.cast::<D3d11ComObject>();
+        let arg_id = unsafe { valid_obj(arg_buf).unwrap().payload.resource_id().unwrap() };
+
+        // Populate synthetic cached VS/CS entries and bind them (no live Vulkan GPU needed).
+        let state = unsafe { Arc::clone(valid_obj(ctx).unwrap().payload.state()) };
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let vs_id = state.alloc_id();
+            let cs_id = state.alloc_id();
+            let gfx_pso_id = state.alloc_id();
+            let cmp_pso_id = state.alloc_id();
+            let dummy_validation = al_shader::SpirvValidationReport {
+                version: 0x0001_0500,
+                bound: 1,
+                instruction_count: 0,
+                execution_model: 0,
+                uses_ray_query: false,
+                uses_subgroup_ops: false,
+                uses_image_sampling: false,
+                uses_uniform_buffers: false,
+                uses_bindless_descriptors: false,
+                selection_merge_count: 0,
+                loop_merge_count: 0,
+            };
+            let dummy_vs = D3d11ShaderEntry {
+                compiled: Arc::new(CompiledDxbcShader {
+                    name: "synthetic_vs".to_owned(),
+                    stage: al_shader::ShaderStage::Vertex,
+                    wave_target: al_shader::WaveTarget::Wave64,
+                    decoded_instruction_count: 0,
+                    lowered_ir_ops: 0,
+                    has_dxil: false,
+                    bindings: Vec::new(),
+                    workgroup_size: [1, 1, 1],
+                    input_signature: Vec::new(),
+                    output_signature: Vec::new(),
+                    spirv: al_shader::SpirvCompileResult {
+                        words: vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0],
+                        validation: dummy_validation,
+                    },
+                }),
+                shifted_ps_words: None,
+                shifted_ps_dual_src_words: None,
+                raw_bytecode: None,
+                bindings: Vec::new(),
+            };
+            let dummy_cs = D3d11ShaderEntry {
+                compiled: Arc::new(CompiledDxbcShader {
+                    name: "synthetic_cs".to_owned(),
+                    stage: al_shader::ShaderStage::Compute,
+                    wave_target: al_shader::WaveTarget::Wave64,
+                    decoded_instruction_count: 0,
+                    lowered_ir_ops: 0,
+                    has_dxil: false,
+                    bindings: Vec::new(),
+                    workgroup_size: [1, 1, 1],
+                    input_signature: Vec::new(),
+                    output_signature: Vec::new(),
+                    spirv: al_shader::SpirvCompileResult {
+                        words: vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0],
+                        validation: dummy_validation,
+                    },
+                }),
+                shifted_ps_words: None,
+                shifted_ps_dual_src_words: None,
+                raw_bytecode: None,
+                bindings: Vec::new(),
+            };
+            inner.vs_shaders.insert(vs_id, dummy_vs);
+            inner.cs_shaders.insert(cs_id, dummy_cs);
+            let pso_key = GfxPsoCacheKey {
+                vs_id,
+                hs_id: 0,
+                ds_id: 0,
+                gs_id: 0,
+                ps_id: 0,
+                layout_id: 0,
+                blend_id: 0,
+                ds_id_state: 0,
+                rs_id: 0,
+                num_rts: 0,
+                rtv_formats: [0; 8],
+                dsv_format: 0,
+                sample_count: 1,
+            };
+            inner.gfx_pso_cache.insert(pso_key, gfx_pso_id);
+            inner.cmp_pso_cache.insert(cs_id, cmp_pso_id);
+            inner.ctx.vs_id = Some(vs_id);
+            inner.ctx.cs_id = Some(cs_id);
+        }
+
+        // Verify vtable slots 39, 40, and 42 are wired and null arg buffers are safely ignored.
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[39], s_vd()); // DrawIndexedInstancedIndirect
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[40], s_vd()); // DrawInstancedIndirect
+        assert_ne!(VTBL_DEVICE_CONTEXT1.0[42], s_vd()); // DispatchIndirect
+        unsafe {
+            let vtbl = (*ctx).lp_vtbl;
+            let dr_ii_ind: unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, u32) =
+                std::mem::transmute(*vtbl.add(39));
+            let dr_i_ind: unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, u32) =
+                std::mem::transmute(*vtbl.add(40));
+            let disp_ind: unsafe extern "win64" fn(*mut D3d11ComObject, *mut D3d11ComObject, u32) =
+                std::mem::transmute(*vtbl.add(42));
+            dr_ii_ind(ctx, ptr::null_mut(), 0);
+            dr_i_ind(ctx, ptr::null_mut(), 0);
+            disp_ind(ctx, ptr::null_mut(), 0);
+            assert!(state.inner.lock().unwrap().pending.commands.is_empty());
+
+            dr_ii_ind(ctx, arg_buf, 16);
+            dr_i_ind(ctx, arg_buf, 32);
+            disp_ind(ctx, arg_buf, 48);
+        }
+
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.pending.referenced_res_ids.contains(&arg_id));
+            let mut saw_indexed_ind = false;
+            let mut saw_draw_ind = false;
+            let mut saw_disp_ind = false;
+            for cmd in &inner.pending.commands {
+                match cmd {
+                    D3d12ExecCommand::DrawIndexedIndirect {
+                        arg_buf_id,
+                        arg_offset,
+                        count_buf_id,
+                        max_count,
+                        stride,
+                        ..
+                    } => {
+                        assert_eq!(*arg_buf_id, arg_id);
+                        assert_eq!(*arg_offset, 16);
+                        assert_eq!(*count_buf_id, None);
+                        assert_eq!(*max_count, 1);
+                        assert_eq!(*stride, 20);
+                        saw_indexed_ind = true;
+                    }
+                    D3d12ExecCommand::DrawIndirect {
+                        arg_buf_id,
+                        arg_offset,
+                        count_buf_id,
+                        max_count,
+                        stride,
+                        ..
+                    } => {
+                        assert_eq!(*arg_buf_id, arg_id);
+                        assert_eq!(*arg_offset, 32);
+                        assert_eq!(*count_buf_id, None);
+                        assert_eq!(*max_count, 1);
+                        assert_eq!(*stride, 16);
+                        saw_draw_ind = true;
+                    }
+                    D3d12ExecCommand::DispatchIndirect {
+                        arg_buf_id,
+                        arg_offset,
+                        ..
+                    } => {
+                        assert_eq!(*arg_buf_id, arg_id);
+                        assert_eq!(*arg_offset, 48);
+                        saw_disp_ind = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_indexed_ind, "missing DrawIndexedIndirect command");
+            assert!(saw_draw_ind, "missing DrawIndirect command");
+            assert!(saw_disp_ind, "missing DispatchIndirect command");
+        }
+
+        unsafe {
+            release_impl(arg_buf);
             release_impl(ctx);
             release_impl(dev);
         }
