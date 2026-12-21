@@ -4133,21 +4133,135 @@ impl D3d12VkExecutor {
                         &mut vk_barriers,
                         &mut wrote_gpu_work,
                     );
-                    self.record_trace_rays(
-                        vk_cmd,
-                        queue_kind,
-                        batch_pool,
-                        *pso_id,
-                        bindings,
-                        raygen,
-                        miss,
-                        hit_group,
-                        callable,
-                        *width,
-                        *height,
-                        *depth,
-                        &mut vk_barriers,
-                    )?;
+                    // Vulkan spec excludes vkCmdTraceRaysKHR from VK_EXT_conditional_rendering.
+                    // When predication is active, stage [width, height, depth] into a zeroed
+                    // transient indirect arg buffer via a predicated compute copy, then dispatch
+                    // through vkCmdTraceRaysIndirectKHR (0,0,0 launches zero rays).
+                    let use_pred_rt = self.vk_dev.supports_conditional_rendering()
+                        && self.rt_fns.cmd_trace_rays_indirect.is_some()
+                        && cur_predication.is_some_and(|(pred_id, pred_off, pred_op)| {
+                            self.buffers.get(&pred_id).is_some_and(|b| {
+                                resolve_conditional_rendering_params(
+                                    pred_off,
+                                    b.size_bytes,
+                                    pred_op,
+                                )
+                                .is_some()
+                            })
+                        });
+                    if use_pred_rt {
+                        let (tmp_vk, tmp_sz) = self.alloc_transient_predicated_rt_args()?;
+                        unsafe {
+                            (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 0, 12, 0);
+                            (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 256, 4, *width);
+                            (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 260, 4, *height);
+                            (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 264, 4, *depth);
+                        }
+                        let mut pre_batch = TranslatedBarrierBatch::default();
+                        if let Some((pred_id, _, _)) = cur_predication {
+                            self.queue_buffer_hazard_into_batch(
+                                &mut pre_batch,
+                                pred_id,
+                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                                VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                            );
+                        }
+                        pre_batch
+                            .buffer_barriers
+                            .push(crate::enhanced_barriers::VkBufferMemoryBarrier2 {
+                            s_type:
+                                crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                            p_next: ptr::null(),
+                            src_stage_mask: VkPipelineStageFlags2::TRANSFER_BIT,
+                            src_access_mask: VkAccessFlags2::TRANSFER_WRITE_BIT,
+                            dst_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            dst_access_mask: VkAccessFlags2::SHADER_READ_BIT
+                                | VkAccessFlags2::SHADER_WRITE_BIT,
+                            src_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            buffer: tmp_vk,
+                            offset: 0,
+                            size: tmp_sz,
+                        });
+                        self.flush_barrier_batch(
+                            vk_cmd,
+                            queue_kind,
+                            &mut pre_batch,
+                            &mut vk_barriers,
+                        );
+                        self.record_predicated_copy_buffer(
+                            vk_cmd,
+                            batch_pool,
+                            cur_predication,
+                            tmp_vk,
+                            tmp_sz,
+                            256,
+                            tmp_vk,
+                            tmp_sz,
+                            0,
+                            12,
+                        )?;
+                        last_cmp_pipe = VK_NULL_HANDLE;
+                        last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                        last_cmp_dset_key = None;
+                        let mut post_batch = TranslatedBarrierBatch::default();
+                        post_batch
+                            .buffer_barriers
+                            .push(crate::enhanced_barriers::VkBufferMemoryBarrier2 {
+                            s_type:
+                                crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                            p_next: ptr::null(),
+                            src_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            src_access_mask: VkAccessFlags2::SHADER_WRITE_BIT,
+                            dst_stage_mask: VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
+                            dst_access_mask: VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
+                            src_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            buffer: tmp_vk,
+                            offset: 0,
+                            size: 16,
+                        });
+                        self.flush_barrier_batch(
+                            vk_cmd,
+                            queue_kind,
+                            &mut post_batch,
+                            &mut vk_barriers,
+                        );
+                        let tmp_bda = self.buffer_device_address(tmp_vk)?;
+                        self.record_trace_rays_indirect_bda(
+                            vk_cmd,
+                            queue_kind,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            raygen,
+                            miss,
+                            hit_group,
+                            callable,
+                            tmp_bda,
+                            &mut vk_barriers,
+                        )?;
+                    } else {
+                        self.record_trace_rays(
+                            vk_cmd,
+                            queue_kind,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            raygen,
+                            miss,
+                            hit_group,
+                            callable,
+                            *width,
+                            *height,
+                            *depth,
+                            &mut vk_barriers,
+                        )?;
+                    }
                     if let Some(pr) = prof_rec.as_mut() {
                         pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
                     }
@@ -4194,20 +4308,156 @@ impl D3d12VkExecutor {
                         &mut vk_barriers,
                         &mut wrote_gpu_work,
                     );
-                    self.record_trace_rays_indirect(
-                        vk_cmd,
-                        queue_kind,
-                        batch_pool,
-                        *pso_id,
-                        bindings,
-                        raygen,
-                        miss,
-                        hit_group,
-                        callable,
-                        *arg_buf_id,
-                        *arg_offset,
-                        &mut vk_barriers,
-                    )?;
+                    // Vulkan spec excludes vkCmdTraceRaysIndirectKHR from VK_EXT_conditional_rendering.
+                    // Gate indirect ray launches by copying 12 B into a zeroed transient arg buffer
+                    // inside a predicated compute dispatch.
+                    let use_pred_rt_ind = self.vk_dev.supports_conditional_rendering()
+                        && self.rt_fns.cmd_trace_rays_indirect.is_some()
+                        && cur_predication.is_some_and(|(pred_id, pred_off, pred_op)| {
+                            self.buffers.get(&pred_id).is_some_and(|b| {
+                                resolve_conditional_rendering_params(
+                                    pred_off,
+                                    b.size_bytes,
+                                    pred_op,
+                                )
+                                .is_some()
+                            })
+                        });
+                    if use_pred_rt_ind {
+                        let (src_vk, src_sz) = self
+                            .buffers
+                            .get(arg_buf_id)
+                            .map(|b| (b.buffer, b.size_bytes))
+                            .ok_or_else(|| {
+                                AlError::invalid_input(
+                                    "rhi::d3d12_vk_exec",
+                                    format!(
+                                        "missing DispatchRaysIndirect argument buffer {arg_buf_id}"
+                                    ),
+                                )
+                            })?;
+                        if !arg_offset.checked_add(12).is_some_and(|end| end <= src_sz) {
+                            return Err(AlError::invalid_input(
+                                "rhi::d3d12_vk_exec",
+                                format!(
+                                    "DispatchRaysIndirect region [{arg_offset}..{}) exceeds buffer {arg_buf_id} size ({src_sz} B)",
+                                    arg_offset.saturating_add(12)
+                                ),
+                            ));
+                        }
+                        let (tmp_vk, tmp_sz) = self.alloc_transient_predicated_rt_args()?;
+                        unsafe {
+                            (self.fns.cmd_fill_buffer)(vk_cmd, tmp_vk, 0, 12, 0);
+                        }
+                        let mut pre_batch = TranslatedBarrierBatch::default();
+                        if let Some((pred_id, _, _)) = cur_predication {
+                            self.queue_buffer_hazard_into_batch(
+                                &mut pre_batch,
+                                pred_id,
+                                VkPipelineStageFlags2::CONDITIONAL_RENDERING_BIT_EXT,
+                                VkAccessFlags2::CONDITIONAL_RENDERING_READ_BIT_EXT,
+                            );
+                        }
+                        self.queue_buffer_hazard_into_batch(
+                            &mut pre_batch,
+                            *arg_buf_id,
+                            VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            VkAccessFlags2::SHADER_READ_BIT,
+                        );
+                        pre_batch
+                            .buffer_barriers
+                            .push(crate::enhanced_barriers::VkBufferMemoryBarrier2 {
+                            s_type:
+                                crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                            p_next: ptr::null(),
+                            src_stage_mask: VkPipelineStageFlags2::TRANSFER_BIT,
+                            src_access_mask: VkAccessFlags2::TRANSFER_WRITE_BIT,
+                            dst_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            dst_access_mask: VkAccessFlags2::SHADER_WRITE_BIT,
+                            src_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            buffer: tmp_vk,
+                            offset: 0,
+                            size: 16,
+                        });
+                        self.flush_barrier_batch(
+                            vk_cmd,
+                            queue_kind,
+                            &mut pre_batch,
+                            &mut vk_barriers,
+                        );
+                        self.record_predicated_copy_buffer(
+                            vk_cmd,
+                            batch_pool,
+                            cur_predication,
+                            src_vk,
+                            src_sz,
+                            *arg_offset,
+                            tmp_vk,
+                            tmp_sz,
+                            0,
+                            12,
+                        )?;
+                        last_cmp_pipe = VK_NULL_HANDLE;
+                        last_cmp_dset = (VK_NULL_HANDLE, VK_NULL_HANDLE);
+                        last_cmp_dset_key = None;
+                        let mut post_batch = TranslatedBarrierBatch::default();
+                        post_batch
+                            .buffer_barriers
+                            .push(crate::enhanced_barriers::VkBufferMemoryBarrier2 {
+                            s_type:
+                                crate::enhanced_barriers::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+                            p_next: ptr::null(),
+                            src_stage_mask: VkPipelineStageFlags2::COMPUTE_SHADER_BIT,
+                            src_access_mask: VkAccessFlags2::SHADER_WRITE_BIT,
+                            dst_stage_mask: VkPipelineStageFlags2::DRAW_INDIRECT_BIT,
+                            dst_access_mask: VkAccessFlags2::INDIRECT_COMMAND_READ_BIT,
+                            src_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            dst_queue_family_index:
+                                crate::enhanced_barriers::VK_QUEUE_FAMILY_IGNORED,
+                            buffer: tmp_vk,
+                            offset: 0,
+                            size: 16,
+                        });
+                        self.flush_barrier_batch(
+                            vk_cmd,
+                            queue_kind,
+                            &mut post_batch,
+                            &mut vk_barriers,
+                        );
+                        let tmp_bda = self.buffer_device_address(tmp_vk)?;
+                        self.record_trace_rays_indirect_bda(
+                            vk_cmd,
+                            queue_kind,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            raygen,
+                            miss,
+                            hit_group,
+                            callable,
+                            tmp_bda,
+                            &mut vk_barriers,
+                        )?;
+                    } else {
+                        self.record_trace_rays_indirect(
+                            vk_cmd,
+                            queue_kind,
+                            batch_pool,
+                            *pso_id,
+                            bindings,
+                            raygen,
+                            miss,
+                            hit_group,
+                            callable,
+                            *arg_buf_id,
+                            *arg_offset,
+                            &mut vk_barriers,
+                        )?;
+                    }
                     if let Some(pr) = prof_rec.as_mut() {
                         pr.end_span(self.fns.cmd_write_timestamp, vk_cmd);
                     }

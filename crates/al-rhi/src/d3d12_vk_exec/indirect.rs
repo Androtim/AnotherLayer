@@ -165,7 +165,7 @@ pub(super) fn build_dispatch_count_preclamp_spirv() -> Vec<u32> {
     push_op(&mut w, 61, &[ID_U32, idx, p_idx]);
     push_op(&mut w, 65, &[ID_PTR_UBO_U32, p_max, ID_PARAMS, ID_C2]);
     push_op(&mut w, 61, &[ID_U32, max_cnt, p_max]);
-    push_op(&mut w, 172, &[ID_BOOL, oob, idx, max_cnt]); // OpUGreaterThanEqual
+    push_op(&mut w, 174, &[ID_BOOL, oob, idx, max_cnt]); // OpUGreaterThanEqual
     push_op(&mut w, 247, &[lbl_merge, 0]);
     push_op(&mut w, 250, &[oob, lbl_merge, lbl_body]);
 

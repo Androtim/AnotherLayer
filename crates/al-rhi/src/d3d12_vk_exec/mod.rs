@@ -592,7 +592,16 @@ impl D3d12VkExecutor {
         swapchain_id: u64,
         cfg: &LiveSwapchainConfig,
     ) -> Result<LiveSwapchainMetrics, AlError> {
-        let sc = LiveVkSwapchain::create(&self.vk_dev, cfg)?;
+        self.create_swapchain_with_srgb(swapchain_id, cfg, false)
+    }
+
+    pub fn create_swapchain_with_srgb(
+        &mut self,
+        swapchain_id: u64,
+        cfg: &LiveSwapchainConfig,
+        prefer_srgb: bool,
+    ) -> Result<LiveSwapchainMetrics, AlError> {
+        let sc = LiveVkSwapchain::create_with_srgb(&self.vk_dev, cfg, prefer_srgb)?;
         let metrics = sc.metrics();
         self.swapchains.insert(swapchain_id, sc);
         Ok(metrics)

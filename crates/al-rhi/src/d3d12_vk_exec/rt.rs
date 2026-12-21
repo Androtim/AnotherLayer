@@ -381,7 +381,7 @@ pub(super) struct D3d12RtFns {
     create_rt_pipelines: Option<FnCreateRayTracingPipelinesKHR>,
     get_rt_shader_group_handles: Option<FnGetRayTracingShaderGroupHandlesKHR>,
     cmd_trace_rays: Option<FnCmdTraceRaysKHR>,
-    cmd_trace_rays_indirect: Option<FnCmdTraceRaysIndirectKHR>,
+    pub(super) cmd_trace_rays_indirect: Option<FnCmdTraceRaysIndirectKHR>,
 }
 
 impl D3d12RtFns {
@@ -2203,7 +2203,7 @@ impl D3d12VkExecutor {
         arg_offset: u64,
         vk_barriers: &mut usize,
     ) -> Result<(), AlError> {
-        let cmd_trace_indirect = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
+        let _ = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
             AlError::new(
                 ErrorKind::Unsupported,
                 "rhi::d3d12_vk_exec",
@@ -2251,6 +2251,43 @@ impl D3d12VkExecutor {
                 ),
             ));
         }
+        self.record_trace_rays_indirect_bda(
+            vk_cmd,
+            queue_kind,
+            batch_pool,
+            pso_id,
+            bindings,
+            raygen,
+            miss,
+            hit_group,
+            callable,
+            indirect_bda,
+            vk_barriers,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_trace_rays_indirect_bda(
+        &mut self,
+        vk_cmd: VkCommandBuffer,
+        queue_kind: D3d12ExecQueueKind,
+        batch_pool: &mut super::descriptors::BatchDescPoolState,
+        pso_id: u64,
+        bindings: &[D3d12ExecBoundSlot],
+        raygen: &D3d12ExecRtDispatchTableRegion,
+        miss: &D3d12ExecRtDispatchTableRegion,
+        hit_group: &D3d12ExecRtDispatchTableRegion,
+        callable: &D3d12ExecRtDispatchTableRegion,
+        indirect_bda: VkDeviceAddress,
+        vk_barriers: &mut usize,
+    ) -> Result<(), AlError> {
+        let cmd_trace_indirect = self.rt_fns.cmd_trace_rays_indirect.ok_or_else(|| {
+            AlError::new(
+                ErrorKind::Unsupported,
+                "rhi::d3d12_vk_exec",
+                "vkCmdTraceRaysIndirectKHR unavailable on adapter",
+            )
+        })?;
         self.record_trace_rays_inner(
             vk_cmd,
             queue_kind,

@@ -6686,13 +6686,26 @@ fn format_is_bgra(format: u32) -> bool {
     matches!(format, VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB)
 }
 
-fn choose_surface_format(formats: &[VkSurfaceFormatKHR]) -> VkSurfaceFormatKHR {
-    for &pref in &[
-        VK_FORMAT_B8G8R8A8_UNORM,
-        VK_FORMAT_R8G8B8A8_UNORM,
-        VK_FORMAT_B8G8R8A8_SRGB,
-        VK_FORMAT_R8G8B8A8_SRGB,
-    ] {
+fn choose_surface_format_with_srgb(
+    formats: &[VkSurfaceFormatKHR],
+    prefer_srgb: bool,
+) -> VkSurfaceFormatKHR {
+    let prefs = if prefer_srgb {
+        [
+            VK_FORMAT_B8G8R8A8_SRGB,
+            VK_FORMAT_R8G8B8A8_SRGB,
+            VK_FORMAT_B8G8R8A8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM,
+        ]
+    } else {
+        [
+            VK_FORMAT_B8G8R8A8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM,
+            VK_FORMAT_B8G8R8A8_SRGB,
+            VK_FORMAT_R8G8B8A8_SRGB,
+        ]
+    };
+    for &pref in &prefs {
         if let Some(found) = formats
             .iter()
             .copied()
@@ -6702,9 +6715,18 @@ fn choose_surface_format(formats: &[VkSurfaceFormatKHR]) -> VkSurfaceFormatKHR {
         }
     }
     formats.first().copied().unwrap_or(VkSurfaceFormatKHR {
-        format: VK_FORMAT_B8G8R8A8_UNORM,
+        format: if prefer_srgb {
+            VK_FORMAT_B8G8R8A8_SRGB
+        } else {
+            VK_FORMAT_B8G8R8A8_UNORM
+        },
         color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
     })
+}
+
+#[cfg(test)]
+fn choose_surface_format(formats: &[VkSurfaceFormatKHR]) -> VkSurfaceFormatKHR {
+    choose_surface_format_with_srgb(formats, false)
 }
 
 fn choose_present_mode(available: &[u32], preferred: PresentMode) -> PresentMode {
@@ -6824,6 +6846,7 @@ fn create_or_recreate_swapchain(
     desired_w: u32,
     desired_h: u32,
     preferred_mode: PresentMode,
+    prefer_srgb: bool,
     mut old: Option<ActiveSwapchain>,
 ) -> Result<ActiveSwapchain, AlError> {
     unsafe {
@@ -6881,7 +6904,7 @@ fn create_or_recreate_swapchain(
             )
         };
     }
-    let chosen_fmt = choose_surface_format(&formats);
+    let chosen_fmt = choose_surface_format_with_srgb(&formats, prefer_srgb);
 
     let mut pm_count = 0u32;
     let _ = unsafe {
@@ -7314,15 +7337,9 @@ fn convert_captured_to_rgba8(raw: &mut [u8], format: u32) {
             px.swap(0, 2);
         }
     }
-    if format_is_srgb(format) {
-        for px in raw.chunks_exact_mut(4) {
-            for c in &mut px[..3] {
-                let lin = f32::from(*c) / 255.0;
-                let srgb = lin.powf(1.0 / 2.2).clamp(0.0, 1.0);
-                *c = (srgb * 255.0).round() as u8;
-            }
-        }
-    }
+    // Vulkan sRGB swapchain images (`VK_FORMAT_*_SRGB`) already contain hardware-encoded
+    // sRGB bytes; reading them via `vkCmdCopyImageToBuffer` returns those encoded bytes directly,
+    // so applying `pow(1/2.2)` here would double-gamma-encode the capture.
 }
 
 fn render_offscreen_capture(
@@ -7546,6 +7563,7 @@ pub fn run_swapchain_demo(
         init_cw.max(1),
         init_ch.max(1),
         cfg.preferred_present_mode,
+        false,
         None,
     )?);
     let mut pipeline_slot = Some(DemoPipeline::create(
@@ -7683,6 +7701,7 @@ pub fn run_swapchain_demo(
                             cw,
                             ch,
                             cfg.preferred_present_mode,
+                            false,
                             prev,
                         )?;
                         let next_fmt = next_sc.format;
@@ -9153,6 +9172,7 @@ pub struct LiveVkSwapchain {
     headless_extent: (u32, u32),
     wsi_platform: WsiPlatform,
     is_headless_fallback: bool,
+    prefer_srgb: bool,
     preferred_present_mode: PresentMode,
     logical_w: u32,
     logical_h: u32,
@@ -9171,6 +9191,16 @@ pub struct LiveVkSwapchain {
 impl LiveVkSwapchain {
     /// Creates a live swapchain attached to `cfg.target` (`VK_KHR_win32_surface` / XCB or clean headless).
     pub fn create(vk_dev: &VulkanDevice, cfg: &LiveSwapchainConfig) -> Result<Self, AlError> {
+        Self::create_with_srgb(vk_dev, cfg, false)
+    }
+
+    /// Creates a live swapchain attached to `cfg.target`, optionally preferring an sRGB surface
+    /// format (`VK_FORMAT_B8G8R8A8_SRGB` / `VK_FORMAT_R8G8B8A8_SRGB`) when `prefer_srgb` is true.
+    pub fn create_with_srgb(
+        vk_dev: &VulkanDevice,
+        cfg: &LiveSwapchainConfig,
+        prefer_srgb: bool,
+    ) -> Result<Self, AlError> {
         let init_w = cfg.width.max(1);
         let init_h = cfg.height.max(1);
         let blit_fns = unsafe { BlitFns::load(vk_dev) }?;
@@ -9245,6 +9275,7 @@ impl LiveVkSwapchain {
                                 cand_w,
                                 cand_h,
                                 cfg.preferred_present_mode,
+                                prefer_srgb,
                                 None,
                             ) {
                                 surface = surf;
@@ -9299,17 +9330,22 @@ impl LiveVkSwapchain {
             .filter(|&(w, h)| w > 0 && h > 0)
             .unwrap_or((init_w, init_h));
 
+        let headless_fmt = if prefer_srgb {
+            VK_FORMAT_R8G8B8A8_SRGB
+        } else {
+            VK_FORMAT_R8G8B8A8_UNORM
+        };
         let (headless_image, headless_mem, headless_view, headless_extent) = if is_headless_fallback
         {
             let (img, mem) = vk_dev.create_image_2d_with_format(
                 eff_w,
                 eff_h,
-                VK_FORMAT_R8G8B8A8_UNORM,
+                headless_fmt,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             )?;
-            let view = create_swapchain_image_view(vk_dev, img, VK_FORMAT_R8G8B8A8_UNORM)?;
+            let view = create_swapchain_image_view(vk_dev, img, headless_fmt)?;
             (img, mem, view, (eff_w, eff_h))
         } else {
             (VK_NULL_HANDLE, 0, VK_NULL_HANDLE, (eff_w, eff_h))
@@ -9367,6 +9403,7 @@ impl LiveVkSwapchain {
             headless_extent,
             wsi_platform,
             is_headless_fallback,
+            prefer_srgb,
             preferred_present_mode: cfg.preferred_present_mode,
             logical_w: logical.0,
             logical_h: logical.1,
@@ -9485,10 +9522,15 @@ impl LiveVkSwapchain {
                 let _ = (self.cleanup.device_wait_idle)(self.cleanup.vk_dev);
             }
             self.destroy_headless_target();
+            let headless_fmt = if self.prefer_srgb {
+                VK_FORMAT_R8G8B8A8_SRGB
+            } else {
+                VK_FORMAT_R8G8B8A8_UNORM
+            };
             let (img, mem) = match vk_dev.create_image_2d_with_format(
                 target_w,
                 target_h,
-                VK_FORMAT_R8G8B8A8_UNORM,
+                headless_fmt,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
                     | VK_IMAGE_USAGE_TRANSFER_DST_BIT
                     | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -9500,7 +9542,7 @@ impl LiveVkSwapchain {
                     return Err(e);
                 }
             };
-            let view = match create_swapchain_image_view(vk_dev, img, VK_FORMAT_R8G8B8A8_UNORM) {
+            let view = match create_swapchain_image_view(vk_dev, img, headless_fmt) {
                 Ok(v) => v,
                 Err(e) => {
                     unsafe {
@@ -9543,6 +9585,7 @@ impl LiveVkSwapchain {
             eff.0,
             eff.1,
             self.preferred_present_mode,
+            self.prefer_srgb,
             prev,
         ) {
             Ok(sc) => sc,
@@ -10277,12 +10320,17 @@ impl LiveVkSwapchain {
             } else {
                 None
             };
+            let headless_fmt = if self.prefer_srgb {
+                VK_FORMAT_R8G8B8A8_SRGB
+            } else {
+                VK_FORMAT_R8G8B8A8_UNORM
+            };
             if let Err(e) = self.record_present_commands(
                 vk_dev,
                 cmd,
                 self.headless_image,
                 self.headless_view,
-                VK_FORMAT_R8G8B8A8_UNORM,
+                headless_fmt,
                 (w, h),
                 true,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -10673,10 +10721,14 @@ impl LiveVkSwapchain {
             should_close: self.should_close,
             width: self.logical_w,
             height: self.logical_h,
-            swapchain_format: self
-                .active_sc
-                .as_ref()
-                .map_or(VK_FORMAT_R8G8B8A8_UNORM, |sc| sc.format),
+            swapchain_format: self.active_sc.as_ref().map_or(
+                if self.prefer_srgb {
+                    VK_FORMAT_R8G8B8A8_SRGB
+                } else {
+                    VK_FORMAT_R8G8B8A8_UNORM
+                },
+                |sc| sc.format,
+            ),
             present_mode: self
                 .active_sc
                 .as_ref()
@@ -10975,6 +11027,17 @@ mod tests {
             choose_surface_format(&fmts).format,
             VK_FORMAT_B8G8R8A8_UNORM
         );
+        assert_eq!(
+            choose_surface_format_with_srgb(&fmts, true).format,
+            VK_FORMAT_B8G8R8A8_SRGB
+        );
+        assert_eq!(
+            choose_surface_format_with_srgb(&fmts, false).format,
+            VK_FORMAT_B8G8R8A8_UNORM
+        );
+        let mut srgb_bgra = [0x10u8, 0x20, 0x80, 0xFF];
+        convert_captured_to_rgba8(&mut srgb_bgra, VK_FORMAT_B8G8R8A8_SRGB);
+        assert_eq!(srgb_bgra, [0x80, 0x20, 0x10, 0xFF]);
         assert_eq!(
             choose_present_mode(&[2, 1], PresentMode::Mailbox),
             PresentMode::Mailbox

@@ -4052,6 +4052,113 @@ impl D3d12VkExecutor {
         Ok(buf)
     }
 
+    /// Allocates a transient 512-byte storage + indirect + transfer-dst + BDA buffer retired with
+    /// the current batch's fence for predicated `TraceRays` / `DispatchRaysIndirect` arg staging.
+    pub(super) fn alloc_transient_predicated_rt_args(
+        &mut self,
+    ) -> Result<(VkBuffer, u64), AlError> {
+        let alloc_bytes = 512u64;
+        let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | super::ffi::VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+            | super::ffi::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        let (sharing_mode, qf_count, qf_ptr) = self.sharing_mode_params();
+        let ci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: alloc_bytes,
+            usage,
+            sharing_mode,
+            queue_family_index_count: qf_count,
+            p_queue_family_indices: qf_ptr,
+        };
+        let dfns = self.vk_dev.device_fns();
+        let dev = self.vk_dev.vk_device();
+        let mut buf: VkBuffer = VK_NULL_HANDLE;
+        let res = unsafe { (dfns.create_buffer)(dev, &ci, ptr::null(), &mut buf) };
+        if res != VK_SUCCESS {
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkCreateBuffer(predicated_rt_args) failed: {res}"),
+            ));
+        }
+        let mut reqs = VkMemoryRequirements {
+            size: 0,
+            alignment: 1,
+            memory_type_bits: 0,
+        };
+        unsafe {
+            (dfns.get_buffer_memory_requirements)(dev, buf, &mut reqs);
+        }
+        let memory_type_index = match self.vk_dev.find_memory_type(
+            reqs.memory_type_bits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        ) {
+            Some(idx) => idx,
+            None => match self.vk_dev.find_memory_type(reqs.memory_type_bits, 0, 0) {
+                Some(idx) => idx,
+                None => {
+                    unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
+                    return Err(AlError::new(
+                        ErrorKind::Unsupported,
+                        "rhi::d3d12_vk_exec",
+                        "no compatible Vulkan memory type for predicated RT args buffer",
+                    ));
+                }
+            },
+        };
+        let flags_info = super::rt::VkMemoryAllocateFlagsInfo {
+            s_type: super::ffi::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            p_next: ptr::null(),
+            flags: super::ffi::VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            device_mask: 0,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let alloc_res = self.allocate_vk_memory(
+            reqs.size.max(alloc_bytes),
+            memory_type_index,
+            (&raw const flags_info).cast(),
+            0.75,
+            &mut mem,
+        );
+        if alloc_res != VK_SUCCESS {
+            unsafe { (dfns.destroy_buffer)(dev, buf, ptr::null()) };
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkAllocateMemory(predicated_rt_args) failed: {alloc_res}"),
+            ));
+        }
+        let bind_res = unsafe { (dfns.bind_buffer_memory)(dev, buf, mem, 0) };
+        if bind_res != VK_SUCCESS {
+            unsafe {
+                (dfns.destroy_buffer)(dev, buf, ptr::null());
+                (dfns.free_memory)(dev, mem, ptr::null());
+            }
+            return Err(AlError::new(
+                ErrorKind::BackendFailure,
+                "rhi::d3d12_vk_exec",
+                format!("vkBindBufferMemory(predicated_rt_args) failed: {bind_res}"),
+            ));
+        }
+        self.inline_ubo_bufs.push(GpuBufferRes {
+            buffer: buf,
+            memory: mem,
+            memory_offset: 0,
+            memory_size: reqs.size.max(alloc_bytes),
+            owns_memory: true,
+            size_bytes: alloc_bytes,
+            host_visible: false,
+            mapped_addr: 0,
+            pending_write_stage2: 0,
+            pending_write_access2: 0,
+        });
+        Ok((buf, alloc_bytes))
+    }
+
     /// Allocates a transient storage + indirect buffer retired with the current batch's fence.
     pub(super) fn alloc_transient_indirect_storage_buffer(
         &mut self,
