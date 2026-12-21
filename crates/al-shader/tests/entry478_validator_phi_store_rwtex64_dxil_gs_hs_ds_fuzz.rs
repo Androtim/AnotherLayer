@@ -136,7 +136,7 @@ const DXOP_EMIT_STREAM: i64 = 97;
 const DXOP_CUT_STREAM: i64 = 98;
 const DXOP_EMIT_THEN_CUT_STREAM: i64 = 99;
 const DXOP_GS_INSTANCE_ID: i64 = 100;
-const DXOP_OUTPUT_CONTROL_POINT_ID: i64 = 102;
+const DXOP_OUTPUT_CONTROL_POINT_ID: i64 = 107;
 const DXOP_LOAD_OUTPUT_CONTROL_POINT: i64 = 103;
 const DXOP_LOAD_PATCH_CONSTANT: i64 = 104;
 const DXOP_DOMAIN_LOCATION: i64 = 105;
@@ -2042,6 +2042,24 @@ fn entry478_binary_dxil_gs65_hs65_ds65_hardening() {
     check_spirv_and_double_opt(&hs.spirv.words, "e478_hs65");
     validate_tessellation_spirv(&hs.spirv.words).expect("validate HS 6.5 tessellation");
     assert!(collect_caps(&hs.spirv.words).contains(&CAP_TESSELLATION));
+    // Assert BuiltIn InvocationId (SPIR-V value 8) is declared and loaded for DXOP_OUTPUT_CONTROL_POINT_ID (107).
+    let hs_insts = iter_spv(&hs.spirv.words);
+    let inv_vars: BTreeSet<u32> = hs_insts
+        .iter()
+        .filter(|&&(op, ops)| op == 71 && ops.len() >= 3 && ops[1] == 11 && ops[2] == 8)
+        .map(|&(_, ops)| ops[0])
+        .collect();
+    assert!(
+        !inv_vars.is_empty(),
+        "HS 6.5 must declare BuiltIn InvocationId (8) for DXOP_OUTPUT_CONTROL_POINT_ID (107)"
+    );
+    let loaded_inv = hs_insts
+        .iter()
+        .any(|&(op, ops)| op == OP_LOAD && ops.len() >= 3 && inv_vars.contains(&ops[2]));
+    assert!(
+        loaded_inv,
+        "HS 6.5 must load BuiltIn InvocationId (8) variable for DXOP_OUTPUT_CONTROL_POINT_ID (107)"
+    );
 
     // DS 6.5
     let ds_dxbc = build_dxil_ds65_hardening_dxbc();

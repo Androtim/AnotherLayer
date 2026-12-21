@@ -3154,15 +3154,21 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut runtime_array_elem_types: Vec<(u32, u32)> = Vec::new();
     let mut image_or_sampler_types: BTreeSet<u32> = BTreeSet::new();
     let mut desc_var_pointees: Vec<u32> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum PendingMerge {
+        Selection,
+        Loop,
+    }
     let mut selection_merge_count = 0usize;
     let mut loop_merge_count = 0usize;
-    let mut expect_merge_terminator = false;
+    let mut pending_merge: Option<PendingMerge> = None;
     let mut in_function = false;
     let mut in_block = false;
     let mut cur_fn_ret_ty: Option<u32> = None;
     let mut fn_labels = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
     let mut fn_switch_tails: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut pending_defined_id_refs: Vec<(&'static str, u32)> = Vec::new();
     let mut pending_branch_cond_checks: Vec<u32> = Vec::new();
     let mut pending_switch_checks: Vec<u32> = Vec::new();
     let mut pending_return_checks: Vec<(Option<u32>, Option<u32>)> = Vec::new();
@@ -3222,16 +3228,29 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         let ops = &words[idx + 1..idx + wc];
         instruction_count += 1;
 
-        if expect_merge_terminator {
-            if !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH) {
-                return Err(AlError::parse(
-                    "shader::spirv",
-                    format!(
-                        "OpSelectionMerge / OpLoopMerge must be immediately followed by OpBranch, OpBranchConditional, or OpSwitch (got opcode {op})"
-                    ),
-                ));
+        if let Some(merge_kind) = pending_merge.take() {
+            match merge_kind {
+                PendingMerge::Selection => {
+                    if !matches!(op, OP_BRANCH_CONDITIONAL | OP_SWITCH) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpSelectionMerge must be immediately followed by OpBranchConditional or OpSwitch (got opcode {op})"
+                            ),
+                        ));
+                    }
+                }
+                PendingMerge::Loop => {
+                    if !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpLoopMerge must be immediately followed by OpBranch or OpBranchConditional (got opcode {op})"
+                            ),
+                        ));
+                    }
+                }
             }
-            expect_merge_terminator = false;
         }
 
         if op == OP_EXT_INST_IMPORT && ops.len() >= 2 {
@@ -4389,7 +4408,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 fn_label_refs.push(("OpSelectionMerge", ops[0]));
                 selection_merge_count += 1;
-                expect_merge_terminator = true;
+                pending_merge = Some(PendingMerge::Selection);
             }
             OP_LOOP_MERGE => {
                 if !in_block || ops.len() < 3 {
@@ -4398,10 +4417,19 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         "malformed OpLoopMerge outside block or missing merge/continue targets",
                     ));
                 }
+                if ops[0] == ops[1] {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpLoopMerge merge target %{0} and continue target %{1} must be distinct OpLabel IDs",
+                            ops[0], ops[1]
+                        ),
+                    ));
+                }
                 fn_label_refs.push(("OpLoopMerge", ops[0]));
                 fn_label_refs.push(("OpLoopMerge continue", ops[1]));
                 loop_merge_count += 1;
-                expect_merge_terminator = true;
+                pending_merge = Some(PendingMerge::Loop);
             }
             _ => {}
         }
@@ -4505,6 +4533,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             | 146 // OpMatrixTimesMatrix
             | 147 // OpOuterProduct
             | 148 // OpDot
+            | 149 // OpIAddCarry
+            | 150 // OpISubBorrow
             | 151 // OpUMulExtended
             | 152 // OpSMulExtended
             | 154 // OpAny
@@ -4633,6 +4663,259 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             }
             if ops.len() >= 2 && ops[1] == id {
                 id_types.insert(id, ops[0]);
+            }
+        }
+
+        if in_function {
+            match op {
+                // Result-type + value operands for common value instructions inside functions.
+                60 // OpImageTexelPointer
+                | OP_VECTOR_INSERT_DYNAMIC
+                | OP_BIT_FIELD_S_EXTRACT
+                | OP_BIT_FIELD_U_EXTRACT
+                | OP_BIT_FIELD_INSERT
+                | OP_SELECT
+                | OP_GROUP_NON_UNIFORM_SHUFFLE
+                | OP_GROUP_NON_UNIFORM_QUAD_BROADCAST
+                | OP_GROUP_NON_UNIFORM_QUAD_SWAP
+                | 229 // OpAtomicExchange
+                | 230 // OpAtomicCompareExchange
+                | OP_ATOMIC_I_ADD
+                | 235 // OpAtomicISub
+                | 236 // OpAtomicSMin
+                | 237 // OpAtomicUMin
+                | 238 // OpAtomicSMax
+                | 239 // OpAtomicUMax
+                | 240 // OpAtomicAnd
+                | 241 // OpAtomicOr
+                | 242 // OpAtomicXor
+                => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    for &oid in ops.iter().skip(2) {
+                        pending_defined_id_refs.push(("operand", oid));
+                    }
+                }
+                OP_ACCESS_CHAIN
+                | OP_IN_BOUNDS_ACCESS_CHAIN
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_COPY_OBJECT
+                | OP_VECTOR_EXTRACT_DYNAMIC
+                | 84 // OpTranspose
+                | OP_CONVERT_F_TO_U
+                | 110 // OpConvertFToS
+                | 111 // OpConvertSToF
+                | OP_CONVERT_U_TO_F
+                | OP_U_CONVERT
+                | OP_S_CONVERT
+                | OP_F_CONVERT
+                | OP_BITCAST
+                | 126 // OpSNegate
+                | 127 // OpFNegate
+                | OP_I_ADD
+                | OP_F_ADD
+                | OP_I_SUB
+                | OP_F_SUB
+                | OP_I_MUL
+                | OP_F_MUL
+                | 134 // OpUDiv
+                | 135 // OpSDiv
+                | OP_F_DIV
+                | 137 // OpUMod
+                | 138 // OpSRem
+                | 139 // OpSMod
+                | 140 // OpFRem
+                | 141 // OpFMod
+                | 142 // OpVectorTimesScalar
+                | 143 // OpMatrixTimesScalar
+                | 144 // OpVectorTimesMatrix
+                | 145 // OpMatrixTimesVector
+                | 146 // OpMatrixTimesMatrix
+                | 147 // OpOuterProduct
+                | 148 // OpDot
+                | 149 // OpIAddCarry
+                | 150 // OpISubBorrow
+                | 151 // OpUMulExtended
+                | 152 // OpSMulExtended
+                | 154 // OpAny
+                | 155 // OpAll
+                | 156 // OpIsNan
+                | 157 // OpIsInf
+                | 164 // OpLogicalEqual
+                | 165 // OpLogicalNotEqual
+                | 166 // OpLogicalOr
+                | 167 // OpLogicalAnd
+                | 168 // OpLogicalNot
+                | OP_I_EQUAL
+                | OP_I_NOT_EQUAL
+                | OP_U_GREATER_THAN
+                | OP_S_GREATER_THAN
+                | OP_U_GREATER_THAN_EQUAL
+                | OP_S_GREATER_THAN_EQUAL
+                | OP_U_LESS_THAN
+                | OP_S_LESS_THAN
+                | OP_U_LESS_THAN_EQUAL
+                | OP_S_LESS_THAN_EQUAL
+                | OP_F_ORD_EQUAL
+                | 181 // OpFUnordEqual
+                | 182 // OpFOrdNotEqual
+                | 183 // OpFUnordNotEqual
+                | OP_F_ORD_LESS_THAN
+                | 185 // OpFUnordLessThan
+                | OP_F_ORD_GREATER_THAN
+                | 187 // OpFUnordGreaterThan
+                | OP_F_ORD_LESS_THAN_EQUAL
+                | 189 // OpFUnordLessThanEqual
+                | OP_F_ORD_GREATER_THAN_EQUAL
+                | 191 // OpFUnordGreaterThanEqual
+                | OP_SHIFT_LEFT_LOGICAL
+                | OP_SHIFT_RIGHT_LOGICAL
+                | 195 // OpShiftRightArithmetic
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_BITWISE_AND
+                | OP_NOT
+                | 204 // OpBitReverse
+                | 205 // OpBitCount
+                | OP_DPDX
+                | OP_DPDY
+                | OP_FWIDTH
+                | OP_DPDX_FINE
+                | OP_DPDY_FINE
+                | OP_FWIDTH_FINE
+                | OP_DPDX_COARSE
+                | OP_DPDY_COARSE
+                | OP_FWIDTH_COARSE
+                | OP_GROUP_NON_UNIFORM_ELECT
+                | OP_GROUP_NON_UNIFORM_ALL
+                | OP_GROUP_NON_UNIFORM_ANY
+                | OP_GROUP_NON_UNIFORM_ALL_EQUAL
+                | OP_GROUP_NON_UNIFORM_BROADCAST_FIRST
+                | OP_GROUP_NON_UNIFORM_BALLOT
+                | OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    for (i, &oid) in ops.iter().enumerate().skip(2) {
+                        if op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT && i == 3 {
+                            // GroupOperation literal operand at index 3.
+                            continue;
+                        }
+                        pending_defined_id_refs.push(("operand", oid));
+                    }
+                }
+                OP_COMPOSITE_EXTRACT | 68 // OpArrayLength
+                => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    if let Some(&base_id) = ops.get(2) {
+                        pending_defined_id_refs.push(("operand", base_id));
+                    }
+                }
+                OP_COMPOSITE_INSERT | OP_VECTOR_SHUFFLE => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    if let Some(&id0) = ops.get(2) {
+                        pending_defined_id_refs.push(("operand", id0));
+                    }
+                    if let Some(&id1) = ops.get(3) {
+                        pending_defined_id_refs.push(("operand", id1));
+                    }
+                }
+                OP_GROUP_NON_UNIFORM_I_ADD
+                | OP_GROUP_NON_UNIFORM_F_ADD
+                | OP_GROUP_NON_UNIFORM_I_MUL
+                | OP_GROUP_NON_UNIFORM_F_MUL
+                | OP_GROUP_NON_UNIFORM_S_MIN
+                | OP_GROUP_NON_UNIFORM_U_MIN
+                | OP_GROUP_NON_UNIFORM_F_MIN
+                | OP_GROUP_NON_UNIFORM_S_MAX
+                | OP_GROUP_NON_UNIFORM_U_MAX
+                | OP_GROUP_NON_UNIFORM_F_MAX
+                | OP_GROUP_NON_UNIFORM_BITWISE_AND
+                | OP_GROUP_NON_UNIFORM_BITWISE_OR
+                | OP_GROUP_NON_UNIFORM_BITWISE_XOR => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    if let Some(&scope_id) = ops.get(2) {
+                        pending_defined_id_refs.push(("operand", scope_id));
+                    }
+                    // ops[3] is GroupOperation literal.
+                    if let Some(&val_id) = ops.get(4) {
+                        pending_defined_id_refs.push(("operand", val_id));
+                    }
+                    if let Some(&cluster_id) = ops.get(5) {
+                        pending_defined_id_refs.push(("operand", cluster_id));
+                    }
+                }
+                OP_EXT_INST => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    if let Some(&set_id) = ops.get(2) {
+                        pending_defined_id_refs.push(("operand", set_id));
+                        if glsl_ext_ids.contains(&set_id) {
+                            for &arg_id in ops.iter().skip(4) {
+                                pending_defined_id_refs.push(("operand", arg_id));
+                            }
+                        }
+                    }
+                }
+                OP_LOAD => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    if let Some(&ptr_id) = ops.get(2) {
+                        pending_defined_id_refs.push(("operand", ptr_id));
+                    }
+                }
+                OP_STORE => {
+                    if let Some(&ptr_id) = ops.first() {
+                        pending_defined_id_refs.push(("operand", ptr_id));
+                    }
+                    if let Some(&val_id) = ops.get(1) {
+                        pending_defined_id_refs.push(("operand", val_id));
+                    }
+                }
+                OP_PHI => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    let mut i = 2;
+                    while i + 1 < ops.len() {
+                        pending_defined_id_refs.push(("operand", ops[i]));
+                        i += 2;
+                    }
+                }
+                OP_FUNCTION_CALL => {
+                    if let Some(&ty_id) = ops.first() {
+                        pending_defined_id_refs.push(("result type", ty_id));
+                    }
+                    for &oid in ops.iter().skip(2) {
+                        pending_defined_id_refs.push(("operand", oid));
+                    }
+                }
+                OP_BRANCH_CONDITIONAL => {
+                    if let Some(&cond_id) = ops.first() {
+                        pending_defined_id_refs.push(("operand", cond_id));
+                    }
+                }
+                OP_SWITCH => {
+                    if let Some(&sel_id) = ops.first() {
+                        pending_defined_id_refs.push(("operand", sel_id));
+                    }
+                }
+                OP_RETURN_VALUE => {
+                    if let Some(&val_id) = ops.first() {
+                        pending_defined_id_refs.push(("operand", val_id));
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -5826,6 +6109,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                     ));
                 }
             }
+        }
+    }
+    for (kind, ref_id) in pending_defined_id_refs {
+        if ref_id == 0 || ref_id >= bound || !defined_ids.contains(&ref_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("function body references undefined {kind} ID %{ref_id} (bound={bound})"),
+            ));
         }
     }
     let is_tess_model = matches!(

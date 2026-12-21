@@ -417,6 +417,26 @@ pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_I16: u16 = 0x3C9;
 pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_U16: u16 = 0x3CA;
 pub(crate) const SM5_OP_WAVE_READ_LANE_FIRST_F16: u16 = 0x3CB;
 pub(crate) const SM5_OP_WAVE_MATCH: u16 = 0x3CC;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X_64: u16 = 0x3CD;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X_F64: u16 = 0x3CE;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y_64: u16 = 0x3CF;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y_F64: u16 = 0x3D0;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG_64: u16 = 0x3D1;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG_F64: u16 = 0x3D2;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT_64: u16 = 0x3D3;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT_F64: u16 = 0x3D4;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X_I16: u16 = 0x3D5;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X_U16: u16 = 0x3D6;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_X_F16: u16 = 0x3D7;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y_I16: u16 = 0x3D8;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y_U16: u16 = 0x3D9;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_Y_F16: u16 = 0x3DA;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG_I16: u16 = 0x3DB;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG_U16: u16 = 0x3DC;
+pub(crate) const SM5_OP_QUAD_READ_ACROSS_DIAG_F16: u16 = 0x3DD;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT_I16: u16 = 0x3DE;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT_U16: u16 = 0x3DF;
+pub(crate) const SM5_OP_QUAD_READ_LANE_AT_F16: u16 = 0x3E0;
 // Internal D3D10_SB_RESOURCE_DIMENSION token for RaytracingAccelerationStructure (fits 5-bit field; 1..=12 are standard).
 pub(crate) const SM5_RES_DIM_ACCELERATION_STRUCTURE: u32 = 13;
 
@@ -987,6 +1007,26 @@ pub enum Sm5Opcode {
     WaveReadLaneFirstU16,
     WaveReadLaneFirstF16,
     WaveMatch,
+    QuadReadAcrossX64,
+    QuadReadAcrossXF64,
+    QuadReadAcrossY64,
+    QuadReadAcrossYF64,
+    QuadReadAcrossDiag64,
+    QuadReadAcrossDiagF64,
+    QuadReadLaneAt64,
+    QuadReadLaneAtF64,
+    QuadReadAcrossXI16,
+    QuadReadAcrossXU16,
+    QuadReadAcrossXF16,
+    QuadReadAcrossYI16,
+    QuadReadAcrossYU16,
+    QuadReadAcrossYF16,
+    QuadReadAcrossDiagI16,
+    QuadReadAcrossDiagU16,
+    QuadReadAcrossDiagF16,
+    QuadReadLaneAtI16,
+    QuadReadLaneAtU16,
+    QuadReadLaneAtF16,
     F32ToF64,
     F64ToF32,
     F64ToI32,
@@ -2078,6 +2118,26 @@ fn decode_opcode(raw: u16) -> Sm5Opcode {
         SM5_OP_WAVE_READ_LANE_FIRST_U16 => Sm5Opcode::WaveReadLaneFirstU16,
         SM5_OP_WAVE_READ_LANE_FIRST_F16 => Sm5Opcode::WaveReadLaneFirstF16,
         SM5_OP_WAVE_MATCH => Sm5Opcode::WaveMatch,
+        SM5_OP_QUAD_READ_ACROSS_X_64 => Sm5Opcode::QuadReadAcrossX64,
+        SM5_OP_QUAD_READ_ACROSS_X_F64 => Sm5Opcode::QuadReadAcrossXF64,
+        SM5_OP_QUAD_READ_ACROSS_Y_64 => Sm5Opcode::QuadReadAcrossY64,
+        SM5_OP_QUAD_READ_ACROSS_Y_F64 => Sm5Opcode::QuadReadAcrossYF64,
+        SM5_OP_QUAD_READ_ACROSS_DIAG_64 => Sm5Opcode::QuadReadAcrossDiag64,
+        SM5_OP_QUAD_READ_ACROSS_DIAG_F64 => Sm5Opcode::QuadReadAcrossDiagF64,
+        SM5_OP_QUAD_READ_LANE_AT_64 => Sm5Opcode::QuadReadLaneAt64,
+        SM5_OP_QUAD_READ_LANE_AT_F64 => Sm5Opcode::QuadReadLaneAtF64,
+        SM5_OP_QUAD_READ_ACROSS_X_I16 => Sm5Opcode::QuadReadAcrossXI16,
+        SM5_OP_QUAD_READ_ACROSS_X_U16 => Sm5Opcode::QuadReadAcrossXU16,
+        SM5_OP_QUAD_READ_ACROSS_X_F16 => Sm5Opcode::QuadReadAcrossXF16,
+        SM5_OP_QUAD_READ_ACROSS_Y_I16 => Sm5Opcode::QuadReadAcrossYI16,
+        SM5_OP_QUAD_READ_ACROSS_Y_U16 => Sm5Opcode::QuadReadAcrossYU16,
+        SM5_OP_QUAD_READ_ACROSS_Y_F16 => Sm5Opcode::QuadReadAcrossYF16,
+        SM5_OP_QUAD_READ_ACROSS_DIAG_I16 => Sm5Opcode::QuadReadAcrossDiagI16,
+        SM5_OP_QUAD_READ_ACROSS_DIAG_U16 => Sm5Opcode::QuadReadAcrossDiagU16,
+        SM5_OP_QUAD_READ_ACROSS_DIAG_F16 => Sm5Opcode::QuadReadAcrossDiagF16,
+        SM5_OP_QUAD_READ_LANE_AT_I16 => Sm5Opcode::QuadReadLaneAtI16,
+        SM5_OP_QUAD_READ_LANE_AT_U16 => Sm5Opcode::QuadReadLaneAtU16,
+        SM5_OP_QUAD_READ_LANE_AT_F16 => Sm5Opcode::QuadReadLaneAtF16,
         SM5_OP_F32_TO_F64 => Sm5Opcode::F32ToF64,
         SM5_OP_F64_TO_F32 => Sm5Opcode::F64ToF32,
         SM5_OP_F64_TO_I32 => Sm5Opcode::F64ToI32,

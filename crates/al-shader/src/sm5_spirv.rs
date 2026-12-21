@@ -1930,7 +1930,27 @@ fn collect_decls(container: &DxbcContainer, prog: &Sm5Program) -> Result<Program
             Sm5Opcode::QuadReadAcrossX
             | Sm5Opcode::QuadReadAcrossY
             | Sm5Opcode::QuadReadAcrossDiag
-            | Sm5Opcode::QuadReadLaneAt => {
+            | Sm5Opcode::QuadReadLaneAt
+            | Sm5Opcode::QuadReadAcrossX64
+            | Sm5Opcode::QuadReadAcrossXF64
+            | Sm5Opcode::QuadReadAcrossY64
+            | Sm5Opcode::QuadReadAcrossYF64
+            | Sm5Opcode::QuadReadAcrossDiag64
+            | Sm5Opcode::QuadReadAcrossDiagF64
+            | Sm5Opcode::QuadReadLaneAt64
+            | Sm5Opcode::QuadReadLaneAtF64
+            | Sm5Opcode::QuadReadAcrossXI16
+            | Sm5Opcode::QuadReadAcrossXU16
+            | Sm5Opcode::QuadReadAcrossXF16
+            | Sm5Opcode::QuadReadAcrossYI16
+            | Sm5Opcode::QuadReadAcrossYU16
+            | Sm5Opcode::QuadReadAcrossYF16
+            | Sm5Opcode::QuadReadAcrossDiagI16
+            | Sm5Opcode::QuadReadAcrossDiagU16
+            | Sm5Opcode::QuadReadAcrossDiagF16
+            | Sm5Opcode::QuadReadLaneAtI16
+            | Sm5Opcode::QuadReadLaneAtU16
+            | Sm5Opcode::QuadReadLaneAtF16 => {
                 uses_subgroup = true;
                 uses_subgroup_quad = true;
             }
@@ -12926,6 +12946,222 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::QuadReadAcrossX64
+            | Sm5Opcode::QuadReadAcrossXF64
+            | Sm5Opcode::QuadReadAcrossY64
+            | Sm5Opcode::QuadReadAcrossYF64
+            | Sm5Opcode::QuadReadAcrossDiag64
+            | Sm5Opcode::QuadReadAcrossDiagF64 => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (dir_val, is_f64) = match insn.opcode {
+                    Sm5Opcode::QuadReadAcrossX64 => (0u32, false),
+                    Sm5Opcode::QuadReadAcrossXF64 => (0u32, true),
+                    Sm5Opcode::QuadReadAcrossY64 => (1u32, false),
+                    Sm5Opcode::QuadReadAcrossYF64 => (1u32, true),
+                    Sm5Opcode::QuadReadAcrossDiag64 => (2u32, false),
+                    Sm5Opcode::QuadReadAcrossDiagF64 => (2u32, true),
+                    _ => unreachable!(),
+                };
+                let op_ty = if is_f64 {
+                    self.ensure_f64_type()
+                } else {
+                    self.ensure_u64_type()
+                };
+                let t_u64 = self.ensure_u64_type();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let dir = self.const_u32(dir_val);
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                        let in_val = if is_f64 {
+                            self.bitcast(op_ty, u64_val)
+                        } else {
+                            u64_val
+                        };
+                        let res =
+                            self.emit(OP_GROUP_NON_UNIFORM_QUAD_SWAP, op_ty, &[scope, in_val, dir]);
+                        let res_u64 = if is_f64 {
+                            self.bitcast(t_u64, res)
+                        } else {
+                            res
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::QuadReadLaneAt64 | Sm5Opcode::QuadReadLaneAtF64 => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let is_f64 = insn.opcode == Sm5Opcode::QuadReadLaneAtF64;
+                let op_ty = if is_f64 {
+                    self.ensure_f64_type()
+                } else {
+                    self.ensure_u64_type()
+                };
+                let t_u64 = self.ensure_u64_type();
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let srcs = self.eval_src_masked(s_src, RegValKind::U32Raw, mask)?;
+                let mut out = [0u32; 4];
+                for comp in 0..2 {
+                    let lo_bit = 1u8 << (comp * 2);
+                    let hi_bit = 1u8 << (comp * 2 + 1);
+                    if (mask & (lo_bit | hi_bit)) != 0 {
+                        let u64_val = self.pack_u64(srcs[comp * 2], srcs[comp * 2 + 1]);
+                        let in_val = if is_f64 {
+                            self.bitcast(op_ty, u64_val)
+                        } else {
+                            u64_val
+                        };
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                            op_ty,
+                            &[scope, in_val, lane_id],
+                        );
+                        let res_u64 = if is_f64 {
+                            self.bitcast(t_u64, res)
+                        } else {
+                            res
+                        };
+                        let (lo, hi) = self.unpack_u64(res_u64);
+                        out[comp * 2] = lo;
+                        out[comp * 2 + 1] = hi;
+                    }
+                }
+                self.write_dst(dst, out, RegValKind::U32Raw, false)?;
+            }
+
+            Sm5Opcode::QuadReadAcrossXI16
+            | Sm5Opcode::QuadReadAcrossXU16
+            | Sm5Opcode::QuadReadAcrossXF16
+            | Sm5Opcode::QuadReadAcrossYI16
+            | Sm5Opcode::QuadReadAcrossYU16
+            | Sm5Opcode::QuadReadAcrossYF16
+            | Sm5Opcode::QuadReadAcrossDiagI16
+            | Sm5Opcode::QuadReadAcrossDiagU16
+            | Sm5Opcode::QuadReadAcrossDiagF16 => {
+                let (dst, s_src) = ops2(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (dir_val, elem_kind) = match insn.opcode {
+                    Sm5Opcode::QuadReadAcrossXI16 => (0u32, 1u8),
+                    Sm5Opcode::QuadReadAcrossXU16 => (0u32, 0u8),
+                    Sm5Opcode::QuadReadAcrossXF16 => (0u32, 2u8),
+                    Sm5Opcode::QuadReadAcrossYI16 => (1u32, 1u8),
+                    Sm5Opcode::QuadReadAcrossYU16 => (1u32, 0u8),
+                    Sm5Opcode::QuadReadAcrossYF16 => (1u32, 2u8),
+                    Sm5Opcode::QuadReadAcrossDiagI16 => (2u32, 1u8),
+                    Sm5Opcode::QuadReadAcrossDiagU16 => (2u32, 0u8),
+                    Sm5Opcode::QuadReadAcrossDiagF16 => (2u32, 2u8),
+                    _ => unreachable!(),
+                };
+                let (op_ty, src_kind, widen_op, narrow_op, out_ty) = match elem_kind {
+                    2 => (
+                        self.ensure_f16_type(),
+                        RegValKind::F32,
+                        OP_F_CONVERT,
+                        OP_F_CONVERT,
+                        self.t_f32,
+                    ),
+                    1 => (
+                        self.ensure_i16_type(),
+                        RegValKind::S32,
+                        OP_S_CONVERT,
+                        OP_S_CONVERT,
+                        self.t_i32,
+                    ),
+                    _ => (
+                        self.ensure_u16_type(),
+                        RegValKind::U32Raw,
+                        OP_U_CONVERT,
+                        OP_U_CONVERT,
+                        self.t_u32,
+                    ),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let dir = self.const_u32(dir_val);
+                let srcs = self.eval_src_masked(s_src, src_kind, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let narrowed = self.emit(narrow_op, op_ty, &[srcs[lane]]);
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_QUAD_SWAP,
+                            op_ty,
+                            &[scope, narrowed, dir],
+                        );
+                        out[lane] = self.emit(widen_op, out_ty, &[res]);
+                    }
+                }
+                self.write_dst(dst, out, src_kind, false)?;
+            }
+
+            Sm5Opcode::QuadReadLaneAtI16
+            | Sm5Opcode::QuadReadLaneAtU16
+            | Sm5Opcode::QuadReadLaneAtF16 => {
+                let (dst, s_src, s_lane) = ops3(insn)?;
+                let mask = dst.write_mask & 0xF;
+                if mask == 0 {
+                    return Ok(());
+                }
+                let (op_ty, src_kind, widen_op, narrow_op, out_ty) = match insn.opcode {
+                    Sm5Opcode::QuadReadLaneAtF16 => (
+                        self.ensure_f16_type(),
+                        RegValKind::F32,
+                        OP_F_CONVERT,
+                        OP_F_CONVERT,
+                        self.t_f32,
+                    ),
+                    Sm5Opcode::QuadReadLaneAtI16 => (
+                        self.ensure_i16_type(),
+                        RegValKind::S32,
+                        OP_S_CONVERT,
+                        OP_S_CONVERT,
+                        self.t_i32,
+                    ),
+                    _ => (
+                        self.ensure_u16_type(),
+                        RegValKind::U32Raw,
+                        OP_U_CONVERT,
+                        OP_U_CONVERT,
+                        self.t_u32,
+                    ),
+                };
+                let scope = self.const_u32(SCOPE_SUBGROUP);
+                let lane_id = self.eval_src_masked(s_lane, RegValKind::U32Raw, 0x1)?[0];
+                let srcs = self.eval_src_masked(s_src, src_kind, mask)?;
+                let mut out = [0u32; 4];
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) != 0 {
+                        let narrowed = self.emit(narrow_op, op_ty, &[srcs[lane]]);
+                        let res = self.emit(
+                            OP_GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                            op_ty,
+                            &[scope, narrowed, lane_id],
+                        );
+                        out[lane] = self.emit(widen_op, out_ty, &[res]);
+                    }
+                }
+                self.write_dst(dst, out, src_kind, false)?;
             }
 
             Sm5Opcode::Atomic64Iadd

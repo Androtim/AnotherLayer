@@ -5287,21 +5287,19 @@ fn emit_wave_intrinsic(
             let val = l.eval_expr(&args[0])?;
             let sk = val.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
             let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
-            if name == "WaveReadLaneAt" && is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
-                l.free_val(&val);
-                return Err(l.err(
-                    span,
-                    "X3017",
-                    "`WaveReadLaneAt` supports up to 2-component 64-bit vectors in SM5 lowering",
-                ));
-            }
             let lane_raw = l.eval_expr(&args[1])?;
             let lane = l.cast_val(&lane_raw, &Ty::Scalar(ScalarTy::Uint), args[1].span)?;
             l.free_val(&lane_raw);
             let mask = ty_mask(&val.ty);
-            let dst = l.alloc_temp();
             let op = if name == "QuadReadLaneAt" {
-                OP_QUAD_READ_LANE_AT
+                match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_QUAD_READ_LANE_AT_64,
+                    ScalarTy::Double => OP_QUAD_READ_LANE_AT_F64,
+                    ScalarTy::Int16 => OP_QUAD_READ_LANE_AT_I16,
+                    ScalarTy::Uint16 => OP_QUAD_READ_LANE_AT_U16,
+                    ScalarTy::Float16 => OP_QUAD_READ_LANE_AT_F16,
+                    _ => OP_QUAD_READ_LANE_AT,
+                }
             } else {
                 match sk {
                     ScalarTy::Int64 | ScalarTy::Uint64 => OP_WAVE_READ_LANE_AT_64,
@@ -5312,23 +5310,30 @@ fn emit_wave_intrinsic(
                     _ => OP_WAVE_READ_LANE_AT,
                 }
             };
-            l.sm5.emit_body(
-                op,
-                false,
-                false,
-                &[
-                    Op::dst_r(dst, mask),
-                    Op::src_r(val.regs[0], [0, 1, 2, 3]),
-                    Op::src_r(lane.regs[0], [0, 0, 0, 0]),
-                ],
-            );
+            let mut regs = Vec::with_capacity(val.regs.len());
+            for (i, &src_reg) in val.regs.iter().enumerate() {
+                let dst = l.alloc_temp();
+                let rmask = if is_64 {
+                    f64_reg_mask(&val.ty, i)
+                } else {
+                    mask
+                };
+                l.sm5.emit_body(
+                    op,
+                    false,
+                    false,
+                    &[
+                        Op::dst_r(dst, rmask),
+                        Op::src_r(src_reg, [0, 1, 2, 3]),
+                        Op::src_r(lane.regs[0], [0, 0, 0, 0]),
+                    ],
+                );
+                regs.push(dst);
+            }
             let out_ty = val.ty.clone();
             l.free_val(&val);
             l.free_val(&lane);
-            Ok(Val {
-                ty: out_ty,
-                regs: vec![dst],
-            })
+            Ok(Val { ty: out_ty, regs })
         }
         "WaveReadLaneFirst"
         | "QuadReadAcrossX"
@@ -5341,14 +5346,6 @@ fn emit_wave_intrinsic(
             let val = l.eval_expr(&args[0])?;
             let sk = val.ty.scalar_kind().unwrap_or(ScalarTy::Uint);
             let is_64 = matches!(sk, ScalarTy::Int64 | ScalarTy::Uint64 | ScalarTy::Double);
-            if name == "WaveReadLaneFirst" && is_64 && matches!(val.ty, Ty::Vec(_, n) if n > 2) {
-                l.free_val(&val);
-                return Err(l.err(
-                    span,
-                    "X3017",
-                    "`WaveReadLaneFirst` supports up to 2-component 64-bit vectors in SM5 lowering",
-                ));
-            }
             let op = match name {
                 "WaveReadLaneFirst" => match sk {
                     ScalarTy::Int64 | ScalarTy::Uint64 => OP_WAVE_READ_LANE_FIRST_64,
@@ -5358,24 +5355,51 @@ fn emit_wave_intrinsic(
                     ScalarTy::Float16 => OP_WAVE_READ_LANE_FIRST_F16,
                     _ => OP_WAVE_READ_LANE_FIRST,
                 },
-                "QuadReadAcrossX" | "QuadSwapX" => OP_QUAD_READ_ACROSS_X,
-                "QuadReadAcrossY" | "QuadSwapY" => OP_QUAD_READ_ACROSS_Y,
-                _ => OP_QUAD_READ_ACROSS_DIAG,
+                "QuadReadAcrossX" | "QuadSwapX" => match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_QUAD_READ_ACROSS_X_64,
+                    ScalarTy::Double => OP_QUAD_READ_ACROSS_X_F64,
+                    ScalarTy::Int16 => OP_QUAD_READ_ACROSS_X_I16,
+                    ScalarTy::Uint16 => OP_QUAD_READ_ACROSS_X_U16,
+                    ScalarTy::Float16 => OP_QUAD_READ_ACROSS_X_F16,
+                    _ => OP_QUAD_READ_ACROSS_X,
+                },
+                "QuadReadAcrossY" | "QuadSwapY" => match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_QUAD_READ_ACROSS_Y_64,
+                    ScalarTy::Double => OP_QUAD_READ_ACROSS_Y_F64,
+                    ScalarTy::Int16 => OP_QUAD_READ_ACROSS_Y_I16,
+                    ScalarTy::Uint16 => OP_QUAD_READ_ACROSS_Y_U16,
+                    ScalarTy::Float16 => OP_QUAD_READ_ACROSS_Y_F16,
+                    _ => OP_QUAD_READ_ACROSS_Y,
+                },
+                _ => match sk {
+                    ScalarTy::Int64 | ScalarTy::Uint64 => OP_QUAD_READ_ACROSS_DIAG_64,
+                    ScalarTy::Double => OP_QUAD_READ_ACROSS_DIAG_F64,
+                    ScalarTy::Int16 => OP_QUAD_READ_ACROSS_DIAG_I16,
+                    ScalarTy::Uint16 => OP_QUAD_READ_ACROSS_DIAG_U16,
+                    ScalarTy::Float16 => OP_QUAD_READ_ACROSS_DIAG_F16,
+                    _ => OP_QUAD_READ_ACROSS_DIAG,
+                },
             };
             let mask = ty_mask(&val.ty);
-            let dst = l.alloc_temp();
-            l.sm5.emit_body(
-                op,
-                false,
-                false,
-                &[Op::dst_r(dst, mask), Op::src_r(val.regs[0], [0, 1, 2, 3])],
-            );
+            let mut regs = Vec::with_capacity(val.regs.len());
+            for (i, &src_reg) in val.regs.iter().enumerate() {
+                let dst = l.alloc_temp();
+                let rmask = if is_64 {
+                    f64_reg_mask(&val.ty, i)
+                } else {
+                    mask
+                };
+                l.sm5.emit_body(
+                    op,
+                    false,
+                    false,
+                    &[Op::dst_r(dst, rmask), Op::src_r(src_reg, [0, 1, 2, 3])],
+                );
+                regs.push(dst);
+            }
             let out_ty = val.ty.clone();
             l.free_val(&val);
-            Ok(Val {
-                ty: out_ty,
-                regs: vec![dst],
-            })
+            Ok(Val { ty: out_ty, regs })
         }
         "WaveActiveAllEqual" => {
             expect_arg_count(l, name, args, 1, span)?;
