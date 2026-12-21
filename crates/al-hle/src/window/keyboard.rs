@@ -38,10 +38,14 @@ impl WindowRuntime {
             (captured.layout, captured.symbol, captured.composition)
         } else if tag == 0 {
             let layout = api.current_layout(win.guest_tid);
-            let keys = sync_keys.get(&win.owner).map_or(&[0; 256], |s| &s.keys);
+            let snapshot = sync_keys.get(&win.owner).map(|s| &s.snapshot);
+            let keys = snapshot.map_or(&[0; 256], |s| &s.keys);
+            let right_alt_level = snapshot
+                .filter(|s| s.keys[165] & 128 != 0)
+                .map(|s| s.right_alt_level);
             (
                 layout.id(),
-                layout.symbol(msg.wparam as u32, keys),
+                layout.symbol_with_altgr(msg.wparam as u32, keys, right_alt_level),
                 api.composition(win.guest_tid, msg.hwnd),
             )
         } else {

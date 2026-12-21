@@ -116,15 +116,30 @@ impl Layout {
     }
 
     pub(crate) fn symbol(&self, vk: u32, state: &[u8; 256]) -> Option<(char, bool)> {
+        self.symbol_with_altgr(vk, state, None)
+    }
+
+    pub(crate) fn symbol_with_altgr(
+        &self,
+        vk: u32,
+        state: &[u8; 256],
+        right_alt: Option<bool>,
+    ) -> Option<(char, bool)> {
         let key = u16::try_from(vk).ok()?;
-        if KeyboardProfile::is_printable_vk(key) && self.uses_host_text() {
+        if self.uses_host_text() {
             // A live XKB map remains authoritative if its optional projection fails.
             let profile = self.profile.as_deref()?;
             let shift = held(state, 16, 160);
             let ctrl = held(state, 17, 162);
             let alt = held(state, 18, 164);
-            let altgr = profile.altgr && (ctrl && alt || state[165] & 128 != 0);
-            let symbol = profile.symbol(key, shift, state[20] & 1 != 0, altgr)??;
+            let caps = state[20] & 1 != 0;
+            // A posted key can distinguish ordinary right Alt from a level
+            // selector. A caller-supplied state only has Win32 modifier bits.
+            let altgr = profile.altgr && right_alt.unwrap_or(ctrl && alt || state[165] & 128 != 0);
+            if !KeyboardProfile::is_printable_vk(key) {
+                return profile.fixed_symbol(key, shift, caps, altgr, state[144] & 1 != 0)?;
+            }
+            let symbol = profile.symbol(key, shift, caps, altgr)??;
             if ctrl && !alt && !altgr {
                 // Ctrl-letter shortcuts retain their Win32 control characters.
                 if symbol.1 {
@@ -502,7 +517,8 @@ fn keyboard_unprojected_map_preserves_live_text_authority() {
     assert_eq!(map(vk, 0, &unprojected), 0x1e);
     assert_eq!(map(vk, 2, &unprojected), 0);
     assert_eq!(scan_character(u16::from(b'a'), &unprojected, false), -1);
-    assert_eq!(unprojected.symbol(9, &keys), Some(('\t', false)));
+    assert_eq!(unprojected.symbol(9, &keys), None);
+    assert_eq!(no_map.symbol(9, &keys), Some(('\t', false)));
 
     keys[162] = 128;
     keys[164] = 128;

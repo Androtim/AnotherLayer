@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 type Symbols = [Option<(char, bool)>; 8];
 type Row = (u16, u16, Symbols);
+type FixedRow = (u16, [Option<(char, bool)>; 16]);
 
 /// Immutable projection of one host keyboard group onto Windows scan codes,
 /// virtual keys and single-character states. An anonymous group has layout
@@ -14,6 +15,7 @@ pub struct KeyboardProfile {
     /// The physical right Alt acts as LevelThree in this group.
     pub altgr: bool,
     rows: Vec<Row>,
+    fixed_rows: Vec<FixedRow>,
 }
 
 impl KeyboardProfile {
@@ -26,13 +28,20 @@ impl KeyboardProfile {
     }
 
     #[cfg(target_os = "linux")]
-    fn with_id(id: u64, layout: u16, altgr: bool, mut rows: Vec<Row>) -> Self {
+    fn with_id(
+        id: u64,
+        layout: u16,
+        altgr: bool,
+        mut rows: Vec<Row>,
+        fixed_rows: Vec<FixedRow>,
+    ) -> Self {
         rows.sort_unstable_by_key(|row| row.0);
         Self {
             id,
             layout,
             altgr,
             rows,
+            fixed_rows,
         }
     }
 
@@ -71,6 +80,36 @@ impl KeyboardProfile {
         Some(states[index])
     }
 
+    /// Native character for a control or keypad VK with a fixed scan
+    /// assignment. A supported VK can be silent in the requested state.
+    /// VK_RETURN refers to the main Enter position.
+    pub fn fixed_symbol(
+        &self,
+        vk: u16,
+        shift: bool,
+        caps: bool,
+        altgr: bool,
+        num_lock: bool,
+    ) -> Option<Option<(char, bool)>> {
+        if !Self::is_fixed_text_vk(vk) {
+            return None;
+        }
+        let index = usize::from(shift)
+            | usize::from(caps) << 1
+            | usize::from(altgr) << 2
+            | usize::from(num_lock) << 3;
+        Some(
+            self.fixed_rows
+                .iter()
+                .find(|row| row.0 == vk)
+                .and_then(|row| row.1[index]),
+        )
+    }
+
+    pub(super) const fn is_fixed_text_vk(vk: u16) -> bool {
+        matches!(vk, 8 | 9 | 13 | 27 | 0x60..=0x6f)
+    }
+
     #[cfg(target_os = "linux")]
     fn verifies_standard(rows: &[Row], hint: u16) -> bool {
         let (mark_scan, mark) = match hint {
@@ -106,6 +145,7 @@ impl KeyboardProfile {
         hint: u16,
         altgr: bool,
         positions: impl IntoIterator<Item = (u16, Symbols)>,
+        fixed_rows: Vec<FixedRow>,
     ) -> Self {
         let mut rows: Vec<Row> = positions
             .into_iter()
@@ -115,7 +155,7 @@ impl KeyboardProfile {
             for (scan, vk, _) in &mut rows {
                 *vk = virtual_key_for_scan(*scan, hint).expect("printable scan");
             }
-            return Self::with_id(id, hint, altgr, rows);
+            return Self::with_id(id, hint, altgr, rows, fixed_rows);
         }
 
         // Claim only unambiguous ASCII letters before using positional VKs.
@@ -165,7 +205,7 @@ impl KeyboardProfile {
                 .next()
                 .expect("one printable VK per supported position");
         }
-        Self::with_id(id, u16::MAX, altgr, rows)
+        Self::with_id(id, u16::MAX, altgr, rows, fixed_rows)
     }
 }
 

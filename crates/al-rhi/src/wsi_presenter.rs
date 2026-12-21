@@ -1686,6 +1686,66 @@ mod os_window {
     }
 
     #[test]
+    fn keyboard_xkb_repeated_overflow_separates_snapshot_and_held_keys() {
+        use KeyAction::*;
+        use VirtualWindowEvent::Keyboard;
+        let hwnd = 0xff00_574c_0373;
+        let p = HostKey::new(80, 25, Down);
+        let shift = HostKey::new(160, 42, Down);
+        let e = HostKey::new(69, 32, Down);
+        let d = HostKey::new(68, 32, Down);
+        let layout = HostKey {
+            layout: 0x409,
+            ..HostKey::new(0, 0, Layout)
+        };
+        let tap = HostKey::new(65, 30, Down);
+        register_virtual_hwnd(hwnd, "two overflows", 1, 1, false);
+        push_virtual_hwnd_events(hwnd, &[InputUpdate::plain(p)], None, false);
+        assert_eq!(drain_virtual_hwnd_events(hwnd), [Keyboard(p)]);
+        // The layout and the two held keys now share one publication order.
+        let mut events = [e, shift, layout].map(InputUpdate::plain).to_vec();
+        events.resize(
+            8192,
+            InputUpdate::plain(HostKey {
+                action: Repeat,
+                ..p
+            }),
+        );
+        events.push(InputUpdate::plain(e.release()));
+        push_virtual_hwnd_events(hwnd, &events, None, false);
+        push_virtual_hwnd_mouse(hwnd, &[(0x201, 0, 0, 0)]);
+        // Reuse scan 32 in the new layout before the next compaction.
+        let mut events = [d, p.release()].map(InputUpdate::plain).to_vec();
+        for _ in 0..4093 {
+            events.extend([tap, tap.release()].map(InputUpdate::plain));
+        }
+        events.extend([shift.release(), d.release()].map(InputUpdate::plain));
+        push_virtual_hwnd_events(hwnd, &events, None, false);
+        let got = drain_virtual_hwnd_events(hwnd);
+        unregister_virtual_hwnd(hwnd);
+        assert_eq!(got.len(), 7);
+        assert!(matches!(got[2], VirtualWindowEvent::Mouse { .. }));
+        let keys: Vec<_> = got
+            .into_iter()
+            .filter_map(|event| match event {
+                Keyboard(key) => Some((key.action, key.scan, key.vkey)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (Layout, 0, 0),
+                (Held, 42, 160),
+                (Held, 32, 68),
+                (Up, 25, 80),
+                (Up, 42, 160),
+                (Up, 32, 68)
+            ]
+        );
+    }
+
+    #[test]
     fn linux_keyboard_overflow_release_context() {
         use KeyAction::*;
         use VirtualWindowEvent::Keyboard;
@@ -2289,16 +2349,16 @@ mod os_window {
             use VirtualWindowEvent::Keyboard;
             // Keep releases of previously delivered presses. An entire tap
             // inside discarded history is lossy, even for modifiers.
-            let mut started = BTreeMap::new();
+            let mut started = std::collections::BTreeSet::new();
             let mut lost_focus = false;
-            self.events.retain(|&(seq, event, _)| {
+            self.events.retain(|&(_, event, _)| {
                 let Keyboard(key) = event else { return true };
                 match key.action {
                     Down | Held => {
-                        started.insert(key.scan, seq);
+                        started.insert(key.scan);
                         self.held.contains_key(&key.scan)
                     }
-                    Up => !lost_focus && !started.contains_key(&key.scan),
+                    Up => !lost_focus && !started.contains(&key.scan),
                     Reset => {
                         started.clear();
                         !std::mem::replace(&mut lost_focus, true)
@@ -2316,7 +2376,9 @@ mod os_window {
             let mut current = None;
             let mut before_release = false;
             let (mut need_layout, mut need_locks) = (true, true);
-            for &(seq, event, ref profile) in self.events.iter().rev() {
+            // Restored keys can share a sequence number with the last
+            // snapshot. Use deque indices to distinguish those entries.
+            for (index, &(seq, event, ref profile)) in self.events.iter().enumerate().rev() {
                 let Keyboard(mut key) = event else { continue };
                 match key.action {
                     Layout | Locks => {
@@ -2335,7 +2397,7 @@ mod os_window {
                         need_layout = false;
                         need_locks = false;
                     }
-                    Down | Held if started.get(&key.scan) != Some(&seq) => continue,
+                    Down | Held if !started.remove(&key.scan) => continue,
                     Down | Held if !before_release => {
                         // Only trailing associations can be replayed after
                         // the final state changes. Preserve their make order.
@@ -2358,12 +2420,15 @@ mod os_window {
                     }
                     Repeat => unreachable!(),
                 }
-                keep.push(seq);
+                keep.push(index);
             }
             self.queued_keys = keep.len();
-            self.events.retain_mut(|(seq, event, _)| {
+            let mut index = 0;
+            self.events.retain_mut(|(_, event, _)| {
+                let selected = keep.last() == Some(&index);
+                index += 1;
                 let Keyboard(key) = event else { return true };
-                if keep.last() != Some(seq) {
+                if !selected {
                     return false;
                 }
                 keep.pop();

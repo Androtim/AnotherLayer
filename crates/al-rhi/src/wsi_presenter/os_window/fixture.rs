@@ -16,7 +16,12 @@ impl TestKeyboard {
             xkb_compatibility {{ include "complete" }};
             xkb_symbols {{ include "pc+{symbols}" {body} }};
         }};"#
-        ) + "\0";
+        );
+        Self::from_keymap(&map)
+    }
+
+    pub fn from_keymap(source: &str) -> Self {
+        let map = format!("{source}\0");
         let path = std::env::temp_dir().join(format!(
             "al-guest-keyboard-{}-{:?}",
             std::process::id(),

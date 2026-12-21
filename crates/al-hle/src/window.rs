@@ -297,6 +297,12 @@ impl Default for CreateWindowDesc {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct KeySnapshot {
+    keys: [u8; 256],
+    right_alt_level: bool,
+}
+
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardstate
 // A thread may remove messages out of order via HWND or message filters.
 // Its newest applied snapshot spans all windows on that thread.
@@ -304,7 +310,7 @@ impl Default for CreateWindowDesc {
 struct SyncKeys {
     hwnd: u64,
     order: u64,
-    keys: [u8; 256],
+    snapshot: KeySnapshot,
 }
 
 #[derive(Default, Debug)]
@@ -331,7 +337,8 @@ impl WindowQueues {
         {
             self.sync_keys.remove(&owner);
         } else if let Some(state) = self.sync_keys.get_mut(&owner).filter(|s| s.hwnd == hwnd) {
-            state.keys.fill(0);
+            state.snapshot.keys.fill(0);
+            state.snapshot.right_alt_level = false;
         }
     }
 }
@@ -906,15 +913,20 @@ impl WindowRuntime {
                 if (0x100..=0x109).contains(&msg.message) {
                     if let Some((id, state)) = win.keyboard.dequeue(order, remove) {
                         tag = id;
-                        if let Some(keys) = state {
+                        if let Some(snapshot) = state {
                             if windows
                                 .sync_keys
                                 .get(&owner)
                                 .map_or(true, |s| order > s.order)
                             {
-                                windows
-                                    .sync_keys
-                                    .insert(owner, SyncKeys { hwnd, order, keys });
+                                windows.sync_keys.insert(
+                                    owner,
+                                    SyncKeys {
+                                        hwnd,
+                                        order,
+                                        snapshot,
+                                    },
+                                );
                             }
                         }
                     } else if remove {

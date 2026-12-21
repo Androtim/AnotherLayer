@@ -8,7 +8,7 @@ use al_rhi::wsi_presenter::{HostKey, KeyAction, KeyboardProfile};
 #[derive(Debug, Clone)]
 struct Packet {
     order: u64,
-    keys: [u8; 256],
+    snapshot: KeySnapshot,
     input: Input,
 }
 
@@ -54,6 +54,7 @@ pub(super) struct Keyboard {
     // The guest may still need a left Ctrl release even after switching
     // to a layout where right Alt no longer supplies the Ctrl modifier.
     owes_ctrl: bool,
+    right_alt_level: bool,
     awaiting_reset: bool,
     pending: VecDeque<Packet>,
     // At most one entry per observed scan or VK. Retain capacity across taps.
@@ -79,6 +80,13 @@ impl Keyboard {
         keys
     }
 
+    fn snapshot(&self, keys: [u8; 256]) -> KeySnapshot {
+        KeySnapshot {
+            keys,
+            right_alt_level: self.right_alt_level,
+        }
+    }
+
     pub(super) fn captured(&self, tag: u32, msg: WindowMessage) -> Option<Input> {
         self.recent
             .iter()
@@ -93,7 +101,11 @@ impl Keyboard {
             })
     }
 
-    pub(super) fn dequeue(&mut self, order: u64, remove: bool) -> Option<(u32, Option<[u8; 256]>)> {
+    pub(super) fn dequeue(
+        &mut self,
+        order: u64,
+        remove: bool,
+    ) -> Option<(u32, Option<KeySnapshot>)> {
         let pos = self.pending.iter().position(|k| k.order == order)?;
         let tag = order as u32;
         if !remove {
@@ -120,7 +132,7 @@ impl Keyboard {
         }
         let current = !self.awaiting_reset && packet.input.epoch == self.epoch;
         self.recent.push_back((tag, packet.input));
-        Some((tag, current.then_some(packet.keys)))
+        Some((tag, current.then_some(packet.snapshot)))
     }
 }
 
@@ -133,7 +145,7 @@ impl WindowEntry {
         sync_keys: &mut std::collections::HashMap<std::thread::ThreadId, SyncKeys>,
         level_layout: bool,
     ) {
-        let keys = self.keyboard.state(level_layout);
+        let snapshot = self.keyboard.snapshot(self.keyboard.state(level_layout));
         let epoch = self.keyboard.epoch;
         if let Some(packet) = self.keyboard.pending.back_mut().filter(|k| {
             k.input.epoch == epoch
@@ -141,14 +153,14 @@ impl WindowEntry {
                     .get(&self.owner)
                     .map_or(true, |s| k.order > s.order)
         }) {
-            packet.keys = keys;
+            packet.snapshot = snapshot;
         } else {
             sync_keys.insert(
                 self.owner,
                 SyncKeys {
                     hwnd: self.hwnd,
                     order: Messages::next_order(),
-                    keys,
+                    snapshot,
                 },
             );
         }
@@ -163,6 +175,7 @@ impl WindowEntry {
         if !awaiting_reset {
             keyboard.held.clear();
             keyboard.owes_ctrl = false;
+            keyboard.right_alt_level = false;
         }
         keyboard.recent_press.fill(0);
         keyboard.epoch = keyboard.epoch.wrapping_add(1);
@@ -246,7 +259,7 @@ impl WindowEntry {
         let order = self.messages.0.back().unwrap().0;
         self.keyboard.pending.push_back(Packet {
             order,
-            keys,
+            snapshot: self.keyboard.snapshot(keys),
             input: Input {
                 composition: api.composition(self.guest_tid, self.hwnd),
                 message,
@@ -268,7 +281,7 @@ impl WindowRuntime {
         let mut keys = q
             .sync_keys
             .get(&std::thread::current().id())
-            .map_or([0; 256], |s| s.keys);
+            .map_or([0; 256], |s| s.snapshot.keys);
         drop(q);
         for vk in [1, 2, 4, 5, 6] {
             if al_rhi::linux_virtual_hwnd_key_down(None, vk) {
@@ -289,7 +302,7 @@ impl WindowRuntime {
         self.queues()
             .sync_keys
             .get(&std::thread::current().id())
-            .map_or(0, |s| s.keys[vk as usize])
+            .map_or(0, |s| s.snapshot.keys[vk as usize])
     }
 
     /// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate
@@ -362,6 +375,7 @@ impl WindowRuntime {
             // A bridge with no prior keyboard did not need to send Reset.
             keyboard.held.clear();
             keyboard.owes_ctrl = false;
+            keyboard.right_alt_level = false;
             keyboard.awaiting_reset = false;
         }
         // A release carries the original make's layout. Only current reports
@@ -438,16 +452,16 @@ impl WindowRuntime {
         let mut state = keyboard.state(level_layout);
         // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup
         // AltGr supplies a synthetic Ctrl only if no real Ctrl was held.
-        let synth = key.vkey == 165
-            && if up {
-                keyboard.owes_ctrl
-            } else {
-                // An XKB key can switch from LevelThree to ordinary Alt under Shift.
-                matches!(key.action, Down | Held)
-                    && level_layout
-                    && (layout.profile.is_none() || key.altgr)
-                    && state[17] == 0
-            };
+        let right_alt_make = key.vkey == 165 && matches!(key.action, Down | Held);
+        if right_alt_make {
+            // Keep the action of the make even after Shift or the group changes.
+            keyboard.right_alt_level = level_layout && (layout.profile.is_none() || key.altgr);
+        }
+        let synth = if up && key.vkey == 165 {
+            keyboard.owes_ctrl
+        } else {
+            right_alt_make && keyboard.right_alt_level && state[17] == 0
+        };
         if synth {
             keyboard.owes_ctrl = !up;
             state = keyboard.state(level_layout);
@@ -474,18 +488,20 @@ impl WindowRuntime {
         }
         if !up {
             win.keyboard.held.insert(key.scan, key.vkey);
+        } else if key.vkey == 165 {
+            win.keyboard.right_alt_level = false;
         }
         if key.action == Held {
             win.publish_snapshot(sync_keys, level_layout);
             return;
         }
         let state = win.keyboard.state(level_layout);
-        // Right Alt remains a level selector after a real Ctrl used
-        // during its make has gone up. Keep modifier releases distinct.
+        // A genuine level selector remains active after an overlapping
+        // physical Ctrl goes up. Keep modifier releases distinct.
         let level = state[165] != 0
             && state[164] == 0
             && level_layout
-            && (layout.profile.is_none() || key.altgr || win.keyboard.owes_ctrl)
+            && (layout.profile.is_none() || win.keyboard.right_alt_level)
             && !matches!(key.vkey, 160..=165);
         let alt = !level
             && (state[18] != 0 || matches!(key.vkey, 164 | 165))

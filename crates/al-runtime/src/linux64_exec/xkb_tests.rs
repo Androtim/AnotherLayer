@@ -82,11 +82,22 @@ impl Exports {
                 keys[vk] = 128;
             }
         }
+        self.unicode_with_state((combination & 255) as u32, scan, flags, hkl, &keys)
+    }
+
+    fn unicode_with_state(
+        &self,
+        vk: u32,
+        scan: u32,
+        flags: u32,
+        hkl: usize,
+        keys: &[u8; 256],
+    ) -> (i32, [u16; 2]) {
         let mut out = [0xAAAA; 2];
         // SAFETY: Both buffers have the declared lengths.
         let count = unsafe {
             (self.unicode)(
-                (combination & 255) as u32,
+                vk,
                 scan,
                 keys.as_ptr(),
                 out.as_mut_ptr(),
@@ -604,26 +615,54 @@ fn keyboard_xkb_keypad_keeps_native_text_and_silence() {
             for (evdev, vk, scan, masks, expected) in [
                 (15, 9, 15, [0; 4], None),
                 (28, 13, 28, [0; 4], Some('\r')),
-                (78, 0x6b, 0x4e, [0; 4], None),
-                (74, 0x6d, 0x4a, [0; 4], Some('-')),
-                (79, 0x61, 0x4f, [0; 4], None),
-                (79, 0x61, 0x4f, num_lock, Some('1')),
+                (12, 0xBD, 12, [0; 4], Some('-')),
+                (78, 0x6B, 0x4E, [0; 4], None),
+                (78, 0x6B, 0x4E, num_lock, None),
+                (74, 0x6D, 0x4A, [0; 4], Some('-')),
+                (79, 0x61, 0x4F, [0; 4], None),
+                (79, 0x61, 0x4F, num_lock, Some('1')),
+                (69, 0x90, 0x145, [0; 4], None),
             ] {
-                send(&mut host, env, hwnd, masks, &[(evdev, true)]);
-                let down = take(hwnd, 0x100, vk, scan);
-                if let Some(ch) = expected {
-                    text(hwnd, &down, 0x102, ch);
-                } else {
-                    // SAFETY: PeekMessageW initialized the MSG.
-                    assert_ne!(unsafe { hle_translate_message(&down) }, 0);
-                }
-                assert!(get(hwnd, PM_REMOVE).is_none());
+                let check_text = |down: &Win64Msg| {
+                    if let Some(ch) = expected {
+                        text(hwnd, down, 0x102, ch);
+                    } else {
+                        // SAFETY: PeekMessageW initialized the MSG.
+                        assert_ne!(unsafe { hle_translate_message(down) }, 0);
+                    }
+                    assert!(
+                        get(hwnd, PM_REMOVE).is_none(),
+                        "unexpected text for VK {vk:#x}"
+                    );
+                };
 
+                send(&mut host, env, hwnd, masks, &[(evdev, true)]);
+                check_text(&take(hwnd, 0x100, vk, scan));
                 send(&mut host, env, hwnd, masks, &[(evdev, false)]);
                 let up = take(hwnd, 0x101, vk, scan);
                 // SAFETY: PeekMessageW initialized the MSG.
                 assert_ne!(unsafe { hle_translate_message(&up) }, 0);
                 assert!(get(hwnd, PM_REMOVE).is_none());
+
+                if project || matches!(vk, 9 | 0x6B) {
+                    let mut keys = [0; 256];
+                    keys[0x90] = u8::from(masks == num_lock);
+                    let wanted = expected.map_or((0, [0xAAAA; 2]), |ch| (1, [ch as u16, 0xAAAA]));
+                    let make = if scan == 0x145 {
+                        0xE045
+                    } else {
+                        u32::from(scan)
+                    };
+                    assert_eq!(api.unicode_with_state(vk as u32, make, 4, 0, &keys), wanted);
+                    // SAFETY: The fixture owns the target HWND and posts a valid key message.
+                    unsafe {
+                        assert_ne!(
+                            (api.post)(hwnd as _, 0x100, vk, 1 | (i64::from(scan) << 16)),
+                            0
+                        );
+                    }
+                    check_text(&take(hwnd, 0x100, vk, scan));
+                }
             }
         }
     });
@@ -633,6 +672,13 @@ fn keyboard_xkb_keypad_keeps_native_text_and_silence() {
 fn keyboard_xkb_right_alt_action_depends_on_press_order() {
     run_keyboard(|env, hwnd| {
         let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        let post_l = |expected| {
+            // SAFETY: Post a VK_L down to the fixture window.
+            unsafe { assert_ne!((api.post)(hwnd as _, 0x100, 76, 0x260001), 0) };
+            text(hwnd, &take(hwnd, 0x100, 76, 38), 0x102, expected);
+        };
+        let ordinary_alt = [1 << 3, 0, 0, 0];
         let mut host = TestKeyboard::with_symbols(
             "pl",
             r#"
@@ -644,23 +690,146 @@ fn keyboard_xkb_right_alt_action_depends_on_press_order() {
         take(hwnd, 0x100, 16, 42);
         send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, true)]);
         take(hwnd, 0x104, 18, 0x138);
-        send(
-            &mut host,
-            env,
-            hwnd,
-            [SHIFT, 0, 0, 0],
-            &[(100, false), (42, false)],
-        );
+        send(&mut host, env, hwnd, ordinary_alt, &[(42, false)]);
+        take(hwnd, 0x105, 16, 42);
+
+        // Releasing Shift must not turn this ordinary right Alt into AltGr.
+        send(&mut host, env, hwnd, ordinary_alt, &[(38, true)]);
+        text(hwnd, &take(hwnd, 0x104, 76, 38), 0x106, 'l');
+        send(&mut host, env, hwnd, ordinary_alt, &[(38, false)]);
+        take(hwnd, 0x105, 76, 38);
+        post_l('l');
+        assert_eq!(api.unicode(0x064c, 38, 4, 0), (1, ['ł' as u16, 0xAAAA]));
+
+        // Actual Ctrl overlapping ordinary right Alt still does not select AltGr.
+        send(&mut host, env, hwnd, ordinary_alt, &[(29, true)]);
+        take(hwnd, 0x100, 17, 29);
+        post_l('l');
+        send(&mut host, env, hwnd, ordinary_alt, &[(29, false)]);
+        take(hwnd, 0x105, 17, 29);
+        send(&mut host, env, hwnd, [0; 4], &[(100, false)]);
         take(hwnd, 0x105, 18, 0x138);
-        take(hwnd, 0x101, 16, 42);
         send(&mut host, env, hwnd, [0; 4], &[(100, true)]);
         take(hwnd, 0x100, 17, 29);
         take(hwnd, 0x100, 18, 0x138);
+        post_l('ł');
         send(&mut host, env, hwnd, [MOD5, 0, 0, 0], &[(42, true)]);
         take(hwnd, 0x100, 16, 42);
         send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, false)]);
         take(hwnd, 0x101, 17, 29);
         take(hwnd, 0x105, 18, 0x138);
         assert!(get(hwnd, PM_REMOVE).is_none());
+    });
+}
+
+#[test]
+fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
+    const MOD3: u32 = 1 << 5;
+    const MOD1: u32 = 1 << 3;
+    const SNOWMAN: char = '☃';
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        for (selector, action, ralt_mask, menu) in [
+            ("ISO_Level3_Shift", "SetMods(modifiers=Mod3)", MOD3, ""),
+            ("ISO_Level3_Shift", "NoAction()", 0, ""),
+            (
+                "Alt_R",
+                "SetMods(modifiers=Mod1)",
+                MOD1,
+                r#"key <MENU> { type="ONE", [ ISO_Level3_Shift ],
+                    actions[Group1]=[ SetMods(modifiers=Mod3) ] };"#,
+            ),
+        ] {
+            let map = format!(
+                r#"xkb_keymap {{
+                    xkb_keycodes {{
+                        minimum=8; maximum=255;
+                        <AC01>=38; <LFSH>=50; <RALT>=108; <MENU>=135;
+                    }};
+                    xkb_types {{
+                        type "ONE" {{ modifiers=None; }};
+                        type "MOD3_LEVELS" {{
+                            modifiers=Shift+Mod3;
+                            map[Shift]=Level2;
+                            map[Mod3]=Level3;
+                            map[Shift+Mod3]=Level4;
+                        }};
+                    }};
+                    xkb_compatibility {{
+                        interpret Shift_L {{ action=SetMods(modifiers=Shift); }};
+                    }};
+                    xkb_symbols {{
+                        key <AC01> {{ type="MOD3_LEVELS", [ a, A, NoSymbol, U2603 ] }};
+                        key <LFSH> {{ type="ONE", [ Shift_L ] }};
+                        key <RALT> {{ type="ONE", [ {selector} ], actions[Group1]=[ {action} ] }};
+                        {menu}
+                    }};
+                }};"#
+            );
+            let mut host = TestKeyboard::from_keymap(&map);
+            let altgr = ralt_mask == MOD3;
+            send(&mut host, env, hwnd, [0; 4], &[(42, true)]);
+            take(hwnd, 0x100, 16, 42);
+            assert_eq!(api.scan(SNOWMAN, 0), if altgr { 0x0741 } else { -1 });
+            let expected = (1, [SNOWMAN as u16, 0xAAAA]);
+            let unicode = api.unicode(0x0741, 30, 4, 0);
+            if altgr {
+                assert_eq!(unicode, expected);
+            } else {
+                assert_ne!(unicode, expected);
+            }
+
+            send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, true)]);
+            if altgr {
+                take(hwnd, 0x100, 17, 29);
+            }
+            take(hwnd, if altgr { 0x100 } else { 0x104 }, 18, 0x138);
+            // SAFETY: Scalar state queries on the active guest with right Alt held.
+            assert_eq!(unsafe { hle_get_key_state(17) } < 0, altgr);
+            if altgr {
+                send(&mut host, env, hwnd, [SHIFT | MOD3, 0, 0, 0], &[(30, true)]);
+                text(hwnd, &take(hwnd, 0x100, 65, 30), 0x102, SNOWMAN);
+                send(
+                    &mut host,
+                    env,
+                    hwnd,
+                    [SHIFT | MOD3, 0, 0, 0],
+                    &[(30, false)],
+                );
+                take(hwnd, 0x101, 65, 30);
+            }
+            send(
+                &mut host,
+                env,
+                hwnd,
+                [SHIFT | ralt_mask, 0, 0, 0],
+                &[(100, false)],
+            );
+            if altgr {
+                take(hwnd, 0x101, 17, 29);
+            }
+            take(hwnd, 0x105, 18, 0x138);
+
+            if ralt_mask == MOD1 {
+                // A different physical selector can still enter the live text.
+                send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(127, true)]);
+                take(hwnd, 0x100, 0x5D, 0x15D);
+                send(&mut host, env, hwnd, [SHIFT | MOD3, 0, 0, 0], &[(30, true)]);
+                text(hwnd, &take(hwnd, 0x100, 65, 30), 0x102, SNOWMAN);
+                send(
+                    &mut host,
+                    env,
+                    hwnd,
+                    [SHIFT | MOD3, 0, 0, 0],
+                    &[(30, false), (127, false)],
+                );
+                take(hwnd, 0x101, 65, 30);
+                take(hwnd, 0x101, 0x5D, 0x15D);
+            }
+            send(&mut host, env, hwnd, [0; 4], &[(42, false)]);
+            take(hwnd, 0x101, 16, 42);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+        }
     });
 }

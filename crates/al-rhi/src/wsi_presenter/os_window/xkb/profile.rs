@@ -124,6 +124,15 @@ impl Projection {
         (!state.is_null()).then(|| State(state, map.release_state))
     }
 
+    fn fixed_vk(scan: u16) -> Option<u16> {
+        // VK_RETURN is shared by the two Enter keys. Keep the main position
+        // for VK-only queries, while native key events still use their scan.
+        if scan == 0xe01c {
+            return None;
+        }
+        virtual_key_for_scan(scan, 0).filter(|&vk| KeyboardProfile::is_fixed_text_vk(vk))
+    }
+
     fn project(&self, map: &Map, group: u32) -> Option<Sample> {
         type Positions<'a> = (&'a Map, BTreeMap<u16, (bool, u32)>);
 
@@ -135,7 +144,10 @@ impl Projection {
             let Some((scan, _)) = named.or_else(|| code.checked_sub(8).and_then(position)) else {
                 return;
             };
-            if !KeyboardProfile::is_printable_scan(scan) && !matches!(scan, 42 | 54 | RIGHT_ALT) {
+            if !KeyboardProfile::is_printable_scan(scan)
+                && Projection::fixed_vk(scan).is_none()
+                && !matches!(scan, 42 | 54 | RIGHT_ALT)
+            {
                 return;
             }
             // Prefer a server-provided physical name over evdev inference.
@@ -153,7 +165,7 @@ impl Projection {
 
         // SAFETY: modifier names and group labels are queried against the live
         // keymap. Only use valid bit indices and borrow labels until map drop.
-        let (shift, caps, control, hint) = unsafe {
+        let (shift, caps, control, num_lock, hint) = unsafe {
             let bit = |name: &CStr| {
                 1u32.checked_shl((self.mod_index)(map.keymap, name.as_ptr()))
                     .unwrap_or(0)
@@ -169,7 +181,18 @@ impl Projection {
                     _ => u16::MAX,
                 }
             };
-            (bit(c"Shift"), bit(c"Lock"), bit(c"Control"), hint)
+            // Resolve NumLock through the map's virtual-to-real modifier
+            // binding. A conventional core Mod2 binding without the virtual
+            // name still works if XKB uses it to drive the Num Lock LED.
+            let num = bit(c"NumLock");
+            let locked = if num != 0 { num } else { bit(c"Mod2") };
+            (map.update)(query.0, 0, 0, locked, 0, 0, group);
+            let num_lock = if num != 0 || (map.led)(query.0, c"Num Lock".as_ptr()) > 0 {
+                (self.serialize_mods)(query.0, 1 << 2)
+            } else {
+                0
+            };
+            (bit(c"Shift"), bit(c"Lock"), bit(c"Control"), num_lock, hint)
         };
 
         let alt_for = |locked, with_shift| {
@@ -202,6 +225,11 @@ impl Projection {
             .iter()
             .filter(|&(&scan, _)| KeyboardProfile::is_printable_scan(scan))
             .map(|(&scan, &(_, code))| (scan, code, [None; 8]))
+            .collect();
+        let mut fixed_rows: Vec<_> = positions
+            .1
+            .iter()
+            .filter_map(|(&scan, &(_, code))| Some((Self::fixed_vk(scan)?, code, [None; 16])))
             .collect();
         if let Some(AltProbe { mask, .. }) = altgr {
             // SAFETY: this is a dedicated client state. The serialized mask
@@ -267,12 +295,25 @@ impl Projection {
                     .symbol(query.0, *code)
                     .filter(|(ch, _)| !ch.is_control());
             }
+            for (_, code, symbols) in &mut fixed_rows {
+                symbols[index] = map.symbol(query.0, *code);
+            }
+            // SAFETY: sample the same native positions with the actual
+            // NumLock binding and the other modifier masks held constant.
+            unsafe { (map.update)(query.0, depressed, 0, locked | num_lock, 0, 0, group) };
+            for (_, code, symbols) in &mut fixed_rows {
+                symbols[index + 8] = map.symbol(query.0, *code);
+            }
         }
         let profile = KeyboardProfile::project(
             self.generation | u64::from(group),
             hint,
             altgr.is_some(),
             rows.into_iter().map(|(scan, _, symbols)| (scan, symbols)),
+            fixed_rows
+                .into_iter()
+                .map(|(vk, _, symbols)| (vk, symbols))
+                .collect(),
         );
         Some(Sample {
             profile: Arc::new(profile),

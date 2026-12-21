@@ -68,7 +68,7 @@ produces `£`. A repeat produces `#` and keeps the original virtual key.
 | --- | --- |
 | Standard German, English (US), French | Keep the standard Windows handle and virtual keys. Use the profile for printable characters. |
 | Other groups, including custom maps and unnamed groups | Use the profile for input and queries. GetKeyboardLayout returns zero. There is no new handle to list or activate. |
-| XKB works but profile creation fails | Keep live XKB text. Printable queries cannot reconstruct that group. |
+| XKB works but profile creation fails | Keep live XKB text. Character queries cannot reconstruct that group. |
 | Missing or unusable map | Use the built-in US fallback for input. |
 
 Standard recognition is a heuristic. The group label, all 26 letter
@@ -115,7 +115,11 @@ keyboard state and the active mapping.
 and its Ex variants use the same mapping as key messages. Modes 3
 and 4 preserve more side and prefix information than modes 1 and 0. Mode 2
 marks dead characters in bit 31. Function keys, keypad keys and
-E0/E1 prefixes retain their built-in mappings.
+E0/E1 prefixes retain their built-in scan assignments. For posted
+keys and character queries, the host profile supplies the symbols for
+Backspace, Tab, Enter, Escape and the keypad. The keypad responds to
+Num Lock. A disabled key produces no character. A query by VK_RETURN
+uses the main Enter position. Physical presses use their actual scan.
 
 [VkKeyScanExW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanexw)
 returns the virtual key and modifiers for a single UTF-16 unit. For US,
@@ -242,6 +246,12 @@ alone does not identify right Alt. An alternate selector can still
 produce text on a real key event. Changing only the modifier level
 preserves the pending accent. A silent combination stays silent.
 
+If Shift changes right Alt into ordinary Alt, releasing Shift first
+keeps that action until right Alt goes up. The synchronous snapshot
+retains that choice for posted messages. A direct ToUnicodeEx call
+only supplies Windows modifier bits. It can request Ctrl+Alt without
+pressing a physical key.
+
 Profiles cover Shift, Caps Lock and their combinations with the supported
 right Alt action. A higher level can still supply one live XKB character.
 A key with multiple symbols has no single-character mapping. The guest
@@ -307,11 +317,11 @@ After correcting the problem, reopen the guest and check the same keys.
 If the warning is absent, check whether the application selected US with
 ActivateKeyboardLayout.
 
-### If typing works but printable queries fail
+### If typing works but character queries fail
 
 The message `XKB keyboard profile unavailable. Live input remains available.`
 means that XKB can still translate physical presses. AnotherLayer cannot
-reconstruct printable characters for queries or posted keys in this group.
+reconstruct characters for queries or posted keys in this group.
 The bridge reports this once when it enters this state. A new usable keymap
 can restore queries. If the warning persists, make sure that libxkbcommon
 provides the keymap and state functions. A group without a Windows ID
@@ -390,8 +400,10 @@ These are per-window project limits. Applications should drain input regularly.
   still held. A whole tap can disappear, even a modifier press and release
   within a shortcut. The bridge keeps focus loss and the latest layout
   and lock changes. It silently restores keys still down at the end,
-  including positions released and pressed again, using the current AltGr
-  level. Pointer and resize events stay queued.
+  including positions released and pressed again. The profile keeps the
+  right Alt action from the original press. A second overflow can select
+  individual held keys even when they share the order of one layout
+  update. Pointer and resize events stay queued.
 - The window queue holds 1,024 physical key messages. It reserves both
   slots together when one event produces two messages, as with AltGr.
   On overflow, the queue keeps the first pending release after the latest
