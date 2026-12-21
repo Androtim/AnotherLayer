@@ -4,6 +4,7 @@ use super::*;
 use std::ffi::CStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 mod catalog;
@@ -27,16 +28,30 @@ pub(super) enum Failure {
 /// Each keyboard reports only the transition to fallback. A successful
 /// map, including a custom layout, silently arms the next report.
 #[derive(Default)]
-pub(super) struct Fallback(bool);
+pub(super) struct Fallback {
+    missing_map: bool,
+    projection_reported: Option<Arc<AtomicBool>>,
+}
 
 impl Fallback {
     pub(super) fn install(&mut self, backend: &str, result: Result<Map, Failure>) -> Option<Map> {
         self.report(backend, result.as_ref().err().copied(), std::io::stderr());
-        result.ok()
+        let Some(mut map) = result.ok() else {
+            if let Some(reported) = &self.projection_reported {
+                reported.store(false, Ordering::Relaxed);
+            }
+            return None;
+        };
+        // Reinstalling a map does not rearm the warning until an actual
+        // live sample succeeds, even when the map has a new generation.
+        map.keyboard_projection_reported = Some(Arc::clone(
+            self.projection_reported.get_or_insert_with(Arc::default),
+        ));
+        Some(map)
     }
 
     fn report(&mut self, backend: &str, reason: Option<Failure>, mut out: impl std::io::Write) {
-        let already = std::mem::replace(&mut self.0, reason.is_some());
+        let already = std::mem::replace(&mut self.missing_map, reason.is_some());
         if already {
             return;
         }
@@ -129,6 +144,8 @@ pub(super) struct Map {
     update: unsafe extern "C" fn(Ptr, u32, u32, u32, u32, u32, u32) -> u32,
     name: unsafe extern "C" fn(Ptr, u32) -> *const i8,
     projection: Option<Projection>,
+    local_projection_reported: AtomicBool,
+    keyboard_projection_reported: Option<Arc<AtomicBool>>,
     xcb: bool,
     group: Lookup,
     sym: Lookup,
@@ -173,6 +190,8 @@ impl Map {
                 update: dl_sym(p, c"xkb_state_update_mask").ok_or(Unavailable)?,
                 name: dl_sym(p, c"xkb_keymap_key_get_name").ok_or(Unavailable)?,
                 projection: Projection::load(p),
+                local_projection_reported: AtomicBool::new(false),
+                keyboard_projection_reported: None,
                 xcb: true,
                 group: dl_sym(p, c"xkb_state_serialize_layout").ok_or(Unavailable)?,
                 sym: dl_sym(p, c"xkb_state_key_get_one_sym").ok_or(Unavailable)?,
@@ -252,7 +271,31 @@ impl Map {
     }
 
     pub(super) fn profile(&self) -> Option<Arc<KeyboardProfile>> {
-        self.projection.as_ref()?.profile(self)
+        self.profile_with_warning(std::io::stderr)
+    }
+
+    fn profile_with_warning<W: std::io::Write>(
+        &self,
+        output: impl FnOnce() -> W,
+    ) -> Option<Arc<KeyboardProfile>> {
+        let profile = self.projection.as_ref().and_then(|p| p.profile(self));
+        let unavailable = profile.is_none();
+        let reported = self
+            .keyboard_projection_reported
+            .as_deref()
+            .unwrap_or(&self.local_projection_reported);
+        if unavailable != reported.load(Ordering::Relaxed) {
+            // Sampling and map installation both run on the dispatch thread.
+            reported.store(unavailable, Ordering::Relaxed);
+            if unavailable {
+                // A closed stderr must not unwind through a Wayland listener.
+                let _ = writeln!(
+                    output(),
+                    "[al-rhi] XKB keyboard profile unavailable. Live input remains available."
+                );
+            }
+        }
+        profile
     }
 
     #[cfg(feature = "xkb-test")]

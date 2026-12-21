@@ -764,6 +764,24 @@ mod tests {
             assert_eq!(drained.last().unwrap().1, Keyboard(*up));
             assert!(drain_virtual_hwnd_events(a).is_empty());
 
+            // The make selects ordinary Alt even when the new snapshot
+            // reports an active LevelThree modifier from a different key.
+            let alt = HostKey::new(165, 0xe038, Down);
+            let locks = HostKey {
+                action: Locks,
+                altgr: true,
+                ..*layout
+            };
+            let mut burst = vec![InputUpdate::Keyboard(alt, Some(first.clone()))];
+            burst.resize(8193, InputUpdate::Keyboard(locks, Some(next.clone())));
+            burst.push(InputUpdate::plain(alt.release()));
+            push_virtual_hwnd_events(a, &burst, None, false);
+            let compacted = input_events(&[a]);
+            assert!(compacted.iter().any(|(_, event, profile)| {
+                matches!(event, Keyboard(k) if k.action == Held && k.vkey == 165 && !k.altgr)
+                    && profile.as_ref().is_some_and(|p| Arc::ptr_eq(p, next))
+            }));
+
             // A release triggers compaction after the second HWND changes the group.
             push_virtual_hwnd_events(a, &queue[..8193], None, false);
             push_virtual_hwnd_events(

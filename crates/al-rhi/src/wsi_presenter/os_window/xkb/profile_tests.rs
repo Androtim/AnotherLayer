@@ -287,6 +287,29 @@ fn keyboard_xkb_custom_projection_groups_and_reload() {
 }
 
 #[test]
+fn keyboard_xkb_projection_warning_tracks_live_availability() {
+    let mut fallback = Fallback::default();
+    let mut log = Vec::new();
+    for available in [true, false, false, true, false] {
+        let mut map = fallback
+            .install("Wayland", Ok(custom_keys(false, "Alt_R", "NoAction()")))
+            .unwrap();
+        if !available {
+            map.projection = None;
+        }
+        for _ in 0..3 {
+            let profile = map.profile_with_warning(|| &mut log);
+            assert_eq!(profile.is_some(), available);
+        }
+        if !available {
+            assert_eq!(key(&map, 16, 24).text, Some('e'));
+        }
+    }
+    let warning = "[al-rhi] XKB keyboard profile unavailable. Live input remains available.\n";
+    assert_eq!(log, warning.repeat(2).as_bytes());
+}
+
+#[test]
 fn keyboard_xkb_virtual_key_collisions_and_num_lock() {
     let source = custom_source(false, "Alt_R", "NoAction()")
         .replace("maximum=255;", "maximum=255; <AE01>=10;")

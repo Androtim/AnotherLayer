@@ -585,6 +585,51 @@ fn keyboard_xkb_failed_projection_keeps_live_text_and_silence() {
 }
 
 #[test]
+fn keyboard_xkb_keypad_keeps_native_text_and_silence() {
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        // XKB's Num Lock action uses the core Mod2 bit in the fixture.
+        let num_lock = [0, 0, 1 << 4, 0];
+        for project in [true, false] {
+            let mut host = TestKeyboard::with_symbols(
+                "us",
+                "replace key <KPAD> { [ NoSymbol ] }; replace key <TAB> { [ NoSymbol ] };",
+            );
+            if !project {
+                host.disable_projection();
+            }
+            send(&mut host, env, hwnd, [0; 4], &[]);
+            api.assert_layout(if project { US } else { 0 });
+            for (evdev, vk, scan, masks, expected) in [
+                (15, 9, 15, [0; 4], None),
+                (28, 13, 28, [0; 4], Some('\r')),
+                (78, 0x6b, 0x4e, [0; 4], None),
+                (74, 0x6d, 0x4a, [0; 4], Some('-')),
+                (79, 0x61, 0x4f, [0; 4], None),
+                (79, 0x61, 0x4f, num_lock, Some('1')),
+            ] {
+                send(&mut host, env, hwnd, masks, &[(evdev, true)]);
+                let down = take(hwnd, 0x100, vk, scan);
+                if let Some(ch) = expected {
+                    text(hwnd, &down, 0x102, ch);
+                } else {
+                    // SAFETY: PeekMessageW initialized the MSG.
+                    assert_ne!(unsafe { hle_translate_message(&down) }, 0);
+                }
+                assert!(get(hwnd, PM_REMOVE).is_none());
+
+                send(&mut host, env, hwnd, masks, &[(evdev, false)]);
+                let up = take(hwnd, 0x101, vk, scan);
+                // SAFETY: PeekMessageW initialized the MSG.
+                assert_ne!(unsafe { hle_translate_message(&up) }, 0);
+                assert!(get(hwnd, PM_REMOVE).is_none());
+            }
+        }
+    });
+}
+
+#[test]
 fn keyboard_xkb_right_alt_action_depends_on_press_order() {
     run_keyboard(|env, hwnd| {
         let _window = VirtualKeyboardWindow::register(env, hwnd);

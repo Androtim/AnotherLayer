@@ -2343,8 +2343,9 @@ mod os_window {
                         let (order, state, profile) = current.unwrap_or((seq, key, profile));
                         key.layout = state.layout;
                         key.locks = state.locks;
-                        // Right Alt's action belongs to the original make.
-                        if key.vkey != 165 {
+                        // Only a profiled make identifies Right Alt's action.
+                        // Legacy snapshots carry the current modifier mask.
+                        if key.vkey != 165 || profile.is_none() {
                             key.altgr = state.altgr;
                         }
                         trailing.push((order, Keyboard(key), profile.clone()));
@@ -8652,6 +8653,8 @@ pub type ProfiledEvent = (
 );
 
 /// Drain selected HWNDs in host publication order, leaving other sessions untouched.
+/// This consumes the events and discards their profiles. Use
+/// [`drain_profiled_input_events`] for guest layout queries.
 #[must_use]
 pub fn drain_linux_virtual_input_events(hwnds: &[u64]) -> Vec<(u64, VirtualWindowEvent)> {
     drain_profiled_input_events(hwnds)
@@ -8661,6 +8664,8 @@ pub fn drain_linux_virtual_input_events(hwnds: &[u64]) -> Vec<(u64, VirtualWindo
 }
 
 /// Drain the same queue with the profiles needed for guest layout queries.
+/// Pass each keyboard event and its optional profile to
+/// `WindowRuntime::post_profiled_keyboard` in publication order.
 #[must_use]
 pub fn drain_profiled_input_events(hwnds: &[u64]) -> Vec<ProfiledEvent> {
     #[cfg(target_os = "linux")]
@@ -8683,6 +8688,7 @@ pub fn set_linux_virtual_hwnd_keyboard_visible(hwnd: u64, visible: bool) {
 }
 
 /// Drains pending OS surface events (close, resize, key transitions) for a Linux virtual `HWND`.
+/// This discards profiles. Use [`drain_profiled_input_events`] for guest layout queries.
 #[must_use]
 pub fn drain_linux_virtual_hwnd_events(hwnd: u64) -> Vec<VirtualWindowEvent> {
     #[cfg(target_os = "linux")]

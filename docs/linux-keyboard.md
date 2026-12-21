@@ -51,7 +51,13 @@ virtual keys and characters in a separate [XKB state](https://xkbcommon.org/doc/
 It caches up to four groups per map. A new map gets a new identity even
 when its group names match the old ones.
 
-A keyboard event carries the profile that was active when the event occurred.
+With a working profile, key presses, repeats, held keys, layout changes
+and lock updates carry the group that was active at dispatch. Releases
+and resets need no profile. In Rust, call `drain_profiled_input_events`
+once per pump and pass each keyboard event and its optional profile to
+`WindowRuntime::post_profiled_keyboard`. The legacy drain consumes the
+same events and drops their profiles.
+
 The Win32 layer in `al-hle` keeps the last reported profile for each guest
 thread. It saves the character and composition context for each physical
 message. For example, Shift+3 on a British keyboard produces `£`. If you
@@ -92,6 +98,13 @@ The guest's layout handle (HKL) follows this priority.
    thread. Before the first report the default is US. An unknown or missing
    host layout gives HKL zero. Known handles repeat the
    language ID, for example 0x04070407 for German.
+
+In AnotherLayer, ActivateKeyboardLayout returns the previous handle.
+If the previous host group had no Windows ID, a successful switch also
+returns NULL. Call `GetKeyboardLayout(0)` to see the new selection.
+Passing zero to ActivateKeyboardLayout means HKL_PREV. It cycles through
+the list and cannot restore automatic host tracking. For a temporary
+lookup, pass the desired handle to an Ex query without activating it.
 
 GetKeyboardLayoutList starts with US. Known host layouts and explicit
 German or French activation can add entries. A posted key has no captured
@@ -294,6 +307,16 @@ After correcting the problem, reopen the guest and check the same keys.
 If the warning is absent, check whether the application selected US with
 ActivateKeyboardLayout.
 
+### If typing works but printable queries fail
+
+The message `XKB keyboard profile unavailable. Live input remains available.`
+means that XKB can still translate physical presses. AnotherLayer cannot
+reconstruct printable characters for queries or posted keys in this group.
+The bridge reports this once when it enters this state. A new usable keymap
+can restore queries. If the warning persists, make sure that libxkbcommon
+provides the keymap and state functions. A group without a Windows ID
+can still have a working profile.
+
 ### Wayland
 
 The [Wayland keyboard](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard)
@@ -400,8 +423,7 @@ cargo test --lib -p al-rhi keyboard_xkb_ -- --nocapture
 cargo test --lib -p al-rhi keyboard_xkb_catalog -- --ignored --nocapture
 cargo test --lib -p al-hle keyboard_
 cargo test -p al-hle --test keyboard_layout_queries
-cargo test --lib -p al-runtime keyboard_
-cargo test --lib -p al-runtime keyboard_xkb_ -- --nocapture
+cargo test --lib -p al-runtime keyboard_ -- --nocapture
 ```
 
 The optional catalog test compiles each layout and variant named in

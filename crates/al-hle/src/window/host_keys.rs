@@ -328,7 +328,9 @@ impl WindowRuntime {
         result
     }
 
-    /// Apply one ordered key transition to the target window's owner.
+    /// Apply a transition without a profile. For XKB layout queries, use
+    /// [`Self::post_profiled_keyboard`] with the profile returned by
+    /// [`al_rhi::wsi_presenter::drain_profiled_input_events`].
     pub fn post_keyboard(&self, hwnd: u64, key: HostKey, api: &GodotUser32FinalAMState) {
         self.post_profiled_keyboard(hwnd, key, None, api);
     }
@@ -493,15 +495,13 @@ impl WindowRuntime {
         // text once at the current position, including a silent result.
         if up {
             key.text = None;
-        } else if key.text.is_none() {
-            let fallback = if layout.uses_host_text() {
-                !KeyboardProfile::is_printable_scan(key.scan)
-            } else {
-                layout.explicit
-                    || key.layout == 0
-                    || key.vkey < 32
-                    || (state[17] != 0 && !key.altgr)
-            };
+        } else if key.text.is_none() && !layout.uses_host_text() {
+            // XKB also owns silent controls and keypad keys. Only legacy
+            // packets, missing maps and guest overrides can need a lookup.
+            let fallback = layout.explicit
+                || key.layout == 0
+                || key.vkey < 32
+                || (state[17] != 0 && !key.altgr);
             if fallback {
                 let vk = if key.action == Repeat {
                     layout.virtual_key(key.scan).unwrap_or(mapped_vk)
