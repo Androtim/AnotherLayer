@@ -16,11 +16,13 @@ use super::ffi::{
     VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
     VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
 };
+#[cfg(test)]
+use super::types::compute_resource_tiling;
 use super::types::{
-    compute_resource_tiling, D3d12ExecHeapSpec, D3d12ExecResourceKind, D3d12ExecResourceSpec,
-    D3d12ExecResourceTiling, D3d12ExecSubresourceTiling, D3d12ExecTextureParams,
-    D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag, D3d12ExecTileRegion,
-    D3d12ExecTileShape, D3d12PackedMipInfo, D3D12_STANDARD_TILE_SIZE_BYTES,
+    compute_resource_tiling_for_dim, D3d12ExecHeapSpec, D3d12ExecResourceKind,
+    D3d12ExecResourceSpec, D3d12ExecResourceTiling, D3d12ExecSubresourceTiling,
+    D3d12ExecTextureParams, D3d12ExecTileCoordinate, D3d12ExecTileRange, D3d12ExecTileRangeFlag,
+    D3d12ExecTileRegion, D3d12ExecTileShape, D3d12PackedMipInfo, D3D12_STANDARD_TILE_SIZE_BYTES,
 };
 use super::D3d12VkExecutor;
 use crate::vulkan::{
@@ -456,13 +458,16 @@ pub(super) fn compute_image_create_spec(
     let mut is_mutable = false;
     let mut format_list = None;
     if !is_sparse && !effective_depth {
-        if is_typeless || (params.is_rtv && paired_formats.is_some()) {
+        if is_typeless
+            || (params.is_rtv && paired_formats.is_some())
+            || (has_storage_usage && matches!(params.dxgi_format, 17 | 18))
+        {
             eff_create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             is_mutable = true;
             if is_typeless || has_storage_usage {
                 eff_create_flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             }
-            if !is_typeless {
+            if !is_typeless && !matches!(params.dxgi_format, 17 | 18) {
                 format_list = paired_formats;
             }
         }
@@ -926,6 +931,8 @@ pub(super) fn should_proactively_drain_pending_dedicated(
 pub(super) struct SparseImageState {
     pub tiling: D3d12ExecResourceTiling,
     pub is_buffer: bool,
+    pub is_3d: bool,
+    pub mip_levels: u32,
     pub gpu_backed: bool,
     pub aspect_mask: VkFlags,
     pub memory_type_bits: u32,
@@ -949,10 +956,13 @@ struct SparseBindPlan {
 #[derive(Clone, Copy)]
 struct SparseBindTargetDesc<'a> {
     is_buffer: bool,
+    is_3d: bool,
+    mip_levels: u32,
     tiling: &'a D3d12ExecResourceTiling,
     buffer_size: u64,
     width: u32,
     height: u32,
+    depth: u32,
     aspect_mask: VkFlags,
     mem_type_bits: u32,
     mem_alignment: u64,
@@ -1048,9 +1058,25 @@ where
         }
 
         match tile_index_to_location(desc.tiling, tile_idx) {
-            Some(TileIndexLoc::Standard { mip, x, y, z }) => {
+            Some(TileIndexLoc::Standard {
+                mip: sub_idx,
+                x,
+                y,
+                z,
+            }) => {
+                let mips = desc.mip_levels.max(1);
+                let (mip, array_layer) = if desc.is_3d {
+                    (sub_idx, 0)
+                } else {
+                    (sub_idx % mips, sub_idx / mips)
+                };
                 let mw = (desc.width.max(1) >> mip).max(1);
                 let mh = (desc.height.max(1) >> mip).max(1);
+                let md = if desc.is_3d {
+                    (desc.depth.max(1) >> mip).max(1)
+                } else {
+                    1
+                };
                 let Some(ox) = x.checked_mul(tw) else {
                     plan.rejected_count += 1;
                     continue;
@@ -1063,7 +1089,7 @@ where
                     plan.rejected_count += 1;
                     continue;
                 };
-                if ox >= mw || oy >= mh {
+                if ox >= mw || oy >= mh || oz >= md {
                     plan.rejected_count += 1;
                     continue;
                 }
@@ -1071,7 +1097,7 @@ where
                     subresource: VkImageSubresource {
                         aspect_mask: aspect,
                         mip_level: mip,
-                        array_layer: 0,
+                        array_layer,
                     },
                     offset: VkOffset3D {
                         x: ox as i32,
@@ -1081,7 +1107,7 @@ where
                     extent: VkExtent3D {
                         width: tw.min(mw - ox),
                         height: th.min(mh - oy),
-                        depth: 1,
+                        depth: if desc.is_3d { td.min(md - oz) } else { 1 },
                     },
                     memory: mem,
                     memory_offset: if is_null { 0 } else { mem_off },
@@ -2193,15 +2219,7 @@ impl D3d12VkExecutor {
                         is_uav: false,
                         allow_simultaneous_access: false,
                     });
-                self.create_reserved_texture_2d_inner(
-                    res_id,
-                    params.width,
-                    params.height,
-                    params.mip_levels,
-                    params.dxgi_format,
-                    params.is_depth,
-                    params.is_rtv,
-                )
+                self.create_reserved_texture_inner(res_id, params)
             }
         }
     }
@@ -2239,6 +2257,8 @@ impl D3d12VkExecutor {
                 SparseImageState {
                     tiling: tiling.clone(),
                     is_buffer: true,
+                    is_3d: false,
+                    mip_levels: 1,
                     gpu_backed: false,
                     aspect_mask: 0,
                     memory_type_bits: 0,
@@ -2265,6 +2285,8 @@ impl D3d12VkExecutor {
             SparseImageState {
                 tiling: tiling.clone(),
                 is_buffer: true,
+                is_3d: false,
+                mip_levels: 1,
                 gpu_backed: true,
                 aspect_mask: 0,
                 memory_type_bits: reqs.memory_type_bits,
@@ -2294,22 +2316,45 @@ impl D3d12VkExecutor {
         Ok(tiling)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn create_reserved_texture_2d_inner(
+    fn create_reserved_texture_inner(
         &mut self,
         res_id: u64,
-        width: u32,
-        height: u32,
-        mip_levels: u32,
-        dxgi_format: u32,
-        is_depth: bool,
-        is_rtv: bool,
+        params: D3d12ExecTextureParams,
     ) -> Result<D3d12ExecResourceTiling, AlError> {
-        let w = width.max(1);
-        let h = height.max(1);
-        let mips = mip_levels.max(1);
-        if !self.vk_dev.supports_sparse_residency_image_2d() {
-            let tiling = compute_resource_tiling(w, h, mips, dxgi_format, None, None, None);
+        let w = params.width.max(1);
+        let h = params.height.max(1);
+        let is_3d = params.dimension == 4;
+        let eff_depth_dim = if is_3d {
+            params.depth_or_array_size.max(1)
+        } else {
+            1
+        };
+        let eff_layers = if is_3d {
+            1
+        } else {
+            params.depth_or_array_size.max(1)
+        };
+        let mips = params.mip_levels.max(1);
+        let dxgi_format = params.dxgi_format;
+        let is_depth = params.is_depth;
+        let is_rtv = params.is_rtv;
+        let supported = if is_3d {
+            self.vk_dev.supports_sparse_residency_image_3d()
+        } else {
+            self.vk_dev.supports_sparse_residency_image_2d()
+        };
+        if !supported {
+            let tiling = compute_resource_tiling_for_dim(
+                w,
+                h,
+                eff_depth_dim,
+                eff_layers,
+                mips,
+                dxgi_format,
+                None,
+                None,
+                None,
+            );
             let mapping_len = tiling.num_tiles_for_entire_resource as usize;
             let aspect_mask = if is_depth {
                 VK_IMAGE_ASPECT_DEPTH_BIT
@@ -2321,6 +2366,8 @@ impl D3d12VkExecutor {
                 SparseImageState {
                     tiling: tiling.clone(),
                     is_buffer: false,
+                    is_3d,
+                    mip_levels: mips,
                     gpu_backed: false,
                     aspect_mask,
                     memory_type_bits: 0,
@@ -2338,15 +2385,14 @@ impl D3d12VkExecutor {
         if self.images.contains_key(&res_id) {
             self.destroy_resource(res_id);
         }
-        let (img, vk_format, eff_depth, mem_reqs) = self.alloc_raw_image_with_flags(
-            w,
-            h,
-            mips,
-            dxgi_format,
-            is_depth,
-            is_rtv,
+        let alloc = self.alloc_raw_texture_with_flags(
+            params,
             VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
         )?;
+        let img = alloc.image;
+        let vk_format = alloc.vk_format;
+        let eff_depth = alloc.is_depth;
+        let mem_reqs = alloc.reqs;
         let target_aspect = if eff_depth {
             VK_IMAGE_ASPECT_DEPTH_BIT
         } else {
@@ -2395,14 +2441,25 @@ impl D3d12VkExecutor {
             tail_stride = r.image_mip_tail_stride;
             sparse_format_flags = r.format_properties.flags;
         }
-        let tiling =
-            compute_resource_tiling(w, h, mips, dxgi_format, vk_gran, vk_tail_lod, vk_tail_size);
+        let tiling = compute_resource_tiling_for_dim(
+            w,
+            h,
+            eff_depth_dim,
+            eff_layers,
+            mips,
+            dxgi_format,
+            vk_gran,
+            vk_tail_lod,
+            vk_tail_size,
+        );
         let mapping_len = tiling.num_tiles_for_entire_resource as usize;
         self.sparse_images.insert(
             res_id,
             SparseImageState {
                 tiling: tiling.clone(),
                 is_buffer: false,
+                is_3d,
+                mip_levels: mips,
                 gpu_backed: true,
                 aspect_mask: target_aspect,
                 memory_type_bits: mem_reqs.memory_type_bits,
@@ -2425,13 +2482,13 @@ impl D3d12VkExecutor {
                 memory_offset: 0,
                 memory_size: 0,
                 owns_memory: false,
-                image_type: VK_IMAGE_TYPE_2D,
+                image_type: alloc.image_type,
                 vk_format,
                 dxgi_format,
                 width: w,
                 height: h,
-                depth: 1,
-                array_layers: 1,
+                depth: alloc.depth,
+                array_layers: alloc.array_layers,
                 mip_levels: mips,
                 sample_count: 1,
                 is_depth: eff_depth,
@@ -2597,6 +2654,8 @@ impl D3d12VkExecutor {
         let _ = self.wait_all_pending_submissions();
         let (
             is_buffer,
+            is_3d,
+            mip_levels,
             gpu_backed,
             tiling,
             buffer_handle,
@@ -2607,6 +2666,7 @@ impl D3d12VkExecutor {
             mem_alignment,
             width,
             height,
+            depth,
             mip_tail_offset,
             mip_tail_size,
         ) = {
@@ -2624,6 +2684,8 @@ impl D3d12VkExecutor {
                 };
                 (
                     true,
+                    false,
+                    1,
                     sparse.gpu_backed && buf_handle != VK_NULL_HANDLE,
                     sparse.tiling.clone(),
                     buf_handle,
@@ -2634,16 +2696,19 @@ impl D3d12VkExecutor {
                     sparse.mem_alignment,
                     1,
                     1,
+                    1,
                     0,
                     0,
                 )
             } else {
-                let (img_handle, img_w, img_h) = match self.images.get(&res_id) {
-                    Some(i) => (i.image, i.width, i.height),
-                    None => (VK_NULL_HANDLE, 1, 1),
+                let (img_handle, img_w, img_h, img_d) = match self.images.get(&res_id) {
+                    Some(i) => (i.image, i.width, i.height, i.depth),
+                    None => (VK_NULL_HANDLE, 1, 1, 1),
                 };
                 (
                     false,
+                    sparse.is_3d,
+                    sparse.mip_levels,
                     sparse.gpu_backed && img_handle != VK_NULL_HANDLE,
                     sparse.tiling.clone(),
                     VK_NULL_HANDLE,
@@ -2654,6 +2719,7 @@ impl D3d12VkExecutor {
                     sparse.mem_alignment,
                     img_w,
                     img_h,
+                    img_d,
                     sparse.mip_tail_offset,
                     sparse.mip_tail_size,
                 )
@@ -2681,10 +2747,13 @@ impl D3d12VkExecutor {
         let plan = build_sparse_bind_plan(
             SparseBindTargetDesc {
                 is_buffer,
+                is_3d,
+                mip_levels,
                 tiling: &tiling,
                 buffer_size,
                 width,
                 height,
+                depth,
                 aspect_mask,
                 mem_type_bits,
                 mem_alignment,
@@ -4989,10 +5058,13 @@ mod tests {
         let buf_plan = build_sparse_bind_plan(
             SparseBindTargetDesc {
                 is_buffer: true,
+                is_3d: false,
+                mip_levels: 1,
                 tiling: &buf_tiling,
                 buffer_size: 4 * D3D12_STANDARD_TILE_SIZE_BYTES,
                 width: 1,
                 height: 1,
+                depth: 1,
                 aspect_mask: 0,
                 mem_type_bits: 0b0100, // only memory type 2
                 mem_alignment: D3D12_STANDARD_TILE_SIZE_BYTES,
@@ -5038,10 +5110,13 @@ mod tests {
         let img_plan = build_sparse_bind_plan(
             SparseBindTargetDesc {
                 is_buffer: false,
+                is_3d: false,
+                mip_levels: 3,
                 tiling: &img_tiling,
                 buffer_size: 0,
                 width: 200,
                 height: 150,
+                depth: 1,
                 aspect_mask: VK_IMAGE_ASPECT_DEPTH_BIT,
                 mem_type_bits: 0b0001,
                 mem_alignment: D3D12_STANDARD_TILE_SIZE_BYTES,
@@ -5082,10 +5157,13 @@ mod tests {
         let unaligned_plan = build_sparse_bind_plan(
             SparseBindTargetDesc {
                 is_buffer: true,
+                is_3d: false,
+                mip_levels: 1,
                 tiling: &buf_tiling,
                 buffer_size: 4 * D3D12_STANDARD_TILE_SIZE_BYTES,
                 width: 1,
                 height: 1,
+                depth: 1,
                 aspect_mask: 0,
                 mem_type_bits: 0b0001,
                 mem_alignment: 2 * D3D12_STANDARD_TILE_SIZE_BYTES,

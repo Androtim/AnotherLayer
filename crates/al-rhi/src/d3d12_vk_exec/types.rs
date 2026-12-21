@@ -262,6 +262,34 @@ pub fn compute_resource_tiling(
     vk_mip_tail_first_lod: Option<u32>,
     vk_mip_tail_size: Option<u64>,
 ) -> D3d12ExecResourceTiling {
+    compute_resource_tiling_for_dim(
+        width,
+        height,
+        1,
+        1,
+        mip_levels,
+        dxgi_format,
+        vk_granularity,
+        vk_mip_tail_first_lod,
+        vk_mip_tail_size,
+    )
+}
+
+/// Computes D3D12 tiling metadata for 2D, 2D-array, or 3D sparse/reserved textures,
+/// optionally refined by live Vulkan `VkSparseImageMemoryRequirements`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compute_resource_tiling_for_dim(
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_layers: u32,
+    mip_levels: u32,
+    dxgi_format: u32,
+    vk_granularity: Option<[u32; 3]>,
+    vk_mip_tail_first_lod: Option<u32>,
+    vk_mip_tail_size: Option<u64>,
+) -> D3d12ExecResourceTiling {
     let std_shape = dxgi_format_tile_shape(dxgi_format);
     let tile_shape = if let Some([gw, gh, gd]) = vk_granularity {
         if gw > 0 && gh > 0 {
@@ -278,30 +306,82 @@ pub fn compute_resource_tiling(
     };
     let w0 = width.max(1);
     let h0 = height.max(1);
+    let d0 = depth.max(1);
+    let layers = array_layers.max(1);
     let mips = mip_levels.clamp(1, u32::BITS);
 
     let bytes_per_pixel = match dxgi_format {
         1..=4 => 16u64,
-        9..=14 => 8,
+        9..=18 => 8,
         34..=38 | 49..=59 | 85..=86 => 2,
         60..=65 => 1,
         _ => 4,
     };
 
-    let mut subresource_tilings = Vec::with_capacity(mips as usize);
+    let mut subresource_tilings =
+        Vec::with_capacity((mips as usize).saturating_mul(layers as usize));
     let mut tile_cursor = 0u32;
     let mut first_packed_mip: Option<u32> = None;
     let mut packed_bytes_est = 0u64;
 
+    if layers > 1 {
+        for _layer in 0..layers {
+            for m in 0..mips {
+                let mw = (w0 >> m).max(1);
+                let mh = (h0 >> m).max(1);
+                let forced_packed = vk_mip_tail_first_lod.is_some_and(|lod| m >= lod);
+                let fits_standard =
+                    mw >= tile_shape.width_in_texels && mh >= tile_shape.height_in_texels;
+                if !forced_packed && fits_standard {
+                    let wt = mw.div_ceil(tile_shape.width_in_texels);
+                    let ht =
+                        u16::try_from(mh.div_ceil(tile_shape.height_in_texels)).unwrap_or(u16::MAX);
+                    let dt = 1u16;
+                    subresource_tilings.push(D3d12ExecSubresourceTiling {
+                        width_in_tiles: wt,
+                        height_in_tiles: ht,
+                        depth_in_tiles: dt,
+                        start_tile_index_in_overall_resource: tile_cursor,
+                    });
+                    tile_cursor = tile_cursor.saturating_add(
+                        wt.saturating_mul(u32::from(ht))
+                            .saturating_mul(u32::from(dt)),
+                    );
+                } else {
+                    subresource_tilings.push(D3d12ExecSubresourceTiling {
+                        width_in_tiles: 0,
+                        height_in_tiles: 0,
+                        depth_in_tiles: 0,
+                        start_tile_index_in_overall_resource: D3D12_PACKED_TILE_INDEX,
+                    });
+                }
+            }
+        }
+        return D3d12ExecResourceTiling {
+            num_tiles_for_entire_resource: tile_cursor,
+            packed_mip_info: D3d12PackedMipInfo {
+                num_standard_mips: mips as u8,
+                num_packed_mips: 0,
+                num_tiles_for_packed_mips: 0,
+                start_tile_index_in_overall_resource: 0,
+            },
+            tile_shape,
+            subresource_tilings,
+        };
+    }
+
     for m in 0..mips {
         let mw = (w0 >> m).max(1);
         let mh = (h0 >> m).max(1);
+        let md = (d0 >> m).max(1);
         let forced_packed = vk_mip_tail_first_lod.is_some_and(|lod| m >= lod);
-        let fits_standard = mw >= tile_shape.width_in_texels && mh >= tile_shape.height_in_texels;
+        let fits_standard = mw >= tile_shape.width_in_texels
+            && mh >= tile_shape.height_in_texels
+            && md >= tile_shape.depth_in_texels;
         if first_packed_mip.is_none() && !forced_packed && fits_standard {
             let wt = mw.div_ceil(tile_shape.width_in_texels);
             let ht = u16::try_from(mh.div_ceil(tile_shape.height_in_texels)).unwrap_or(u16::MAX);
-            let dt = 1u16;
+            let dt = u16::try_from(md.div_ceil(tile_shape.depth_in_texels)).unwrap_or(u16::MAX);
             subresource_tilings.push(D3d12ExecSubresourceTiling {
                 width_in_tiles: wt,
                 height_in_tiles: ht,
@@ -319,6 +399,7 @@ pub fn compute_resource_tiling(
             packed_bytes_est = packed_bytes_est.saturating_add(
                 u64::from(mw)
                     .saturating_mul(u64::from(mh))
+                    .saturating_mul(u64::from(md))
                     .saturating_mul(bytes_per_pixel),
             );
             subresource_tilings.push(D3d12ExecSubresourceTiling {

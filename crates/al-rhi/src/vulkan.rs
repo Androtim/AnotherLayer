@@ -237,6 +237,9 @@ pub(crate) const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREAT
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceDepthStencilResolveProperties.html
 pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: u32 =
     1_000_199_000;
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT.html
+pub(crate) const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT: u32 =
+    1_000_234_000;
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkResolveModeFlagBits.html
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VK_RESOLVE_MODE_NONE: u32 = 0;
@@ -268,6 +271,8 @@ pub(crate) const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub(crate) const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
 pub(crate) const VK_FORMAT_R32G32_SFLOAT: u32 = 103;
 pub(crate) const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
+pub(crate) const VK_FORMAT_R64_UINT: u32 = 110;
+pub(crate) const VK_FORMAT_R64_SINT: u32 = 111;
 pub(crate) const VK_FORMAT_D32_SFLOAT: u32 = 126;
 
 pub(crate) const VK_IMAGE_TYPE_1D: u32 = 0;
@@ -853,6 +858,15 @@ pub(crate) struct VkPhysicalDeviceDepthClipEnableFeaturesEXT {
     pub(crate) s_type: u32,
     pub(crate) p_next: *mut c_void,
     pub(crate) depth_clip_enable: VkBool32,
+}
+
+// Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT.html
+#[repr(C)]
+pub(crate) struct VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT {
+    pub(crate) s_type: u32,
+    pub(crate) p_next: *mut c_void,
+    pub(crate) shader_image_int64_atomics: VkBool32,
+    pub(crate) sparse_image_int64_atomics: VkBool32,
 }
 
 // Spec: https://registry.khronos.org/vulkan/specs/1.3-extensions/man/html/VkPipelineRasterizationDepthClipStateCreateInfoEXT.html
@@ -1969,6 +1983,9 @@ pub struct VulkanAdapterInfo {
     pub conservative_raster_max_extra_overestimation_bits: u32,
     pub depth_clamp: bool,
     pub depth_clip_enable: bool,
+    pub shader_image_int64_atomics: bool,
+    pub sparse_image_int64_atomics: bool,
+    pub sparse_residency_image_3d: bool,
     pub fill_mode_non_solid: bool,
     pub sample_rate_shading: bool,
     pub framebuffer_color_sample_counts: u32,
@@ -2278,8 +2295,14 @@ pub(crate) fn inspect_physical_device(
     props2.p_next = (&raw mut id_props).cast();
     unsafe { (fns.get_physical_device_properties2)(phys, &mut props2) };
 
+    let mut img_atomic_i64_feats: VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT =
+        unsafe { zeroed() };
+    img_atomic_i64_feats.s_type =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+
     let mut div_feats: VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT = unsafe { zeroed() };
     div_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+    div_feats.p_next = (&raw mut img_atomic_i64_feats).cast();
 
     let mut bary_feats: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR = unsafe { zeroed() };
     bary_feats.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
@@ -2463,6 +2486,11 @@ pub(crate) fn inspect_physical_device(
     let depth_clamp = feats2.features.features[11] == VK_TRUE;
     let depth_clip_enable =
         has_ext("VK_EXT_depth_clip_enable") && depth_clip_feats.depth_clip_enable == VK_TRUE;
+    let has_img_atomic_i64_ext = has_ext("VK_EXT_shader_image_atomic_int64");
+    let shader_image_int64_atomics =
+        has_img_atomic_i64_ext && img_atomic_i64_feats.shader_image_int64_atomics == VK_TRUE;
+    let sparse_image_int64_atomics =
+        has_img_atomic_i64_ext && img_atomic_i64_feats.sparse_image_int64_atomics == VK_TRUE;
     let fill_mode_non_solid = feats2.features.features[13] == VK_TRUE;
     let sample_rate_shading = feats2.features.features[6] == VK_TRUE;
     let logic_op = feats2.features.features[8] == VK_TRUE;
@@ -2482,6 +2510,7 @@ pub(crate) fn inspect_physical_device(
     let sparse_binding = feats2.features.features[44] == VK_TRUE;
     let sparse_residency_buffer = sparse_binding && feats2.features.features[45] == VK_TRUE;
     let sparse_residency_image_2d = sparse_binding && feats2.features.features[46] == VK_TRUE;
+    let mut sparse_residency_image_3d = sparse_binding && feats2.features.features[47] == VK_TRUE;
 
     let mut caps = VulkanCapabilities {
         api_version_major: major,
@@ -2542,6 +2571,7 @@ pub(crate) fn inspect_physical_device(
         caps.sparse_binding = false;
         caps.sparse_residency_buffer = false;
         caps.sparse_residency_image_2d = false;
+        sparse_residency_image_3d = false;
     }
 
     // Prefer dedicated DMA transfer family (TRANSFER without GRAPHICS/COMPUTE, or TRANSFER without GRAPHICS).
@@ -2694,6 +2724,9 @@ pub(crate) fn inspect_physical_device(
         conservative_raster_max_extra_overestimation_bits,
         depth_clamp,
         depth_clip_enable,
+        shader_image_int64_atomics,
+        sparse_image_int64_atomics,
+        sparse_residency_image_3d,
         fill_mode_non_solid,
         sample_rate_shading,
         framebuffer_color_sample_counts: props2.properties.framebuffer_color_sample_counts,
@@ -2947,6 +2980,9 @@ pub struct VulkanDevice {
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
     shader_shared_int64_atomics_enabled: bool,
+    shader_image_int64_atomics_enabled: bool,
+    sparse_image_int64_atomics_enabled: bool,
+    sparse_residency_image_3d_enabled: bool,
     shader_resource_residency_enabled: bool,
     shader_resource_min_lod_enabled: bool,
     shader_demote_to_helper_invocation_enabled: bool,
@@ -3079,6 +3115,9 @@ struct InitializedDevice {
     shader_int64_enabled: bool,
     shader_buffer_int64_atomics_enabled: bool,
     shader_shared_int64_atomics_enabled: bool,
+    shader_image_int64_atomics_enabled: bool,
+    sparse_image_int64_atomics_enabled: bool,
+    sparse_residency_image_3d_enabled: bool,
     shader_resource_residency_enabled: bool,
     shader_resource_min_lod_enabled: bool,
     shader_demote_to_helper_invocation_enabled: bool,
@@ -3277,6 +3316,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_image_int64_atomics_enabled,
+            sparse_image_int64_atomics_enabled,
+            sparse_residency_image_3d_enabled,
             shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
             shader_demote_to_helper_invocation_enabled,
@@ -3396,6 +3438,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_image_int64_atomics_enabled,
+            sparse_image_int64_atomics_enabled,
+            sparse_residency_image_3d_enabled,
             shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
             shader_demote_to_helper_invocation_enabled,
@@ -3541,6 +3586,21 @@ impl VulkanDevice {
         if adapter_info.conservative_rasterization {
             ext_names.push(c"VK_EXT_conservative_rasterization".as_ptr().cast());
         }
+        let mut img_atomic_i64_enable: VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT =
+            unsafe { zeroed() };
+        img_atomic_i64_enable.s_type =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+        let shader_image_int64_atomics_enabled = adapter_info.shader_image_int64_atomics;
+        let sparse_image_int64_atomics_enabled = adapter_info.sparse_image_int64_atomics;
+        let img_atomic_i64_ext_needed =
+            shader_image_int64_atomics_enabled || sparse_image_int64_atomics_enabled;
+        if img_atomic_i64_ext_needed {
+            img_atomic_i64_enable.shader_image_int64_atomics =
+                VkBool32::from(shader_image_int64_atomics_enabled);
+            img_atomic_i64_enable.sparse_image_int64_atomics =
+                VkBool32::from(sparse_image_int64_atomics_enabled);
+            ext_names.push(c"VK_EXT_shader_image_atomic_int64".as_ptr().cast());
+        }
         let mut depth_clip_enable_chain: VkPhysicalDeviceDepthClipEnableFeaturesEXT =
             unsafe { zeroed() };
         depth_clip_enable_chain.s_type =
@@ -3649,6 +3709,10 @@ impl VulkanDevice {
         let mut vk13_enable: VkPhysicalDeviceVulkan13Features = unsafe { zeroed() };
         vk13_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         let mut vk13_next: *mut c_void = ptr::null_mut();
+        if img_atomic_i64_ext_needed {
+            img_atomic_i64_enable.p_next = vk13_next;
+            vk13_next = (&raw mut img_atomic_i64_enable).cast();
+        }
         if depth_clip_enable_enabled {
             depth_clip_enable_chain.p_next = vk13_next;
             vk13_next = (&raw mut depth_clip_enable_chain).cast();
@@ -3878,6 +3942,7 @@ impl VulkanDevice {
             44, // sparseBinding
             45, // sparseResidencyBuffer
             46, // sparseResidencyImage2D
+            47, // sparseResidencyImage3D
         ];
         let mut feats2_enable: VkPhysicalDeviceFeatures2 = unsafe { zeroed() };
         feats2_enable.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -3911,6 +3976,7 @@ impl VulkanDevice {
         let shader_int64_enabled = feats2_enable.features.features[40] != 0;
         let shader_buffer_int64_atomics_enabled = vk12_enable.shader_buffer_int64_atomics != 0;
         let shader_shared_int64_atomics_enabled = vk12_enable.shader_shared_int64_atomics != 0;
+        let sparse_residency_image_3d_enabled = feats2_enable.features.features[47] != 0;
         let shader_resource_residency_enabled = feats2_enable.features.features[42] != 0;
         let shader_resource_min_lod_enabled = feats2_enable.features.features[43] != 0;
         let storage_buffer_16bit_access_enabled = vk11_enable.storage_buffer_16bit_access != 0;
@@ -4081,6 +4147,9 @@ impl VulkanDevice {
             shader_int64_enabled,
             shader_buffer_int64_atomics_enabled,
             shader_shared_int64_atomics_enabled,
+            shader_image_int64_atomics_enabled,
+            sparse_image_int64_atomics_enabled,
+            sparse_residency_image_3d_enabled,
             shader_resource_residency_enabled,
             shader_resource_min_lod_enabled,
             shader_demote_to_helper_invocation_enabled,
@@ -4330,6 +4399,11 @@ impl VulkanDevice {
     }
 
     #[must_use]
+    pub const fn supports_sparse_residency_image_3d(&self) -> bool {
+        self.sparse_residency_image_3d_enabled
+    }
+
+    #[must_use]
     pub const fn supports_compute_shader_derivatives_quads(&self) -> bool {
         self.compute_shader_derivatives_quads_enabled
     }
@@ -4539,6 +4613,16 @@ impl VulkanDevice {
     #[must_use]
     pub const fn supports_shader_shared_int64_atomics(&self) -> bool {
         self.shader_shared_int64_atomics_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_shader_image_int64_atomics(&self) -> bool {
+        self.shader_image_int64_atomics_enabled
+    }
+
+    #[must_use]
+    pub const fn supports_sparse_image_int64_atomics(&self) -> bool {
+        self.sparse_image_int64_atomics_enabled
     }
 
     #[must_use]

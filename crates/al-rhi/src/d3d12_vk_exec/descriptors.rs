@@ -151,6 +151,8 @@ pub enum StorageImageScalarKind {
     Float,
     Uint,
     Sint,
+    Uint64,
+    Sint64,
 }
 
 /// Scans a SPIR-V module for Set 0 storage image variables (`Sampled == 2`) and records each
@@ -165,7 +167,7 @@ pub fn extract_storage_image_kinds_into(
     }
     let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut int_signed: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut int_info: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
     let mut float_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut img_sampled_ty: BTreeMap<u32, u32> = BTreeMap::new();
     let mut arr_elem: BTreeMap<u32, u32> = BTreeMap::new();
@@ -191,8 +193,8 @@ pub fn extract_storage_image_kinds_into(
                 }
             }
             21 if wc >= 4 => {
-                // OpTypeInt
-                int_signed.insert(spirv[idx + 1], spirv[idx + 3] != 0);
+                // OpTypeInt: result, width, signedness
+                int_info.insert(spirv[idx + 1], (spirv[idx + 2], spirv[idx + 3] != 0));
             }
             22 if wc >= 3 => {
                 // OpTypeFloat
@@ -240,11 +242,12 @@ pub fn extract_storage_image_kinds_into(
         };
         let kind = if float_types.contains(&sampled_ty) {
             Some(StorageImageScalarKind::Float)
-        } else if let Some(&signed) = int_signed.get(&sampled_ty) {
-            Some(if signed {
-                StorageImageScalarKind::Sint
-            } else {
-                StorageImageScalarKind::Uint
+        } else if let Some(&(width, signed)) = int_info.get(&sampled_ty) {
+            Some(match (width, signed) {
+                (64, true) => StorageImageScalarKind::Sint64,
+                (64, false) => StorageImageScalarKind::Uint64,
+                (_, true) => StorageImageScalarKind::Sint,
+                (_, false) => StorageImageScalarKind::Uint,
             })
         } else {
             None
@@ -598,6 +601,8 @@ pub(super) fn storage_image_vk_format_override(
         (15, StorageImageScalarKind::Float) => Some(103),
         (15, StorageImageScalarKind::Uint) => Some(101),
         (15, StorageImageScalarKind::Sint) => Some(102),
+        (15..=18, StorageImageScalarKind::Uint64) => Some(crate::vulkan::VK_FORMAT_R64_UINT),
+        (15..=18, StorageImageScalarKind::Sint64) => Some(crate::vulkan::VK_FORMAT_R64_SINT),
         (23, StorageImageScalarKind::Float) => Some(64),
         (23, StorageImageScalarKind::Uint) => Some(68),
         (27, StorageImageScalarKind::Float) => Some(37),
@@ -3301,6 +3306,21 @@ mod tests {
         );
         assert_eq!(
             storage_image_vk_format_override(39, false, Some(StorageImageScalarKind::Uint)),
+            None
+        );
+        // DXGI_FORMAT_R32G32_TYPELESS (15) / R32G32_UINT (17) / R32G32_SINT (18) -> R64_UINT (110) / R64_SINT (111)
+        for fmt in [15, 17, 18] {
+            assert_eq!(
+                storage_image_vk_format_override(fmt, true, Some(StorageImageScalarKind::Uint64)),
+                Some(110)
+            );
+            assert_eq!(
+                storage_image_vk_format_override(fmt, true, Some(StorageImageScalarKind::Sint64)),
+                Some(111)
+            );
+        }
+        assert_eq!(
+            storage_image_vk_format_override(17, false, Some(StorageImageScalarKind::Uint64)),
             None
         );
     }
