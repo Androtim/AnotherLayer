@@ -2,10 +2,8 @@
 //! and Vulkan `VkPipelineCache` integration.
 
 use super::descriptors::{
-    extract_descriptor_array_counts_into, extract_spirv_entry_point_name,
-    extract_storage_image_kinds_into, extract_texel_buffer_bindings_into,
-    validate_spirv_declared_bindings, CompiledPsoSetLayout, DescriptorArrayLen,
-    StorageImageScalarKind,
+    extract_spirv_entry_point_name, scan_spirv_descriptor_meta, CompiledPsoSetLayout,
+    DescriptorArrayLen, StorageImageScalarKind,
 };
 use super::ffi::{
     d3d12_blend_op_to_vk, d3d12_blend_to_vk_checked, d3d12_cmp_to_vk, d3d12_logic_op_to_vk,
@@ -1319,7 +1317,7 @@ pub(super) struct ShaderModuleCacheKey {
     byte_len: usize,
 }
 
-/// Computes a content-hash key (64-bit FNV-1a + secondary 64-bit mix + byte length) for a
+/// Computes a content-hash key (two independent 64-bit word mixes + byte length) for a
 /// SPIR-V word stream so identical modules reuse a single `VkShaderModule` across PSOs.
 #[inline]
 #[must_use]
@@ -1327,16 +1325,15 @@ pub(super) fn shader_module_cache_key(words: &[u32]) -> ShaderModuleCacheKey {
     const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME_A: u64 = 0x0000_0100_0000_01b3;
     const FNV_OFFSET_B: u64 = 0x9e37_79b9_7f4a_7c15;
-    const FNV_PRIME_B: u64 = 0x0000_0100_0000_01b3;
+    const FNV_PRIME_B: u64 = 0xbf58_476d_1ce4_e5b9;
     let mut h1 = FNV_OFFSET_A;
     let mut h2 = FNV_OFFSET_B;
     for &w in words {
-        for byte in w.to_le_bytes() {
-            h1 ^= u64::from(byte);
-            h1 = h1.wrapping_mul(FNV_PRIME_A);
-        }
-        h2 ^= u64::from(w).wrapping_add(0x517c_c1b7_2722_0a95);
-        h2 = h2.rotate_left(17).wrapping_mul(FNV_PRIME_B);
+        let x = u64::from(w);
+        h1 = (h1 ^ x).wrapping_mul(FNV_PRIME_A);
+        h2 = (h2 ^ x.wrapping_add(0x517c_c1b7_2722_0a95))
+            .rotate_left(17)
+            .wrapping_mul(FNV_PRIME_B);
     }
     ShaderModuleCacheKey {
         hash: h1,
@@ -1391,11 +1388,18 @@ impl D3d12VkExecutor {
         if self.cmp_pipelines.contains_key(&spec.id) {
             return Ok(());
         }
-        validate_spirv_declared_bindings("cs", spec.id, &spec.cs_spirv, &spec.bindings)?;
         let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
-        extract_descriptor_array_counts_into(&spec.cs_spirv, &mut array_counts);
         let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
-        extract_texel_buffer_bindings_into(&spec.cs_spirv, &mut texel_bindings);
+        let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
+        scan_spirv_descriptor_meta(
+            "cs",
+            spec.id,
+            &spec.cs_spirv,
+            &spec.bindings,
+            &mut array_counts,
+            &mut texel_bindings,
+            &mut storage_kinds,
+        )?;
         let mut layout = self.build_layout_for_bindings_with_arrays(
             &spec.bindings,
             VK_SHADER_STAGE_COMPUTE_BIT,
@@ -1403,8 +1407,6 @@ impl D3d12VkExecutor {
             &array_counts,
             &texel_bindings,
         )?;
-        let mut storage_kinds = BTreeMap::new();
-        extract_storage_image_kinds_into(&spec.cs_spirv, &mut storage_kinds);
         layout.storage_image_kinds = Arc::new(storage_kinds);
         let cs_words = layout.remap_spirv(&spec.cs_spirv);
         let shader = match self.create_shader_module(&cs_words) {
@@ -1579,25 +1581,84 @@ impl D3d12VkExecutor {
                 ));
             }
         }
+        let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
+        let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
+        let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
         if let Some(ms_words) = &spec.ms_spirv {
-            validate_spirv_declared_bindings("ms", spec.id, ms_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "ms",
+                spec.id,
+                ms_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         } else {
-            validate_spirv_declared_bindings("vs", spec.id, &spec.vs_spirv, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "vs",
+                spec.id,
+                &spec.vs_spirv,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         if let Some(hs_words) = &ext.hull_spirv {
-            validate_spirv_declared_bindings("hs", spec.id, hs_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "hs",
+                spec.id,
+                hs_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         if let Some(ds_words) = &ext.domain_spirv {
-            validate_spirv_declared_bindings("ds", spec.id, ds_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "ds",
+                spec.id,
+                ds_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         if let Some(as_words) = &spec.as_spirv {
-            validate_spirv_declared_bindings("as", spec.id, as_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "as",
+                spec.id,
+                as_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         if let Some(gs_words) = &spec.gs_spirv {
-            validate_spirv_declared_bindings("gs", spec.id, gs_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "gs",
+                spec.id,
+                gs_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         if let Some(ps_words) = &spec.ps_spirv {
-            validate_spirv_declared_bindings("ps", spec.id, ps_words, &spec.bindings)?;
+            scan_spirv_descriptor_meta(
+                "ps",
+                spec.id,
+                ps_words,
+                &spec.bindings,
+                &mut array_counts,
+                &mut texel_bindings,
+                &mut storage_kinds,
+            )?;
         }
         let is_mesh = spec.ms_spirv.is_some();
         let stage_flags = if is_mesh {
@@ -1608,35 +1669,6 @@ impl D3d12VkExecutor {
         } else {
             VK_SHADER_STAGE_ALL_GRAPHICS
         };
-        let mut array_counts: BTreeMap<u32, DescriptorArrayLen> = BTreeMap::new();
-        let mut texel_bindings: BTreeMap<u32, bool> = BTreeMap::new();
-        if let Some(ms_words) = &spec.ms_spirv {
-            extract_descriptor_array_counts_into(ms_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(ms_words, &mut texel_bindings);
-        } else {
-            extract_descriptor_array_counts_into(&spec.vs_spirv, &mut array_counts);
-            extract_texel_buffer_bindings_into(&spec.vs_spirv, &mut texel_bindings);
-        }
-        if let Some(hs_words) = &ext.hull_spirv {
-            extract_descriptor_array_counts_into(hs_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(hs_words, &mut texel_bindings);
-        }
-        if let Some(ds_words) = &ext.domain_spirv {
-            extract_descriptor_array_counts_into(ds_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(ds_words, &mut texel_bindings);
-        }
-        if let Some(as_words) = &spec.as_spirv {
-            extract_descriptor_array_counts_into(as_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(as_words, &mut texel_bindings);
-        }
-        if let Some(gs_words) = &spec.gs_spirv {
-            extract_descriptor_array_counts_into(gs_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(gs_words, &mut texel_bindings);
-        }
-        if let Some(ps_words) = &spec.ps_spirv {
-            extract_descriptor_array_counts_into(ps_words, &mut array_counts);
-            extract_texel_buffer_bindings_into(ps_words, &mut texel_bindings);
-        }
         let mut layout = self.build_layout_for_bindings_with_arrays(
             &spec.bindings,
             stage_flags,
@@ -1644,27 +1676,6 @@ impl D3d12VkExecutor {
             &array_counts,
             &texel_bindings,
         )?;
-        let mut storage_kinds: BTreeMap<u32, StorageImageScalarKind> = BTreeMap::new();
-        if let Some(ms_words) = &spec.ms_spirv {
-            extract_storage_image_kinds_into(ms_words, &mut storage_kinds);
-        } else {
-            extract_storage_image_kinds_into(&spec.vs_spirv, &mut storage_kinds);
-        }
-        if let Some(hs_words) = &ext.hull_spirv {
-            extract_storage_image_kinds_into(hs_words, &mut storage_kinds);
-        }
-        if let Some(ds_words) = &ext.domain_spirv {
-            extract_storage_image_kinds_into(ds_words, &mut storage_kinds);
-        }
-        if let Some(as_words) = &spec.as_spirv {
-            extract_storage_image_kinds_into(as_words, &mut storage_kinds);
-        }
-        if let Some(gs_words) = &spec.gs_spirv {
-            extract_storage_image_kinds_into(gs_words, &mut storage_kinds);
-        }
-        if let Some(ps_words) = &spec.ps_spirv {
-            extract_storage_image_kinds_into(ps_words, &mut storage_kinds);
-        }
         layout.storage_image_kinds = Arc::new(storage_kinds);
         let (vs_mod, hs_mod, ds_mod, gs_mod, as_mod, ms_mod) =
             if let Some(ms_words) = &spec.ms_spirv {

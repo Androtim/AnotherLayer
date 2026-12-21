@@ -1867,8 +1867,10 @@ impl D3d12VkExecutor {
         }
     }
 
-    /// Evicts live Vulkan buffer/image allocations for non-resident resources, freeing empty slabs
-    /// immediately while preserving host-side D3D12 metadata so later `MakeResident` works.
+    /// Evicts live Vulkan buffer/image allocations for non-resident resources, deferring
+    /// destruction behind active GPU timeline fences when work is in flight and freeing
+    /// immediately when the executor is idle. Host-side D3D12 metadata is preserved so
+    /// later `MakeResident` works cleanly.
     pub fn evict_resources(&mut self, res_ids: &[u64]) -> u64 {
         let mut any_live = false;
         for &rid in res_ids {
@@ -1880,10 +1882,16 @@ impl D3d12VkExecutor {
         if !any_live {
             return 0;
         }
-        let _ = self.wait_all_pending_submissions();
+        self.retire_completed_submissions();
         let mut freed = 0u64;
-        for &rid in res_ids {
-            freed = freed.saturating_add(self.release_exec_resource_inner(rid, false));
+        if self.pending_submits.is_empty() && self.deferred_shared_submits.is_empty() {
+            for &rid in res_ids {
+                freed = freed.saturating_add(self.release_exec_resource_inner(rid, false));
+            }
+        } else {
+            for &rid in res_ids {
+                freed = freed.saturating_add(self.retire_exec_resource_deferred(rid, false));
+            }
         }
         freed
     }
@@ -2841,15 +2849,15 @@ impl D3d12VkExecutor {
     /// and slab range reuse behind active GPU timeline fences whenever work is in flight.
     pub fn destroy_resource(&mut self, res_id: u64) {
         self.retire_completed_submissions();
-        let as_keys: Vec<(u64, u64)> = self
-            .accel_structs
-            .keys()
-            .copied()
-            .filter(|(rid, _)| *rid == res_id)
-            .collect();
         self.uav_image_ids.remove(&res_id);
 
         if self.pending_submits.is_empty() && self.deferred_shared_submits.is_empty() {
+            let as_keys: Vec<(u64, u64)> = self
+                .accel_structs
+                .keys()
+                .copied()
+                .filter(|(rid, _)| *rid == res_id)
+                .collect();
             let dev = self.vk_dev.vk_device();
             for key in as_keys {
                 if let Some(as_res) = self.accel_structs.remove(&key) {
@@ -2864,6 +2872,10 @@ impl D3d12VkExecutor {
             return;
         }
 
+        let _ = self.retire_exec_resource_deferred(res_id, true);
+    }
+
+    fn retire_exec_resource_deferred(&mut self, res_id: u64, drop_sparse_meta: bool) -> u64 {
         let blocked_by_deferred = !self.deferred_shared_submits.is_empty();
         let retire_seqs = self.exec_tracker_seqs;
 
@@ -2889,11 +2901,21 @@ impl D3d12VkExecutor {
             }
         }
 
-        let mut accel_structs = Vec::with_capacity(as_keys.len());
-        for key in as_keys {
-            if let Some(as_res) = self.accel_structs.remove(&key) {
-                accel_structs.push(as_res.handle);
+        let mut accel_structs = Vec::new();
+        if drop_sparse_meta {
+            let as_keys: Vec<(u64, u64)> = self
+                .accel_structs
+                .keys()
+                .copied()
+                .filter(|(rid, _)| *rid == res_id)
+                .collect();
+            accel_structs.reserve(as_keys.len());
+            for key in as_keys {
+                if let Some(as_res) = self.accel_structs.remove(&key) {
+                    accel_structs.push(as_res.handle);
+                }
             }
+            self.sparse_images.remove(&res_id);
         }
 
         let removed_bytes = self.res_allocated_bytes.remove(&res_id).unwrap_or(0);
@@ -2902,7 +2924,6 @@ impl D3d12VkExecutor {
         } else {
             0
         };
-        self.sparse_images.remove(&res_id);
         self.slab_pool
             .retire_after_fence(res_id, retire_seqs, blocked_by_deferred);
 
@@ -2927,6 +2948,7 @@ impl D3d12VkExecutor {
                 accel_structs,
             });
         }
+        removed_bytes
     }
 
     pub(super) fn promote_image_to_storage_usage(&mut self, res_id: u64) -> Result<(), AlError> {

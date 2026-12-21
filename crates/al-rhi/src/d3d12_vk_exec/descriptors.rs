@@ -580,6 +580,184 @@ pub fn validate_spirv_declared_bindings(
     Ok(())
 }
 
+/// Validates declared Set 0 bindings and extracts descriptor array counts, texel buffer flags,
+/// and storage image scalar kinds in a single SPIR-V scan to cut PSO setup overhead.
+pub(super) fn scan_spirv_descriptor_meta(
+    stage: &str,
+    pso_id: u64,
+    spirv: &[u32],
+    declared_bindings: &[D3d12ExecShaderBindingSpec],
+    array_counts_out: &mut BTreeMap<u32, DescriptorArrayLen>,
+    texel_bindings_out: &mut BTreeMap<u32, bool>,
+    storage_kinds_out: &mut BTreeMap<u32, StorageImageScalarKind>,
+) -> Result<(), AlError> {
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return Ok(());
+    }
+    let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut dsets: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut int_info: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
+    let mut float_types: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut const_ints: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut img_sampled_ty: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut texel_imgs: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut arr_elem: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut fixed_arrays: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut runtime_arrays: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut ptr_pointee: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vars: Vec<(u32, u32, u32)> = Vec::new();
+    let mut idx = 5usize;
+    while idx < spirv.len() {
+        let word0 = spirv[idx];
+        let wc = (word0 >> 16) as usize;
+        let op = (word0 & 0xFFFF) as u16;
+        if wc == 0 || wc > spirv.len() - idx {
+            break;
+        }
+        match op {
+            71 if wc >= 4 => {
+                // OpDecorate
+                let target = spirv[idx + 1];
+                let dec = spirv[idx + 2];
+                if dec == 33 {
+                    bindings.insert(target, spirv[idx + 3]);
+                } else if dec == 34 {
+                    dsets.insert(target, spirv[idx + 3]);
+                }
+            }
+            21 if wc >= 4 => {
+                // OpTypeInt: result, width, signedness
+                int_info.insert(spirv[idx + 1], (spirv[idx + 2], spirv[idx + 3] != 0));
+            }
+            22 if wc >= 3 => {
+                // OpTypeFloat
+                float_types.insert(spirv[idx + 1]);
+            }
+            43 if wc >= 4 => {
+                // OpConstant: result_type, result, value...
+                if let Some(&(width, _)) = int_info.get(&spirv[idx + 1]) {
+                    let val = if width <= 32 {
+                        spirv[idx + 3]
+                    } else if width == 64 && wc >= 5 {
+                        let lo = u64::from(spirv[idx + 3]);
+                        let hi = u64::from(spirv[idx + 4]);
+                        lo.saturating_add(hi << 32).min(u32::MAX as u64) as u32
+                    } else {
+                        0
+                    };
+                    if val > 0 {
+                        const_ints.insert(spirv[idx + 2], val);
+                    }
+                }
+            }
+            25 if wc >= 9 => {
+                // OpTypeImage: result, sampled_ty, dim, depth, arrayed, ms, sampled, fmt
+                let res_id = spirv[idx + 1];
+                let dim = spirv[idx + 3];
+                let sampled = spirv[idx + 7];
+                if sampled == 2 {
+                    img_sampled_ty.insert(res_id, spirv[idx + 2]);
+                }
+                if dim == 5 && (sampled == 1 || sampled == 2) {
+                    texel_imgs.insert(res_id, sampled == 2);
+                }
+            }
+            28 if wc >= 4 => {
+                // OpTypeArray: result, element_type, length_const_id
+                arr_elem.insert(spirv[idx + 1], spirv[idx + 2]);
+                fixed_arrays.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            29 if wc >= 3 => {
+                // OpTypeRuntimeArray: result, element_type
+                arr_elem.insert(spirv[idx + 1], spirv[idx + 2]);
+                runtime_arrays.insert(spirv[idx + 1]);
+            }
+            32 if wc >= 4 => {
+                // OpTypePointer: result, storage_class, pointee_type
+                ptr_pointee.insert(spirv[idx + 1], spirv[idx + 3]);
+            }
+            59 if wc >= 4 => {
+                // OpVariable: result_ty, result_id, storage_class
+                let storage_class = spirv[idx + 3];
+                if matches!(storage_class, 0 | 2 | 12) {
+                    vars.push((spirv[idx + 2], spirv[idx + 1], storage_class));
+                }
+            }
+            _ => {}
+        }
+        idx += wc;
+    }
+    for (var_id, ptr_ty_id, storage_class) in vars {
+        let Some(&binding) = bindings.get(&var_id) else {
+            continue;
+        };
+        let set = dsets.get(&var_id).copied().unwrap_or(0);
+        let declared = set == 0 && declared_bindings.iter().any(|b| b.spirv_binding == binding);
+        if !declared {
+            return Err(AlError::invalid_input(
+                "rhi::d3d12_vk_exec",
+                format!(
+                    "PSO {pso_id} {stage} shader declares descriptor (set={set}, binding={binding}) absent from pipeline layout"
+                ),
+            ));
+        }
+        if let Some(&val_ty) = ptr_pointee.get(&ptr_ty_id) {
+            let detected = if runtime_arrays.contains(&val_ty) {
+                Some(DescriptorArrayLen::Runtime)
+            } else if let Some(&len_id) = fixed_arrays.get(&val_ty) {
+                const_ints
+                    .get(&len_id)
+                    .copied()
+                    .filter(|&n| n > 0)
+                    .map(DescriptorArrayLen::Fixed)
+            } else {
+                None
+            };
+            if let Some(len) = detected {
+                array_counts_out
+                    .entry(binding)
+                    .and_modify(|cur| *cur = cur.merge(len))
+                    .or_insert(len);
+            }
+            if storage_class == 0 {
+                let img_ty = arr_elem.get(&val_ty).copied().unwrap_or(val_ty);
+                if let Some(&is_storage) = texel_imgs.get(&img_ty) {
+                    texel_bindings_out
+                        .entry(binding)
+                        .and_modify(|cur| *cur |= is_storage)
+                        .or_insert(is_storage);
+                }
+            }
+        }
+        let mut cur_ty = ptr_ty_id;
+        for _ in 0..4 {
+            if let Some(&next) = ptr_pointee.get(&cur_ty).or_else(|| arr_elem.get(&cur_ty)) {
+                cur_ty = next;
+            } else {
+                break;
+            }
+        }
+        if let Some(&sampled_ty) = img_sampled_ty.get(&cur_ty) {
+            let kind = if float_types.contains(&sampled_ty) {
+                Some(StorageImageScalarKind::Float)
+            } else if let Some(&(width, signed)) = int_info.get(&sampled_ty) {
+                Some(match (width, signed) {
+                    (64, true) => StorageImageScalarKind::Sint64,
+                    (64, false) => StorageImageScalarKind::Uint64,
+                    (_, true) => StorageImageScalarKind::Sint,
+                    (_, false) => StorageImageScalarKind::Uint,
+                })
+            } else {
+                None
+            };
+            if let Some(k) = kind {
+                storage_kinds_out.insert(binding, k);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns the typed Vulkan `VkFormat` compatible with `expected_kind` when binding a typeless
 /// mutable image as a storage UAV view, or `None` when the base image format already matches.
 pub(super) fn storage_image_vk_format_override(
