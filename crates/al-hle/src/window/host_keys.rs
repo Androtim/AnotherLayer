@@ -2,8 +2,8 @@
 //! state advances on removal. Each packet retains its own translation.
 use super::*;
 use crate::win64_os_ext::godot_user32_final_a_m::GodotUser32FinalAMState;
-use crate::win64_os_ext::{godot_batch3::normalize_generic_vk, keyboard::symbol};
-use al_rhi::wsi_presenter::{HostKey, KeyAction};
+use crate::win64_os_ext::{godot_batch3::normalize_generic_vk, keyboard::LayoutId};
+use al_rhi::wsi_presenter::{HostKey, KeyAction, KeyboardProfile};
 
 #[derive(Debug, Clone)]
 struct Packet {
@@ -41,7 +41,7 @@ impl Packet {
 pub(super) struct Input {
     pub composition: Arc<crate::win64_os_ext::keyboard::Composition>,
     pub message: WindowMessage,
-    pub layout: u16,
+    pub layout: LayoutId,
     pub symbol: Option<(char, bool)>,
     pub epoch: u64,
 }
@@ -50,12 +50,10 @@ pub(super) struct Input {
 pub(super) struct Keyboard {
     held: BTreeMap<u16, u16>,
     recent_press: [u64; 4],
-    host: Option<u16>,
     locks: u8,
     // The guest may still need a left Ctrl release even after switching
     // to a layout where right Alt no longer supplies the Ctrl modifier.
     owes_ctrl: bool,
-    host_level: bool,
     awaiting_reset: bool,
     pending: VecDeque<Packet>,
     // At most one entry per observed scan or VK. Retain capacity across taps.
@@ -167,7 +165,6 @@ impl WindowEntry {
             keyboard.owes_ctrl = false;
         }
         keyboard.recent_press.fill(0);
-        keyboard.host = None;
         keyboard.epoch = keyboard.epoch.wrapping_add(1);
         // Discard pending repeats only, never another window's packets.
         let repeat = |packet: &Packet| packet.input.message.lparam & 0xc0000000 == 0x40000000;
@@ -224,6 +221,7 @@ impl WindowEntry {
         time_ms: u32,
         keys: [u8; 256],
         alt: bool,
+        layout: LayoutId,
     ) {
         use KeyAction::*;
         let up = key.action == Up;
@@ -252,7 +250,7 @@ impl WindowEntry {
             input: Input {
                 composition: api.composition(self.guest_tid, self.hwnd),
                 message,
-                layout: key.layout,
+                layout,
                 symbol: key.text.map(|c| (c, key.dead)),
                 epoch: self.keyboard.epoch,
             },
@@ -331,7 +329,18 @@ impl WindowRuntime {
     }
 
     /// Apply one ordered key transition to the target window's owner.
-    pub fn post_keyboard(&self, hwnd: u64, mut key: HostKey, api: &GodotUser32FinalAMState) {
+    pub fn post_keyboard(&self, hwnd: u64, key: HostKey, api: &GodotUser32FinalAMState) {
+        self.post_profiled_keyboard(hwnd, key, None, api);
+    }
+
+    /// Apply a transition with the host layout captured alongside the event.
+    pub fn post_profiled_keyboard(
+        &self,
+        hwnd: u64,
+        mut key: HostKey,
+        profile: Option<Arc<KeyboardProfile>>,
+        api: &GodotUser32FinalAMState,
+    ) {
         use KeyAction::*;
         if !self.accepts_raw_input() {
             return;
@@ -353,23 +362,19 @@ impl WindowRuntime {
             keyboard.owes_ctrl = false;
             keyboard.awaiting_reset = false;
         }
-        if matches!(key.action, Layout | Down | Held)
-            && (key.action == Layout || keyboard.host != Some(key.layout))
-        {
-            api.host_layout(win.guest_tid, key.layout);
-            keyboard.host = Some(key.layout);
+        // A release carries the original make's layout. Only current reports
+        // advance the owning guest thread's selection.
+        if matches!(key.action, Layout | Down | Repeat | Locks | Held) {
+            api.host_layout(
+                win.guest_tid,
+                key.layout,
+                key.altgr,
+                profile,
+                key.action == Layout,
+            );
         }
-        let explicit = api.selection(win.guest_tid);
-        // New shortcuts follow the selected HKL or the current host group.
-        // This does not change the make/release pairing of held modifiers.
-        // A release carries its original make's layout and AltGr flag.
-        // Only fresh host observations can change the active level.
-        if key.action != Up {
-            keyboard.host_level = key.altgr || matches!(key.layout, 0x407 | 0x40c);
-        }
-        let level_layout = explicit.map_or(keyboard.host_level, |hkl| {
-            matches!(hkl as u16, 0x407 | 0x40c)
-        });
+        let layout = api.current_layout(win.guest_tid);
+        let level_layout = layout.altgr();
         match key.action {
             Reset => {
                 win.end_focus(api, false);
@@ -377,10 +382,6 @@ impl WindowRuntime {
                 return;
             }
             Layout | Locks => {
-                if key.action == Layout {
-                    api.cancel_accent(win.guest_tid, hwnd);
-                }
-
                 keyboard.locks = key.locks;
                 win.publish_snapshot(sync_keys, level_layout);
                 return;
@@ -388,11 +389,9 @@ impl WindowRuntime {
             _ if key.vkey >= 256 => return,
             _ => {}
         }
-        let has_map = key.layout != 0;
-        if let Some(selected) = explicit {
-            key.layout = selected as u16;
-            key.vkey = al_rhi::wsi_presenter::virtual_key_for_scan(key.scan, key.layout)
-                .unwrap_or(key.vkey);
+        let has_map = key.layout != 0 || layout.profile.is_some();
+        if layout.explicit {
+            key.vkey = layout.virtual_key(key.scan).unwrap_or(key.vkey);
             key.text = None;
             key.dead = false;
             key.altgr = false;
@@ -464,7 +463,7 @@ impl WindowRuntime {
                     state[18] = 128;
                     state[165] = 128;
                 }
-                win.queue_key(api, ctrl, time, state, false);
+                win.queue_key(api, ctrl, time, state, false, layout.id());
             }
         }
         if !up {
@@ -487,26 +486,28 @@ impl WindowRuntime {
         // text once at the current position, including a silent result.
         if up {
             key.text = None;
-        } else if key.text.is_none()
-            && (explicit.is_some()
-                || key.layout == 0
-                || key.vkey < 32
-                || (state[17] != 0 && !key.altgr))
-        {
-            // The host can also supply the original VK on a repeat without
-            // XKB text. Explicit selections already mapped the scan above.
-            let vk = if explicit.is_none() && key.action == Repeat {
-                al_rhi::wsi_presenter::virtual_key_for_scan(key.scan, key.layout)
-                    .unwrap_or(mapped_vk)
+        } else if key.text.is_none() {
+            let fallback = if layout.profile.is_some() {
+                !KeyboardProfile::is_printable_scan(key.scan)
             } else {
-                mapped_vk
+                layout.explicit
+                    || key.layout == 0
+                    || key.vkey < 32
+                    || (state[17] != 0 && !key.altgr)
             };
-            if let Some((c, dead)) = symbol(vk.into(), &state, key.layout) {
-                key.text = Some(c);
-                key.dead = dead;
+            if fallback {
+                let vk = if key.action == Repeat {
+                    layout.virtual_key(key.scan).unwrap_or(mapped_vk)
+                } else {
+                    mapped_vk
+                };
+                if let Some((c, dead)) = layout.symbol(vk.into(), &state) {
+                    key.text = Some(c);
+                    key.dead = dead;
+                }
             }
         }
-        win.queue_key(api, key, time, state, alt);
+        win.queue_key(api, key, time, state, alt, layout.id());
     }
 }
 #[cfg(test)]
@@ -857,7 +858,14 @@ mod tests {
             let mut queues = rt.queues();
             let win = queues.entries.get_mut(&w).unwrap();
             for c in ['a', 'A'] {
-                win.queue_key(&api, sample(c), 17, [0; 256], false);
+                win.queue_key(
+                    &api,
+                    sample(c),
+                    17,
+                    [0; 256],
+                    false,
+                    LayoutId::Static(0x0409_0409),
+                );
             }
         }
         let take = || {

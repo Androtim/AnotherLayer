@@ -1,7 +1,7 @@
 //! Shared explicit keyboard translation. XKB can supply a resolved symbol
 //! instead. Only the guest request to translate advances composition.
 use super::godot_user32_final_a_m::GodotUser32FinalAMState;
-use al_rhi::wsi_presenter::virtual_key_for_scan;
+use al_rhi::wsi_presenter::{virtual_key_for_scan, KeyboardProfile};
 use std::sync::{Arc, Mutex};
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/about-keyboard-input#scan-codes
@@ -15,8 +15,126 @@ pub(crate) fn legacy_make(scan: u16) -> u16 {
     }
 }
 
+/// The Windows identity can be absent while the host profile remains usable.
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub(super) hkl: usize,
+    pub(crate) profile: Option<Arc<KeyboardProfile>>,
+    pub(crate) explicit: bool,
+    host_level: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutId {
+    Static(usize),
+    Host(u64),
+}
+
+// Spec: https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-language-pack-default-values?view=windows-11
+pub(super) fn standard_language(hkl: usize) -> Option<u16> {
+    match hkl {
+        0x0409 | 0x0409_0409 => Some(0x0409),
+        0x0407 | 0x0407_0407 => Some(0x0407),
+        0x040c | 0x040c_040c => Some(0x040c),
+        _ => None,
+    }
+}
+
+impl Layout {
+    pub(super) fn builtin(hkl: usize, explicit: bool) -> Self {
+        Self {
+            hkl,
+            profile: None,
+            explicit,
+            host_level: false,
+        }
+    }
+
+    pub(super) fn host(lang: u16, level: bool, profile: Option<Arc<KeyboardProfile>>) -> Self {
+        let lang = profile.as_ref().map_or(lang, |profile| profile.layout);
+        let canonical = usize::from(lang) * 0x10001;
+        Self {
+            hkl: standard_language(canonical).map_or(0, |_| canonical),
+            profile,
+            explicit: false,
+            host_level: level,
+        }
+    }
+
+    fn language(&self) -> u16 {
+        standard_language(self.hkl).unwrap_or_default()
+    }
+
+    pub(crate) fn id(&self) -> LayoutId {
+        self.profile
+            .as_ref()
+            .map_or(LayoutId::Static(self.hkl), |profile| {
+                LayoutId::Host(profile.id())
+            })
+    }
+
+    pub(crate) fn altgr(&self) -> bool {
+        self.profile.as_ref().map_or_else(
+            || self.host_level || matches!(self.language(), 0x407 | 0x40c),
+            |profile| profile.altgr,
+        )
+    }
+
+    pub(crate) fn virtual_key(&self, scan: u16) -> Option<u16> {
+        if let Some(profile) = &self.profile {
+            if KeyboardProfile::is_printable_scan(scan) {
+                return profile.virtual_key(scan);
+            }
+        }
+        virtual_key_for_scan(scan, self.language())
+    }
+
+    pub(super) fn key_name(&self, scan: u16, vk: u16) -> Option<char> {
+        if let Some(profile) = &self.profile {
+            if KeyboardProfile::is_printable_scan(scan) {
+                let (c, _) = profile.symbol(vk, false, false, false)??;
+                return Some(c.to_ascii_uppercase());
+            }
+        }
+        match vk {
+            65..=90 => Some(char::from(vk as u8)),
+            0xba..=0xc0 | 0xdb..=0xdf | 0xe2 if matches!(self.language(), 0x407 | 0x40c) => self
+                .symbol(u32::from(vk), &[0; 256])
+                .and_then(|(c, dead)| (!dead).then_some(c)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn symbol(&self, vk: u32, state: &[u8; 256]) -> Option<(char, bool)> {
+        if let Some(profile) = &self.profile {
+            let key = u16::try_from(vk).ok()?;
+            if KeyboardProfile::is_printable_vk(key) {
+                let shift = held(state, 16, 160);
+                let ctrl = held(state, 17, 162);
+                let alt = held(state, 18, 164);
+                let altgr = profile.altgr && (ctrl && alt || state[165] & 128 != 0);
+                let symbol = profile.symbol(key, shift, state[20] & 1 != 0, altgr)??;
+                if ctrl && !alt && !altgr {
+                    // Ctrl-letter shortcuts retain their Win32 control characters.
+                    if symbol.1 {
+                        return None;
+                    }
+                    return super::godot_batch3::translate_vk_to_char(vk, state)
+                        .map(|c| (c, false));
+                }
+                return Some(symbol);
+            }
+        }
+        builtin_symbol(vk, state, self.language())
+    }
+}
+
+fn held(state: &[u8; 256], generic: usize, left: usize) -> bool {
+    (state[generic] | state[left] | state[left + 1]) & 128 != 0
+}
+
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapvirtualkeyexw
-pub(super) fn map(code: u32, mode: u32, layout: u16) -> u32 {
+pub(super) fn map(code: u32, mode: u32, layout: &Layout) -> u32 {
     let Ok(key) = u16::try_from(code) else {
         return 0;
     };
@@ -26,14 +144,22 @@ pub(super) fn map(code: u32, mode: u32, layout: u16) -> u32 {
                 16..=18 => 0xa0 + 2 * (key - 16),
                 _ => key,
             };
-            // The 45 compatibility alias must not hide Num Lock's E0 prefix.
-            let scan = [0xe045]
-                .into_iter()
-                .chain(1..=0x7f)
-                .chain(0xe010..=0xe07f)
-                .chain([0xe11d])
-                .find(|&scan| virtual_key_for_scan(scan, layout) == Some(side))
-                .unwrap_or_default();
+            let profile = layout
+                .profile
+                .as_ref()
+                .filter(|_| KeyboardProfile::is_printable_vk(side));
+            let scan = if let Some(profile) = profile {
+                profile.scan_for_virtual_key(side)
+            } else {
+                // Prefer Num Lock's E0 code over the compatibility alias 45.
+                [0xe045]
+                    .into_iter()
+                    .chain(1..=0x7f)
+                    .chain(0xe010..=0xe07f)
+                    .chain([0xe11d])
+                    .find(|&scan| layout.virtual_key(scan) == Some(side))
+            }
+            .unwrap_or_default();
             u32::from(if mode == 0 { legacy_make(scan) } else { scan })
         }
         1 | 3 => {
@@ -42,7 +168,7 @@ pub(super) fn map(code: u32, mode: u32, layout: u16) -> u32 {
             let vk = if key == 0x45 {
                 19
             } else {
-                virtual_key_for_scan(key, layout).unwrap_or_default()
+                layout.virtual_key(key).unwrap_or_default()
             };
             u32::from(if mode == 1 {
                 super::godot_batch3::normalize_generic_vk(vk)
@@ -53,8 +179,11 @@ pub(super) fn map(code: u32, mode: u32, layout: u16) -> u32 {
         2 => {
             let mut keys = [0; 256];
             keys[0x90] = 1;
-            symbol(code, &keys, layout).map_or(0, |(c, dead)| {
-                c.to_ascii_uppercase() as u32 | ((dead as u32) << 31)
+            layout.symbol(code, &keys).map_or(0, |(c, dead)| {
+                let Ok(unit) = u16::try_from(u32::from(c.to_ascii_uppercase())) else {
+                    return 0;
+                };
+                u32::from(unit) | ((dead as u32) << 31)
             })
         }
         _ => 0,
@@ -63,12 +192,10 @@ pub(super) fn map(code: u32, mode: u32, layout: u16) -> u32 {
 
 // Spec: https://learn.microsoft.com/en-us/globalization/keyboards/ (German and French)
 // Spec: https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
-pub(crate) fn symbol(vk: u32, state: &[u8; 256], layout: u16) -> Option<(char, bool)> {
-    let held =
-        |generic: usize, left: usize| (state[generic] | state[left] | state[left + 1]) & 128 != 0;
-    let shift = held(16, 160);
-    let ctrl = held(17, 162);
-    let alt = held(18, 164);
+fn builtin_symbol(vk: u32, state: &[u8; 256], layout: u16) -> Option<(char, bool)> {
+    let shift = held(state, 16, 160);
+    let ctrl = held(state, 17, 162);
+    let alt = held(state, 18, 164);
     let caps = state[20] & 1 != 0;
     if (ctrl && alt || state[165] & 128 != 0) && matches!(layout, 0x407 | 0x40c) {
         let c = match (layout, vk) {
@@ -138,22 +265,22 @@ pub(crate) fn symbol(vk: u32, state: &[u8; 256], layout: u16) -> Option<(char, b
 }
 
 // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-vkkeyscanw
-pub(super) fn vk_key_scan(ch: u16, layout: u16) -> i16 {
-    scan_character(ch, layout, false)
-}
-
-fn scan_character(ch: u16, layout: u16, skip_keypad: bool) -> i16 {
+pub(super) fn scan_character(ch: u16, layout: &Layout, skip_keypad: bool) -> i16 {
     let Some(target) = char::from_u32(u32::from(ch)) else {
         return -1;
     };
-    const SHIFT_STATES: [(u8, &[usize]); 5] = [
+    const SHIFT_STATES: [(u8, &[usize]); 6] = [
         (0, &[]),
         (1, &[0x10]),
         (2, &[0x11]),
         (3, &[0x10, 0x11]),
         (6, &[0x11, 0x12]),
+        (7, &[0x10, 0x11, 0x12]),
     ];
     for &(mask, mods) in &SHIFT_STATES {
+        if mask >= 6 && !layout.altgr() {
+            continue;
+        }
         let mut keys = [0u8; 256];
         for &m in mods {
             keys[m] = 0x80;
@@ -164,7 +291,7 @@ fn scan_character(ch: u16, layout: u16, skip_keypad: bool) -> i16 {
             {
                 continue;
             }
-            if let Some((c, false)) = symbol(vk, &keys, layout) {
+            if let Some((c, false)) = layout.symbol(vk, &keys) {
                 if c == target {
                     return i16::from(mask) << 8 | (vk as i16);
                 }
@@ -201,25 +328,14 @@ fn compose(accent: char, c: char) -> Option<char> {
 }
 
 impl GodotUser32FinalAMState {
-    // Spec: https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-language-pack-default-values?view=windows-11
-    // The modeled standard profiles use their LANGID as the KLID.
     pub(super) fn standard_layout(&self, hkl: usize) -> Option<u16> {
-        let hkl = if hkl == 0 {
-            self.active_layout(self.current_tid())
-        } else {
-            hkl
-        };
-        match hkl {
-            0x0409 | 0x0409_0409 => Some(0x0409),
-            0x0407 | 0x0407_0407 => Some(0x0407),
-            0x040C | 0x040C_040C => Some(0x040C),
-            _ => None,
-        }
+        standard_language(self.resolve(self.current_tid(), hkl)?.hkl)
     }
 
     pub(super) fn vk_key_scan_ex(&self, ch: u16, hkl: usize) -> i16 {
-        self.standard_layout(hkl)
-            .map_or(-1, |layout| scan_character(ch, layout, true))
+        self.resolve(self.current_tid(), hkl)
+            .filter(|layout| layout.profile.is_some() || standard_language(layout.hkl).is_some())
+            .map_or(-1, |layout| scan_character(ch, &layout, true))
     }
 
     // Caller must supply the validated 256-byte state and cch_buff writable units.
@@ -234,7 +350,10 @@ impl GodotUser32FinalAMState {
         w_flags: u32,
         hkl: usize,
     ) -> i32 {
-        let layout = self.resolve(hkl);
+        let tid = self.current_tid();
+        let Some(layout) = self.resolve(tid, hkl) else {
+            return 0;
+        };
         // SAFETY: The caller guarantees all 256 bytes are readable.
         let state = unsafe { std::ptr::read(lp_key_state.cast::<[u8; 256]>()) };
 
@@ -244,12 +363,12 @@ impl GodotUser32FinalAMState {
         {
             return 0;
         }
-        let Some(symbol) = symbol(w_virt_key, &state, layout) else {
+        let Some(symbol) = layout.symbol(w_virt_key, &state) else {
             return 0;
         };
         let mut out = [0u16; 4];
-        let count = self.composition(self.current_tid(), 0).translate(
-            layout,
+        let count = self.composition(tid, 0).translate(
+            layout.id(),
             symbol,
             w_flags & 4 != 0,
             &mut out[..(cch_buff as usize).min(4)],
@@ -263,14 +382,6 @@ impl GodotUser32FinalAMState {
             )
         };
         count
-    }
-
-    pub(crate) fn resolve(&self, hkl: usize) -> u16 {
-        if hkl == 0 {
-            self.active_layout(self.current_tid()) as u16
-        } else {
-            hkl as u16
-        }
     }
 
     // Snapshots keep a former focus alive only while its messages can still
@@ -292,13 +403,13 @@ impl GodotUser32FinalAMState {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Composition(Mutex<Option<(u16, char)>>);
+pub(crate) struct Composition(Mutex<Option<(LayoutId, char)>>);
 
 impl Composition {
     // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-tounicodeex
     pub(crate) fn translate(
         &self,
-        layout: u16,
+        layout: LayoutId,
         (c, dead): (char, bool),
         peek: bool,
         out: &mut [u16],
@@ -341,24 +452,64 @@ impl Composition {
 fn keyboard_digit_rows() {
     let mut keys = [0; 256];
     keys[16] = 128;
-    assert_eq!(symbol(48, &keys, 0x407), Some(('=', false)));
+    assert_eq!(builtin_symbol(48, &keys, 0x407), Some(('=', false)));
     keys[16] = 0;
     keys[165] = 128;
-    assert_eq!(symbol(55, &keys, 0x40c), Some(('\u{60}', false)));
+    assert_eq!(builtin_symbol(55, &keys, 0x40c), Some(('\u{60}', false)));
 }
 
 #[test]
 fn keyboard_numlock_extended() {
-    assert_eq!(map(0x90, 4, 0x409), 0xe045);
-    assert_eq!(map(0xe045, 3, 0x409), 0x90);
-    assert_eq!(map(0x90, 0, 0x409), 0x45);
+    let layout = Layout::builtin(0x409, false);
+    assert_eq!(map(0x90, 4, &layout), 0xe045);
+    assert_eq!(map(0xe045, 3, &layout), 0x90);
+    assert_eq!(map(0x90, 0, &layout), 0x45);
 }
 
 #[test]
 fn keyboard_vk_key_scan_us_and_de() {
-    assert_eq!(vk_key_scan(b'a' as u16, 0x409), 0x0041);
-    assert_eq!(vk_key_scan(b'A' as u16, 0x409), 0x0141);
-    assert_eq!(vk_key_scan(b'0' as u16, 0x409), 0x0030);
-    assert_eq!(vk_key_scan(b'=' as u16, 0x407), 0x0130);
-    assert_eq!(vk_key_scan(0xD800, 0x409), -1);
+    let us = Layout::builtin(0x409, false);
+    let de = Layout::builtin(0x407, false);
+    assert_eq!(scan_character(b'a' as u16, &us, false), 0x0041);
+    assert_eq!(scan_character(b'A' as u16, &us, false), 0x0141);
+    assert_eq!(scan_character(b'0' as u16, &us, false), 0x0030);
+    assert_eq!(scan_character(b'=' as u16, &de, false), 0x0130);
+    assert_eq!(scan_character(0xD800, &us, false), -1);
+}
+
+#[test]
+fn keyboard_composition_distinguishes_host_profiles() {
+    let composition = Composition::default();
+    let mut output = [0; 2];
+    let first = LayoutId::Host(1);
+    let second = LayoutId::Host(2);
+    assert_eq!(
+        composition.translate(first, ('´', true), false, &mut output),
+        -1
+    );
+    assert_eq!(
+        composition.translate(second, ('e', false), true, &mut output),
+        1
+    );
+    assert_eq!(output[0], 'e' as u16);
+    assert_eq!(
+        composition.translate(first, ('e', false), false, &mut output),
+        1
+    );
+    assert_eq!(output[0], 'é' as u16);
+}
+
+#[test]
+fn keyboard_composition_writes_supplementary_character_atomically() {
+    let composition = Composition::default();
+    let layout = LayoutId::Host(1);
+    let mut output = [0xAAAA; 2];
+    let symbol = ('𐐷', false);
+    assert_eq!(
+        composition.translate(layout, symbol, false, &mut output[..1]),
+        0
+    );
+    assert_eq!(output, [0xAAAA; 2]);
+    assert_eq!(composition.translate(layout, symbol, false, &mut output), 2);
+    assert_eq!(output, [0xD801, 0xDC37]);
 }

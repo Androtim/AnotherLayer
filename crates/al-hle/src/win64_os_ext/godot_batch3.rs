@@ -1837,20 +1837,20 @@ impl GodotBatch3State {
         // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeynametextw
         // Letter names follow the current VK even on layouts where the
         // same position used to carry punctuation (French M).
-        let layout = self.keyboard.resolve(0);
+        let layout = self.keyboard.current_layout(self.keyboard.current_tid());
         let scan = u16::from(vsc) | if extended { 0xe000 } else { 0 };
-        let vk = al_rhi::wsi_presenter::virtual_key_for_scan(scan, layout);
-        let printable = vk.and_then(|vk| match vk {
-            65..=90 => Some(char::from(vk as u8)),
-            0xba..=0xc0 | 0xdb..=0xdf | 0xe2 if matches!(layout, 0x407 | 0x40c) => {
-                super::keyboard::symbol(u32::from(vk), &[0; 256], layout)
-                    .and_then(|(c, dead)| (!dead).then_some(c))
-            }
-            _ => None,
-        });
+        let vk = layout.virtual_key(scan);
+        let printable = vk.and_then(|vk| layout.key_name(scan, vk));
         let mut buf = [0; 4];
-        let name: &str = if let Some(c) = printable {
+        let name: &str = if printable == Some(' ') && scan == 0x39 {
+            "Space"
+        } else if let Some(c) = printable {
             c.encode_utf8(&mut buf)
+        } else if layout.profile.is_some()
+            && al_rhi::wsi_presenter::KeyboardProfile::is_printable_scan(scan)
+        {
+            self.set_last_error(0);
+            return 0;
         } else if extended && vk == Some(13) {
             "Num Enter"
         } else if let Some(f @ 0x7c..=0x87) = vk {
@@ -1864,10 +1864,15 @@ impl GodotBatch3State {
             return 0;
         };
         let mut copy_len = 0;
-        for unit in name.encode_utf16().take(cch_size as usize - 1) {
-            // SAFETY: Each write stays inside the caller's declared buffer.
-            unsafe { *lp_string.add(copy_len) = unit };
-            copy_len += 1;
+        for c in name.chars() {
+            if copy_len + c.len_utf16() >= cch_size as usize {
+                break;
+            }
+            for &mut unit in c.encode_utf16(&mut [0; 2]) {
+                // SAFETY: Each write stays inside the caller's declared buffer.
+                unsafe { *lp_string.add(copy_len) = unit };
+                copy_len += 1;
+            }
         }
         // SAFETY: The loop reserves the last unit for the terminator.
         unsafe { *lp_string.add(copy_len) = 0 };
@@ -1878,13 +1883,15 @@ impl GodotBatch3State {
     /// `MapVirtualKeyW` converting between virtual keys, scan codes, and unshifted characters.
     pub fn map_virtual_key_w(&self, u_code: u32, u_map_type: u32) -> u32 {
         self.record_call(USER32_DLL, "MapVirtualKeyW", HleCallDisposition::Handled);
-        super::keyboard::map(u_code, u_map_type, self.keyboard.resolve(0))
+        let layout = self.keyboard.current_layout(self.keyboard.current_tid());
+        super::keyboard::map(u_code, u_map_type, &layout)
     }
 
     /// `VkKeyScanW` translating a UTF-16 character to a virtual-key code and shift state.
     pub fn vk_key_scan_w(&self, ch: u16) -> i16 {
         self.record_call(USER32_DLL, "VkKeyScanW", HleCallDisposition::Handled);
-        super::keyboard::vk_key_scan(ch, self.keyboard.resolve(0))
+        let layout = self.keyboard.current_layout(self.keyboard.current_tid());
+        super::keyboard::scan_character(ch, &layout, false)
     }
 
     /// `ToUnicode` translating a virtual key and 256-byte keyboard state to UTF-16LE output.
