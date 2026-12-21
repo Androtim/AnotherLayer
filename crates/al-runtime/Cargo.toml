@@ -13,3 +13,6 @@ al-hle = { path = "../al-hle" }
 al-loader = { path = "../al-loader" }
 al-rhi = { path = "../al-rhi" }
 al-shader = { path = "../al-shader" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+al-rhi = { path = "../al-rhi", features = ["xkb-test"] }
