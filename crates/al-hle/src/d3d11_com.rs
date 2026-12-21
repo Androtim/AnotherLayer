@@ -3320,6 +3320,10 @@ unsafe fn dev_create_srv_impl(
         .resources
         .get(&rid)
         .is_some_and(|r| matches!(r.meta, D3d11ResourceMeta::Texture3D { .. }));
+    let tex2d_misc_flags = inner.resources.get(&rid).and_then(|r| match r.meta {
+        D3d11ResourceMeta::Texture2D { desc } => Some(desc.misc_flags),
+        _ => None,
+    });
     let tex_info = inner
         .resources
         .get(&rid)
@@ -3330,11 +3334,30 @@ unsafe fn dev_create_srv_impl(
             d.format = tex_info.map_or(DXGI_FORMAT_UNKNOWN, |(_, _, _, _, f)| f);
         }
         d
-    } else if let Some((_, _, mips, _, fmt)) = tex_info {
+    } else if let Some((_, _, mips, array_size, fmt)) = tex_info {
+        let is_cube = tex2d_misc_flags.is_some_and(|f| (f & 0x4) != 0) && array_size >= 6;
+        let view_dimension = if is_tex3d {
+            8 // TEXTURE3D
+        } else if is_cube {
+            if array_size > 6 {
+                10 // TEXTURECUBEARRAY
+            } else {
+                9 // TEXTURECUBE
+            }
+        } else if array_size > 1 {
+            5 // TEXTURE2DARRAY
+        } else {
+            4 // TEXTURE2D
+        };
+        let data = match view_dimension {
+            5 => [0, mips, 0, array_size],
+            10 => [0, mips, 0, array_size / 6],
+            _ => [0, mips, 0, 0],
+        };
         D3d11ShaderResourceViewDesc {
             format: fmt,
-            view_dimension: if is_tex3d { 8 } else { 4 }, // TEXTURE3D or TEXTURE2D
-            data: [0, mips, 0, 0],
+            view_dimension,
+            data,
         }
     } else {
         D3d11ShaderResourceViewDesc {
@@ -4236,6 +4259,35 @@ fn srv_subresource_range(
             };
             (first_mip, mips, 0, 1)
         }
+        // D3D11_SRV_DIMENSION_TEXTURECUBE (9)
+        9 => {
+            let first_mip = desc.data[0].min(total_mips.saturating_sub(1));
+            let rem = total_mips.saturating_sub(first_mip).max(1);
+            let mips = if desc.data[1] == 0 || desc.data[1] == u32::MAX {
+                rem
+            } else {
+                desc.data[1].min(rem)
+            };
+            (first_mip, mips, 0, total_slices.min(6))
+        }
+        // D3D11_SRV_DIMENSION_TEXTURECUBEARRAY (10)
+        10 => {
+            let first_mip = desc.data[0].min(total_mips.saturating_sub(1));
+            let rem_m = total_mips.saturating_sub(first_mip).max(1);
+            let mips = if desc.data[1] == 0 || desc.data[1] == u32::MAX {
+                rem_m
+            } else {
+                desc.data[1].min(rem_m)
+            };
+            let first_slice = desc.data[2].min(total_slices.saturating_sub(1));
+            let rem_s = total_slices.saturating_sub(first_slice).max(6);
+            let slices = if desc.data[3] == 0 || desc.data[3] == u32::MAX {
+                rem_s
+            } else {
+                desc.data[3].saturating_mul(6).min(rem_s).max(6)
+            };
+            (first_mip, mips, first_slice, slices)
+        }
         _ => (0, total_mips, 0, 1),
     }
 }
@@ -4384,6 +4436,8 @@ fn collect_bound_slots_for_stage(
                                         let vd = match d.view_dimension {
                                             5 => 5,
                                             8 => 8,
+                                            9 => 9,
+                                            10 => 10,
                                             _ => 4,
                                         };
                                         (d.format, fm, mc, fs, sc, vd)
@@ -9877,6 +9931,132 @@ mod dual_src_blend_tests {
             release_impl(buf);
             release_impl(rtv);
             release_impl(tex);
+            release_impl(ctx);
+            release_impl(dev);
+        }
+    }
+
+    #[test]
+    fn entry507_d3d11_cubemap_srv_dimension_and_slice_range() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("entry507_cubemap_srv");
+        let dev = dev_raw.cast::<D3d11ComObject>();
+        let ctx = ctx_raw.cast::<D3d11ComObject>();
+
+        // 1. Single cubemap (array_size = 6, D3D11_RESOURCE_MISC_TEXTURECUBE = 0x4).
+        let cube_desc = D3d11Texture2dDesc {
+            width: 8,
+            height: 8,
+            mip_levels: 3,
+            array_size: 6,
+            format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            sample_desc: DxgiSampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0,
+            misc_flags: 0x4, // D3D11_RESOURCE_MISC_TEXTURECUBE
+        };
+        let mut cube_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_texture2d_impl(dev, &cube_desc, ptr::null(), &mut cube_raw) },
+            S_OK
+        );
+        let cube = cube_raw.cast::<D3d11ComObject>();
+
+        // Default SRV (p_desc = NULL) should resolve to TEXTURECUBE (9), not TEXTURE2D (4).
+        let mut default_srv_raw: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { dev_create_srv_impl(dev, cube, ptr::null(), &mut default_srv_raw) },
+            S_OK
+        );
+        let default_srv = default_srv_raw.cast::<D3d11ComObject>();
+        let default_vid = unsafe { (*default_srv).payload.object_id() };
+
+        // Explicit TEXTURECUBE SRV (view_dimension = 9, MostDetailedMip=1, MipLevels=2).
+        let cube_srv_desc = D3d11ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: 9,
+            data: [1, 2, 0, 0],
+        };
+        let (fm, mc, fs, sc) = srv_subresource_range(&cube_srv_desc, Some(&cube_desc));
+        assert_eq!((fm, mc, fs, sc), (1, 2, 0, 6));
+
+        // Verify bound slot propagation forwards view_dimension = 9 and array_size = 6.
+        {
+            let st = unsafe { (*ctx).payload.state() };
+            let mut inner = st.inner.lock().unwrap();
+            let D3d11ViewKind::Srv(stored_desc) = inner.views.get(&default_vid).unwrap().kind
+            else {
+                panic!("expected SRV view");
+            };
+            assert_eq!(stored_desc.view_dimension, 9);
+            assert_eq!(
+                srv_subresource_range(&stored_desc, Some(&cube_desc)),
+                (0, 3, 0, 6)
+            );
+            let mut slots = [None; 128];
+            slots[0] = Some(default_vid);
+            let refl = [D3d12ExecShaderBindingSpec {
+                kind: 1, // TextureSrv
+                register: 0,
+                space: 0,
+                spirv_binding: 0,
+            }];
+            let mut pending = PendingBatch::default();
+            let mut out = Vec::new();
+            let views = inner.views.clone();
+            let samplers = inner.samplers.clone();
+            let resources = &mut inner.resources;
+            collect_bound_slots_for_stage(
+                resources,
+                &views,
+                &samplers,
+                &mut pending,
+                None,
+                &refl,
+                2, // PS
+                &[None; 14],
+                &slots,
+                &[None; 16],
+                None,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            match &out[0].payload {
+                D3d12ExecResolvedBinding::TextureSrv {
+                    view_dimension,
+                    array_size,
+                    mip_levels,
+                    ..
+                } => {
+                    assert_eq!(*view_dimension, 9);
+                    assert_eq!(*array_size, 6);
+                    assert_eq!(*mip_levels, 3);
+                }
+                other => panic!("unexpected binding payload: {other:?}"),
+            }
+        }
+
+        // 2. Cubemap array (array_size = 12 -> 2 cubes).
+        let cube_arr_desc = D3d11Texture2dDesc {
+            array_size: 12,
+            ..cube_desc
+        };
+        let cube_arr_srv_desc = D3d11ShaderResourceViewDesc {
+            format: 28,
+            view_dimension: 10, // D3D11_SRV_DIMENSION_TEXTURECUBEARRAY
+            data: [0, u32::MAX, 0, 2],
+        };
+        assert_eq!(
+            srv_subresource_range(&cube_arr_srv_desc, Some(&cube_arr_desc)),
+            (0, 3, 0, 12)
+        );
+
+        unsafe {
+            release_impl(default_srv);
+            release_impl(cube);
             release_impl(ctx);
             release_impl(dev);
         }

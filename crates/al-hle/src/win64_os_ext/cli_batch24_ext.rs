@@ -1037,7 +1037,11 @@ win64_abi_fn!(hle_is_window_enabled(hwnd: *mut c_void) -> i32 {
     default_os_ext()
         .cli_batch24_ext
         .record_call(USER32_DLL, "IsWindowEnabled", HleCallDisposition::Handled);
-    i32::from(!hwnd.is_null())
+    if hwnd.is_null() {
+        return 0;
+    }
+    let h = hwnd as usize as u64;
+    i32::from(!default_os_ext().sdl3_raylib_wgpu.is_window_disabled(h))
 });
 
 // ---- 7. advapi32 ----
@@ -1340,5 +1344,18 @@ mod tests {
                 E_NOTIMPL
             );
         }
+    }
+
+    #[test]
+    fn entry507_is_window_enabled_respects_disabled_set() {
+        let hwnd = 0xDEAD_BEEFu64 as *mut c_void;
+        let st = &default_os_ext().sdl3_raylib_wgpu;
+        st.set_window_disabled_for_test(hwnd as usize as u64, false);
+        assert_eq!(unsafe { hle_is_window_enabled(ptr::null_mut()) }, 0);
+        assert_eq!(unsafe { hle_is_window_enabled(hwnd) }, 1);
+        st.set_window_disabled_for_test(hwnd as usize as u64, true);
+        assert_eq!(unsafe { hle_is_window_enabled(hwnd) }, 0);
+        st.set_window_disabled_for_test(hwnd as usize as u64, false);
+        assert_eq!(unsafe { hle_is_window_enabled(hwnd) }, 1);
     }
 }

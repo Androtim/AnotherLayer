@@ -576,6 +576,29 @@ impl Sdl3RaylibWgpuState {
             .copied()
     }
 
+    /// Returns whether `hwnd` has been explicitly disabled via `EnableWindow(hwnd, FALSE)`.
+    #[must_use]
+    pub fn is_window_disabled(&self, hwnd: u64) -> bool {
+        self.disabled_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&hwnd)
+    }
+
+    /// Test helper to update disabled state directly without requiring a full runtime window hook.
+    #[cfg(test)]
+    pub fn set_window_disabled_for_test(&self, hwnd: u64, disabled: bool) {
+        let mut set = self
+            .disabled_hwnds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if disabled {
+            set.insert(hwnd);
+        } else {
+            set.remove(&hwnd);
+        }
+    }
+
     fn is_known_window(&self, hwnd: u64) -> bool {
         if hwnd == 0 {
             return false;
