@@ -5,6 +5,9 @@ const US: usize = 0x0409_0409;
 const DE: usize = 0x0407_0407;
 const FR: usize = 0x040C_040C;
 const SHIFT: u32 = 1;
+const MOD1: u32 = 1 << 3;
+const MOD3: u32 = 1 << 5;
+const MOD4: u32 = 1 << 6;
 const MOD5: u32 = 1 << 7;
 
 type ToUnicodeEx =
@@ -73,6 +76,17 @@ impl Exports {
     fn map(&self, code: u32, mode: u32, hkl: usize) -> u32 {
         // SAFETY: HKL is an opaque handle.
         unsafe { (self.map)(code, mode, hkl as _) }
+    }
+
+    fn post_key(&self, hwnd: u64, vk: u64, scan: u16) -> Win64Msg {
+        // SAFETY: The fixture owns the target HWND and posts a valid key message.
+        unsafe {
+            assert_ne!(
+                (self.post)(hwnd as _, 0x100, vk, (i64::from(scan) << 16) | 1),
+                0
+            );
+        }
+        take(hwnd, 0x100, vk, scan)
     }
 
     fn unicode(&self, combination: i16, scan: u32, flags: u32, hkl: usize) -> (i32, [u16; 2]) {
@@ -152,6 +166,18 @@ fn text(hwnd: u64, key: &Win64Msg, message: u32, expected: char) {
     for &unit in expected.encode_utf16(&mut [0; 2]).iter() {
         let ch = get(hwnd, PM_REMOVE).expect("translated UTF-16 unit");
         assert_eq!((ch.message, ch.w_param), (message, u64::from(unit)));
+    }
+}
+
+fn assert_focus_modifier(vk: i32, down: bool, physical: bool) {
+    // SAFETY: Scalar state queries on the active guest.
+    unsafe {
+        assert_eq!(hle_get_key_state(vk) < 0, down, "VK {vk:#x}");
+        assert_eq!(
+            hle_get_async_key_state(vk),
+            if physical { i16::MIN } else { 0 },
+            "VK {vk:#x} should have no new press"
+        );
     }
 }
 
@@ -668,24 +694,24 @@ fn keyboard_xkb_keypad_keeps_native_text_and_silence() {
     });
 }
 
+fn polish_shift_selects_alt() -> TestKeyboard {
+    TestKeyboard::with_symbols(
+        "pl",
+        r#"
+          replace key <RALT> { type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+            actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] };
+        "#,
+    )
+}
+
 #[test]
 fn keyboard_xkb_right_alt_action_depends_on_press_order() {
     run_keyboard(|env, hwnd| {
         let _window = VirtualKeyboardWindow::register(env, hwnd);
         let api = Exports::resolve();
-        let post_l = |expected| {
-            // SAFETY: Post a VK_L down to the fixture window.
-            unsafe { assert_ne!((api.post)(hwnd as _, 0x100, 76, 0x260001), 0) };
-            text(hwnd, &take(hwnd, 0x100, 76, 38), 0x102, expected);
-        };
-        let ordinary_alt = [1 << 3, 0, 0, 0];
-        let mut host = TestKeyboard::with_symbols(
-            "pl",
-            r#"
-          replace key <RALT> { type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
-            actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] };
-        "#,
-        );
+        let post_l = |expected| text(hwnd, &api.post_key(hwnd, 76, 38), 0x102, expected);
+        let ordinary_alt = [MOD1, 0, 0, 0];
+        let mut host = polish_shift_selects_alt();
         send(&mut host, env, hwnd, [0; 4], &[(42, true)]);
         take(hwnd, 0x100, 16, 42);
         send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, true)]);
@@ -693,7 +719,7 @@ fn keyboard_xkb_right_alt_action_depends_on_press_order() {
         // A fresh mask 7 is ambiguous. With Shift first the host chose
         // ordinary Alt, so both paths must still produce a plain capital L.
         assert_eq!(api.scan('Ł', 0), -1);
-        let shifted_alt = [SHIFT | (1 << 3), 0, 0, 0];
+        let shifted_alt = [SHIFT | MOD1, 0, 0, 0];
         send(&mut host, env, hwnd, shifted_alt, &[(38, true)]);
         text(hwnd, &take(hwnd, 0x104, 76, 38), 0x106, 'L');
         send(&mut host, env, hwnd, shifted_alt, &[(38, false)]);
@@ -741,9 +767,58 @@ fn keyboard_xkb_right_alt_action_depends_on_press_order() {
 }
 
 #[test]
+fn keyboard_xkb_focus_restores_right_alt_action() {
+    for (mask, altgr, expected) in [
+        (MOD1, false, 'l'),
+        (SHIFT | MOD5, true, 'Ł'),
+        (MOD5, true, 'ł'),
+        (SHIFT | MOD1, false, 'L'),
+    ] {
+        run_keyboard(|env, hwnd| {
+            let _window = VirtualKeyboardWindow::register(env, hwnd);
+            let api = Exports::resolve();
+            let mut host = polish_shift_selects_alt();
+            let shift = mask & SHIFT;
+            let held: &[u32] = if shift != 0 { &[42, 100] } else { &[100] };
+            let masks = [mask, 0, 0, 0];
+            host.enter_held(hwnd, masks, held);
+            pump_virtual_hwnd_events(env);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+            assert_focus_modifier(16, shift != 0, shift != 0);
+            assert_focus_modifier(17, altgr, false);
+            assert_focus_modifier(165, true, true);
+
+            let (down, up, character) = if altgr {
+                (0x100, 0x101, 0x102)
+            } else {
+                (0x104, 0x105, 0x106)
+            };
+            send(&mut host, env, hwnd, masks, &[(38, true)]);
+            text(hwnd, &take(hwnd, down, 76, 38), character, expected);
+            send(&mut host, env, hwnd, masks, &[(38, false)]);
+            take(hwnd, up, 76, 38);
+            text(hwnd, &api.post_key(hwnd, 76, 38), 0x102, expected);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+
+            send(&mut host, env, hwnd, [shift, 0, 0, 0], &[(100, false)]);
+            if altgr {
+                take(hwnd, 0x101, 17, 29);
+            }
+            take(hwnd, 0x105, 18, 0x138);
+            assert_focus_modifier(17, false, false);
+            assert_focus_modifier(165, false, false);
+            if shift != 0 {
+                send(&mut host, env, hwnd, [0; 4], &[(42, false)]);
+                take(hwnd, 0x101, 16, 42);
+            }
+            assert_focus_modifier(16, false, false);
+            assert!(get(hwnd, PM_REMOVE).is_none());
+        });
+    }
+}
+
+#[test]
 fn keyboard_xkb_guest_shift_mod3_requires_right_alt_selector() {
-    const MOD3: u32 = 1 << 5;
-    const MOD1: u32 = 1 << 3;
     const SNOWMAN: char = '☃';
     run_keyboard(|env, hwnd| {
         let _window = VirtualKeyboardWindow::register(env, hwnd);
@@ -1000,22 +1075,17 @@ fn keyboard_xkb_restore_right_alt_across_non_selector_group() {
     }
 }
 
-#[test]
-fn keyboard_xkb_shift_action_after_altgr() {
+const SHIFT_KEYS: [(&str, u32); 2] = [("LFSH", 42), ("RTSH", 54)];
+
+fn gated_shift(name: &str, code: u32) -> TestKeyboard {
     // The Shift position activates Mod4 if AltGr is already down. Only
     // pressing Shift first selects the shifted LevelThree symbol.
-    for (name, code) in [("LFSH", 42), ("RTSH", 54)] {
-        for (alt_first, alt_up_first) in
-            [(true, true), (true, false), (false, true), (false, false)]
-        {
-            run_keyboard(|env, hwnd| {
-                let _window = VirtualKeyboardWindow::register(env, hwnd);
-                let api = Exports::resolve();
-                let mut host = TestKeyboard::from_keymap(&format!(
-                    r#"xkb_keymap {{
+    let xcode = code + 8;
+    TestKeyboard::from_keymap(&format!(
+        r#"xkb_keymap {{
                     xkb_keycodes {{
                         minimum=8; maximum=255;
-                        <AC01>=38; <AC02>=39; <{name}>={}; <RALT>=108;
+                        <AC01>=38; <AC02>=39; <{name}>={xcode}; <RALT>=108;
                     }};
                     xkb_types {{
                         type "ONE" {{ modifiers=None; }};
@@ -1033,9 +1103,100 @@ fn keyboard_xkb_shift_action_after_altgr() {
                         key <RALT> {{ type="ONE", [ISO_Level3_Shift],
                             actions[Group1]=[SetMods(modifiers=Mod3)] }};
                     }};
-                }};"#,
-                    code + 8
-                ));
+                }};"#
+    ))
+}
+
+fn compare_shift_text(
+    host: &mut TestKeyboard,
+    env: &LinuxExecEnv,
+    hwnd: u64,
+    api: &Exports,
+    mask: u32,
+    a: Option<char>,
+    other: char,
+) {
+    let masks = [mask, 0, 0, 0];
+    for (scan, vk, expected) in [(30u16, 65, a), (31, 83, Some(other))] {
+        let compare = |msg: Win64Msg| {
+            if let Some(ch) = expected {
+                text(hwnd, &msg, 0x102, ch);
+            } else {
+                // SAFETY: Translate the fixture's own key.
+                assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
+            }
+            assert!(
+                get(hwnd, PM_REMOVE).is_none(),
+                "unexpected text for VK {vk:#x} at mask {mask:#x}"
+            );
+        };
+        send(host, env, hwnd, masks, &[(u32::from(scan), true)]);
+        compare(take(hwnd, 0x100, vk, scan));
+        send(host, env, hwnd, masks, &[(u32::from(scan), false)]);
+        take(hwnd, 0x101, vk, scan);
+        compare(api.post_key(hwnd, vk, scan));
+    }
+}
+
+fn check_shift_focus(name: &str, code: u32, mask: u32, held: &[u32], a: char, other: char) {
+    run_keyboard(|env, hwnd| {
+        let _window = VirtualKeyboardWindow::register(env, hwnd);
+        let api = Exports::resolve();
+        let mut host = gated_shift(name, code);
+        let altgr = held.contains(&100);
+        host.enter_held(hwnd, [mask, 0, 0, 0], held);
+        pump_virtual_hwnd_events(env);
+        assert!(get(hwnd, PM_REMOVE).is_none());
+        let shift_vk = if code == 42 { 160 } else { 161 };
+        assert_focus_modifier(16, true, true);
+        assert_focus_modifier(shift_vk, true, true);
+        assert_focus_modifier(17, altgr, false);
+        assert_focus_modifier(165, altgr, altgr);
+        compare_shift_text(&mut host, env, hwnd, &api, mask, Some(a), other);
+
+        if altgr {
+            send(&mut host, env, hwnd, [SHIFT, 0, 0, 0], &[(100, false)]);
+            take(hwnd, 0x101, 17, 29);
+            take(hwnd, 0x105, 18, 0x138);
+            assert_focus_modifier(shift_vk, true, true);
+        }
+        send(&mut host, env, hwnd, [0; 4], &[(code, false)]);
+        take(hwnd, 0x101, 16, code as u16);
+        for vk in [16, shift_vk, 17, 165] {
+            assert_focus_modifier(vk, false, false);
+        }
+        assert!(get(hwnd, PM_REMOVE).is_none());
+    });
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_shift_before_altgr() {
+    // The mask records the selected action, regardless of the array order.
+    for (name, code) in SHIFT_KEYS {
+        for held in [[code, 100], [100, code]] {
+            check_shift_focus(name, code, SHIFT | MOD3, &held, '😀', 's');
+        }
+    }
+}
+
+#[test]
+fn keyboard_xkb_focus_restores_shift_after_altgr_release() {
+    // AltGr was released outside the window. Shift still activates Mod4.
+    for (name, code) in SHIFT_KEYS {
+        check_shift_focus(name, code, MOD4, &[code], 'a', '☂');
+    }
+}
+
+#[test]
+fn keyboard_xkb_shift_action_after_altgr() {
+    for (name, code) in SHIFT_KEYS {
+        for (alt_first, alt_up_first) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            run_keyboard(|env, hwnd| {
+                let _window = VirtualKeyboardWindow::register(env, hwnd);
+                let api = Exports::resolve();
+                let mut host = gated_shift(name, code);
                 let shift = |host: &mut TestKeyboard, mask| {
                     send(host, env, hwnd, [mask, 0, 0, 0], &[(code, true)]);
                     take(hwnd, 0x100, 16, code as u16);
@@ -1056,33 +1217,7 @@ fn keyboard_xkb_shift_action_after_altgr() {
                 };
                 assert_eq!(host.profile().symbol(65, true, false, true), Some(None));
                 let compare_keys = |host: &mut TestKeyboard, mask, a, other| {
-                    let masks = [mask, 0, 0, 0];
-                    for (scan, vk, ch) in [(30, 65, a), (31, 83, Some(other))] {
-                        let compare = |msg: Win64Msg| {
-                            if let Some(ch) = ch {
-                                text(hwnd, &msg, 0x102, ch);
-                            } else {
-                                // SAFETY: Translate the fixture's own key.
-                                assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
-                                assert!(
-                                    get(hwnd, PM_REMOVE).is_none(),
-                                    "unexpected text for {name}"
-                                );
-                            }
-                        };
-                        send(host, env, hwnd, masks, &[(scan, true)]);
-                        compare(take(hwnd, 0x100, vk, scan as u16));
-                        send(host, env, hwnd, masks, &[(scan, false)]);
-                        take(hwnd, 0x101, vk, scan as u16);
-                        // SAFETY: Post a key to the fixture window.
-                        unsafe {
-                            assert_ne!(
-                                (api.post)(hwnd as _, 0x100, vk as _, (scan << 16 | 1) as _),
-                                0
-                            )
-                        };
-                        compare(take(hwnd, 0x100, vk, scan as u16));
-                    }
+                    compare_shift_text(host, env, hwnd, &api, mask, a, other);
                 };
                 let other = if alt_first { '☂' } else { 's' };
                 compare_keys(&mut host, mask, (!alt_first).then_some('😀'), other);

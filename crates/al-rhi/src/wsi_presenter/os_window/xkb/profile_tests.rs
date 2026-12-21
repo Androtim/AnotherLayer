@@ -1,7 +1,7 @@
 use super::*;
 use std::io::Write;
 
-fn map_from_text(text: &str, xcb: bool) -> Result<Map, Failure> {
+pub(in super::super) fn map_from_text(text: &str, xcb: bool) -> Result<Map, Failure> {
     let path = std::env::temp_dir().join(format!(
         "al-profile-{}-{:?}",
         std::process::id(),

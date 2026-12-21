@@ -15,7 +15,7 @@ mod profile_tests;
 use keyboard::KeyboardProfile;
 use profile::Projection;
 #[cfg(test)]
-pub(super) use profile_tests::custom_keys;
+pub(super) use profile_tests::{custom_keys, map_from_text};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Failure {
@@ -135,6 +135,22 @@ impl Drop for Library {
 type Release = unsafe extern "C" fn(Ptr);
 type Named = unsafe extern "C" fn(Ptr, *const i8) -> i32;
 type Lookup = unsafe extern "C" fn(Ptr, u32) -> u32;
+/// Proven actions from a native focus snapshot, indexed by modifier role.
+#[derive(Clone, Copy, Default)]
+pub(super) struct HeldActions([Option<u32>; 3]);
+
+impl HeldActions {
+    fn active(self, scan: u16, code: u32) -> Option<bool> {
+        let slot = match scan {
+            profile::RIGHT_ALT => 0,
+            42 => 1,
+            54 => 2,
+            _ => return None,
+        };
+        Some(self.0[slot] == Some(code))
+    }
+}
+
 pub(super) struct Map {
     _lib: Library,
     keymap: Ptr,
@@ -394,13 +410,25 @@ impl Map {
             })
     }
 
+    pub(super) fn held_actions(&self, codes: impl Iterator<Item = u32> + Clone) -> HeldActions {
+        self.projection
+            .as_ref()
+            .map_or_else(HeldActions::default, |p| p.held_actions(self, codes))
+    }
+
     pub(super) fn resolve(&self, key: &mut HostKey, xcode: Option<u32>) {
+        self.resolve_key(key, xcode, HeldActions::default());
+    }
+
+    pub(super) fn resolve_key(&self, key: &mut HostKey, xcode: Option<u32>, held: HeldActions) {
         let profile = self.profile();
         key.layout = profile.as_ref().map_or(u16::MAX, |p| p.layout);
         key.locks = self.locks();
         key.altgr = self.level_three();
         if let Some(code) = xcode {
-            if key.scan == profile::RIGHT_ALT {
+            if key.action == KeyAction::Held {
+                key.altgr = held.active(key.scan, code).unwrap_or(key.altgr);
+            } else if key.scan == profile::RIGHT_ALT {
                 key.altgr = self
                     .projection
                     .as_ref()

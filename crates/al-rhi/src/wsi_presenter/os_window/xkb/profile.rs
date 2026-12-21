@@ -21,11 +21,15 @@ struct Sample {
     alt_code: Option<u32>,
     right_alt_levels: [Option<Level>; 2],
     level_mask: u32,
+    held_alt_mask: u32,
+    shift_codes: [Option<u32>; 2],
+    shift_actions: [u32; 2],
 }
 
 pub(super) struct Projection {
     generation: u64,
     cache: RefCell<VecDeque<(u32, Option<Sample>)>>,
+    focus_modifiers: RefCell<BTreeMap<u32, u32>>,
     #[cfg(test)]
     pub(super) builds: std::cell::Cell<usize>,
     count: LookupMap,
@@ -57,6 +61,7 @@ impl Projection {
             Some(Self {
                 generation: KeyboardProfile::generation(),
                 cache: RefCell::default(),
+                focus_modifiers: RefCell::default(),
                 #[cfg(test)]
                 builds: std::cell::Cell::default(),
                 count: dl_sym(lib, c"xkb_keymap_num_layouts")?,
@@ -91,6 +96,84 @@ impl Projection {
         sample.alt_code == Some(code)
             && unsafe { self.level(map.state, code) }
                 .is_some_and(|level| sample.right_alt_levels.contains(&Some(level)))
+    }
+
+    pub(super) fn held_actions(
+        &self,
+        map: &Map,
+        codes: impl Iterator<Item = u32> + Clone,
+    ) -> HeldActions {
+        if codes.clone().next().is_none() {
+            return HeldActions::default();
+        }
+        let Some(sample) = self.sample(map) else {
+            return HeldActions::default();
+        };
+        // SAFETY: this reads the live client state. Latched and locked
+        // modifiers can select a level, but do not identify a held key action.
+        let depressed = unsafe { (self.serialize_mods)(map.state, DEPRESSED_MODS) };
+        let candidates = [
+            (sample.alt_code, sample.held_alt_mask),
+            (sample.shift_codes[0], sample.shift_actions[0]),
+            (sample.shift_codes[1], sample.shift_actions[1]),
+        ];
+        HeldActions(candidates.map(|(code, mask)| {
+            let code = code?;
+            if mask == 0 || depressed & mask != mask || !codes.clone().any(|key| key == code) {
+                return None;
+            }
+            // The snapshot only identifies an action if the other held
+            // keys cannot account for all of its distinguishing bits.
+            let mut cached = self.focus_modifiers.borrow_mut();
+            let supplied = codes
+                .clone()
+                .filter(|&key| key != code)
+                .fold(0, |bits, key| {
+                    // SAFETY: this is a name lookup on the live keymap.
+                    if unsafe { (map.name)(map.keymap, key) }.is_null() {
+                        return bits;
+                    }
+                    let base = cached.get(&key).copied().unwrap_or_else(|| {
+                        let mask = self.probe_focus_modifiers(map, key, sample.shift_codes);
+                        if cached.len() < 256 {
+                            cached.insert(key, mask);
+                        }
+                        mask
+                    });
+                    candidates.iter().fold(bits | base, |bits, &(code, mask)| {
+                        bits | if code == Some(key) { mask } else { 0 }
+                    })
+                });
+            (supplied & mask != mask).then_some(code)
+        }))
+    }
+
+    fn probe_focus_modifiers(&self, map: &Map, code: u32, shifts: [Option<u32>; 2]) -> u32 {
+        // Only sample other codes actually present in a snapshot and cache
+        // their possible contribution on this map. A key can retain its
+        // shifted action after the physical Shift has been released.
+        std::iter::once(None)
+            .chain(shifts.into_iter().flatten().map(Some))
+            .fold(0, |bits, shift| {
+                if shift == Some(code) {
+                    return bits;
+                }
+                let Some(server) = self.state(map) else {
+                    return bits;
+                };
+                // SAFETY: this probe owns a fresh state on this keymap. Remove
+                // the Shift make before reading the other key's contribution.
+                unsafe {
+                    if let Some(shift) = shift {
+                        (self.update_key)(server.0, shift, 1);
+                    }
+                    (self.update_key)(server.0, code, 1);
+                    if let Some(shift) = shift {
+                        (self.update_key)(server.0, shift, 0);
+                    }
+                    bits | (self.serialize_mods)(server.0, DEPRESSED_MODS)
+                }
+            })
     }
 
     fn sample(&self, map: &Map) -> Option<Sample> {
@@ -326,6 +409,7 @@ impl Projection {
         // A Shift key pressed after the selector can activate another
         // modifier. Probe each side on a fresh server state. Only unusual
         // actions need their own character table.
+        let mut shift_actions = [0; 2];
         if let (Some(mask), Some(alt)) = (held_mask, code(RIGHT_ALT)) {
             use keyboard::HeldShift;
             for (slot, scan) in [42, 54].into_iter().enumerate() {
@@ -357,6 +441,9 @@ impl Projection {
                     profile.after_alt[slot] = HeldShift::Normal;
                     continue;
                 }
+                // These bits distinguish the alternate make from a normal
+                // Shift, whether the right Alt make is still held or not.
+                shift_actions[slot] = remaining & !shift;
                 let mut extra = Vec::new();
                 for (&scan, &(_, key)) in &positions.1 {
                     let Some(vk) = profile.virtual_key(scan).or_else(|| Self::fixed_vk(scan))
@@ -385,6 +472,9 @@ impl Projection {
                 altgr.and(shifted).map(|probe| probe.level),
             ],
             level_mask: altgr.map_or(0, |probe| probe.mask),
+            held_alt_mask: held_mask.unwrap_or(0),
+            shift_codes: [code(42), code(54)],
+            shift_actions,
         })
     }
 

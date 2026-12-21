@@ -50,6 +50,18 @@ impl TestKeyboard {
         for &(code, down) in keys {
             self.0.key(code, down);
         }
+        self.flush(hwnd);
+    }
+
+    pub fn enter_held(&mut self, hwnd: u64, masks: [u32; 4], keys: &[u32]) {
+        // Wayland supplies the unordered key array on enter and the masks next.
+        self.0.snapshot = keys.to_vec();
+        self.0.modifiers(masks);
+        self.0.restore_snapshot();
+        self.flush(hwnd);
+    }
+
+    fn flush(&mut self, hwnd: u64) {
         push_virtual_hwnd_events(hwnd, &self.0.pending, None, false);
         self.0.pending.clear();
     }

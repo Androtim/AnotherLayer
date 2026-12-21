@@ -202,6 +202,20 @@ to deliver their releases. A focus snapshot restores held state silently.
 Reading an old message cannot make a released key appear held again
 after a focus change.
 
+When a window gains focus, [Wayland](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard-event-enter)
+and [X11](https://xorg.freedesktop.org/archive/current/doc/xproto/x11protocol.html)
+report the held keys without their press order. The bridge compares
+those keys and the depressed XKB modifiers with the actions it measured
+for right Alt and each Shift key. A lock or latch alone cannot establish
+which key caused a modifier. If another held key can account for the
+selector, the bridge avoids adding a synthetic Ctrl for right Alt.
+
+For example, a custom map can assign ordinary Alt to Shift+right Alt.
+If you release Shift before the window gains focus, a posted L still
+gives `l` on that map. If AltGr selected another action for Shift, that
+action can remain active after you release AltGr. The bridge cannot
+reconstruct every custom action from a focus snapshot.
+
 On Wayland and X11, restore a minimized guest window with ShowWindow
 using `SW_SHOWNORMAL`, `SW_SHOWMAXIMIZED` or `SW_RESTORE`, or with
 SetWindowPlacement using `SW_RESTORE`. A focused window accepts fresh

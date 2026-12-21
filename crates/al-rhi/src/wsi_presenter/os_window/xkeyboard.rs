@@ -249,7 +249,7 @@ impl Input {
         self.pending_keys
             .push(InputUpdate::plain(HostKey::new(0, 0, KeyAction::Reset)));
     }
-    fn press(&mut self, code: u8, action: KeyAction) {
+    fn press(&mut self, code: u8, action: KeyAction, held: xkb::HeldActions) {
         if self.suppressed(code) {
             return;
         }
@@ -264,7 +264,7 @@ impl Input {
         };
         let mut key = HostKey::new(vkey, scan, action);
         if let Some(map) = &self.map {
-            map.resolve(&mut key, Some(xcode));
+            map.resolve_key(&mut key, Some(xcode), held);
         }
         if let Some(old) = self.held.get(&code) {
             // The server can repeat a key held across FocusIn. Only a
@@ -319,7 +319,10 @@ impl Input {
         self.finish();
         let snapshot = std::mem::take(&mut self.snapshot);
         match kind {
-            XCB_KEY_PRESS if self.focused => self.press(code, KeyAction::Down),
+            XCB_KEY_PRESS if self.focused => {
+                self.press(code, KeyAction::Down, xkb::HeldActions::default())
+            }
+
             XCB_KEY_RELEASE if self.focused => self.release = Some((code, time)),
             4..=8 => {
                 self.order
@@ -335,11 +338,19 @@ impl Input {
             // KeymapNotify may also follow pointer entry. Accept only the
             // snapshot immediately following FocusIn on this dedicated window.
             11 if snapshot && self.focused => {
-                for code in 8..=u8::MAX {
-                    if bytes[usize::from(code / 8)] & (1 << (code % 8)) != 0 {
-                        self.press(code, KeyAction::Held);
-                    }
+                let keys = (8..=u8::MAX)
+                    .filter(|&code| bytes[usize::from(code / 8)] & (1 << (code % 8)) != 0);
+                let held = self
+                    .map
+                    .as_ref()
+                    .map_or_else(xkb::HeldActions::default, |map| {
+                        map.held_actions(keys.clone().map(u32::from))
+                    });
+                let start = self.pending_keys.len();
+                for code in keys {
+                    self.press(code, KeyAction::Held, held);
                 }
+                InputUpdate::order_held(&mut self.pending_keys[start..]);
             }
             _ => {}
         }
@@ -499,6 +510,131 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(actions, [Held, Up, Down, Up]);
+        }
+    }
+
+    fn snapshot_test_input(source: &str, depressed: u32, keys: &[u8]) -> Input {
+        let map = xkb::map_from_text(source, true).unwrap();
+        assert!(map.profile().unwrap().altgr);
+        let mut x = Input {
+            map: Some(map),
+            detectable: true,
+            ..Default::default()
+        };
+        x.update_masks([depressed, 0, 0, 0]);
+        x.event(&event(9, 0, 0));
+        let mut snapshot = event(11, 0, 0);
+        for &code in keys {
+            snapshot[usize::from(code / 8)] |= 1 << (code % 8);
+        }
+        x.event(&snapshot);
+        assert_eq!(x.held.len(), keys.len());
+        x
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_shift_action() {
+        if xkb::Library::open(c"libxkbcommon.so.0").is_none() {
+            return;
+        }
+        for (name, code, vk) in [("LFSH", 50, 0xa0), ("RTSH", 62, 0xa1)] {
+            let source = format!(
+                r#"xkb_keymap {{
+                    xkb_keycodes {{
+                        minimum=8; maximum=255;
+                        <AC01>=38; <AC02>=39; <{name}>={code}; <RALT>=108;
+                    }};
+                    xkb_types {{
+                        type "ONE" {{ modifiers=None; }};
+                        type "GATED_SHIFT" {{ modifiers=Mod3; map[Mod3]=Level2; }};
+                        type "ALT" {{ modifiers=Shift+Mod3;
+                            map[Shift]=Level2; map[Mod3]=Level3; map[Shift+Mod3]=Level4; }};
+                        type "OTHER" {{ modifiers=Mod4; map[Mod4]=Level2; }};
+                    }};
+                    xkb_compatibility {{}};
+                    xkb_symbols {{
+                        key <AC01> {{ type="ALT", [a,A,NoSymbol,U1F600] }};
+                        key <AC02> {{ type="OTHER", [s,U2602] }};
+                        key <{name}> {{ type="GATED_SHIFT", [Shift_L, Shift_L],
+                            actions[Group1]=[SetMods(modifiers=Shift), SetMods(modifiers=Mod4)] }};
+                        key <RALT> {{ type="ONE", [ISO_Level3_Shift],
+                            actions[Group1]=[SetMods(modifiers=Mod3)] }};
+                    }};
+                }};"#
+            );
+            // Shift first with both keys held, and AltGr first with just
+            // Shift left down after AltGr was released outside the window.
+            for (mask, keys, alternate, letters) in [
+                (33, &[code, 108][..], false, ['😀', 's']),
+                (64, &[code][..], true, ['a', '☂']),
+            ] {
+                let mut x = snapshot_test_input(&source, mask, keys);
+                let shift = x.held[&code];
+                assert_eq!(
+                    (shift.vkey, shift.action, shift.altgr),
+                    (vk, KeyAction::Held, alternate),
+                    "{name} at mask {mask}"
+                );
+                for (key, letter) in [(38, letters[0]), (39, letters[1])] {
+                    x.event(&event(XCB_KEY_PRESS, key, 1));
+                    assert_eq!(x.held[&key].text, Some(letter));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xcb_focus_snapshot_preserves_right_alt_action() {
+        if xkb::Library::open(c"libxkbcommon.so.0").is_none()
+            || !std::path::Path::new("/usr/share/X11/xkb/symbols/pl").exists()
+        {
+            return;
+        }
+        let source = r#"xkb_keymap {
+            xkb_keycodes { include "evdev" };
+            xkb_types { include "complete" };
+            xkb_compatibility { include "complete" };
+            xkb_symbols {
+                include "pc+pl"
+                replace key <RALT> { type="TWO_LEVEL", [ ISO_Level3_Shift, Alt_R ],
+                    actions[Group1]=[ SetMods(modifiers=Mod5), SetMods(modifiers=Mod1) ] };
+                replace key <MENU> { type="ONE_LEVEL", [ ISO_Level3_Shift ],
+                    actions[Group1]=[ SetMods(modifiers=Mod5) ] };
+            };
+        };"#;
+        for (mask, keys, selector, letter) in [
+            (8, &[108][..], false, Some('l')),
+            (129, &[50, 108][..], true, Some('Ł')),
+            (132, &[37, 108][..], true, None),
+            // Menu alone supplies Mod5. RAlt has the ordinary Mod1 action,
+            // and right Ctrl has its own physical transition.
+            (140, &[105, 108, 135][..], false, None),
+        ] {
+            let mut x = snapshot_test_input(source, mask, keys);
+            let alt = x.held[&108];
+            assert_eq!(
+                (alt.vkey, alt.action, alt.altgr),
+                (0xa5, KeyAction::Held, selector),
+                "right Alt at mask {mask}"
+            );
+            if let Some(ctrl) = x.held.get(&37).or_else(|| x.held.get(&105)) {
+                assert_eq!(ctrl.action, KeyAction::Held);
+                assert_eq!(ctrl.vkey, if keys.contains(&37) { 0xa2 } else { 0xa3 });
+            }
+            if let Some(letter) = letter {
+                x.event(&event(XCB_KEY_PRESS, 46, 1));
+                assert_eq!(x.held[&46].text, Some(letter));
+            }
+            x.pending_keys.clear();
+            x.event(&event(XCB_KEY_PRESS, 108, 2));
+            assert!(x.pending_keys.is_empty());
+            x.event(&event(XCB_KEY_RELEASE, 108, 3));
+            x.finish_poll();
+            assert!(!x.held.contains_key(&108));
+            assert!(matches!(
+                x.pending_keys.as_slice(),
+                [InputUpdate::Keyboard(key, None)] if *key == alt.release()
+            ));
         }
     }
 

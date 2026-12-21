@@ -1386,6 +1386,14 @@ mod os_window {
         fn signal(map: Option<&xkb::Map>, action: KeyAction) -> Self {
             Self::Keyboard(xkb::signal(map, action), map.and_then(xkb::Map::profile))
         }
+
+        fn order_held(updates: &mut [Self]) {
+            // Physical Ctrl must already be held when RAlt decides whether
+            // the guest needs an additional synthetic Ctrl.
+            updates.sort_unstable_by_key(
+                |update| !matches!(update, Self::Keyboard(k, _) if matches!(k.vkey, 162 | 163)),
+            );
+        }
     }
 
     use super::*;
@@ -4667,7 +4675,7 @@ mod os_window {
             let due =
                 1 + now.duration_since(first).as_nanos() * u128::from(self.rate) / 1_000_000_000;
             for _ in 0..due.saturating_sub(done).min(8) {
-                self.press(code, KeyAction::Repeat);
+                self.press(code, KeyAction::Repeat, xkb::HeldActions::default());
             }
             self.repeating = Some((code, first, due));
         }
@@ -4690,16 +4698,19 @@ mod os_window {
             let snapshot = std::mem::take(&mut self.snapshot);
             self.enter(snapshot);
         }
-        fn enter(&mut self, keys: impl IntoIterator<Item = u32>) {
+        fn enter(&mut self, keys: impl AsRef<[u32]>) {
+            let keys = keys.as_ref();
+            let held = self
+                .map
+                .as_ref()
+                .map_or_else(xkb::HeldActions::default, |map| {
+                    map.held_actions(keys.iter().filter_map(|&code| code.checked_add(8)))
+                });
             let start = self.pending.len();
-            for key in keys {
-                self.press(key, KeyAction::Held);
+            for &key in keys {
+                self.press(key, KeyAction::Held, held);
             }
-            // wl_keyboard.enter gives an unordered set. Resolve positions
-            // first so physical Ctrl is known before AltGr can imply Ctrl.
-            self.pending[start..].sort_unstable_by_key(
-                |update| !matches!(update, InputUpdate::Keyboard(k, _) if matches!(k.vkey, 162 | 163)),
-            );
+            InputUpdate::order_held(&mut self.pending[start..]);
         }
 
         fn leave(&mut self) {
@@ -4712,13 +4723,13 @@ mod os_window {
                 .push(InputUpdate::plain(HostKey::new(0, 0, KeyAction::Reset)));
         }
 
-        fn press(&mut self, code: u32, action: KeyAction) {
+        fn press(&mut self, code: u32, action: KeyAction, held: xkb::HeldActions) {
             let Some((scan, vkey)) = position(code) else {
                 return;
             };
             let mut key = HostKey::new(vkey, scan, action);
             if let Some(map) = &self.map {
-                map.resolve(&mut key, code.checked_add(8));
+                map.resolve_key(&mut key, code.checked_add(8), held);
             }
             if let Some(old) = self.held.get(&code) {
                 if action == KeyAction::Held {
@@ -4746,7 +4757,7 @@ mod os_window {
                 if self.close_on_escape && code == 1 {
                     self.should_close = true;
                 }
-                self.press(code, KeyAction::Down);
+                self.press(code, KeyAction::Down, xkb::HeldActions::default());
                 if self.held.contains_key(&code)
                     && self.map.as_ref().map_or(
                         !matches!(
