@@ -3260,18 +3260,12 @@ unsafe fn dev_create_rtv_impl(
             match &mut res.spec.kind {
                 D3d12ExecResourceKind::Texture2D { dxgi_format, .. }
                     if is_backbuffer
-                        || matches!(
-                            (*dxgi_format, desc.format),
-                            (27, 29) | (28, 29) | (87, 91) | (90, 91)
-                        ) =>
+                        || matches!((*dxgi_format, desc.format), (28, 29) | (87, 91)) =>
                 {
                     *dxgi_format = desc.format;
                 }
                 D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
-                    if matches!(
-                        (*dxgi_format, desc.format),
-                        (27, 29) | (28, 29) | (87, 91) | (90, 91)
-                    ) =>
+                    if matches!((*dxgi_format, desc.format), (28, 29) | (87, 91)) =>
                 {
                     *dxgi_format = desc.format;
                 }
@@ -4536,6 +4530,7 @@ fn ensure_gfx_pso_and_emit_draw(
 
     let mut rtv_formats = [0u32; 8];
     let mut rtv_targets = Vec::new();
+    let mut rtv_format_overrides: Vec<Option<u32>> = Vec::new();
     let mut sample_count = 1u32;
     let mut default_vp: Option<D3d11Viewport> = None;
     let num_ctx_rtvs = ctx.num_rtvs.min(8);
@@ -4573,6 +4568,7 @@ fn ensure_gfx_pso_and_emit_draw(
                     }
                 }
                 pending.referenced_res_ids.insert(v.resource_id);
+                rtv_format_overrides.push((*rtv_fmt_slot != 0).then_some(*rtv_fmt_slot));
                 rtv_targets.push(rt);
             }
         }
@@ -4939,6 +4935,16 @@ fn ensure_gfx_pso_and_emit_draw(
     );
 
     // Emit current pipeline state right before the draw so execution matches D3D11 immediate state.
+    let has_rtv_override = rtv_format_overrides.iter().any(Option::is_some);
+    pending
+        .commands
+        .push(D3d12ExecCommand::SetRenderTargetFormatOverrides {
+            rtv_dxgi_formats: if has_rtv_override {
+                rtv_format_overrides
+            } else {
+                Vec::new()
+            },
+        });
     pending.commands.push(D3d12ExecCommand::SetRenderTargets {
         rtvs: rtv_targets,
         dsv: dsv_target,
@@ -7107,6 +7113,11 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
                     },
                 },
             ];
+            pending
+                .commands
+                .push(D3d12ExecCommand::SetRenderTargetFormatOverrides {
+                    rtv_dxgi_formats: Vec::new(),
+                });
             pending.commands.push(D3d12ExecCommand::SetRenderTargets {
                 rtvs: vec![D3d12ExecRenderTarget::mip(tmp_id, 0)],
                 dsv: None,
@@ -7698,16 +7709,13 @@ unsafe fn ctx_resolve_subresource_impl(
                                     if (rid == dst_id && is_bb)
                                         || matches!(
                                             (*dxgi_format, format),
-                                            (27, 29) | (28, 29) | (87, 91) | (90, 91)
+                                            (28, 29) | (87, 91)
                                         ) =>
                                 {
                                     *dxgi_format = format;
                                 }
                                 D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. }
-                                    if matches!(
-                                        (*dxgi_format, format),
-                                        (27, 29) | (28, 29) | (87, 91) | (90, 91)
-                                    ) =>
+                                    if matches!((*dxgi_format, format), (28, 29) | (87, 91)) =>
                                 {
                                     *dxgi_format = format;
                                 }
@@ -9097,6 +9105,8 @@ mod dual_src_blend_tests {
                 dev_create_rtv_impl(dev_raw, tex_off.cast(), &rtv_desc_off, &mut rtv_off),
                 S_OK
             );
+            // Entry #487/#490: typeless textures keep their typeless base format so linear
+            // UNORM and UNORM_SRGB RTV views can coexist via SetRenderTargetFormatOverrides.
             let off_rid = (*tex_off.cast::<D3d11ComObject>())
                 .payload
                 .resource_id()
@@ -9106,13 +9116,21 @@ mod dual_src_blend_tests {
                 let inner = off_state.inner.lock().unwrap();
                 match inner.resources.get(&off_rid).unwrap().spec.kind {
                     D3d12ExecResourceKind::Texture2D { dxgi_format, .. } => {
-                        assert_eq!(dxgi_format, 29)
+                        assert_eq!(dxgi_format, 27)
                     }
                     _ => panic!("expected Texture2D"),
                 }
             }
+            let rtv_off_id = (*rtv_off.cast::<D3d11ComObject>()).payload.object_id();
+            {
+                let inner = off_state.inner.lock().unwrap();
+                match inner.views.get(&rtv_off_id).unwrap().kind {
+                    D3d11ViewKind::Rtv(d) => assert_eq!(d.format, 29),
+                    _ => panic!("expected RTV"),
+                }
+            }
 
-            // 2. Typeless MSAA texture (B8G8R8A8_TYPELESS = 90) + sRGB RTV (91) promotes spec format.
+            // 2. Typeless MSAA texture (B8G8R8A8_TYPELESS = 90) + sRGB RTV (91) keeps base 90.
             let td_msaa = D3d11Texture2dDesc {
                 width: 64,
                 height: 64,
@@ -9151,9 +9169,17 @@ mod dual_src_blend_tests {
                 let inner = off_state.inner.lock().unwrap();
                 match inner.resources.get(&msaa_rid).unwrap().spec.kind {
                     D3d12ExecResourceKind::Texture2DMsaa { dxgi_format, .. } => {
-                        assert_eq!(dxgi_format, 91);
+                        assert_eq!(dxgi_format, 90);
                     }
                     _ => panic!("expected Texture2DMsaa"),
+                }
+            }
+            let rtv_msaa_id = (*rtv_msaa.cast::<D3d11ComObject>()).payload.object_id();
+            {
+                let inner = off_state.inner.lock().unwrap();
+                match inner.views.get(&rtv_msaa_id).unwrap().kind {
+                    D3d11ViewKind::Rtv(d) => assert_eq!(d.format, 91),
+                    _ => panic!("expected RTV"),
                 }
             }
 
@@ -9201,6 +9227,133 @@ mod dual_src_blend_tests {
                 rtv_off.cast::<D3d11ComObject>(),
                 tex_off.cast::<D3d11ComObject>(),
                 tex_hud.cast::<D3d11ComObject>(),
+                imm_raw,
+                dev_raw,
+            ] {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
+    #[test]
+    fn entry490_d3d11_typeless_dual_rtv_emits_format_overrides() {
+        use crate::SimulatedRhiDevice;
+        use al_core::{FlightRecorder, HostCpuFeatures, ProvenanceMetadata, RunKind};
+        use al_rhi::GraphicsDevice;
+
+        let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+        let caps = sim.capabilities().clone();
+        let budget = sim.query_memory_budget().expect("budget");
+        let rec = FlightRecorder::new(ProvenanceMetadata::new(
+            "d3d11-dual-rtv-test",
+            "AnotherLayer",
+            "0.1.0",
+            HostCpuFeatures::default(),
+            false,
+            RunKind::SyntheticUnitHarness,
+        ));
+        let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+        let (dev_raw, imm_raw) = create_d3d11_device_with_bridge(&bridge, 0, 0xB000, 0, 1);
+        unsafe {
+            let td = D3d11Texture2dDesc {
+                width: 64,
+                height: 64,
+                mip_levels: 1,
+                array_size: 1,
+                format: 27, // R8G8B8A8_TYPELESS
+                sample_desc: DxgiSampleDesc {
+                    count: 1,
+                    quality: 0,
+                },
+                usage: D3D11_USAGE_DEFAULT,
+                bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                cpu_access_flags: 0,
+                misc_flags: 0,
+            };
+            let mut tex: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                dev_create_texture2d_impl(dev_raw, &td, ptr::null(), &mut tex),
+                S_OK
+            );
+            let mut rtv_unorm: *mut c_void = ptr::null_mut();
+            let desc_unorm = D3d11RenderTargetViewDesc {
+                format: 28,
+                view_dimension: 4,
+                data: [0; 3],
+            };
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex.cast(), &desc_unorm, &mut rtv_unorm),
+                S_OK
+            );
+            let mut rtv_srgb: *mut c_void = ptr::null_mut();
+            let desc_srgb = D3d11RenderTargetViewDesc {
+                format: 29,
+                view_dimension: 4,
+                data: [0; 3],
+            };
+            assert_eq!(
+                dev_create_rtv_impl(dev_raw, tex.cast(), &desc_srgb, &mut rtv_srgb),
+                S_OK
+            );
+            let tex_rid = (*tex.cast::<D3d11ComObject>())
+                .payload
+                .resource_id()
+                .unwrap();
+            let state = (*dev_raw).payload.state();
+            {
+                let mut inner = state.inner.lock().unwrap();
+                match inner.resources.get(&tex_rid).unwrap().spec.kind {
+                    D3d12ExecResourceKind::Texture2D { dxgi_format, .. } => {
+                        assert_eq!(dxgi_format, 27);
+                    }
+                    _ => panic!("expected Texture2D"),
+                }
+                inner.ctx.vs_id = Some(42);
+                inner.ctx.ps_id = Some(43);
+                for fmt in [28u32, 29u32] {
+                    let key = GfxPsoCacheKey {
+                        vs_id: 42,
+                        hs_id: 0,
+                        ds_id: 0,
+                        gs_id: 0,
+                        ps_id: 43,
+                        layout_id: 0,
+                        blend_id: 0,
+                        ds_id_state: 0,
+                        rs_id: 0,
+                        num_rts: 1,
+                        rtv_formats: [fmt, 0, 0, 0, 0, 0, 0, 0],
+                        dsv_format: 0,
+                        sample_count: 1,
+                    };
+                    inner.gfx_pso_cache.insert(key, 700 + u64::from(fmt));
+                }
+            }
+            let rtv_u_ptr = rtv_unorm.cast::<D3d11ComObject>();
+            let rtv_s_ptr = rtv_srgb.cast::<D3d11ComObject>();
+            ctx_om_set_render_targets_impl(imm_raw, 1, &rtv_u_ptr, ptr::null_mut());
+            ctx_draw_impl(imm_raw, 3, 0);
+            ctx_om_set_render_targets_impl(imm_raw, 1, &rtv_s_ptr, ptr::null_mut());
+            ctx_draw_impl(imm_raw, 3, 0);
+            let overrides: Vec<Vec<Option<u32>>> = {
+                let inner = state.inner.lock().unwrap();
+                inner
+                    .pending
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        D3d12ExecCommand::SetRenderTargetFormatOverrides { rtv_dxgi_formats } => {
+                            Some(rtv_dxgi_formats.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert_eq!(overrides, vec![vec![Some(28)], vec![Some(29)]]);
+            for raw in [
+                rtv_srgb.cast::<D3d11ComObject>(),
+                rtv_unorm.cast::<D3d11ComObject>(),
+                tex.cast::<D3d11ComObject>(),
                 imm_raw,
                 dev_raw,
             ] {

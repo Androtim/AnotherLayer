@@ -7618,3 +7618,67 @@ fn entry479_dxgi_srgb_swapchain_format_opt_in() {
     }
     assert_eq!(bridge.stats().live_com_objects, 0);
 }
+
+#[test]
+fn entry490_d3d12_typeless_dual_rtv_emits_format_overrides() {
+    let sim = SimulatedRhiDevice::vulkan_baseline("AnotherLayer Sim", 4 * 1024 * 1024 * 1024);
+    let caps = sim.capabilities().clone();
+    let budget = sim.query_memory_budget().expect("budget");
+    let rec = FlightRecorder::new(ProvenanceMetadata::new(
+        "entry490-d3d12-dual-rtv",
+        "AnotherLayer",
+        "test",
+        HostCpuFeatures::default(),
+        false,
+        RunKind::SyntheticUnitHarness,
+    ));
+    let bridge = D3D12ComBridge::new(caps, budget, None, None, rec).expect("bridge");
+    let mut st = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rid = 900_001u64;
+    let h_unorm = 0x1000u64;
+    let h_srgb = 0x2000u64;
+    let h_srgb_copy = 0x3000u64;
+    let h_unknown = 0x4000u64;
+    st.rtv_bindings.insert(h_unorm, rid);
+    st.rtv_mips.insert(h_unorm, (0, 0, 1));
+    st.rtv_formats.insert(h_unorm, 87); // B8G8R8A8_UNORM
+    st.rtv_bindings.insert(h_srgb, rid);
+    st.rtv_mips.insert(h_srgb, (0, 0, 1));
+    st.rtv_formats.insert(h_srgb, 91); // B8G8R8A8_UNORM_SRGB
+    copy_single_descriptor(&mut st, h_srgb_copy, h_srgb);
+    assert_eq!(st.rtv_formats.get(&h_srgb_copy).copied(), Some(91));
+    st.rtv_bindings.insert(h_unknown, rid);
+    st.rtv_mips.insert(h_unknown, (0, 0, 1));
+    drop(st);
+
+    let mut split = IndirectSplitRenderState::default();
+    let sample_cmds = vec![
+        D3d12ExecCommand::SetRenderTargetFormatOverrides {
+            rtv_dxgi_formats: vec![Some(87)],
+        },
+        D3d12ExecCommand::SetRenderTargets {
+            rtvs: vec![D3d12ExecRenderTarget::mip(rid, 0)],
+            dsv: None,
+        },
+    ];
+    split.observe(&sample_cmds);
+    let mut refs = Vec::new();
+    let mut replayed = Vec::new();
+    split.emit_into(&mut refs, &mut replayed);
+    assert!(matches!(
+        replayed.first(),
+        Some(D3d12ExecCommand::SetRenderTargetFormatOverrides { rtv_dxgi_formats })
+            if rtv_dxgi_formats == &vec![Some(87)]
+    ));
+
+    // Verify copying a descriptor with no explicit format clears any stale override.
+    let mut st = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    copy_single_descriptor(&mut st, h_srgb_copy, h_unknown);
+    assert_eq!(st.rtv_formats.get(&h_srgb_copy), None);
+}

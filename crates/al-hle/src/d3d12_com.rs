@@ -2350,6 +2350,7 @@ struct BridgeState {
     descriptor_heaps: BTreeMap<u64, DescriptorHeapEntry>,
     rtv_bindings: BTreeMap<u64, u64>,
     rtv_mips: BTreeMap<u64, (u32, u32, u32)>,
+    rtv_formats: BTreeMap<u64, u32>,
     dsv_bindings: BTreeMap<u64, (u64, u32, u32, u32)>,
     descriptors: BTreeMap<u64, D3d12DescriptorEntry>,
     resources: BTreeMap<u64, ResourceEntry>,
@@ -2941,6 +2942,7 @@ impl D3D12ComBridge {
                 descriptor_heaps: BTreeMap::new(),
                 rtv_bindings: BTreeMap::new(),
                 rtv_mips: BTreeMap::new(),
+                rtv_formats: BTreeMap::new(),
                 dsv_bindings: BTreeMap::new(),
                 descriptors: BTreeMap::new(),
                 resources: BTreeMap::new(),
@@ -4620,11 +4622,15 @@ impl D3D12ComBridge {
                             active_rtv_ptrs.clone_from(rtvs);
                             active_dsv_ptr = *dsv;
                             let mut resolved_rtvs = Vec::with_capacity(rtvs.len());
+                            let mut resolved_rtv_formats = Vec::with_capacity(rtvs.len());
                             for &ptr_val in rtvs {
                                 if let Some(&rid) = st.rtv_bindings.get(&ptr_val) {
                                     let (mip, first_slice, slice_cnt) =
                                         st.rtv_mips.get(&ptr_val).copied().unwrap_or((0, 0, 1));
+                                    let fmt =
+                                        st.rtv_formats.get(&ptr_val).copied().filter(|&f| f != 0);
                                     referenced_ids.push(rid);
+                                    resolved_rtv_formats.push(fmt);
                                     resolved_rtvs.push(D3d12ExecRenderTarget {
                                         resource_id: rid,
                                         mip_slice: mip,
@@ -4650,6 +4656,14 @@ impl D3D12ComBridge {
                             if let Some(d) = resolved_dsv {
                                 referenced_ids.push(d.resource_id);
                             }
+                            let has_override = resolved_rtv_formats.iter().any(Option::is_some);
+                            exec_commands.push(D3d12ExecCommand::SetRenderTargetFormatOverrides {
+                                rtv_dxgi_formats: if has_override {
+                                    resolved_rtv_formats
+                                } else {
+                                    Vec::new()
+                                },
+                            });
                             exec_commands.push(D3d12ExecCommand::SetRenderTargets {
                                 rtvs: resolved_rtvs,
                                 dsv: resolved_dsv,
@@ -7377,6 +7391,7 @@ struct SavedRenderTargets {
 
 #[derive(Default)]
 struct IndirectSplitRenderState {
+    rtv_format_overrides: Option<Vec<Option<u32>>>,
     rtvs: Option<SavedRenderTargets>,
     viewports: Option<Vec<[f32; 6]>>,
     scissors: Option<Vec<[i32; 4]>>,
@@ -7393,6 +7408,9 @@ impl IndirectSplitRenderState {
     fn observe(&mut self, commands: &[D3d12ExecCommand]) {
         for cmd in commands {
             match cmd {
+                D3d12ExecCommand::SetRenderTargetFormatOverrides { rtv_dxgi_formats } => {
+                    self.rtv_format_overrides = Some(rtv_dxgi_formats.clone());
+                }
                 D3d12ExecCommand::SetRenderTargets { rtvs, dsv } => {
                     self.rtvs = Some(SavedRenderTargets {
                         rtvs: rtvs.clone(),
@@ -7422,6 +7440,11 @@ impl IndirectSplitRenderState {
     }
 
     fn emit_into(&self, referenced_ids: &mut Vec<u64>, exec_commands: &mut Vec<D3d12ExecCommand>) {
+        if let Some(ref overrides) = self.rtv_format_overrides {
+            exec_commands.push(D3d12ExecCommand::SetRenderTargetFormatOverrides {
+                rtv_dxgi_formats: overrides.clone(),
+            });
+        }
         if let Some(ref saved) = self.rtvs {
             exec_commands.push(D3d12ExecCommand::SetRenderTargets {
                 rtvs: saved.rtvs.clone(),
@@ -13910,8 +13933,18 @@ unsafe fn d3d12_dev_create_rtv_impl(
     } else {
         (0, 0, max_slices)
     };
+    let rtv_dxgi_format = if !p_desc.is_null() {
+        ptr::read_unaligned(p_desc.cast::<u32>())
+    } else {
+        0
+    };
     st.rtv_bindings.insert(dest_descriptor.ptr, res.id);
     st.rtv_mips.insert(dest_descriptor.ptr, rtv_tuple);
+    if rtv_dxgi_format != 0 {
+        st.rtv_formats.insert(dest_descriptor.ptr, rtv_dxgi_format);
+    } else {
+        st.rtv_formats.remove(&dest_descriptor.ptr);
+    }
     drop(st);
     obj.bridge.recorder.record_hle_call(
         "d3d12.dll",
@@ -14124,6 +14157,11 @@ fn copy_single_descriptor(st: &mut BridgeState, dst_h: u64, src_h: u64) {
     }
     if let Some(&mip) = st.rtv_mips.get(&src_h) {
         st.rtv_mips.insert(dst_h, mip);
+    }
+    if let Some(&fmt) = st.rtv_formats.get(&src_h) {
+        st.rtv_formats.insert(dst_h, fmt);
+    } else {
+        st.rtv_formats.remove(&dst_h);
     }
     if let Some(&dsv) = st.dsv_bindings.get(&src_h) {
         st.dsv_bindings.insert(dst_h, dsv);
