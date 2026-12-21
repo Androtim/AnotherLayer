@@ -3458,7 +3458,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut pending_entry_point_checks: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut pending_vector_shuffle_checks: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
     let mut pending_composite_construct_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
-    let mut pending_constant_composite_checks: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_constant_composite_checks: Vec<(u16, u32, u32, Vec<u32>)> = Vec::new();
+    let mut pending_scalar_const_checks: Vec<(u16, u32, u32, usize)> = Vec::new();
+    let mut pending_bool_const_checks: Vec<(u16, u32, u32)> = Vec::new();
+    let mut pending_const_null_checks: Vec<(u32, u32)> = Vec::new();
+    let mut pending_type_array_checks: Vec<(u32, u32)> = Vec::new();
+    let mut spec_const_ids: BTreeSet<u32> = BTreeSet::new();
     let mut pending_vec_type_checks: Vec<(u32, u32, u32)> = Vec::new();
     let mut pending_mat_type_checks: Vec<(u32, u32, u32)> = Vec::new();
     let mut pending_matrix_mul_checks: Vec<(u16, u32, u32, u32, u32)> = Vec::new();
@@ -4217,15 +4222,23 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 pending_mat_type_checks.push((ops[0], ops[1], ops[2]));
             }
             OP_TYPE_ARRAY | OP_TYPE_RUNTIME_ARRAY => {
-                if ops.len() >= 2 {
+                if op == OP_TYPE_ARRAY {
+                    if ops.len() != 3 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpTypeArray requires exactly 3 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
                     array_elem_types.insert(ops[0], ops[1]);
-                    if op == OP_TYPE_ARRAY && ops.len() >= 3 {
-                        array_length_ids.insert(ops[0], ops[2]);
-                    }
-                    if op == OP_TYPE_RUNTIME_ARRAY {
-                        runtime_array_types.insert(ops[0]);
-                        runtime_array_elem_types.push((ops[0], ops[1]));
-                    }
+                    array_length_ids.insert(ops[0], ops[2]);
+                    pending_type_array_checks.push((ops[0], ops[2]));
+                } else if ops.len() >= 2 {
+                    array_elem_types.insert(ops[0], ops[1]);
+                    runtime_array_types.insert(ops[0]);
+                    runtime_array_elem_types.push((ops[0], ops[1]));
                 }
             }
             OP_TYPE_STRUCT => {
@@ -5129,41 +5142,99 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 }
                 pending_matrix_mul_checks.push((op, ops[0], ops[1], ops[2], ops[3]));
             }
+            OP_CONSTANT_TRUE
+            | OP_CONSTANT_FALSE
+            | OP_SPEC_CONSTANT_TRUE
+            | OP_SPEC_CONSTANT_FALSE => {
+                let op_name = match op {
+                    OP_CONSTANT_TRUE => "OpConstantTrue",
+                    OP_CONSTANT_FALSE => "OpConstantFalse",
+                    OP_SPEC_CONSTANT_TRUE => "OpSpecConstantTrue",
+                    _ => "OpSpecConstantFalse",
+                };
+                if ops.len() != 2 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!("{op_name} requires exactly 2 operands (got {})", ops.len()),
+                    ));
+                }
+                const_ids.insert(ops[1]);
+                if matches!(op, OP_SPEC_CONSTANT_TRUE | OP_SPEC_CONSTANT_FALSE) {
+                    spec_const_ids.insert(ops[1]);
+                }
+                pending_bool_const_checks.push((op, ops[0], ops[1]));
+            }
             OP_CONSTANT
             | OP_CONSTANT_COMPOSITE
             | OP_CONSTANT_NULL
             | OP_SPEC_CONSTANT
-            | 51 // OpSpecConstantComposite
-            => {
-                if op == OP_CONSTANT_COMPOSITE {
-                    if ops.len() < 2 {
+            | OP_SPEC_CONSTANT_COMPOSITE
+            | OP_SPEC_CONSTANT_OP => match op {
+                OP_CONSTANT | OP_SPEC_CONSTANT => {
+                    let op_name = if op == OP_SPEC_CONSTANT {
+                        "OpSpecConstant"
+                    } else {
+                        "OpConstant"
+                    };
+                    if ops.len() < 3 {
                         return Err(AlError::parse(
                             "shader::spirv",
-                            format!(
-                                "OpConstantComposite requires at least 2 operands (got {})",
-                                ops.len()
-                            ),
+                            format!("{op_name} requires at least 3 operands (got {})", ops.len()),
                         ));
                     }
-                    pending_constant_composite_checks.push((ops[0], ops[1], ops[2..].to_vec()));
-                }
-                if ops.len() >= 2 {
                     const_ids.insert(ops[1]);
-                    if matches!(op, OP_CONSTANT | OP_SPEC_CONSTANT) {
-                        f16_non_storage_use_types.push(ops[0]);
-                    }
-                    if op == OP_CONSTANT && ops.len() >= 3 {
+                    f16_non_storage_use_types.push(ops[0]);
+                    pending_scalar_const_checks.push((op, ops[0], ops[1], ops.len() - 2));
+                    if op == OP_CONSTANT {
                         let raw = if ops.len() >= 4 {
                             u64::from(ops[2]) | (u64::from(ops[3]) << 32)
                         } else {
                             u64::from(ops[2])
                         };
                         raw_int_consts.push((ops[0], ops[1], raw));
-                    } else if op == OP_CONSTANT_NULL {
-                        raw_int_consts.push((ops[0], ops[1], 0));
+                    } else {
+                        spec_const_ids.insert(ops[1]);
                     }
                 }
-            }
+                OP_CONSTANT_NULL => {
+                    if ops.len() != 2 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpConstantNull requires exactly 2 operands (got {})",
+                                ops.len()
+                            ),
+                        ));
+                    }
+                    const_ids.insert(ops[1]);
+                    raw_int_consts.push((ops[0], ops[1], 0));
+                    pending_const_null_checks.push((ops[0], ops[1]));
+                }
+                OP_CONSTANT_COMPOSITE | OP_SPEC_CONSTANT_COMPOSITE => {
+                    let op_name = if op == OP_SPEC_CONSTANT_COMPOSITE {
+                        "OpSpecConstantComposite"
+                    } else {
+                        "OpConstantComposite"
+                    };
+                    if ops.len() < 2 {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("{op_name} requires at least 2 operands (got {})", ops.len()),
+                        ));
+                    }
+                    const_ids.insert(ops[1]);
+                    if op == OP_SPEC_CONSTANT_COMPOSITE {
+                        spec_const_ids.insert(ops[1]);
+                    }
+                    pending_constant_composite_checks.push((op, ops[0], ops[1], ops[2..].to_vec()));
+                }
+                _ => {
+                    if ops.len() >= 3 {
+                        const_ids.insert(ops[1]);
+                        spec_const_ids.insert(ops[1]);
+                    }
+                }
+            },
             OP_GROUP_NON_UNIFORM_ALL
             | OP_GROUP_NON_UNIFORM_ANY
             | OP_GROUP_NON_UNIFORM_ALL_EQUAL => {
@@ -9722,13 +9793,128 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             ));
         }
     }
-    for (res_ty, res_id, constituents) in pending_constant_composite_checks {
+    for (op, res_ty, res_id, lit_words) in pending_scalar_const_checks {
+        let op_name = if op == OP_SPEC_CONSTANT {
+            "OpSpecConstant"
+        } else {
+            "OpConstant"
+        };
+        let bit_width = if let Some(&w) = int_types.get(&res_ty) {
+            w
+        } else if let Some(&w) = float_types.get(&res_ty) {
+            w
+        } else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} result type %{res_ty} must be scalar OpTypeInt or OpTypeFloat"
+                ),
+            ));
+        };
+        let expected_words = if bit_width <= 32 {
+            1usize
+        } else {
+            bit_width.div_ceil(32) as usize
+        };
+        if lit_words != expected_words {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "{op_name} %{res_id} ({bit_width}-bit type %{res_ty}) requires {expected_words} literal word(s), got {lit_words}"
+                ),
+            ));
+        }
+    }
+    for (op, res_ty, res_id) in pending_bool_const_checks {
+        if !bool_types.contains(&res_ty) {
+            let op_name = match op {
+                OP_CONSTANT_TRUE => "OpConstantTrue",
+                OP_CONSTANT_FALSE => "OpConstantFalse",
+                OP_SPEC_CONSTANT_TRUE => "OpSpecConstantTrue",
+                _ => "OpSpecConstantFalse",
+            };
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("{op_name} %{res_id} result type %{res_ty} must be OpTypeBool"),
+            ));
+        }
+    }
+    for (res_ty, res_id) in pending_const_null_checks {
+        let is_non_nullable = void_types.contains(&res_ty)
+            || fn_types.contains_key(&res_ty)
+            || image_or_sampler_types.contains(&res_ty)
+            || runtime_array_types.contains(&res_ty)
+            || ray_query_types.contains(&res_ty)
+            || accel_types.contains(&res_ty);
+        let is_nullable = !is_non_nullable
+            && (bool_types.contains(&res_ty)
+                || int_types.contains_key(&res_ty)
+                || float_types.contains_key(&res_ty)
+                || vec_types.contains_key(&res_ty)
+                || matrix_types.contains_key(&res_ty)
+                || array_elem_types.contains_key(&res_ty)
+                || struct_member_types.contains_key(&res_ty)
+                || pointer_types.contains_key(&res_ty));
+        if !is_nullable {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpConstantNull %{res_id} result type %{res_ty} is not a nullable type"),
+            ));
+        }
+    }
+    for (arr_ty, len_id) in pending_type_array_checks {
+        if !const_ids.contains(&len_id) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeArray %{arr_ty} length %{len_id} must reference a declared integer constant or spec constant"
+                ),
+            ));
+        }
+        let Some(&len_ty) = id_types.get(&len_id) else {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!("OpTypeArray %{arr_ty} length %{len_id} has unknown type"),
+            ));
+        };
+        if !int_types.contains_key(&len_ty) {
+            return Err(AlError::parse(
+                "shader::spirv",
+                format!(
+                    "OpTypeArray %{arr_ty} length %{len_id} type %{len_ty} must be scalar OpTypeInt"
+                ),
+            ));
+        }
+        if !spec_const_ids.contains(&len_id) {
+            if let Some(&(arr_len, is_neg)) = int_const_vals.get(&len_id) {
+                if is_neg || arr_len == 0 {
+                    return Err(AlError::parse(
+                        "shader::spirv",
+                        format!(
+                            "OpTypeArray %{arr_ty} constant length %{len_id} must be strictly > 0 (got {})",
+                            if is_neg {
+                                "negative".to_string()
+                            } else {
+                                arr_len.to_string()
+                            }
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    for (op, res_ty, res_id, constituents) in pending_constant_composite_checks {
+        let op_name = if op == OP_SPEC_CONSTANT_COMPOSITE {
+            "OpSpecConstantComposite"
+        } else {
+            "OpConstantComposite"
+        };
         if let Some(&(elem_ty, vec_len)) = vec_types.get(&res_ty) {
             if constituents.len() as u32 != vec_len {
                 return Err(AlError::parse(
                     "shader::spirv",
                     format!(
-                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeVector %{res_ty} width {vec_len}",
+                        "{op_name} %{res_id} constituent count {} does not match OpTypeVector %{res_ty} width {vec_len}",
                         constituents.len()
                     ),
                 ));
@@ -9737,16 +9923,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 let Some(&cty) = id_types.get(&cid) else {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
-                        ),
+                        format!("{op_name} %{res_id} constituent[{ci}] %{cid} has unknown type"),
                     ));
                 };
                 if cty != elem_ty {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeVector element type %{elem_ty}"
+                            "{op_name} %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeVector element type %{elem_ty}"
                         ),
                     ));
                 }
@@ -9756,7 +9940,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 return Err(AlError::parse(
                     "shader::spirv",
                     format!(
-                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeMatrix %{res_ty} column count {col_count}",
+                        "{op_name} %{res_id} constituent count {} does not match OpTypeMatrix %{res_ty} column count {col_count}",
                         constituents.len()
                     ),
                 ));
@@ -9765,16 +9949,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 let Some(&cty) = id_types.get(&cid) else {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
-                        ),
+                        format!("{op_name} %{res_id} constituent[{ci}] %{cid} has unknown type"),
                     ));
                 };
                 if cty != col_ty {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeMatrix column type %{col_ty}"
+                            "{op_name} %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeMatrix column type %{col_ty}"
                         ),
                     ));
                 }
@@ -9784,7 +9966,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 return Err(AlError::parse(
                     "shader::spirv",
                     format!(
-                        "OpConstantComposite %{res_id} constituent count {} does not match OpTypeStruct %{res_ty} member count {}",
+                        "{op_name} %{res_id} constituent count {} does not match OpTypeStruct %{res_ty} member count {}",
                         constituents.len(),
                         members.len()
                     ),
@@ -9794,16 +9976,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 let Some(&cty) = id_types.get(&cid) else {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
-                        ),
+                        format!("{op_name} %{res_id} constituent[{ci}] %{cid} has unknown type"),
                     ));
                 };
                 if cty != expected_ty {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeStruct member[{ci}] type %{expected_ty}"
+                            "{op_name} %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeStruct member[{ci}] type %{expected_ty}"
                         ),
                     ));
                 }
@@ -9815,7 +9995,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         return Err(AlError::parse(
                             "shader::spirv",
                             format!(
-                                "OpConstantComposite %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
+                                "{op_name} %{res_id} constituent count {} does not match OpTypeArray %{res_ty} length {arr_len}",
                                 constituents.len()
                             ),
                         ));
@@ -9826,16 +10006,14 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 let Some(&cty) = id_types.get(&cid) else {
                     return Err(AlError::parse(
                         "shader::spirv",
-                        format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} has unknown type"
-                        ),
+                        format!("{op_name} %{res_id} constituent[{ci}] %{cid} has unknown type"),
                     ));
                 };
                 if cty != elem_ty {
                     return Err(AlError::parse(
                         "shader::spirv",
                         format!(
-                            "OpConstantComposite %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeArray element type %{elem_ty}"
+                            "{op_name} %{res_id} constituent[{ci}] %{cid} type %{cty} does not match OpTypeArray element type %{elem_ty}"
                         ),
                     ));
                 }
@@ -9844,7 +10022,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!(
-                    "OpConstantComposite %{res_id} result type %{res_ty} must be a composite type (vector, matrix, struct, or array)"
+                    "{op_name} %{res_id} result type %{res_ty} must be a composite type (vector, matrix, struct, or array)"
                 ),
             ));
         }
