@@ -4725,7 +4725,7 @@ fn ensure_gfx_pso_and_emit_draw_with_extra_res(
     };
 
     let pso_id = if let Some(&cached) = inner.gfx_pso_cache.get(&key) {
-        if is_deferred && !inner.submitted_gfx_psos.contains(&cached) {
+        if !inner.submitted_gfx_psos.contains(&cached) {
             if let Some(spec) = inner.gfx_pso_specs.get(&cached) {
                 pending
                     .pending_gfx_psos
@@ -6999,7 +6999,7 @@ unsafe fn emit_compute_dispatch(
         return;
     };
     let pso_id = if let Some(&cached) = inner.cmp_pso_cache.get(&cs_id) {
-        if is_deferred && !inner.submitted_cmp_psos.contains(&cached) {
+        if !inner.submitted_cmp_psos.contains(&cached) {
             if let Some(spec) = inner.cmp_pso_specs.get(&cached) {
                 pending
                     .pending_cmp_psos
@@ -7227,11 +7227,9 @@ unsafe fn ctx_generate_mips_impl(this: *mut D3d11ComObject, p_srv: *mut D3d11Com
         Some(d) => (&mut d.pending, Some(&mut d.dirty_gpu_res_ids)),
         None => (&mut inner.pending, None),
     };
-    let is_deferred = dirty_gpu.is_some();
-
     let (pso_id, srv_binding_idx, samp_binding_idx) =
         if let Some(&cached) = inner.gen_mips_pso_cache.get(&fmt) {
-            if is_deferred && !inner.submitted_gfx_psos.contains(&cached.0) {
+            if !inner.submitted_gfx_psos.contains(&cached.0) {
                 if let Some(spec) = inner.gfx_pso_specs.get(&cached.0) {
                     pending
                         .pending_gfx_psos
@@ -9323,6 +9321,115 @@ mod dual_src_blend_tests {
             for raw in [
                 cl1, cl0, ps, vs, cl_tex, tex, cl_buf, vb, def1, def0, imm_raw, dev_raw,
             ] {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+
+    #[test]
+    fn entry573_compute_deferred_ctx_unsubmitted_pso_requeued_on_imm() {
+        let (dev_raw, imm_raw) = make_synthetic_d3d11_device_and_ctx("entry573_cs_deferred");
+        let state = unsafe { Arc::clone(valid_obj(imm_raw).unwrap().payload.state()) };
+        unsafe {
+            let mut def_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(dev_create_deferred_ctx_impl(dev_raw, 0, &mut def_ptr), S_OK);
+            let def = def_ptr.cast::<D3d11ComObject>();
+
+            // Register a synthetic compute shader entry directly (no live GPU needed).
+            let cs_id = state.alloc_id();
+            let cs_obj = alloc_obj(D3d11Payload::ComputeShader {
+                state: Arc::clone(&state),
+                id: cs_id,
+            });
+            state
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cs_shaders
+                .insert(
+                    cs_id,
+                    D3d11ShaderEntry {
+                        compiled: Arc::new(CompiledDxbcShader {
+                            name: "synthetic_cs_573".to_owned(),
+                            stage: al_shader::ShaderStage::Compute,
+                            wave_target: al_shader::WaveTarget::Wave64,
+                            decoded_instruction_count: 0,
+                            lowered_ir_ops: 0,
+                            has_dxil: false,
+                            bindings: Vec::new(),
+                            workgroup_size: [8, 8, 1],
+                            input_signature: Vec::new(),
+                            output_signature: Vec::new(),
+                            spirv: al_shader::SpirvCompileResult {
+                                words: vec![0x0723_0203u32, 0x0001_0500, 0, 1, 0],
+                                validation: al_shader::SpirvValidationReport {
+                                    version: 0x0001_0500,
+                                    bound: 1,
+                                    instruction_count: 0,
+                                    execution_model: 0,
+                                    uses_ray_query: false,
+                                    uses_subgroup_ops: false,
+                                    uses_image_sampling: false,
+                                    uses_uniform_buffers: false,
+                                    uses_bindless_descriptors: false,
+                                    selection_merge_count: 0,
+                                    loop_merge_count: 0,
+                                },
+                            },
+                        }),
+                        shifted_ps_words: None,
+                        shifted_ps_dual_src_words: None,
+                        raw_bytecode: None,
+                        bindings: Vec::new(),
+                    },
+                );
+
+            // 1. Dispatch on deferred context first: populates cmp_pso_cache while leaving
+            // submitted_cmp_psos empty.
+            ctx_cs_set_shader_impl(def, cs_obj, ptr::null(), 0);
+            ctx_dispatch_impl(def, 4, 4, 1);
+
+            let mut cl_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list_impl(def, 0, &mut cl_ptr), S_OK);
+            let cl = cl_ptr.cast::<D3d11ComObject>();
+            assert_eq!(ctx_get_context_flags_impl(cl), 0);
+
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.cmp_pso_cache.len(), 1);
+                assert!(inner.submitted_cmp_psos.is_empty());
+                assert!(inner.pending.pending_cmp_psos.is_empty());
+            }
+
+            // 2. Dispatch the same compute shader on immediate context BEFORE executing cl.
+            // It must still enqueue the unsubmitted PSO spec into immediate pending_cmp_psos.
+            ctx_cs_set_shader_impl(imm_raw, cs_obj, ptr::null(), 0);
+            ctx_dispatch_impl(imm_raw, 2, 2, 1);
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.pending.pending_cmp_psos.len(), 1);
+                assert_eq!(inner.pending.commands.len(), 1);
+            }
+
+            // 3. Execute the deferred command list with restore_context_state = TRUE.
+            ctx_execute_command_list_impl(imm_raw, cl, 1);
+            {
+                let inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                assert_eq!(inner.pending.pending_cmp_psos.len(), 1);
+                assert_eq!(inner.pending.commands.len(), 2);
+                assert_eq!(inner.ctx.cs_id, Some(cs_id));
+            }
+
+            for raw in [cl, cs_obj, def, imm_raw, dev_raw] {
                 drop(Box::from_raw(raw));
             }
         }
