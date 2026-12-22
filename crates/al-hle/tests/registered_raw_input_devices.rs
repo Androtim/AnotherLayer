@@ -24,7 +24,11 @@ const ERROR_SENTINEL: u32 = 0xfeed_beef;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const RIDEV_REMOVE: u32 = 1;
+const RIDEV_NOLEGACY: u32 = 0x30;
 const RIDEV_INPUTSINK: u32 = 0x100;
+const RIDEV_NOHOTKEYS: u32 = 0x200;
+const RIDEV_APPKEYS: u32 = 0x400;
+const RIDEV_EXINPUTSINK: u32 = 0x1000;
 const RIDEV_DEVNOTIFY: u32 = 0x2000;
 const MOUSE_HWND: u64 = 0x1234_5678_90ab_cdef;
 const KEYBOARD_HWND: u64 = 0x7654_3210_abcd_ef01;
@@ -246,13 +250,51 @@ fn registered_raw_input_devices_follow_registration_and_window_lifetime() {
         .unwrap();
     let live_mouse = device(2, RIDEV_INPUTSINK, hwnd);
     let live_keyboard = device(6, 0, 0);
-    assert_eq!(register(&[live_mouse, live_keyboard]), (1, 0));
-    assert_read(2, &[live_mouse, live_keyboard]);
+    let targeted_keyboard = device(6, RIDEV_NOLEGACY | RIDEV_APPKEYS, hwnd);
+    assert_eq!(
+        register(&[live_mouse, live_keyboard, targeted_keyboard]),
+        (1, 0)
+    );
+    assert_read(2, &[live_mouse, targeted_keyboard]);
+    for rejected_keyboard in [
+        device(6, RIDEV_REMOVE, hwnd),
+        device(6, RIDEV_APPKEYS, hwnd),
+        device(6, RIDEV_INPUTSINK, 0),
+        device(6, RIDEV_EXINPUTSINK, 0),
+        device(6, RIDEV_INPUTSINK | RIDEV_EXINPUTSINK, hwnd),
+        device(6, 0x10, hwnd),
+        device(6, 0x20, hwnd),
+        device(6, 0x8000, hwnd),
+        device(6, 0, hwnd + 1),
+    ] {
+        assert_eq!(
+            register(&[remove_mouse, rejected_keyboard]),
+            (0, ERROR_INVALID_PARAMETER)
+        );
+        assert_read(2, &[live_mouse, targeted_keyboard]);
+    }
+
+    // The same bit requires NOLEGACY for mouse capture but is valid
+    // on its own for keyboard application hotkeys.
+    let no_hotkeys = device(6, RIDEV_NOHOTKEYS, hwnd);
+    let invalid_capture_mouse = device(2, RIDEV_NOHOTKEYS, hwnd);
+    assert_eq!(
+        register(&[no_hotkeys, invalid_capture_mouse]),
+        (0, ERROR_INVALID_PARAMETER)
+    );
+    assert_read(2, &[live_mouse, targeted_keyboard]);
+    assert_eq!(register(&[no_hotkeys]), (1, 0));
+    assert_read(2, &[live_mouse, no_hotkeys]);
     assert!(windows.destroy_window(hwnd, &recorder));
     ui.note_window_destroyed(hwnd);
+    assert_size_query(1234, 0);
+    assert_eq!(register(&[targeted_keyboard]), (0, ERROR_INVALID_PARAMETER));
+    assert_eq!(register(&[live_keyboard]), (1, 0));
     assert_read(2, &[live_keyboard]);
+    assert_eq!(register(&[device(6, RIDEV_REMOVE, 0)]), (1, 0));
+    assert_size_query(1234, 0);
 
-    assert_eq!(register(&[mouse]), (1, 0));
+    assert_eq!(register(&[mouse, live_keyboard]), (1, 0));
     assert_read(2, &[mouse, live_keyboard]);
     ui.attach_windows(Arc::new(WindowRuntime::new()));
     assert_read(3, &[]);

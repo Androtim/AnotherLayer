@@ -160,6 +160,193 @@ fn get(hwnd: u64, flags: u32) -> Option<Win64Msg> {
     }
 }
 
+// Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice
+#[repr(C)]
+struct RawKeyboardRegistration {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    target: u64,
+}
+
+fn check_keyboard_raw_a_edges(registered: bool) {
+    use al_hle::{
+        win64_os_ext::{default_os_ext, godot_user32_batch6::VIRTUAL_RAW_KEYBOARD_HANDLE},
+        window::WM_INPUT,
+    };
+
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputheader
+    const HEADER_BYTES: u32 = 24;
+    const RIM_TYPEKEYBOARD: u32 = 1;
+    const RIM_INPUT: u64 = 0;
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawkeyboard
+    const KEYBOARD_BYTES: u32 = 16;
+    const RI_KEY_BREAK: u16 = 1;
+    // Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata
+    const RID_INPUT: u32 = 0x1000_0003;
+    const PACKET_BYTES: u32 = HEADER_BYTES + KEYBOARD_BYTES;
+    const WM_CHAR: u32 = 0x0102;
+
+    run_keyboard(|env, hwnd| {
+        let ui = &default_os_ext().engine_ui;
+        ui.attach_windows(Arc::clone(&env.windows));
+        struct DetachRawInput;
+        impl Drop for DetachRawInput {
+            fn drop(&mut self) {
+                default_os_ext().engine_ui.detach_runtime_hooks();
+            }
+        }
+        let _detach = DetachRawInput;
+
+        let resolve = |symbol| hle_target_addr_for_symbol("user32.dll", symbol).unwrap();
+        // SAFETY: Each address resolves to the named User32 export with the stated Win64 ABI.
+        let register: unsafe extern "win64" fn(*const c_void, u32, u32) -> i32 =
+            unsafe { std::mem::transmute(resolve("RegisterRawInputDevices")) };
+        let peek: unsafe extern "win64" fn(*mut Win64Msg, *mut c_void, u32, u32, u32) -> i32 =
+            unsafe { std::mem::transmute(resolve("PeekMessageW")) };
+        let translate: unsafe extern "win64" fn(*const Win64Msg) -> i32 =
+            unsafe { std::mem::transmute(resolve("TranslateMessage")) };
+        let raw_data: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut u32,
+            u32,
+        ) -> u32 = unsafe { std::mem::transmute(resolve("GetRawInputData")) };
+        if registered {
+            let keyboard = RawKeyboardRegistration {
+                usage_page: 1,
+                usage: 6,
+                flags: 0,
+                target: 0,
+            };
+            // SAFETY: The record is one aligned Win64 RAWINPUTDEVICE with a valid size.
+            let status = unsafe {
+                register(
+                    (&keyboard as *const RawKeyboardRegistration).cast(),
+                    1,
+                    std::mem::size_of::<RawKeyboardRegistration>() as u32,
+                )
+            };
+            assert_ne!(status, 0, "keyboard registration failed");
+            eprintln!("RegisterRawInputDevices returned {status} for the foreground keyboard");
+        }
+
+        let a = host(0x41, 0x1e, Some('a'));
+        post_keyboard(env, hwnd, a);
+        post_keyboard(env, hwnd, HostKey { action: Up, ..a });
+
+        let next = |first, last| {
+            let mut out = std::mem::MaybeUninit::uninit();
+            // SAFETY: Successful PeekMessageW initializes a complete MSG in out.
+            unsafe {
+                (peek(out.as_mut_ptr(), hwnd as _, first, last, PM_REMOVE) != 0)
+                    .then(|| out.assume_init())
+            }
+        };
+        let down = next(WM_KEYDOWN, WM_KEYUP).expect("classic A key down");
+        let up = next(WM_KEYDOWN, WM_KEYUP).expect("classic A key up");
+        assert_eq!(
+            (down.hwnd, down.message, down.w_param, down.l_param),
+            (hwnd, WM_KEYDOWN, 0x41, 0x001e_0001)
+        );
+        assert_eq!(
+            (up.hwnd, up.message, up.w_param, up.l_param),
+            (hwnd, WM_KEYUP, 0x41, 0xc01e_0001)
+        );
+        // SAFETY: The local MSG is initialized and belongs to the active guest.
+        assert_ne!(unsafe { translate(&down) }, 0);
+        let ch = next(WM_CHAR, WM_CHAR).expect("classic translated A character");
+        assert_eq!(
+            (ch.hwnd, ch.w_param, ch.l_param),
+            (hwnd, u64::from(b'a'), 0x001e_0001)
+        );
+        eprintln!(
+            "registered={registered}: classic WM_KEYDOWN A, WM_KEYUP A and WM_CHAR a delivered"
+        );
+
+        let mut handles = Vec::new();
+        while let Some(message) = next(WM_INPUT, WM_INPUT) {
+            assert_eq!(message.hwnd, hwnd);
+            assert_eq!(message.w_param, RIM_INPUT);
+            assert_ne!(message.l_param, 0);
+            handles.push(message.l_param);
+        }
+        eprintln!(
+            "registered={registered}: {} WM_INPUT messages",
+            handles.len()
+        );
+        assert_eq!(handles.len(), if registered { 2 } else { 0 });
+        assert!(handles.windows(2).all(|pair| pair[0] != pair[1]));
+        for (handle, (message, flags)) in handles
+            .into_iter()
+            .zip([(WM_KEYDOWN, 0), (WM_KEYUP, RI_KEY_BREAK)])
+        {
+            let handle = handle as *mut c_void;
+            let mut size = 0;
+            // SAFETY: A NULL output buffer queries the size of the live raw-input handle.
+            assert_eq!(
+                unsafe { raw_data(handle, RID_INPUT, ptr::null_mut(), &mut size, HEADER_BYTES) },
+                0
+            );
+            assert_eq!(size, PACKET_BYTES);
+
+            #[repr(align(8))]
+            struct AlignedPacket([u8; PACKET_BYTES as usize]);
+            let mut packet = AlignedPacket([0xa5; PACKET_BYTES as usize]);
+            // SAFETY: packet is aligned and has the queried capacity.
+            assert_eq!(
+                unsafe {
+                    raw_data(
+                        handle,
+                        RID_INPUT,
+                        packet.0.as_mut_ptr().cast(),
+                        &mut size,
+                        HEADER_BYTES,
+                    )
+                },
+                PACKET_BYTES
+            );
+            let bytes = packet.0;
+            let u16_at = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+            let u32_at = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            let u64_at = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            assert_eq!(
+                (u32_at(0), u32_at(4), u64_at(8), u64_at(16)),
+                (
+                    RIM_TYPEKEYBOARD,
+                    PACKET_BYTES,
+                    VIRTUAL_RAW_KEYBOARD_HANDLE as u64,
+                    RIM_INPUT
+                ),
+                "RAWINPUTHEADER for message {message:#x}"
+            );
+            assert_eq!(
+                (
+                    u16_at(24),
+                    u16_at(26),
+                    u16_at(28),
+                    u16_at(30),
+                    u32_at(32),
+                    u32_at(36)
+                ),
+                (0x1e, flags, 0, 0x41, message, 0),
+                "RAWKEYBOARD for message {message:#x}"
+            );
+        }
+    });
+}
+
+#[test]
+fn keyboard_raw_registered_a_edges() {
+    check_keyboard_raw_a_edges(true);
+}
+
+#[test]
+fn keyboard_raw_unregistered_a_edges() {
+    check_keyboard_raw_a_edges(false);
+}
+
 #[test]
 fn keyboard_host_snapshot_and_dequeue() {
     run_keyboard(|env, w| {
