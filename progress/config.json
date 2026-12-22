@@ -395,16 +395,6 @@
       "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
     },
     {
-      "id": "rig3-amd-rx7900xtx",
-      "label": "AMD RX 7900 XTX 24 GB / i7-10700K",
-      "os": "Windows + Linux (64-bit)",
-      "backends": ["Vulkan", "DirectX 12"],
-      "m2_bringup_status": "pending",
-      "m2_bringup_label": "Target Hardware: Upcoming",
-      "runtime_fps_status": "in_progress",
-      "runtime_fps_label": "RTX 4060 Ti 1080p/1440p/4K Matrix Verified (Multi-Vendor Queued)"
-    },
-    {
       "id": "rig4-intel-arc",
       "label": "Intel Arc B580 & B390 Handheld (@rafal52, @OneRadRedDad & @krogoth2k)",
       "os": "Windows 11 (Desktop Battlemage & OneXPlayer 3 Handheld)",
