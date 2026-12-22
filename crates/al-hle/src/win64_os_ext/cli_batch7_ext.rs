@@ -24,8 +24,9 @@ use super::godot_msvcrt_gdi_final::{
 use super::sdl3_raylib_wgpu::hle_read_console_w;
 use super::ucrt_cli_ext::hle_crt_wcrtomb;
 use super::uv_ext::{
-    read_unicode_string, strip_nt_or_dos_prefix, win32_err_to_ntstatus, write_io_status_block,
-    IoStatusBlock, ObjectAttributes, Overlapped, UnicodeString,
+    io_err_to_ntstatus, read_unicode_string, resolve_relative_under_dir, strip_nt_or_dos_prefix,
+    win32_err_to_ntstatus, write_io_status_block, IoStatusBlock, ObjectAttributes, Overlapped,
+    UnicodeString,
 };
 use super::{
     default_os_ext, read_cstr_bounded, read_wstr_bounded, ERROR_ACCESS_DENIED,
@@ -3585,29 +3586,56 @@ cli7_abi_fn!(pub hle_nt_query_attributes_file(
     let Some(raw) = (unsafe { read_unicode_string(oa.object_name) }) else {
         return st.set_ntstatus(NTSTATUS_INVALID_PARAMETER);
     };
-    let clean = strip_nt_or_dos_prefix(&raw);
     let mut win32_info = [0u8; 36]; // WIN32_FILE_ATTRIBUTE_DATA
-    if let Some(hooks) = active_hooks() {
-        let wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
-        if (hooks.get_file_attributes_ex_w)(wide.as_ptr(), 0, win32_info.as_mut_ptr()) == 0 {
+    if oa.root_directory != 0 {
+        let Some(base_dir) = default_os_ext()
+            .uv_ext
+            .resolve_handle_host_path(oa.root_directory)
+        else {
+            return st.set_ntstatus(NTSTATUS_INVALID_HANDLE);
+        };
+        let joined = match resolve_relative_under_dir(&base_dir, &raw) {
+            Ok(p) => p,
+            Err(nts) => return st.set_ntstatus(nts),
+        };
+        if let Some(hooks) = active_hooks() {
+            let joined_str = joined.to_string_lossy();
+            let wide: Vec<u16> = joined_str.encode_utf16().chain(std::iter::once(0)).collect();
+            if (hooks.get_file_attributes_ex_w)(wide.as_ptr(), 0, win32_info.as_mut_ptr()) == 0 {
+                return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
+            }
+        } else {
+            let meta = match std::fs::metadata(&joined) {
+                Ok(m) => m,
+                Err(err) => return st.set_ntstatus(io_err_to_ntstatus(&err, &joined)),
+            };
+            let attrs: u32 = if meta.is_dir() { 0x10 } else { 0x80 };
+            win32_info[0..4].copy_from_slice(&attrs.to_le_bytes());
+        }
+    } else {
+        let clean = strip_nt_or_dos_prefix(&raw);
+        if let Some(hooks) = active_hooks() {
+            let wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
+            if (hooks.get_file_attributes_ex_w)(wide.as_ptr(), 0, win32_info.as_mut_ptr()) == 0 {
+                return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
+            }
+        } else if let Some(vfs) = st
+            .attached_vfs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            let Ok((_, host_path)) = vfs.resolve_guest_path(clean) else {
+                return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
+            };
+            let Ok(meta) = std::fs::metadata(host_path) else {
+                return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
+            };
+            let attrs: u32 = if meta.is_dir() { 0x10 } else { 0x80 };
+            win32_info[0..4].copy_from_slice(&attrs.to_le_bytes());
+        } else {
             return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
         }
-    } else if let Some(vfs) = st
-        .attached_vfs
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
-        let Ok((_, host_path)) = vfs.resolve_guest_path(clean) else {
-            return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
-        };
-        let Ok(meta) = std::fs::metadata(host_path) else {
-            return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
-        };
-        let attrs: u32 = if meta.is_dir() { 0x10 } else { 0x80 };
-        win32_info[0..4].copy_from_slice(&attrs.to_le_bytes());
-    } else {
-        return st.set_ntstatus(STATUS_OBJECT_NAME_NOT_FOUND_NT);
     }
     // FILE_BASIC_INFORMATION (40 bytes): CreationTime, LastAccessTime, LastWriteTime, ChangeTime, FileAttributes
     // SAFETY: `file_information` validated writable for 40 bytes.
@@ -5834,5 +5862,122 @@ mod tests {
                 STATUS_ALERTED_NT
             );
         }
+    }
+
+    #[test]
+    fn nt_query_attributes_file_respects_root_directory_and_sandbox() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let os_ext = default_os_ext();
+        os_ext.uv_ext.reset();
+        os_ext.cli_batch7_ext.reset();
+        super::super::uv_ext::set_runtime_hooks(None);
+        set_runtime_hooks(None);
+
+        let dir =
+            std::env::temp_dir().join(format!("al_nt_query_attrs_rootdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib_common = dir.join("lib-common");
+        let sub = lib_common.join("sub");
+        std::fs::create_dir_all(&sub).expect("create test dirs");
+        std::fs::write(lib_common.join("ntdll.def.in"), "LIBRARY ntdll\n")
+            .expect("write ntdll.def.in");
+        std::fs::write(sub.join("child.def"), "EXPORTS\n").expect("write child.def");
+
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            1,
+        ))));
+        vfs.mount_root("C:\\", &dir).expect("mount C:");
+        os_ext.uv_ext.attach_vfs(Arc::clone(&vfs));
+        os_ext.cli_batch7_ext.attach_vfs(vfs);
+
+        let make_oa = |root: usize, units: &[u16]| -> (UnicodeString, ObjectAttributes) {
+            let us = UnicodeString {
+                length: (units.len() * 2) as u16,
+                maximum_length: (units.len() * 2) as u16,
+                buffer: if units.is_empty() {
+                    ptr::null()
+                } else {
+                    units.as_ptr()
+                },
+            };
+            let oa = ObjectAttributes {
+                length: size_of::<ObjectAttributes>() as u32,
+                root_directory: root,
+                object_name: ptr::null(),
+                attributes: 0,
+                security_descriptor: 0,
+                security_quality_of_service: 0,
+            };
+            (us, oa)
+        };
+
+        let query = |root: usize, name: &str| -> (i32, u32) {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let (us, mut oa) = make_oa(root, &units);
+            oa.object_name = &us;
+            let mut info = [0u8; 40];
+            let status = unsafe { hle_nt_query_attributes_file(&oa, info.as_mut_ptr()) };
+            let attrs = u32::from_le_bytes(info[32..36].try_into().unwrap());
+            (status, attrs)
+        };
+
+        // Open lib-common directory handle via NtCreateFile (FallbackHandle::Dir on Windows).
+        let dir_units: Vec<u16> = r"\??\C:\lib-common".encode_utf16().collect();
+        let (dir_us, mut dir_oa) = make_oa(0, &dir_units);
+        dir_oa.object_name = &dir_us;
+        let mut dir_h: *mut c_void = ptr::null_mut();
+        let mut iosb = IoStatusBlock::default();
+        let open_status = unsafe {
+            super::super::uv_ext::hle_nt_create_file(
+                &mut dir_h,
+                0x0010_0001,
+                &dir_oa,
+                &mut iosb,
+                ptr::null(),
+                0,
+                7,
+                1,      // FILE_OPEN
+                0x0001, // FILE_DIRECTORY_FILE
+                ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(open_status, NTSTATUS_SUCCESS);
+        let root = dir_h as usize;
+
+        // Relative file, relative subdir, nested backslash path, and empty name (self).
+        assert_eq!(query(root, "ntdll.def.in"), (NTSTATUS_SUCCESS, 0x80));
+        assert_eq!(query(root, "sub"), (NTSTATUS_SUCCESS, 0x10));
+        assert_eq!(query(root, r"sub\child.def"), (NTSTATUS_SUCCESS, 0x80));
+        assert_eq!(query(root, ""), (NTSTATUS_SUCCESS, 0x10));
+
+        // Missing file vs missing parent directory.
+        assert_eq!(
+            query(root, "missing.def").0,
+            STATUS_OBJECT_NAME_NOT_FOUND_NT
+        );
+        assert_eq!(query(root, r"no_such\missing.def").0, 0xC000_003Au32 as i32);
+
+        // Sandbox escapes and invalid root handles are rejected.
+        assert_eq!(query(root, r"..\escape").0, 0xC000_0022u32 as i32);
+        assert_eq!(query(root, r"\lib-common").0, 0xC000_0022u32 as i32);
+        assert_eq!(
+            query(root, r"C:\lib-common\ntdll.def.in").0,
+            0xC000_0022u32 as i32
+        );
+        assert_eq!(
+            query(0xDEAD_BEEF, "ntdll.def.in").0,
+            NTSTATUS_INVALID_HANDLE
+        );
+
+        // Absolute lookup with root_directory == 0 still works through VFS.
+        assert_eq!(
+            query(0, r"\??\C:\lib-common\ntdll.def.in"),
+            (NTSTATUS_SUCCESS, 0x80)
+        );
+
+        os_ext.uv_ext.reset();
+        os_ext.cli_batch7_ext.reset();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

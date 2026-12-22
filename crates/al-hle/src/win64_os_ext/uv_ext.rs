@@ -593,7 +593,7 @@ impl UvExtState {
             .map_err(|_| ERROR_ACCESS_DENIED)
     }
 
-    fn resolve_handle_host_path(&self, handle: usize) -> Option<PathBuf> {
+    pub(super) fn resolve_handle_host_path(&self, handle: usize) -> Option<PathBuf> {
         active_hooks()
             .and_then(|hooks| (hooks.file_lock_key)(handle))
             .map(PathBuf::from)
@@ -619,7 +619,7 @@ fn has_parent_traversal(raw_name: &str) -> bool {
     })
 }
 
-fn io_err_to_ntstatus(err: &std::io::Error, path: &Path) -> i32 {
+pub(super) fn io_err_to_ntstatus(err: &std::io::Error, path: &Path) -> i32 {
     match err.kind() {
         std::io::ErrorKind::NotFound => {
             if path.parent().is_some_and(|p| !p.exists()) {
@@ -650,7 +650,7 @@ fn is_valid_guest_mut_ptr<T>(ptr: *mut T) -> bool {
     !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
 }
 
-fn resolve_relative_under_dir(base_dir: &Path, raw_name: &str) -> Result<PathBuf, i32> {
+pub(super) fn resolve_relative_under_dir(base_dir: &Path, raw_name: &str) -> Result<PathBuf, i32> {
     if raw_name.contains('\0') {
         return Err(NTSTATUS_INVALID_PARAMETER);
     }
