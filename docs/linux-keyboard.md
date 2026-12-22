@@ -106,12 +106,16 @@ Each admitted press reserves space for its release. A new keyboard press
 that cannot reserve both slots uses the classic path for that key. Keyboard
 repeats can be dropped under load. A matching focus-loss release can still
 reach its original target after the source hides. The subsequent focus
-reset clears any remaining reservations for that source. A registration
-update preserves an admitted press when its effective recipient stays the
-same. The new flags apply to future presses. Unregistering the keyboard or
-changing the recipient ends the old association without forwarding its
-release to the new recipient. Already queued records remain available to
-their original receiving thread.
+reset clears any remaining reservations for that source.
+
+A registration update preserves an admitted press when its effective
+recipient stays the same. The new flags apply to future presses. In
+AnotherLayer, unregistering the keyboard or changing the effective
+recipient cancels outstanding raw breaks for both the old recipient and
+any new recipient. Queued records stay with the original recipient. If
+your application tracks held keys, process or discard those queued
+keyboard records before clearing the held-key state for the old
+registration.
 
 Destroying a source window uses the reserved slot to send one matching
 release for each admitted press still held on a surviving target. The
@@ -289,12 +293,16 @@ repeats `+`, or `*` with Shift. This rule uses the built-in mappings
 for supported positions.
 
 Losing focus, hiding or minimizing the source, or replacing its swapchain
-ends the old input sequence. The window drops pending repeats and clears
-the held and recent-press bits. Hiding a window stops polling from reporting
-its keys immediately. The bridge keeps the original virtual keys long enough
-to deliver their releases. A focus snapshot restores held state silently.
-Reading an old message cannot make a released key appear held again
-after a focus change.
+ends the old input sequence. The window drops pending classic key repeats
+and clears the held and recent-press bits. Hiding a window stops polling
+from reporting its keys immediately. The bridge keeps the original virtual
+keys long enough to deliver their releases. A focus snapshot restores held
+state silently. Reading an old message cannot make a released key appear
+held again after a focus change.
+
+In AnotherLayer, already queued `WM_INPUT` records, including raw repeats,
+keep their order after focus loss. Previewed records stay protected from
+queue pressure and remain subject to the same handle and buffer rules.
 
 When a window gains focus, [Wayland](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard-event-enter)
 and [X11](https://xorg.freedesktop.org/archive/current/doc/xproto/x11protocol.html)
