@@ -548,7 +548,7 @@ cargo test --lib -p al-runtime keyboard_ -- --nocapture
 The [synthetic guest raw input tests](../crates/al-runtime/src/linux64_exec/keyboard_tests/raw_input.rs)
 exercise registration, single-message reads and mixed buffered reads through
 the Win64 exports without a host window session. Run them with
-`cargo test -p al-runtime --lib keyboard_raw_`.
+`cargo test -p al-runtime --lib keyboard_raw_ -- --nocapture`.
 
 The optional catalog test compiles each layout and variant named in
 `/usr/share/X11/xkb/rules/evdev.lst` with the evdev rules and pc105 model.

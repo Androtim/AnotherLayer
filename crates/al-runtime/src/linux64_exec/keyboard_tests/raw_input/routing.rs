@@ -74,6 +74,73 @@ fn key_polling(down: bool) {
 }
 
 #[test]
+fn keyboard_raw_full_queue_keeps_classic_fallback_until_release() {
+    raw_fixture(|env, hwnd, api| {
+        assert_eq!(api.register(&[device(6, NOLEGACY, 0)]), 1);
+        const PENDING_RECORDS: usize = 1024;
+        const RECORDS_PER_READ: usize = 12;
+        let b = host(0x42, 0x30, Some('b'));
+        for _ in 0..PENDING_RECORDS / 2 {
+            tap(env, hwnd, b);
+        }
+
+        let classic_make = |repeat| {
+            let msg = api.peek(hwnd, WM_KEYDOWN, WM_KEYUP, PM_REMOVE).unwrap();
+            let bits = if repeat { 0x401e_0001 } else { 0x001e_0001 };
+            assert_eq!(
+                (msg.message, msg.w_param, msg.l_param),
+                (WM_KEYDOWN, 0x41, bits)
+            );
+            key_polling(true);
+            // SAFETY: msg is an initialized classic key message from this guest.
+            assert_ne!(unsafe { hle_translate_message(&msg) }, 0);
+            let ch = api.peek(hwnd, WM_CHAR, WM_CHAR, PM_REMOVE).unwrap();
+            assert_eq!(ch.w_param, u64::from(b'a'));
+        };
+        send(env, hwnd, a(), Down);
+        classic_make(false);
+
+        let records = (0..PENDING_RECORDS)
+            .step_by(RECORDS_PER_READ)
+            .flat_map(|_| api.drain(RECORDS_PER_READ as u32 * 40))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), PENDING_RECORDS);
+        assert!(records
+            .chunks_exact(2)
+            .all(|pair| pair == [key(0x30, 0, 0x42), key(0x30, BREAK, 0x42)]));
+        send(env, hwnd, a(), Repeat);
+        classic_make(true);
+        send(env, hwnd, a(), Up);
+        let up = api.peek(hwnd, WM_KEYDOWN, WM_KEYUP, PM_REMOVE).unwrap();
+        assert_eq!(
+            (up.message, up.w_param, up.l_param),
+            (WM_KEYUP, 0x41, 0xc01e_0001)
+        );
+        key_polling(false);
+        assert_eq!(api.next_size(), 0);
+        assert!(api.raw(hwnd, PM_REMOVE).is_none());
+
+        tap(env, hwnd, a());
+        assert_eq!(api.drain(80), [key(0x1e, 0, 0x41), key(0x1e, BREAK, 0x41)]);
+        assert!(api.peek(hwnd, WM_KEYDOWN, 0x109, PM_REMOVE).is_none());
+    });
+}
+
+#[test]
+fn keyboard_raw_orphan_repeat_respects_nolegacy() {
+    raw_fixture(|env, hwnd, api| {
+        assert_eq!(api.register(&[device(6, NOLEGACY, 0)]), 1);
+        for (action, down) in [(Repeat, true), (Up, false)] {
+            send(env, hwnd, a(), action);
+            key_polling(down);
+            assert!(api.peek(hwnd, WM_KEYDOWN, 0x109, PM_REMOVE).is_none());
+            assert!(api.raw(hwnd, PM_REMOVE).is_none());
+            assert_eq!(api.next_size(), 0);
+        }
+    });
+}
+
+#[test]
 fn keyboard_raw_nolegacy_stays_with_each_press_and_device_class() {
     raw_fixture(|env, hwnd, api| {
         assert_eq!(api.register(&[device(2, 0, 0), device(6, NOLEGACY, 0)]), 1);
