@@ -1114,6 +1114,14 @@ impl D3d12VkExecutor {
         self.set_graphics_pso_ext(pso_id, ext);
     }
 
+    /// Configures `VkPipelineMultisampleStateCreateInfo::pSampleMask` for `pso_id`.
+    /// Passing `None` restores the default full coverage mask (all samples enabled).
+    pub fn set_graphics_pso_sample_mask(&mut self, pso_id: u64, sample_mask: Option<u32>) {
+        let mut ext = self.gfx_pso_ext.remove(&pso_id).unwrap_or_default();
+        ext.sample_mask = sample_mask;
+        self.set_graphics_pso_ext(pso_id, ext);
+    }
+
     /// Executes an entire batch of lowered D3D12 COM commands synchronously on the DIRECT queue.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_batch(

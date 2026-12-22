@@ -684,6 +684,9 @@ pub struct D3d12ExecGraphicsPsoExt {
     /// Optional Vulkan 1.1 multiview dynamic rendering `viewMask`. `0` disables multiview
     /// broadcasting (single-view default, fully backward-compatible).
     pub view_mask: u32,
+    /// Optional multisample coverage mask (`VkPipelineMultisampleStateCreateInfo::pSampleMask`).
+    /// `None` enables all samples (equivalent to `0xFFFF_FFFF`).
+    pub sample_mask: Option<u32>,
 }
 
 /// Depth/stencil and color MSAA resolve mode mapped from `D3D12_RESOLVE_MODE`.
@@ -742,6 +745,13 @@ impl D3d12ExecGraphicsPsoExt {
     #[must_use]
     pub const fn with_view_mask(mut self, view_mask: u32) -> Self {
         self.view_mask = view_mask;
+        self
+    }
+
+    /// Sets the multisample coverage mask (`VkPipelineMultisampleStateCreateInfo::pSampleMask`).
+    #[must_use]
+    pub const fn with_sample_mask(mut self, sample_mask: u32) -> Self {
+        self.sample_mask = Some(sample_mask);
         self
     }
 }

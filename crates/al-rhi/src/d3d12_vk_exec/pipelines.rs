@@ -864,6 +864,7 @@ pub(super) fn gfx_pipeline_prewarm_key(
     data.extend_from_slice(&(ext.ib_strip_cut_value as u32).to_le_bytes());
     data.push(u8::from(key.primitive_restart_enable));
     data.extend_from_slice(&ext.view_mask.to_le_bytes());
+    data.extend_from_slice(&ext.sample_mask.unwrap_or(u32::MAX).to_le_bytes());
     if let Some(gs) = &spec.gs_spirv {
         data.extend_from_slice(b"GS");
         data.extend_from_slice(&(gs.len() as u32).to_le_bytes());
@@ -1112,6 +1113,7 @@ fn compile_graphics_pipeline_raw(
         depth_bias_slope_factor: spec.slope_scaled_depth_bias,
         line_width: 1.0,
     };
+    let sample_mask_word = [ext.sample_mask.unwrap_or(u32::MAX)];
     let ms = VkPipelineMultisampleStateCreateInfo {
         s_type: VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO_VAL,
         p_next: ptr::null(),
@@ -1125,7 +1127,11 @@ fn compile_graphics_pipeline_raw(
         } else {
             1.0
         },
-        p_sample_mask: ptr::null(),
+        p_sample_mask: if ext.sample_mask.is_some() {
+            sample_mask_word.as_ptr()
+        } else {
+            ptr::null()
+        },
         alpha_to_coverage_enable: u32::from(spec.alpha_to_coverage_enable),
         alpha_to_one_enable: 0,
     };
