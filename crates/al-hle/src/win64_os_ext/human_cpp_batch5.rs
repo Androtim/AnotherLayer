@@ -1159,6 +1159,7 @@ mod tests {
 
     #[test]
     fn load_bitmap_w_and_load_image_w_decode_rt_bitmap_resource() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
         use super::super::kernel32_rsrc::{ResourceDirectory, ResourceDirectoryItem};
         use al_loader::resources::{LANG_NEUTRAL, RT_BITMAP};
 
