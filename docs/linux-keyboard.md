@@ -52,10 +52,18 @@ press across layout changes. The synthetic left Ctrl used for legacy AltGr
 messages produces no raw packet.
 
 Use [GetRawInputData](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputdata)
-with the `WM_INPUT` handle. `RID_HEADER` reads 24 bytes and `RID_INPUT`
-reads the full 40-byte keyboard record. Pass a null output pointer to query
-the size for the selected command. Call `DefWindowProc` after processing a
-removed message.
+with the `WM_INPUT` handle on the receiving window's thread. `RID_HEADER`
+reads 24 bytes and `RID_INPUT` reads the full 40-byte keyboard record.
+Pass a null output pointer to query the size for the selected command.
+To process a record on a worker thread, copy the bytes on the receiving
+thread and pass the copy to the worker.
+
+AnotherLayer retains up to 128 removed records awaiting cleanup, shared
+by both device classes and all threads in the guest. The next removal
+at that limit invalidates the oldest retained handle. `GetRawInputData`
+returns `UINT_MAX` and sets `ERROR_INVALID_HANDLE` for a stale handle
+or one owned by another thread. Call `DefWindowProc` after processing a
+removed message to retire its handle.
 
 [GetRawInputBuffer](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getrawinputbuffer)
 reads pending records for the calling thread in arrival order. In a mixed
@@ -65,10 +73,11 @@ occupies 48 bytes. Both sizes preserve eight-byte stride alignment.
 When combining the two read paths, retrieve the current `WM_INPUT` with
 `GetMessage` or with `PeekMessage` and `PM_REMOVE`. Read that handle with
 `GetRawInputData`, then drain the remaining records with
-`GetRawInputBuffer`. Removing the message keeps the handle readable and
-takes its record out of the buffer. With `PM_NOREMOVE`, the message and
-record both stay pending, even after a handle read. If a subsequent buffer
-read returns that record, the preview handle becomes invalid.
+`GetRawInputBuffer`. Removing the message takes its record out of the
+buffer and keeps the handle readable within the limits above. With
+`PM_NOREMOVE`, both the message and its record stay pending even after a
+handle read. If a subsequent buffer read returns that record, the preview
+handle becomes invalid.
 
 In AnotherLayer, a null output pointer returns zero and sets `*pcbSize`
 to the size of the first pending record in bytes. If that first record
@@ -101,8 +110,8 @@ reset clears any remaining reservations for that source. A registration
 update preserves an admitted press when its effective recipient stays the
 same. The new flags apply to future presses. Unregistering the keyboard or
 changing the recipient ends the old association without forwarding its
-release to the new recipient. Already queued records stay readable under
-the usual handle rules.
+release to the new recipient. Already queued records remain available to
+their original receiving thread.
 
 Destroying a source window uses the reserved slot to send one matching
 release for each admitted press still held on a surviving target. The
@@ -330,9 +339,12 @@ If the guest selects US with ActivateKeyboardLayout while German AltGr
 is down, a new Q uses system messages with Alt context unless a physical
 Ctrl key is down. Activation leaves the last synchronous state intact.
 Removing the new Q message updates that state using the US layout.
-If AltGr sent a synthetic left Ctrl press, releasing right Alt still
-sends one Ctrl release for scan 0x1D. Holding physical left Ctrl delays
-that release until you let go of it.
+If AnotherLayer sent a synthetic classic left Ctrl press for AltGr,
+releasing right Alt sends the matching classic Ctrl release for scan
+0x1D. A held physical left Ctrl that also sent a classic press delays
+that key-up until you release Ctrl. For a raw-only physical Ctrl press,
+the classic Ctrl key-up accompanies AltGr's release. The physical key
+produces its own raw break when released.
 
 When you release AltGr alone, GetAsyncKeyState reports right Alt up
 as soon as the bridge receives the release. If you read the messages
