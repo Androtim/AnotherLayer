@@ -2622,6 +2622,23 @@ impl D3D12ComBridge {
         }
     }
 
+    /// Creates a query heap on the shared `D3d12VkExecutor` for lowered D3D11 queries.
+    pub(crate) fn create_d3d11_query_heap(
+        &self,
+        heap_id: u64,
+        query_type: u32,
+        count: u32,
+    ) -> bool {
+        let mut vk_guard = self
+            .vk_exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(exec) = vk_guard.as_mut() else {
+            return false;
+        };
+        exec.0.create_query_heap(heap_id, query_type, count).is_ok()
+    }
+
     /// Executes a lowered D3D11 batch directly on the shared `D3d12VkExecutor` DIRECT queue.
     pub(crate) fn execute_d3d11_batch(
         &self,
@@ -4434,6 +4451,7 @@ impl D3D12ComBridge {
         let mut referenced_ids = Vec::<u64>::new();
         let mut batch_referenced_ids = BTreeSet::<u64>::new();
         let mut split_render_state = IndirectSplitRenderState::default();
+        let mut active_vb_views = BTreeMap::<u32, (u64, u64, u32)>::new();
         let mut split_exec_scan_start = 0usize;
         let mut op_idx = 0usize;
 
@@ -4767,6 +4785,10 @@ impl D3D12ComBridge {
                                     split_render_state
                                         .vb_ranges
                                         .insert(start_slot + idx as u32, (rid, off, sz));
+                                    active_vb_views.insert(
+                                        start_slot + idx as u32,
+                                        (rid, off, v.stride_in_bytes),
+                                    );
                                     resolved.push((rid, off, v.stride_in_bytes));
                                 }
                             }
@@ -5140,14 +5162,40 @@ impl D3D12ComBridge {
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
+                                // D3D12 SV_InstanceID starts at 0 even when StartInstanceLocation > 0,
+                                // whereas Vulkan gl_InstanceIndex includes firstInstance. Advance any
+                                // PER_INSTANCE_DATA VB slot offsets and emit first_instance = 0.
+                                let instance_shifts = if *start_instance > 0 {
+                                    compute_per_instance_vb_shifts(
+                                        st.psos.get(&pid),
+                                        &active_vb_views,
+                                        *start_instance,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                for &(slot, rid, shifted_off, _orig_off, stride) in &instance_shifts
+                                {
+                                    exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
+                                        start_slot: slot,
+                                        views: vec![(rid, shifted_off, stride)],
+                                    });
+                                }
                                 exec_commands.push(D3d12ExecCommand::DrawInstanced {
                                     pso_id: pid,
                                     bindings,
                                     vertex_count: *vertex_count,
                                     instance_count: (*instance_count).max(1),
                                     first_vertex: *start_vertex,
-                                    first_instance: *start_instance,
+                                    first_instance: 0,
                                 });
+                                for &(slot, rid, _shifted_off, orig_off, stride) in &instance_shifts
+                                {
+                                    exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
+                                        start_slot: slot,
+                                        views: vec![(rid, orig_off, stride)],
+                                    });
+                                }
                             }
                         }
                         RecordedD3d12Op::DrawIndexedInstanced {
@@ -5172,6 +5220,22 @@ impl D3D12ComBridge {
                                     &mut referenced_ids,
                                 );
                                 upload_ranges.record_bound_slots(&bindings);
+                                let instance_shifts = if *start_instance > 0 {
+                                    compute_per_instance_vb_shifts(
+                                        st.psos.get(&pid),
+                                        &active_vb_views,
+                                        *start_instance,
+                                    )
+                                } else {
+                                    Vec::new()
+                                };
+                                for &(slot, rid, shifted_off, _orig_off, stride) in &instance_shifts
+                                {
+                                    exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
+                                        start_slot: slot,
+                                        views: vec![(rid, shifted_off, stride)],
+                                    });
+                                }
                                 exec_commands.push(D3d12ExecCommand::DrawIndexedInstanced {
                                     pso_id: pid,
                                     bindings,
@@ -5179,8 +5243,15 @@ impl D3D12ComBridge {
                                     instance_count: (*instance_count).max(1),
                                     first_index: *start_index,
                                     vertex_offset: *base_vertex,
-                                    first_instance: *start_instance,
+                                    first_instance: 0,
                                 });
+                                for &(slot, rid, _shifted_off, orig_off, stride) in &instance_shifts
+                                {
+                                    exec_commands.push(D3d12ExecCommand::SetVertexBuffers {
+                                        start_slot: slot,
+                                        views: vec![(rid, orig_off, stride)],
+                                    });
+                                }
                             }
                         }
                         RecordedD3d12Op::ExecuteIndirect {
@@ -7633,6 +7704,46 @@ struct PendingGpuIndirectExpand {
 struct SavedRenderTargets {
     rtvs: Vec<D3d12ExecRenderTarget>,
     dsv: Option<D3d12ExecRenderTarget>,
+}
+
+/// Computes shifted `(slot, res_id, shifted_offset, orig_offset, stride)` entries for all
+/// `PER_INSTANCE_DATA` vertex buffer slots when `StartInstanceLocation > 0`.
+fn compute_per_instance_vb_shifts(
+    pso: Option<&PipelineStateEntry>,
+    active_vb_views: &BTreeMap<u32, (u64, u64, u32)>,
+    start_instance: u32,
+) -> Vec<(u32, u64, u64, u64, u32)> {
+    if start_instance == 0 {
+        return Vec::new();
+    }
+    let Some(pso) = pso else {
+        return Vec::new();
+    };
+    let mut seen_slots = BTreeSet::new();
+    let mut out = Vec::new();
+    for el in &pso.input_elements {
+        // D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA == 1
+        if el.input_slot_class != 1 {
+            continue;
+        }
+        if !seen_slots.insert(el.input_slot) {
+            continue;
+        }
+        let Some(&(rid, orig_off, stride)) = active_vb_views.get(&el.input_slot) else {
+            continue;
+        };
+        if stride == 0 {
+            continue;
+        }
+        let step_rate = el.instance_data_step_rate.max(1);
+        let elem_advance = u64::from(start_instance / step_rate);
+        if elem_advance == 0 {
+            continue;
+        }
+        let shifted_off = orig_off.saturating_add(elem_advance.saturating_mul(u64::from(stride)));
+        out.push((el.input_slot, rid, shifted_off, orig_off, stride));
+    }
+    out
 }
 
 #[derive(Default)]
@@ -21658,5 +21769,103 @@ mod entry511_async_query_readback_tests {
                 assert!(collect_pageable_ids(1, bad.cast::<*mut GuestComObject>()).is_none());
             }
         }
+    }
+
+    #[test]
+    fn per_instance_vb_shifts_advance_only_instance_slots() {
+        let mut pso = PipelineStateEntry {
+            is_compute: false,
+            desc_hash: 0,
+            root_signature_id: 0,
+            vs_spirv: None,
+            hs_spirv: None,
+            ds_spirv: None,
+            gs_spirv: None,
+            as_spirv: None,
+            ms_spirv: None,
+            ps_spirv: None,
+            cs_spirv: None,
+            bindings: Vec::new(),
+            vs_inputs: Vec::new(),
+            input_elements: vec![
+                D3d12ExecInputElement {
+                    semantic_name: "POSITION".to_string(),
+                    semantic_index: 0,
+                    dxgi_format: 16,
+                    input_slot: 0,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 0, // PER_VERTEX_DATA
+                    instance_data_step_rate: 0,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "INST_RECT".to_string(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 1,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1, // PER_INSTANCE_DATA
+                    instance_data_step_rate: 1,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "INST_COLOR".to_string(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 1,
+                    aligned_byte_offset: 16,
+                    input_slot_class: 1, // same slot, must not duplicate
+                    instance_data_step_rate: 1,
+                },
+                D3d12ExecInputElement {
+                    semantic_name: "INST_GROUP".to_string(),
+                    semantic_index: 0,
+                    dxgi_format: 2,
+                    input_slot: 2,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1,
+                    instance_data_step_rate: 2,
+                },
+            ],
+            fill_mode: 3,
+            cull_mode: 1,
+            front_ccw: false,
+            depth_bias: 0,
+            slope_scaled_depth_bias: 0.0,
+            depth_enable: false,
+            depth_write: false,
+            depth_func: 8,
+            depth_bounds_test_enable: false,
+            stencil_enable: false,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0xFF,
+            front_stencil: D3d12ExecStencilOpDesc::default(),
+            back_stencil: D3d12ExecStencilOpDesc::default(),
+            sample_count: 1,
+            depth_clamp_enable: false,
+            alpha_to_coverage_enable: false,
+            blend_enable: [false; 8],
+            src_blend: [2; 8],
+            dst_blend: [1; 8],
+            blend_op: [1; 8],
+            src_blend_alpha: [2; 8],
+            dst_blend_alpha: [1; 8],
+            blend_op_alpha: [1; 8],
+            write_mask: [0x0F; 8],
+            num_rts: 1,
+            rtv_formats: [28, 0, 0, 0, 0, 0, 0, 0],
+            dsv_format: 0,
+        };
+        let mut active_vbs = BTreeMap::new();
+        active_vbs.insert(0, (100u64, 0u64, 8u32));
+        active_vbs.insert(1, (200u64, 16u64, 32u32));
+        active_vbs.insert(2, (300u64, 0u64, 16u32));
+
+        assert!(compute_per_instance_vb_shifts(Some(&pso), &active_vbs, 0).is_empty());
+        let shifts = compute_per_instance_vb_shifts(Some(&pso), &active_vbs, 3);
+        assert_eq!(shifts.len(), 2);
+        assert_eq!(shifts[0], (1, 200, 16 + 3 * 32, 16, 32));
+        assert_eq!(shifts[1], (2, 300, 16, 0, 16));
+
+        pso.input_elements.retain(|e| e.input_slot_class == 0);
+        assert!(compute_per_instance_vb_shifts(Some(&pso), &active_vbs, 3).is_empty());
     }
 }

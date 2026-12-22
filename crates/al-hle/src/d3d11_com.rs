@@ -1022,6 +1022,11 @@ struct D3d11QueryEntry {
     desc: D3d11QueryDesc,
     begun: bool,
     ended: bool,
+    query_heap_id: u64,
+    result_buf_id: u64,
+    heap_created: bool,
+    last_result: u64,
+    has_gpu_result: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3980,6 +3985,11 @@ unsafe fn dev_create_query_impl(
                 desc: ptr::read_unaligned(p_desc),
                 begun: false,
                 ended: false,
+                query_heap_id: 0,
+                result_buf_id: 0,
+                heap_created: false,
+                last_result: 0,
+                has_gpu_result: false,
             },
         );
     s.record_call("ID3D11Device::CreateQuery");
@@ -7664,21 +7674,117 @@ unsafe fn ctx_get_context_flags_impl(this: *mut D3d11ComObject) -> u32 {
     }
 }
 
+const D3D11_QUERY_OCCLUSION: u32 = 1;
+const D3D11_QUERY_OCCLUSION_PREDICATE: u32 = 5;
+const D3D12_QUERY_TYPE_OCCLUSION_VAL: u32 = 0;
+
 unsafe fn ctx_begin_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject) {
     let (Some(obj), Some(qobj)) = (valid_obj(this), valid_obj(p_async)) else {
         return;
     };
-    if let Some(q) = obj
-        .payload
-        .state()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .queries
-        .get_mut(&qobj.payload.object_id())
+    let s = obj.payload.state();
+    let qid = qobj.payload.object_id();
+    let mut create_heap: Option<(u64, u32)> = None;
     {
+        let mut inner = s
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(q) = inner.queries.get_mut(&qid) else {
+            return;
+        };
         q.begun = true;
         q.ended = false;
+        q.has_gpu_result = false;
+        q.last_result = 0;
+        let is_occ = matches!(
+            q.desc.query,
+            D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
+        );
+        if is_occ {
+            if q.query_heap_id == 0 {
+                q.query_heap_id = s.alloc_id();
+            }
+            if q.result_buf_id == 0 {
+                q.result_buf_id = s.alloc_id();
+            }
+            let heap_id = q.query_heap_id;
+            let buf_id = q.result_buf_id;
+            let need_heap = !q.heap_created;
+            if need_heap {
+                q.heap_created = true;
+                create_heap = Some((heap_id, D3D12_QUERY_TYPE_OCCLUSION_VAL));
+            }
+            inner
+                .resources
+                .entry(buf_id)
+                .or_insert_with(|| D3d11ResourceEntry {
+                    meta: D3d11ResourceMeta::Buffer {
+                        desc: D3d11BufferDesc {
+                            byte_width: 16,
+                            usage: 3, // STAGING
+                            bind_flags: 0,
+                            cpu_access_flags: 0x0002_0000, // READ
+                            misc_flags: 0,
+                            structure_byte_stride: 0,
+                        },
+                    },
+                    spec: D3d12ExecResourceSpec {
+                        id: buf_id,
+                        kind: D3d12ExecResourceKind::Buffer {
+                            size_bytes: 16,
+                            is_upload: false,
+                            is_readback: true,
+                        },
+                        placed_heap: None,
+                    },
+                    cpu_bytes: vec![0u8; 16],
+                    cpu_dirty: false,
+                    gpu_dirty: true,
+                    readback_valid_subs: BTreeSet::new(),
+                    eviction_priority: 0,
+                    mapped_mode: None,
+                });
+            if let Some(res) = inner.resources.get_mut(&buf_id) {
+                res.mark_gpu_dirty_all();
+            }
+            // Drop query ref before pushing command if heap creation runs on bridge below.
+            let _ = heap_id;
+        }
+    }
+    if let Some((heap_id, qtype)) = create_heap {
+        if s.bridge.vk_device_available() {
+            let ok = s.bridge.create_d3d11_query_heap(heap_id, qtype, 1);
+            if !ok {
+                let mut inner = s
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(q) = inner.queries.get_mut(&qid) {
+                    q.heap_created = false;
+                }
+            }
+        }
+    }
+    let mut inner = s
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(q) = inner.queries.get(&qid) {
+        if q.heap_created
+            && q.query_heap_id != 0
+            && matches!(
+                q.desc.query,
+                D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
+            )
+        {
+            let heap_id = q.query_heap_id;
+            inner.pending.commands.push(D3d12ExecCommand::BeginQuery {
+                query_heap_id: heap_id,
+                query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
+                index: 0,
+            });
+        }
     }
 }
 
@@ -7686,16 +7792,47 @@ unsafe fn ctx_end_impl(this: *mut D3d11ComObject, p_async: *mut D3d11ComObject) 
     let (Some(obj), Some(qobj)) = (valid_obj(this), valid_obj(p_async)) else {
         return;
     };
-    if let Some(q) = obj
-        .payload
-        .state()
+    let s = obj.payload.state();
+    let qid = qobj.payload.object_id();
+    let mut inner = s
         .inner
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .queries
-        .get_mut(&qobj.payload.object_id())
-    {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let end_info = if let Some(q) = inner.queries.get_mut(&qid) {
         q.ended = true;
+        if q.heap_created
+            && q.query_heap_id != 0
+            && q.result_buf_id != 0
+            && matches!(
+                q.desc.query,
+                D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
+            )
+        {
+            Some((q.query_heap_id, q.result_buf_id))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((heap_id, buf_id)) = end_info {
+        inner.pending.referenced_res_ids.insert(buf_id);
+        inner.pending.commands.push(D3d12ExecCommand::EndQuery {
+            query_heap_id: heap_id,
+            query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
+            index: 0,
+        });
+        inner
+            .pending
+            .commands
+            .push(D3d12ExecCommand::ResolveQueryData {
+                query_heap_id: heap_id,
+                query_type: D3D12_QUERY_TYPE_OCCLUSION_VAL,
+                start_index: 0,
+                num_queries: 1,
+                dst_res_id: buf_id,
+                aligned_dst_offset: 0,
+            });
     }
 }
 
@@ -7710,19 +7847,72 @@ unsafe fn ctx_get_data_impl(
         return E_INVALIDARG;
     };
     let s = obj.payload.state();
-    let ended = s
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .queries
-        .get(&qobj.payload.object_id())
-        .is_some_and(|q| q.ended);
+    let qid = qobj.payload.object_id();
+    let (ended, qtype, buf_id, has_gpu, cached_val) = {
+        let inner = s
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(q) = inner.queries.get(&qid) else {
+            return E_INVALIDARG;
+        };
+        (
+            q.ended,
+            q.desc.query,
+            if q.heap_created { q.result_buf_id } else { 0 },
+            q.has_gpu_result,
+            q.last_result,
+        )
+    };
     if !ended {
         return S_FALSE;
     }
+    let val = if matches!(
+        qtype,
+        D3D11_QUERY_OCCLUSION | D3D11_QUERY_OCCLUSION_PREDICATE
+    ) {
+        if has_gpu {
+            cached_val
+        } else if buf_id != 0 {
+            s.readback_resource_to_cpu(buf_id, 0);
+            let mut inner = s
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sample_count = inner
+                .resources
+                .get(&buf_id)
+                .and_then(|r| {
+                    r.cpu_bytes
+                        .get(..8)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u64::from_le_bytes)
+                })
+                .unwrap_or(0);
+            if let Some(q) = inner.queries.get_mut(&qid) {
+                q.last_result = sample_count;
+                q.has_gpu_result = true;
+            }
+            sample_count
+        } else {
+            0
+        }
+    } else {
+        1
+    };
     if is_valid_mut_ptr(p_data) && data_size > 0 {
         ptr::write_bytes(p_data.cast::<u8>(), 0, data_size as usize);
-        if data_size >= 4 {
+        if qtype == D3D11_QUERY_OCCLUSION {
+            if data_size >= 8 {
+                ptr::write_unaligned(p_data.cast::<u64>(), val);
+            } else if data_size >= 4 {
+                ptr::write_unaligned(p_data.cast::<u32>(), val as u32);
+            }
+        } else if qtype == D3D11_QUERY_OCCLUSION_PREDICATE {
+            if data_size >= 4 {
+                ptr::write_unaligned(p_data.cast::<u32>(), u32::from(val > 0));
+            }
+        } else if data_size >= 4 {
             // Event query signaled = 1 (TRUE).
             ptr::write_unaligned(p_data.cast::<u32>(), 1);
         }
@@ -10875,6 +11065,84 @@ mod dual_src_blend_tests {
             unsafe {
                 assert!(valid_obj(bad).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn occlusion_query_returns_real_count_and_event_returns_one() {
+        let (dev_raw, ctx_raw) = make_synthetic_d3d11_device_and_ctx("occlusion_query_test");
+        let state = unsafe { Arc::clone(valid_obj(dev_raw).unwrap().payload.state()) };
+        unsafe {
+            let mut q_ev_ptr: *mut c_void = ptr::null_mut();
+            let ev_desc = D3d11QueryDesc {
+                query: 0, // D3D11_QUERY_EVENT
+                misc_flags: 0,
+            };
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &ev_desc, &mut q_ev_ptr),
+                S_OK
+            );
+            let q_ev = q_ev_ptr.cast::<D3d11ComObject>();
+            ctx_end_impl(ctx_raw, q_ev);
+            let mut ev_val: u32 = 0;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, q_ev, (&mut ev_val as *mut u32).cast(), 4, 0),
+                S_OK
+            );
+            assert_eq!(ev_val, 1);
+
+            let mut q_occ_ptr: *mut c_void = ptr::null_mut();
+            let occ_desc = D3d11QueryDesc {
+                query: D3D11_QUERY_OCCLUSION,
+                misc_flags: 0,
+            };
+            assert_eq!(
+                dev_create_query_impl(dev_raw, &occ_desc, &mut q_occ_ptr),
+                S_OK
+            );
+            let q_occ = q_occ_ptr.cast::<D3d11ComObject>();
+            let mut occ_val: u64 = 99;
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, q_occ, (&mut occ_val as *mut u64).cast(), 8, 0),
+                S_FALSE
+            );
+            ctx_begin_impl(ctx_raw, q_occ);
+            ctx_end_impl(ctx_raw, q_occ);
+            // Without a live GPU executor, occlusion query returns 0 rather than a fake 1.
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, q_occ, (&mut occ_val as *mut u64).cast(), 8, 0),
+                S_OK
+            );
+            assert_eq!(occ_val, 0);
+
+            // Simulate a resolved GPU sample count of 4096 and verify GetData reports it.
+            let q_id = valid_obj(q_occ).unwrap().payload.object_id();
+            {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let buf_id = inner.queries.get(&q_id).unwrap().result_buf_id;
+                assert_ne!(buf_id, 0);
+                if let Some(q) = inner.queries.get_mut(&q_id) {
+                    q.heap_created = true;
+                    q.has_gpu_result = false;
+                }
+                if let Some(res) = inner.resources.get_mut(&buf_id) {
+                    res.cpu_bytes[..8].copy_from_slice(&4096u64.to_le_bytes());
+                    res.gpu_dirty = false;
+                }
+            }
+            assert_eq!(
+                ctx_get_data_impl(ctx_raw, q_occ, (&mut occ_val as *mut u64).cast(), 8, 0),
+                S_OK
+            );
+            assert_eq!(occ_val, 4096);
+
+            release_impl(q_occ.cast());
+            release_impl(q_ev.cast());
+            release_impl(ctx_raw);
+            release_impl(dev_raw);
         }
     }
 }
