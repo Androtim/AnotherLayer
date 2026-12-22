@@ -430,31 +430,29 @@ pub(super) fn create_vk_pipeline_cache(
     let initial = disk_cache.load_pipeline_cache(key, stats);
     let dev = vk_dev.vk_device();
     if let Some(ref blob) = initial {
-        if !blob.is_empty() {
-            if !validate_vk_pipeline_cache_header(blob, key) {
-                stats.corrupt_evictions += 1;
-                stats.pipeline_cache_loaded_from_disk = false;
-                stats.pipeline_cache_loaded_bytes = 0;
-                let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
-            } else {
-                let ci = VkPipelineCacheCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    initial_data_size: blob.len(),
-                    p_initial_data: blob.as_ptr().cast::<c_void>(),
-                };
-                let mut cache: VkPipelineCache = VK_NULL_HANDLE;
-                let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut cache) };
-                if res == VK_SUCCESS && cache != VK_NULL_HANDLE {
-                    return cache;
-                }
-                // Driver rejected stale/corrupt initial data; evict and fall back cleanly.
-                stats.corrupt_evictions += 1;
-                stats.pipeline_cache_loaded_from_disk = false;
-                stats.pipeline_cache_loaded_bytes = 0;
-                let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
+        if blob.is_empty() || !validate_vk_pipeline_cache_header(blob, key) {
+            stats.corrupt_evictions += 1;
+            stats.pipeline_cache_loaded_from_disk = false;
+            stats.pipeline_cache_loaded_bytes = 0;
+            let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
+        } else {
+            let ci = VkPipelineCacheCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                initial_data_size: blob.len(),
+                p_initial_data: blob.as_ptr().cast::<c_void>(),
+            };
+            let mut cache: VkPipelineCache = VK_NULL_HANDLE;
+            let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut cache) };
+            if res == VK_SUCCESS && cache != VK_NULL_HANDLE {
+                return cache;
             }
+            // Driver rejected stale/corrupt initial data; evict and fall back cleanly.
+            stats.corrupt_evictions += 1;
+            stats.pipeline_cache_loaded_from_disk = false;
+            stats.pipeline_cache_loaded_bytes = 0;
+            let _ = fs::remove_file(disk_cache.pipeline_cache_path(key));
         }
     }
     let empty_ci = VkPipelineCacheCreateInfo {
@@ -486,6 +484,7 @@ pub(super) fn import_vk_pipeline_cache_blobs(
     }
     let dev = vk_dev.vk_device();
     let mut src_caches: Vec<VkPipelineCache> = Vec::with_capacity(blobs.len());
+    let mut merged_bytes: u64 = 0;
     for blob in blobs {
         if !validate_vk_pipeline_cache_header(blob, key) {
             stats.corrupt_evictions += 1;
@@ -502,6 +501,7 @@ pub(super) fn import_vk_pipeline_cache_blobs(
         let res = unsafe { (fns.create_pipeline_cache)(dev, &ci, ptr::null(), &mut src) };
         if res == VK_SUCCESS && src != VK_NULL_HANDLE {
             src_caches.push(src);
+            merged_bytes = merged_bytes.saturating_add(blob.len() as u64);
         } else {
             stats.corrupt_evictions += 1;
         }
@@ -512,11 +512,6 @@ pub(super) fn import_vk_pipeline_cache_blobs(
     let merge_res = unsafe {
         (fns.merge_pipeline_caches)(dev, dst_cache, src_caches.len() as u32, src_caches.as_ptr())
     };
-    let merged_bytes: u64 = blobs
-        .iter()
-        .filter(|b| validate_vk_pipeline_cache_header(b, key))
-        .map(|b| b.len() as u64)
-        .sum();
     for src in &src_caches {
         unsafe {
             (fns.destroy_pipeline_cache)(dev, *src, ptr::null());
