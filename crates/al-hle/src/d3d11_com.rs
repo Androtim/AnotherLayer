@@ -651,14 +651,21 @@ macro_rules! d11p_abi_fn {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
 #[inline]
 fn is_valid_ptr<T>(p: *const T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
-    !p.is_null() && (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 fn dxgi_format_row_bytes(format: u32, width: u32) -> u32 {
@@ -10854,6 +10861,20 @@ mod dual_src_blend_tests {
             release_impl(vs_obj);
             release_impl(ctx_raw);
             release_impl(dev_raw);
+        }
+    }
+
+    #[test]
+    fn non_canonical_high_guest_ptrs_rejected() {
+        let low = 0x0000_0000_0000_1000usize as *mut D3d11ComObject;
+        let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut D3d11ComObject;
+        let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut D3d11ComObject;
+        for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
+            assert!(!is_valid_ptr(bad.cast_const()));
+            assert!(!is_valid_mut_ptr(bad));
+            unsafe {
+                assert!(valid_obj(bad).is_none());
+            }
         }
     }
 }

@@ -14420,6 +14420,10 @@ unsafe fn dispatch_builtin_control_message(
         0x000C => {
             // WM_SETTEXT
             let text = read_str(lparam as usize, wide);
+            linux_edit_selections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&h);
             al_hle::win64_os_ext::default_os_ext()
                 .godot_user32_batch6
                 .note_window_text(h, &text);
@@ -14640,6 +14644,80 @@ unsafe fn dispatch_builtin_control_message(
                     parent as usize,
                     id as i32,
                     wparam as u32,
+                );
+            }
+            return 0;
+        }
+        0x00B0 => {
+            // EM_GETSEL
+            let cur_len = al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .window_title(h)
+                .or_else(|| env.windows.window_state(h).map(|s| s.title))
+                .unwrap_or_default()
+                .encode_utf16()
+                .count();
+            let (s, e) = linux_edit_selections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .copied()
+                .unwrap_or((0, 0));
+            let start = s.min(cur_len) as u32;
+            let end = e.min(cur_len).max(start as usize) as u32;
+            if wparam as usize >= 0x10000 {
+                ptr::write_unaligned(wparam as *mut u32, start);
+            }
+            if lparam as usize >= 0x10000 {
+                ptr::write_unaligned(lparam as *mut u32, end);
+            }
+            return ((end << 16) | (start & 0xFFFF)) as isize;
+        }
+        0x00B1 => {
+            // EM_SETSEL
+            let cur_len = al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .window_title(h)
+                .or_else(|| env.windows.window_state(h).map(|s| s.title))
+                .unwrap_or_default()
+                .encode_utf16()
+                .count();
+            let raw_start = wparam as isize;
+            let raw_end = lparam as isize;
+            let sel = normalize_edit_sel(cur_len, raw_start, raw_end);
+            linux_edit_selections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, sel);
+            return 0;
+        }
+        0x00C2 => {
+            // EM_REPLACESEL
+            let cur = al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .window_title(h)
+                .or_else(|| env.windows.window_state(h).map(|s| s.title))
+                .unwrap_or_default();
+            let sel = linux_edit_selections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .copied()
+                .unwrap_or((0, 0));
+            let repl = read_str(lparam as usize, wide);
+            let (updated, caret) = edit_replace_sel_utf16(&cur, sel.0, sel.1, &repl);
+            linux_edit_selections()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(h, (caret, caret));
+            al_hle::win64_os_ext::default_os_ext()
+                .godot_user32_batch6
+                .note_window_text(h, &updated);
+            if let Some((parent, id)) = parent_and_id {
+                al_hle::win64_os_ext::human_cpp_batch1::set_dlg_item_text_value(
+                    parent as usize,
+                    id as i32,
+                    updated,
                 );
             }
             return 0;
@@ -17161,6 +17239,44 @@ impl Default for LinuxProgressBarState {
             marquee: false,
         }
     }
+}
+
+fn normalize_edit_sel(cur_len: usize, raw_start: isize, raw_end: isize) -> (usize, usize) {
+    if raw_start == -1 {
+        return (cur_len, cur_len);
+    }
+    let a = if raw_start < 0 {
+        0
+    } else {
+        (raw_start as usize).min(cur_len)
+    };
+    let b = if raw_end == -1 {
+        cur_len
+    } else if raw_end < 0 {
+        0
+    } else {
+        (raw_end as usize).min(cur_len)
+    };
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn edit_replace_sel_utf16(cur: &str, start: usize, end: usize, repl: &str) -> (String, usize) {
+    let mut u16s: Vec<u16> = cur.encode_utf16().collect();
+    let s = start.min(u16s.len());
+    let e = end.min(u16s.len()).max(s);
+    let r: Vec<u16> = repl.encode_utf16().collect();
+    let caret = s + r.len();
+    u16s.splice(s..e, r);
+    (String::from_utf16_lossy(&u16s), caret)
+}
+
+fn linux_edit_selections() -> &'static Mutex<std::collections::HashMap<u64, (usize, usize)>> {
+    static MAP: OnceLock<Mutex<std::collections::HashMap<u64, (usize, usize)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn linux_trackbar_states() -> &'static Mutex<std::collections::HashMap<u64, LinuxTrackBarState>> {

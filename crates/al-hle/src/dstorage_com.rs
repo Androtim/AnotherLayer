@@ -509,8 +509,29 @@ pub unsafe fn dstorage_get_factory_com(
 struct ComVTable<const N: usize>([*const c_void; N]);
 unsafe impl<const N: usize> Sync for ComVTable<N> {}
 
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
+#[inline]
+fn is_valid_guest_addr(addr: usize) -> bool {
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+}
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
 unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComObject> {
-    if ptr.is_null() || (ptr as usize) < 0x10000 || !ptr.is_aligned() {
+    if !is_valid_mut_ptr(ptr) || !ptr.is_aligned() {
         return None;
     }
     let magic = ptr::read_unaligned(ptr::addr_of!((*ptr).magic));
@@ -521,7 +542,7 @@ unsafe fn valid_obj<'a>(ptr: *mut DStorageComObject) -> Option<&'a DStorageComOb
 }
 
 unsafe fn read_utf16_cstr(ptr: *const u16) -> String {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_ptr(ptr) {
         return String::new();
     }
     let mut len = 0usize;
@@ -536,7 +557,7 @@ unsafe fn read_utf16_cstr(ptr: *const u16) -> String {
 }
 
 unsafe fn read_utf8_cstr(ptr: *const u8, max_len: usize) -> String {
-    if ptr.is_null() || (ptr as usize) < 0x10000 {
+    if !is_valid_ptr(ptr) {
         return String::new();
     }
     let mut bytes = Vec::new();
@@ -998,7 +1019,7 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
     let source = if src_ty == DSTORAGE_REQUEST_SOURCE_MEMORY {
         let src_ptr = raw.source_words[0] as usize as *const u8;
         let src_size = (raw.source_words[1] & 0xFFFF_FFFF) as u32;
-        if (src_ptr as usize) < 0x10000 {
+        if !is_valid_ptr(src_ptr) {
             QueuedSource::InvalidFilePtr
         } else {
             let bytes = unsafe { std::slice::from_raw_parts(src_ptr, src_size as usize) }.to_vec();
@@ -1022,7 +1043,7 @@ fn parse_queued_request(raw: &DStorageRequestRaw) -> QueuedCommand {
         DSTORAGE_REQUEST_DESTINATION_MEMORY => {
             let addr = raw.destination_words[0] as usize;
             let size = (raw.destination_words[1] & 0xFFFF_FFFF) as u32;
-            if addr < 0x10000 {
+            if !is_valid_guest_addr(addr) {
                 QueuedDest::Invalid
             } else {
                 QueuedDest::Memory { addr, size }
@@ -2089,5 +2110,21 @@ mod tests {
         assert_eq!(st.fence_signals, 1);
         assert_eq!(st.error_count, 2);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn non_canonical_high_guest_ptrs_rejected() {
+        let low = 0x0000_0000_0000_1000usize as *mut DStorageComObject;
+        let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut DStorageComObject;
+        let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut DStorageComObject;
+        for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
+            assert!(!is_valid_ptr(bad.cast_const()));
+            assert!(!is_valid_mut_ptr(bad));
+            unsafe {
+                assert!(valid_obj(bad).is_none());
+                assert!(read_utf16_cstr(bad.cast::<u16>()).is_empty());
+                assert!(read_utf8_cstr(bad.cast::<u8>(), 64).is_empty());
+            }
+        }
     }
 }

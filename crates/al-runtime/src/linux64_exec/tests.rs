@@ -9479,3 +9479,24 @@ fn entry559_multithread_guest_exit_unblocks_wsa_poll_worker() {
     let _ = env.winsock.wsa_cleanup(&env.recorder);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn edit_control_sel_and_replace_utf16() {
+    assert_eq!(normalize_edit_sel(11, 6, 11), (6, 11));
+    assert_eq!(normalize_edit_sel(11, 11, 6), (6, 11));
+    assert_eq!(normalize_edit_sel(11, 0, -1), (0, 11));
+    assert_eq!(normalize_edit_sel(11, -1, 5), (11, 11));
+    assert_eq!(normalize_edit_sel(11, 2, 99), (2, 11));
+
+    let (s, caret) = edit_replace_sel_utf16("Hello World", 6, 11, "AnotherLayer");
+    assert_eq!(s, "Hello AnotherLayer");
+    assert_eq!(caret, 18);
+
+    let (s2, caret2) = edit_replace_sel_utf16(&s, 0, 5, "Hi");
+    assert_eq!(s2, "Hi AnotherLayer");
+    assert_eq!(caret2, 2);
+
+    let (s3, caret3) = edit_replace_sel_utf16(&s2, caret2, caret2, "!");
+    assert_eq!(s3, "Hi! AnotherLayer");
+    assert_eq!(caret3, 3);
+}

@@ -8911,7 +8911,7 @@ fn decode_shader_bytecode_or_dxbc(
     ptr_addr: u64,
     byte_len: u64,
 ) -> Option<DecodedShaderInfo> {
-    if ptr_addr < 0x10000 || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+    if !is_valid_guest_addr_u64(ptr_addr) || !(4..=4 * 1024 * 1024).contains(&byte_len) {
         return None;
     }
     let raw =
@@ -9042,8 +9042,34 @@ fn decode_shader_bytecode_or_dxbc(
     })
 }
 
+const MIN_VALID_GUEST_PTR: usize = 0x10000;
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
+#[inline]
+fn is_valid_guest_addr(addr: usize) -> bool {
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
+}
+
+#[inline]
+fn is_valid_guest_addr_u64(addr: u64) -> bool {
+    usize::try_from(addr).is_ok_and(is_valid_guest_addr)
+}
+
+#[inline]
+fn is_valid_ptr<T>(ptr: *const T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
+#[inline]
+fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
+    is_valid_guest_addr(ptr as usize)
+}
+
 unsafe fn valid_obj<'a>(this: *mut GuestComObject) -> Option<&'a GuestComObject> {
-    if this.is_null() || (this as usize) < 0x10000 || !this.is_aligned() {
+    if !is_valid_mut_ptr(this) || !this.is_aligned() {
         return None;
     }
     let magic = ptr::read_unaligned(ptr::addr_of!((*this).magic));
@@ -9255,7 +9281,7 @@ unsafe fn iunknown_add_ref_impl(this: *mut GuestComObject) -> u32 {
 }
 
 unsafe fn iunknown_release_impl(this: *mut GuestComObject) -> u32 {
-    if this.is_null() || (this as usize) < 0x10000 || !this.is_aligned() {
+    if !is_valid_mut_ptr(this) || !this.is_aligned() {
         return 0;
     }
     if ptr::read_unaligned(ptr::addr_of!((*this).magic)) != COM_MAGIC {
@@ -9335,7 +9361,7 @@ const fn guid_to_key(guid: &Guid) -> [u8; 16] {
 }
 
 unsafe fn raw_iunknown_add_ref(ptr_val: usize) {
-    if ptr_val < 0x10000 {
+    if !is_valid_guest_addr(ptr_val) {
         return;
     }
     let vtbl = ptr::read_unaligned(ptr_val as *const *const *const c_void);
@@ -9353,7 +9379,7 @@ unsafe fn raw_iunknown_add_ref(ptr_val: usize) {
 }
 
 unsafe fn raw_iunknown_release(ptr_val: usize) {
-    if ptr_val < 0x10000 {
+    if !is_valid_guest_addr(ptr_val) {
         return;
     }
     let vtbl = ptr::read_unaligned(ptr_val as *const *const *const c_void);
@@ -9456,7 +9482,7 @@ unsafe fn obj_set_private_data_impl(
             _ => None,
         }
     } else {
-        if (p_data as usize) < 0x10000 {
+        if !is_valid_ptr(p_data) {
             return E_INVALIDARG;
         }
         let slice = std::slice::from_raw_parts(p_data.cast::<u8>(), data_size as usize);
@@ -9493,7 +9519,7 @@ unsafe fn obj_set_private_data_interface_impl(
     let gkey = guid_to_key(&ptr::read_unaligned(guid));
     let key = (obj.kind as u8, obj.id, gkey);
     let ptr_val = p_data as usize;
-    if ptr_val != 0 && ptr_val < 0x10000 {
+    if ptr_val != 0 && !is_valid_guest_addr(ptr_val) {
         return E_INVALIDARG;
     }
     if ptr_val != 0 {
@@ -11969,7 +11995,7 @@ unsafe fn d3d12_dev_create_command_allocator_impl(
 }
 
 unsafe fn read_cstring_guest(ptr_addr: u64) -> String {
-    if ptr_addr < 0x10000 {
+    if !is_valid_guest_addr_u64(ptr_addr) {
         return String::new();
     }
     let p = ptr_addr as usize as *const u8;
@@ -12063,7 +12089,7 @@ unsafe fn parse_d3d12_input_elements(
     num_elements: u32,
 ) -> Vec<D3d12ExecInputElement> {
     let mut input_elements = Vec::new();
-    if base_ptr < 0x10000 || num_elements == 0 {
+    if !is_valid_guest_addr_u64(base_ptr) || num_elements == 0 {
         return input_elements;
     }
     let cnt = (num_elements as usize).min(32);
@@ -12120,7 +12146,7 @@ fn bridge_pipeline_cache_identity(bridge: &D3D12ComBridge) -> PipelineCacheIdent
 }
 
 unsafe fn read_guest_bytecode_slice<'a>(addr: u64, len: u64) -> &'a [u8] {
-    if addr < 0x10000 || len == 0 || len > 64 * 1024 * 1024 {
+    if !is_valid_guest_addr_u64(addr) || len == 0 || len > 64 * 1024 * 1024 {
         return &[];
     }
     std::slice::from_raw_parts(addr as usize as *const u8, len as usize)
@@ -12229,7 +12255,7 @@ unsafe fn try_load_cached_pso_blob(
     if cached_len == 0 {
         return Ok(None);
     }
-    if cached_ptr < 0x10000 || cached_len > 64 * 1024 * 1024 {
+    if !is_valid_guest_addr_u64(cached_ptr) || cached_len > 64 * 1024 * 1024 {
         return Err(E_INVALIDARG);
     }
     let slice = std::slice::from_raw_parts(cached_ptr as usize as *const u8, cached_len as usize);
@@ -12473,7 +12499,7 @@ fn maybe_override_ps_dual_source(
         return fallback_info;
     }
     let mut info = fallback_info?;
-    if ptr_addr < 0x10000 || !(4..=4 * 1024 * 1024).contains(&byte_len) {
+    if !is_valid_guest_addr_u64(ptr_addr) || !(4..=4 * 1024 * 1024).contains(&byte_len) {
         return Some(info);
     }
     let raw =
@@ -12884,7 +12910,9 @@ unsafe fn d3d12_dev2_create_pipeline_state_impl(
         }
     }
     let stream_desc = ptr::read_unaligned(p_desc);
-    if stream_desc.p_pipeline_state_subobject_stream < 0x10000 || stream_desc.size_in_bytes < 8 {
+    if !is_valid_guest_addr_u64(stream_desc.p_pipeline_state_subobject_stream)
+        || stream_desc.size_in_bytes < 8
+    {
         return E_INVALIDARG;
     }
 
@@ -13399,10 +13427,7 @@ unsafe fn d3d12_dev1_create_pipeline_library_impl(
     let entries = if blob_length == 0 {
         BTreeMap::new()
     } else {
-        if p_library_blob.is_null()
-            || (p_library_blob as usize) < 0x10000
-            || blob_length > 256 * 1024 * 1024
-        {
+        if !is_valid_ptr(p_library_blob) || blob_length > 256 * 1024 * 1024 {
             return E_INVALIDARG;
         }
         let slice = std::slice::from_raw_parts(p_library_blob.cast::<u8>(), blob_length);
@@ -13545,7 +13570,7 @@ unsafe fn d3d12_plib_load_compute_pipeline_impl(
     let Some(obj) = valid_obj(this) else {
         return E_INVALIDARG;
     };
-    if p_desc.is_null() || (p_desc as usize) < 0x10000 {
+    if !is_valid_ptr(p_desc) {
         return E_INVALIDARG;
     }
     if !riid.is_null() {
@@ -13668,7 +13693,9 @@ unsafe fn d3d12_plib1_load_pipeline_impl(
         return E_INVALIDARG;
     };
     let stream_desc = ptr::read_unaligned(p_desc);
-    if stream_desc.p_pipeline_state_subobject_stream < 0x10000 || stream_desc.size_in_bytes < 8 {
+    if !is_valid_guest_addr_u64(stream_desc.p_pipeline_state_subobject_stream)
+        || stream_desc.size_in_bytes < 8
+    {
         return E_INVALIDARG;
     }
     let mut rs_id = 0u64;
@@ -14083,7 +14110,7 @@ unsafe fn d3d12_dev_create_srv_impl(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !p_desc.is_null() && (p_desc as usize) >= 0x10000 {
+    if is_valid_ptr(p_desc) {
         let base = p_desc.cast::<u8>();
         let view_dim = ptr::read_unaligned(base.add(4).cast::<u32>());
         if view_dim == 11 {
@@ -16330,7 +16357,7 @@ unsafe fn collect_pageable_ids(
     if num_objects == 0 {
         return Some(Vec::new());
     }
-    if pp_objects.is_null() || (pp_objects as usize) < 0x10000 {
+    if !is_valid_ptr(pp_objects) {
         return None;
     }
     let mut ids = Vec::with_capacity((num_objects as usize).min(4096));
@@ -16816,7 +16843,7 @@ unsafe fn d3d12_dev_create_command_signature_impl(
     if !p_desc.is_null() {
         let desc = ptr::read_unaligned(p_desc);
         let mut args = Vec::new();
-        if desc.p_argument_descs >= 0x10000 && desc.num_argument_descs > 0 {
+        if is_valid_guest_addr_u64(desc.p_argument_descs) && desc.num_argument_descs > 0 {
             let cnt = (desc.num_argument_descs as usize).min(32);
             let base = desc.p_argument_descs as usize as *const u8;
             for i in 0..cnt {
@@ -16875,7 +16902,7 @@ unsafe fn d3d12_dev_create_command_signature_impl(
 }
 
 unsafe fn read_widestring_guest(p_str: *const u16) -> Option<String> {
-    if p_str.is_null() || (p_str as usize) < 0x10000 {
+    if !is_valid_ptr(p_str) {
         return None;
     }
     let mut units = Vec::with_capacity(64);
@@ -16891,7 +16918,10 @@ unsafe fn read_widestring_guest(p_str: *const u16) -> Option<String> {
 
 unsafe fn parse_rt_geoms(inputs: &D3d12BuildRaytracingAsInputs) -> Vec<RecordedRtGeom> {
     let mut out = Vec::new();
-    if inputs.kind != 1 || inputs.num_descs == 0 || inputs.instance_descs_or_ptr < 0x10000 {
+    if inputs.kind != 1
+        || inputs.num_descs == 0
+        || !is_valid_guest_addr_u64(inputs.instance_descs_or_ptr)
+    {
         return out;
     }
     let count = (inputs.num_descs as usize).min(4096);
@@ -16900,7 +16930,7 @@ unsafe fn parse_rt_geoms(inputs: &D3d12BuildRaytracingAsInputs) -> Vec<RecordedR
             let pp =
                 inputs.instance_descs_or_ptr as usize as *const *const D3d12RaytracingGeometryDesc;
             let p = ptr::read_unaligned(pp.add(i));
-            if p.is_null() || (p as usize) < 0x10000 {
+            if !is_valid_ptr(p) {
                 continue;
             }
             ptr::read_unaligned(p)
@@ -17087,9 +17117,7 @@ unsafe fn d3d12_dev5_create_state_object_impl(
     if desc.kind != 3 && desc.kind != 0 {
         return E_INVALIDARG;
     }
-    if desc.num_subobjects > 0
-        && (desc.p_subobjects.is_null() || (desc.p_subobjects as usize) < 0x10000)
-    {
+    if desc.num_subobjects > 0 && !is_valid_ptr(desc.p_subobjects) {
         return E_INVALIDARG;
     }
 
@@ -17120,7 +17148,7 @@ unsafe fn d3d12_dev5_create_state_object_impl(
     for i in 0..sub_count {
         let sub_ptr = desc.p_subobjects.add(i);
         let sub = ptr::read_unaligned(sub_ptr);
-        if sub.p_desc.is_null() || (sub.p_desc as usize) < 0x10000 {
+        if !is_valid_ptr(sub.p_desc) {
             continue;
         }
         match sub.kind {
@@ -17144,10 +17172,7 @@ unsafe fn d3d12_dev5_create_state_object_impl(
             5 => {
                 // D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY
                 let lib = ptr::read_unaligned(sub.p_desc.cast::<D3d12DxilLibraryDesc>());
-                if lib.bytecode_ptr.is_null()
-                    || (lib.bytecode_ptr as usize) < 0x10000
-                    || lib.bytecode_len == 0
-                {
+                if !is_valid_ptr(lib.bytecode_ptr) || lib.bytecode_len == 0 {
                     continue;
                 }
                 let bytes = std::slice::from_raw_parts(lib.bytecode_ptr, lib.bytecode_len);
@@ -21613,5 +21638,25 @@ mod entry511_async_query_readback_tests {
         assert!(!st.mapped_readback_counts.contains_key(&rb_id));
         drop(st);
         assert_eq!(bridge.leaked_com_object_count(), 0);
+    }
+
+    #[test]
+    fn non_canonical_high_guest_ptrs_rejected() {
+        let low = 0x0000_0000_0000_1000usize as *mut GuestComObject;
+        let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut GuestComObject;
+        let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut GuestComObject;
+        for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
+            assert!(!is_valid_ptr(bad.cast_const()));
+            assert!(!is_valid_mut_ptr(bad));
+            unsafe {
+                assert!(valid_obj(bad).is_none());
+                assert_eq!(iunknown_release_impl(bad), 0);
+                assert!(read_cstring_guest(bad as usize as u64).is_empty());
+                assert!(read_widestring_guest(bad.cast::<u16>()).is_none());
+                assert!(read_guest_bytecode_slice(bad as usize as u64, 16).is_empty());
+                assert!(parse_d3d12_input_elements(bad as usize as u64, 1).is_empty());
+                assert!(collect_pageable_ids(1, bad.cast::<*mut GuestComObject>()).is_none());
+            }
+        }
     }
 }

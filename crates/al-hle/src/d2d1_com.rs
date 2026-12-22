@@ -674,14 +674,21 @@ pub struct D2d1ArcSegment {
 
 // ---- Pointer & Format Helpers ----
 
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
 #[inline]
 fn is_valid_ptr<T>(ptr: *const T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(ptr: *mut T) -> bool {
-    !ptr.is_null() && (ptr as usize) >= MIN_VALID_GUEST_PTR
+    let addr = ptr as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 fn resolve_pixel_format(
@@ -12848,6 +12855,17 @@ mod tests {
             release(br_default);
             release(rt);
             release(fac);
+        }
+    }
+
+    #[test]
+    fn non_canonical_high_guest_ptrs_rejected() {
+        let low = 0x0000_0000_0000_1000usize as *mut c_void;
+        let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut c_void;
+        let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut c_void;
+        for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
+            assert!(!is_valid_ptr(bad.cast_const()));
+            assert!(!is_valid_mut_ptr(bad));
         }
     }
 }

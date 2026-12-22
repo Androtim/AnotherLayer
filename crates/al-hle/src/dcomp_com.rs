@@ -319,14 +319,21 @@ impl Drop for DcompDeviceState {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+const MAX_VALID_GUEST_PTR: usize = 0x0000_7FFF_FFFF_FFFF;
+#[cfg(not(target_arch = "x86_64"))]
+const MAX_VALID_GUEST_PTR: usize = usize::MAX;
+
 #[inline]
 fn is_valid_ptr<T>(p: *const T) -> bool {
-    (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
 fn is_valid_mut_ptr<T>(p: *mut T) -> bool {
-    (p as usize) >= MIN_VALID_GUEST_PTR
+    let addr = p as usize;
+    (MIN_VALID_GUEST_PTR..=MAX_VALID_GUEST_PTR).contains(&addr)
 }
 
 #[inline]
@@ -1313,6 +1320,20 @@ mod tests {
             assert_eq!(release_impl(visual.cast()), 0);
             assert_eq!(release_impl(target.cast()), 0);
             assert_eq!(release_impl(obj), 0);
+        }
+    }
+
+    #[test]
+    fn non_canonical_high_guest_ptrs_rejected() {
+        let low = 0x0000_0000_0000_1000usize as *mut DcompComObject;
+        let high_non_canon = 0x645f_3fa8_0000_0000usize as *mut DcompComObject;
+        let kernel_hi = 0xFFFF_8000_0000_0000usize as *mut DcompComObject;
+        for bad in [ptr::null_mut(), low, high_non_canon, kernel_hi] {
+            assert!(!is_valid_ptr(bad.cast_const()));
+            assert!(!is_valid_mut_ptr(bad));
+            unsafe {
+                assert!(valid_obj(bad).is_none());
+            }
         }
     }
 }
