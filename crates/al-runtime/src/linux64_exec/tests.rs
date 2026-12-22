@@ -10190,3 +10190,167 @@ fn entry606_nt_set_information_file_position_and_rename() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry612_create_file_already_exists_set_file_time_and_truncate() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry612_filetime_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let open_w = |name: &str, access: u32, disposition: u32| {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            hle_create_file_w(
+                wide.as_ptr(),
+                access,
+                7,
+                ptr::null_mut(),
+                disposition,
+                0x80,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    // Sentinel timestamps must decode to None instead of bogus far-future dates.
+    assert_eq!(filetime_100ns_to_system_time(0), None);
+    assert_eq!(filetime_100ns_to_system_time(u64::MAX), None);
+    assert_eq!(filetime_100ns_to_system_time(u64::MAX - 1), None);
+
+    // OPEN_ALWAYS (4) creating a brand-new file sets LastError = 0.
+    set_last_error(99);
+    let h_new = open_w("fresh.py", 0xC000_0000, 4);
+    assert_ne!(h_new, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), 0);
+    unsafe {
+        assert_eq!(hle_close_handle(h_new), 1);
+    }
+
+    // Seed file with longer content and verify OPEN_ALWAYS (4) sets ERROR_ALREADY_EXISTS (183)
+    // without truncating yet.
+    fs::write(dir.join("fresh.py"), b"0123456789abcdef_stale_tail").unwrap();
+    let h_open = open_w("fresh.py", 0xC000_0000, 4);
+    assert_ne!(h_open, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    assert_eq!(
+        fs::read(dir.join("fresh.py")).unwrap(),
+        b"0123456789abcdef_stale_tail"
+    );
+
+    // Exact ruff.exe sequence: SetFileTime with u64::MAX and u64::MAX - 1 sentinels
+    // must succeed without updating mtime and must preserve ERROR_ALREADY_EXISTS.
+    let mtime_before = fs::metadata(dir.join("fresh.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    for sentinel in [u64::MAX, u64::MAX - 1] {
+        assert_eq!(
+            unsafe { hle_set_file_time(h_open, ptr::null(), ptr::null(), &sentinel) },
+            1
+        );
+        assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    }
+    let mtime_after_sentinel = fs::metadata(dir.join("fresh.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(mtime_before, mtime_after_sentinel);
+
+    // Real SetFileTime update must also preserve LastError on success.
+    let valid_ft =
+        system_time_to_filetime_100ns(Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
+    set_last_error(ERROR_ALREADY_EXISTS);
+    assert_eq!(
+        unsafe { hle_set_file_time(h_open, ptr::null(), ptr::null(), &valid_ft) },
+        1
+    );
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    let mtime_updated = fs::metadata(dir.join("fresh.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(
+        mtime_updated,
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+
+    // Shrink-in-place via FileAllocationInfo (5) to 0 bytes.
+    let zero_len: u64 = 0;
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(h_open, 5, zero_len.to_le_bytes().as_ptr(), 8)
+        },
+        1
+    );
+    assert_eq!(fs::read(dir.join("fresh.py")).unwrap().len(), 0);
+    unsafe {
+        assert_eq!(hle_close_handle(h_open), 1);
+    }
+
+    // Shrink-in-place via FileEndOfFileInfo (6) to a shorter non-zero length.
+    fs::write(dir.join("fresh.py"), b"short_payload_plus_extra_bytes").unwrap();
+    let h_eof = open_w("fresh.py", 0xC000_0000, 4);
+    assert_ne!(h_eof, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    let shorter_len: u64 = 13;
+    assert_eq!(
+        unsafe {
+            hle_set_file_information_by_handle(h_eof, 6, shorter_len.to_le_bytes().as_ptr(), 8)
+        },
+        1
+    );
+    assert_eq!(fs::read(dir.join("fresh.py")).unwrap(), b"short_payload");
+    unsafe {
+        assert_eq!(hle_close_handle(h_eof), 1);
+    }
+
+    // CREATE_ALWAYS (2) on a new file sets LastError = 0; on an existing file it truncates
+    // and sets ERROR_ALREADY_EXISTS (183).
+    set_last_error(99);
+    let h_ca_new = open_w("created.py", 0xC000_0000, 2);
+    assert_ne!(h_ca_new, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), 0);
+    unsafe {
+        assert_eq!(hle_close_handle(h_ca_new), 1);
+    }
+
+    fs::write(dir.join("created.py"), b"old_longer_content").unwrap();
+    let h_ca_existing = open_w("created.py", 0xC000_0000, 2);
+    assert_ne!(h_ca_existing, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+    assert_eq!(fs::read(dir.join("created.py")).unwrap().len(), 0);
+    unsafe {
+        assert_eq!(hle_close_handle(h_ca_existing), 1);
+    }
+
+    // OPEN_EXISTING (3) on an existing file clears LastError to 0.
+    set_last_error(ERROR_ALREADY_EXISTS);
+    let h_oe = open_w("created.py", 0x8000_0000, 3);
+    assert_ne!(h_oe, INVALID_HANDLE_VAL);
+    assert_eq!(get_last_error(), 0);
+    unsafe {
+        assert_eq!(hle_close_handle(h_oe), 1);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

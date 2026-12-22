@@ -1673,7 +1673,9 @@ fn system_time_to_filetime_100ns(ts: Option<SystemTime>) -> u64 {
 }
 
 fn filetime_100ns_to_system_time(ft: u64) -> Option<SystemTime> {
-    if ft == 0 || ft < WINDOWS_TO_UNIX_EPOCH_100NS {
+    // 0 means "leave unchanged"; u64::MAX and u64::MAX - 1 are Win32 sentinels
+    // that disable/re-enable automatic timestamp updates without setting a date.
+    if !(WINDOWS_TO_UNIX_EPOCH_100NS..u64::MAX - 1).contains(&ft) {
         return None;
     }
     let delta_100ns = ft - WINDOWS_TO_UNIX_EPOCH_100NS;
@@ -7531,6 +7533,7 @@ fn open_linux_host_file_handle(
         }
     }
 
+    let existed_before_open = matches!(creation_disposition, 2 | 4) && host_path.exists();
     let delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     let _backup_semantics = (flags & FILE_FLAG_BACKUP_SEMANTICS) != 0;
     match opts.open(&host_path) {
@@ -7549,7 +7552,11 @@ fn open_linux_host_file_handle(
                         dir_enum: None,
                     })),
                 );
-            set_last_error(0);
+            set_last_error(if existed_before_open {
+                ERROR_ALREADY_EXISTS
+            } else {
+                0
+            });
             h as usize as *mut c_void
         }
         Err(err) => {
@@ -9638,13 +9645,18 @@ unsafe extern "win64" fn hle_set_file_information_by_handle(
             let at = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
             let wt = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
             let mut times = FileTimes::new();
+            let mut has_time = false;
             if let Some(st) = filetime_100ns_to_system_time(at) {
                 times = times.set_accessed(st);
+                has_time = true;
             }
             if let Some(st) = filetime_100ns_to_system_time(wt) {
                 times = times.set_modified(st);
+                has_time = true;
             }
-            let _ = guard.file.set_times(times);
+            if has_time {
+                let _ = guard.file.set_times(times);
+            }
             set_last_error(0);
             1
         }
@@ -9719,19 +9731,27 @@ unsafe extern "win64" fn hle_set_file_time(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut times = FileTimes::new();
+    let mut has_time = false;
     if !last_access_time.is_null() {
         if let Some(st) = filetime_100ns_to_system_time(*last_access_time) {
             times = times.set_accessed(st);
+            has_time = true;
         }
     }
     if !last_write_time.is_null() {
         if let Some(st) = filetime_100ns_to_system_time(*last_write_time) {
             times = times.set_modified(st);
+            has_time = true;
         }
+    }
+    if !has_time {
+        // Win32 SetFileTime does not clear LastError on success.
+        return 1;
     }
     match guard.file.set_times(times) {
         Ok(()) => {
-            set_last_error(0);
+            // Win32 SetFileTime preserves LastError on success (e.g. ERROR_ALREADY_EXISTS
+            // from CreateFileW must survive across SetFileTime).
             1
         }
         Err(err) => {
