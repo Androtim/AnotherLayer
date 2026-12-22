@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use al_shader::dxbc::{parse_dxbc_container, Sm5Opcode, Sm5Operand, Sm5RegType};
+use al_shader::dxbc::{parse_dxbc_container, Sm5Opcode, Sm5Operand, Sm5Program, Sm5RegType};
 use al_shader::hlsl::{compile_hlsl_to_dxbc, HlslCompileOptions};
 
 fn plain_register(operand: &Sm5Operand) -> u32 {
@@ -9,15 +9,16 @@ fn plain_register(operand: &Sm5Operand) -> u32 {
     operand.indices[0]
 }
 
-fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
-    let source = format!(
-        "uint main(float3 row0 : TEXCOORD0, float3 row1 : TEXCOORD1) : SV_Target {{
-            float2x3 value = float2x3(row0, row1);
-            return (uint){intrinsic}(value);
-        }}"
-    );
+struct ReductionShader {
+    program: Sm5Program,
+    input_slots: BTreeMap<u32, usize>,
+    output_register: u32,
+    temp_count: usize,
+}
+
+fn compile_reduction(source: &str, input_count: usize, input_mask: u8) -> ReductionShader {
     let dxbc = compile_hlsl_to_dxbc(
-        &source,
+        source,
         &HlslCompileOptions {
             source_name: "sm5_any_all.hlsl",
             entry_point: "main",
@@ -28,26 +29,45 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
     )
     .expect("compile the SM5 matrix reduction");
     let container = parse_dxbc_container(&dxbc).expect("decode generated DXBC");
-    let inputs: BTreeMap<_, _> = container
-        .input_signature
-        .iter()
-        .map(|element| {
-            assert_eq!(element.mask, 0b0111);
-            let row = rows[element.semantic_index as usize].map(f32::to_bits);
-            (element.register, [row[0], row[1], row[2], 0])
-        })
-        .collect();
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(container.output_signature.len(), 1);
-    let output = &container.output_signature[0];
+    let mut input_slots = BTreeMap::new();
+    assert_eq!(container.input_signature.len(), input_count);
+    for input in &container.input_signature {
+        assert!(input.semantic_name.eq_ignore_ascii_case("TEXCOORD"));
+        assert_eq!(input.mask, input_mask);
+        let slot = input.semantic_index as usize;
+        assert!(slot < input_count);
+        assert!(!input_slots.values().any(|&old_slot| old_slot == slot));
+        assert!(input_slots.insert(input.register, slot).is_none());
+    }
+    let [output] = container.output_signature.as_slice() else {
+        panic!("expected exactly one output signature entry");
+    };
+    assert!(output.semantic_name.eq_ignore_ascii_case("SV_Target"));
+    assert_eq!(output.semantic_index, 0);
+    assert_ne!(output.mask & 1, 0);
     let program = container.sm5_program.expect("SM5 program in DXBC");
+    assert_eq!((program.sm_major, program.sm_minor), (5, 0));
+    let temp_count = program
+        .instructions
+        .iter()
+        .find(|insn| insn.opcode == Sm5Opcode::DclTemps)
+        .expect("temporary register declaration")
+        .scalar_args[0] as usize;
+    ReductionShader {
+        program,
+        input_slots,
+        output_register: output.register,
+        temp_count,
+    }
+}
 
-    // Exercise both initial scratch values so a read of an unwritten lane cannot
-    // accidentally pass only because that lane starts with a convenient value.
-    [0, u32::MAX].map(|scratch| {
-        let mut temps = BTreeMap::<u32, [u32; 4]>::new();
+// Evaluate only the straight-line instructions used by these reduction shaders.
+impl ReductionShader {
+    fn evaluate(&self, inputs: &[[u32; 4]], scratch: u32) -> u32 {
+        assert_eq!(inputs.len(), self.input_slots.len());
+        let mut temps = vec![[scratch; 4]; self.temp_count];
         let mut output_x = None;
-        for insn in &program.instructions {
+        for insn in &self.program.instructions {
             use Sm5Opcode::*;
             assert!(!insn.saturate);
             match insn.opcode {
@@ -60,11 +80,12 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
             let read = |src: &Sm5Operand, lane: usize| {
                 let lane = usize::from(src.swizzle[lane]);
                 match src.reg_type {
-                    Sm5RegType::Temp => temps
-                        .get(&plain_register(src))
-                        .map_or(scratch, |reg| reg[lane]),
-                    Sm5RegType::Input => inputs[&plain_register(src)][lane],
-                    Sm5RegType::Immediate32 => src.imm32[lane],
+                    Sm5RegType::Temp => temps[plain_register(src) as usize][lane],
+                    Sm5RegType::Input => inputs[self.input_slots[&plain_register(src)]][lane],
+                    Sm5RegType::Immediate32 => {
+                        assert!(!src.abs && !src.negate && src.indices.is_empty());
+                        src.imm32[lane]
+                    }
                     other => panic!("unexpected source register {other:?}"),
                 }
             };
@@ -85,6 +106,13 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
                             0
                         }
                     }
+                    (Ine, [a, b]) => {
+                        if read(a, lane) != read(b, lane) {
+                            u32::MAX
+                        } else {
+                            0
+                        }
+                    }
                     (And, [a, b]) => read(a, lane) & read(b, lane),
                     (Or, [a, b]) => read(a, lane) | read(b, lane),
                     other => panic!("unexpected reduction instruction {other:?}"),
@@ -92,7 +120,7 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
             }
             match dst.reg_type {
                 Sm5RegType::Temp => {
-                    let reg = temps.entry(dst_reg).or_insert([scratch; 4]);
+                    let reg = &mut temps[dst_reg as usize];
                     for (lane, value) in written.into_iter().enumerate() {
                         if dst.write_mask & (1 << lane) != 0 {
                             reg[lane] = value;
@@ -100,7 +128,7 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
                     }
                 }
                 Sm5RegType::Output => {
-                    assert_eq!(dst_reg, output.register);
+                    assert_eq!(dst_reg, self.output_register);
                     assert_ne!(dst.write_mask & 1, 0);
                     output_x = Some(written[0]);
                 }
@@ -108,6 +136,25 @@ fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
             }
         }
         panic!("shader ended without ret");
+    }
+}
+
+fn reduce_matrix_dxbc(intrinsic: &str, rows: [[f32; 3]; 2]) -> [u32; 2] {
+    let source = format!(
+        "uint main(float3 row0 : TEXCOORD0, float3 row1 : TEXCOORD1) : SV_Target {{
+            float2x3 value = float2x3(row0, row1);
+            return (uint){intrinsic}(value);
+        }}"
+    );
+    let shader = compile_reduction(&source, 2, 0b0111);
+    // Exercise both initial scratch values so a read of an unwritten lane cannot
+    // accidentally pass only because that lane starts with a convenient value.
+    [0, u32::MAX].map(|scratch| {
+        let inputs = rows.map(|row| {
+            let [x, y, z] = row.map(f32::to_bits);
+            [x, y, z, scratch]
+        });
+        shader.evaluate(&inputs, scratch)
     })
 }
 
@@ -125,4 +172,89 @@ fn sm5_any_all_all_uses_last_matrix_element() {
     let rows = [[1.0, -2.0, 3.0], [-4.0, 5.0, 0.0]];
     let expected = u32::from(rows.iter().flatten().all(|&value| value != 0.0));
     assert_eq!(reduce_matrix_dxbc("all", rows), [expected; 2]);
+}
+
+fn check_zero_patterns(element: &str, shape: &str, components: usize) {
+    let input_type = if element == "float" {
+        "float4"
+    } else {
+        "nointerpolation int4"
+    };
+    let input_count = components.div_ceil(4);
+    let params = (0..input_count)
+        .map(|index| format!("{input_type} input{index} : TEXCOORD{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (0..components)
+        .map(|index| {
+            let lane = char::from(b"xyzw"[index % 4]);
+            format!("input{}.{lane}", index / 4)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ty = format!("{element}{shape}");
+    for intrinsic in ["any", "all"] {
+        let source = format!(
+            "uint main({params}) : SV_Target {{
+                {ty} value = {ty}({args});
+                return (uint){intrinsic}(value);
+            }}"
+        );
+        let shader = compile_reduction(&source, input_count, 0b1111);
+        for pattern in 0..(1u32 << components) {
+            let nonzero = |index| pattern & (1u32 << index) != 0;
+            let expected = match intrinsic {
+                "any" => (0..components).any(nonzero),
+                "all" => (0..components).all(nonzero),
+                _ => unreachable!(),
+            };
+            for scratch in [0, u32::MAX] {
+                let mut inputs = [[scratch; 4]; 4];
+                for index in 0..components {
+                    let negative = (index % 2 == 0) == (scratch == 0);
+                    inputs[index / 4][index % 4] = match (element, nonzero(index), negative) {
+                        ("float", false, false) => 0.0f32.to_bits(),
+                        ("float", false, true) => (-0.0f32).to_bits(),
+                        ("float", true, false) => 1.0f32.to_bits(),
+                        ("float", true, true) => (-2.0f32).to_bits(),
+                        (_, false, _) => 0,
+                        (_, true, false) => 1,
+                        (_, true, true) => (-2i32) as u32,
+                    };
+                }
+                assert_eq!(
+                    shader.evaluate(&inputs[..input_count], scratch),
+                    u32::from(expected),
+                    "{intrinsic}({ty}), nonzero mask {pattern:#x}, scratch {scratch:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sm5_any_all_scalars_and_vectors() {
+    for element in ["float", "int", "bool"] {
+        check_zero_patterns(element, "", 1);
+        for lanes in 2..=4 {
+            check_zero_patterns(element, &lanes.to_string(), lanes);
+        }
+    }
+}
+
+#[test]
+fn sm5_any_all_float_matrices() {
+    for rows in 2..=4 {
+        for cols in 2..=4 {
+            check_zero_patterns("float", &format!("{rows}x{cols}"), rows * cols);
+        }
+    }
+}
+
+#[test]
+fn sm5_any_all_int_and_bool_matrices() {
+    for element in ["int", "bool"] {
+        check_zero_patterns(element, "2x3", 6);
+        check_zero_patterns(element, "3x2", 6);
+    }
 }
