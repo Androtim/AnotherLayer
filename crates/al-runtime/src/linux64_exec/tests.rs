@@ -11051,3 +11051,344 @@ fn entry624_sandboxed_createprocess_validation_and_handle_lifecycle() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn entry631_named_pipe_overlapped_connect_iocp_and_broken_pipe() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry631_pipe_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    // 1. resolve_linux_hle_target routes ConnectNamedPipe to runtime handler.
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernel32.dll", "ConnectNamedPipe"),
+        Some(hle_connect_named_pipe as *const () as usize as u64)
+    );
+    assert_eq!(
+        resolve_linux_hle_target(&env, "kernelbase.dll", "ConnectNamedPipe"),
+        Some(hle_connect_named_pipe as *const () as usize as u64)
+    );
+
+    // 2. al_hook_create_named_pipe marks created handle as a server handle.
+    let hook_name = format!(r"\\.\pipe\al_entry631_hook_{}", std::process::id());
+    let hook_h = al_hook_create_named_pipe(&hook_name).expect("hook pipe created");
+    {
+        let pipe = env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&hook_h)
+            .cloned()
+            .expect("hook pipe in env");
+        assert!(pipe.is_server_handle(hook_h));
+    }
+    assert_eq!(
+        unsafe { hle_close_handle(hook_h as usize as *mut c_void) },
+        1
+    );
+
+    // 3. Create IOCP + named pipe (Ninja's Subprocess::SetupPipe sequence).
+    let ioport =
+        unsafe { hle_create_io_completion_port(INVALID_HANDLE_VAL, ptr::null_mut(), 0, 1) };
+    assert!(!ioport.is_null());
+
+    let pipe_name = format!("\\\\.\\pipe\\al_entry631_ninja_{}\0", std::process::id());
+    let h_srv = unsafe {
+        hle_create_named_pipe_a(
+            pipe_name.as_ptr(),
+            0x0000_0001 | 0x4000_0000, // PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED
+            0,
+            255,
+            0,
+            0,
+            u32::MAX,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(h_srv, INVALID_HANDLE_VAL);
+    let key_val = 0x1234usize;
+    let assoc = unsafe { hle_create_io_completion_port(h_srv, ioport, key_val, 0) };
+    assert_eq!(assoc, ioport);
+
+    // Overlapped ConnectNamedPipe before client connects must return ERROR_IO_PENDING (997).
+    let mut ov_connect = [0u64; 4];
+    set_last_error(0);
+    assert_eq!(
+        unsafe { hle_connect_named_pipe(h_srv, ov_connect.as_mut_ptr().cast::<c_void>()) },
+        0
+    );
+    assert_eq!(get_last_error(), 997); // ERROR_IO_PENDING
+    assert_eq!(ov_connect[0] & 0xFFFF_FFFF, 0x0000_0103); // STATUS_PENDING
+
+    // Opening client handle with GENERIC_WRITE must complete ConnectNamedPipe via IOCP.
+    let h_cli = unsafe {
+        hle_create_file_a(
+            pipe_name.as_ptr(),
+            0x4000_0000, // GENERIC_WRITE
+            0,
+            ptr::null_mut(),
+            3, // OPEN_EXISTING
+            0,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(h_cli, INVALID_HANDLE_VAL);
+
+    let mut bytes = 0u32;
+    let mut out_key = 0usize;
+    let mut out_ov: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 100)
+        },
+        1
+    );
+    assert_eq!(bytes, 0);
+    assert_eq!(out_key, key_val);
+    assert_eq!(out_ov, ov_connect.as_mut_ptr().cast::<c_void>());
+    assert_eq!(ov_connect[0], 0);
+
+    // Calling overlapped ConnectNamedPipe again while connected returns ERROR_PIPE_CONNECTED (535).
+    let mut ov_connect2 = [0u64; 4];
+    assert_eq!(
+        unsafe { hle_connect_named_pipe(h_srv, ov_connect2.as_mut_ptr().cast::<c_void>()) },
+        0
+    );
+    assert_eq!(get_last_error(), 535); // ERROR_PIPE_CONNECTED
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 100)
+        },
+        1
+    );
+    assert_eq!(out_ov, ov_connect2.as_mut_ptr().cast::<c_void>());
+
+    // DuplicateHandle preserves server and writer tracking.
+    let mut h_srv_dup: *mut c_void = ptr::null_mut();
+    let mut h_cli_dup: *mut c_void = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            hle_duplicate_handle(
+                ptr::null_mut(),
+                h_srv,
+                ptr::null_mut(),
+                &mut h_srv_dup,
+                0,
+                0,
+                2,
+            )
+        },
+        1
+    );
+    assert_eq!(
+        unsafe {
+            hle_duplicate_handle(
+                ptr::null_mut(),
+                h_cli,
+                ptr::null_mut(),
+                &mut h_cli_dup,
+                0,
+                0,
+                2,
+            )
+        },
+        1
+    );
+    {
+        let pipe = env
+            .named_pipes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(h_srv as usize as u64))
+            .cloned()
+            .expect("pipe present");
+        assert!(pipe.is_server_handle(h_srv_dup as usize as u64));
+        assert!(!pipe.is_client_writers_broken(h_srv as usize as u64));
+    }
+
+    // 4. Overlapped ReadFile pending -> completed by client write.
+    let mut read_buf = [0u8; 32];
+    let mut ov_read = [0u64; 4];
+    assert_eq!(
+        unsafe {
+            hle_read_file(
+                h_srv,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
+                &mut bytes,
+                ov_read.as_mut_ptr().cast::<c_void>(),
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), 997); // ERROR_IO_PENDING
+
+    let mut written = 0u32;
+    assert_eq!(
+        unsafe {
+            hle_write_file(
+                h_cli,
+                b"ninja-ok".as_ptr(),
+                8,
+                &mut written,
+                ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(written, 8);
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 100)
+        },
+        1
+    );
+    assert_eq!(bytes, 8);
+    assert_eq!(out_ov, ov_read.as_mut_ptr().cast::<c_void>());
+    assert_eq!(&read_buf[..8], b"ninja-ok");
+
+    // 5. Pending overlapped ReadFile survives closing original client while duplicate is open.
+    let mut ov_eof = [0u64; 4];
+    assert_eq!(
+        unsafe {
+            hle_read_file(
+                h_srv,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
+                &mut bytes,
+                ov_eof.as_mut_ptr().cast::<c_void>(),
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), 997);
+    assert_eq!(unsafe { hle_close_handle(h_cli) }, 1);
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 30)
+        },
+        0
+    );
+    assert_eq!(get_last_error(), WAIT_TIMEOUT_ERR);
+
+    // Closing last writer completes pending ReadFile with STATUS_PIPE_BROKEN -> ERROR_BROKEN_PIPE.
+    assert_eq!(unsafe { hle_close_handle(h_cli_dup) }, 1);
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 100)
+        },
+        1
+    );
+    assert_eq!(out_ov, ov_eof.as_mut_ptr().cast::<c_void>());
+    assert_eq!(ov_eof[0] & 0xFFFF_FFFF, 0xC000_014B);
+    let mut ov_bytes = 99u32;
+    assert_eq!(
+        unsafe {
+            hle_get_overlapped_result(
+                h_srv,
+                ov_eof.as_mut_ptr().cast::<c_void>(),
+                &mut ov_bytes,
+                0,
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_BROKEN_PIPE);
+    assert_eq!(ov_bytes, 0);
+
+    // 6. Immediate ReadFile on broken pipe returns ERROR_BROKEN_PIPE without posting stray IOCP packet.
+    let mut ov_after = [0u64; 4];
+    assert_eq!(
+        unsafe {
+            hle_read_file(
+                h_srv,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
+                &mut bytes,
+                ov_after.as_mut_ptr().cast::<c_void>(),
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_BROKEN_PIPE);
+    assert_eq!(
+        unsafe {
+            hle_get_queued_completion_status(ioport, &mut bytes, &mut out_key, &mut out_ov, 20)
+        },
+        0
+    );
+    assert_eq!(get_last_error(), WAIT_TIMEOUT_ERR);
+
+    // Sync ReadFile also returns ERROR_BROKEN_PIPE.
+    assert_eq!(
+        unsafe {
+            hle_read_file(
+                h_srv,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
+                &mut bytes,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_BROKEN_PIPE);
+
+    // 7. DisconnectNamedPipe resets connection/writer state for reuse.
+    assert_eq!(unsafe { hle_disconnect_named_pipe(h_srv) }, 1);
+    let mut ov_reuse = [0u64; 4];
+    assert_eq!(
+        unsafe { hle_connect_named_pipe(h_srv, ov_reuse.as_mut_ptr().cast::<c_void>()) },
+        0
+    );
+    assert_eq!(get_last_error(), 997);
+
+    assert_eq!(unsafe { hle_close_handle(h_srv_dup) }, 1);
+    assert_eq!(unsafe { hle_close_handle(h_srv) }, 1);
+
+    // 8. Re-creating a named pipe with the same name after closing the last server handle
+    // must return a fresh unconnected instance (not ERROR_PIPE_CONNECTED).
+    let h_srv_new = unsafe {
+        hle_create_named_pipe_a(
+            pipe_name.as_ptr(),
+            0x0000_0001 | 0x4000_0000,
+            0,
+            255,
+            0,
+            0,
+            u32::MAX,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(h_srv_new, INVALID_HANDLE_VAL);
+    let mut ov_fresh = [0u64; 4];
+    assert_eq!(
+        unsafe { hle_connect_named_pipe(h_srv_new, ov_fresh.as_mut_ptr().cast::<c_void>()) },
+        0
+    );
+    assert_eq!(get_last_error(), 997); // ERROR_IO_PENDING
+    assert_eq!(unsafe { hle_close_handle(h_srv_new) }, 1);
+    assert_eq!(unsafe { hle_close_handle(ioport) }, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -591,9 +591,12 @@ struct LinuxPipeState {
     /// For named pipes: server -> client stream.
     reply_buffer: Mutex<VecDeque<u8>>,
     is_anon: bool,
+    had_client_writer: AtomicBool,
+    client_connected: AtomicBool,
     write_handles: Mutex<BTreeSet<u64>>,
     server_handles: Mutex<BTreeSet<u64>>,
     pending_reads: Mutex<VecDeque<PendingPipeRead>>,
+    pending_connects: Mutex<VecDeque<(u64, usize)>>,
     cv: Condvar,
 }
 
@@ -603,9 +606,12 @@ impl LinuxPipeState {
             buffer: Mutex::new(VecDeque::new()),
             reply_buffer: Mutex::new(VecDeque::new()),
             is_anon: false,
+            had_client_writer: AtomicBool::new(false),
+            client_connected: AtomicBool::new(false),
             write_handles: Mutex::new(BTreeSet::new()),
             server_handles: Mutex::new(BTreeSet::new()),
             pending_reads: Mutex::new(VecDeque::new()),
+            pending_connects: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
         }
     }
@@ -615,11 +621,41 @@ impl LinuxPipeState {
             buffer: Mutex::new(VecDeque::new()),
             reply_buffer: Mutex::new(VecDeque::new()),
             is_anon: true,
+            had_client_writer: AtomicBool::new(true),
+            client_connected: AtomicBool::new(true),
             write_handles: Mutex::new(BTreeSet::from([write_handle])),
             server_handles: Mutex::new(BTreeSet::new()),
             pending_reads: Mutex::new(VecDeque::new()),
+            pending_connects: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
         }
+    }
+
+    fn add_writer_handle(&self, handle: u64) {
+        let mut writers = self
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writers.insert(handle);
+        self.had_client_writer.store(true, Ordering::Release);
+    }
+
+    fn remove_writer_handle(&self, handle: u64) {
+        self.write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&handle);
+    }
+
+    fn is_client_writers_broken(&self, read_handle: u64) -> bool {
+        if !self.is_anon && !self.is_server_handle(read_handle) {
+            return false;
+        }
+        let writers = self
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writers.is_empty() && self.had_client_writer.load(Ordering::Acquire)
     }
 
     fn is_server_handle(&self, handle: u64) -> bool {
@@ -7554,6 +7590,14 @@ fn create_file_common_with_flags(
             .cloned();
         if let Some(pipe) = existing {
             let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+            // Track named-pipe client write handles so server reads observe EOF
+            // (`ERROR_BROKEN_PIPE`) once the client and any spawned child writers close.
+            const GENERIC_WRITE_BIT: u32 = 0x4000_0000;
+            const GENERIC_ALL_BIT: u32 = 0x1000_0000;
+            const FILE_WRITE_DATA_BIT: u32 = 0x0000_0002;
+            if (desired_access & (GENERIC_WRITE_BIT | GENERIC_ALL_BIT | FILE_WRITE_DATA_BIT)) != 0 {
+                pipe.add_writer_handle(h);
+            }
             env.named_pipes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7568,6 +7612,20 @@ fn create_file_common_with_flags(
             let k32_final = &al_hle::win64_os_ext::default_os_ext().godot_kernel32_final;
             for srv_h in server_hs {
                 k32_final.mark_pipe_connected(srv_h);
+            }
+            let connects: Vec<(u64, usize)> = {
+                let mut pending = pipe
+                    .pending_connects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pipe.client_connected.store(true, Ordering::Release);
+                pending.drain(..).collect()
+            };
+            for (srv_h, ov_addr) in connects {
+                if ov_addr != 0 {
+                    // SAFETY: `ov_addr` was registered by an active overlapped `ConnectNamedPipe`.
+                    unsafe { complete_guest_overlapped(env, srv_h, ov_addr as *mut c_void, 0) };
+                }
             }
             pipe.cv.notify_all();
             set_last_error(0);
@@ -7809,13 +7867,7 @@ fn drain_pending_pipe_reads(env: &LinuxExecEnv, pipe: &LinuxPipeState) {
                 let req = pending.pop_front().expect("checked front");
                 to_complete = Some((req, Some(data)));
             } else {
-                let writers_empty = pipe.is_anon
-                    && pipe
-                        .write_handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .is_empty();
-                if writers_empty {
+                if pipe.is_client_writers_broken(front_h) {
                     let req = pending.pop_front().expect("checked front");
                     to_complete = Some((req, None));
                 } else {
@@ -7994,27 +8046,58 @@ unsafe extern "win64" fn hle_read_file(
         }
         let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
         let read_buf = pipe.read_buf_for(h);
-        let mut pg = read_buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pg.is_empty() && bytes_to_read > 0 && !overlapped.is_null() {
+        if bytes_to_read > 0 && !overlapped.is_null() {
+            // Lock `pending_reads` before `read_buf` to match `drain_pending_pipe_reads`
+            // and avoid ABBA deadlocks under concurrent `-jN` subprocess I/O.
+            let mut pending = pipe
+                .pending_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pg = read_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !pg.is_empty() {
+                let n = pg.len().min(slice.len());
+                for slot in &mut slice[..n] {
+                    *slot = pg.pop_front().unwrap_or(0);
+                }
+                drop(pg);
+                drop(pending);
+                if !bytes_read.is_null() {
+                    *bytes_read = n as u32;
+                }
+                complete_guest_overlapped(&env, h, overlapped, n as u32);
+                return 1;
+            }
+            if pipe.is_client_writers_broken(h) {
+                drop(pg);
+                drop(pending);
+                set_last_error(ERROR_BROKEN_PIPE);
+                return 0;
+            }
             let ov_u64 = overlapped.cast::<u64>();
             *ov_u64 = u64::from(STATUS_PENDING_NT as u32);
             *ov_u64.add(1) = 0;
-            pipe.pending_reads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push_back(PendingPipeRead {
-                    file_h: h,
-                    buf_addr: buf as usize,
-                    bytes_to_read: bytes_to_read as usize,
-                    overlapped_addr: overlapped as usize,
-                });
+            pending.push_back(PendingPipeRead {
+                file_h: h,
+                buf_addr: buf as usize,
+                bytes_to_read: bytes_to_read as usize,
+                overlapped_addr: overlapped as usize,
+            });
             drop(pg);
+            drop(pending);
             set_last_error(ERROR_IO_PENDING_ERR);
             return 0;
         }
+        let mut pg = read_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while pg.is_empty() && bytes_to_read > 0 && overlapped.is_null() {
+            if pipe.is_client_writers_broken(h) {
+                drop(pg);
+                set_last_error(ERROR_BROKEN_PIPE);
+                return 0;
+            }
             if let Some(code) = process_exit_code_if_exited(&env) {
                 drop(pg);
                 exit_current_guest_thread(code);
@@ -8034,6 +8117,9 @@ unsafe extern "win64" fn hle_read_file(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !pg.is_empty() {
                 break;
+            }
+            if pipe.is_client_writers_broken(h) {
+                continue;
             }
             let (next_pg, _) = pipe
                 .cv
@@ -8455,23 +8541,36 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&h);
     if let Some(pipe) = removed_pipe {
-        if pipe.is_anon {
-            pipe.write_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&h);
-            drain_pending_pipe_reads(&env, &pipe);
-        } else {
-            pipe.server_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&h);
+        pipe.remove_writer_handle(h);
+        if !pipe.is_anon {
+            let no_servers_left = {
+                let mut servers = pipe
+                    .server_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                servers.remove(&h);
+                servers.is_empty()
+            };
+            if no_servers_left {
+                // Match Win32 named-pipe lifetime: once the last server handle closes,
+                // release the name so a subsequent CreateNamedPipe with the same name
+                // gets a fresh unconnected instance instead of ERROR_PIPE_CONNECTED (535).
+                env.named_pipe_names
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|_, v| !Arc::ptr_eq(v, &pipe));
+            }
         }
+        drain_pending_pipe_reads(&env, &pipe);
         pipe.cv.notify_all();
         pipe.pending_reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|r| r.file_h != h);
+        pipe.pending_connects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(srv_h, _)| srv_h != h);
         return 1;
     }
     if env
@@ -8797,6 +8896,9 @@ unsafe extern "win64" fn hle_get_overlapped_result(
     } else if (internal & 0xFFFF_FFFF) == 0xC000_0120 {
         set_last_error(995); // ERROR_OPERATION_ABORTED
         0
+    } else if (internal & 0xFFFF_FFFF) == 0xC000_014B {
+        set_last_error(ERROR_BROKEN_PIPE);
+        0
     } else if internal != 0 {
         set_last_error(ERROR_HANDLE_EOF);
         0
@@ -8954,6 +9056,19 @@ unsafe extern "win64" fn hle_disconnect_named_pipe(named_pipe: *mut c_void) -> i
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        pipe.pending_connects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        pipe.client_connected.store(false, Ordering::Release);
+        if pipe
+            .write_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            pipe.had_client_writer.store(false, Ordering::Release);
+        }
         pipe.cv.notify_all();
         al_hle::win64_os_ext::default_os_ext()
             .godot_kernel32_final
@@ -9183,13 +9298,21 @@ unsafe extern "win64" fn hle_duplicate_handle(
             })
         };
         if let Some((dup, arc)) = dup_pipe {
-            if arc.is_anon {
-                let mut writers = arc
-                    .write_handles
+            let mut writers = arc
+                .write_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if writers.contains(&h) {
+                writers.insert(dup);
+            }
+            drop(writers);
+            if !arc.is_anon {
+                let mut servers = arc
+                    .server_handles
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if writers.contains(&h) {
-                    writers.insert(dup);
+                if servers.contains(&h) {
+                    servers.insert(dup);
                 }
             }
             dup
@@ -11501,6 +11624,7 @@ fn resolve_linux_hle_target(
         match symbol_name {
             "CreateProcessA" => return Some(hle_create_process_a as *const () as usize as u64),
             "CreateProcessW" => return Some(hle_create_process_w as *const () as usize as u64),
+            "ConnectNamedPipe" => return Some(hle_connect_named_pipe as *const () as usize as u64),
             _ => {}
         }
     }
@@ -24198,12 +24322,9 @@ fn classify_std_handle(env: &LinuxExecEnv, h: u64, is_input: bool) -> ChildStdTa
         .cloned()
     {
         let is_server = pipe.is_server_handle(h);
-        let anon_writer_token = if !is_input && pipe.is_anon {
+        let anon_writer_token = if !is_input && (pipe.is_anon || !is_server) {
             let tok = env.next_handle.fetch_add(1, Ordering::Relaxed);
-            pipe.write_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(tok);
+            pipe.add_writer_handle(tok);
             Some(tok)
         } else {
             None
@@ -24217,17 +24338,15 @@ fn classify_std_handle(env: &LinuxExecEnv, h: u64, is_input: bool) -> ChildStdTa
     ChildStdTarget::Null
 }
 
-fn release_unused_pipe_writer_token(target: &ChildStdTarget) {
+fn release_unused_pipe_writer_token(env: &LinuxExecEnv, target: &ChildStdTarget) {
     if let ChildStdTarget::Pipe {
         pipe,
         anon_writer_token: Some(tok),
         ..
     } = target
     {
-        pipe.write_handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(tok);
+        pipe.remove_writer_handle(*tok);
+        drain_pending_pipe_reads(env, pipe);
         pipe.cv.notify_all();
     }
 }
@@ -24415,8 +24534,8 @@ unsafe fn spawn_sandboxed_win64_child(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            release_unused_pipe_writer_token(&stdout_target);
-            release_unused_pipe_writer_token(&stderr_target);
+            release_unused_pipe_writer_token(&env, &stdout_target);
+            release_unused_pipe_writer_token(&env, &stderr_target);
             env.recorder
                 .record_hle_call("KERNEL32.dll", sym_name, HleCallDisposition::Stubbed);
             env.recorder.emit_event(
@@ -24532,11 +24651,7 @@ unsafe fn spawn_sandboxed_win64_child(
                             }
                         }
                         if let Some(tok) = anon_writer_token {
-                            pipe_thread
-                                .write_handles
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&tok);
+                            pipe_thread.remove_writer_handle(tok);
                         }
                         drain_pending_pipe_reads(&env_c, &pipe_thread);
                         pipe_thread.cv.notify_all();
@@ -24544,17 +24659,13 @@ unsafe fn spawn_sandboxed_win64_child(
                 {
                     threads.push(th);
                 } else if let Some(tok) = anon_writer_token {
-                    pipe.write_handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&tok);
+                    pipe.remove_writer_handle(tok);
+                    drain_pending_pipe_reads(env, &pipe);
                     pipe.cv.notify_all();
                 }
             } else if let Some(tok) = anon_writer_token {
-                pipe.write_handles
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&tok);
+                pipe.remove_writer_handle(tok);
+                drain_pending_pipe_reads(env, &pipe);
                 pipe.cv.notify_all();
             }
         }
@@ -24623,6 +24734,67 @@ unsafe fn spawn_sandboxed_win64_child(
     write_process_information(lp_process_information, h_process, h_thread, pid);
     set_last_error(ERROR_SUCCESS);
     1
+}
+
+unsafe extern "win64" fn hle_connect_named_pipe(
+    h_named_pipe: *mut c_void,
+    lp_overlapped: *mut c_void,
+) -> i32 {
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    if !lp_overlapped.is_null() {
+        if let Some(env) = LinuxExecEnv::get_env() {
+            let h = h_named_pipe as usize as u64;
+            let pipe_opt = env
+                .named_pipes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&h)
+                .cloned();
+            if let Some(pipe) = pipe_opt {
+                env.recorder.record_hle_call(
+                    "KERNEL32.dll",
+                    "ConnectNamedPipe",
+                    HleCallDisposition::Handled,
+                );
+                let mut pending = pipe
+                    .pending_connects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let already_connected = pipe.client_connected.load(Ordering::Acquire)
+                    || !pipe
+                        .buffer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty();
+                if already_connected {
+                    drop(pending);
+                    al_hle::win64_os_ext::default_os_ext()
+                        .godot_kernel32_final
+                        .mark_pipe_connected(h);
+                    // SAFETY: `lp_overlapped` is a caller-provided writable Win64 `OVERLAPPED`.
+                    unsafe { complete_guest_overlapped(&env, h, lp_overlapped, 0) };
+                    set_last_error(ERROR_PIPE_CONNECTED);
+                    return 0;
+                }
+                // SAFETY: `lp_overlapped` is a caller-provided writable Win64 `OVERLAPPED`.
+                unsafe {
+                    let ov_u64 = lp_overlapped.cast::<u64>();
+                    ptr::write_unaligned(ov_u64, u64::from(STATUS_PENDING_NT as u32));
+                    ptr::write_unaligned(ov_u64.add(1), 0u64);
+                }
+                pending.push_back((h, lp_overlapped as usize));
+                drop(pending);
+                set_last_error(ERROR_IO_PENDING_ERR);
+                return 0;
+            }
+        }
+    }
+    // SAFETY: forwards directly to the existing `ConnectNamedPipe` HLE handler.
+    unsafe {
+        al_hle::win64_os_ext::default_os_ext()
+            .godot_kernel32_final
+            .connect_named_pipe(h_named_pipe, lp_overlapped)
+    }
 }
 
 unsafe extern "win64" fn hle_create_process_a(
@@ -24766,11 +24938,24 @@ unsafe extern "win64" fn hle_nt_open_file(
             .cloned();
         if let Some(pipe) = pipe_opt {
             let client_h = env.next_handle.fetch_add(1, Ordering::Relaxed);
-            if pipe.is_anon && (desired_access & FILE_WRITE_DATA_BIT) != 0 {
-                pipe.write_handles
+            if (pipe.is_anon || !pipe.is_server_handle(client_h))
+                && (desired_access & (FILE_WRITE_DATA_BIT | 0x4000_0000 | 0x1000_0000)) != 0
+            {
+                pipe.add_writer_handle(client_h);
+            }
+            let connects: Vec<(u64, usize)> = {
+                let mut pending = pipe
+                    .pending_connects
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(client_h);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pipe.client_connected.store(true, Ordering::Release);
+                pending.drain(..).collect()
+            };
+            for (srv_h, ov_addr) in connects {
+                if ov_addr != 0 {
+                    // SAFETY: `ov_addr` was registered by an active overlapped `ConnectNamedPipe`.
+                    unsafe { complete_guest_overlapped(&env, srv_h, ov_addr as *mut c_void, 0) };
+                }
             }
             env.named_pipes
                 .lock()
@@ -24920,13 +25105,17 @@ unsafe extern "win64" fn hle_nt_create_named_pipe_file(
         } else {
             BTreeSet::new()
         };
+        let had_client_writer = AtomicBool::new(!write_handles.is_empty());
         let pipe = Arc::new(LinuxPipeState {
             buffer: Mutex::new(VecDeque::new()),
             reply_buffer: Mutex::new(VecDeque::new()),
             is_anon: true,
+            had_client_writer,
+            client_connected: AtomicBool::new(false),
             write_handles: Mutex::new(write_handles),
             server_handles: Mutex::new(BTreeSet::new()),
             pending_reads: Mutex::new(VecDeque::new()),
+            pending_connects: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
         });
         env.named_pipes
@@ -25733,6 +25922,10 @@ fn al_hook_create_named_pipe(pipe_name: &str) -> Option<u64> {
         )
     };
     let h = env.next_handle.fetch_add(1, Ordering::Relaxed);
+    pipe.server_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(h);
     env.named_pipes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
