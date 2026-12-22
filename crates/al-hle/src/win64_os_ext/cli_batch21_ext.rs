@@ -394,6 +394,36 @@ cli21_abi_fn!(pub hle_crt_wutime64(path: *const u16, times: *const [i64; 2]) -> 
     0
 });
 
+cli21_abi_fn!(pub hle_crt_wrename(oldname: *const u16, newname: *const u16) -> i32 {
+    let os = default_os_ext();
+    let st = &os.cli_batch21_ext;
+    st.record_call(UCRTBASE_DLL, "_wrename", HleCallDisposition::Handled);
+    if !is_valid_guest_ptr(oldname) || !is_valid_guest_ptr(newname) {
+        st.set_last_error(EINVAL as u32);
+        return -1;
+    }
+    // SAFETY: Both pointers were validated non-null above.
+    let (Some(old_raw), Some(new_raw)) = (
+        unsafe { read_wide_bounded(oldname, MAX_WIDE_PATH_UNITS) },
+        unsafe { read_wide_bounded(newname, MAX_WIDE_PATH_UNITS) },
+    ) else {
+        st.set_last_error(EINVAL as u32);
+        return -1;
+    };
+    let (Ok(old_host), Ok(new_host)) = (
+        st.resolve_vfs_host_path(&old_raw),
+        st.resolve_vfs_host_path(&new_raw),
+    ) else {
+        st.set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    };
+    if fs::rename(&old_host, &new_host).is_ok() {
+        0
+    } else {
+        -1
+    }
+});
+
 /// Classifies `cli_batch21_ext` exports for static PE64 import auditing.
 #[must_use]
 pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportResolution> {
@@ -403,7 +433,7 @@ pub fn classify_export(canonical_dll: &str, sym_name: &str) -> Option<ImportReso
             KERNEL32_DLL | "kernelbase.dll",
             "QueryFullProcessImageNameA" | "ProcessIdToSessionId",
         )
-        | (UCRTBASE_DLL | "msvcrt.dll", "_wunlink" | "wcschr" | "_wutime64") => {
+        | (UCRTBASE_DLL | "msvcrt.dll", "_wunlink" | "wcschr" | "_wutime64" | "_wrename") => {
             Some(ImportResolution::HleImplemented)
         }
         _ => None,
@@ -429,6 +459,7 @@ pub fn lookup_export(canonical_dll: &str, sym_name: &str) -> Option<u64> {
         (UCRTBASE_DLL | "msvcrt.dll", "_wunlink") => hle_crt_wunlink as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "wcschr") => hle_crt_wcschr as *const () as usize,
         (UCRTBASE_DLL | "msvcrt.dll", "_wutime64") => hle_crt_wutime64 as *const () as usize,
+        (UCRTBASE_DLL | "msvcrt.dll", "_wrename") => hle_crt_wrename as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -462,6 +493,7 @@ mod tests {
             ("ucrtbase.dll", "_wunlink"),
             ("ucrtbase.dll", "wcschr"),
             ("ucrtbase.dll", "_wutime64"),
+            ("ucrtbase.dll", "_wrename"),
         ];
         for (dll, sym) in cases {
             assert_eq!(
@@ -587,5 +619,50 @@ mod tests {
             );
             assert_eq!(os.cli_batch21_ext.last_error(), ERROR_INVALID_PARAMETER);
         }
+    }
+
+    #[test]
+    fn entry560_crt_wrename_works_inside_sandbox_vfs() {
+        let _os_ext_guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let os = default_os_ext();
+        os.cli_batch21_ext.reset();
+
+        let dir = make_temp_dir("wrename");
+        let src = dir.join("old.flac");
+        let dst = dir.join("new.flac");
+        fs::write(&src, b"flac-data").unwrap();
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            0x9100,
+        ))));
+        vfs.mount_root("C:\\", &dir).unwrap();
+        os.cli_batch21_ext.attach_vfs(vfs);
+
+        let guest_src: Vec<u16> = "C:\\old.flac\0".encode_utf16().collect();
+        let guest_dst: Vec<u16> = "C:\\new.flac\0".encode_utf16().collect();
+        let guest_missing: Vec<u16> = "C:\\missing.flac\0".encode_utf16().collect();
+        let guest_escape: Vec<u16> = "C:\\..\\escape.flac\0".encode_utf16().collect();
+
+        unsafe {
+            assert_eq!(hle_crt_wrename(ptr::null(), guest_dst.as_ptr()), -1);
+            assert_eq!(hle_crt_wrename(guest_src.as_ptr(), ptr::null()), -1);
+            assert_eq!(
+                hle_crt_wrename(guest_missing.as_ptr(), guest_dst.as_ptr()),
+                -1
+            );
+            assert_eq!(
+                hle_crt_wrename(guest_src.as_ptr(), guest_escape.as_ptr()),
+                -1
+            );
+            assert_eq!(
+                hle_crt_wrename(guest_escape.as_ptr(), guest_dst.as_ptr()),
+                -1
+            );
+            assert_eq!(hle_crt_wrename(guest_src.as_ptr(), guest_dst.as_ptr()), 0);
+        }
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"flac-data");
+
+        os.cli_batch21_ext.detach_runtime_hooks();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

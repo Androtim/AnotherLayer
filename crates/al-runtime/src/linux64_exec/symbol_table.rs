@@ -3820,6 +3820,7 @@ pub(super) const PRE_EMIT_HLE_CATALOG: &[(&str, &str)] = &[
     ("ucrtbase.dll", "_wunlink"),
     ("ucrtbase.dll", "wcschr"),
     ("ucrtbase.dll", "_wutime64"),
+    ("ucrtbase.dll", "_wrename"),
     // Entry #226: cli_batch22_ext (CLI Batch 22 -> 500+ live Linux tools)
     ("ntdll.dll", "RtlInitUnicodeString"),
     ("ntdll.dll", "NtCreateKeyedEvent"),
