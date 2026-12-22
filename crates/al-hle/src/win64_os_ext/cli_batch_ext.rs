@@ -562,7 +562,7 @@ fn resolve_sandbox_file_access(st: &CliBatchState, guest_path: &str) -> Result<u
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         vfs_guard
             .as_ref()
-            .and_then(|vfs| vfs.resolve_guest_path(guest_path).ok().map(|(p, _)| p))
+            .and_then(|vfs| vfs.resolve_guest_path(guest_path).ok().map(|(_, p)| p))
     };
     let candidate = resolved.unwrap_or_else(|| PathBuf::from(guest_path));
     if let Ok(meta) = fs::metadata(&candidate) {

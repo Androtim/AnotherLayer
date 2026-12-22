@@ -1385,12 +1385,8 @@ gui_abi_fn!(pub hle_wfullpath(
         return ptr::null_mut();
     };
     let resolved = if let Some(vfs) = st.vfs() {
-        match vfs.resolve_guest_path(&rel) {
-            Ok((guest, _)) => guest.to_string_lossy().into_owned(),
-            Err(_) => normalize_lexical_path(Path::new(&rel))
-                .to_string_lossy()
-                .into_owned(),
-        }
+        let cwd = vfs.guest_cwd().unwrap_or_else(|| "D:\\".to_owned());
+        super::ucrt_cli_ext::normalize_win_or_posix_fullpath(&cwd, &rel)
     } else if Path::new(&rel).is_absolute() {
         normalize_lexical_path(Path::new(&rel))
             .to_string_lossy()
@@ -1408,6 +1404,7 @@ gui_abi_fn!(pub hle_wfullpath(
         boxed.push(0);
         let ptr_out = boxed.as_mut_ptr();
         std::mem::forget(boxed);
+        st.set_errno(0);
         return ptr_out;
     }
     if !is_valid_mut_ptr(abs_path) || units.len() + 1 > max_length {
@@ -1418,6 +1415,7 @@ gui_abi_fn!(pub hle_wfullpath(
         ptr::copy_nonoverlapping(units.as_ptr(), abs_path, units.len());
         ptr::write_unaligned(abs_path.add(units.len()), 0);
     }
+    st.set_errno(0);
     abs_path
 });
 
@@ -3124,6 +3122,42 @@ mod tests {
         }
         seen.sort();
         assert_eq!(seen, vec!["a.txt", "b.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wfullpath_with_attached_vfs_returns_guest_path_not_host_root() {
+        let _guard = DetachGuard::lock();
+        let dir =
+            std::env::temp_dir().join(format!("al_wfullpath_vfs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("sample.c");
+        std::fs::write(&sample, b"int main(void) { return 0; }\n").unwrap();
+
+        let vfs = Arc::new(VfsRouter::new(Arc::new(std::sync::atomic::AtomicU64::new(
+            0x6000_0000,
+        ))));
+        vfs.mount_root(r"D:\", &dir).unwrap();
+        vfs.set_guest_cwd(r"D:\sub");
+        default_os_ext().gui_apps_ext.attach_vfs(vfs);
+
+        let rel: Vec<u16> = r"..\sample.c".encode_utf16().chain([0]).collect();
+        let mut out = [0u16; 260];
+        let ret = unsafe { hle_wfullpath(out.as_mut_ptr(), rel.as_ptr(), out.len()) };
+        assert_eq!(ret, out.as_mut_ptr());
+        let resolved = unsafe { read_wstr_bounded(out.as_ptr(), out.len()) }.unwrap();
+        assert_eq!(resolved, r"D:\sample.c");
+        let host_root_str = dir.to_string_lossy();
+        assert!(!resolved.contains(host_root_str.as_ref()));
+
+        // Confirm `_wstat` resolves the path returned by `_wfullpath`.
+        let mut st_buf = CrtStat32::default();
+        assert_eq!(unsafe { hle_wstat(out.as_ptr(), &mut st_buf) }, 0);
+        assert_ne!(st_buf.st_mode & _S_IFREG, 0);
+        assert!(st_buf.st_size > 0);
+
+        default_os_ext().gui_apps_ext.detach_runtime_hooks();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

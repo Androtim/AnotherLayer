@@ -475,12 +475,12 @@ fn dos_to_nt_path(dos_path: &str, vfs: Option<&VfsRouter>) -> String {
         return format!(r"\??\{normalized}");
     }
     if let Some(router) = vfs {
-        if let Ok((guest_path, _)) = router.resolve_guest_path(&normalized) {
-            let g = guest_path.to_string_lossy().replace('/', "\\");
-            if !g.starts_with(r"\??\") {
-                return format!(r"\??\{g}");
+        if let Some(cwd) = router.guest_cwd() {
+            let full = super::ucrt_cli_ext::normalize_win_or_posix_fullpath(&cwd, &normalized);
+            if !full.starts_with(r"\??\") {
+                return format!(r"\??\{full}");
             }
-            return g;
+            return full;
         }
     }
     let trimmed = normalized.trim_start_matches('\\');

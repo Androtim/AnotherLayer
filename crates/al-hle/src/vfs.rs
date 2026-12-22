@@ -205,6 +205,15 @@ impl VfsRouter {
         };
     }
 
+    /// Returns the guest's current working directory, if one has been recorded.
+    #[must_use]
+    pub fn guest_cwd(&self) -> Option<String> {
+        self.guest_cwd
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Mounts a guest root (`T:\`, `D:\`, `/content`) onto a real host sandbox directory.
     /// Rejects non-directory roots or empty prefixes.
     pub fn mount_root(
