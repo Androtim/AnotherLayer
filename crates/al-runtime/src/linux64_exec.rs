@@ -1129,6 +1129,7 @@ impl LinuxExecEnv {
         }
         self.threading.signal_process_exit();
         self.async_io.signal_process_exit();
+        self.winsock.signal_process_exit();
         let css: Vec<Arc<ReentrantCritSec>> = self
             .crit_secs
             .lock()
@@ -18695,16 +18696,32 @@ unsafe extern "win64" fn hle_ws2_listen(s: usize, backlog: i32) -> i32 {
 }
 
 unsafe extern "win64" fn hle_ws2_accept(s: usize, addr: *mut u8, len: *mut i32) -> usize {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return INVALID_SOCKET as usize;
-    };
-    match env.winsock.accept(s as u64, &env.recorder) {
-        Ok((accepted, peer)) => {
-            write_raw_sockaddr(addr, len, peer);
-            accepted as usize
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return INVALID_SOCKET as usize;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            INVALID_SOCKET as usize
+        } else {
+            let out = match env.winsock.accept(s as u64, &env.recorder) {
+                Ok((accepted, peer)) => {
+                    write_raw_sockaddr(addr, len, peer);
+                    accepted as usize
+                }
+                Err(_) => INVALID_SOCKET as usize,
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            out
         }
-        Err(_) => INVALID_SOCKET as usize,
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_ws2_getsockname(s: usize, addr: *mut u8, addrlen: *mut i32) -> i32 {
@@ -18742,29 +18759,45 @@ unsafe extern "win64" fn hle_ws2_select(
     efds: *mut c_void,
     timeout: *const c_void,
 ) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return SOCKET_ERROR;
-    };
-    let r = read_fd_set(rfds);
-    let w = read_fd_set(wfds);
-    let e = read_fd_set(efds);
-    let tv = if timeout.is_null() {
-        None
-    } else {
-        let t = &*(timeout.cast::<Win64Timeval>());
-        let secs = u64::try_from(t.tv_sec.max(0)).unwrap_or(0);
-        let usecs = u64::try_from(t.tv_usec.max(0)).unwrap_or(0);
-        Some(Duration::from_secs(secs) + Duration::from_micros(usecs))
-    };
-    match env.winsock.select(&r, &w, &e, tv, &env.recorder) {
-        Ok(ready) => {
-            write_fd_set(rfds, &ready.read);
-            write_fd_set(wfds, &ready.write);
-            write_fd_set(efds, &ready.except);
-            (ready.read.len() + ready.write.len() + ready.except.len()) as i32
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return SOCKET_ERROR;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            SOCKET_ERROR
+        } else {
+            let r = read_fd_set(rfds);
+            let w = read_fd_set(wfds);
+            let e = read_fd_set(efds);
+            let tv = if timeout.is_null() {
+                None
+            } else {
+                let t = &*(timeout.cast::<Win64Timeval>());
+                let secs = u64::try_from(t.tv_sec.max(0)).unwrap_or(0);
+                let usecs = u64::try_from(t.tv_usec.max(0)).unwrap_or(0);
+                Some(Duration::from_secs(secs) + Duration::from_micros(usecs))
+            };
+            let out = match env.winsock.select(&r, &w, &e, tv, &env.recorder) {
+                Ok(ready) => {
+                    write_fd_set(rfds, &ready.read);
+                    write_fd_set(wfds, &ready.write);
+                    write_fd_set(efds, &ready.except);
+                    (ready.read.len() + ready.write.len() + ready.except.len()) as i32
+                }
+                Err(_) => SOCKET_ERROR,
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            out
         }
-        Err(_) => SOCKET_ERROR,
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_ws2_send(s: usize, buf: *const u8, len: i32, _flags: i32) -> i32 {
@@ -18790,22 +18823,37 @@ unsafe extern "win64" fn hle_ws2_send(s: usize, buf: *const u8, len: i32, _flags
 }
 
 unsafe extern "win64" fn hle_ws2_recv(s: usize, buf: *mut u8, len: i32, _flags: i32) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return SOCKET_ERROR;
-    };
-    if len < 0 || (len > 0 && buf.is_null()) {
-        env.winsock.set_last_error(WSAEINVAL);
-        return SOCKET_ERROR;
-    }
-    match env.winsock.recv(s as u64, len as usize, &env.recorder) {
-        Ok(data) => {
-            if !data.is_empty() {
-                ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return SOCKET_ERROR;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            SOCKET_ERROR
+        } else if len < 0 || (len > 0 && buf.is_null()) {
+            env.winsock.set_last_error(WSAEINVAL);
+            SOCKET_ERROR
+        } else {
+            let out = match env.winsock.recv(s as u64, len as usize, &env.recorder) {
+                Ok(data) => {
+                    if !data.is_empty() {
+                        ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+                    }
+                    data.len() as i32
+                }
+                Err(_) => SOCKET_ERROR,
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
             }
-            data.len() as i32
+            out
         }
-        Err(_) => SOCKET_ERROR,
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_ws2_sendto(
@@ -18843,23 +18891,38 @@ unsafe extern "win64" fn hle_ws2_recvfrom(
     from: *mut u8,
     fromlen: *mut i32,
 ) -> i32 {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return SOCKET_ERROR;
-    };
-    if len < 0 || (len > 0 && buf.is_null()) {
-        env.winsock.set_last_error(WSAEINVAL);
-        return SOCKET_ERROR;
-    }
-    match env.winsock.recvfrom(s as u64, len as usize, &env.recorder) {
-        Ok((sa, data)) => {
-            if !data.is_empty() {
-                ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+    let mut exited_code = None;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return SOCKET_ERROR;
+        };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            SOCKET_ERROR
+        } else if len < 0 || (len > 0 && buf.is_null()) {
+            env.winsock.set_last_error(WSAEINVAL);
+            SOCKET_ERROR
+        } else {
+            let out = match env.winsock.recvfrom(s as u64, len as usize, &env.recorder) {
+                Ok((sa, data)) => {
+                    if !data.is_empty() {
+                        ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
+                    }
+                    write_raw_sockaddr(from, fromlen, sa);
+                    data.len() as i32
+                }
+                Err(_) => SOCKET_ERROR,
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
             }
-            write_raw_sockaddr(from, fromlen, sa);
-            data.len() as i32
+            out
         }
-        Err(_) => SOCKET_ERROR,
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
     }
+    res
 }
 
 unsafe extern "win64" fn hle_ws2_getpeername(s: usize, addr: *mut u8, addrlen: *mut i32) -> i32 {
@@ -23951,9 +24014,18 @@ fn cli_hook_local_alloc(bytes: usize) -> *mut u8 {
     unsafe { hle_local_alloc(0x0040, bytes).cast::<u8>() }
 }
 
+fn cli_hook_exit_if_process_exiting() {
+    let exited_code = LinuxExecEnv::get_env().and_then(|env| process_exit_code_if_exited(&env));
+    if let Some(code) = exited_code {
+        // SAFETY: Invoked from `hle_ws2_wsa_poll` only after dropping all Rust locks and buffers.
+        unsafe { exit_current_guest_thread(code) }
+    }
+}
+
 static LINUX_CLI_BATCH_EXT_HOOKS: al_hle::win64_os_ext::cli_batch_ext::CliBatchRuntimeHooks =
     al_hle::win64_os_ext::cli_batch_ext::CliBatchRuntimeHooks {
         alloc_local: cli_hook_local_alloc,
+        exit_if_process_exiting: Some(cli_hook_exit_if_process_exiting),
     };
 
 fn uv_hook_open_file_handle(raw: &str, desired_access: u32, win32_disp: u32) -> Result<usize, u32> {
@@ -25791,7 +25863,7 @@ pub(super) fn run_native_linux64(
     env.guest_exited.store(true, Ordering::Release);
     env.sync_pointer_lock();
     env.wake_all_for_process_exit();
-    {
+    let remaining_workers = {
         let deadline = Instant::now() + Duration::from_millis(2000);
         let mut count = env
             .active_workers
@@ -25813,7 +25885,8 @@ pub(super) fn run_native_linux64(
                 break;
             }
         }
-    }
+        *count
+    };
 
     drop(active_guest);
     drop(_os_ext_guard);
@@ -26022,10 +26095,21 @@ pub(super) fn run_native_linux64(
         Err(err) => {
             let _ = env.d3d12_com.flush_pipeline_cache();
             drop(env);
-            drop(seh_dispatch_guard);
-            drop(seh_table);
-            drop(mapped);
-            drop(thunk_arena);
+            if remaining_workers > 0 {
+                // Keep guest code, thunks, sidecar memory, and unwind tables mapped if a
+                // detached worker thread failed to park before the exit deadline.
+                std::mem::forget(seh_dispatch_guard);
+                std::mem::forget(seh_table);
+                std::mem::forget(sidecar_arena);
+                std::mem::forget(mapped);
+                std::mem::forget(thunk_arena);
+            } else {
+                drop(seh_dispatch_guard);
+                drop(seh_table);
+                drop(sidecar_arena);
+                drop(mapped);
+                drop(thunk_arena);
+            }
             return Err(err);
         }
     };
@@ -26042,11 +26126,21 @@ pub(super) fn run_native_linux64(
     let d3d12_stats = env.d3d12_com.stats();
     let exec_cache_stats = env.d3d12_com.cache_stats();
     drop(env);
-    drop(seh_dispatch_guard);
-    drop(seh_table);
-    drop(sidecar_arena);
-    drop(mapped);
-    drop(thunk_arena);
+    if remaining_workers > 0 {
+        // Keep guest code, thunks, sidecar memory, and unwind tables mapped if a
+        // detached worker thread failed to park before the exit deadline.
+        std::mem::forget(seh_dispatch_guard);
+        std::mem::forget(seh_table);
+        std::mem::forget(sidecar_arena);
+        std::mem::forget(mapped);
+        std::mem::forget(thunk_arena);
+    } else {
+        drop(seh_dispatch_guard);
+        drop(seh_table);
+        drop(sidecar_arena);
+        drop(mapped);
+        drop(thunk_arena);
+    }
 
     Ok(ExternalExecReport {
         inspection,

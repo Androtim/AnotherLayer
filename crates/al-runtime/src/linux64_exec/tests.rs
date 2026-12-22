@@ -9394,3 +9394,88 @@ fn entry539_from_app_mapping_and_wsa_accept() {
     let _ = env.winsock.wsa_cleanup(&env.recorder);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry559_multithread_guest_exit_unblocks_wsa_poll_worker() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry559_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    let os_ext = al_hle::win64_os_ext::default_os_ext();
+    os_ext.attach_winsock(Arc::clone(&env.winsock));
+    os_ext
+        .cli_batch_ext
+        .attach_runtime_hooks(LINUX_CLI_BATCH_EXT_HOOKS);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    env.winsock
+        .wsa_startup(0x0202, &env.recorder)
+        .expect("wsa_startup");
+    let listener = env.winsock.socket(2, 1, 0, &env.recorder);
+    assert_ne!(listener, u64::MAX);
+    let bind_addr = al_hle::winsock_sandbox::SandboxSockAddr::ipv4([127, 0, 0, 1], 0);
+    assert_eq!(env.winsock.bind(listener, bind_addr, &env.recorder), 0);
+    assert_eq!(env.winsock.listen(listener, 4, &env.recorder), 0);
+
+    unsafe extern "win64" fn worker_poll_loop(sock: u64) -> u32 {
+        let mut pfd = al_hle::win64_os_ext::cli_batch_ext::WsaPollFd {
+            fd: sock,
+            events: al_hle::winsock_sandbox::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let _ = al_hle::win64_os_ext::cli_batch_ext::hle_ws2_wsa_poll(&mut pfd, 1, -1);
+        }
+    }
+
+    let worker_env = Arc::clone(&env);
+    let worker_started = Arc::new(AtomicBool::new(false));
+    let started_flag = Arc::clone(&worker_started);
+    let jh = std::thread::spawn(move || {
+        let _worker_teb = GuestTeb::install().expect("install worker GuestTeb");
+        let _worker_guard = GuestThreadGuard::enter(&worker_env.input_runtime, false);
+        started_flag.store(true, Ordering::Release);
+        unsafe { call_win64_with_exit_guard(worker_poll_loop as *const () as u64, listener) }
+    });
+
+    while !worker_started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(30));
+
+    let exit_start = Instant::now();
+    assert!(env.begin_exit(0, "EntryReturn"));
+    env.wake_all_for_process_exit();
+
+    let outcome = jh.join().expect("worker thread must join cleanly");
+    assert_eq!(outcome, GuestCallOutcome::ExitedViaJump(0));
+    assert!(
+        exit_start.elapsed() < Duration::from_millis(500),
+        "multithread WSAPoll exit took too long: {:?}",
+        exit_start.elapsed()
+    );
+
+    // Ensure cli_batch_ext RwLock was cleanly released before teardown.
+    os_ext.detach_runtime_hooks();
+    let _ = env.winsock.closesocket(listener, &env.recorder);
+    let _ = env.winsock.wsa_cleanup(&env.recorder);
+    let _ = fs::remove_dir_all(&dir);
+}

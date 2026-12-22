@@ -46,6 +46,7 @@ pub const IPV6_V6ONLY: i32 = 27;
 
 /// Winsock error codes (WinError.h / Winsock2 specification).
 pub const WSA_SUCCESS: i32 = 0;
+pub const WSAEINTR: i32 = 10004;
 pub const WSAEINVAL: i32 = 10022;
 pub const WSAEWOULDBLOCK: i32 = 10035;
 pub const WSAENOTSOCK: i32 = 10038;
@@ -375,6 +376,7 @@ thread_local! {
 #[derive(Debug)]
 pub struct WinsockSandbox {
     next_socket: AtomicU64,
+    exiting: AtomicBool,
     inner: Mutex<WinsockInner>,
     cv: Condvar,
 }
@@ -391,12 +393,30 @@ impl WinsockSandbox {
     pub fn new() -> Self {
         Self {
             next_socket: AtomicU64::new(0x1000),
+            exiting: AtomicBool::new(false),
             inner: Mutex::new(WinsockInner {
                 next_ephemeral_port: 49152,
                 ..WinsockInner::default()
             }),
             cv: Condvar::new(),
         }
+    }
+
+    /// Signals process-wide exit so any guest thread waiting in `accept`, `recv`,
+    /// `recvfrom`, `select`, or `poll` wakes immediately instead of blocking.
+    pub fn signal_process_exit(&self) {
+        self.exiting.store(true, Ordering::Release);
+        let _g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cv.notify_all();
+    }
+
+    /// Returns `true` if [`Self::signal_process_exit`] has been called.
+    #[must_use]
+    pub fn is_process_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 
     /// Returns the calling thread's last Winsock error (`WSAGetLastError`).
@@ -1039,6 +1059,10 @@ impl WinsockSandbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         recorder.record_hle_call(WS2_32_DLL, "accept", HleCallDisposition::Handled);
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                self.set_last_error(WSAEINTR);
+                return Err(WSAEINTR);
+            }
             if g.wsa_refcount == 0 {
                 self.set_last_error(WSANOTINITIALISED);
                 return Err(WSANOTINITIALISED);
@@ -1218,6 +1242,10 @@ impl WinsockSandbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         recorder.record_hle_call(WS2_32_DLL, "recv", HleCallDisposition::Handled);
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                self.set_last_error(WSAEINTR);
+                return Err(WSAEINTR);
+            }
             if g.wsa_refcount == 0 {
                 self.set_last_error(WSANOTINITIALISED);
                 return Err(WSANOTINITIALISED);
@@ -1347,6 +1375,10 @@ impl WinsockSandbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         recorder.record_hle_call(WS2_32_DLL, "recvfrom", HleCallDisposition::Handled);
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                self.set_last_error(WSAEINTR);
+                return Err(WSAEINTR);
+            }
             if g.wsa_refcount == 0 {
                 self.set_last_error(WSANOTINITIALISED);
                 return Err(WSANOTINITIALISED);
@@ -1402,6 +1434,10 @@ impl WinsockSandbox {
         }
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                self.set_last_error(WSAEINTR);
+                return Err(WSAEINTR);
+            }
             let mut r_out = Vec::new();
             let mut w_out = Vec::new();
             let mut e_out = Vec::new();
@@ -1495,6 +1531,10 @@ impl WinsockSandbox {
             Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
         };
         loop {
+            if self.exiting.load(Ordering::Acquire) {
+                self.set_last_error(WSAEINTR);
+                return Err(WSAEINTR);
+            }
             let mut ready_count = 0i32;
             for (fd, events, revents) in entries.iter_mut() {
                 *revents = 0;
@@ -2224,5 +2264,94 @@ mod tests {
             !SandboxSockAddr::ipv6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8], 80)
                 .is_loopback()
         );
+    }
+
+    #[test]
+    fn signal_process_exit_wakes_poll_select_accept_recv_and_recvfrom() {
+        let rec = test_recorder();
+        let ws = std::sync::Arc::new(WinsockSandbox::new());
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec).unwrap();
+
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(listener, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            WSA_SUCCESS
+        );
+        assert_eq!(ws.listen(listener, 4, &rec), WSA_SUCCESS);
+        let listen_addr = ws.bound_addr(listener).unwrap();
+
+        let client = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(ws.connect(client, listen_addr, &rec), WSA_SUCCESS);
+        let (server, _) = ws.accept(listener, &rec).unwrap();
+
+        let udp = ws.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &rec);
+        assert_eq!(
+            ws.bind(udp, SandboxSockAddr::ipv4([127, 0, 0, 1], 0), &rec),
+            WSA_SUCCESS
+        );
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+
+        {
+            let (ws, rec, b) = (ws.clone(), rec.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                let mut fds = [(listener, POLLIN, 0i16)];
+                b.wait();
+                assert_eq!(ws.poll(&mut fds, -1, &rec), Err(WSAEINTR));
+                assert_eq!(ws.get_last_error(), WSAEINTR);
+            }));
+        }
+        {
+            let (ws, rec, b) = (ws.clone(), rec.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                assert_eq!(ws.select(&[listener], &[], &[], None, &rec), Err(WSAEINTR));
+                assert_eq!(ws.get_last_error(), WSAEINTR);
+            }));
+        }
+        {
+            let (ws, rec, b) = (ws.clone(), rec.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                assert_eq!(ws.accept(listener, &rec), Err(WSAEINTR));
+                assert_eq!(ws.get_last_error(), WSAEINTR);
+            }));
+        }
+        {
+            let (ws, rec, b) = (ws.clone(), rec.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                assert_eq!(ws.recv(server, 64, &rec), Err(WSAEINTR));
+                assert_eq!(ws.get_last_error(), WSAEINTR);
+            }));
+        }
+        {
+            let (ws, rec, b) = (ws.clone(), rec.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                assert_eq!(ws.recvfrom(udp, 64, &rec), Err(WSAEINTR));
+                assert_eq!(ws.get_last_error(), WSAEINTR);
+            }));
+        }
+
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        let start = Instant::now();
+        ws.signal_process_exit();
+        assert!(ws.is_process_exiting());
+        for h in handles {
+            h.join().expect("worker thread must exit cleanly");
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "signal_process_exit took too long to wake waiting sockets: {:?}",
+            start.elapsed()
+        );
+
+        let _ = ws.closesocket(udp, &rec);
+        let _ = ws.closesocket(server, &rec);
+        let _ = ws.closesocket(client, &rec);
+        let _ = ws.closesocket(listener, &rec);
     }
 }

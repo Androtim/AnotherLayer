@@ -160,6 +160,7 @@ const _: () = assert!(std::mem::size_of::<WsaPollFd>() == 16);
 #[derive(Debug, Clone, Copy)]
 pub struct CliBatchRuntimeHooks {
     pub alloc_local: fn(usize) -> *mut u8,
+    pub exit_if_process_exiting: Option<fn()>,
 }
 
 #[derive(Debug, Clone)]
@@ -1616,50 +1617,77 @@ cli_abi_fn!(pub hle_ws2_wsa_socket_w(
     ws.socket(af, ty, protocol, &rec) as usize
 });
 
+fn check_exit_if_process_exiting(st: &CliBatchState) {
+    let hook = st
+        .runtime_hooks
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .and_then(|h| h.exit_if_process_exiting);
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 cli_abi_fn!(pub hle_ws2_wsa_poll(
     fd_array: *mut WsaPollFd,
     fds: u32,
     timeout: i32,
 ) -> i32 {
     let st = &default_os_ext().cli_batch_ext;
-    let rec = st.recorder_clone();
-    let ws_guard = st
-        .attached_winsock
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ws = ws_guard.as_deref().unwrap_or(&st.fallback_winsock);
-    if fds == 0 {
-        let mut empty = [];
-        return ws.poll(&mut empty, timeout, &rec).unwrap_or(SOCKET_ERROR);
-    }
-    if !is_valid_guest_mut_ptr(fd_array) {
-        ws.set_last_error(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let count = usize::try_from(fds).unwrap_or(0);
-    if count > 4096 {
-        ws.set_last_error(WSAEINVAL);
-        return SOCKET_ERROR;
-    }
-    let mut entries = Vec::with_capacity(count);
-    for i in 0..count {
-        let item = unsafe { ptr::read_unaligned(fd_array.add(i)) };
-        entries.push((item.fd, item.events, 0i16));
-    }
-    match ws.poll(&mut entries, timeout, &rec) {
-        Ok(ready) => {
-            for (i, &(_, _, revents)) in entries.iter().enumerate() {
-                unsafe {
-                    let slot = fd_array.add(i);
-                    let mut item = ptr::read_unaligned(slot);
-                    item.revents = revents;
-                    ptr::write_unaligned(slot, item);
+    check_exit_if_process_exiting(st);
+    let (result, exited) = {
+        let rec = st.recorder_clone();
+        let attached_ws = st
+            .attached_winsock
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let ws = attached_ws.as_deref().unwrap_or(&st.fallback_winsock);
+        if fds == 0 {
+            let mut empty = [];
+            let res = ws.poll(&mut empty, timeout, &rec);
+            let exited = ws.is_process_exiting()
+                || matches!(res, Err(crate::winsock_sandbox::WSAEINTR));
+            (res.unwrap_or(SOCKET_ERROR), exited)
+        } else if !is_valid_guest_mut_ptr(fd_array) {
+            ws.set_last_error(WSAEFAULT);
+            (SOCKET_ERROR, ws.is_process_exiting())
+        } else {
+            let count = usize::try_from(fds).unwrap_or(0);
+            if count > 4096 {
+                ws.set_last_error(WSAEINVAL);
+                (SOCKET_ERROR, ws.is_process_exiting())
+            } else {
+                let mut entries = Vec::with_capacity(count);
+                for i in 0..count {
+                    let item = unsafe { ptr::read_unaligned(fd_array.add(i)) };
+                    entries.push((item.fd, item.events, 0i16));
                 }
+                let res = ws.poll(&mut entries, timeout, &rec);
+                let exited = ws.is_process_exiting()
+                    || matches!(res, Err(crate::winsock_sandbox::WSAEINTR));
+                let out = match res {
+                    Ok(ready) => {
+                        for (i, &(_, _, revents)) in entries.iter().enumerate() {
+                            unsafe {
+                                let slot = fd_array.add(i);
+                                let mut item = ptr::read_unaligned(slot);
+                                item.revents = revents;
+                                ptr::write_unaligned(slot, item);
+                            }
+                        }
+                        ready
+                    }
+                    Err(_) => SOCKET_ERROR,
+                };
+                (out, exited)
             }
-            ready
         }
-        Err(_) => SOCKET_ERROR,
+    };
+    if exited {
+        check_exit_if_process_exiting(st);
     }
+    result
 });
 
 // ---- Classification & Export Lookup ----
@@ -2205,6 +2233,80 @@ mod tests {
             let _ = ws.closesocket(sock as u64, &rec);
             os_ext.cli_batch_ext.detach_runtime_hooks();
         }
+        os_ext.cli_batch_ext.reset();
+    }
+
+    #[test]
+    fn wsa_poll_wakes_on_process_exit_and_invokes_exit_hook_without_holding_locks() {
+        static EXIT_SIGNALED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static EXIT_HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn dummy_alloc(_bytes: usize) -> *mut u8 {
+            ptr::null_mut()
+        }
+        fn exit_hook() {
+            if !EXIT_SIGNALED.load(Ordering::Acquire) {
+                return;
+            }
+            EXIT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            // Must not deadlock against an active RwLock read guard held across WSAPoll.
+            crate::win64_os_ext::default_os_ext()
+                .cli_batch_ext
+                .detach_runtime_hooks();
+        }
+
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let os_ext = default_os_ext();
+        os_ext.cli_batch_ext.reset();
+        os_ext.cli_batch_ext.detach_runtime_hooks();
+        EXIT_SIGNALED.store(false, Ordering::Release);
+        EXIT_HOOK_CALLS.store(0, Ordering::Relaxed);
+
+        let ws = Arc::new(WinsockSandbox::new());
+        let rec = os_ext.cli_batch_ext.recorder_clone();
+        ws.wsa_startup(WINSOCK_VERSION_2_2, &rec).unwrap();
+        let listener = ws.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, &rec);
+        assert_eq!(
+            ws.bind(
+                listener,
+                crate::winsock_sandbox::SandboxSockAddr::ipv4([127, 0, 0, 1], 0),
+                &rec
+            ),
+            0
+        );
+        assert_eq!(ws.listen(listener, 4, &rec), 0);
+
+        os_ext.cli_batch_ext.attach_winsock(Arc::clone(&ws));
+        os_ext
+            .cli_batch_ext
+            .attach_runtime_hooks(CliBatchRuntimeHooks {
+                alloc_local: dummy_alloc,
+                exit_if_process_exiting: Some(exit_hook),
+            });
+
+        let ws_sig = Arc::clone(&ws);
+        let sig_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            EXIT_SIGNALED.store(true, Ordering::Release);
+            ws_sig.signal_process_exit();
+        });
+
+        let mut poll_fd = WsaPollFd {
+            fd: listener,
+            events: POLLIN,
+            revents: 0,
+        };
+        let start = std::time::Instant::now();
+        let rc = unsafe { hle_ws2_wsa_poll(&mut poll_fd, 1, -1) };
+        sig_thread.join().unwrap();
+
+        assert_eq!(rc, SOCKET_ERROR);
+        assert_eq!(ws.get_last_error(), crate::winsock_sandbox::WSAEINTR);
+        assert_eq!(EXIT_HOOK_CALLS.load(Ordering::Relaxed), 1);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+        let _ = ws.closesocket(listener, &rec);
+        os_ext.cli_batch_ext.detach_runtime_hooks();
         os_ext.cli_batch_ext.reset();
     }
 }

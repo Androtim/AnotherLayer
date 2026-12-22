@@ -35,26 +35,46 @@ unsafe extern "win64" fn hle_ws2_connect_entry336(s: usize, name: *const u8, nam
 }
 
 unsafe extern "win64" fn hle_ws2_accept_entry336(s: usize, addr: *mut u8, len: *mut i32) -> usize {
-    let Some(env) = LinuxExecEnv::get_env() else {
-        return INVALID_SOCKET as usize;
-    };
-    if env.winsock.socket_family(s as u64) == Some(al_hle::winsock_sandbox::AF_UNIX) {
-        return match env.winsock.accept(s as u64, &env.recorder) {
-            Ok((accepted, _)) => {
-                if !addr.is_null() && !len.is_null() && *len >= 2 {
-                    let cap = (*len as usize).min(110);
-                    let out = std::slice::from_raw_parts_mut(addr, cap);
-                    let path = env.winsock.bound_unix_path(accepted).unwrap_or_default();
-                    if let Some(written) =
-                        al_hle::winsock_sandbox::write_sockaddr_un_path(out, &path)
-                    {
-                        *len = written as i32;
-                    }
-                }
-                accepted as usize
-            }
-            Err(_) => INVALID_SOCKET as usize,
+    let mut exited_code = None;
+    let mut is_unix = false;
+    let res = {
+        let Some(env) = LinuxExecEnv::get_env() else {
+            return INVALID_SOCKET as usize;
         };
+        if let Some(code) = process_exit_code_if_exited(&env) {
+            exited_code = Some(code);
+            INVALID_SOCKET as usize
+        } else if env.winsock.socket_family(s as u64) == Some(al_hle::winsock_sandbox::AF_UNIX) {
+            is_unix = true;
+            let out = match env.winsock.accept(s as u64, &env.recorder) {
+                Ok((accepted, _)) => {
+                    if !addr.is_null() && !len.is_null() && *len >= 2 {
+                        let cap = (*len as usize).min(110);
+                        let out = std::slice::from_raw_parts_mut(addr, cap);
+                        let path = env.winsock.bound_unix_path(accepted).unwrap_or_default();
+                        if let Some(written) =
+                            al_hle::winsock_sandbox::write_sockaddr_un_path(out, &path)
+                        {
+                            *len = written as i32;
+                        }
+                    }
+                    accepted as usize
+                }
+                Err(_) => INVALID_SOCKET as usize,
+            };
+            if let Some(code) = process_exit_code_if_exited(&env) {
+                exited_code = Some(code);
+            }
+            out
+        } else {
+            INVALID_SOCKET as usize
+        }
+    };
+    if let Some(code) = exited_code {
+        exit_current_guest_thread(code);
+    }
+    if is_unix {
+        return res;
     }
     hle_ws2_accept(s, addr, len)
 }
