@@ -85,14 +85,20 @@ buffer and keeps the handle readable within the limits above. With
 handle read. If a subsequent buffer read returns that record, the preview
 handle becomes invalid.
 
-In AnotherLayer, a null output pointer returns zero and sets `*pcbSize`
-to the size of the first pending record in bytes. If that first record
-cannot fit in the supplied buffer, the call returns `UINT_MAX` with
-`ERROR_INSUFFICIENT_BUFFER` and sets `*pcbSize` to the required bytes.
+In AnotherLayer, calling `GetRawInputBuffer` with a null output pointer
+returns zero and sets `*pcbSize` to the size of the first pending record
+in bytes. If that record cannot fit in the supplied buffer, the call
+returns `UINT_MAX` with `ERROR_INSUFFICIENT_BUFFER` and sets `*pcbSize`
+to the required bytes.
 The queue stays intact for a retry. If at least one record fits, the call
 reads the longest prefix of complete records that fits, returns the
 number of records read and sets `*pcbSize` to the bytes written. An empty
 queue returns zero for both values.
+
+For example, after removing a keyboard message ahead of a mouse record,
+a `GetRawInputData` size query with `RID_INPUT` reports 40 bytes for the
+removed handle. A `GetRawInputBuffer` size query reports 48 bytes for the
+pending mouse record.
 
 Synthetic Linux guest tests cover the mixed-read and short-buffer
 behavior described here. Native Windows comparison remains open.
