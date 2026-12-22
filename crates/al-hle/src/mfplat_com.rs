@@ -98,6 +98,8 @@ pub const MF_SOURCE_READER_ANY_STREAM: u32 = 0xFFFF_FFFE;
 pub const MF_SOURCE_READER_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
 pub const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
 pub const MF_SOURCE_READER_CURRENT_TYPE_INDEX: u32 = 0xFFFF_FFFF;
+/// `MF_SOURCE_READER_MEDIASOURCE` (`0xFFFFFFFF`, `mfreadwrite.h`).
+pub const MF_SOURCE_READER_MEDIASOURCE: u32 = 0xFFFF_FFFF;
 
 pub const MF_SOURCE_READER_CONTROLF_DRAIN: u32 = 0x0000_0001;
 
@@ -8840,7 +8842,9 @@ unsafe fn mf_sr_get_presentation_attribute_impl(
     let Ok(sr) = (unsafe { source_reader_of(this) }) else {
         return E_INVALIDARG;
     };
-    let duration_100ns = if dw_stream_index == MF_SOURCE_READER_ALL_STREAMS {
+    let duration_100ns = if dw_stream_index == MF_SOURCE_READER_ALL_STREAMS
+        || dw_stream_index == MF_SOURCE_READER_MEDIASOURCE
+    {
         sr.container_duration_100ns()
     } else {
         match sr.resolve_stream_index(dw_stream_index) {
@@ -11617,6 +11621,20 @@ mod tests {
             );
             assert_eq!(dur_pv.vt, VT_UI8);
             assert_eq!(dur_pv.payload[0], 1_000_000);
+
+            // Standard Win32 callers pass MF_SOURCE_READER_MEDIASOURCE (0xFFFF_FFFF).
+            let mut dur_ms_pv = MfPropVariant::empty();
+            assert_eq!(
+                get_pres(
+                    sr,
+                    MF_SOURCE_READER_MEDIASOURCE,
+                    &MF_PD_DURATION,
+                    &mut dur_ms_pv
+                ),
+                S_OK
+            );
+            assert_eq!(dur_ms_pv.vt, VT_UI8);
+            assert_eq!(dur_ms_pv.payload[0], 1_000_000);
 
             // Native video media type: H.264, 1280x720, 30000/1001 fps.
             let mut v_mt: *mut MfComObject = ptr::null_mut();
