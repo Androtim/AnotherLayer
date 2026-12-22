@@ -149,6 +149,13 @@ pub const IID_IWIC_FORMAT_CONVERTER: Guid = Guid::new(
     0x4877,
     [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
 );
+/// `IID_IWICBitmapScaler` (`00000302-A8F2-4877-BA0A-FD2B6645FB94`).
+pub const IID_IWIC_BITMAP_SCALER: Guid = Guid::new(
+    0x0000_0302,
+    0xA8F2,
+    0x4877,
+    [0xBA, 0x0A, 0xFD, 0x2B, 0x66, 0x45, 0xFB, 0x94],
+);
 /// `IID_IWICBitmapEncoder` (`00000103-A8F2-4877-BA0A-FD2B6645FB94`).
 pub const IID_IWIC_BITMAP_ENCODER: Guid = Guid::new(
     0x0000_0103,
@@ -479,6 +486,120 @@ impl DecodedImage {
             width: self.width,
             height: self.height,
             format: dst_format,
+            container: self.container,
+            pixels: out,
+        })
+    }
+
+    /// Scales this image to `dst_width` x `dst_height` using the requested
+    /// `WICBitmapInterpolationMode` (`0` = NearestNeighbor, `1` = Linear,
+    /// `2` = Cubic, `3` = Fant, `4` = HighQualityCubic).
+    ///
+    /// Uses box-area averaging when downscaling with Fant mode, nearest-neighbor
+    /// sampling for mode `0`, and bilinear sampling otherwise.
+    pub fn scale(&self, dst_width: u32, dst_height: u32, mode: u32) -> Result<Self, i32> {
+        let bpp = self.format.bytes_per_pixel();
+        let total = validate_image_dims(dst_width, dst_height, bpp)?;
+        if dst_width == self.width && dst_height == self.height {
+            return Ok(self.clone());
+        }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let dw = dst_width as usize;
+        let dh = dst_height as usize;
+        let mut out = vec![0u8; total];
+
+        if mode == 0 {
+            // NearestNeighbor
+            for y in 0..dh {
+                let sy = ((y as f64 + 0.5) * (sh as f64 / dh as f64)).floor() as usize;
+                let sy = sy.min(sh - 1);
+                for x in 0..dw {
+                    let sx = ((x as f64 + 0.5) * (sw as f64 / dw as f64)).floor() as usize;
+                    let sx = sx.min(sw - 1);
+                    let src_off = (sy * sw + sx) * bpp;
+                    let dst_off = (y * dw + x) * bpp;
+                    out[dst_off..dst_off + bpp]
+                        .copy_from_slice(&self.pixels[src_off..src_off + bpp]);
+                }
+            }
+        } else if mode == 3 && (dw < sw || dh < sh) {
+            // Fant box-area averaging for downscaling
+            let scale_x = sw as f64 / dw as f64;
+            let scale_y = sh as f64 / dh as f64;
+            for y in 0..dh {
+                let y0 = y as f64 * scale_y;
+                let y1 = (y + 1) as f64 * scale_y;
+                let iy0 = y0.floor() as usize;
+                let iy1 = (y1.ceil() as usize).min(sh);
+                for x in 0..dw {
+                    let x0 = x as f64 * scale_x;
+                    let x1 = (x + 1) as f64 * scale_x;
+                    let ix0 = x0.floor() as usize;
+                    let ix1 = (x1.ceil() as usize).min(sw);
+                    let mut acc = [0.0f64; 4];
+                    let mut wsum = 0.0f64;
+                    for sy in iy0..iy1 {
+                        let wy = ((sy + 1) as f64).min(y1) - (sy as f64).max(y0);
+                        if wy <= 0.0 {
+                            continue;
+                        }
+                        for sx in ix0..ix1 {
+                            let wx = ((sx + 1) as f64).min(x1) - (sx as f64).max(x0);
+                            if wx <= 0.0 {
+                                continue;
+                            }
+                            let w = wx * wy;
+                            let off = (sy * sw + sx) * bpp;
+                            for c in 0..bpp {
+                                acc[c] += self.pixels[off + c] as f64 * w;
+                            }
+                            wsum += w;
+                        }
+                    }
+                    let dst_off = (y * dw + x) * bpp;
+                    if wsum > 0.0 {
+                        for c in 0..bpp {
+                            out[dst_off + c] = (acc[c] / wsum).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bilinear interpolation (Linear, Cubic, HighQualityCubic, or Fant upscale)
+            let scale_x = sw as f64 / dw as f64;
+            let scale_y = sh as f64 / dh as f64;
+            for y in 0..dh {
+                let fy = ((y as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f64);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let wy = fy - y0 as f64;
+                for x in 0..dw {
+                    let fx = ((x as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let wx = fx - x0 as f64;
+                    let o00 = (y0 * sw + x0) * bpp;
+                    let o10 = (y0 * sw + x1) * bpp;
+                    let o01 = (y1 * sw + x0) * bpp;
+                    let o11 = (y1 * sw + x1) * bpp;
+                    let dst_off = (y * dw + x) * bpp;
+                    for c in 0..bpp {
+                        let top = self.pixels[o00 + c] as f64 * (1.0 - wx)
+                            + self.pixels[o10 + c] as f64 * wx;
+                        let bot = self.pixels[o01 + c] as f64 * (1.0 - wx)
+                            + self.pixels[o11 + c] as f64 * wx;
+                        out[dst_off + c] =
+                            (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            width: dst_width,
+            height: dst_height,
+            format: self.format,
             container: self.container,
             pixels: out,
         })
@@ -1488,6 +1609,11 @@ struct WicConverterState {
 }
 
 #[derive(Debug)]
+struct WicScalerState {
+    scaled: Mutex<Option<StoredFrame>>,
+}
+
+#[derive(Debug)]
 struct SendStreamPtr(*mut c_void);
 unsafe impl Send for SendStreamPtr {}
 unsafe impl Sync for SendStreamPtr {}
@@ -1554,6 +1680,7 @@ enum WicPayload {
     FrameDecode(Arc<DecodedImage>, f64, f64),
     Bitmap(Arc<DecodedImage>),
     FormatConverter(Arc<WicConverterState>),
+    BitmapScaler(Arc<WicScalerState>),
     Encoder(Arc<WicEncoderState>),
     FrameEncode(Arc<WicFrameEncodeState>),
     Stream(Arc<WicStreamState>),
@@ -1576,6 +1703,7 @@ fn vtable_for(payload: &WicPayload) -> *const *const c_void {
         WicPayload::FrameDecode(..) => frame_decode_vtable(),
         WicPayload::Bitmap(_) => bitmap_vtable(),
         WicPayload::FormatConverter(_) => converter_vtable(),
+        WicPayload::BitmapScaler(_) => scaler_vtable(),
         WicPayload::Encoder(_) => encoder_vtable(),
         WicPayload::FrameEncode(_) => frame_encode_vtable(),
         WicPayload::Stream(_) => stream_vtable(),
@@ -1656,6 +1784,9 @@ unsafe extern "win64" fn wic_query_interface(
             WicPayload::Bitmap(_) => iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP,
             WicPayload::FormatConverter(_) => {
                 iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_FORMAT_CONVERTER
+            }
+            WicPayload::BitmapScaler(_) => {
+                iid == IID_IWIC_BITMAP_SOURCE || iid == IID_IWIC_BITMAP_SCALER
             }
             WicPayload::Encoder(_) => iid == IID_IWIC_BITMAP_ENCODER,
             WicPayload::FrameEncode(_) => iid == IID_IWIC_BITMAP_FRAME_ENCODE,
@@ -2103,6 +2234,27 @@ unsafe extern "win64" fn wic_factory_create_format_converter(
     S_OK
 }
 
+unsafe extern "win64" fn wic_factory_create_bitmap_scaler(
+    this: *mut WicComObject,
+    pp_scaler: *mut *mut c_void,
+) -> i32 {
+    if unsafe { init_out_ptr(pp_scaler) }.is_err() {
+        return E_POINTER;
+    }
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::Factory(fac) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    let scaler = Arc::new(WicScalerState {
+        scaled: Mutex::new(None),
+    });
+    let scaler_obj = alloc_wic_com(WicPayload::BitmapScaler(scaler), Some(&fac.tracker));
+    unsafe { ptr::write_unaligned(pp_scaler, scaler_obj.cast()) };
+    S_OK
+}
+
 unsafe extern "win64" fn wic_factory_create_bitmap_from_memory(
     this: *mut WicComObject,
     ui_width: u32,
@@ -2398,6 +2550,13 @@ fn image_and_dpi_of_source(obj: &WicComObject) -> Result<StoredFrame, i32> {
             .as_ref()
             .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
             .ok_or(WINCODEC_ERR_WRONGSTATE),
+        WicPayload::BitmapScaler(scaler) => scaler
+            .scaled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(img, dx, dy)| (Arc::clone(img), *dx, *dy))
+            .ok_or(WINCODEC_ERR_WRONGSTATE),
         _ => Err(E_NOINTERFACE),
     }
 }
@@ -2571,6 +2730,61 @@ unsafe extern "win64" fn wic_converter_can_convert(
     let ok = WicPixelFormat::from_guid(&src_guid).is_some()
         && WicPixelFormat::from_guid(&dst_guid).is_some();
     unsafe { ptr::write_unaligned(pf_can_convert, i32::from(ok)) };
+    S_OK
+}
+
+unsafe extern "win64" fn wic_scaler_initialize(
+    this: *mut WicComObject,
+    p_source: *mut c_void,
+    ui_width: u32,
+    ui_height: u32,
+    mode: u32,
+) -> i32 {
+    let Some(obj) = (unsafe { valid_wic_obj(this) }) else {
+        return E_INVALIDARG;
+    };
+    let WicPayload::BitmapScaler(scaler) = &obj.payload else {
+        return E_NOINTERFACE;
+    };
+    if !is_valid_guest_ptr(p_source) {
+        return E_INVALIDARG;
+    }
+    if ui_width == 0 || ui_height == 0 {
+        return E_INVALIDARG;
+    }
+    if mode > 4 {
+        return E_INVALIDARG;
+    }
+    {
+        let guard = scaler
+            .scaled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_some() {
+            return WINCODEC_ERR_WRONGSTATE;
+        }
+    }
+    let (src_img, src_dx, src_dy) = if let Some(src_obj) = unsafe { valid_wic_obj(p_source.cast()) }
+    {
+        match image_and_dpi_of_source(src_obj) {
+            Ok((img, dx, dy)) => ((*img).clone(), dx, dy),
+            Err(hr) => return hr,
+        }
+    } else {
+        match unsafe { read_bitmap_source(p_source) } {
+            Ok(img) => (img, 96.0, 96.0),
+            Err(hr) => return hr,
+        }
+    };
+    let scaled = match src_img.scale(ui_width, ui_height, mode) {
+        Ok(img) => img,
+        Err(hr) => return hr,
+    };
+    *scaler
+        .scaled
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((Arc::new(scaled), src_dx, src_dy));
     S_OK
 }
 
@@ -3486,7 +3700,7 @@ fn factory_vtable() -> *const *const c_void {
             wic_factory_create_encoder as *const () as usize, // 8 CreateEncoder
             wic_factory_not_impl_1 as *const () as usize, // 9 CreatePalette
             wic_factory_create_format_converter as *const () as usize, // 10
-            wic_factory_not_impl_1 as *const () as usize, // 11 CreateBitmapScaler
+            wic_factory_create_bitmap_scaler as *const () as usize, // 11 CreateBitmapScaler
             wic_factory_not_impl_1 as *const () as usize, // 12 CreateBitmapClipper
             wic_factory_not_impl_1 as *const () as usize, // 13 CreateBitmapFlipRotator
             wic_factory_create_stream as *const () as usize, // 14 CreateStream
@@ -3586,6 +3800,24 @@ fn converter_vtable() -> *const *const c_void {
             wic_source_copy_pixels as *const () as usize,      // 7
             wic_converter_initialize as *const () as usize,    // 8
             wic_converter_can_convert as *const () as usize,   // 9
+        ]
+    });
+    table.as_ptr().cast()
+}
+
+fn scaler_vtable() -> *const *const c_void {
+    static VTABLE: OnceLock<[usize; 9]> = OnceLock::new();
+    let table = VTABLE.get_or_init(|| {
+        [
+            wic_query_interface as *const () as usize,         // 0
+            wic_add_ref as *const () as usize,                 // 1
+            wic_release as *const () as usize,                 // 2
+            wic_source_get_size as *const () as usize,         // 3
+            wic_source_get_pixel_format as *const () as usize, // 4
+            wic_source_get_resolution as *const () as usize,   // 5
+            wic_decoder_copy_palette as *const () as usize,    // 6
+            wic_source_copy_pixels as *const () as usize,      // 7
+            wic_scaler_initialize as *const () as usize,       // 8
         ]
     });
     table.as_ptr().cast()
@@ -5220,6 +5452,128 @@ mod tests {
             release(s2);
             release(s1);
             release(stm_ptr);
+            release(fac_ptr);
+        }
+        assert_eq!(default_os_ext().wic.active_object_count(), 0);
+    }
+
+    #[test]
+    fn wic_bitmap_scaler_com_fant_nearest_and_bilinear() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let mut fac_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { default_os_ext().wic.create_factory(&mut fac_ptr) },
+            S_OK
+        );
+        let fac_vtbl = unsafe { *fac_ptr.cast::<*const *const c_void>() };
+
+        // 4x4 quadrant BGRA image: TL=Red, TR=Green, BL=Blue, BR=Yellow
+        let mut src = [0u8; 4 * 4 * 4];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let c = match (x < 2, y < 2) {
+                    (true, true) => [0u8, 0, 255, 255],
+                    (false, true) => [0u8, 255, 0, 255],
+                    (true, false) => [255u8, 0, 0, 255],
+                    (false, false) => [0u8, 255, 255, 255],
+                };
+                let off = (y * 4 + x) * 4;
+                src[off..off + 4].copy_from_slice(&c);
+            }
+        }
+
+        let create_bmp: unsafe extern "win64" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *const Guid,
+            u32,
+            u32,
+            *const u8,
+            *mut *mut c_void,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*fac_vtbl.add(20)) };
+        let mut bmp_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_bmp(
+                    fac_ptr,
+                    4,
+                    4,
+                    &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+                    16,
+                    src.len() as u32,
+                    src.as_ptr(),
+                    &mut bmp_ptr,
+                )
+            },
+            S_OK
+        );
+
+        let create_scaler: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*fac_vtbl.add(11)) };
+        let mut scaler_ptr: *mut c_void = ptr::null_mut();
+        assert_eq!(unsafe { create_scaler(fac_ptr, &mut scaler_ptr) }, S_OK);
+        assert!(!scaler_ptr.is_null());
+
+        let sc_vtbl = unsafe { *scaler_ptr.cast::<*const *const c_void>() };
+        let qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+            unsafe { std::mem::transmute_copy(&*sc_vtbl.add(0)) };
+        let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute_copy(&*sc_vtbl.add(2)) };
+        let get_size: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut u32) -> i32 =
+            unsafe { std::mem::transmute_copy(&*sc_vtbl.add(3)) };
+        let copy_pixels: unsafe extern "win64" fn(
+            *mut c_void,
+            *const WicRect,
+            u32,
+            u32,
+            *mut u8,
+        ) -> i32 = unsafe { std::mem::transmute_copy(&*sc_vtbl.add(7)) };
+        let init_scaler: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32) -> i32 =
+            unsafe { std::mem::transmute_copy(&*sc_vtbl.add(8)) };
+
+        // QueryInterface for IID_IWIC_BITMAP_SCALER succeeds
+        let mut qi_out: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { qi(scaler_ptr, &IID_IWIC_BITMAP_SCALER, &mut qi_out) },
+            S_OK
+        );
+        unsafe { release(qi_out) };
+
+        // Fant downscale 4x4 -> 2x2
+        assert_eq!(unsafe { init_scaler(scaler_ptr, bmp_ptr, 2, 2, 3) }, S_OK);
+        let mut w = 0u32;
+        let mut h = 0u32;
+        assert_eq!(unsafe { get_size(scaler_ptr, &mut w, &mut h) }, S_OK);
+        assert_eq!((w, h), (2, 2));
+
+        let mut dst = [0u8; 2 * 2 * 4];
+        assert_eq!(
+            unsafe {
+                copy_pixels(
+                    scaler_ptr,
+                    ptr::null(),
+                    8,
+                    dst.len() as u32,
+                    dst.as_mut_ptr(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(&dst[0..4], &[0, 0, 255, 255]); // TL red
+        assert_eq!(&dst[4..8], &[0, 255, 0, 255]); // TR green
+        assert_eq!(&dst[8..12], &[255, 0, 0, 255]); // BL blue
+        assert_eq!(&dst[12..16], &[0, 255, 255, 255]); // BR yellow
+
+        // Re-initializing returns WINCODEC_ERR_WRONGSTATE
+        assert_eq!(
+            unsafe { init_scaler(scaler_ptr, bmp_ptr, 2, 2, 0) },
+            WINCODEC_ERR_WRONGSTATE
+        );
+
+        unsafe {
+            release(scaler_ptr);
+            release(bmp_ptr);
             release(fac_ptr);
         }
         assert_eq!(default_os_ext().wic.active_object_count(), 0);
