@@ -1386,21 +1386,21 @@ hcb1_abi_fn!(pub hle_polygon(hdc: *mut c_void, apt: *const WinPoint, cpt: i32) -
     let key = hdc as usize;
     let brush = super::godot_batch4::resolve_dc_brush(key);
     let pen = super::godot_batch4::resolve_dc_pen(key);
-    let clip = super::godot_batch4::lookup_dc_clip_rect(key);
+    let store = super::gdi_framebuffer::GdiFramebufferStore::global();
+    // Avoid expanding an already-allocated surface with uninitialized padding
+    // when a polygon extends past the visible canvas edge without an explicit clip rect.
+    let clip = super::godot_batch4::lookup_dc_clip_rect(key).or_else(|| {
+        store
+            .surface_size(key)
+            .map(|(w, h)| [0, 0, w as i32, h as i32])
+    });
     let count = (cpt as usize).min(4096);
     let mut pts = Vec::with_capacity(count);
     for i in 0..count {
         let p = unsafe { ptr::read_unaligned(apt.add(i)) };
         pts.push((p.x, p.y));
     }
-    super::gdi_raster::draw_polygon(
-        super::gdi_framebuffer::GdiFramebufferStore::global(),
-        key,
-        &pts,
-        brush,
-        pen,
-        clip,
-    );
+    super::gdi_raster::draw_polygon(store, key, &pts, brush, pen, clip);
     1
 });
 
@@ -3548,5 +3548,29 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(store_scroll_info(hwnd, 2, clamp_in), 110);
+    }
+
+    #[test]
+    fn polygon_clips_to_existing_surface_bounds_when_unclipped() {
+        let _guard = crate::win64_os_ext::lock_global_os_ext_for_test();
+        let store = super::super::gdi_framebuffer::GdiFramebufferStore::global();
+        let hdc = 0x5830_0042usize;
+        store.clear_dc(hdc);
+        store.ensure_surface_size(hdc, 64, 48);
+        store.fill_rect(hdc, 0, 0, 64, 48, 0x00F6_F3EC);
+        super::super::godot_batch4::set_dc_clip_rect(hdc, None);
+        super::super::godot_batch4::set_dc_brush_color(hdc, 0x00CC_6699);
+        super::super::godot_batch4::set_dc_pen_color(hdc, 0x0044_2266);
+
+        let pts = [
+            WinPoint { x: 40, y: 20 },
+            WinPoint { x: 140, y: 20 },
+            WinPoint { x: 140, y: 120 },
+            WinPoint { x: 40, y: 120 },
+        ];
+        let ok = unsafe { hle_polygon(hdc as *mut c_void, pts.as_ptr(), pts.len() as i32) };
+        assert_eq!(ok, 1);
+        assert_eq!(store.surface_size(hdc), Some((64, 48)));
+        store.clear_dc(hdc);
     }
 }
