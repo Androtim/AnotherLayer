@@ -455,14 +455,15 @@ fn keyboard_raw_mixed_reads() {
 
         let removed = api.raw(hwnd, PM_REMOVE).unwrap();
         assert_eq!(removed.l_param, preview.l_param);
+        let mixed_head = api.read(removed.l_param);
+        assert_eq!(mixed_head, down);
         assert_eq!(api.next_size(), 48);
         let mut mixed_tail = api.drain(87);
         assert_eq!(mixed_tail, [mouse]);
         assert_eq!(api.next_size(), 40);
         mixed_tail.extend(api.drain(40));
         assert_eq!(mixed_tail, [mouse, up]);
-        let mixed_head = api.read(removed.l_param);
-        assert_eq!(mixed_head, down);
+        assert_eq!(api.read(removed.l_param), mixed_head);
         api.finish(&removed);
         assert_eq!(api.next_size(), 0);
         assert!(api.raw(hwnd, 0).is_none());
