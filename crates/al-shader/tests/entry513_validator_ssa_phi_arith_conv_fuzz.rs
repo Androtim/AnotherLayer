@@ -320,6 +320,8 @@ fn entry513_validator_phi_and_ssa_pos_and_neg() {
         push_inst(b, OP_VARIABLE, &[22, 65, SC_FUNCTION]);
         push_inst(b, OP_PHI, &[3, 70, 32, 60]);
         push_inst(b, OP_STORE, &[65, 70]);
+        push_inst(b, OP_BRANCH_CONDITIONAL, &[30, 60, 61]);
+        push_inst(b, OP_LABEL, &[61]);
         push_inst(b, OP_RETURN, &[]);
         push_inst(b, OP_FUNCTION_END, &[]);
     });

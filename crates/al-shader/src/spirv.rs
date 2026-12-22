@@ -3464,7 +3464,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
     let mut fn_labels = BTreeSet::new();
     let mut fn_merge_targets = BTreeSet::new();
     let mut fn_label_refs: Vec<(&'static str, u32)> = Vec::new();
-    let mut fn_switch_tails: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut fn_switch_tails: Vec<(Option<u32>, u32, Vec<u32>)> = Vec::new();
+    let mut fn_cfg_preds: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut fn_phi_preds: Vec<(u32, u32, u32)> = Vec::new();
     let mut id_owner_fn: BTreeMap<u32, u32> = BTreeMap::new();
     let mut pending_fn_operand_uses: Vec<(u32, u16, u32)> = Vec::new();
     let mut pending_defined_id_refs: Vec<(&'static str, u32)> = Vec::new();
@@ -3673,7 +3675,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
         let word0 = words[idx];
         let wc = (word0 >> 16) as usize;
         let op = (word0 & 0xFFFF) as u16;
-        if wc == 0 || idx + wc > words.len() {
+        if wc == 0 || idx.checked_add(wc).map_or(true, |end| end > words.len()) {
             return Err(AlError::parse(
                 "shader::spirv",
                 format!("invalid instruction word count {wc} at word {idx}"),
@@ -4049,7 +4051,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ),
                         ));
                     }
-                    descriptor_set_vars.insert(ops[0]);
+                    if !descriptor_set_vars.insert(ops[0]) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("duplicate OpDecorate DescriptorSet on target %{}", ops[0]),
+                        ));
+                    }
                 } else if ops.get(1).copied() == Some(DEC_BINDING) {
                     if ops.len() != 3 {
                         return Err(AlError::parse(
@@ -4060,7 +4067,12 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ),
                         ));
                     }
-                    binding_vars.insert(ops[0]);
+                    if !binding_vars.insert(ops[0]) {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!("duplicate OpDecorate Binding on target %{}", ops[0]),
+                        ));
+                    }
                 } else if matches!(ops.get(1).copied(), Some(DEC_BLOCK | DEC_BUFFER_BLOCK)) {
                     if let Some(&target_id) = ops.first() {
                         block_structs.insert(target_id);
@@ -4417,6 +4429,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                     fn_label_refs.push(("OpPhi incoming block", blk_id));
+                    if let Some(phi_blk) = cur_block_label {
+                        fn_phi_preds.push((phi_blk, ops[1], blk_id));
+                    }
                     pairs.push((val_id, blk_id));
                     pi += 2;
                 }
@@ -7285,6 +7300,8 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                 fn_merge_targets.clear();
                 fn_label_refs.clear();
                 fn_switch_tails.clear();
+                fn_cfg_preds.clear();
+                fn_phi_preds.clear();
             }
             OP_FUNCTION_PARAMETER => {
                 if !in_function || saw_block_in_fn {
@@ -7410,6 +7427,9 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                             ));
                         }
                         fn_label_refs.push(("OpBranch", ops[0]));
+                        if let Some(src_blk) = cur_block_label {
+                            fn_cfg_preds.entry(ops[0]).or_default().insert(src_blk);
+                        }
                     }
                     OP_BRANCH_CONDITIONAL => {
                         if ops.len() != 3 && ops.len() != 5 {
@@ -7424,6 +7444,10 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         pending_branch_cond_checks.push(ops[0]);
                         fn_label_refs.push(("OpBranchConditional true", ops[1]));
                         fn_label_refs.push(("OpBranchConditional false", ops[2]));
+                        if let Some(src_blk) = cur_block_label {
+                            fn_cfg_preds.entry(ops[1]).or_default().insert(src_blk);
+                            fn_cfg_preds.entry(ops[2]).or_default().insert(src_blk);
+                        }
                     }
                     OP_SWITCH => {
                         if ops.len() < 2 {
@@ -7437,8 +7461,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         }
                         pending_switch_checks.push(ops[0]);
                         fn_label_refs.push(("OpSwitch default", ops[1]));
+                        if let Some(src_blk) = cur_block_label {
+                            fn_cfg_preds.entry(ops[1]).or_default().insert(src_blk);
+                        }
                         if ops.len() > 2 {
-                            fn_switch_tails.push((ops[0], ops[2..].to_vec()));
+                            fn_switch_tails.push((cur_block_label, ops[0], ops[2..].to_vec()));
                         }
                     }
                     OP_RETURN => {
@@ -7493,7 +7520,7 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         });
                     }
                 }
-                for (sel_id, tail) in fn_switch_tails.drain(..) {
+                for (src_blk_opt, sel_id, tail) in fn_switch_tails.drain(..) {
                     let Some(&sel_ty) = id_types.get(&sel_id) else {
                         continue;
                     };
@@ -7535,7 +7562,11 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                                 ),
                             ));
                         }
-                        fn_label_refs.push(("OpSwitch case", tail[i + lit_words]));
+                        let case_lbl = tail[i + lit_words];
+                        fn_label_refs.push(("OpSwitch case", case_lbl));
+                        if let Some(src_blk) = src_blk_opt {
+                            fn_cfg_preds.entry(case_lbl).or_default().insert(src_blk);
+                        }
                         i += pair_words;
                     }
                 }
@@ -7549,6 +7580,20 @@ pub fn validate_spirv(words: &[u32]) -> Result<SpirvValidationReport, AlError> {
                         ));
                     }
                 }
+                for (phi_blk, res_id, incoming_blk) in fn_phi_preds.drain(..) {
+                    let is_pred = fn_cfg_preds
+                        .get(&phi_blk)
+                        .is_some_and(|preds| preds.contains(&incoming_blk));
+                    if !is_pred {
+                        return Err(AlError::parse(
+                            "shader::spirv",
+                            format!(
+                                "OpPhi %{res_id} in block %{phi_blk} references non-predecessor label %{incoming_blk}"
+                            ),
+                        ));
+                    }
+                }
+                fn_cfg_preds.clear();
                 cur_fn_ret_ty = None;
                 cur_fn_id = None;
                 cur_fn_ty_id = None;

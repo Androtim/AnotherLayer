@@ -1204,15 +1204,21 @@ pub struct CompiledDxbcShader {
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, AlError> {
+    let end = off
+        .checked_add(2)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "u16 offset overflow in DXBC container"))?;
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..end)
         .ok_or_else(|| AlError::parse("shader::dxbc", "truncated u16 in DXBC container"))?;
     Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, AlError> {
+    let end = off
+        .checked_add(4)
+        .ok_or_else(|| AlError::parse("shader::dxbc", "u32 offset overflow in DXBC container"))?;
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| AlError::parse("shader::dxbc", "truncated u32 in DXBC container"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -1571,13 +1577,30 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
     let mut dxil_info = None;
     let mut sm5_program = None;
 
+    let mut saw_isgn = false;
+    let mut saw_osgn = false;
+    let mut saw_rdef = false;
     for chunk in &chunks {
         match &chunk.fourcc {
             b"ISGN" | b"ISG1" => {
+                if saw_isgn {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate input signature chunk (ISGN/ISG1) in DXBC container",
+                    ));
+                }
+                saw_isgn = true;
                 let stride = if &chunk.fourcc == b"ISG1" { 32 } else { 24 };
                 input_signature = parse_signature_chunk(&chunk.payload, stride)?;
             }
             b"OSGN" | b"OSG5" | b"OSG1" => {
+                if saw_osgn {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate output signature chunk (OSGN/OSG5/OSG1) in DXBC container",
+                    ));
+                }
+                saw_osgn = true;
                 let stride = match &chunk.fourcc {
                     b"OSG5" => 28,
                     b"OSG1" => 32,
@@ -1586,15 +1609,34 @@ pub fn parse_dxbc_container(bytes: &[u8]) -> Result<DxbcContainer, AlError> {
                 output_signature = parse_signature_chunk(&chunk.payload, stride)?;
             }
             b"RDEF" => {
+                if saw_rdef {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate RDEF chunk in DXBC container",
+                    ));
+                }
+                saw_rdef = true;
                 let (cbs, rbs, cr) = parse_rdef_chunk(&chunk.payload)?;
                 constant_buffers = cbs;
                 resource_bindings = rbs;
                 creator = cr;
             }
             b"SHEX" | b"SHDR" => {
+                if sm5_program.is_some() {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate SHEX/SHDR chunk in DXBC container",
+                    ));
+                }
                 sm5_program = Some(parse_sm5_program(&chunk.payload)?);
             }
             b"DXIL" => {
+                if dxil_info.is_some() {
+                    return Err(AlError::parse(
+                        "shader::dxbc",
+                        "duplicate DXIL chunk in DXBC container",
+                    ));
+                }
                 dxil_info = Some(parse_dxil_chunk(&chunk.payload)?);
             }
             _ => {}
@@ -1720,6 +1762,12 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
 
     let mut cbs = Vec::with_capacity(cb_count.min(256));
     if cb_count > 0 {
+        if cb_offset < 28 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "RDEF constant buffer table overlaps 28-byte header",
+            ));
+        }
         let cb_end = cb_count
             .checked_mul(24)
             .and_then(|v| cb_offset.checked_add(v))
@@ -1745,6 +1793,12 @@ fn parse_rdef_chunk(payload: &[u8]) -> Result<ParsedRdefData, AlError> {
 
     let mut rbs = Vec::with_capacity(rb_count.min(256));
     if rb_count > 0 {
+        if rb_offset < 28 {
+            return Err(AlError::parse(
+                "shader::dxbc",
+                "RDEF resource binding table overlaps 28-byte header",
+            ));
+        }
         let rb_end = rb_count
             .checked_mul(rb_stride)
             .and_then(|v| rb_offset.checked_add(v))
@@ -1799,10 +1853,10 @@ fn parse_dxil_chunk(payload: &[u8]) -> Result<DxilHeaderInfo, AlError> {
     let declared_bytes = (size_u32 as usize)
         .checked_mul(4)
         .ok_or_else(|| AlError::parse("shader::dxbc", "DXIL size_in_uint32 overflow"))?;
-    if declared_bytes > payload.len() {
+    if declared_bytes < 24 || declared_bytes > payload.len() {
         return Err(AlError::parse(
             "shader::dxbc",
-            "DXIL header size_in_uint32 exceeds chunk bounds",
+            "DXIL header size_in_uint32 out of chunk bounds",
         ));
     }
     let bc_start = 8usize
@@ -1811,7 +1865,7 @@ fn parse_dxil_chunk(payload: &[u8]) -> Result<DxilHeaderInfo, AlError> {
     let bc_end = bc_start
         .checked_add(bitcode_size as usize)
         .ok_or_else(|| AlError::parse("shader::dxbc", "DXIL bitcode size overflow"))?;
-    if bc_end > payload.len() || bitcode_size < 4 {
+    if bc_start < 24 || bc_end > declared_bytes || bitcode_size < 4 {
         return Err(AlError::parse(
             "shader::dxbc",
             "DXIL LLVM bitcode span out of chunk bounds",
