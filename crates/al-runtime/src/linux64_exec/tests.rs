@@ -10354,3 +10354,258 @@ fn entry612_create_file_already_exists_set_file_time_and_truncate() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn entry621_preserve_last_error_across_io_success() {
+    let _serial = EXEC_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _teb = GuestTeb::install().expect("install GuestTeb");
+    struct ActiveEnvGuard;
+    impl Drop for ActiveEnvGuard {
+        fn drop(&mut self) {
+            al_hle::win64_os_ext::default_os_ext().detach_runtime_hooks();
+            *ACTIVE_ENV
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("al_entry621_lasterror_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let env = build_unit_test_exec_env(&dir);
+    *ACTIVE_ENV
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&env));
+    let _active_guard = ActiveEnvGuard;
+
+    let open_w = |name: &str, access: u32, disposition: u32| {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            hle_create_file_w(
+                wide.as_ptr(),
+                access,
+                7,
+                ptr::null_mut(),
+                disposition,
+                0x80,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    // 1. GetStdHandle / GetFileType / WriteFile(stdout, stderr) / FlushFileBuffers(stdout, stderr)
+    //    / WriteConsoleA / WriteConsoleW must preserve ERROR_ACCESS_DENIED (5).
+    for std_id in [-11i32, -12i32] {
+        set_last_error(ERROR_ACCESS_DENIED);
+        let h_std = unsafe { hle_get_std_handle(std_id) };
+        assert_ne!(h_std, INVALID_HANDLE_VAL);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+        assert_ne!(unsafe { hle_get_file_type(h_std) }, 0);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+        let mut written = 99u32;
+        assert_eq!(
+            unsafe { hle_write_file(h_std, b"".as_ptr(), 0, &mut written, ptr::null_mut()) },
+            1
+        );
+        assert_eq!(written, 0);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+        assert_eq!(unsafe { hle_flush_file_buffers(h_std) }, 1);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+        written = 99;
+        assert_eq!(
+            unsafe { hle_write_console_a(h_std, b"".as_ptr(), 0, &mut written, ptr::null_mut()) },
+            1
+        );
+        assert_eq!(written, 0);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+        written = 99;
+        assert_eq!(
+            unsafe { hle_write_console_w(h_std, [].as_ptr(), 0, &mut written, ptr::null_mut()) },
+            1
+        );
+        assert_eq!(written, 0);
+        assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    }
+
+    // 2. Host file WriteFile / FlushFileBuffers / SetFilePointerEx / SetFilePointer / ReadFile
+    //    / ReadFileEx / CloseHandle must preserve ERROR_ACCESS_DENIED, while SetFilePointer with
+    //    non-null lpDistanceToMoveHigh clears LastError to 0.
+    let h_file = open_w("io_test.txt", 0xC000_0000, 2);
+    assert_ne!(h_file, INVALID_HANDLE_VAL);
+
+    let payload = b"entry621-lasterror";
+    let mut n = 0u32;
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(
+        unsafe {
+            hle_write_file(
+                h_file,
+                payload.as_ptr(),
+                payload.len() as u32,
+                &mut n,
+                ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(n as usize, payload.len());
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    assert_eq!(unsafe { hle_flush_file_buffers(h_file) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let mut new_pos = -1i64;
+    assert_eq!(
+        unsafe { hle_set_file_pointer_ex(h_file, 0, &mut new_pos, 0) },
+        1
+    );
+    assert_eq!(new_pos, 0);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    assert_eq!(
+        unsafe { hle_set_file_pointer(h_file, 0, ptr::null_mut(), 0) },
+        0
+    );
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let mut dist_high = 0i32;
+    assert_eq!(
+        unsafe { hle_set_file_pointer(h_file, 0, &mut dist_high, 0) },
+        0
+    );
+    assert_eq!(dist_high, 0);
+    assert_eq!(get_last_error(), 0);
+
+    let mut read_buf = vec![0u8; payload.len()];
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(
+        unsafe {
+            hle_read_file(
+                h_file,
+                read_buf.as_mut_ptr(),
+                read_buf.len() as u32,
+                &mut n,
+                ptr::null_mut(),
+            )
+        },
+        1
+    );
+    assert_eq!(n as usize, payload.len());
+    assert_eq!(&read_buf, payload);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    static EX_CB_ERR: AtomicU32 = AtomicU32::new(u32::MAX);
+    static EX_CB_BYTES: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "win64" fn completion_cb(err: u32, bytes: u32, _ov: *mut c_void) {
+        EX_CB_ERR.store(err, Ordering::Relaxed);
+        EX_CB_BYTES.store(bytes, Ordering::Relaxed);
+    }
+    let mut ov = [0u64; 4];
+    let mut read_ex_buf = vec![0u8; payload.len()];
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(
+        unsafe {
+            hle_read_file_ex(
+                h_file,
+                read_ex_buf.as_mut_ptr(),
+                read_ex_buf.len() as u32,
+                ov.as_mut_ptr().cast::<c_void>(),
+                completion_cb as *const c_void,
+            )
+        },
+        1
+    );
+    assert_eq!(EX_CB_ERR.load(Ordering::Relaxed), 0);
+    assert_eq!(EX_CB_BYTES.load(Ordering::Relaxed) as usize, payload.len());
+    assert_eq!(&read_ex_buf, payload);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    assert_eq!(unsafe { hle_close_handle(h_file) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    // 3. Named pipe WriteFile / ReadFile / CloseHandle must preserve ERROR_ACCESS_DENIED.
+    let pipe_name: Vec<u16> = format!(r"\\.\pipe\al_entry621_{}", std::process::id())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_srv = unsafe {
+        hle_create_named_pipe_w(pipe_name.as_ptr(), 3, 0, 1, 4096, 4096, 0, ptr::null_mut())
+    };
+    assert_ne!(h_srv, INVALID_HANDLE_VAL);
+    let h_cli = unsafe {
+        hle_create_file_w(
+            pipe_name.as_ptr(),
+            0xC000_0000,
+            0,
+            ptr::null_mut(),
+            3,
+            0x80,
+            ptr::null_mut(),
+        )
+    };
+    assert_ne!(h_cli, INVALID_HANDLE_VAL);
+
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(
+        unsafe { hle_write_file(h_cli, b"pipe".as_ptr(), 4, &mut n, ptr::null_mut(),) },
+        1
+    );
+    assert_eq!(n, 4);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let mut pipe_buf = [0u8; 4];
+    assert_eq!(
+        unsafe { hle_read_file(h_srv, pipe_buf.as_mut_ptr(), 4, &mut n, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(n, 4);
+    assert_eq!(&pipe_buf, b"pipe");
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    assert_eq!(unsafe { hle_close_handle(h_cli) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    assert_eq!(unsafe { hle_close_handle(h_srv) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    // 4. Anonymous pipe WriteFile / ReadFile / CloseHandle must preserve ERROR_ACCESS_DENIED.
+    let (h_rd_u64, h_wr_u64) = gb3_hook_create_pipe_handles().expect("create anon pipe");
+    let h_rd = h_rd_u64 as usize as *mut c_void;
+    let h_wr = h_wr_u64 as usize as *mut c_void;
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(
+        unsafe { hle_write_file(h_wr, b"anon".as_ptr(), 4, &mut n, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(n, 4);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let mut anon_buf = [0u8; 4];
+    assert_eq!(
+        unsafe { hle_read_file(h_rd, anon_buf.as_mut_ptr(), 4, &mut n, ptr::null_mut()) },
+        1
+    );
+    assert_eq!(n, 4);
+    assert_eq!(&anon_buf, b"anon");
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    assert_eq!(unsafe { hle_close_handle(h_wr) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+    assert_eq!(unsafe { hle_close_handle(h_rd) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    // 5. Threading handle CloseHandle must preserve ERROR_ACCESS_DENIED.
+    let h_ev = unsafe { hle_create_event_w(ptr::null_mut(), 1, 0, ptr::null()) };
+    assert!(!h_ev.is_null());
+    set_last_error(ERROR_ACCESS_DENIED);
+    assert_eq!(unsafe { hle_close_handle(h_ev) }, 1);
+    assert_eq!(get_last_error(), ERROR_ACCESS_DENIED);
+
+    let _ = fs::remove_dir_all(&dir);
+}

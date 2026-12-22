@@ -7786,7 +7786,6 @@ unsafe extern "win64" fn hle_read_file(
                 if !bytes_read.is_null() {
                     *bytes_read = n as u32;
                 }
-                set_last_error(0);
                 1
             }
             Err(err) => {
@@ -7888,7 +7887,6 @@ unsafe extern "win64" fn hle_read_file(
             if !overlapped.is_null() {
                 complete_guest_overlapped(&env, h, overlapped, n as u32);
             }
-            set_last_error(0);
             return 1;
         }
         let slice = std::slice::from_raw_parts_mut(buf, bytes_to_read as usize);
@@ -7951,7 +7949,6 @@ unsafe extern "win64" fn hle_read_file(
         if !overlapped.is_null() {
             complete_guest_overlapped(&env, h, overlapped, n as u32);
         }
-        set_last_error(0);
         return 1;
     }
     let entry = env
@@ -8007,7 +8004,6 @@ unsafe extern "win64" fn hle_read_file(
     if !bytes_read.is_null() {
         *bytes_read = total as u32;
     }
-    set_last_error(0);
     1
 }
 
@@ -8089,7 +8085,6 @@ unsafe extern "win64" fn hle_write_file(
                 if !bytes_written.is_null() {
                     *bytes_written = bytes_to_write;
                 }
-                set_last_error(0);
                 1
             }
             Err(err) => {
@@ -8119,7 +8114,6 @@ unsafe extern "win64" fn hle_write_file(
         if !overlapped.is_null() {
             complete_guest_overlapped(&env, h, overlapped, slice.len() as u32);
         }
-        set_last_error(0);
         return 1;
     }
     let entry = env
@@ -8163,7 +8157,6 @@ unsafe extern "win64" fn hle_write_file(
     if !bytes_written.is_null() {
         *bytes_written = slice.len() as u32;
     }
-    set_last_error(0);
     1
 }
 
@@ -8285,7 +8278,6 @@ unsafe extern "win64" fn hle_set_file_pointer_ex(
             if !new_pos.is_null() {
                 *new_pos = pos as i64;
             }
-            set_last_error(0);
             1
         }
         Err(err) => {
@@ -8313,6 +8305,7 @@ unsafe extern "win64" fn hle_set_file_pointer(
     }
     if !dist_high.is_null() {
         *dist_high = ((new_pos as u64) >> 32) as i32;
+        set_last_error(0);
     }
     new_pos as u32
 }
@@ -8351,7 +8344,6 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
                 }
             }
         }
-        set_last_error(0);
         return 1;
     }
     let removed_pipe = env
@@ -8377,7 +8369,6 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|r| r.file_h != h);
-        set_last_error(0);
         return 1;
     }
     if env
@@ -8387,7 +8378,6 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .remove(&h)
         .is_some()
     {
-        set_last_error(0);
         return 1;
     }
     if env
@@ -8397,14 +8387,12 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         .remove(&h)
         .is_some()
     {
-        set_last_error(0);
         return 1;
     }
     if env
         .async_io
         .close_port(IoCompletionPortHandle(h), &env.recorder)
     {
-        set_last_error(0);
         return 1;
     }
     env.suspended_threads
@@ -8441,7 +8429,6 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
                     children.remove(&h);
                 }
             }
-            set_last_error(0);
             return 1;
         }
     }
@@ -8455,9 +8442,7 @@ unsafe extern "win64" fn hle_close_handle(h_obj: *mut c_void) -> i32 {
         || al_hle::win64_os_ext::default_os_ext()
             .cli_batch2_ext
             .close_job_handle(h);
-    set_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
     if ok {
-        set_last_error(0);
         1
     } else {
         set_last_error(1460); // ERROR_TIMEOUT
@@ -8782,11 +8767,10 @@ unsafe extern "win64" fn hle_read_file_ex(
     if ok == 0 {
         return 0;
     }
-    let err = get_last_error();
     if !completion_routine.is_null() {
         let cb: unsafe extern "win64" fn(u32, u32, *mut c_void) =
             std::mem::transmute(completion_routine);
-        cb(err, transferred, overlapped);
+        cb(0, transferred, overlapped);
     }
     1
 }
